@@ -44,10 +44,10 @@
             "schema": {
               "oneOf": [
                 {
-                  "type": "null"
+                  "$ref": "#/components/schemas/AccountAuditKind"
                 },
                 {
-                  "$ref": "#/components/schemas/AccountAuditKind"
+                  "type": "null"
                 }
               ]
             }
@@ -12909,7 +12909,6 @@
             }
           },
           "409": {
-            "description": "",
             "content": {
               "application/json": {
                 "schema": {
@@ -12960,7 +12959,6 @@
             }
           },
           "403": {
-            "description": "",
             "content": {
               "application/json": {
                 "schema": {
@@ -12970,7 +12968,6 @@
             }
           },
           "409": {
-            "description": "",
             "content": {
               "application/json": {
                 "schema": {
@@ -15234,11 +15231,11 @@
           "mode": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ActivationMode",
                 "description": "The activation mode, or [`None`] to stage without activating."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -15422,11 +15419,11 @@
           "target": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ApplyLayoutTarget",
                 "description": "Optional: take the layout to this output instead of the Program canvas\n(#307). A thin alias for `POST /api/v1/routing/output/take` with\n`{\"layout\": <layout>}` as the video feed: the same authorization (Write\non the output and its output scope, Read on the layout and every source\nit shows), Idempotency-Key contract, limits and response. Allowed with\nor without a switcher."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -15638,11 +15635,11 @@
           "routing": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/AudioRoutingDoc",
                 "description": "The routing document, or `null` when unconfigured."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -15734,11 +15731,11 @@
           "rule": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/EventAutomationRuleDoc",
                 "description": "Replacement rule; `null` deletes it. `armed` here is ignored unless the\nrule is already armed — arm with `POST .../arm` (explicit confirmation)."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -15835,11 +15832,11 @@
           "rule": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/EventAutomationRuleDoc",
                 "description": "The configured rule (absent when none is configured)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -15876,11 +15873,11 @@
           "max_resolution": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/BackendResolution",
                 "description": "The probed maximum resolution — present only when `available`."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -16212,11 +16209,11 @@
           "diagnostics": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/Diagnostics",
                 "description": "The utilisation/metrics summary, present iff `metrics` or `diagnostics`\nwas requested."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -16574,11 +16571,11 @@
           "receiver_last_fetch": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ReceiverFetch",
                 "description": "The last fetch of the receiver app (no IP), `null` = never."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -16703,11 +16700,11 @@
           "last_report": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ReceiverReport",
                 "description": "The cast stream's last receiver report (custom receiver only)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -16803,11 +16800,11 @@
           "last_report": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ReceiverReport",
                 "description": "The receiver's last report, if any."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -16829,11 +16826,11 @@
           "receiver": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ReceiverProbe",
                 "description": "The receiver's last capability probe (`POST /cast/<token>/ladder`,\nADR-0114): device claims, shown as received. Owner and Admin only,\nlike the rest of this document."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -16846,11 +16843,11 @@
           "transport": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/Transport",
                 "description": "The rung the receiver plays and how it fares (ADR-0114)."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -17006,10 +17003,10 @@
           "upstreams": {
             "oneOf": [
               {
-                "type": "null"
+                "$ref": "#/components/schemas/CloudflareUpstreams"
               },
               {
-                "$ref": "#/components/schemas/CloudflareUpstreams"
+                "type": "null"
               }
             ]
           }
@@ -17034,11 +17031,11 @@
           "config": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/CloudflareRelayConfig",
                 "description": "Whole-object upstream replacement; omitted preserves remote configuration."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -17210,11 +17207,11 @@
           "device_type": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/CompositorDeviceType",
                 "description": "The device type — present only when an adapter resolved."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -17339,11 +17336,11 @@
           "staged": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ConnectionRequest",
                 "description": "A staged-but-not-yet-active change, if one is pending."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -17646,11 +17643,11 @@
           "weather": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/WeatherLocationView",
                 "description": "Weather data + freshness (`bom_weather` only)."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -17766,11 +17763,11 @@
           "auth": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/DeviceAuthDoc",
                 "description": "Write-only credentials (the export emits the ref string only)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -17802,11 +17799,11 @@
           "reconnect": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ReconnectPolicyDoc",
                 "description": "Supervised-reconnect backoff bounds; absent uses the driver defaults."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19219,11 +19216,11 @@
           "style": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/StyleDoc",
                 "description": "Style options."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19410,11 +19407,11 @@
           "timing": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/JournalTiming",
                 "description": "Derived times."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19488,11 +19485,11 @@
           "clock_source": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/JournalClockSource",
                 "description": "Clock used for the wall-clock fields."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19676,11 +19673,11 @@
           "family": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/KeyerFamilyWire",
                 "description": "Keyer verbs: `dsk` (default) or `usk` (K3). A USK's object id is\n`<me>/<keyer>`; it takes `keyer_cut` (outside a transition) and\n`keyer_set`, and changes on air through `arm` + CUT/AUTO."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19694,11 +19691,11 @@
           "fly": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/KeyerRectDoc",
                 "description": "`keyer_set`: destination rectangle in canvas pixels. Omitted keeps\nthe current fly; JSON `null` clears it (the full canvas)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19758,22 +19755,22 @@
           "mask": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/KeyerRectDoc",
                 "description": "`keyer_set`: mask in fill-source pixels. Omitted keeps the current\nmask; JSON `null` clears it (no mask = the whole fill)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "max_source": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/KeyerSizeDoc",
                 "description": "`keyer_set`: admitted source envelope `{w, h}`."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19787,11 +19784,11 @@
           "on_air": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/KeyerOnAir",
                 "description": "`keyer_set`: the on-air guard for a fill or key change."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19864,11 +19861,11 @@
           "cost": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/KeyerCost",
                 "description": "`keyer_set`: the admission cost."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -19883,11 +19880,11 @@
           "refusal": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/PatchRefusal",
                 "description": "The refusal the command would answer, if any."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -20005,11 +20002,11 @@
           "fly": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/KeyerRectDoc",
                 "description": "Destination rectangle, `null` = full canvas."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -20044,22 +20041,22 @@
           "mask": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/KeyerRectDoc",
                 "description": "Mask in fill-source pixels, `null` = no mask."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "max_source": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/KeyerSizeDoc",
                 "description": "Admitted source envelope, `null` = the canvas size."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -20074,11 +20071,11 @@
           "ramp": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/KeyerRampView",
                 "description": "Present while ramping; clients compute the weight from the tick."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -20387,11 +20384,11 @@
           "status": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/LicenceStatusDoc",
                 "description": "The computed licence status when a lease is installed; `None` otherwise."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -20506,11 +20503,11 @@
           "native": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/NativeLoadAck",
                 "description": "Native facts once adopted."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -20523,11 +20520,11 @@
           "reason": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/LoadFailureCode",
                 "description": "Typed failure reason; present only when `state` is `failed`."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -20621,11 +20618,11 @@
           "resource_kind": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/LogResourceKindDoc",
                 "description": "The resource kind this record is attributed to, if any."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -21469,11 +21466,11 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputAudioDoc",
                     "description": "Per-output audio selection."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21484,11 +21481,11 @@
               "gpu_pin": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DevicePinDoc",
                     "description": "Encode-stage GPU pin."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21508,11 +21505,11 @@
               "metadata": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputMetadataDoc",
                     "description": "Per-output declarative metadata intent (ADR-0088)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21523,11 +21520,11 @@
               "orientation": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputOrientationDoc",
                     "description": "Per-output presentation orientation (ADR-0089)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               }
@@ -21545,11 +21542,11 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputAudioDoc",
                     "description": "Per-output audio selection."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21560,11 +21557,11 @@
               "gpu_pin": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DevicePinDoc",
                     "description": "Encode-stage GPU pin."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21584,22 +21581,22 @@
               "metadata": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputMetadataDoc",
                     "description": "Per-output declarative metadata intent (ADR-0088)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "orientation": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputOrientationDoc",
                     "description": "Per-output presentation orientation (ADR-0089)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21630,11 +21627,11 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputAudioDoc",
                     "description": "Per-output audio selection."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21645,11 +21642,11 @@
               "gpu_pin": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DevicePinDoc",
                     "description": "Encode-stage GPU pin."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21669,22 +21666,22 @@
               "metadata": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputMetadataDoc",
                     "description": "Per-output declarative metadata intent (ADR-0088)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "orientation": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputOrientationDoc",
                     "description": "Per-output presentation orientation (ADR-0089)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21714,22 +21711,22 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputAudioDoc",
                     "description": "Per-output audio selection."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "gpu_pin": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DevicePinDoc",
                     "description": "Frame-source GPU pin."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21749,11 +21746,11 @@
               "metadata": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputMetadataDoc",
                     "description": "Per-output declarative metadata intent (ADR-0088)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21764,11 +21761,11 @@
               "orientation": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputOrientationDoc",
                     "description": "Per-output presentation orientation (ADR-0089)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               }
@@ -21786,11 +21783,11 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputAudioDoc",
                     "description": "Per-output audio selection."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21801,11 +21798,11 @@
               "gpu_pin": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DevicePinDoc",
                     "description": "Encode-stage GPU pin."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21825,22 +21822,22 @@
               "metadata": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputMetadataDoc",
                     "description": "Per-output declarative metadata intent (ADR-0088)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "orientation": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputOrientationDoc",
                     "description": "Per-output presentation orientation (ADR-0089)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21862,11 +21859,11 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputAudioDoc",
                     "description": "Per-output audio selection."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21877,11 +21874,11 @@
               "gpu_pin": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DevicePinDoc",
                     "description": "Encode-stage GPU pin."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21901,22 +21898,22 @@
               "metadata": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputMetadataDoc",
                     "description": "Per-output declarative metadata intent (ADR-0088)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "orientation": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputOrientationDoc",
                     "description": "Per-output presentation orientation (ADR-0089)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21938,11 +21935,11 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputAudioDoc",
                     "description": "Per-output audio selection."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21953,11 +21950,11 @@
               "gpu_pin": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DevicePinDoc",
                     "description": "Encode-stage GPU pin."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -21977,33 +21974,33 @@
               "metadata": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputMetadataDoc",
                     "description": "Per-output declarative metadata intent (ADR-0088)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "orientation": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputOrientationDoc",
                     "description": "Per-output presentation orientation (ADR-0089)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "rist": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/RistOptionsDoc",
                     "description": "Optional typed RIST options (profile, buffer, PSK encryption, …)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -22025,11 +22022,11 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputAudioDoc",
                     "description": "Per-output audio selection."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -22043,11 +22040,11 @@
               "gpu_pin": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DevicePinDoc",
                     "description": "Always absent for AES67 (raw PCM, no encode stage)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -22071,11 +22068,11 @@
               "metadata": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputMetadataDoc",
                     "description": "Per-output declarative metadata intent (ADR-0088)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -22086,11 +22083,11 @@
               "orientation": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputOrientationDoc",
                     "description": "Per-output presentation orientation (ADR-0089)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -22125,11 +22122,11 @@
               "audio": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputAudioDoc",
                     "description": "Per-output audio selection (program audio only; discrete tracks\nare rejected)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -22150,11 +22147,11 @@
               "gpu_pin": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DevicePinDoc",
                     "description": "Encode-stage GPU pin of the consumed rendition."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -22171,11 +22168,11 @@
               "metadata": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/OutputMetadataDoc",
                     "description": "Per-output declarative metadata intent (ADR-0088); a cast stream\ncarries none of it."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               }
@@ -22421,11 +22418,11 @@
           "timed": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/OutputTimedMetadataDoc",
                 "description": "Timed-metadata opt-ins (HLS/TS now-playing/cue side stream)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -22649,11 +22646,11 @@
           "pending": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/PendingRoute",
                 "description": "A take held by the fresh gate (engine readback)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -23336,11 +23333,11 @@
           "cost": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/SlotCost",
                 "description": "The cost of an output video slot (absent for mixer inputs and audio)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -23373,11 +23370,11 @@
           "refusal": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/PatchRefusal",
                 "description": "`null` when the crosspoint can be taken."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -23459,11 +23456,11 @@
           "transition": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/TransitionDoc",
                 "description": "One-shot transition override (the channel preset otherwise)."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -23487,11 +23484,11 @@
           "focus": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/FocusLimits",
                 "description": "WHEP focus caps and occupancy (absent when the provider enforces none)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -24055,22 +24052,22 @@
           "adec": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/Support",
                 "description": "`AudioDecoder.isConfigSupported` for the stream."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "frames": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/FrameCounter",
                 "description": "The presented-frame counter (`null`: none)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -24119,11 +24116,11 @@
           "vdec": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/Support",
                 "description": "`VideoDecoder.isConfigSupported` for the stream."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -24740,11 +24737,11 @@
           "encryption": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/RistEncryptionDoc",
                 "description": "Pre-shared-key `AES` encryption (Main Profile)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -24760,11 +24757,11 @@
           "profile": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/RistProfileDoc",
                 "description": "RIST profile (absent ⇒ `main`)."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -25005,11 +25002,11 @@
           "passthrough": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/PassthroughTotals",
                 "description": "Passthrough (P0) counters (#344 D2b) — whole-system principals only."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -25047,11 +25044,11 @@
           "buses": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/RoutingBuses",
                 "description": "Encoder totals, when the engine reports readback."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -25088,11 +25085,11 @@
           "transition": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/TransitionDoc",
                 "description": "New transition preset (unchanged when absent)."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -25279,11 +25276,11 @@
           "wall": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ScopeCapability",
                 "description": "Whole-system composed wall; available only while its worker is ready."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -25299,11 +25296,11 @@
           "fidelity": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ProgramFidelity",
                 "description": "The program scope's fidelity label (only present for the program scope)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -25619,44 +25616,44 @@
               "activation": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/SourceActivationView",
                     "description": "When the source starts: `always_on` (default; started at boot) or\n`on_demand` (idle until something consumes it)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "auth": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/SourceAuthDoc",
                     "description": "Reference-only credentials."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "captions": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/CaptionSelectorDoc",
                     "description": "Caption/subtitle selector."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "color_override": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/ColorOverrideDoc",
                     "description": "Per-source color override."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -25670,22 +25667,22 @@
               "epg": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/EpgSourceDoc",
                     "description": "Optional per-source EPG (XMLTV) acquisition block (epg-playlist)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "gpu_pin": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/DevicePinDoc",
                     "description": "Operator decode-stage GPU pin."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -25699,33 +25696,33 @@
               "origin": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/SourceOriginDoc",
                     "description": "Catalogue provenance (IPTV-ORG link)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "playlist_metadata": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/PlaylistMetadataDoc",
                     "description": "Optional IPTV playlist presentation metadata (epg-playlist)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
               "wallclock": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/SourceWallClockDoc",
                     "description": "Wall-clock Use/Discard verb."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               }
@@ -25881,11 +25878,11 @@
           "starting_phase": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/SourceStartingPhase",
                 "description": "While `starting`: where it is."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -25945,11 +25942,11 @@
           "label": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/SourceEventLabel",
                 "description": "Optional semantic display label consistent with lifecycle and timer."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -25988,11 +25985,11 @@
           "timer": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/SourceEventTimer",
                 "description": "Server-projected source-media timer; clients must not tick it from receipt time."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -26116,11 +26113,11 @@
           "source_clock": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/SourceClockDto",
                 "description": "The source's latest embedded wall clock, when it carries one."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -26417,11 +26414,11 @@
               "address_family": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/YoutubeAddressFamilyDoc",
                     "description": "Address family of the `yt-dlp` resolve (issue #498). Absent ⇒\n`[system.youtube] address_family`, else `auto`."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -26494,11 +26491,11 @@
               "rist": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/RistOptionsDoc",
                     "description": "Optional typed RIST options (profile, buffer, PSK encryption, …)."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               },
@@ -26649,11 +26646,11 @@
           "clock_source": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/JournalClockSource",
                 "description": "Clock used for the wall-clock fields."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -27534,11 +27531,11 @@
               "transition": {
                 "oneOf": [
                   {
-                    "type": "null"
-                  },
-                  {
                     "$ref": "#/components/schemas/TransitionDescriptorDoc",
                     "description": "The transition `set_transition` selects for the next AUTO (ADR-0112\n§4), required by it and refused on every other action. Tagged on\n`kind`: `{\"kind\":\"cut\"}`; `{\"kind\":\"mix\",\"rate\":N}`;\n`{\"kind\":\"dip\",\"rate\":N,\"color\":\"#rrggbb\",\"switch_point\":{\"num\":1,\"den\":2}}`\n(rate >= 2, switch point strictly inside (0, 1)); `{\"kind\":\"wipe\",\n\"pattern\":\"linear_edge\"|\"vertical\"|\"diagonal\"|\"box\"|\"circle\",\"rate\":N,\n\"reverse\":bool,\"softness\":0..1,\"border_width\":0..1,\"border_color\":\"#rrggbb\",\n\"position_xy\":[0..1,0..1]}`; `{\"kind\":\"stinger\",\"player\":\"<media player>\",\n\"pre_roll\":N,\"clip_duration\":N,\"trigger_point\":N,\"mix_rate\":N}`\n(`trigger_point + mix_rate <= clip_duration`, ADR-0112 §5). `rate` and\nevery stinger count are 1..=1000 frames; AUTO replaces `rate` with its\nown `duration_frames` (a stinger keeps its own timing). Refused with\n`unsupported-transition`: DVE kinds, a dip through a source, `flip_flop`\nand `border_fill_source`; with `unknown-media-player`: a stinger whose\nplayer is not a configured media player; with `invalid-transition`:\nanything that does not parse or is out of range.\n\nParsed from raw JSON so a malformed descriptor is a typed 422; the\ndocumented shape is [`crate::openapi_schemas::TransitionDescriptorDoc`]."
+                  },
+                  {
+                    "type": "null"
                   }
                 ]
               }
@@ -27726,33 +27723,33 @@
           "ndi_attribution": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/NdiAttribution",
                 "description": "The mandatory NDI attribution — present iff `ndi` is compiled."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "network": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/NetworkCapability",
                 "description": "The network front door's capability snapshot (ADR-0107 slice 3):\nsteering mode, receive-buffer report, kernel-drop support, nft floor.\n`None` when `[network]` is not configured this run (the front door\ndid not start). A one-shot startup snapshot — `nft_floor` reflects\nthe startup read only; the live value is `/api/v1/metrics/frontdoor`.\nWhole-system host posture: omitted from the response for a scoped\nprincipal."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "youtube": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/YoutubeCapability",
                 "description": "Whether this build can resolve a `youtube` source (ADR-0015): the\n`youtube` Cargo feature compiled in AND a `yt-dlp` binary found +\nprobed at startup. `None` on a build without the `youtube` feature at\nall (the capability does not exist, as opposed to existing-but-\nunavailable) — mirrors how [`ndi_attribution`](Self::ndi_attribution)\ndistinguishes \"not compiled\" from \"compiled but inert\"."
+              },
+              {
+                "type": "null"
               }
             ]
           }
@@ -28790,22 +28787,22 @@
           "latency_method": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/LatencyMethod",
                 "description": "How the latency is measured (`unavailable`: no figure, by rule)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "latency_ms": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/LatencyStats",
                 "description": "Steady-state latency; `null` when unavailable or not yet measured."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -28851,11 +28848,11 @@
           "artifactRef": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/ArtifactRef",
                 "description": "Exact completed capture identity; mutually exclusive with legacy asset."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -28979,11 +28976,11 @@
           "capture": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/CaptureMode",
                 "description": "`steps` iterates the radar timeline (default for radar; radar only);\n`realtime` records `frames` wall-clock screenshots (default for wind)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -29246,22 +29243,22 @@
           "last_applied": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/WatchStamp",
                 "description": "The most recent successfully applied load, if any."
+              },
+              {
+                "type": "null"
               }
             ]
           },
           "last_rejected": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/WatchStamp",
                 "description": "The most recent rejected (invalid) load, if any."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -29408,11 +29405,11 @@
           "observation_freshness": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/FreshnessDoc",
                 "description": "Observation product freshness (`null` when not configured)."
+              },
+              {
+                "type": "null"
               }
             ]
           },
@@ -29472,11 +29469,11 @@
           "result": {
             "oneOf": [
               {
-                "type": "null"
-              },
-              {
                 "$ref": "#/components/schemas/WindyVerdict",
                 "description": "Verdict of the last login check of the current credential."
+              },
+              {
+                "type": "null"
               }
             ]
           },
