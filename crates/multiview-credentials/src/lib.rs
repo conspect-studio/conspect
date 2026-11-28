@@ -4,7 +4,7 @@
 // `store`/`open` are unix-only (POSIX owner-only permissions; no weaker
 // fallback), so their imports are too.
 #[cfg(unix)]
-use chacha20poly1305::aead::{AeadCore, OsRng};
+use chacha20poly1305::aead::Generate;
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Nonce,
@@ -176,7 +176,7 @@ impl Vault {
         }
         let cipher =
             ChaCha20Poly1305::new_from_slice(self.key.as_ref()).map_err(|_| VaultError::Invalid)?;
-        let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+        let nonce = chacha20poly1305::Nonce::generate();
         let encrypted = cipher
             .encrypt(
                 &nonce,
@@ -225,7 +225,7 @@ impl Vault {
         let plain = Zeroizing::new(
             cipher
                 .decrypt(
-                    Nonce::from_slice(&bytes[..12]),
+                    <&Nonce>::try_from(&bytes[..12]).map_err(|_| VaultError::Unavailable)?,
                     Payload {
                         msg: &bytes[12..],
                         aad: &aad,
