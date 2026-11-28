@@ -182,16 +182,18 @@ export function evaluatePlayback(probe, loadAt, seconds, o = {}) {
 /** Latency criteria from per-sample figures {latency, seekLen}. */
 export function evaluateLive(samples, pick, o = {}) {
   const checks = []; const m = {};
+  const fast = process.env.CAST_SEG_S === '1';   // 1 s segments ([cast] segment_ms = 1000): 10 segments = 10 s window, 3 s delay, latency 2 to 6 s
+  const lo = fast ? 2 : 4; const dlo = fast ? 2 : 6; const dhi = fast ? 6 : 10; const seekMin = fast ? 6 : 12;
   const lat = samples.map((x) => pick(x).latency).filter((x) => typeof x === 'number' && isFinite(x) && x > 0);
   const seek = samples.map((x) => pick(x).seekLen).filter((x) => typeof x === 'number' && isFinite(x));
   m.latency_min_s = lat.length ? r1(Math.min(...lat)) : null; m.latency_max_s = lat.length ? r1(Math.max(...lat)) : null;
   m.latency_drift_s = lat.length ? r1(Math.max(...lat) - Math.min(...lat)) : null;
   m.seek_range_min_s = seek.length ? r1(Math.min(...seek)) : null;
-  checks.push(check('live latency between 4 and 20 s', lat.length > 5 && m.latency_min_s >= 4 && m.latency_max_s <= 20, `${m.latency_min_s}..${m.latency_max_s}`, '4..20 s'));
+  checks.push(check(`live latency between ${lo} and 20 s`, lat.length > 5 && m.latency_min_s >= lo && m.latency_max_s <= 20, `${m.latency_min_s}..${m.latency_max_s}`, `${lo}..20 s`));
   // The design constraint for our own receiver config: 6 to 10 s behind live.
-  if (o.designWindow) checks.push(check('latency within the design window, 6 to 10 s', lat.length > 5 && m.latency_min_s >= 6 && m.latency_max_s <= 10, `${m.latency_min_s}..${m.latency_max_s}`, '6..10 s'));
+  if (o.designWindow) checks.push(check(`latency within the design window, ${dlo} to ${dhi} s`, lat.length > 5 && m.latency_min_s >= dlo && m.latency_max_s <= dhi, `${m.latency_min_s}..${m.latency_max_s}`, `${dlo}..${dhi} s`));
   checks.push(check('latency drift under 1.5 s', lat.length > 5 && m.latency_drift_s < 1.5, m.latency_drift_s, '< 1.5 s'));
-  checks.push(check('seek range length >= 12 s', seek.length > 5 && m.seek_range_min_s >= 12, m.seek_range_min_s, '>= 12 s'));
+  checks.push(check(`seek range length >= ${seekMin} s`, seek.length > 5 && m.seek_range_min_s >= seekMin, m.seek_range_min_s, `>= ${seekMin} s`));
   return { checks, metrics: m };
 }
 

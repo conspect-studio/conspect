@@ -3,6 +3,7 @@
 //! ```toml
 //! [cast]
 //! ladder = ["hls"]
+//! segment_ms = 2000   # 1000 = fast preset (about 3 to 4 s behind live); default 2000
 //! ```
 //!
 //! `ladder` names the rungs the engine may offer a receiver on
@@ -11,6 +12,12 @@
 //! later slice enables, and are refused until then so that a config never
 //! names a rung the build cannot serve. `hls` is the floor of every ladder
 //! and must be listed: a receiver always falls back to it.
+//!
+//! `segment_ms` is the target segment duration of every cast output's HLS
+//! stream. The encoder's GOP is 1 s, so segments are cut on every second
+//! keyframe at 2000 and on every keyframe at 1000; only those two values are
+//! accepted. The window stays 10 segments at either value (a shorter window
+//! is shorter than the receiver's rebuffering goal and makes Shaka loop).
 //!
 //! Absent ⇒ [`CastConfig::default`] (`["hls"]`); a default section does not
 //! serialize.
@@ -23,6 +30,11 @@ use crate::error::ConfigError;
 pub const SERVABLE_RUNGS: &[&str] = &["moq", "webrtc", "hls"];
 /// Rung names reserved for later slices of ADR-0114.
 pub const RESERVED_RUNGS: &[&str] = &["srt"];
+/// The cast segment durations (milliseconds) a config may choose: whole
+/// multiples of the 1 s GOP, so every cut is a keyframe.
+pub const SEGMENT_MS_CHOICES: &[u32] = &[1000, 2000];
+/// The default cast segment duration, milliseconds.
+pub const DEFAULT_SEGMENT_MS: u32 = 2000;
 
 /// See the module docs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +44,14 @@ pub struct CastConfig {
     /// The rungs the ladder may offer, best first. Default `["hls"]`.
     #[serde(default = "default_ladder")]
     pub ladder: Vec<String>,
+    /// Target duration of a cast HLS segment, milliseconds: `1000` or
+    /// `2000` (default). 1000 cuts end-to-end latency by about half.
+    #[serde(default = "default_segment_ms")]
+    pub segment_ms: u32,
+}
+
+const fn default_segment_ms() -> u32 {
+    DEFAULT_SEGMENT_MS
 }
 
 fn default_ladder() -> Vec<String> {
@@ -42,6 +62,7 @@ impl Default for CastConfig {
     fn default() -> Self {
         Self {
             ladder: default_ladder(),
+            segment_ms: DEFAULT_SEGMENT_MS,
         }
     }
 }
@@ -50,7 +71,10 @@ impl CastConfig {
     /// A `[cast]` section with this ladder.
     #[must_use]
     pub fn with_ladder(ladder: Vec<String>) -> Self {
-        Self { ladder }
+        Self {
+            ladder,
+            segment_ms: DEFAULT_SEGMENT_MS,
+        }
     }
 
     /// Whether this is the default section (not serialized).
@@ -69,8 +93,15 @@ impl CastConfig {
     ///
     /// # Errors
     /// [`ConfigError::Validation`] for an empty list, an unknown, reserved
-    /// or repeated rung, or a ladder without `hls`.
+    /// or repeated rung, a ladder without `hls`, or an unsupported
+    /// `segment_ms`.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if !SEGMENT_MS_CHOICES.contains(&self.segment_ms) {
+            return Err(ConfigError::Validation(format!(
+                "cast.segment_ms = {} is not supported; use one of {SEGMENT_MS_CHOICES:?}",
+                self.segment_ms
+            )));
+        }
         if self.ladder.is_empty() {
             return Err(ConfigError::Validation(
                 "cast.ladder is empty: it must list at least \"hls\" (the floor every receiver \
@@ -144,6 +175,25 @@ mod tests {
         let config = parse("ladder = [\"moq\", \"hls\"]");
         config.validate().unwrap();
         assert!(config.enables("moq"));
+    }
+
+    #[test]
+    fn segment_ms_defaults_to_two_seconds_and_accepts_one_or_two() {
+        assert_eq!(CastConfig::default().segment_ms, 2000);
+        assert_eq!(parse("").segment_ms, 2000);
+        let fast = parse("segment_ms = 1000");
+        fast.validate().unwrap();
+        assert_eq!(fast.segment_ms, 1000);
+        assert!(!fast.is_default());
+        parse("segment_ms = 2000").validate().unwrap();
+    }
+
+    #[test]
+    fn unsupported_segment_ms_is_refused() {
+        for ms in [0, 500, 1500, 3000, 10_000] {
+            let error = parse(&format!("segment_ms = {ms}")).validate().unwrap_err();
+            assert!(error.to_string().contains("segment_ms"), "{ms}: {error}");
+        }
     }
 
     #[test]

@@ -1454,3 +1454,41 @@ fn purge_dir_reports_leftovers_and_bounds_its_scan() {
     }
     assert!(!purge_dir(dir.path()));
 }
+
+/// `[cast] segment_ms = 1000` (#cast-hls-short-segments): 1 s segments on
+/// the 1 s GOP, `EXT-X-TARGETDURATION` 2 (twice the nominal, fixed), a
+/// 10-segment window (never shorter than the receiver's goals), and the same
+/// `CODECS` as the 2 s stream.
+#[test]
+fn one_second_segments_have_target_duration_two_and_the_same_codecs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path(), true);
+    cfg.target_segment_ns = 1_000_000_000;
+    let mut feeder = Feeder::new(cfg);
+    // 15 s at 29.97 fps, GOP 30 frames (1.001 s): every keyframe cuts.
+    for chunk in 0..8 {
+        feeder.run(chunk * 60..(chunk + 1) * 60).unwrap();
+        if feeder.packager.published().master {
+            validate(dir.path());
+        }
+    }
+    feeder.run(480..481).unwrap();
+    let report = validate(dir.path());
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(report.target_duration, 2);
+    assert_eq!(report.codecs, "avc1.640028,mp4a.40.2");
+    assert_eq!(report.video_segments, 10, "window stays 10 segments");
+    assert_eq!(report.audio_segments, 10);
+    assert_eq!(report.media_sequence, 6, "16 segments closed, 10 listed");
+    let video = read(dir.path(), "video.m3u8");
+    assert!(video.contains("#EXT-X-TARGETDURATION:2\n"), "{video}");
+    assert_eq!(extinfs(&video), vec!["1.001000"; 10]);
+    let audio = read(dir.path(), "audio.m3u8");
+    assert!(audio.contains("#EXT-X-TARGETDURATION:2\n"), "{audio}");
+    for extinf in extinfs(&audio) {
+        // 1.001 s = 46.9 AAC frames: segments hold 46 or 47 frames.
+        assert!(extinf == "0.981333" || extinf == "1.002667", "{extinf}");
+    }
+    assert!(read(dir.path(), "master.m3u8").contains("CODECS=\"avc1.640028,mp4a.40.2\""));
+    assert!(feeder.packager.is_ready());
+}

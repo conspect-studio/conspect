@@ -2149,6 +2149,8 @@ enum RunnableOutput {
         program_language: Option<String>,
         /// The output's subtitle slots, when it declares any (#418).
         subtitles: Option<CastSubtitles>,
+        /// Target HLS segment duration, nanoseconds (`[cast] segment_ms`).
+        segment_ns: i64,
     },
     /// A WebRTC program output (`webrtc` WHEP-serve / `whip_push`): a **mux-free**
     /// sink that re-stamps each coded [`EncodedPacket`] into an
@@ -3618,6 +3620,14 @@ impl Pipeline {
         #[cfg(not(feature = "display-kms"))]
         let has_display = false;
         let mut outputs = built.packet;
+        // `[cast] segment_ms`: the cast packagers' target segment duration
+        // (build time only; the encode path and the output clock are untouched).
+        let cast_segment_ns = i64::from(config.cast.segment_ms) * 1_000_000;
+        for output in &mut outputs {
+            if let RunnableOutput::Cast { segment_ns, .. } = output {
+                *segment_ns = cast_segment_ns;
+            }
+        }
         let subtitle_outputs = built.subtitles;
         if outputs.is_empty() && !has_display {
             return Err(PipelineError::NoOutput("file/HLS"));
@@ -10520,8 +10530,10 @@ fn run_one_output(
             audio: selection,
             program_language,
             subtitles,
+            segment_ns,
         } => Ok(run_cast_output(
             CastRun {
+                segment_ns,
                 id: &id,
                 gate,
                 dir: &dir,
@@ -10982,6 +10994,7 @@ struct CastRun<'a> {
     selection: &'a multiview_output::AudioSelection,
     program_language: Option<String>,
     subtitles: Option<CastSubtitles>,
+    segment_ns: i64,
 }
 
 /// A cast output's subtitle slots for one run (#418): the renditions the
@@ -11120,6 +11133,7 @@ fn run_cast_output(
         selection,
         program_language,
         subtitles,
+        segment_ns,
     } = run;
     let (width, height) = params.video_dimensions().unwrap_or((0, 0));
     let video = CastVideoConfig {
@@ -11145,6 +11159,7 @@ fn run_cast_output(
         audio_routes,
         subtitles,
         subtitle_feed,
+        segment_ns,
     };
     let report =
         crate::cast_output::run_cast_sink(setup, rx, &|packet| params.is_decoder_ready_rap(packet));
@@ -15307,6 +15322,7 @@ fn build_outputs(
                     audio: multiview_output::AudioSelection::default(),
                     program_language: None,
                     subtitles: cast_subtitles,
+                    segment_ns: crate::cast_output::CAST_TARGET_SEGMENT_NANOS,
                 });
                 subtitles.extend(plan);
             }

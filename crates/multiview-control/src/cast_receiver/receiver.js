@@ -66,6 +66,8 @@
   // the 2 s segment cycle the load falls, plus the time to fetch a new segment). That 3.4 s spread only fits the
   // 6 to 10 s target with a delay of 6.5. The buffer swings between 4.2 and 6.7 s; a delay of 6 held 3.5 to 5.5 s
   // and froze for 0.25 s in a 5 s network hiccup, where 6.5 kept 1.1 to 1.5 s and did not.
+  // Fast preset, for the engine's `[cast] segment_ms = 1000` (video.m3u8 lists ~1.0 s EXTINFs): presentation delay 3 s (3 segments), rebufferingGoal and autoResumeDuration 1.5 s, bufferingGoal 6 s. The
+  // engine keeps a 10-segment window = 10 s seekable, above every goal (6 segments under CAF's 10 s goal loops).
   var PRESENTATION_DELAY_S = 6.5;
   var RETRY = { maxAttempts: 6, baseDelay: 500, backoffFactor: 1.5, fuzzFactor: 0.5, timeout: 8000 };
   var SHAKA_CONFIG = {
@@ -74,6 +76,18 @@
     },
     manifest: { retryParameters: RETRY, defaultPresentationDelay: PRESENTATION_DELAY_S }
   };
+  var FAST_PRESENTATION_DELAY_S = 3;
+  var FAST_AUTO_RESUME_S = 1.5;
+  var FAST_SHAKA_CONFIG = {
+    streaming: {
+      bufferingGoal: 6, rebufferingGoal: 1.5, bufferBehind: 10, stallThreshold: 3, retryParameters: RETRY
+    },
+    manifest: { retryParameters: RETRY, defaultPresentationDelay: FAST_PRESENTATION_DELAY_S }
+  };
+  var FAST_SEGMENT_MAX_S = 1.5;               // every listed EXTINF at most this long = the engine's 1 s segments (2 s: 2.0+)
+  var PRESET_TIMEOUT_MS = 1500;               // the one extra GET of video.m3u8 before LOAD proceeds; failure = default preset
+  var fast = false;                           // the current stream uses the 1 s preset
+  var presentationDelay = PRESENTATION_DELAY_S;
 
   var SENTENCE = {
     foreign: 'This receiver only plays Conspect cast streams',
@@ -210,7 +224,7 @@
       return st.liveLatency;
     }
     var behind = hadPlaying ? behindLive() : null;      // before the first frame the playhead is not placed yet
-    return behind === null ? null : behind + PRESENTATION_DELAY_S;
+    return behind === null ? null : behind + presentationDelay;
   }
 
   function buildStats() {
@@ -436,20 +450,43 @@
    */
   function playbackInfo(loadRequest, playbackConfig) {
     var want = current && current.choice ? current.choice.audio : null;
-    if (!want || !playbackConfig) { return playbackConfig; }
+    if ((!want && !fast) || !playbackConfig) { return playbackConfig; }
     try {
       var copy = new cast.framework.PlaybackConfig();
       for (var k in playbackConfig) {
         if (Object.prototype.hasOwnProperty.call(playbackConfig, k)) { copy[k] = playbackConfig[k]; }
       }
       var shakaConfig = {};
-      var base = playbackConfig.shakaConfig || {};
+      var base = fast ? FAST_SHAKA_CONFIG : (playbackConfig.shakaConfig || {});
       for (var s in base) { if (Object.prototype.hasOwnProperty.call(base, s)) { shakaConfig[s] = base[s]; } }
-      if (want.language) { shakaConfig.preferredAudioLanguage = want.language; }
-      if (want.name) { shakaConfig.preferredAudioLabel = want.name; }
+      if (fast) { copy.autoResumeDuration = FAST_AUTO_RESUME_S; }
+      if (want && want.language) { shakaConfig.preferredAudioLanguage = want.language; }
+      if (want && want.name) { shakaConfig.preferredAudioLabel = want.name; }
       copy.shakaConfig = shakaConfig;
       return copy;
     } catch (e) { info('playback config not adapted:', e && e.message); return playbackConfig; }
+  }
+
+  /**
+   * One GET of <base>video.m3u8: every EXTINF <= 1.5 s means the engine's 1 s segments (fast preset).
+   * cb(true|false) exactly once; any failure = the default 2 s preset.
+   */
+  function detectPreset(base, cb) {
+    var done = false;
+    var finish = function (isFast) { if (!done) { done = true; cb(isFast); } };
+    try {
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', base + 'video.m3u8', true);
+      xhr.timeout = PRESET_TIMEOUT_MS;
+      xhr.onload = function () {
+        var re = /#EXTINF:([0-9.]+)/g; var m; var n = 0; var max = 0;
+        while (xhr.status === 200 && (m = re.exec(xhr.responseText || '')) !== null) { n += 1; max = Math.max(max, parseFloat(m[1])); }
+        finish(n >= 2 && max <= FAST_SEGMENT_MAX_S);
+      };
+      xhr.onerror = function () { finish(false); };
+      xhr.ontimeout = xhr.onerror;
+      xhr.send();
+    } catch (e) { finish(false); }
   }
 
   function buildReport() {
@@ -873,12 +910,12 @@
     //     With a 20 s playlist window Shaka itself moves the playhead before this can happen (measured).
     // (2) A stall leaves the player that much later for good (measured: 7.5 s -> 16 s after one 12 s stall). The
     //     extra buffer is kept while the network is unsteady and given back after 2 minutes of clean playback.
-    var far = lat > LATENCY_SEEK_S && behind > LATENCY_SEEK_S - PRESENTATION_DELAY_S - 4;
+    var far = lat > LATENCY_SEEK_S && behind > LATENCY_SEEK_S - presentationDelay - 4;
     var late = behind > CATCH_UP_BEHIND_S && now() - playingSince > CATCH_UP_AFTER_PLAYING_MS;
     if (far || late) {
       var range = playerManager.getLiveSeekableRange();
       liveSeekAt = now();
-      // The range end is already PRESENTATION_DELAY_S behind the newest segment; stay 1 s inside it.
+      // The range end is already presentationDelay behind the newest segment; stay 1 s inside it.
       var target = Math.max(range.start || 0, range.end - 1);
       info('latency', lat, 's,', num(behind, 1), 's behind the live position: seeking to the live edge at', num(target, 1));
       playerManager.seek(target);
@@ -1004,7 +1041,15 @@
     }
     if (custom.debug === true) { loadDebugOverlay(); }
     setState('loading', 'load accepted');
-    return request;
+    // CAF waits for the promise: the preset (Shaka goals for 1 s or 2 s segments) is chosen before the player loads.
+    return new Promise(function (resolve) {
+      detectPreset(parsed.base, function (isFast) {
+        fast = isFast;
+        presentationDelay = isFast ? FAST_PRESENTATION_DELAY_S : PRESENTATION_DELAY_S;
+        info('segment preset:', isFast ? '1 s (fast)' : '2 s (default)');
+        resolve(request);
+      });
+    });
   }
 
   // ---------------------------------------------------------------- start

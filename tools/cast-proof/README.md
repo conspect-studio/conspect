@@ -139,3 +139,10 @@ The 4-core misses are at most about 1 s outside a criterion, with the stream its
 under 2.1 s); the criteria were not widened. Cast pipeline tests on 4 cores
 (`taskset -c 8-11 cargo test -p multiview-cli --features gpl-codecs --lib -- cast_output binding_delivery`): 38
 passed, 3 of 3, 61 s each.
+
+## 1 s segments (`[cast] segment_ms = 1000`)
+
+`SEG=1 CAST_SEG_S=1 ./run-all.sh --skip-faults --skip-prod --skip-tracks` runs the reference stream with 1 s segments and
+the 1 s latency windows. Only test 2 (our receiver) is meaningful: tests 1 and 3 play with CAF's default Shaka config
+(rebufferingGoal 10 s against a 10 s window) and are expected to fail or stall; that is why the receiver tunes goals.
+Measured (player figure): 2 s segments 7.9 s behind live, 1 s segments 3.8 s; time to playing 193 ms vs 166 ms.

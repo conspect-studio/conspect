@@ -19,6 +19,7 @@ use multiview_output::hls::cast_check::{check_cast_dir, CastCheckReport};
 use multiview_output::SharedEpoch;
 
 use super::runner::{CastAudioRoutes, CastInput, CastInputKind, CastRunner, CastSetup};
+use super::CAST_TARGET_SEGMENT_NANOS;
 use super::{
     claim_cast_dir, inspect_cast_dir, prepare_cast_dir, unix_nanos, CastDirState, CastGate,
     CastGateError, CAST_DIR_MARKER,
@@ -100,6 +101,7 @@ fn setup(dir: &Path, gate: &Arc<CastGate>, epoch: SharedEpoch, audio: bool) -> C
         },
         subtitles: Vec::new(),
         subtitle_feed: None,
+        segment_ns: CAST_TARGET_SEGMENT_NANOS,
     }
 }
 
