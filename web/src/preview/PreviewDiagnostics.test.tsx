@@ -11,7 +11,7 @@ describe('diagnostic clipboard', () => {
     vi.stubGlobal('navigator', success === undefined ? {} : { clipboard: { writeText } });
     renderWithProviders(<PreviewDiagnostics diagnostics={{ stage: 'ice-timeout', httpStatus: 201, elapsedMs: 15000, signalingMs: 20, connectedMs: null, ice: 'checking', peer: 'connecting', media: safeStats() }} />);
     fireEvent.click(screen.getByRole('button', { name: 'Copy diagnostics' }));
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(success ? 'Diagnostics copied.' : 'Could not copy diagnostics.'));
+    await waitFor(() => { expect(screen.getByRole('status')).toHaveTextContent(success ? 'Diagnostics copied.' : 'Could not copy diagnostics.'); });
     if (success !== undefined) {
       expect(writeText).toHaveBeenCalledOnce();
       expect(String(writeText.mock.calls[0]?.[0])).not.toMatch(/secret|token|SDP|https:/);

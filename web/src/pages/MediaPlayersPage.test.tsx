@@ -456,7 +456,7 @@ describe('MediaPlayersPage unresolved registry and principal partition', () => {
     getOperationTracker(client).onEnvelope(playerEvent('op-load', 'vt-1', { kind: 'playing' }));
     expect(screen.getByRole('button', { name: 'Play player: vt-1' })).toBeDisabled();
     getOperationTracker(client).onEnvelope(playerEvent('op-play', 'vt-1', { kind: 'playing' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Play player: vt-1' })).toBeEnabled());
+    await waitFor(() => { expect(screen.getByRole('button', { name: 'Play player: vt-1' })).toBeEnabled(); });
     expect(screen.queryByText(/Earlier unresolved commands/)).toBeNull();
   });
 
@@ -521,7 +521,7 @@ describe('MediaPlayersPage unresolved registry and principal partition', () => {
     await screen.findByText(/Play VT 1 accepted/);
     expect(consoleOf('vt-1')).toHaveTextContent('op-actor-a');
     act(() => { setStoredToken('actor-b'); });
-    await waitFor(() => expect(consoleOf('vt-1')).not.toHaveTextContent('op-actor-a'));
+    await waitFor(() => { expect(consoleOf('vt-1')).not.toHaveTextContent('op-actor-a'); });
     expect(readMediaPlayerOperations(client)).toEqual({});
     expect(JSON.stringify(client.getQueryCache().getAll().map((query) => query.state.data))).not.toContain('op-actor-a');
     expect(errors.mock.calls.flat().join(' ')).not.toMatch(/Cannot update a component.*while rendering/);
