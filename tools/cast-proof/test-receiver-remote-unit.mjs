@@ -31,6 +31,8 @@ if (pure && cat && clean && lang) {
     select: [['Enter', 13], ['', 23], [' ', 32]], close: [['Escape', 27], ['', 4], ['GoBack', 0], ['', 461], ['', 10009], ['Info', 457], ['ContextMenu', 93]] };
   for (const [want, list] of Object.entries(open)) for (const [key, code] of list) check(`open: key=${key || '-'} code=${code} -> ${want}`, k(key, code, true) === want, k(key, code, true));
   check('open: an unrelated key is ignored', k('x', 88, true) === null, k('x', 88, true));
+  check('a named key never matches a legacy keyCode (r with 82)', k('r', 82, false) === null && k('r', 82, true) === null, 'ok');
+  check('Unidentified falls back to keyCode', k('Unidentified', 82, false) === 'open', 'ok');
   check('null event is ignored', api.classifyKey(null, false) === null && api.classifyKey(undefined, true) === null, 'ok');
 
   const S = api.STRINGS.en;

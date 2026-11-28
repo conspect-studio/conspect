@@ -1074,6 +1074,7 @@
   function classifyKey(e, isOpen) {
     var k = e && typeof e.key === 'string' ? e.key : '';
     var c = e && typeof e.keyCode === 'number' ? e.keyCode : 0;
+    if (k && k !== 'Unidentified') { c = 0; }     // a named key never also matches a legacy keyCode (82 is "r")
     var dir = null;
     if (k === 'ArrowUp' || c === 38 || c === 19) { dir = 'up'; }
     else if (k === 'ArrowDown' || c === 40 || c === 20) { dir = 'down'; }
@@ -1214,7 +1215,7 @@
 
   /** Rebuild the rows only when the track set or the selection changed; the status text is refreshed on its own. */
   function remoteRender(force) {
-    if (!remoteEl) { return; }
+    if (!remoteEl || !document.getElementById('remote-status') || !document.getElementById('remote-audio') || !document.getElementById('remote-text')) { return; }
     var S = remoteStrings;
     var rows = buildRows(loadedTracks(), S);
     var sig = JSON.stringify(rows);
@@ -1345,6 +1346,7 @@
   }
 
   function onRemoteKey(e) {
+    if (e && e.repeat) { if (remoteOpen) { e.preventDefault(); e.stopPropagation(); } return; }   // a held key never opens, then selects
     var action = classifyKey(e, remoteOpen);
     if (!action) { return; }
     if (action === 'open') {
