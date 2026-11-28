@@ -436,8 +436,6 @@ pub(crate) struct Limiters {
     per_ip: Option<RateLimiter>,
     /// The per-API-key rate limiter, applied post-auth.
     per_api_key: Option<RateLimiter>,
-    /// The monotonic origin the middleware measures `now_ns` against.
-    origin: Instant,
     /// The time source in nanoseconds. Real monotonic time in production; a test
     /// may pin it so the rate-limit assertions do not depend on wall-clock load.
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -479,7 +477,6 @@ impl Limiters {
                     refill_per_sec: cfg.per_api_key.refill_per_sec,
                 },
             )),
-            origin: Instant::now(),
             clock: real_clock(Instant::now()),
             enabled: true,
         }
@@ -493,7 +490,6 @@ impl Limiters {
             concurrency: None,
             per_ip: None,
             per_api_key: None,
-            origin: Instant::now(),
             clock: real_clock(Instant::now()),
             enabled: false,
         }
