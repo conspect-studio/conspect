@@ -630,6 +630,17 @@ fn actual_browser_capture_through_service_is_pinnable() {
 // ---- durable journal ----
 
 use sha2::{Digest, Sha256};
+
+/// Lowercase hex of a digest. sha2 0.11 output no longer implements `LowerHex`.
+fn hex_of(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 struct Durable {
@@ -882,7 +893,7 @@ fn durable_unfinished_jobs_are_not_silently_successful_at_boot() {
     doc["job_high"] = (hw + 2).into();
     doc["good"] = serde_json::json!([]);
     let body = serde_json::to_vec(&doc).unwrap();
-    let mut out = format!("{:x}\n", Sha256::digest(&body)).into_bytes();
+    let mut out = format!("{}\n", hex_of(&Sha256::digest(&body))).into_bytes();
     out.extend(body);
     put_private(&d.journal(), &out);
     let service = d.start().unwrap();
@@ -981,7 +992,7 @@ fn forge(d: &Durable, edit: impl FnOnce(&mut serde_json::Value)) {
         serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
     edit(&mut doc);
     let body = serde_json::to_vec(&doc).unwrap();
-    let mut out = format!("{:x}\n", Sha256::digest(&body)).into_bytes();
+    let mut out = format!("{}\n", hex_of(&Sha256::digest(&body))).into_bytes();
     out.extend(body);
     put_private(&d.journal(), &out);
 }

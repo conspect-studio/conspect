@@ -9,9 +9,15 @@ use rustix::fs::{self, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Lowercase hex of a digest. sha2 0.11 output no longer implements LowerHex.
+/// Lowercase hex of a digest. sha2 0.11 output no longer implements `LowerHex`.
 pub(crate) fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 use std::{
     collections::BTreeMap,
