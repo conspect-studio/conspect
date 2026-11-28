@@ -60,7 +60,7 @@ be told to produce (held segments, corrupt segments, an unreachable server, gene
 
 ## Tracks (#418): `test-receiver-tracks.mjs`
 
-Run by `run-all.sh` (skip with `--skip-tracks`) or alone: `node test-receiver-tracks.mjs [--cases a,b,c,d,e,f]
+Run by `run-all.sh` (skip with `--skip-tracks`) or alone: `node test-receiver-tracks.mjs [--cases a,b,c,d,e,f,g]
 [--offset 100000]`. Its stream comes from `gen-tracks-stream.mjs`: ffmpeg writes video + two AAC renditions
 ("Program"/en 440 Hz, "Commentary"/de 880 Hz) as CMAF fMP4 with the media timeline (`tfdt`) starting at `--offset`
 seconds (default 100000 s, past the 33-bit MPEG-TS wrap at 95443.7 s, like an engine that has run for a day); the
@@ -139,3 +139,7 @@ The 4-core misses are at most about 1 s outside a criterion, with the stream its
 under 2.1 s); the criteria were not widened. Cast pipeline tests on 4 cores
 (`taskset -c 8-11 cargo test -p multiview-cli --features gpl-codecs --lib -- cast_output binding_delivery`): 38
 passed, 3 of 3, 61 s each.
+
+Case g is the on-TV remote panel: synthetic key events (DOM keys and Android TV keyCodes) open it, pick audio and
+subtitles through CAF, and close it; `test-receiver-remote-unit.mjs` (no browser) covers the pure logic (keys, rows, focus,
+status line, catalogs).

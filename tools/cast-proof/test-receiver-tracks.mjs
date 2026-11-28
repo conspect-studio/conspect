@@ -10,6 +10,9 @@
 //  d  after an EDIT_TRACKS_INFO choice a forced self-reload (the receiver's own retry path) keeps the choice
 //  e  LOAD with activeTrackIds (ids from a previous MEDIA_STATUS, with media.tracks as a sender sends them) is
 //     honoured; a sender text track URL is never fetched; unknown ids in EDIT_TRACKS_INFO are ignored
+//  g  on-TV remote panel (P1): synthetic key events (DOM keys and Android TV keyCodes) open the panel, it lists the
+//     manifest's audio + subtitles (with Off), selecting applies through CAF and reaches the report, Back closes it,
+//     it auto-hides, and no key opens it before a load
 //  f  customData.textLanguage 'en' starts with subtitles on; textLanguage null keeps them off
 // --offset: the media timeline (tfdt) starts there; the default 100000 s is past the 33-bit MPEG-TS wrap at
 // 95443.7 s, as an engine that has run for a day (cue timing then proves the X-TIMESTAMP-MAP mapping).
@@ -19,7 +22,7 @@ import { startServer } from './server.mjs';
 import { startFakePlatform, NS_CONSPECT, NS_MEDIA } from './fake-cast-platform.mjs';
 import { parseArgs, openReceiver, waitForSegments, senderMedia, check, finish, save, sleep, waitUntil, outDir, here } from './lib.mjs';
 
-const args = parseArgs(process.argv.slice(2), { cases: 'a,b,c,d,e,f', offset: 100000, size: '1280x720' });
+const args = parseArgs(process.argv.slice(2), { cases: 'a,b,c,d,e,f,g', offset: 100000, size: '1280x720' });
 const wanted = String(args.cases).split(',');
 const TOKEN = 'tracksAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const streamDir = path.join(outDir, 'streams', 'tracks');
@@ -252,7 +255,75 @@ async function caseF() {
   return { name: 'f-load-text-language', checks: parts, metrics: {} };
 }
 
-const CASES = { a: caseA, b: caseB, c: caseC, d: caseD, e: caseE, f: caseF };
+/** A synthetic key event as Android TV / Google TV remotes deliver it: keyCode only, key often empty. */
+const press = (ctx, key, keyCode) => ctx.page.evaluate((k, c) => {
+  const e = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true });
+  Object.defineProperty(e, 'keyCode', { get: () => c });
+  (document.activeElement || document.body).dispatchEvent(e);
+  return e.defaultPrevented;
+}, key, keyCode);
+const panel = (ctx) => ctx.page.evaluate(() => {
+  const el = document.getElementById('remote'); const cs = getComputedStyle(el);
+  const rows = (id) => [...document.querySelectorAll('#' + id + ' .remote-row')].map((r) => ({ text: r.querySelector('.remote-label').textContent, checked: r.getAttribute('aria-checked') === 'true', focus: r.classList.contains('is-focus') }));
+  return { visible: !el.hidden && cs.display !== 'none', audio: rows('remote-audio'), text: rows('remote-text'), status: document.getElementById('remote-status').textContent,
+    focusIsRow: document.activeElement && document.activeElement.classList.contains('remote-row') };
+});
+
+async function caseG() {
+  const checks = []; const m = {};
+  // no load yet: a key does nothing
+  const early = await openReceiver(server.secureOrigin + '/cast/receiver/', startFakePlatform);
+  try {
+    await press(early, 'Enter', 13);
+    checks.push(check('no key opens the panel before a load', !(await panel(early)).visible, 'hidden', 'hidden'));
+  } finally { await early.close(); }
+  const ctx = await loaded();
+  try {
+    await sleep(2500);
+    checks.push(check('panel closed while playing', !(await panel(ctx)).visible, 'hidden', 'hidden'));
+    await press(ctx, '', 20);
+    checks.push(check('a bare D-pad nudge does not open the panel', !(await panel(ctx)).visible, 'hidden', 'hidden'));
+    const prevented = await press(ctx, '', 23);          // DPAD_CENTER
+    let p = await panel(ctx);
+    checks.push(check('DPAD_CENTER (keyCode 23) opens the panel and is consumed', p.visible && prevented, `visible ${p.visible}, prevented ${prevented}`, 'visible, prevented'));
+    checks.push(check('lists Program, Commentary; Off, Captions', p.audio.map((r) => r.text).join() === 'Program,Commentary' && p.text.map((r) => r.text).join() === 'Off,Captions', JSON.stringify([p.audio, p.text].map((l) => l.map((r) => r.text))), 'Program,Commentary / Off,Captions'));
+    checks.push(check('Program and Off are the selected rows (aria-checked); focus is on a real element', p.audio[0].checked && p.text[0].checked && p.focusIsRow, JSON.stringify([p.audio.map((r) => r.checked), p.text.map((r) => r.checked)]), 'program, off'));
+    checks.push(check('shows a status line (state, latency, size)', /Playing/.test(p.status) && /behind live/.test(p.status), p.status, 'Playing, behind live'));
+    m.status = p.status;
+    await press(ctx, '', 20);                              // DPAD_DOWN -> Commentary
+    p = await panel(ctx);
+    checks.push(check('DPAD_DOWN moves the focus to Commentary', p.audio[1].focus && !p.audio[0].focus, JSON.stringify(p.audio), 'row 2 focused'));
+    const t0 = Date.now();
+    await press(ctx, 'Enter', 13);
+    let de = null; try { de = await waitUntil(async () => ((await state(ctx)).variantLanguage === 'de' ? true : null), 8000, 'de'); } catch { /* reported */ }
+    checks.push(check('OK on Commentary: the Shaka variant becomes de through CAF', !!de, de ? `${Date.now() - t0} ms` : 'not de', 'de within 8 s'));
+    let rep = null; try { rep = await waitUntil(async () => reportsSince(ctx, t0).find((r) => r.tracks && r.tracks.audio.some((t) => t.name === 'Commentary' && t.active)), 8000, 'report'); } catch { /* reported */ }
+    checks.push(check('the report path tells the senders (Commentary active)', !!rep, rep ? 'reported' : 'no report', 'reported'));
+    await press(ctx, 'ArrowRight', 39);                    // to subtitles, row 0 (Off)
+    await press(ctx, 'ArrowDown', 40);                     // Captions
+    await press(ctx, 'Enter', 13);
+    let on = null; try { on = await waitUntil(async () => { const s = await state(ctx); return s.textVisible ? s : null; }, 8000, 'captions'); } catch { /* reported */ }
+    checks.push(check('OK on Captions turns the subtitles on', !!on, on ? 'visible' : 'off', 'visible'));
+    await sleep(1200);
+    p = await panel(ctx);
+    checks.push(check('the panel re-reads CAF: Commentary and Captions selected', p.audio[1].checked && p.text[1].checked && !p.text[0].checked, JSON.stringify([p.audio.map((r) => r.checked), p.text.map((r) => r.checked)]), 'Commentary, Captions'));
+    await press(ctx, 'ArrowUp', 38); await press(ctx, 'Enter', 13);   // Off
+    let off = null; try { off = await waitUntil(async () => ((await state(ctx)).textVisible ? null : true), 8000, 'off'); } catch { /* reported */ }
+    checks.push(check('OK on Off turns the subtitles off', !!off, off ? 'off' : 'still on', 'off'));
+    await press(ctx, '', 4);                               // Android Back
+    checks.push(check('Back (keyCode 4) closes the panel', !(await panel(ctx)).visible, 'hidden', 'hidden'));
+    await press(ctx, '', 82);                              // MENU
+    checks.push(check('MENU (keyCode 82) opens it again', (await panel(ctx)).visible, 'visible', 'visible'));
+    await press(ctx, 'Escape', 27);
+    await press(ctx, 'ContextMenu', 93);
+    await sleep(15600);
+    checks.push(check('the panel auto-hides after 15 s without a key', !(await panel(ctx)).visible, 'hidden', 'hidden'));
+    checks.push(check('zero CSP violations', (await ctx.log.csp()).length === 0, (await ctx.log.csp()).length, '0'));
+    return { name: 'g-remote-panel', checks, metrics: m };
+  } finally { await ctx.close(); }
+}
+
+const CASES = { g: caseG, a: caseA, b: caseB, c: caseC, d: caseD, e: caseE, f: caseF };
 let failures = 1;
 try {
   execFileSync(path.join(here, 'make-cert.sh'), [path.join(outDir, 'tls')]);
