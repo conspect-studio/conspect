@@ -1452,7 +1452,7 @@ where
                 // BEFORE the costly TLS handshake. `None` admission ⇒ no cap configured.
                 let guard = if let Some(admission) = admission.as_ref() {
                     let Some(guard) = admission.try_admit(peer_addr.ip()) else {
-                        tracing::debug!(
+                        tracing::info!(
                             peer = %peer_addr,
                             "control-plane TLS connection refused at accept (population cap)"
                         );
