@@ -77,3 +77,7 @@ demo-output/
 # graphify knowledge-graph build scratch — gitignored, never committable
 # (estate remediation 2026-08-17; clone-portable unlike .git/info/exclude).
 graphify-out/
+
+# Crash core dumps (#606): never track process core files.
+core
+core.*
