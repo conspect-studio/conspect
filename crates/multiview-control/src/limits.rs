@@ -438,8 +438,16 @@ pub(crate) struct Limiters {
     per_api_key: Option<RateLimiter>,
     /// The monotonic origin the middleware measures `now_ns` against.
     origin: Instant,
+    /// The time source in nanoseconds. Real monotonic time in production; a test
+    /// may pin it so the rate-limit assertions do not depend on wall-clock load.
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// Whether any limit is enforced.
     enabled: bool,
+}
+
+/// The production time source: nanoseconds since `origin`, read from the monotonic clock.
+fn real_clock(origin: Instant) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+    Arc::new(move || u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX))
 }
 
 impl Limiters {
@@ -472,6 +480,7 @@ impl Limiters {
                 },
             )),
             origin: Instant::now(),
+            clock: real_clock(Instant::now()),
             enabled: true,
         }
     }
@@ -485,8 +494,16 @@ impl Limiters {
             per_ip: None,
             per_api_key: None,
             origin: Instant::now(),
+            clock: real_clock(Instant::now()),
             enabled: false,
         }
+    }
+
+    /// Replace the time source (test seam). Production never calls this.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
     }
 
     /// Whether any limit is enforced — drives whether [`crate::router`] installs
@@ -497,7 +514,7 @@ impl Limiters {
 
     /// The current monotonic time in nanoseconds since construction (saturating).
     fn now_ns(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        (self.clock)()
     }
 }
 
@@ -1035,7 +1052,9 @@ mod middleware_tests {
 
     #[tokio::test]
     async fn per_ip_limit_is_independent_across_ips() {
-        let limiters = Arc::new(Limiters::from_config(&cfg(256, 1, 1)));
+        // Pin the clock: no refill can land between the drain and the IP B request,
+        // so the assertions are deterministic under any CI load.
+        let limiters = Arc::new(Limiters::from_config(&cfg(256, 1, 1)).with_clock(|| 0));
         let app = Router::new().route("/x", get(|| async { "ok" })).layer(
             axum::middleware::from_fn_with_state(limiters, per_ip_rate_limit),
         );
