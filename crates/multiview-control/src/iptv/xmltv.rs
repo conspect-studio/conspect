@@ -164,17 +164,15 @@ pub fn parse_xmltv_time(value: &str) -> Option<i64> {
 /// Copy `start` with attribute `key` replaced by `value` (others kept raw).
 fn rewrite_start(
     start: &BytesStart<'_>,
-    key: &[u8],
+    key: &str,
     value: &str,
 ) -> Result<BytesStart<'static>, FilterError> {
-    let name = std::str::from_utf8(start.name().as_ref())
-        .map_err(malformed)?
-        .to_owned();
+    let name = start.name().as_ref().to_owned();
     let mut out = BytesStart::new(name);
     for attr in start.attributes() {
         let attr = attr.map_err(malformed)?;
         if attr.key.as_ref() == key {
-            out.push_attribute((std::str::from_utf8(key).map_err(malformed)?, value));
+            out.push_attribute((key, value));
         } else {
             out.push_attribute(attr);
         }
@@ -182,7 +180,7 @@ fn rewrite_start(
     Ok(out)
 }
 
-fn attr_value(start: &BytesStart<'_>, key: &[u8]) -> Result<Option<String>, FilterError> {
+fn attr_value(start: &BytesStart<'_>, key: &str) -> Result<Option<String>, FilterError> {
     for attr in start.attributes() {
         let attr = attr.map_err(malformed)?;
         if attr.key.as_ref() == key {
@@ -196,9 +194,9 @@ fn attr_value(start: &BytesStart<'_>, key: &[u8]) -> Result<Option<String>, Filt
 }
 
 /// Whether a reference event names a predefined entity or a character ref.
-fn allowed_ref(name: &[u8]) -> bool {
-    matches!(name, b"amp" | b"lt" | b"gt" | b"apos" | b"quot")
-        || (name.first() == Some(&b'#') && name.len() > 1)
+fn allowed_ref(name: &str) -> bool {
+    matches!(name, "amp" | "lt" | "gt" | "apos" | "quot")
+        || (name.starts_with('#') && name.len() > 1)
 }
 
 /// Stream-filter an XMLTV document.
@@ -298,7 +296,7 @@ pub fn filter_xmltv<R: BufRead, S: std::hash::BuildHasher>(
                 let empty = matches!(event, Event::Empty(_));
                 let level = if empty { depth + 1 } else { depth };
                 if level == 1 {
-                    if start.name().as_ref() != b"tv" || seen_root {
+                    if start.name().as_ref() != "tv" || seen_root {
                         return Err(FilterError::Malformed("root element is not <tv>".into()));
                     }
                     seen_root = true;
@@ -328,7 +326,7 @@ pub fn filter_xmltv<R: BufRead, S: std::hash::BuildHasher>(
                 depth = depth.saturating_sub(1);
             }
             Event::Text(text) => {
-                if depth == 0 && !text.iter().all(u8::is_ascii_whitespace) {
+                if depth == 0 && !text.as_bytes().iter().all(u8::is_ascii_whitespace) {
                     return Err(malformed("text outside the <tv> root"));
                 }
             }
@@ -360,9 +358,9 @@ fn select<S: std::hash::BuildHasher>(
     window: Window,
     emitted: &HashSet<String>,
 ) -> Result<Option<Capture>, FilterError> {
-    let (is_channel, key): (bool, &[u8]) = match start.name().as_ref() {
-        b"channel" => (true, b"id"),
-        b"programme" => (false, b"channel"),
+    let (is_channel, key): (bool, &str) = match start.name().as_ref() {
+        "channel" => (true, "id"),
+        "programme" => (false, "channel"),
         _ => return Ok(None),
     };
     let Some(provider) = attr_value(start, key)? else {
@@ -372,10 +370,10 @@ fn select<S: std::hash::BuildHasher>(
         return Ok(None);
     };
     if !is_channel {
-        let begin = attr_value(start, b"start")?
+        let begin = attr_value(start, "start")?
             .as_deref()
             .and_then(parse_xmltv_time);
-        let end = attr_value(start, b"stop")?
+        let end = attr_value(start, "stop")?
             .as_deref()
             .and_then(parse_xmltv_time);
         let Some(begin) = begin else { return Ok(None) };
@@ -424,9 +422,7 @@ fn emit(
         match body {
             None => writer.write_event(Event::Empty(start)).map_err(malformed)?,
             Some(body) => {
-                let end_name = std::str::from_utf8(start.name().as_ref())
-                    .map_err(malformed)?
-                    .to_owned();
+                let end_name = start.name().as_ref().to_owned();
                 writer.write_event(Event::Start(start)).map_err(malformed)?;
                 writer.get_mut().extend_from_slice(body);
                 writer

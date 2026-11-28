@@ -274,13 +274,13 @@ fn tree(bytes: &[u8], l: Limits) -> Result<Node, ParseError> {
                 if stack.len() + 1 > l.max_depth {
                     return Err(ParseError::LimitExceeded("depth"));
                 }
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_owned();
                 let mut attrs = BTreeMap::new();
                 for a in e.attributes() {
                     let a = a.map_err(|e| ParseError::Xml(e.to_string()))?;
                     attrs.insert(
-                        String::from_utf8_lossy(a.key.as_ref()).into_owned(),
-                        a.decoded_and_normalized_value(XmlVersion::Implicit1_0, r.decoder())
+                        a.key.as_ref().to_owned(),
+                        a.normalized_value(XmlVersion::Implicit1_0)
                             .map_err(|e| ParseError::Xml(e.to_string()))?
                             .into_owned(),
                     );
@@ -297,13 +297,13 @@ fn tree(bytes: &[u8], l: Limits) -> Result<Node, ParseError> {
                 if count > l.max_nodes {
                     return Err(ParseError::LimitExceeded("nodes"));
                 }
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_owned();
                 let mut attrs = BTreeMap::new();
                 for a in e.attributes() {
                     let a = a.map_err(|e| ParseError::Xml(e.to_string()))?;
                     attrs.insert(
-                        String::from_utf8_lossy(a.key.as_ref()).into_owned(),
-                        a.decoded_and_normalized_value(XmlVersion::Implicit1_0, r.decoder())
+                        a.key.as_ref().to_owned(),
+                        a.normalized_value(XmlVersion::Implicit1_0)
                             .map_err(|e| ParseError::Xml(e.to_string()))?
                             .into_owned(),
                     );
@@ -322,7 +322,7 @@ fn tree(bytes: &[u8], l: Limits) -> Result<Node, ParseError> {
             }
             Event::Text(t) => {
                 if let Some(n) = stack.last_mut() {
-                    let s = t.decode().map_err(|e| ParseError::Xml(e.to_string()))?;
+                    let s = t.xml_content(XmlVersion::Implicit1_0);
                     if s.len() > l.max_text_bytes.saturating_sub(n.text.len()) {
                         return Err(ParseError::LimitExceeded("text"));
                     }
@@ -337,9 +337,7 @@ fn tree(bytes: &[u8], l: Limits) -> Result<Node, ParseError> {
                     let ch = if let Some(ch) = resolved {
                         ch
                     } else {
-                        let name = reference
-                            .decode()
-                            .map_err(|e| ParseError::Xml(e.to_string()))?;
+                        let name = reference.xml_content(XmlVersion::Implicit1_0);
                         predefined_entity(&name)
                             .ok_or_else(|| ParseError::Xml(format!("undeclared entity &{name};")))?
                     };
@@ -351,8 +349,7 @@ fn tree(bytes: &[u8], l: Limits) -> Result<Node, ParseError> {
             }
             Event::CData(t) => {
                 if let Some(n) = stack.last_mut() {
-                    let s = std::str::from_utf8(t.as_ref())
-                        .map_err(|e| ParseError::Xml(e.to_string()))?;
+                    let s: &str = t.as_ref();
                     if s.len() > l.max_text_bytes.saturating_sub(n.text.len()) {
                         return Err(ParseError::LimitExceeded("text"));
                     }

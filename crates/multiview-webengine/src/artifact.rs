@@ -8,6 +8,17 @@
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Lowercase hex of a digest. sha2 0.11 output no longer implements `LowerHex`.
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -315,7 +326,7 @@ impl ArtifactStore {
         }
         let mut digest = Sha256::new();
         io::copy(&mut file, &mut DigestWriter(&mut digest))?;
-        if format!("{:x}", digest.finalize()) != entry.record.sha256 {
+        if hex_lower(&digest.finalize()) != entry.record.sha256 {
             return Err(invalid());
         }
         file.seek(SeekFrom::Start(0))?;
@@ -438,7 +449,7 @@ impl Pending<'_> {
             id: self.id.clone(),
             provenance: self.provenance.clone(),
             bytes: self.written,
-            sha256: format!("{:x}", hash.finalize()),
+            sha256: hex_lower(&hash.finalize()),
         };
         let json = serde_json::to_vec(&record).map_err(|_| invalid())?;
         if json.len() > 4096 {

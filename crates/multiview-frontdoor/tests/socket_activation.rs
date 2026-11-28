@@ -338,6 +338,17 @@ fn a_restart_keeps_the_sockets() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The gap connection is accepted once the restarted door drains its backlog,
+    // which can lag the datagram read; wait on the same bounded deadline rather
+    // than sample the counter once (a single read raced the accept).
+    let accept_deadline = Instant::now() + Duration::from_secs(5);
+    while b.stats().snapshot().tcp_accepted == 0 {
+        assert!(
+            Instant::now() < accept_deadline,
+            "the gap connection was never accepted"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(b.stats().snapshot().tcp_accepted >= 1);
     b.shutdown_blocking();
 }

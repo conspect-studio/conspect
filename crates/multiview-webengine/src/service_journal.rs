@@ -139,7 +139,7 @@ fn corrupt() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "capture journal invalid")
 }
 fn hex(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
+    crate::artifact::hex_lower(&Sha256::digest(data))
 }
 
 /// Stable on-disk name of an error class.
