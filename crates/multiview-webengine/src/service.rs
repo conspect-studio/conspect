@@ -469,9 +469,8 @@ fn request_digest(request: &Payload) -> Option<String> {
         view.remove("credentials");
     }
     let bytes = serde_json::to_vec(&value).ok()?;
-    Some(format!(
-        "{:x}",
-        <sha2::Sha256 as sha2::Digest>::digest(bytes)
+    Some(crate::artifact::hex_lower(
+        &<sha2::Sha256 as sha2::Digest>::digest(bytes),
     ))
 }
 
