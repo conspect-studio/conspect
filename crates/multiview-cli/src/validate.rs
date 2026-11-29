@@ -244,18 +244,22 @@ fn start_check(boot: &MultiviewConfig, text: &str, path: &Path) -> StartCheck {
     }
 }
 
-/// Collect every non-fatal advisory for a parsed config — currently the per-
-/// source clock advisories ([`multiview_config::Source::clock_warnings`], e.g.
-/// `timezone` + `tz_offset_minutes` both set). The `validate` subcommand renders
+/// Collect every non-fatal advisory for a parsed config — the per-source clock
+/// advisories ([`multiview_config::Source::clock_warnings`], e.g.
+/// `timezone` + `tz_offset_minutes` both set) and the switcher program-source
+/// advisory (#611). The `validate` subcommand renders
 /// these as `WARN` report lines; `multiview run` startup emits each via
 /// `tracing::warn!` before the engine starts.
 #[must_use]
 pub fn config_warnings(config: &MultiviewConfig) -> Vec<String> {
-    config
+    let mut out: Vec<String> = config
         .sources
         .iter()
         .flat_map(multiview_config::Source::clock_warnings)
-        .collect()
+        .collect();
+    // #611: a switcher program source excluded from the program bus is advised.
+    out.extend(config.program_source_warnings());
+    out
 }
 
 /// A one-line human summary of a validated document.

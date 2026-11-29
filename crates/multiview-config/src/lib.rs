@@ -1770,6 +1770,37 @@ impl MultiviewConfig {
         Ok(())
     }
 
+    /// Non-fatal advisories for the switcher program source (#611).
+    ///
+    /// A mix-effects program source that the audio routing does not carry onto
+    /// the program bus (no route, `include_in_program_bus = false`, or muted)
+    /// yields a silent program mix. That is valid configuration, so it is an
+    /// advisory, never a load error. Surfaced like [`Self::clock_warnings`].
+    #[must_use]
+    pub fn program_source_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(switcher) = &self.switcher else {
+            return out;
+        };
+        for me in &switcher.mix_effects {
+            let source = me.program_source.as_str();
+            let contributes = self.audio.as_ref().is_some_and(|routing| {
+                routing
+                    .routes
+                    .iter()
+                    .any(|r| r.input_id == source && r.contributes_to_program())
+            });
+            if !contributes {
+                out.push(format!(
+                    "switcher program source {source:?} does not contribute to the program \
+                     bus (no route, include_in_program_bus = false, or muted); the program \
+                     mix will be silent"
+                ));
+            }
+        }
+        out
+    }
+
     /// Validate the optional audio routing block (ADR-R005) and every output's
     /// audio selection against it.
     ///
