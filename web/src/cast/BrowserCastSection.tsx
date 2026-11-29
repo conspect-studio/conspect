@@ -78,13 +78,17 @@ export function BrowserCastSection(): JSX.Element {
             </p>
           ) : null}
           {receiver.appId === null ? (
-            <p role="note" className="text-sm text-muted-foreground">
+            <p role="alert" className="text-sm text-destructive">
               <Trans>
-                Using Google&apos;s default receiver. Register the Conspect receiver for diagnostics and the branded
-                screen.
+                The engine did not report a Cast receiver app id, so casting is disabled. Set the receiver app id in the
+                engine configuration; Conspect never falls back to Google&apos;s Default Media Receiver.
               </Trans>
             </p>
-          ) : null}
+          ) : (
+            <p role="note" className="text-sm text-muted-foreground">
+              <Trans>Receiver: Conspect ({receiver.appId})</Trans>
+            </p>
+          )}
           <div className="flex flex-wrap items-end gap-3">
             <div className="min-w-64">
               <CastFeedPicker

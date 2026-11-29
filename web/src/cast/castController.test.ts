@@ -113,19 +113,14 @@ describe('CastController', () => {
     expect(sdk.loadMedia).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back to Google's Default Media Receiver and waits for 8 segments", async () => {
-    let segments = 5;
-    api = fakeApi(streamDoc({ segments }), () => streamDoc({ segments }));
+  it('refuses to cast, with an error, when the config has no receiver app id (no Default Media Receiver fallback)', async () => {
     make(null);
-    const started = controller.start(PROGRAM);
-    await vi.advanceTimersByTimeAsync(600);
+    await controller.start(PROGRAM);
+    expect(controller.getSnapshot()).toMatchObject({ status: 'error', targetKey: PROGRAM.key });
+    expect(controller.getSnapshot().errorText).toMatch(/receiver app id/);
     expect(sdk.loadMedia).not.toHaveBeenCalled();
-    segments = 8;
-    await vi.advanceTimersByTimeAsync(600);
-    await started;
-    expect(sdk.context.setOptions).toHaveBeenCalledWith({ receiverApplicationId: 'CC1AD845', autoJoinPolicy: 'origin_scoped' });
-    expect(controller.getSnapshot().receiver).toBe('default');
-    expect(loadArg(sdk).media.contentId).toBe(`${window.location.origin}${TOKEN_PATH}`);
+    expect(api.create).not.toHaveBeenCalled();
+    expect(sdk.context.setOptions).not.toHaveBeenCalledWith(expect.objectContaining({ receiverApplicationId: 'CC1AD845' }));
   });
 
   it('deletes the stream when the picker is cancelled and returns to idle', async () => {
@@ -193,20 +188,6 @@ describe('CastController', () => {
     sdk.emitMessage(CAST_NAMESPACE, '{not json');
     sdk.emitMessage(CAST_NAMESPACE, { state: 'exploded' });
     expect(controller.getSnapshot().status).toBe('buffering');
-  });
-
-  it('uses media status and the polled stream report with the default receiver', async () => {
-    let doc = streamDoc();
-    api = fakeApi(doc, () => doc);
-    make(null);
-    await controller.start(PROGRAM);
-    sdk.emitMediaUpdate({ playerState: 'PLAYING' });
-    expect(controller.getSnapshot().status).toBe('playing');
-    sdk.emitMediaUpdate({ playerState: 'IDLE', idleReason: 'ERROR' });
-    expect(controller.getSnapshot().status).toBe('error');
-    doc = streamDoc({ last_report: { received_unix_ms: 5, report: { state: 'playing', stats: { width: 1280, height: 720 } } as unknown as Record<string, never> } });
-    await vi.advanceTimersByTimeAsync(2_100);
-    expect(controller.getSnapshot()).toMatchObject({ status: 'playing', report: { width: 1280 } });
   });
 
   it('says the TV has not reached this server after 10 s of LOAD with no playlist fetch', async () => {

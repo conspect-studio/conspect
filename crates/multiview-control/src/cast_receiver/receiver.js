@@ -56,6 +56,8 @@
   var CATCH_UP_AFTER_PLAYING_MS = 120000;     // ... and playing cleanly for 2 minutes: seek to the live edge
   var PROBE_MIN_GAP_MS = 3000;
   var MAX_REPORT_BODY = 2000;                 // the engine refuses report bodies over 2 KiB (MAX_REPORT_BYTES)
+  var KEY_LOG_MAX = 12;                       // last key events kept for the diagnostics probe
+  var KEY_LOG_REPORT = 6;                     // of which this many go in each report (2 KiB body limit)
   var MAX_TRACKS = 16;                        // per kind, in reports
   var MAX_TRACK_TEXT = 64;                    // characters of a track name or language, in reports and preferences
   var TRACK_CAPTURE_MS = 800;                 // after an EDIT_TRACKS_INFO / EDIT_AUDIO_TRACKS: read what is active
@@ -102,6 +104,7 @@
   var EventType = cast.framework.events.EventType;
   var messages = cast.framework.messages;
 
+  var keyLog = [];                            // last key events as this TV's remote delivers them: {k,kc,w,c,a,t}
   var overlay = document.getElementById('overlay');
   var elBusyTitle = document.getElementById('busy-title');
   var elBusyLine = document.getElementById('busy-line');
@@ -167,6 +170,7 @@
     state = next;
     overlay.setAttribute('data-state', next);
     remoteStateChanged();
+    brandStateChanged();
     var title = current && current.title ? current.title : '';
     elBusyTitle.textContent = title;
     elBusyLine.textContent = next === 'buffering' ? 'Buffering' : (retryCount > 0 ? 'Reconnecting' : 'Connecting');
@@ -518,6 +522,7 @@
       caf: String(cast.framework.VERSION || ''),
       device: String(navigator.userAgent).slice(0, 200),
       transport: ladder('transport'),
+      keys: keyLog.length ? keyLog.slice(-KEY_LOG_REPORT) : null,
       at_ms: now()
     };
   }
@@ -571,6 +576,7 @@
     // Over the engine's limit (in UTF-8 bytes, as the engine counts): the tracks go first (the sender has them in
     // MEDIA_STATUS), then the device string.
     if (utf8Length(body) > MAX_REPORT_BODY && report.tracks) { report.tracks = null; body = JSON.stringify(report); }
+    if (utf8Length(body) > MAX_REPORT_BODY && report.keys) { report.keys = report.keys.slice(-3); body = JSON.stringify(report); }
     if (utf8Length(body) > MAX_REPORT_BODY) { report.device = report.device.slice(0, 60); body = JSON.stringify(report); }
     if (utf8Length(body) > MAX_REPORT_BODY) { return; }
     try {
@@ -1116,7 +1122,8 @@
       status: 'Status',playing: 'Playing', buffering: 'Buffering', loading: 'Connecting',
       behind: '{0} s behind live', latencyUnknown: 'latency unknown',rung: 'via {0}',
       hint: 'Up/Down: choose \u00b7 Left/Right: audio or subtitles \u00b7 OK: apply \u00b7 Back: close',
-      changed: '{0}: {1}'
+      changed: '{0}: {1}',
+      pressOk: 'Press OK for audio & subtitles'
     },
     de: {
       title: 'Wiedergabe-Einstellungen', audio: 'Audio', subtitles: 'Untertitel', off: 'Aus', selected: 'Ausgew\u00e4hlt',
@@ -1124,7 +1131,8 @@
       status: 'Status',playing: 'Wiedergabe', buffering: 'Puffern', loading: 'Verbinden',
       behind: '{0} s hinter Live', latencyUnknown: 'Latenz unbekannt',rung: 'via {0}',
       hint: 'Hoch/Runter: w\u00e4hlen \u00b7 Links/Rechts: Audio oder Untertitel \u00b7 OK: \u00fcbernehmen \u00b7 Zur\u00fcck: schlie\u00dfen',
-      changed: '{0}: {1}'
+      changed: '{0}: {1}',
+      pressOk: 'OK dr\u00fccken f\u00fcr Audio & Untertitel'
     },
     fr: {
       title: 'Param\u00e8tres de lecture', audio: 'Audio', subtitles: 'Sous-titres', off: 'D\u00e9sactiv\u00e9s', selected: 'S\u00e9lectionn\u00e9',
@@ -1132,7 +1140,8 @@
       status: '\u00c9tat',playing: 'Lecture', buffering: 'Mise en m\u00e9moire tampon', loading: 'Connexion',
       behind: '{0} s de retard sur le direct', latencyUnknown: 'latence inconnue',rung: 'via {0}',
       hint: 'Haut/Bas : choisir \u00b7 Gauche/Droite : audio ou sous-titres \u00b7 OK : valider \u00b7 Retour : fermer',
-      changed: '{0} : {1}'
+      changed: '{0} : {1}',
+      pressOk: 'Appuyez sur OK pour l\u2019audio et les sous-titres'
     },
     es: {
       title: 'Ajustes de reproducci\u00f3n', audio: 'Audio', subtitles: 'Subt\u00edtulos', off: 'Desactivados', selected: 'Seleccionado',
@@ -1140,7 +1149,8 @@
       status: 'Estado',playing: 'Reproduciendo', buffering: 'Almacenando en b\u00fafer', loading: 'Conectando',
       behind: '{0} s por detr\u00e1s del directo', latencyUnknown: 'latencia desconocida',rung: 'v\u00eda {0}',
       hint: 'Arriba/Abajo: elegir \u00b7 Izquierda/Derecha: audio o subt\u00edtulos \u00b7 OK: aplicar \u00b7 Atr\u00e1s: cerrar',
-      changed: '{0}: {1}'
+      changed: '{0}: {1}',
+      pressOk: 'Pulsa OK para audio y subt\u00edtulos'
     }
   };
   var REMOTE_HIDE_MS = 15000;                 // the panel closes after this long without a key
@@ -1160,8 +1170,8 @@
   /**
    * What a key press means: 'open', 'close', 'up', 'down', 'left', 'right', 'select', 'toggle' or null.
    * Handles DOM `key` names and the keyCodes of Android TV / Google TV remotes (DPAD 19-23, Back 4, Menu 82/93,
-   * Info 457, Captions 460), webOS Back 461 and Tizen Back 10009. While the panel is closed only keys that
-   * (OK, Menu, Info, Captions) open it; arrows do not (Back and Escape are left to CAF).
+   * Info 457, Captions 460), webOS Back 461 and Tizen Back 10009. While the panel is closed every
+   * D-pad, OK, Menu, Info, Settings, Captions and Back key opens it ('open'); while open, Back and Menu close it.
    */
   function classifyKey(e, isOpen) {
     var k = e && typeof e.key === 'string' ? e.key : '';
@@ -1182,7 +1192,8 @@
       if (back || menu) { return 'close'; }
       return null;
     }
-    if (menu || ok) { return 'open'; }          // a bare D-pad nudge does not cover the picture
+    if (dir || menu || ok) { return 'open'; }   // the first press of any navigation key opens the panel; the second acts
+    if (back) { return 'open'; }                // Back also opens it (Google TV may deliver Back to the page); Back again closes
     return null;
   }
 
@@ -1290,6 +1301,7 @@
   }
 
   var remoteSig = '';
+  var hintShownForLoad = false;
   var remoteLive = document.getElementById('remote-live');
 
   function remoteLangTag() {
@@ -1437,19 +1449,96 @@
     scheduleCapture();            // remembers language + name, reports to the senders, then re-renders from CAF's truth
   }
 
+  // ---------------------------------------------------------------- branding + key hint + key probe (P6)
+  // CAF's own player bar (LIVE, [CC], no audio choice) is never ours to show: the panel above is the only control.
+  // The wordmark stays in a corner while a picture plays; the hint appears for a few seconds at the start of a
+  // picture and after every key, then fades.
+  var HINT_MS = 6000;
+  var brandEl = document.getElementById('brand');
+  var brandHint = document.getElementById('brand-hint');
+  var hintTimer = null;
+  var keyReportTimer = null;
+
+  function brandStateChanged() {
+    if (!brandEl) { return; }
+    var show = state === 'playing' || state === 'buffering';
+    brandEl.setAttribute('data-show', show ? 'true' : 'false');
+    if (state === 'playing' && !hintShownForLoad) { hintShownForLoad = true; hintShow(); }
+    if (state === 'idle' || state === 'error') { hintShownForLoad = false; hintHide(); }
+  }
+
+  function hintShow() {
+    if (!brandHint || remoteOpen || !current) { return; }
+    brandHint.textContent = remoteStrings.pressOk;
+    brandHint.setAttribute('lang', remoteLang);
+    brandHint.setAttribute('data-on', 'true');
+    hintTimer = clear(hintTimer);
+    hintTimer = setTimeout(hintHide, HINT_MS);
+  }
+
+  function hintHide() {
+    hintTimer = clear(hintTimer);
+    if (brandHint) { brandHint.setAttribute('data-on', 'false'); }
+  }
+
+  /** Remember what a key press looked like (key, code, keyCode, which), for the report's `keys`. */
+  function logKey(e, action) {
+    var entry = {
+      k: String(e && e.key !== undefined ? e.key : '').slice(0, 24),
+      c: String(e && e.code !== undefined ? e.code : '').slice(0, 24),
+      kc: e && typeof e.keyCode === 'number' ? e.keyCode : null,
+      w: e && typeof e.which === 'number' ? e.which : null,
+      a: action || null,
+      t: now()
+    };
+    keyLog.push(entry);
+    if (keyLog.length > KEY_LOG_MAX) { keyLog.shift(); }
+    info('key', JSON.stringify(entry));
+    if (keyReportTimer === null) {
+      keyReportTimer = setTimeout(function () { keyReportTimer = null; report('key'); }, POST_MIN_GAP_MS);
+    }
+  }
+
+  var BACK_GRACE_MS = 4000;
+  var lastBackCloseAt = 0;
+  function isBackKey(e) {
+    var k = e && typeof e.key === 'string' ? e.key : '';
+    var c = e && typeof e.keyCode === 'number' ? e.keyCode : 0;
+    if (k && k !== 'Unidentified') { c = 0; }
+    return k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || c === 27 || c === 4 || c === 461 || c === 10009;
+  }
+
+  /** Whether a key event belongs to the platform (volume, power, media transport) and must not be consumed. */
+  function isSystemKey(e) {
+    var c = e && typeof e.keyCode === 'number' ? e.keyCode : 0;
+    var k = e && typeof e.key === 'string' ? e.key : '';
+    return k.indexOf('Audio') === 0 || k.indexOf('Media') === 0 && k !== 'MediaTrackSelect' || k === 'Power' || k === 'Shift' || k === 'Control' || k === 'Alt' || k === 'Meta' ||
+      c === 24 || c === 25 || c === 164 || c === 165 || c === 166 || c === 175 || c === 174 || c === 173;
+  }
+
+  /**
+   * Every key goes through here first, in the capture phase on window: CAF's own key handling (which shows its bar)
+   * never sees a key we take. The first navigation key opens the panel; the next ones act on it.
+   */
   function onRemoteKey(e) {
     if (e && e.repeat) { if (remoteOpen) { e.preventDefault(); e.stopPropagation(); } return; }   // a held key never opens, then selects
     var action = classifyKey(e, remoteOpen);
-    if (!action) { return; }
+    logKey(e, action);
+    // Back must always be able to leave the app: it opens the panel once, and a second Back soon after closing it is left alone.
+    if (action === 'open' && isBackKey(e)) {
+      if (now() - lastBackCloseAt < BACK_GRACE_MS) { return; }
+    }
+    if (action === 'close' && isBackKey(e)) { lastBackCloseAt = now(); }
+    if (!action) { if (current && !remoteOpen && !isSystemKey(e)) { hintShow(); } return; }
     if (action === 'open') {
       if (!current) { return; }
       remoteShow();
-      if (remoteOpen) { e.preventDefault(); e.stopPropagation(); }
+      if (remoteOpen) { hintHide(); e.preventDefault(); e.stopPropagation(); }
       return;
     }
     e.preventDefault();
     e.stopPropagation();
-    if (action === 'close') { remoteClose(); return; }
+    if (action === 'close') { remoteClose(); hintShow(); return; }
     remoteArmHide();
     if (action === 'select') { remoteSelect(); return; }
     var lens = [remoteRows.audio.length, remoteRows.text.length];
@@ -1457,7 +1546,44 @@
     remoteFocus();
   }
 
-  document.addEventListener('keydown', onRemoteKey, true);
+  window.addEventListener('keydown', onRemoteKey, true);
+  // CAF may also act on keyup/keypress; while we own a key it must not see those either.
+  function eatKeyUp(e) {
+    if (!current || isSystemKey(e)) { return; }
+    var action = classifyKey(e, remoteOpen);
+    if (action || remoteOpen) { e.preventDefault(); e.stopPropagation(); }
+  }
+  window.addEventListener('keyup', eatKeyUp, true);
+  window.addEventListener('keypress', eatKeyUp, true);
+
+  /**
+   * Take the native UI away (CAF 3.x): no default control slots, a hidden touch/keyboard bar and no CC button. Each step
+   * is guarded: an SDK without it is skipped, and the capture listener above is the backstop.
+   */
+  function disableNativeUi() {
+    try {
+      var controls = cast.framework.ui && cast.framework.ui.Controls && cast.framework.ui.Controls.getInstance();
+      if (controls) {
+        if (typeof controls.clearDefaultSlotAssignments === 'function') { controls.clearDefaultSlotAssignments(); }
+        if (typeof controls.setTouchControlsEnabled === 'function') { controls.setTouchControlsEnabled(false); }
+      }
+    } catch (e) { info('native controls not cleared:', e && e.message); }
+    try {
+      var el = document.getElementById('player');
+      if (el && el.style) {
+        el.style.setProperty('--progress-color', 'transparent');
+        el.style.setProperty('--playback-logo-image', 'none');
+        el.style.setProperty('--logo-image', 'none');
+      }
+      var root = el && el.shadowRoot;
+      if (root && !root.getElementById('conspect-hide')) {
+        var st = document.createElement('style');
+        st.id = 'conspect-hide';
+        st.textContent = 'cast-media-controls, .controls, .controls-container, .bottom-controls, [class*="control"], [id*="control"] { display: none !important; visibility: hidden !important; }';
+        root.appendChild(st);
+      }
+    } catch (e2) { info('native ui not hidden:', e2 && e2.message); }
+  }
 
   // ---------------------------------------------------------------- start
 
@@ -1524,8 +1650,12 @@
   options.playbackConfig.initialBandwidth = 6e6;
   options.playbackConfig.shakaConfig = SHAKA_CONFIG;
 
+  options.touchScreenOptimizedApp = false;
   setState('idle', 'start');
+  disableNativeUi();
   context.start(options);
+  setTimeout(disableNativeUi, 1500);
+  setInterval(disableNativeUi, 10000);
   setInterval(tick, REPORT_EVERY_MS);
   setInterval(sync, 500);
   armIdleStop();

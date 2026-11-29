@@ -4,6 +4,7 @@ html, body {
   background: #000; color: #f2f4f7;
   font-family: Roboto, "Helvetica Neue", Arial, sans-serif;
 }
+cast-media-controls { display: none !important; }   /* CAF's own bar (LIVE, CC): never shown, our panel replaces it */
 cast-media-player {
   position: absolute; top: 0; left: 0; width: 100%; height: 100%;
   /* The element's own UI is covered by our overlay; keep its launch screen plain black. */
@@ -77,3 +78,16 @@ cast-media-player {
 .remote-empty { font-size: 2.8vh; color: #c3cad4; padding: 1vh 1.5vw; }
 .remote-hint { margin-top: 1.5vh; font-size: 2.8vh; color: #d6dbe3; }
 .remote-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+/* Branding + key hint over a playing picture (P6): CAF's own bar is never shown, so this is the only chrome.
+   Corner wordmark inside the overscan safe area; the hint is a short pill that fades after a few seconds. */
+.brand { position: absolute; inset-block-start: 0; inset-inline-end: 0; z-index: 15; box-sizing: border-box;
+  padding: 5vh 5vw; display: none; text-align: end; pointer-events: none; }
+.brand[data-show="true"] { display: block; }
+.brand-mark { display: inline-block; font-size: 3.4vh; font-weight: 700; letter-spacing: 0.04em; color: #fff;
+  opacity: 0.8; text-shadow: 0 0 1vh rgba(0, 0, 0, 0.9), 0 0.2vh 0.4vh rgba(0, 0, 0, 0.9); }
+.brand-hint { margin-top: 1.2vh; display: inline-block; padding: 1vh 1.6vw; font-size: 3vh; color: #fff;
+  background: rgba(5, 7, 11, 0.82); border: 0.3vh solid #fff; border-radius: 1vh;
+  opacity: 0; transition: opacity 0.4s linear; }
+.brand-hint[data-on="true"] { opacity: 1; }
+.brand-hint:empty { display: none; }

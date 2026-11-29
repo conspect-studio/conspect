@@ -18,12 +18,17 @@ if (pure && cat && clean && lang) {
   const api = new Function(`var MAX_TRACKS = 16; var MAX_TRACK_TEXT = 64; ${cat[0]} ${clean[0]} ${lang[0]} ${pure[1]}
     return { pickStrings, fmt, classifyKey, trackLabel, buildRows, moveFocus, initialFocus, statusLine, STRINGS };`)();
   const k = (key, keyCode, open) => api.classifyKey({ key, keyCode }, open);
-  // closed: remote keys open, Back/Escape are left to CAF
+  // closed: every navigation key opens
   for (const [n, key, code] of [['OK/Enter', 'Enter', 13], ['DPAD_CENTER', '', 23], ['Menu', 'ContextMenu', 93], ['KEYCODE_MENU', '', 82],
     ['Info', 'Info', 457], ['Captions', 'ClosedCaptionToggle', 460], ]) {
     check(`closed: ${n} opens`, k(key, code, false) === 'open', k(key, code, false));
   }
-  for (const [n, key, code] of [['Escape', 'Escape', 27], ['Android Back', '', 4], ['letter a', 'a', 65], ['volume', 'AudioVolumeUp', 175], ['DPAD_UP nudge', '', 19], ['DPAD_DOWN nudge', '', 20], ['ArrowRight nudge', 'ArrowRight', 39], ['letter i', 'i', 73]]) {
+  // P6: the first D-pad press opens our panel (CAF's native bar must never be the thing a Google TV user reaches)
+  for (const [n, key, code] of [['ArrowUp', 'ArrowUp', 38], ['DPAD_UP', '', 19], ['DPAD_DOWN', '', 20], ['DPAD_LEFT', '', 21], ['DPAD_RIGHT', '', 22],
+    ['ArrowRight', 'ArrowRight', 39], ['Settings', 'Settings', 0], ['Escape', 'Escape', 27], ['Android Back', '', 4]]) {
+    check(`closed: ${n} opens`, k(key, code, false) === 'open', k(key, code, false));
+  }
+  for (const [n, key, code] of [['letter a', 'a', 65], ['volume', 'AudioVolumeUp', 175], ['letter i', 'i', 73]]) {
     check(`closed: ${n} is ignored`, k(key, code, false) === null, k(key, code, false));
   }
   // open

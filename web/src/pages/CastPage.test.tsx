@@ -123,13 +123,14 @@ describe('CastPage — from this browser', () => {
     const names = within(select).getAllByRole('option').map((o) => o.textContent);
     expect(names).toEqual(['Program', 'Studio camera', 'Roof camera']);
     expect(await screen.findByRole('button', { name: 'Cast: Program' })).toBeInTheDocument();
-    expect(screen.queryByText(/Using Google's default receiver/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/never falls back/)).not.toBeInTheDocument();
+    expect(await screen.findByText('Receiver: Conspect (8E05190C)')).toBeInTheDocument();
   });
 
-  it('shows the default-receiver notice when no receiver app is registered', async () => {
+  it('shows an error (no silent Default Media Receiver) when no receiver app id is configured', async () => {
     server.use(http.get(`${BASE}/api/v1/cast/config`, () => HttpResponse.json(config(null))));
     renderWithProviders(<CastPage />);
-    expect(await screen.findByText(/Using Google's default receiver/)).toBeInTheDocument();
+    expect(await screen.findByText(/never falls back to Google's Default Media Receiver/)).toBeInTheDocument();
   });
 
   it('explains how to add a cast output when none is configured', async () => {

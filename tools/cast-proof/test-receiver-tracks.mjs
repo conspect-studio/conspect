@@ -262,6 +262,18 @@ const press = (ctx, key, keyCode) => ctx.page.evaluate((k, c) => {
   (document.activeElement || document.body).dispatchEvent(e);
   return e.defaultPrevented;
 }, key, keyCode);
+/** Is any CAF-native control (bar, CC button, LIVE badge) visible? Looks through CAF's shadow roots. */
+const native = (ctx) => ctx.page.evaluate(() => {
+  const vis = (el) => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden' && cs.opacity !== '0'; };
+  const hits = [];
+  const walk = (root) => { for (const el of root.querySelectorAll('*')) {
+    const id = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '') + ' ' + el.localName;
+    if (/control|cast-media-controls|progress|live|caption|subtitle-button/i.test(id) && !/^video$/i.test(el.localName) && !el.closest('#remote, #brand') && vis(el)) hits.push(el.localName + '#' + el.id + '.' + el.className);
+    if (el.shadowRoot) walk(el.shadowRoot); } };
+  walk(document); const p = document.getElementById('player'); if (p && p.shadowRoot) walk(p.shadowRoot);
+  const b = document.getElementById('brand'); const h = document.getElementById('brand-hint');
+  return { visible: hits.length > 0, hits: hits.slice(0, 6), brand: !!b && vis(b), hint: h ? h.textContent : '' };
+});
 const panel = (ctx) => ctx.page.evaluate(() => {
   const el = document.getElementById('remote'); const cs = getComputedStyle(el);
   const rows = (id) => [...document.querySelectorAll('#' + id + ' .remote-row')].map((r) => ({ text: r.querySelector('.remote-label').textContent, checked: r.getAttribute('aria-checked') === 'true', focus: r.classList.contains('is-focus') }));
@@ -281,11 +293,29 @@ async function caseG() {
   try {
     await sleep(2500);
     checks.push(check('panel closed while playing', !(await panel(ctx)).visible, 'hidden', 'hidden'));
-    await press(ctx, '', 20);
-    checks.push(check('a bare D-pad nudge does not open the panel', !(await panel(ctx)).visible, 'hidden', 'hidden'));
-    const prevented = await press(ctx, '', 23);          // DPAD_CENTER
+    const nat0 = await native(ctx);
+    checks.push(check('CAF native bar/CC is not visible while playing', !nat0.visible, JSON.stringify(nat0), 'none visible'));
+    checks.push(check('branding is visible while playing with the OK hint', nat0.brand && /OK/.test(nat0.hint), JSON.stringify(nat0), 'brand + hint'));
+    const prevented = await press(ctx, '', 19);          // DPAD_UP, as Google TV delivers it (key empty)
     let p = await panel(ctx);
-    checks.push(check('DPAD_CENTER (keyCode 23) opens the panel and is consumed', p.visible && prevented, `visible ${p.visible}, prevented ${prevented}`, 'visible, prevented'));
+    checks.push(check('D-pad Up (keyCode 19) opens OUR panel at once and is consumed', p.visible && prevented, `visible ${p.visible}, prevented ${prevented}`, 'visible, prevented'));
+    const nat1 = await native(ctx);
+    checks.push(check('no native bar is visible with our panel open', !nat1.visible, JSON.stringify(nat1), 'none visible'));
+    await sleep(1500);
+    const keysRep = reportsSince(ctx, 0).reverse().find((r) => Array.isArray(r.keys) && r.keys.length);
+    checks.push(check('the key probe reports the key event (key, keyCode, which)', !!keysRep && keysRep.keys.some((x) => x.kc === 19), JSON.stringify(keysRep && keysRep.keys), 'keys[] with kc 19'));
+    await press(ctx, '', 4);
+    checks.push(check('Back closes it', !(await panel(ctx)).visible, 'hidden', 'hidden'));
+    const left = await press(ctx, '', 4);
+    checks.push(check('a second Back right after is left to the platform (not consumed)', !left && !(await panel(ctx)).visible, `prevented ${left}`, 'not prevented'));
+    await sleep(4200);
+    await press(ctx, '', 20);                            // DPAD_DOWN opens too
+    checks.push(check('D-pad Down also opens it', (await panel(ctx)).visible, 'visible', 'visible'));
+    await press(ctx, '', 4);
+    await sleep(4200);
+    await press(ctx, '', 23);                            // DPAD_CENTER
+    p = await panel(ctx);
+    checks.push(check('DPAD_CENTER (keyCode 23) opens it', p.visible, `visible ${p.visible}`, 'visible'));
     checks.push(check('lists Program, Commentary; Off, Captions', p.audio.map((r) => r.text).join() === 'Program,Commentary' && p.text.map((r) => r.text).join() === 'Off,Captions', JSON.stringify([p.audio, p.text].map((l) => l.map((r) => r.text))), 'Program,Commentary / Off,Captions'));
     checks.push(check('Program and Off are the selected rows (aria-checked); focus is on a real element', p.audio[0].checked && p.text[0].checked && p.focusIsRow, JSON.stringify([p.audio.map((r) => r.checked), p.text.map((r) => r.checked)]), 'program, off'));
     checks.push(check('shows a status line (state, latency, size)', /Playing/.test(p.status) && /behind live/.test(p.status), p.status, 'Playing, behind live'));
@@ -312,6 +342,7 @@ async function caseG() {
     checks.push(check('OK on Off turns the subtitles off', !!off, off ? 'off' : 'still on', 'off'));
     await press(ctx, '', 4);                               // Android Back
     checks.push(check('Back (keyCode 4) closes the panel', !(await panel(ctx)).visible, 'hidden', 'hidden'));
+    await sleep(4200);
     await press(ctx, '', 82);                              // MENU
     checks.push(check('MENU (keyCode 82) opens it again', (await panel(ctx)).visible, 'visible', 'visible'));
     await press(ctx, 'Escape', 27);

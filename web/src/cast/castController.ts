@@ -287,7 +287,15 @@ export class CastController {
   configure(receiver: CastReceiverConfig): void {
     const changed = this.receiver?.appId !== receiver.appId || this.receiver.namespace !== receiver.namespace;
     this.receiver = receiver;
-    if (!changed || this.disposed) return;
+    if (changed) {
+      // One line in the console says which receiver app this page will use, so a wrong id is visible at once.
+      console.info(
+        receiver.appId === null
+          ? '[cast] receiver_app_id is missing from /api/v1/cast/config: casting is disabled (no fallback to the Default Media Receiver)'
+          : `[cast] Receiver: Conspect (${receiver.appId})`,
+      );
+    }
+    if (!changed || this.disposed || receiver.appId === null) return;
     void loadCastSdk(receiver.appId)
       .then(() => this.reattach())
       .catch(() => undefined);
@@ -309,12 +317,17 @@ export class CastController {
       this.emit({ ...IDLE_SNAPSHOT, status: 'error', targetKey: target.key, targetName: target.name, errorText: t`The cast settings are still loading. Try again in a moment.` });
       return;
     }
+    if (receiver.appId === null) {
+      // Never fall back silently to Google's Default Media Receiver (CC1AD845): it has no audio/subtitle panel and no
+      // Conspect branding, and hides a misconfigured engine.
+      this.emit({ ...IDLE_SNAPSHOT, status: 'error', targetKey: target.key, targetName: target.name, errorText: t`The engine has no Cast receiver app id configured, so casting is disabled. Set the receiver app id in the engine configuration (cast receiver_app_id).` });
+      return;
+    }
     const generation = ++this.generation;
     const current = (): boolean => generation === this.generation && !this.disposed;
     const previous = this.watch;
     const before = this.snapshot;
     let swapped = false;
-    const custom = receiver.appId !== null;
     this.emit({
       ...(previous === null ? IDLE_SNAPSHOT : this.snapshot),
       status: 'preparing',
@@ -322,7 +335,7 @@ export class CastController {
       targetName: target.name,
       errorText: null,
       errorDetail: null,
-      receiver: custom ? 'conspect' : 'default',
+      receiver: 'conspect',
       tvUnreachable: false,
     });
     let stream: CastStream | null = null;
@@ -358,7 +371,7 @@ export class CastController {
       this.emit({ streamId: stream.id, output: stream.output });
       // The picker and the warm-up run together; LOAD waits for both.
       const created = stream;
-      const ready = waitPlayable(created, custom, current, this.now, this.api.get);
+      const ready = waitPlayable(created, true, current, this.now, this.api.get);
       ready.catch(() => undefined);
       let session = previous?.session ?? context.getCurrentSession();
       if (session === null) {
@@ -445,13 +458,12 @@ export class CastController {
   async switchOutput(output: string, label: string): Promise<void> {
     const watch = this.watch;
     const receiver = this.receiver;
-    if (this.busy || this.disposed || watch === null || receiver === null) return;
+    if (this.busy || this.disposed || watch === null || receiver?.appId == null) return;
     const generation = ++this.generation;
     const current = (): boolean => generation === this.generation && !this.disposed;
     const before = this.snapshot;
     const previousStreamId = watch.streamId;
     const session = watch.session;
-    const custom = receiver.appId !== null;
     const name = this.snapshot.targetName ?? label;
     const key = this.snapshot.targetKey ?? `output:${output}`;
     this.emit({ status: 'preparing', errorText: null, errorDetail: null });
@@ -480,7 +492,7 @@ export class CastController {
       }
       this.emit({ streamId: stream.id, output: stream.output, status: 'connecting' });
       const created = stream;
-      const playable = await waitPlayable(created, custom, current, this.now, this.api.get);
+      const playable = await waitPlayable(created, true, current, this.now, this.api.get);
       if (!current()) {
         abandon();
         return;
@@ -735,7 +747,7 @@ export class CastController {
   async reattach(): Promise<void> {
     const receiver = this.receiver;
     const stored = readStored();
-    if (receiver === null || stored === null || this.disposed || this.snapshot.status !== 'idle') return;
+    if (receiver?.appId == null || stored === null || this.disposed || this.snapshot.status !== 'idle') return;
     const generation = ++this.generation;
     const current = (): boolean => generation === this.generation && !this.disposed;
     try {
@@ -760,7 +772,7 @@ export class CastController {
         deviceName: session.getCastDevice?.()?.friendlyName ?? null,
         streamId: stream.id,
         output: stream.output,
-        receiver: receiver.appId === null ? 'default' : 'conspect',
+        receiver: 'conspect',
       });
       watch.start();
       watch.attachMedia();
