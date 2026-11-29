@@ -28,6 +28,10 @@ fn body(path: &str) -> Option<&'static [u8]> {
 }
 
 fn serve_connection(stream: TcpStream) -> io::Result<Vec<String>> {
+    // macOS gives an accepted socket the listener's non-blocking mode, so
+    // reads would return WouldBlock before the client sends. Force blocking
+    // reads; the timeouts below bound every wait.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut stream = BufReader::new(stream);
