@@ -408,7 +408,9 @@ describe('E3-01 salvo recall goes through the Program confirm gate', () => {
     await user.click(await screen.findByRole('option', { name: 'ABC switch' }));
     await user.click(screen.getByRole('button', { name: 'Classify salvo' }));
     await waitFor(() => { expect(screen.getByRole('button', { name: 'Take salvo' })).toBeDisabled(); });
-    expect(screen.getByText(/stored on-air: protect/)).toBeInTheDocument();
+    // The protect reason is shown only once the plan has returned; wait for it
+    // rather than assert it in the same turn that Take first disables.
+    await waitFor(() => { expect(screen.getByText(/stored on-air: protect/)).toBeInTheDocument(); });
   });
 });
 

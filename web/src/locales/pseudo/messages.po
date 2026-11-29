@@ -2173,7 +2173,7 @@ msgid "Bus setup"
 msgstr ""
 
 #: src/cast/CastFeedPicker.tsx:66
-#: src/pages/approved/PatchMatrix.test.tsx:757
+#: src/pages/approved/PatchMatrix.test.tsx:759
 #: src/pages/approved/PatchMatrix.tsx:190
 #: src/pages/OutputFeedRow.tsx:322
 msgid "Buses"
@@ -10011,7 +10011,7 @@ msgstr ""
 #: src/cast/CastFeedPicker.tsx:34
 #: src/cast/castLabels.ts:48
 #: src/cast/DeskCastButton.tsx:25
-#: src/pages/approved/PatchMatrix.test.tsx:760
+#: src/pages/approved/PatchMatrix.test.tsx:762
 #: src/pages/approved/PatchMatrix.tsx:521
 #: src/pages/MonitoringPage.tsx:210
 msgid "Program"
