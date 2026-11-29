@@ -2,12 +2,12 @@
 // real behaviour: the list read sends the bearer token + the server-side filters,
 // and an acknowledge sends `If-Match` and, on a 412 conflict, re-reads the
 // current version from the problem `detail` and retries.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { useAckAlarm, useAlarms } from './alarmsQueries';
 import type { AlarmRecord } from './alarmsQueries';
@@ -31,7 +31,7 @@ let lastAuth: string | null = null;
 let lastUrl = '';
 let ackAttempts: (string | null)[] = [];
 
-const server = setupServer(
+const server = createStrictServer(
   http.get(`${BASE}/api/v1/alarms`, ({ request }) => {
     lastAuth = request.headers.get('Authorization');
     lastUrl = request.url;
@@ -51,17 +51,11 @@ function newClient(): QueryClient {
   });
 }
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   lastAuth = null;
   lastUrl = '';
   ackAttempts = [];
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('useAlarms', () => {

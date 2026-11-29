@@ -1,8 +1,8 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 import { renderWithProviders } from '../test/render';
 import { SourceEventsButton } from './SourceEventsButton';
 import { nanosecondsToSeconds } from './sourceEvents';
@@ -17,13 +17,11 @@ const snapshot = (events = [row()]): SourceEvents => ({
   source_id: 'source-a', epoch: '9007199254740993', availability: 'available', degraded: false, events,
 });
 const automationEndpoint = '*/api/v1/inputs/:id/events/automation';
-const server = setupServer(http.get(automationEndpoint, () => HttpResponse.json({
+const server = createStrictServer(http.get(automationEndpoint, () => HttpResponse.json({
   rule: null, log: [], bars_sources: [], executor_running: true,
   status: { phase: 'disarmed', armed: false, test: false, replaced: [] },
 })));
-beforeAll(() => { server.listen({ onUnhandledRequest: 'error' }); });
 afterEach(() => { server.resetHandlers(); vi.useRealTimers(); });
-afterAll(() => { server.close(); });
 const endpoint = '*/api/v1/inputs/:id/events';
 const testEndpoint = '*/api/v1/inputs/:id/events/test';
 async function open(eventObservation?: 'observing' | 'disabled' | 'not_supported') {

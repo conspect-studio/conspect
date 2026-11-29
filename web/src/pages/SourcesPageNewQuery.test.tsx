@@ -12,7 +12,8 @@ import { renderWithProviders } from '../test/render';
 const server = setupServer(http.get('*/api/v1/sources', () => HttpResponse.json([])));
 
 beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'bypass' });
+  server.listen();
+  server.events.on('request:unhandled', () => undefined);
 });
 afterEach(() => {
   server.resetHandlers();

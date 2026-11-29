@@ -1,18 +1,18 @@
 // AlarmsPage: a focused render test over MSW. Verifies the page reads the alarm
 // list and renders the severity + kind as text, and that the Acknowledge button
 // POSTs the ack and reflects the acknowledged state after a refetch.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { AlarmsPage } from './AlarmsPage';
 import { renderWithProviders } from '../test/render';
 
 let acked = false;
 
-const server = setupServer(
+const server = createStrictServer(
   http.get('http://localhost:3000/api/v1/alarms', () =>
     HttpResponse.json([
       {
@@ -47,15 +47,9 @@ const server = setupServer(
   }),
 );
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   acked = false;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('AlarmsPage', () => {

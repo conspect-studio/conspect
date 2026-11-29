@@ -1,12 +1,12 @@
 // CastPage over MSW: the browser-cast section (feed picker, empty state,
 // unsupported browser, default-receiver notice, "show something else" take)
 // and the engine-side section (discovery scan, TXT names, sessions, volume).
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import type { JsonBodyType } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { CastPage } from './CastPage';
 import { renderWithProviders } from '../test/render';
@@ -38,7 +38,7 @@ function config(
   return { receiver_app_id: appId, receiver_path: '/cast/receiver/', namespace: 'urn:x-cast:studio.conspect.cast', outputs };
 }
 
-const server = setupServer(
+const server = createStrictServer(
   http.get(`${BASE}/api/v1/cast/config`, () => HttpResponse.json(config('8E05190C'))),
   http.get(`${BASE}/api/v1/cast/streams`, () => HttpResponse.json([])),
   http.get(`${BASE}/api/v1/switcher/me1`, () => HttpResponse.json({ error: 'none' }, { status: 404 })),
@@ -99,9 +99,6 @@ const server = setupServer(
   ),
 );
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 beforeEach(() => {
   installMemoryStorage();
   resetCastSdkLoaderForTests();
@@ -116,9 +113,6 @@ afterEach(() => {
   delete window.cast;
   delete window.chrome;
   delete window.__onGCastApiAvailable;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('CastPage — from this browser', () => {

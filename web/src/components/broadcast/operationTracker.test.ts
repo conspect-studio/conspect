@@ -1,6 +1,6 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../../test/strictServer';
 import { submitOperation } from '../../api/operations';
 import { QueryClient } from '@tanstack/react-query';
 import { OperationApiError } from '../../api/operations';
@@ -19,10 +19,7 @@ const switcher = (completed: boolean, overrides: Record<string, unknown> = {}) =
   v: 1, t: 'switcher.operation', topic: 'switcher', id: 'me1', seq: 1, ts: 1, corr: 'op1',
   data: { me: 'me1', operation_id: 'op1', program: 'camera1', tick: 42, completed, ...overrides },
 });
-const server = setupServer();
-beforeAll(() => { server.listen({ onUnhandledRequest: 'error' }); });
-afterEach(() => { server.resetHandlers(); });
-afterAll(() => { server.close(); });
+const server = createStrictServer();
 
 describe('actual operation tracker', () => {
   it('joins the real submitted HTTP 202 with an early correlated socket frame', async () => {

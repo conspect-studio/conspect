@@ -1,18 +1,18 @@
 // InputStreamsInspector: a focused render test over MSW. Verifies the inspector
 // stays idle until an input id is entered, then GETs the inventory and renders
 // the elementary streams (codec / kind / language) read-only.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { InputStreamsInspector } from './InputStreamsInspector';
 import { renderWithProviders } from '../test/render';
 
 let requested = false;
 
-const server = setupServer(
+const server = createStrictServer(
   http.get('http://localhost:3000/api/v1/inputs/:id/streams', () => {
     requested = true;
     return HttpResponse.json({
@@ -38,15 +38,9 @@ const server = setupServer(
   }),
 );
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   requested = false;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('InputStreamsInspector', () => {

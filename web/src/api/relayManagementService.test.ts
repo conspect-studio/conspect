@@ -1,12 +1,9 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { createStrictServer } from '../test/strictServer';
+import { describe, expect, it } from "vitest";
 import { http, HttpResponse } from "msw";
-import { setupServer } from "msw/node";
 import { createApiClient } from "./client";
 import { createRelayManagementService } from "./relayManagementService";
-const server = setupServer(http.post("*/api/v1/cloudflare/capabilities", () => HttpResponse.json({ data: { automatic_reconciliation: false } })));
-beforeAll(() => { server.listen({ onUnhandledRequest: "error" }); });
-afterEach(() => { server.resetHandlers(); });
-afterAll(() => { server.close(); });
+const server = createStrictServer(http.post("*/api/v1/cloudflare/capabilities", () => HttpResponse.json({ data: { automatic_reconciliation: false } })));
 const credential = { accountId: "acct", reference: "vault:test", kind: "global_key" as const };
 const service = () => createRelayManagementService(createApiClient({ baseUrl: "http://localhost" }));
 describe("generated relay management adapter", () => {

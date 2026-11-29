@@ -1,12 +1,12 @@
 // Tests for the audit hook (MSW-mocked HTTP). These assert real behaviour: the
 // read GETs /api/v1/audit with the bearer token and threads an `object_id`
 // filter through when given.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { useAudit } from './auditQueries';
 import type { AuditEntry } from './auditQueries';
@@ -24,7 +24,7 @@ const entry: AuditEntry = {
   object_kind: 'layout',
 };
 
-const server = setupServer(
+const server = createStrictServer(
   http.get(`${BASE}/api/v1/audit`, ({ request }) => {
     lastAuth = request.headers.get('Authorization');
     lastUrl = request.url;
@@ -44,16 +44,10 @@ function newClient(): QueryClient {
   });
 }
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   lastAuth = null;
   lastUrl = '';
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('useAudit', () => {

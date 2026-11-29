@@ -5,12 +5,12 @@
 //     (`asset` / `frame`) and surface the `202` operation id;
 //   * `play`/`pause`/`stop` and `exit/arm|take|cancel` POST to their verb path
 //     with NO body and surface the `202` operation id.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import {
   useMediaPlayerTransport,
@@ -30,7 +30,7 @@ const PLAYER: MediaPlayer = {
   body: { id: 'vt-1', default_asset: 'opener' },
 };
 
-const server = setupServer(
+const server = createStrictServer(
   http.get(`${BASE}/api/v1/media/players`, ({ request }) => {
     lastAuth = request.headers.get('Authorization');
     return HttpResponse.json([PLAYER]);
@@ -62,17 +62,11 @@ function acceptVerb(suffix: string, kind: string): void {
   );
 }
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   lastAuth = null;
   lastPath = '';
   lastBody = undefined;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('useMediaPlayers', () => {

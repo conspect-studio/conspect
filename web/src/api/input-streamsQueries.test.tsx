@@ -1,12 +1,12 @@
 // Tests for the input-streams hook (MSW-mocked HTTP). These assert real
 // behaviour: the read GETs /api/v1/inputs/{id}/streams with the bearer token,
 // stays disabled until an id is given, and surfaces the inventory.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { useInputStreams } from './input-streamsQueries';
 import type { StreamInventory } from './input-streamsQueries';
@@ -37,7 +37,7 @@ const inventory: StreamInventory = {
   ],
 };
 
-const server = setupServer(
+const server = createStrictServer(
   http.get(`${BASE}/api/v1/inputs/:id/streams`, ({ request }) => {
     lastUrl = request.url;
     lastAuth = request.headers.get('Authorization');
@@ -57,16 +57,10 @@ function newClient(): QueryClient {
   });
 }
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   lastUrl = '';
   lastAuth = null;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('useInputStreams', () => {

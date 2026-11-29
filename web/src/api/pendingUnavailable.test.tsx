@@ -1,10 +1,10 @@
 // Capability honesty: main does not serve the pending routes, so a 404/405/501
 // must surface as a typed "unavailable (backend not deployed)" state - never a
 // generic failure, never success.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { createApiClient } from './client';
 import { BackendUnavailableError, isBackendUnavailable } from './operations';
@@ -19,10 +19,7 @@ import { useOutputPlayback } from '../resources/outputPlayback';
 import { getOutputLink } from '../resources/api';
 import { TestProviders } from '../test/render';
 
-const server = setupServer();
-beforeAll(() => { server.listen({ onUnhandledRequest: 'error' }); });
-afterEach(() => { server.resetHandlers(); });
-afterAll(() => { server.close(); });
+const server = createStrictServer();
 
 const routeMissing = () => new HttpResponse(null, { status: 404 });
 const BASE = { baseUrl: 'http://localhost' };

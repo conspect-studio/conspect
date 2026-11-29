@@ -5,12 +5,12 @@
 // update AND delete echo a fetched ETag as `If-Match` (the delete handler 428s
 // without it, so a regression fails); every request carries the stored bearer
 // token; and a server error surfaces as an `ApiError` with its status.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { setStoredToken, clearStoredToken } from '../api/token';
 import {
@@ -37,7 +37,7 @@ let lastIfMatch: string | null = null;
 let lastBody: unknown = null;
 let lastAuth: string | null = null;
 
-const server = setupServer(
+const server = createStrictServer(
   // Sources collection + item.
   http.get(`${BASE}/api/v1/sources`, ({ request }) => {
     lastAuth = request.headers.get('Authorization');
@@ -131,9 +131,6 @@ function newClient(): QueryClient {
   });
 }
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   clearStoredToken();
@@ -143,9 +140,6 @@ afterEach(() => {
   lastIfMatch = null;
   lastBody = null;
   lastAuth = null;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('useSources', () => {

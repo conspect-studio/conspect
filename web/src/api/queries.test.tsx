@@ -7,12 +7,12 @@
 // paths: `POST /api/v1/layouts/{id}` (create), `PUT /api/v1/layouts/{id}`
 // (update), `DELETE /api/v1/layouts/{id}` (delete).  The id is caller-supplied
 // on create, matching the control-plane spec.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { createApiClient } from './client';
 import {
@@ -29,7 +29,7 @@ const BASE = 'http://localhost';
 let store: Layout[] = [];
 let lastIfMatch: string | null = null;
 
-const server = setupServer(
+const server = createStrictServer(
   http.get(`${BASE}/api/v1/layouts`, () => HttpResponse.json(store)),
 
   // CREATE — spec: POST /api/v1/layouts/{id} (id in path, caller-supplied)
@@ -79,16 +79,10 @@ function newClient(): QueryClient {
   });
 }
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   store = [];
   lastIfMatch = null;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('useLayouts', () => {
