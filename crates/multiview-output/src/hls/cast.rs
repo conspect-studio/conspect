@@ -985,10 +985,12 @@ impl AudioState {
         if !complete && !force {
             return AudioTake::Wait;
         }
-        // The first frame must start within half a frame of the video start.
+        // The first frame must start within one frame of the video start (after
+        // a gap audio may resume up to a frame late; in steady state the
+        // nearest-frame rule keeps it within half a frame).
         let aligned = self.buffer.front().is_some_and(|frame| {
             !time_ge(
-                frame.pts.saturating_sub(AUDIO_ALIGN_SAMPLES),
+                frame.pts.saturating_sub(AAC_FRAME_SAMPLES),
                 self.tb,
                 start,
                 vtb,
@@ -1124,7 +1126,7 @@ impl CastPackager {
         let uncovered = self.audio.iter().any(|audio| {
             audio.resume_floor.is_some_and(|floor| {
                 time_ge(
-                    floor.saturating_sub(AUDIO_ALIGN_SAMPLES),
+                    floor.saturating_sub(AAC_FRAME_SAMPLES),
                     audio.tb,
                     sample.pts,
                     vtb,
