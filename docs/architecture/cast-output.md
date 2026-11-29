@@ -148,7 +148,7 @@ registered Conspect receiver is application `8E05190C` at `https://cast.conspect
 hosted by `conspect-studio/web`); every engine also serves them at `/cast/receiver/` for a self-registered or
 air-gapped install. It accepts only `<https origin>/cast/<token>/master.m3u8` (http only on its own origin) and
 posts reports to that stream's origin; sets `LIVE`, fMP4 formats and its Shaka settings (`rebufferingGoal 4`,
-`bufferingGoal 12`, `defaultPresentationDelay 6.5`); shows idle, connecting, buffering and error screens; reports
+`bufferingGoal 12`, `defaultPresentationDelay 6.5`); shows idle, connecting, buffering and error screens, and a remote-driven panel (OK, Menu, Info or Captions key while playing) that shows stream status and lists the audio and subtitle tracks (named from the manifest) for selection with the D-pad; reports
 every state change and every 5 s; retries a fatal error after 2, 4 and 8 s; detects a revoked token by fetching
 the master (Shaka retries a live 404 for ever) and then closes itself; keeps playing when the sender's tab closes.
 The engine reports the application id the senders launch as `receiver_app_id` (`MULTIVIEW_CAST_APP_ID` wins over
