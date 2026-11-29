@@ -2432,6 +2432,21 @@ mod tests {
         manager.shutdown();
     }
 
+    fn assert_start_peak_within_bound(observed_peak: usize, bound: usize) {
+        assert!(
+            observed_peak <= bound,
+            "stampede past the bound: observed peak {observed_peak}, configured bound {bound}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "stampede past the bound: observed peak 5, configured bound 4")]
+    fn start_concurrency_assertion_rejects_peak_over_bound() {
+        // Negative control: prove the production stress assertion catches a
+        // genuine overshoot rather than merely passing under the harness load.
+        assert_start_peak_within_bound(5, 4);
+    }
+
     #[test]
     fn five_hundred_demands_start_within_the_concurrency_bound() {
         let fake = Arc::new(Fake {
@@ -2447,10 +2462,8 @@ mod tests {
             fake.progress.fetch_add(1, Ordering::SeqCst);
             fake.video_starts.load(Ordering::SeqCst) == 500
         });
-        assert!(
-            fake.peak.load(Ordering::SeqCst) <= 4,
-            "stampede past the bound"
-        );
+        let observed_peak = fake.peak.load(Ordering::SeqCst);
+        assert_start_peak_within_bound(observed_peak, 4);
         drop(leases);
         wait("every source stopped", || {
             fake.progress.fetch_add(1, Ordering::SeqCst);
