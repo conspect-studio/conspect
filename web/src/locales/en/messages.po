@@ -12851,7 +12851,7 @@ msgstr "The Cast request timed out."
 msgid "The cast settings are still loading. Try again in a moment."
 msgstr "The cast settings are still loading. Try again in a moment."
 
-#: src/cast/castController.ts:557
+#: src/cast/castController.ts:555
 msgid "The cast stream ended on the server (expired or stopped elsewhere)."
 msgstr "The cast stream ended on the server (expired or stopped elsewhere)."
 
