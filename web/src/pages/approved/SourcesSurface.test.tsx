@@ -26,6 +26,7 @@ const status = new Map<string, SourceDemand>([
 function setTable(matches: boolean): void {
   window.matchMedia = (query: string) => ({
     matches, media: query, onchange: null,
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- DOM MediaQueryList still declares these members; the stub must provide them to satisfy the type, while app code uses addEventListener
     addListener: () => undefined, removeListener: () => undefined,
     addEventListener: () => undefined, removeEventListener: () => undefined, dispatchEvent: () => false,
   });

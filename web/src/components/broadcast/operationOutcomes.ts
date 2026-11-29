@@ -152,6 +152,7 @@ export function markOperationResponseUnknown(
   state: OperationOutcomeState, token: ReservationToken,
   reason: 'sent-cancelled' | 'transport-unknown',
 ): OperationOutcomeState {
+  // eslint-disable-next-line @typescript-eslint/no-meaningless-void-operator -- reason is part of the typed contract the tests and operationTracker assert on
   void reason;
   const seat = state.provisional.get(token);
   if (seat === undefined || seat.phase === 'unknown') return state;
@@ -167,6 +168,7 @@ export function releaseOperationReservation(
   reason: 'pre-submit-cancelled' | 'definitive-http-rejection',
 ): OperationOutcomeState {
   // A sent request cancelled locally is NOT one of the definitive reasons.
+  // eslint-disable-next-line @typescript-eslint/no-meaningless-void-operator -- reason is part of the typed contract the tests and operationTracker assert on
   void reason;
   // A transport-unknown sent request cannot be disproved by a later local
   // cancellation (nor by a distinct retry's HTTP rejection).

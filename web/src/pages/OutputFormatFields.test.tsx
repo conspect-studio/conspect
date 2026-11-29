@@ -25,6 +25,7 @@ import type { SubtitleSlotRow } from '../resources/outputFormat';
 
 /** A change handler for renders that do not inspect the form. */
 function ignore(next: OutputFormState): void {
+  // eslint-disable-next-line @typescript-eslint/no-meaningless-void-operator -- handler signature must keep its argument
   void next;
 }
 

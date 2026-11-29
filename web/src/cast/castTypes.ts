@@ -16,6 +16,9 @@ export interface CastError {
 }
 
 /** `chrome.cast.media.MediaInfo` constructor + the fields this app sets. */
+/** Plain data shape of ChromeCastMediaInfo, for tests that build the fields without the SDK class. */
+export type ChromeCastMediaInfoData = Omit<ChromeCastMediaInfo, 'constructor'>;
+
 export declare class ChromeCastMediaInfo {
   constructor(contentId: string, contentType: string);
   contentId: string;
