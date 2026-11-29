@@ -14390,10 +14390,6 @@ msgstr "User-Agent"
 msgid "User-Agent header (optional)"
 msgstr "User-Agent header (optional)"
 
-#: src/cast/BrowserCastSection.tsx:82
-#~ msgid "Using Google's default receiver. Register the Conspect receiver for diagnostics and the branded screen."
-#~ msgstr "Using Google's default receiver. Register the Conspect receiver for diagnostics and the branded screen."
-
 #: src/components/switcher/KeyerStrip.tsx:65
 msgid "USK"
 msgstr "USK"
