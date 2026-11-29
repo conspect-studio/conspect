@@ -1,0 +1,122 @@
+// Unit tests of the receiver's push-rung client files (ADR-0114 slices 4 and 5): ladder.js, rtc.js and the
+// ConspectProbe hooks they use. No browser, no network:  node test-ladder-unit.mjs
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const dir = path.resolve(here, '..', '..', 'crates', 'multiview-control', 'src', 'cast_receiver');
+let failed = 0; let passed = 0; const failedNames = [];
+function check(name, ok, detail = '') {
+  if (ok) passed += 1; else { failed += 1; failedNames.push(name); }
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : `  ${detail}`}`);
+}
+function load(file, sandbox) { vm.runInContext(fs.readFileSync(path.join(dir, file), 'utf8'), sandbox, { filename: file }); }
+function ctx(extra = {}) {
+  const timers = [];
+  const sandbox = { console: { info() {} }, setInterval: (f, ms) => { timers.push([f, ms]); return timers.length; }, clearInterval() {}, setTimeout, clearTimeout, Date, Math, JSON, performance: { now: () => 1000, timeOrigin: 0 }, document: { createElement: () => ({}), head: { appendChild() {} } }, ...extra };
+  sandbox.window = sandbox; vm.createContext(sandbox); sandbox.timers = timers; return sandbox;
+}
+
+// ---- audio rows of the master playlist, in slot order
+{
+  const sb = ctx(); load('probe.js', sb); load('ladder.js', sb);
+  const rows = sb.ConspectLadder.audioRows('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Program",LANGUAGE="en",URI="a.m3u8"\n#EXT-X-MEDIA:TYPE=SUBTITLES,NAME="English",LANGUAGE="en"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Commentary",LANGUAGE="de"\n');
+  check('audioRows lists the AUDIO renditions in order and skips SUBTITLES', rows.length === 2 && rows[0].name === 'Program' && rows[1].language === 'de', JSON.stringify(rows));
+  check('audioRows bounds a long name', sb.ConspectLadder.audioRows('#EXT-X-MEDIA:TYPE=AUDIO,NAME="' + 'x'.repeat(500) + '"')[0].name.length === 64);
+  check('ladder.js does nothing until begin(): no rung, no history', sb.ConspectLadder.rung() === null && sb.ConspectLadder.history().length === 0);
+}
+
+// ---- RTP unwrap across 2^32 (decision 2: nearest congruent value to the expected engine time)
+{
+  const sb = ctx({ RTCPeerConnection: function () {}, MediaStream: function () {} }); load('rtc.js', sb);
+  const unwrap = sb.ConspectRtc.unwrap;
+  const PERIOD_US = 4294967296 * 1e6 / 90000;
+  const near = (a, b) => Math.abs(a - b) < 20;
+  const e = 5 * PERIOD_US + 1234567;               // engine time in the sixth RTP cycle
+  const rtp = Math.floor(e * 90000 / 1e6) % 4294967296;
+  check('unwrap recovers the engine time in a later RTP cycle', near(unwrap(rtp, e + 150000), e), `${unwrap(rtp, e + 150000)} vs ${e}`);
+  const eb = 3 * PERIOD_US - 1000;                 // just before a wrap; the frame is 40 ms behind the expected time
+  const rtpb = Math.floor(eb * 90000 / 1e6) % 4294967296;
+  check('unwrap on the low side of the wrap', near(unwrap(rtpb, eb + 40000), eb), '');
+  const ea = 3 * PERIOD_US + 1000;                 // just after the wrap, expected time just before it
+  const rtpa = Math.floor(ea * 90000 / 1e6) % 4294967296;
+  check('unwrap across the wrap (expected before, frame after)', near(unwrap(rtpa, 3 * PERIOD_US - 5000), ea), '');
+}
+
+// ---- probe hooks: mapper, epoch pair, frame mapping unavailable without rtpTimestamp
+{
+  const sb = ctx({ XMLHttpRequest: function () {}, localStorage: null, navigator: { userAgent: 'x' } }); load('probe.js', sb);
+  const P = sb.ConspectProbe;
+  check('probe: no mapping before start', P.wallUsForEngineTime(1) === null && P.expectedEngineTimeUs(1) === null && P.ctx() === null);
+  const video = { requestVideoFrameCallback() { return 1; }, paused: false, ended: false };
+  P.start({ base: 'https://h/cast/t/', master: '', video: () => video, playerManager: {}, storage: null, need: () => ({ subtitles: true, audio: 'Program' }) });
+  const r = P.ctx();
+  check('probe: need() reaches the ladder body', JSON.stringify(P.needNow(r)) === '{"subtitles":true,"audio":"Program"}', JSON.stringify(P.needNow(r)));
+  r.epoch = { media_us: 1000000, wall_unix_us: 5000000, generation: 1 };
+  check('probe: engine wall time of an engine media time from the clock pair', P.wallUsForEngineTime(1500000) === 5500000);
+  r.clock.add(0, 100, 110, 20, 1);                 // offset +95 us
+  const exp = P.expectedEngineTimeUs(5400000 - 95);
+  check('probe: the engine time expected now from the receiver clock', Math.abs(exp - 1400000) < 1, String(exp));
+  P.setMapper(() => 123); P.setRung('moq'); P.setResets(() => ({ soft: 2, hard: 1, last: 'x' }));
+  const t = P.transport();
+  check('probe: rung and resets are reported', t.rung === 'moq' && t.resets.soft === 2 && t.resets.hard === 1, JSON.stringify(t));
+  P.rearm();
+  check('probe: rearm clears the attempt frames and the stall flag', P.attemptFrames() === 0 && P.ctx().stalled === false);
+  P.stop();
+  check('probe: stop clears the context', P.ctx() === null);
+}
+
+// ---- ladder state machine with a fake player: step-down chain, hook failure, memory, tracks
+{
+  const stored = {};
+  const calls = []; const loads = []; let hlsReloads = 0;
+  const sb = ctx({
+    localStorage: { getItem: (k) => stored[k] || null, setItem: (k, v) => { stored[k] = v; } },
+    cast: { framework: { messages: {
+      Track: function () {}, TrackType: { AUDIO: 'AUDIO' }, MediaInformation: function () {}, StreamType: { LIVE: 'LIVE' },
+      LoadRequestData: function () {} }, PlaybackConfig: function () {} } },
+    ConspectMoq: { open(lease, opts) { sb.moqOpts = opts; return { url: 'blob:x', counts: () => ({ soft: 0, hard: 0, last: null }), close() { sb.moqClosed = (sb.moqClosed || 0) + 1; }, renew() {}, setAudio: () => true, engineTime: () => null }; } },
+    location: { origin: 'https://h' }, MoqVendor: {}, ConspectRtc: { open(o) { sb.rtcOpts = o; return { hooked: () => true, close() { sb.rtcClosed = (sb.rtcClosed || 0) + 1; }, wallUs: () => null }; } }
+  });
+  // A minimal probe stand-in: only what ladder.js calls.
+  const probe = {
+    ctx: () => ({ firstFrameMs: null }), rearm() { probe.frames = 0; }, frames: 0, attemptFrames: () => probe.frames,
+    call(failed, cb) { calls.push(failed); cb(probe.next.shift() || null); }, next: [],
+    rememberFailure(st, rung) { st.setItem('r:' + rung, '1'); }, setRung(r) { probe.rung = r; }, setMapper() {}, setResets() {},
+    latencyFrom() {}, monoUs: () => 1, readSkip: () => ({})
+  };
+  sb.ConspectProbe = probe; load('ladder.js', sb);
+  const L = sb.ConspectLadder;
+  const pm = { getPlayerState: () => 'PLAYING', load(r) { loads.push(r); return null; } };
+  function begin() { L.begin({ base: 'https://h/cast/t/', master: '#EXT-X-MEDIA:TYPE=AUDIO,NAME="Program",LANGUAGE="en"\n#EXT-X-MEDIA:TYPE=AUDIO,NAME="Commentary",LANGUAGE="de"', video: () => ({ currentTime: 0, buffered: { length: 0 } }), playerManager: pm, url: 'https://h/cast/t/master.m3u8', customData: {}, metadata: {}, need: () => ({ subtitles: false, audio: null }), reloadHls: () => { hlsReloads += 1; } }); }
+  const lease = { rung: 'moq', url: 'https://h/moq/?ticket=x', broadcast: 'media', video: { codec: 'avc1.64001F', coded_width: 640, coded_height: 360 }, audio: [{ track: 'main', codec: 'mp4a.40.2', sample_rate: 48000, number_of_channels: 2 }], expires_in_ms: 30000 };
+  begin();
+  L.onAnswer({ v: 1, attach: lease, then: ['webrtc', 'hls'] });
+  check('onAnswer(moq) opens the MoQ player', !!sb.moqOpts);
+  // Step down on a connect failure: reported with the stage, remembered, next rung from the engine's answer.
+  probe.next.push({ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: ['hls'] });
+  sb.moqOpts.onFail('connect', 'boom');
+  check('failure is reported to the engine with rung and stage', calls[0] && calls[0].rung === 'moq' && calls[0].stage === 'connect', JSON.stringify(calls));
+  check('failure is remembered for the device (15 minutes)', stored['r:moq'] === '1');
+  check('the MoQ player is closed on step-down', sb.moqClosed === 1);
+  check('the engine\'s next rung is tried (webrtc)', !!sb.rtcOpts && sb.rtcOpts.whep === 'whep');
+  probe.next.push({ v: 1, attach: { rung: 'hls' }, then: [] });
+  sb.rtcOpts.onFail('hook', 'element took no stream');
+  check('a hook failure is reported with stage hook', calls[1] && calls[1].rung === 'webrtc' && calls[1].stage === 'hook', JSON.stringify(calls[1]));
+  check('with no rung left the original HLS item is loaded again', hlsReloads === 1 && L.rung() === 'hls');
+  check('a rung is never tried twice in one load (no step up)', (() => { L.onAnswer({ v: 1, attach: lease, then: [] }); return sb.moqClosed === 1; })());
+  L.stop();
+  // Subtitles needed: stays on HLS from the start.
+  begin(); L.stop();
+  L.begin({ base: 'https://h/cast/t/', master: '', video: () => null, playerManager: pm, url: 'u', need: () => ({ subtitles: true }), reloadHls() {} });
+  const before = sb.moqOpts; sb.moqOpts = null;
+  L.onAnswer({ v: 1, attach: lease, then: [] });
+  check('subtitles needed: the MoQ rung is not started', sb.moqOpts === null); sb.moqOpts = before;
+  L.stop();
+  check('stop closes everything and clears the state', L.rung() === null);
+}
+
+console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
+process.exit(failed);

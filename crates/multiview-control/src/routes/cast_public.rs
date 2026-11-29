@@ -9,7 +9,7 @@
 //! * `POST /cast/{token}/report`: the receiver's state report.
 //! * `POST /cast/{token}/ladder`: the receiver's capability probe and the
 //!   engine's transport offer and clock pair (ADR-0114 decision 3).
-//! * `/cast/receiver/` (+ `index.html`, `probe.js`, `receiver.js`,
+//! * `/cast/receiver/` (+ `index.html`, `probe.js`, `ladder.js`, `moq.js`, `rtc.js`, `receiver.js`,
 //!   `receiver.css`): the
 //!   custom Web Receiver, embedded, under a strict CSP. These static routes
 //!   win over the token route.
@@ -43,6 +43,10 @@ pub const RECEIVER_CSP: &str = "default-src 'none'; script-src 'self' https://ww
 const INDEX_HTML: &str = include_str!("../cast_receiver/index.html");
 const RECEIVER_JS: &str = include_str!("../cast_receiver/receiver.js");
 const PROBE_JS: &str = include_str!("../cast_receiver/probe.js");
+const LADDER_JS: &str = include_str!("../cast_receiver/ladder.js");
+const MOQ_JS: &str = include_str!("../cast_receiver/moq.js");
+const MOQ_VENDOR_JS: &str = include_str!("../cast_receiver/moq-vendor.js");
+const RTC_JS: &str = include_str!("../cast_receiver/rtc.js");
 const RECEIVER_CSS: &str = include_str!("../cast_receiver/receiver.css");
 
 const MEDIA_METHODS: HeaderValue = HeaderValue::from_static("GET, HEAD, OPTIONS");
@@ -62,6 +66,10 @@ pub fn public_router() -> Router<AppState> {
         .route("/cast/receiver/index.html", get(receiver_index))
         .route("/cast/receiver/receiver.js", get(receiver_js))
         .route("/cast/receiver/probe.js", get(probe_js))
+        .route("/cast/receiver/ladder.js", get(ladder_js))
+        .route("/cast/receiver/moq.js", get(moq_js))
+        .route("/cast/receiver/moq-vendor.js", get(moq_vendor_js))
+        .route("/cast/receiver/rtc.js", get(rtc_js))
         .route("/cast/receiver/receiver.css", get(receiver_css))
         .route(
             "/cast/{token}/{file}",
@@ -705,6 +713,22 @@ async fn receiver_js() -> Response {
 
 async fn probe_js() -> Response {
     receiver_file("text/javascript; charset=utf-8", PROBE_JS)
+}
+
+async fn ladder_js() -> Response {
+    receiver_file("text/javascript; charset=utf-8", LADDER_JS)
+}
+
+async fn moq_js() -> Response {
+    receiver_file("text/javascript; charset=utf-8", MOQ_JS)
+}
+
+async fn moq_vendor_js() -> Response {
+    receiver_file("text/javascript; charset=utf-8", MOQ_VENDOR_JS)
+}
+
+async fn rtc_js() -> Response {
+    receiver_file("text/javascript; charset=utf-8", RTC_JS)
 }
 
 async fn receiver_css() -> Response {

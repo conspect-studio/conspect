@@ -405,6 +405,7 @@
     for (var j = 0; j < t.text.length; j++) { if (t.textActive.indexOf(t.text[j].trackId) >= 0) { text = t.text[j]; } }
     if (audio) { current.choice.audio = choiceOf(audio); }
     current.choice.text = text ? choiceOf(text) : null;
+    rungs('chosen', current.choice.audio, !!text);
     info('track choice: audio', JSON.stringify(current.choice.audio), 'text', JSON.stringify(current.choice.text));
     report('tracks');
     if (remoteOpen) { remoteRender(); }
@@ -514,6 +515,19 @@
   function ladder(what, opts) {
     var p = window.ConspectProbe;
     try { return p && typeof p[what] === 'function' ? p[what](opts) || null : null; } catch (e) { return null; }
+  }
+
+  /** ladder.js (ADR-0114 slices 4, 5), when it loaded: rungs('begin', opts), rungs('stop'), rungs('own', request), ... */
+  function rungs(what, arg, arg2) {
+    var l = window.ConspectLadder;
+    var fn = l ? l[what === 'chosen' ? 'chosen' : what] : null;
+    try { return typeof fn === 'function' ? fn(arg, arg2) : null; } catch (e) { return null; }
+  }
+
+  /** What the session must carry, for the ladder call: subtitles on, or the remembered audio track's name. */
+  function need() {
+    var c = current && current.choice;
+    return { subtitles: !!(c && c.text), audio: c && c.audio && c.audio.name ? c.audio.name : null };
   }
 
   function broadcast(report, senderId) {
@@ -746,6 +760,7 @@
 
   function onError(e) {
     if (e && e.detailedErrorCode === 905 && now() - rejectedAt < 2000) { return; }  // our own LOAD rejection
+    if (rungs('consume', 'error')) { return; }
     var err = describe(e || {});
     info('error', codeLine(err), 'severity', err.severity, 'kind', err.kind, err.master ? 'on master' : '');
     if (terminal || !current) { return; }
@@ -769,6 +784,7 @@
   function onFinished(e) {
     var reason = e && e.endedReason;
     info('media finished:', reason);
+    if (rungs('consume', 'finished')) { return; }
     tracksReady = false;
     pausedTimer = clear(pausedTimer);
     bufferingTimer = clear(bufferingTimer);
@@ -905,6 +921,7 @@
     var r = buildReport();
     broadcast(r);
     post(r);
+    if (window.ConspectLadder && window.ConspectLadder.rung && window.ConspectLadder.rung() !== 'hls') { return; }  // HLS-only catch-up
     var lat = r.stats ? r.stats.latency_s : null;
     var behind = behindLive();
     if (state !== 'playing' || lat === null || behind === null || now() - liveSeekAt < 60000) { return; }
@@ -961,6 +978,8 @@
   }
 
   function onLoad(request) {
+    // The ladder client's own LOAD of a MoQ / WebRTC picture (ladder.js): CAF plays it as it is.
+    if (rungs('own', request)) { return request; }
     var mine = selfLoad;
     selfLoad = false;
     var media = request && request.media ? request.media : null;
@@ -1039,7 +1058,11 @@
       probe(function (status, text) {
         if (gone(status)) { endCast(status); return; }
         if (status === 200) {
-          ladder('start', { base: current.base, master: text, video: mediaElement, playerManager: playerManager, loadUs: loadUs });
+          var load = { base: current.base, master: text, video: mediaElement, playerManager: playerManager, loadUs: loadUs,
+            need: need, reloadHls: reload };
+          ladder('start', load);
+          rungs('begin', { base: current.base, master: text, video: mediaElement, playerManager: playerManager,
+            url: current.url, customData: current.customData, metadata: current.metadata, need: need, reloadHls: reload });
         }
       });
     }
@@ -1421,6 +1444,22 @@
 
   playerManager.setMessageInterceptor(messages.MessageType.LOAD, onLoad);
   playerManager.setMessageInterceptor(messages.MessageType.EDIT_TRACKS_INFO, onEditTracks);
+  // A status of a MoQ / WebRTC picture carries the rung's blob: or placeholder URL: senders see the cast URL (a copy;
+  // writing into CAF's own object made it load that URL, ADR-0114 "Cast media status" rule 3).
+  playerManager.setMessageInterceptor(messages.MessageType.MEDIA_STATUS, function (status) {
+    try {
+      var url = rungs('senderUrl');
+      var media = status && status.media;
+      if (!url || !media || typeof media.contentUrl !== 'string' || media.contentUrl === url) { return status; }
+      var copy = {};
+      for (var k in status) { copy[k] = status[k]; }
+      var m = {};
+      for (var j in media) { m[j] = media[j]; }
+      m.contentUrl = url;
+      copy.media = m;
+      return copy;
+    } catch (e) { return status; }
+  });
   playerManager.setMessageInterceptor(messages.MessageType.EDIT_AUDIO_TRACKS, onEditAudioTracks);
   playerManager.setMediaPlaybackInfoHandler(playbackInfo);
   playerManager.addEventListener(EventType.PLAYER_LOAD_COMPLETE, function () { tracksReady = true; applyChoice(); report('loaded'); });

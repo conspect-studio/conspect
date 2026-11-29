@@ -59,7 +59,7 @@ export async function launchBrowser() {
   profiles.add(userDataDir);
   const browser = await puppeteer.launch({ handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false, userDataDir,
     executablePath: CHROME, headless: true, defaultViewport: { width: 1280, height: 720 },
-    args: [`--conspect-cast-harness=${process.env.HARNESS_RUN_ID || 'manual'}`, '--no-sandbox', '--ignore-certificate-errors', '--autoplay-policy=no-user-gesture-required', '--disable-gpu', '--mute-audio', '--disable-background-timer-throttling', '--disable-renderer-backgrounding']
+    args: [`--conspect-cast-harness=${process.env.HARNESS_RUN_ID || 'manual'}`, '--no-sandbox', '--ignore-certificate-errors', '--autoplay-policy=no-user-gesture-required', '--disable-gpu', '--mute-audio', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', ...(process.env.CAST_PROOF_CHROME_ARGS ? process.env.CAST_PROOF_CHROME_ARGS.split(' ') : [])]
   });
   track(browser.process());
   browser.process().once('exit', () => setTimeout(() => dropProfile(userDataDir), 200));

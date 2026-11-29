@@ -257,7 +257,7 @@ await new Promise((resolve) => {
   try { esprima = require('esprima'); } catch { /* checked */ }
   check('esprima is available (npm ci --prefix tools/cast-proof)', !!esprima);
   const ES6 = new Set(['ArrowFunctionExpression', 'TemplateLiteral', 'TaggedTemplateExpression', 'ClassDeclaration', 'ClassExpression', 'SpreadElement', 'RestElement', 'ForOfStatement', 'ObjectPattern', 'ArrayPattern', 'AssignmentPattern', 'AwaitExpression', 'YieldExpression', 'MetaProperty', 'Super', 'ImportDeclaration', 'ExportNamedDeclaration']);
-  for (const file of ['probe.js', 'receiver.js']) {
+  for (const file of ['probe.js', 'ladder.js', 'moq.js', 'rtc.js', 'receiver.js']) {
     if (!esprima) break;
     const found = [];
     const src = fs.readFileSync(path.join(dir, file), 'utf8');

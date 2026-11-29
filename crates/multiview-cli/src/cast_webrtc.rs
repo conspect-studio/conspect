@@ -126,8 +126,10 @@ pub struct CastWebRtcStats {
 /// cast output with viewers.
 pub struct CliCastWebRtc {
     handle: WhepServeHandle,
-    windows: WindowSubscriptionSlot,
-    epochs: crate::cast_output::CastOutputsSlot,
+    /// The run's registry and cast-outputs slots. They are installed by `main` after the unified WebRTC endpoint
+    /// is spawned, so a rung built before them resolves them on use (`None` here).
+    windows: Option<WindowSubscriptionSlot>,
+    epochs: Option<crate::cast_output::CastOutputsSlot>,
     feeds: Mutex<HashMap<String, Feed>>,
     stats: Arc<CastWebRtcStats>,
 }
@@ -137,8 +139,8 @@ impl CliCastWebRtc {
     #[must_use]
     pub fn new(
         handle: WhepServeHandle,
-        windows: WindowSubscriptionSlot,
-        epochs: crate::cast_output::CastOutputsSlot,
+        windows: Option<WindowSubscriptionSlot>,
+        epochs: Option<crate::cast_output::CastOutputsSlot>,
     ) -> Self {
         Self {
             handle,
@@ -155,6 +157,18 @@ impl CliCastWebRtc {
         Arc::clone(&self.stats)
     }
 
+    fn windows_slot(&self) -> Option<WindowSubscriptionSlot> {
+        self.windows
+            .clone()
+            .or_else(crate::cast_output::installed_cast_windows)
+    }
+
+    fn epochs_slot(&self) -> Option<crate::cast_output::CastOutputsSlot> {
+        self.epochs
+            .clone()
+            .or_else(crate::cast_output::installed_cast_outputs)
+    }
+
     fn feeds(&self) -> std::sync::MutexGuard<'_, HashMap<String, Feed>> {
         self.feeds.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -166,13 +180,17 @@ impl CliCastWebRtc {
     }
 
     fn start_feed(&self, config_id: &str) -> Result<Feed, CastWhepReject> {
-        let factory = self.windows.load().ok_or(CastWhepReject::Unavailable)?;
+        let factory = self
+            .windows_slot()
+            .and_then(|slot| slot.load())
+            .ok_or(CastWhepReject::Unavailable)?;
         let scope = multiview_control::WhepScope::Output(config_id.to_owned());
         let binding = factory
             .resolve(&scope)
             .map_err(|_| CastWhepReject::Unavailable)?;
         let epoch = self
-            .epochs
+            .epochs_slot()
+            .ok_or(CastWhepReject::Unavailable)?
             .load()
             .iter()
             .find(|e| e.id == config_id)
@@ -276,10 +294,12 @@ impl Retire {
 
 impl CastWebRtc for CliCastWebRtc {
     fn available(&self, config_id: &str) -> bool {
-        self.windows.load().is_some_and(|f| {
-            f.resolve(&multiview_control::WhepScope::Output(config_id.to_owned()))
-                .is_ok()
-        })
+        self.windows_slot()
+            .and_then(|slot| slot.load())
+            .is_some_and(|f| {
+                f.resolve(&multiview_control::WhepScope::Output(config_id.to_owned()))
+                    .is_ok()
+            })
     }
 
     fn negotiate(
@@ -298,7 +318,12 @@ impl CastWebRtc for CliCastWebRtc {
                 .filter(|f| !f.done.load(Ordering::Acquire) && !f.stop.load(Ordering::Acquire));
             if live.is_some_and(|feed| reserve(&feed.pending)) {
             } else {
-                let feed = self.start_feed(config_id)?;
+                let feed = self.start_feed(config_id).inspect_err(|_| {
+                    tracing::warn!(
+                        output = config_id,
+                        "cast WebRTC feed did not start (registry, epoch or subscription)"
+                    );
+                })?;
                 feeds.insert(config_id.to_owned(), feed);
             }
             let feed = feeds.get(config_id).ok_or(CastWhepReject::Unavailable)?;
@@ -340,7 +365,10 @@ impl CastWebRtc for CliCastWebRtc {
                 multiview_webrtc::WebRtcError::MalformedSdp(_)
                 | multiview_webrtc::WebRtcError::NoCompatibleCodec,
             ) => Err(CastWhepReject::Offer),
-            Err(_) => Err(CastWhepReject::Unavailable),
+            Err(error) => {
+                tracing::warn!(%error, "cast WebRTC negotiation refused");
+                Err(CastWhepReject::Unavailable)
+            }
         };
         // The viewer (if any) is in the list before the reservation ends.
         pending.fetch_sub(1, Ordering::AcqRel);
@@ -898,7 +926,11 @@ mod tests {
             tracks: Vec::new(),
         }]));
         Rig {
-            rung: Arc::new(CliCastWebRtc::new(handle.clone(), windows, outputs)),
+            rung: Arc::new(CliCastWebRtc::new(
+                handle.clone(),
+                Some(windows),
+                Some(outputs),
+            )),
             handle,
             factory,
             registry,

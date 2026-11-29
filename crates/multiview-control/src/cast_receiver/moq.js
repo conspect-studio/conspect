@@ -1,0 +1,586 @@
+/*
+ * Conspect Cast receiver: MoQ rung player (ADR-0114 slice 4). Plain script, ES5 syntax only. Loaded on demand by
+ * ladder.js after the engine offered `moq`, together with moq-vendor.js (global MoqVendor: @moq/net's WebTransport
+ * client and the hang CMAF segment writers, built by tools/cast-proof/moq-vendor).
+ *
+ * What it does: one WebTransport session per lease (authorized by the lease URL), subscribes to the `video` track and
+ * the chosen audio track of the lease's broadcast, wraps every received frame in a one-sample CMAF fragment
+ * (tfdt = timestamp - B, B = the first video keyframe's timestamp of the attachment; timescale 1 us) and appends it to
+ * the SourceBuffers of a MediaSource that CAF plays as a blob: URL in its own element. Bounded everywhere
+ * (decision 6, "Receiver buffers"): pending 60 fragments / 4 MiB / 1 s per track (soft reset), 2 s behind and 3 s
+ * ahead of the playhead and 16 MiB by the player's account (hard reset), one append at a time, 2 s without updateend
+ * (hard reset), one QuotaExceeded retry. No secrets: the lease URL is never logged.
+ *
+ * API: ConspectMoq.open(lease, opts) -> player. opts: {audioIndex, video: fn -> media element, onReady(), onFail(stage,
+ * detail), onSoft(cause), onHard(cause), onClosed(session)}. player: {url, mediaSource, B (us or null),
+ * setAudio(index), counts(), renew(lease), close(), engineTime(mediaTimeSec)}.
+ */
+(function (root) {
+  'use strict';
+
+  var MAX_PENDING_FRAGMENTS = 60;
+  var MAX_PENDING_BYTES = 4 * 1024 * 1024;
+  var MAX_PENDING_SPAN_US = 1000000;
+  var MAX_RETAINED_BYTES = 16 * 1024 * 1024;
+  var BACK_S = 2;
+  var AHEAD_JUMP_S = 1.5;
+  var AHEAD_HARD_S = 3;
+  var TARGET_S = 0.4;
+  var CATCH_UP_S = 0.8;
+  var APPEND_DEADLINE_MS = 2000;
+  var OPEN_DEADLINE_MS = 1500;
+  var GROUP_DEADLINE_MS = 3000;
+  var HOUSEKEEP_MS = 250;
+  var RING = 512;
+  var AUDIO_REANCHOR_US = 250000;
+  var AUDIO_REORDER_US = 120000;
+  var LOG = '[conspect-cast]';
+
+  function info() {
+    var a = Array.prototype.slice.call(arguments);
+    a.unshift(LOG);
+    try { console.info.apply(console, a); } catch (e) { /* console missing */ }
+  }
+  function now() { return root.performance && root.performance.now ? root.performance.now() : Date.now(); }
+
+  function b64hex(b64) {
+    if (!b64) { return undefined; }
+    var bin = root.atob(b64);
+    var out = '';
+    for (var i = 0; i < bin.length; i++) { var h = bin.charCodeAt(i).toString(16); out += h.length < 2 ? '0' + h : h; }
+    return out;
+  }
+
+  function concat(list, total) {
+    var out = new Uint8Array(total);
+    var o = 0;
+    for (var i = 0; i < list.length; i++) { out.set(list[i], o); o += list[i].length; }
+    return out;
+  }
+
+  // ---------------------------------------------------------------- per-track SourceBuffer queue
+
+  function Track(kind, mime, init, player) {
+    this.kind = kind; this.mime = mime; this.init = init; this.player = player;
+    this.sb = null; this.queue = []; this.bytes = 0; this.firstTs = null; this.lastTs = null;
+    this.inflight = null; this.timer = null; this.retry = null; this.quota = false; this.needKey = true;
+    this.ring = [];       // appended and not removed: {ts, size}
+    this.retained = 0;
+    this.lastDur = 33300;
+  }
+  Track.prototype.attach = function (ms) {
+    var self = this;
+    this.sb = ms.addSourceBuffer(this.mime);
+    try { this.sb.mode = 'segments'; } catch (e) { /* default */ }
+    this.sb.addEventListener('updateend', function () { self.updateEnd(); });
+    this.sb.addEventListener('error', function () { self.player.hard(self.kind + ' sourcebuffer error'); });
+    // Frames that arrived before the element opened the MediaSource are kept (pre-roll): the init segment goes first.
+    this.queue.unshift(this.init); this.bytes += this.init.length;
+    this.inflight = null; this.retry = null; this.quota = false; this.ring = []; this.retained = 0;
+    this.pump();
+  };
+  Track.prototype.clearTimer = function () { if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; } };
+  Track.prototype.push = function (frag, ts) {
+    this.queue.push(frag); this.bytes += frag.length;
+    if (this.firstTs === null) { this.firstTs = ts; }
+    this.lastTs = ts;
+    if (this.sb === null && (this.queue.length > MAX_PENDING_FRAGMENTS || this.lastTs - this.firstTs > MAX_PENDING_SPAN_US)) {
+      // Before the element opened the MediaSource: not a reset, just wait for the next keyframe.
+      this.dropPending(); this.player.needKey = true; this.player.audioFloor = null;
+      return;
+    }
+    if (this.queue.length > MAX_PENDING_FRAGMENTS || this.bytes > MAX_PENDING_BYTES ||
+        (this.firstTs !== null && this.lastTs - this.firstTs > MAX_PENDING_SPAN_US)) {
+      this.player.soft('pending overflow ' + this.kind + '');
+      return;
+    }
+    this.pump();
+  };
+  Track.prototype.dropPending = function () { this.queue = []; this.bytes = 0; this.firstTs = null; this.lastTs = null; };
+  Track.prototype.pump = function () {
+    var sb = this.sb;
+    if (!sb || sb.updating || this.inflight || this.player.ms.readyState !== 'open') { return; }
+    var buf;
+    var ts = this.lastTs;
+    if (this.retry) { buf = this.retry; this.retry = null; } else {
+      if (!this.queue.length) { return; }
+      buf = concat(this.queue, this.bytes);
+      this.dropPending();
+    }
+    this.inflight = buf;
+    var self = this;
+    this.clearTimer();
+    this.timer = setTimeout(function () { self.timer = null; self.player.hard('no updateend for 2 s (' + self.kind + ')'); }, APPEND_DEADLINE_MS);
+    try {
+      sb.appendBuffer(buf);
+      this.ring.push({ ts: ts, size: buf.length }); this.retained += buf.length;
+      if (this.ring.length > RING) { this.retained -= this.ring.shift().size; }
+    } catch (e) {
+      this.clearTimer();
+      if (e && e.name === 'QuotaExceededError' && !this.quota) {
+        this.quota = true; this.retry = buf; this.inflight = null;
+        var ct = this.player.currentTime();
+        try { sb.remove(0, Math.max(0, ct - 0.5)); } catch (e2) { this.player.hard('quota remove failed'); }
+        return;
+      }
+      this.inflight = null;
+      this.player.hard('append failed: ' + (e && e.name));
+    }
+  };
+  Track.prototype.updateEnd = function () {
+    this.clearTimer();
+    var wasRetry = this.retry !== null;
+    this.inflight = null;
+    if (!wasRetry) { this.quota = false; }
+    this.player.afterUpdate(this);
+    this.pump();
+  };
+  Track.prototype.trim = function (ct) {
+    var sb = this.sb;
+    if (!sb || sb.updating || this.inflight || this.retry || ct - BACK_S <= 0.5) { return; }
+    try {
+      if (sb.buffered.length && sb.buffered.start(0) < ct - BACK_S - 0.5) {
+        sb.remove(0, ct - BACK_S);
+        // The account: forget what was removed (appended before the playhead minus the back buffer).
+        var limit = ct - BACK_S;
+        while (this.ring.length > 1 && this.player.mediaSeconds(this.ring[0].ts) < limit) { this.retained -= this.ring.shift().size; }
+      }
+    } catch (e) { /* the next housekeeping tries again */ }
+  };
+
+  // ---------------------------------------------------------------- one transport session
+
+  function Session(player, lease, id) {
+    this.player = player; this.lease = lease; this.id = id; this.closed = false; this.conn = null;
+    this.abort = typeof AbortController === 'function' ? new AbortController() : null;
+    this.held = [];       // frames of a successor session, held until activation: {kind, ts, data, key}
+    this.heldBytes = 0;
+    this.firstKeyTs = null;
+    this.gotGroup = false;
+  }
+  Session.prototype.close = function () {
+    if (this.closed) { return; }
+    this.closed = true;
+    try { if (this.abort) { this.abort.abort(); } } catch (e) { /* ignore */ }
+    try { if (this.conn) { this.conn.close(); } } catch (e2) { /* ignore */ }
+    if (this.origin) { try { this.origin.close(); } catch (e3) { /* ignore */ } }
+  };
+  Session.prototype.open = function (cb) {
+    var self = this;
+    var V = root.MoqVendor;
+    var done = false;
+    function fail(why) { if (!done) { done = true; cb(why); } }
+    var timer = setTimeout(function () { fail('connect timeout'); }, OPEN_DEADLINE_MS);
+    try {
+      this.origin = new V.Origin.Producer();
+      V.Connection.connect({
+        url: new URL(this.lease.url), websocket: { enabled: false }, consume: this.origin,
+        signal: this.abort ? this.abort.signal : undefined
+      }).then(function (conn) {
+        clearTimeout(timer);
+        if (self.closed) { try { conn.close(); } catch (e) { /* ignore */ } fail('closed'); return; }
+        self.conn = conn;
+        conn.closed.then(function () { if (!self.closed) { self.player.sessionClosed(self); } });
+        if (!done) { done = true; cb(null); }
+      }, function (e) { clearTimeout(timer); fail('connect: ' + (e && e.message)); });
+    } catch (e) { clearTimeout(timer); fail('connect threw: ' + (e && e.message)); }
+  };
+  Session.prototype.subscribe = function () {
+    var self = this;
+    var V = root.MoqVendor;
+    var req = this.origin.request(V.Path.from(this.lease.broadcast));
+    var started = now();
+    function begin(bc) {
+      self.readTrack('video', bc.track('video'));
+      var idx = self.player.audioIndex;
+      var a = self.lease.audio && self.lease.audio[idx];
+      if (a) { self.audioName = a.track; self.readTrack('audio', bc.track(a.track)); }
+    }
+    var cur = req.active.peek();
+    if (cur) { begin(cur); } else {
+      var off = req.active.changed(function (bc) { if (bc && !self.closed) { begin(bc); } });
+      this.offActive = off;
+    }
+    this.req = req;
+    setTimeout(function () {
+      if (!self.closed && !self.gotGroup && !self.player.failed) { self.player.fail('first-frame', 'no group within ' + GROUP_DEADLINE_MS + ' ms'); }
+    }, GROUP_DEADLINE_MS - (now() - started));
+  };
+  Session.prototype.readTrack = function (kind, track) {
+    var self = this;
+    var V = root.MoqVendor;
+    var sub = track.subscribe(kind === 'audio' ? { maxAge: 1000 } : {});
+    function deliver(f, first) {
+      if (!f || !f.payload || f.payload.length === 0) { return; }
+      var dec = V.Varint.decode(f.payload);
+      var data = dec[1];
+      if (data.length > 0) { self.gotGroup = true; self.player.onFrame(self, kind, dec[0], data, first); }
+    }
+    if (kind === 'audio') {
+      // Audio: one MoQ group per few frames, delivered by independent QUIC streams that can overtake each other:
+      // arrival order (recvGroup) loses none; ordered() would skip every group that arrives late. The player puts
+      // the frames back in timestamp order (a small reorder window) before appending.
+      this.audioSub = sub;
+      (function nextGroup() {
+        if (self.closed) { return; }
+        sub.recvGroup().then(function (g) {
+          if (self.closed) { return; }
+          if (!g) { return; }
+          (function nextFrame() {
+            if (self.closed) { return; }
+            g.readFrame().then(function (f) {
+              if (self.closed) { return; }
+              if (!f) { nextGroup(); return; }
+              try { deliver(f, false); } catch (e) { self.player.hard('frame decode: ' + (e && e.message)); }
+              nextFrame();
+            }, function () { nextGroup(); });
+          }());
+        }, function (e) { if (!self.closed) { self.player.sessionClosed(self, e); } });
+      }());
+      return;
+    }
+    var ord = sub.ordered();
+    this.videoSub = ord;
+    function next() {
+      if (self.closed) { return; }
+      ord.readFrame().then(function (f) {
+        if (self.closed) { return; }
+        if (!f) { if (!self.closed) { self.player.sessionClosed(self); } return; }
+        try { deliver(f, f.frame === 0); } catch (e) { self.player.hard('frame decode: ' + (e && e.message)); }
+        next();
+      }, function (e) { if (!self.closed) { self.player.sessionClosed(self, e); } });
+    }
+    next();
+  };
+  Session.prototype.setAudio = function (idx) {
+    // Subscribe to another audio track on the same session; the old subscription is closed.
+    if (this.audioSub) { try { this.audioSub.close(); } catch (e) { /* ignore */ } this.audioSub = null; }
+    var a = this.lease.audio && this.lease.audio[idx];
+    var bc = this.req && this.req.active.peek();
+    if (a && bc) { this.audioName = a.track; this.readTrack('audio', bc.track(a.track)); }
+  };
+
+  // ---------------------------------------------------------------- the player
+
+  function Player(lease, opts) {
+    var V = root.MoqVendor;
+    this.opts = opts; this.lease = lease;
+    this.audioIndex = Math.max(0, Math.min((lease.audio || []).length - 1, opts.audioIndex || 0));
+    this.B = null; this.aNext = null; this.aq = []; this.starve = 0; this.failed = false; this.closed = false; this.ready = false;
+    this.soft_n = []; this.hard_n = []; this.softTotal = 0; this.hardTotal = 0; this.lastCause = null;
+    this.sessions = []; this.active = null; this.successor = null; this.seq = 0; this.sid = 0;
+    this.needKey = true; this.audioFloor = null; this.aTs = null;
+    var vd = b64hex(lease.video && lease.video.description);
+    this.vInit = V.createVideoInitSegment({ codec: lease.video.codec, codedWidth: lease.video.coded_width,
+      codedHeight: lease.video.coded_height, description: vd });
+    this.vMime = 'video/mp4; codecs="' + lease.video.codec + '"';
+    this.aInits = [];
+    for (var i = 0; i < (lease.audio || []).length; i++) {
+      var a = lease.audio[i];
+      this.aInits.push({ mime: 'audio/mp4; codecs="' + a.codec + '"', init: V.createAudioInitSegment({
+        codec: a.codec, sampleRate: a.sample_rate, numberOfChannels: a.number_of_channels, description: b64hex(a.description) }) });
+    }
+    this.newMediaSource();
+    var self = this;
+    this.timer = setInterval(function () { self.housekeep(); }, HOUSEKEEP_MS);
+  }
+
+  Player.prototype.video = function () { return this.opts.video ? this.opts.video() : null; };
+  Player.prototype.currentTime = function () { var v = this.video(); return v && isFinite(v.currentTime) ? v.currentTime : 0; };
+  /** Media seconds (element timeline) of a timestamp in us. */
+  Player.prototype.mediaSeconds = function (ts) { return this.B === null || ts === null ? 0 : (ts - this.B) / 1e6; };
+  /** Engine media time (us) of an element media time (s). */
+  Player.prototype.engineTime = function (sec) { return this.B === null ? null : sec * 1e6 + this.B; };
+
+  Player.prototype.newMediaSource = function () {
+    var self = this;
+    if (this.url) { try { root.URL.revokeObjectURL(this.url); } catch (e) { /* ignore */ } }
+    var ms = new root.MediaSource();
+    this.ms = ms;
+    this.url = root.URL.createObjectURL(ms);
+    this.vt = new Track('video', this.vMime, this.vInit, this);
+    this.at = null;
+    var ai = this.aInits[this.audioIndex];
+    if (ai) { this.at = new Track('audio', ai.mime, ai.init, this); }
+    this.needKey = true; this.audioFloor = null; this.aTs = null; this.aNext = null; this.aq = [];
+    ms.addEventListener('sourceopen', function () {
+      if (self.ms !== ms || self.closed) { return; }
+      try {
+        self.vt.attach(ms);
+        if (self.at) { self.at.attach(ms); }
+        try { ms.duration = Infinity; } catch (e) { /* live */ }
+        if (self.onOpen) { self.onOpen(); }
+      } catch (e2) { self.fail('connect', 'sourcebuffer: ' + (e2 && e2.message)); }
+    });
+    this.mediaSourceId = (this.mediaSourceId || 0) + 1;
+  };
+  Object.defineProperty(Player.prototype, 'mediaSource', { get: function () { return this.ms; } });
+
+  Player.prototype.counts = function () { return { soft: this.softTotal, hard: this.hardTotal, last: this.lastCause }; };
+
+  function budget(list, limit, ms) {
+    var t = now();
+    list.push(t);
+    while (list.length && t - list[0] > 60000) { list.shift(); }
+    return list.length > limit;
+  }
+
+  Player.prototype.fail = function (stage, detail) {
+    if (this.failed || this.closed) { return; }
+    this.failed = true;
+    info('moq failed:', stage, detail);
+    if (this.opts.onFail) { this.opts.onFail(stage, detail); }
+  };
+
+  /** Soft reset: drop pending fragments of both tracks and resume at the next video keyframe. */
+  Player.prototype.soft = function (cause) {
+    if (this.closed || this.failed) { return; }
+    this.softTotal += 1; this.lastCause = cause;
+    info('moq soft reset:', cause);
+    this.vt.dropPending(); if (this.at) { this.at.dropPending(); }
+    this.needKey = true; this.audioFloor = null; this.aNext = null; this.aq = [];
+    if (this.opts.onSoft) { this.opts.onSoft(cause); }
+    if (budget(this.soft_n, 10)) { this.fail('stall', 'more than 10 soft resets in 60 s'); }
+  };
+
+  /** Hard reset: a new MediaSource, loaded by CAF again (ladder.js); the session is kept. */
+  Player.prototype.hard = function (cause) {
+    if (this.closed || this.failed) { return; }
+    this.hardTotal += 1; this.lastCause = cause;
+    info('moq hard reset:', cause);
+    if (budget(this.hard_n, 3)) { this.fail('stall', 'more than 3 hard resets in 60 s'); return; }
+    var ms = this.ms;
+    this.vt.clearTimer(); if (this.at) { this.at.clearTimer(); }
+    this.newMediaSource();
+    try { if (ms.readyState === 'open') { ms.endOfStream(); } } catch (e) { /* ignore */ }
+    if (this.opts.onHard) { this.opts.onHard(cause); }
+  };
+
+  Player.prototype.onFrame = function (s, kind, ts, data, key) {
+    if (this.closed || this.failed) { return; }
+    if (s !== this.active) {
+      if (s === this.successor) { this.holdFrame(s, kind, ts, data, key); }
+      return;
+    }
+    this.accept(kind, ts, data, key);
+    this.checkSwitch(kind, ts);
+  };
+
+  Player.prototype.accept = function (kind, ts, data, key) {
+    var V = root.MoqVendor;
+    if (kind === 'video') {
+      if (this.needKey) {
+        if (!key) { return; }
+        this.needKey = false;
+        if (this.B === null) { this.B = ts; }
+        this.audioFloor = ts - 21334;     // audio older than the keyframe minus one AAC frame is dropped
+        this.vt.lastDur = 33300;
+        this.lastVTs = null;
+      }
+      if (this.lastVTs !== null && ts <= this.lastVTs) { this.soft('video frame out of order'); return; }
+      // The sample's duration is a hair under the spacing of the previous pair (frame spacing alternates 33366/33367 us):
+      // a duration that overruns the next frame's start makes the browser evict the frame it overlaps.
+      var dur = this.lastVTs !== null ? Math.min(200000, Math.max(1000, ts - this.lastVTs - 2)) : this.vt.lastDur;
+      this.vt.lastDur = dur;
+      this.lastVTs = ts;
+      var frag = V.encodeDataSegment({ kind: 'video', data: data, timestamp: ts - this.B, duration: dur, keyframe: !!key, sequence: ++this.seq });
+      this.vt.push(frag, ts);
+      if (!this.ready && this.vt.sb === null) { this.markReady(); }
+      else if (!this.ready) { this.markReady(); }
+    } else if (this.at) {
+      if (this.needKey || this.audioFloor === null || ts < this.audioFloor || this.B === null) { return; }
+      // The audio groups travel on independent QUIC streams and can overtake each other: frames wait in a reorder
+      // window of AUDIO_REORDER_US (at most about 10 frames) and are laid down in timestamp order. A frame older than
+      // one already laid down is dropped.
+      if (this.aTs !== null && ts <= this.aTs) { return; }
+      var q = this.aq;
+      var k = q.length;
+      while (k > 0 && q[k - 1].ts > ts) { k -= 1; }
+      if (k > 0 && q[k - 1].ts === ts) { return; }
+      q.splice(k, 0, { ts: ts, data: data });
+      var newest = q[q.length - 1].ts;
+      while (q.length && (q[0].ts <= newest - AUDIO_REORDER_US || q.length > 24)) { this.layAudio(q.shift()); }
+    }
+  };
+
+  /** Put one audio frame on the gapless timeline: back to back, one AAC frame each (see AUDIO_REANCHOR_US). */
+  Player.prototype.layAudio = function (f) {
+    var V = root.MoqVendor;
+    this.aTs = f.ts;
+    var rate = (this.lease.audio[this.audioIndex] && this.lease.audio[this.audioIndex].sample_rate) || 48000;
+    var step = 1024 * 1e6 / rate;
+    if (this.aNext === null || Math.abs(f.ts - this.aNext) > AUDIO_REANCHOR_US) { this.aNext = f.ts; }
+    var start = Math.floor(this.aNext);
+    this.aNext += step;
+    this.at.push(V.encodeDataSegment({ kind: 'audio', data: f.data, timestamp: Math.max(0, start - this.B), duration: Math.floor(this.aNext) - start, keyframe: true, sequence: ++this.seq }), start);
+  };
+
+  Player.prototype.markReady = function () {
+    if (this.ready) { return; }
+    this.ready = true;
+    if (this.opts.onReady) { this.opts.onReady(); }
+  };
+
+  // -------- session management: open, renew (make-before-break), unexpected close
+
+  Player.prototype.connect = function (lease, cb, asSuccessor) {
+    var self = this;
+    var s = new Session(this, lease, ++this.sid);
+    this.sessions.push(s);
+    s.open(function (err) {
+      if (err) { s.close(); cb(err); return; }
+      if (self.closed) { s.close(); return; }
+      if (asSuccessor) { self.successor = s; } else { self.active = s; }
+      try { s.subscribe(); } catch (e) { s.close(); cb('subscribe: ' + (e && e.message)); return; }
+      cb(null);
+    });
+  };
+
+  Player.prototype.start = function () {
+    var self = this;
+    this.connect(this.lease, function (err) { if (err) { self.fail('connect', err); } }, false);
+  };
+
+  /** A new lease: open a second session and hand over at its first video keyframe (no gap, no repeat). */
+  Player.prototype.renew = function (lease, cb) {
+    var self = this;
+    if (this.closed || this.failed) { cb && cb('closed'); return; }
+    if (this.successor) { this.successor.close(); this.successor = null; }
+    this.connect(lease, function (err) { if (err) { cb && cb(err); } else { cb && cb(null); } }, true);
+    setTimeout(function () {
+      if (self.successor && !self.successor.activated && !self.closed) { /* handover still pending: the old session runs on */ }
+    }, 0);
+  };
+
+  /** The active session ended (a take that ended the lease, the lease's expiry): continue on a new lease; a gap. */
+  Player.prototype.adopt = function (lease, cb) {
+    var self = this;
+    if (this.closed || this.failed) { cb && cb('closed'); return; }
+    var old = this.active;
+    this.active = null;
+    if (old) { old.close(); var i = this.sessions.indexOf(old); if (i >= 0) { this.sessions.splice(i, 1); } }
+    if (this.successor) { this.successor.close(); this.successor = null; }
+    this.needKey = true; this.audioFloor = null; this.aNext = null; this.aq = []; this.lastVTs = null; this.lease = lease;
+    this.vt.dropPending(); if (this.at) { this.at.dropPending(); }
+    this.connect(lease, function (err) { cb && cb(err); if (err) { self.fail('connect', err); } }, false);
+  };
+
+  Player.prototype.holdFrame = function (s, kind, ts, data, key) {
+    if (s.firstKeyTs === null) {
+      if (kind !== 'video' || !key) { return; }
+      s.firstKeyTs = ts;
+    }
+    s.held.push({ kind: kind, ts: ts, data: data, key: key });
+    s.heldBytes += data.length;
+    if (s.held.length > MAX_PENDING_FRAGMENTS * 2 || s.heldBytes > MAX_PENDING_BYTES) { s.close(); this.successor = null; return; }
+    this.checkSwitch(null, null);
+  };
+
+  Player.prototype.checkSwitch = function (kind, ts) {
+    var s = this.successor;
+    if (!s || s.firstKeyTs === null) { return; }
+    var ahead = this.lastVTs !== null && this.lastVTs >= s.firstKeyTs;
+    if (!ahead) { return; }
+    // The old session has reached the successor's first keyframe: hand over.
+    var old = this.active;
+    this.active = s; this.successor = null; s.activated = true;
+    this.lastVTs = s.firstKeyTs - 1;
+    var held = s.held; s.held = []; s.heldBytes = 0;
+    for (var i = 0; i < held.length; i++) {
+      if (held[i].kind === 'audio' && held[i].ts <= (this.aTs || 0)) { continue; }
+      this.accept(held[i].kind, held[i].ts, held[i].data, held[i].key);
+    }
+    if (old) { old.closed = true; var o = old; setTimeout(function () { o.closed = false; o.close(); }, 0); }
+    var idx = this.sessions.indexOf(old); if (idx >= 0) { this.sessions.splice(idx, 1); }
+    info('moq session handed over');
+  };
+
+  Player.prototype.sessionClosed = function (s, err) {
+    if (this.closed || this.failed) { return; }
+    if (s === this.successor) { this.successor = null; return; }
+    if (s !== this.active) { return; }
+    if (this.opts.onClosed) { this.opts.onClosed(s, err); }
+  };
+
+  Player.prototype.setAudio = function (idx) {
+    if (!this.lease.audio || idx < 0 || idx >= this.lease.audio.length || idx === this.audioIndex) { return false; }
+    this.audioIndex = idx;
+    // Same MediaSource: replace the audio SourceBuffer content ahead of the playhead with the new track.
+    var ai = this.aInits[idx];
+    var old = this.at;
+    if (old && old.sb) {
+      old.clearTimer();
+      try { this.ms.removeSourceBuffer(old.sb); } catch (e) { /* hard reset below */ this.hard('audio switch'); return true; }
+    }
+    this.at = new Track('audio', ai.mime, ai.init, this);
+    try { this.at.attach(this.ms); } catch (e2) { this.hard('audio switch attach'); return true; }
+    this.aTs = null; this.aNext = null; this.aq = []; this.audioFloor = this.lastVTs !== null ? this.lastVTs - 21334 : null;
+    var sessions = this.sessions;
+    for (var i = 0; i < sessions.length; i++) { if (!sessions[i].closed) { sessions[i].lease.audio = this.lease.audio; sessions[i].setAudio(idx); } }
+    return true;
+  };
+
+  // -------- the element: back buffer, playhead, ceilings
+
+  Player.prototype.afterUpdate = function (track) {
+    var v = this.video();
+    if (!v || !track.sb) { return; }
+    try {
+      if (track.kind === 'video' && track.sb.buffered.length && v.currentTime < track.sb.buffered.start(0) - 0.001) {
+        v.currentTime = track.sb.buffered.start(0);   // a new MediaSource starts at B-relative time, not at 0
+      }
+    } catch (e) { /* not ready */ }
+  };
+
+  Player.prototype.housekeep = function () {
+    if (this.closed || this.failed) { return; }
+    var v = this.video();
+    if (!v) { return; }
+    var ct = this.currentTime();
+    this.vt.trim(ct); if (this.at) { this.at.trim(ct); }
+    var retained = this.vt.retained + (this.at ? this.at.retained : 0);
+    if (retained > MAX_RETAINED_BYTES) { this.hard('retained bytes ' + retained); return; }
+    var sb = this.vt.sb;
+    if (!sb) { return; }
+    var end = null;
+    try { for (var i = 0; i < sb.buffered.length; i++) { if (ct >= sb.buffered.start(i) - 0.5 && ct <= sb.buffered.end(i) + 0.01) { end = sb.buffered.end(i); } } } catch (e) { end = null; }
+    if (end === null) {
+      try { for (var h = 0; h < sb.buffered.length; h++) { if (sb.buffered.start(h) > ct) { v.currentTime = sb.buffered.start(h); break; } } } catch (e6) { /* ignore */ }
+      return;
+    }
+    var ahead = end - ct;
+    if (v.readyState < 3 && sb.buffered.length > 1) {   // starving before a later range (a dropped window): jump the gap
+      try {
+        var last = sb.buffered.length - 1;
+        if (sb.buffered.start(last) > end && sb.buffered.end(last) - sb.buffered.start(last) > 0.25 && this.starve++ >= 1) { this.starve = 0; v.currentTime = sb.buffered.start(last); return; }
+      } catch (e7) { /* ignore */ }
+    } else { this.starve = 0; }
+    if (ahead < 0.05) {      // a gap (a soft reset, a new lease): data in a later range, jump to it
+      try { for (var g = 0; g < sb.buffered.length; g++) { if (sb.buffered.start(g) > ct + 0.02) { v.currentTime = sb.buffered.start(g); break; } } } catch (e5) { /* ignore */ }
+    }
+    if (ahead > AHEAD_HARD_S) { this.hard('buffered ahead ' + ahead.toFixed(2) + ' s'); return; }
+    if (ahead > AHEAD_JUMP_S || (!this.joined && ahead > 0.6)) {
+      this.joined = true;
+      try { v.currentTime = Math.max(0, end - TARGET_S); } catch (e2) { /* ignore */ }
+    } else if (ahead > CATCH_UP_S) { try { v.playbackRate = 1.03; } catch (e3) { /* ignore */ } }
+    else if (v.playbackRate !== 1) { try { v.playbackRate = 1; } catch (e4) { /* ignore */ } }
+    if (ahead > 0.05) { this.joined = true; }
+  };
+
+  Player.prototype.close = function () {
+    if (this.closed) { return; }
+    this.closed = true;
+    clearInterval(this.timer);
+    for (var i = 0; i < this.sessions.length; i++) { this.sessions[i].close(); }
+    this.sessions = [];
+    try { this.vt.clearTimer(); if (this.at) { this.at.clearTimer(); } } catch (e) { /* ignore */ }
+    var ms = this.ms; var url = this.url;
+    // The element still holds the URL until CAF unloads it: revoke after a moment.
+    setTimeout(function () { try { root.URL.revokeObjectURL(url); } catch (e2) { /* ignore */ } try { if (ms.readyState === 'open') { ms.endOfStream(); } } catch (e3) { /* ignore */ } }, 2000);
+  };
+
+  root.ConspectMoq = {
+    open: function (lease, opts) { var p = new Player(lease, opts); p.start(); return p; },
+    Player: Player
+  };
+}(this));

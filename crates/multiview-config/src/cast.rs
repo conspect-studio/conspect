@@ -177,6 +177,20 @@ mod tests {
         assert!(config.enables("moq"));
     }
 
+    /// The full low-latency ladder of ADR-0114 section 13 (mda001): MoQ, then
+    /// WebRTC, then HLS, in that offer order.
+    #[test]
+    fn the_full_moq_webrtc_hls_ladder_is_valid_and_ordered() {
+        let config = parse("ladder = [\"moq\", \"webrtc\", \"hls\"]");
+        config.validate().unwrap();
+        assert_eq!(config.ladder, ["moq", "webrtc", "hls"]);
+        assert!(config.enables("webrtc") && config.enables("moq"));
+        // A reordered ladder is still valid: the order is the operator's.
+        parse("ladder = [\"webrtc\", \"moq\", \"hls\"]")
+            .validate()
+            .unwrap();
+    }
+
     #[test]
     fn segment_ms_defaults_to_two_seconds_and_accepts_one_or_two() {
         assert_eq!(CastConfig::default().segment_ms, 2000);

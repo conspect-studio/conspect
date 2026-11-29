@@ -1191,6 +1191,13 @@ async fn receiver_app_routes_headers_and_precedence() {
         ),
         ("/cast/receiver/receiver.css", "text/css; charset=utf-8"),
         ("/cast/receiver/probe.js", "text/javascript; charset=utf-8"),
+        ("/cast/receiver/ladder.js", "text/javascript; charset=utf-8"),
+        ("/cast/receiver/moq.js", "text/javascript; charset=utf-8"),
+        (
+            "/cast/receiver/moq-vendor.js",
+            "text/javascript; charset=utf-8",
+        ),
+        ("/cast/receiver/rtc.js", "text/javascript; charset=utf-8"),
     ] {
         let r = send(
             &rig.router,
@@ -1277,6 +1284,11 @@ async fn receiver_app_routes_headers_and_precedence() {
         html.find("<script src=\"receiver.js\">").unwrap(),
     );
     assert!(p < r, "probe.js loads before receiver.js");
+    let l = html.find("<script src=\"ladder.js\">").unwrap();
+    assert!(
+        p < l && l < r,
+        "ladder.js loads between probe.js and receiver.js"
+    );
 }
 
 /// Captures every tracing event and span field as text.
