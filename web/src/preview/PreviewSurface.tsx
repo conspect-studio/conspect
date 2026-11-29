@@ -303,7 +303,7 @@ export function PreviewSurface({
     <p role="status" className="px-3 py-1 text-xs text-muted-foreground" data-testid="moq-fallback-note" data-reason={moqReason}>
       {moqReason === 'forbidden'
         ? <Trans>MoQ video was refused: this account has no access to it. Showing the next available preview.</Trans>
-        : <Trans>MoQ video is not in use ({moqReason}). Showing the next available preview.</Trans>}
+        : <Trans>MoQ video is not in use. Showing the next available preview.</Trans>}
     </p>
   );
   const withNote = (rung: JSX.Element): JSX.Element => {
