@@ -71,7 +71,7 @@ export function useCastReceiver(): {
   const config = useCastConfig(supported ? 30_000 : false, supported);
   const appId = config.data?.receiver_app_id ?? null;
   const namespace = config.data?.namespace ?? CAST_NAMESPACE;
-  const ready = config.data !== undefined;
+  const ready = config.data !== undefined && appId !== null;
   useEffect(() => {
     if (ready) controller.configure({ appId, namespace });
   }, [controller, ready, appId, namespace]);

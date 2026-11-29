@@ -260,6 +260,10 @@ const press = (ctx, key, keyCode) => ctx.page.evaluate((k, c) => {
   const e = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true });
   Object.defineProperty(e, 'keyCode', { get: () => c });
   (document.activeElement || document.body).dispatchEvent(e);
+  const u = new KeyboardEvent('keyup', { key: k, bubbles: true, cancelable: true });
+  Object.defineProperty(u, 'keyCode', { get: () => c });
+  (document.activeElement || document.body).dispatchEvent(u);
+  window.__lastKeyupPrevented = u.defaultPrevented;
   return e.defaultPrevented;
 }, key, keyCode);
 /** Is any CAF-native control (bar, CC button, LIVE badge) visible? Looks through CAF's shadow roots. */
@@ -307,7 +311,12 @@ async function caseG() {
     await press(ctx, '', 4);
     checks.push(check('Back closes it', !(await panel(ctx)).visible, 'hidden', 'hidden'));
     const left = await press(ctx, '', 4);
-    checks.push(check('a second Back right after is left to the platform (not consumed)', !left && !(await panel(ctx)).visible, `prevented ${left}`, 'not prevented'));
+    const upPrev = await ctx.page.evaluate(() => window.__lastKeyupPrevented);
+    checks.push(check('a second Back right after is left to the platform (keydown and keyup not consumed)', !left && !upPrev && !(await panel(ctx)).visible, `prevented ${left}/${upPrev}`, 'not prevented'));
+    await press(ctx, '', 85);                            // MEDIA_PLAY_PAUSE keyCode, panel closed
+    checks.push(check('media key keyup is never consumed', !(await ctx.page.evaluate(() => window.__lastKeyupPrevented)), 'not prevented', 'not prevented'));
+    const vis = await ctx.page.evaluate(() => { const v = window.__probe && window.__probe.video; const r = v && v.getBoundingClientRect(); return r ? r.width * r.height : 0; });
+    checks.push(check('the video still has a visible box', vis > 10000, String(vis), '> 10000'));
     await sleep(4200);
     await press(ctx, '', 20);                            // DPAD_DOWN opens too
     checks.push(check('D-pad Down also opens it', (await panel(ctx)).visible, 'visible', 'visible'));

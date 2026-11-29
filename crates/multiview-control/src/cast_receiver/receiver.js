@@ -575,8 +575,9 @@
     var body = JSON.stringify(report);
     // Over the engine's limit (in UTF-8 bytes, as the engine counts): the tracks go first (the sender has them in
     // MEDIA_STATUS), then the device string.
-    if (utf8Length(body) > MAX_REPORT_BODY && report.tracks) { report.tracks = null; body = JSON.stringify(report); }
     if (utf8Length(body) > MAX_REPORT_BODY && report.keys) { report.keys = report.keys.slice(-3); body = JSON.stringify(report); }
+    if (utf8Length(body) > MAX_REPORT_BODY && report.tracks) { report.tracks = null; body = JSON.stringify(report); }
+    if (utf8Length(body) > MAX_REPORT_BODY && report.keys) { report.keys = null; body = JSON.stringify(report); }
     if (utf8Length(body) > MAX_REPORT_BODY) { report.device = report.device.slice(0, 60); body = JSON.stringify(report); }
     if (utf8Length(body) > MAX_REPORT_BODY) { return; }
     try {
@@ -1123,7 +1124,7 @@
       behind: '{0} s behind live', latencyUnknown: 'latency unknown',rung: 'via {0}',
       hint: 'Up/Down: choose \u00b7 Left/Right: audio or subtitles \u00b7 OK: apply \u00b7 Back: close',
       changed: '{0}: {1}',
-      pressOk: 'Press OK for audio & subtitles'
+      pressOk: 'Press OK or any arrow for audio & subtitles'
     },
     de: {
       title: 'Wiedergabe-Einstellungen', audio: 'Audio', subtitles: 'Untertitel', off: 'Aus', selected: 'Ausgew\u00e4hlt',
@@ -1132,7 +1133,7 @@
       behind: '{0} s hinter Live', latencyUnknown: 'Latenz unbekannt',rung: 'via {0}',
       hint: 'Hoch/Runter: w\u00e4hlen \u00b7 Links/Rechts: Audio oder Untertitel \u00b7 OK: \u00fcbernehmen \u00b7 Zur\u00fcck: schlie\u00dfen',
       changed: '{0}: {1}',
-      pressOk: 'OK dr\u00fccken f\u00fcr Audio & Untertitel'
+      pressOk: 'OK oder Pfeiltaste: Audio & Untertitel'
     },
     fr: {
       title: 'Param\u00e8tres de lecture', audio: 'Audio', subtitles: 'Sous-titres', off: 'D\u00e9sactiv\u00e9s', selected: 'S\u00e9lectionn\u00e9',
@@ -1141,7 +1142,7 @@
       behind: '{0} s de retard sur le direct', latencyUnknown: 'latence inconnue',rung: 'via {0}',
       hint: 'Haut/Bas : choisir \u00b7 Gauche/Droite : audio ou sous-titres \u00b7 OK : valider \u00b7 Retour : fermer',
       changed: '{0} : {1}',
-      pressOk: 'Appuyez sur OK pour l\u2019audio et les sous-titres'
+      pressOk: 'OK ou fl\u00e8che : audio et sous-titres'
     },
     es: {
       title: 'Ajustes de reproducci\u00f3n', audio: 'Audio', subtitles: 'Subt\u00edtulos', off: 'Desactivados', selected: 'Seleccionado',
@@ -1150,7 +1151,7 @@
       behind: '{0} s por detr\u00e1s del directo', latencyUnknown: 'latencia desconocida',rung: 'v\u00eda {0}',
       hint: 'Arriba/Abajo: elegir \u00b7 Izquierda/Derecha: audio o subt\u00edtulos \u00b7 OK: aplicar \u00b7 Atr\u00e1s: cerrar',
       changed: '{0}: {1}',
-      pressOk: 'Pulsa OK para audio y subt\u00edtulos'
+      pressOk: 'OK o flecha: audio y subt\u00edtulos'
     }
   };
   var REMOTE_HIDE_MS = 15000;                 // the panel closes after this long without a key
@@ -1301,6 +1302,7 @@
   }
 
   var remoteSig = '';
+  try { document.documentElement.setAttribute('lang', remoteLang); } catch (eLang) { /* none */ }
   var hintShownForLoad = false;
   var remoteLive = document.getElementById('remote-live');
 
@@ -1521,7 +1523,7 @@
    * never sees a key we take. The first navigation key opens the panel; the next ones act on it.
    */
   function onRemoteKey(e) {
-    if (e && e.repeat) { if (remoteOpen) { e.preventDefault(); e.stopPropagation(); } return; }   // a held key never opens, then selects
+    if (e && e.repeat) { if (remoteOpen) { consumedKeys[keyId(e)] = true; e.preventDefault(); e.stopPropagation(); } return; }   // a held key never opens, then selects
     var action = classifyKey(e, remoteOpen);
     logKey(e, action);
     // Back must always be able to leave the app: it opens the panel once, and a second Back soon after closing it is left alone.
@@ -1533,9 +1535,10 @@
     if (action === 'open') {
       if (!current) { return; }
       remoteShow();
-      if (remoteOpen) { hintHide(); e.preventDefault(); e.stopPropagation(); }
+      if (remoteOpen) { hintHide(); consumedKeys[keyId(e)] = true; e.preventDefault(); e.stopPropagation(); }
       return;
     }
+    consumedKeys[keyId(e)] = true;
     e.preventDefault();
     e.stopPropagation();
     if (action === 'close') { remoteClose(); hintShow(); return; }
@@ -1548,10 +1551,16 @@
 
   window.addEventListener('keydown', onRemoteKey, true);
   // CAF may also act on keyup/keypress; while we own a key it must not see those either.
+  // Only the keys whose keydown WE consumed lose their keyup/keypress: Back left to the platform, media and volume keys
+  // are never eaten, whatever the panel is doing.
+  var consumedKeys = {};
+  function keyId(e) { return String(e && e.key) + '/' + String(e && e.keyCode); }
   function eatKeyUp(e) {
-    if (!current || isSystemKey(e)) { return; }
-    var action = classifyKey(e, remoteOpen);
-    if (action || remoteOpen) { e.preventDefault(); e.stopPropagation(); }
+    var id = keyId(e);
+    if (consumedKeys[id]) {
+      e.preventDefault(); e.stopPropagation();
+      if (e.type === 'keyup') { delete consumedKeys[id]; }
+    }
   }
   window.addEventListener('keyup', eatKeyUp, true);
   window.addEventListener('keypress', eatKeyUp, true);
@@ -1579,7 +1588,7 @@
       if (root && !root.getElementById('conspect-hide')) {
         var st = document.createElement('style');
         st.id = 'conspect-hide';
-        st.textContent = 'cast-media-controls, .controls, .controls-container, .bottom-controls, [class*="control"], [id*="control"] { display: none !important; visibility: hidden !important; }';
+        st.textContent = 'cast-media-controls, .controls, .controls-container, .bottom-controls { display: none !important; visibility: hidden !important; }';
         root.appendChild(st);
       }
     } catch (e2) { info('native ui not hidden:', e2 && e2.message); }
