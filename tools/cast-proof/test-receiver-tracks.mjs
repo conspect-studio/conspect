@@ -272,11 +272,25 @@ const native = (ctx) => ctx.page.evaluate(() => {
   const hits = [];
   const walk = (root) => { for (const el of root.querySelectorAll('*')) {
     const id = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '') + ' ' + el.localName;
-    if (/control|cast-media-controls|progress|live|caption|subtitle-button/i.test(id) && !/^video$/i.test(el.localName) && !el.closest('#remote, #brand') && vis(el)) hits.push(el.localName + '#' + el.id + '.' + el.className);
+    if (/control|cast-media-controls|progress|live|caption|subtitle-button/i.test(id) && !/^video$/i.test(el.localName) && !el.closest('#remote') && vis(el)) hits.push(el.localName + '#' + el.id + '.' + el.className);
     if (el.shadowRoot) walk(el.shadowRoot); } };
   walk(document); const p = document.getElementById('player'); if (p && p.shadowRoot) walk(p.shadowRoot);
-  const b = document.getElementById('brand'); const h = document.getElementById('brand-hint');
-  return { visible: hits.length > 0, hits: hits.slice(0, 6), brand: !!b && vis(b), hint: h ? h.textContent : '' };
+  return { visible: hits.length > 0, hits: hits.slice(0, 6) };
+});
+/** Walk the whole DOM (and shadow roots): anything visible that is not the video / its player host? Text, paint or border count. */
+const chrome = (ctx) => ctx.page.evaluate(() => {
+  const hits = [];
+  const seen = (el) => { const cs = getComputedStyle(el); const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0 || cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+    const own = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+    const bg = cs.backgroundColor; const painted = bg && !/^rgba\(0, 0, 0, 0\)$|^transparent$/.test(bg) && !/^rgb\(0, 0, 0\)$/.test(bg);
+    const border = parseFloat(cs.borderTopWidth) > 0 && cs.borderTopStyle !== 'none';
+    return own || painted || border || cs.backgroundImage !== 'none' || /^(img|svg|canvas|button|input)$/i.test(el.localName); };
+  const walk = (root) => { for (const el of root.querySelectorAll('*')) {
+    if (!/^(video|cast-media-player|script|style|link|meta|title|head|html|body)$/i.test(el.localName) && !el.closest('video') && !el.querySelector('video') && !(el.shadowRoot && el.shadowRoot.querySelector('video')) && seen(el)) hits.push(el.localName + '#' + el.id + '.' + (typeof el.className === 'string' ? el.className : ''));
+    if (el.shadowRoot) walk(el.shadowRoot); } };
+  walk(document);
+  return hits.slice(0, 8);
 });
 const panel = (ctx) => ctx.page.evaluate(() => {
   const el = document.getElementById('remote'); const cs = getComputedStyle(el);
@@ -299,10 +313,14 @@ async function caseG() {
     checks.push(check('panel closed while playing', !(await panel(ctx)).visible, 'hidden', 'hidden'));
     const nat0 = await native(ctx);
     checks.push(check('CAF native bar/CC is not visible while playing', !nat0.visible, JSON.stringify(nat0), 'none visible'));
-    checks.push(check('branding is visible while playing with the OK hint', nat0.brand && /OK/.test(nat0.hint), JSON.stringify(nat0), 'brand + hint'));
+    const ch0 = await chrome(ctx);
+    checks.push(check('nothing at all is displayed during playback with no key pressed (DOM + computed style)', ch0.length === 0, JSON.stringify(ch0), 'no visible element'));
+    await sleep(7000);
+    checks.push(check('still nothing after the old hint window', (await chrome(ctx)).length === 0, 'none', 'none'));
     const prevented = await press(ctx, '', 19);          // DPAD_UP, as Google TV delivers it (key empty)
     let p = await panel(ctx);
     checks.push(check('D-pad Up (keyCode 19) opens OUR panel at once and is consumed', p.visible && prevented, `visible ${p.visible}, prevented ${prevented}`, 'visible, prevented'));
+    checks.push(check('our panel is the only thing displayed after a key', (await chrome(ctx)).every((h) => /^(div|span)#remote|remote-/.test(h) || /remote/.test(h)), 'only #remote*', 'only panel'));
     const nat1 = await native(ctx);
     checks.push(check('no native bar is visible with our panel open', !nat1.visible, JSON.stringify(nat1), 'none visible'));
     await sleep(1500);

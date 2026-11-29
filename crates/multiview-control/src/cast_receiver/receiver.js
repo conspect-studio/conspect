@@ -170,7 +170,6 @@
     state = next;
     overlay.setAttribute('data-state', next);
     remoteStateChanged();
-    brandStateChanged();
     var title = current && current.title ? current.title : '';
     elBusyTitle.textContent = title;
     elBusyLine.textContent = next === 'buffering' ? 'Buffering' : (retryCount > 0 ? 'Reconnecting' : 'Connecting');
@@ -1124,7 +1123,6 @@
       behind: '{0} s behind live', latencyUnknown: 'latency unknown',rung: 'via {0}',
       hint: 'Up/Down: choose \u00b7 Left/Right: audio or subtitles \u00b7 OK: apply \u00b7 Back: close',
       changed: '{0}: {1}',
-      pressOk: 'Press OK or any arrow for audio & subtitles'
     },
     de: {
       title: 'Wiedergabe-Einstellungen', audio: 'Audio', subtitles: 'Untertitel', off: 'Aus', selected: 'Ausgew\u00e4hlt',
@@ -1133,7 +1131,6 @@
       behind: '{0} s hinter Live', latencyUnknown: 'Latenz unbekannt',rung: 'via {0}',
       hint: 'Hoch/Runter: w\u00e4hlen \u00b7 Links/Rechts: Audio oder Untertitel \u00b7 OK: \u00fcbernehmen \u00b7 Zur\u00fcck: schlie\u00dfen',
       changed: '{0}: {1}',
-      pressOk: 'OK oder Pfeiltaste: Audio & Untertitel'
     },
     fr: {
       title: 'Param\u00e8tres de lecture', audio: 'Audio', subtitles: 'Sous-titres', off: 'D\u00e9sactiv\u00e9s', selected: 'S\u00e9lectionn\u00e9',
@@ -1142,7 +1139,6 @@
       behind: '{0} s de retard sur le direct', latencyUnknown: 'latence inconnue',rung: 'via {0}',
       hint: 'Haut/Bas : choisir \u00b7 Gauche/Droite : audio ou sous-titres \u00b7 OK : valider \u00b7 Retour : fermer',
       changed: '{0} : {1}',
-      pressOk: 'OK ou fl\u00e8che : audio et sous-titres'
     },
     es: {
       title: 'Ajustes de reproducci\u00f3n', audio: 'Audio', subtitles: 'Subt\u00edtulos', off: 'Desactivados', selected: 'Seleccionado',
@@ -1151,7 +1147,6 @@
       behind: '{0} s por detr\u00e1s del directo', latencyUnknown: 'latencia desconocida',rung: 'v\u00eda {0}',
       hint: 'Arriba/Abajo: elegir \u00b7 Izquierda/Derecha: audio o subt\u00edtulos \u00b7 OK: aplicar \u00b7 Atr\u00e1s: cerrar',
       changed: '{0}: {1}',
-      pressOk: 'OK o flecha: audio y subt\u00edtulos'
     }
   };
   var REMOTE_HIDE_MS = 15000;                 // the panel closes after this long without a key
@@ -1303,7 +1298,6 @@
 
   var remoteSig = '';
   try { document.documentElement.setAttribute('lang', remoteLang); } catch (eLang) { /* none */ }
-  var hintShownForLoad = false;
   var remoteLive = document.getElementById('remote-live');
 
   function remoteLangTag() {
@@ -1453,37 +1447,9 @@
     scheduleCapture();            // remembers language + name, reports to the senders, then re-renders from CAF's truth
   }
 
-  // ---------------------------------------------------------------- branding + key hint + key probe (P6)
-  // CAF's own player bar (LIVE, [CC], no audio choice) is never ours to show: the panel above is the only control.
-  // The wordmark stays in a corner while a picture plays; the hint appears for a few seconds at the start of a
-  // picture and after every key, then fades.
-  var HINT_MS = 6000;
-  var brandEl = document.getElementById('brand');
-  var brandHint = document.getElementById('brand-hint');
-  var hintTimer = null;
+  // ---------------------------------------------------------------- key probe (P6)
+  // CAF's own player bar is never shown and nothing else is drawn during playback: the panel opens only on a key.
   var keyReportTimer = null;
-
-  function brandStateChanged() {
-    if (!brandEl) { return; }
-    var show = state === 'playing' || state === 'buffering';
-    brandEl.setAttribute('data-show', show ? 'true' : 'false');
-    if (state === 'playing' && !hintShownForLoad) { hintShownForLoad = true; hintShow(); }
-    if (state === 'idle' || state === 'error') { hintShownForLoad = false; hintHide(); }
-  }
-
-  function hintShow() {
-    if (!brandHint || remoteOpen || !current) { return; }
-    brandHint.textContent = remoteStrings.pressOk;
-    brandHint.setAttribute('lang', remoteLang);
-    brandHint.setAttribute('data-on', 'true');
-    hintTimer = clear(hintTimer);
-    hintTimer = setTimeout(hintHide, HINT_MS);
-  }
-
-  function hintHide() {
-    hintTimer = clear(hintTimer);
-    if (brandHint) { brandHint.setAttribute('data-on', 'false'); }
-  }
 
   /** Remember what a key press looked like (key, code, keyCode, which), for the report's `keys`. */
   function logKey(e, action) {
@@ -1512,14 +1478,6 @@
     return k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || c === 27 || c === 4 || c === 461 || c === 10009;
   }
 
-  /** Whether a key event belongs to the platform (volume, power, media transport) and must not be consumed. */
-  function isSystemKey(e) {
-    var c = e && typeof e.keyCode === 'number' ? e.keyCode : 0;
-    var k = e && typeof e.key === 'string' ? e.key : '';
-    return k.indexOf('Audio') === 0 || k.indexOf('Media') === 0 && k !== 'MediaTrackSelect' || k === 'Power' || k === 'Shift' || k === 'Control' || k === 'Alt' || k === 'Meta' ||
-      c === 24 || c === 25 || c === 164 || c === 165 || c === 166 || c === 175 || c === 174 || c === 173;
-  }
-
   /**
    * Every key goes through here first, in the capture phase on window: CAF's own key handling (which shows its bar)
    * never sees a key we take. The first navigation key opens the panel; the next ones act on it.
@@ -1533,17 +1491,17 @@
       if (now() - lastBackCloseAt < BACK_GRACE_MS) { return; }
     }
     if (action === 'close' && isBackKey(e)) { lastBackCloseAt = now(); }
-    if (!action) { if (current && !remoteOpen && !isSystemKey(e)) { hintShow(); } return; }
+    if (!action) { return; }
     if (action === 'open') {
       if (!current) { return; }
       remoteShow();
-      if (remoteOpen) { hintHide(); consumedKeys[keyId(e)] = true; e.preventDefault(); e.stopPropagation(); }
+      if (remoteOpen) { consumedKeys[keyId(e)] = true; e.preventDefault(); e.stopPropagation(); }
       return;
     }
     consumedKeys[keyId(e)] = true;
     e.preventDefault();
     e.stopPropagation();
-    if (action === 'close') { remoteClose(); hintShow(); return; }
+    if (action === 'close') { remoteClose(); return; }
     remoteArmHide();
     if (action === 'select') { remoteSelect(); return; }
     var lens = [remoteRows.audio.length, remoteRows.text.length];
