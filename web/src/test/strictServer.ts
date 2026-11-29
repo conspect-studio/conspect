@@ -12,7 +12,7 @@ export function createStrictServer(...handlers: Parameters<typeof setupServer>):
   server.events.on('request:unhandled', ({ request }) => {
     unhandled.push(`${request.method} ${request.url}`);
   });
-  beforeAll(() => server.listen());
+  beforeAll(() => { server.listen(); });
   afterEach(() => {
     const seen = unhandled.splice(0);
     server.resetHandlers();
@@ -20,6 +20,6 @@ export function createStrictServer(...handlers: Parameters<typeof setupServer>):
       throw new Error(`unmocked HTTP request(s): ${seen.join(', ')}`);
     }
   });
-  afterAll(() => server.close());
+  afterAll(() => { server.close(); });
   return server;
 }
