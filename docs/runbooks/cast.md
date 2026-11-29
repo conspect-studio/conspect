@@ -51,7 +51,7 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
    Receiver: the stream plays, with Google's buffering defaults, no Conspect screen and no receiver diagnostics.
 4. Engine-side casting ("Cast from the engine", ADR-M011) also needs `[control] cast_media_base` set to the
    engine's public `https://` base, and the `devices-net` + `discovery` features (in the shipped presets).
-5. Fast HLS preset: `[cast] segment_ms = 1000` (default 2000; only 1000 and 2000 are accepted) cuts 1 s segments on the
+5a. Fast HLS preset: `[cast] segment_ms = 1000` (default 2000; only 1000 and 2000 are accepted) cuts 1 s segments on the
    1 s GOP and keeps the 10-segment window. The hosted receiver detects it from the EXTINF values in `video.m3u8` and
    switches to 3 s presentation delay, 1.5 s rebuffering goal and 6 s buffering goal: about 3.8 s behind live in the
    cast-proof harness against 7.9 s for 2 s segments. Takes effect on engine restart / config apply of the pipeline;

@@ -983,6 +983,8 @@
       failure.reason = messages.ErrorReason.INVALID_REQUEST;
       return failure;
     }
+    fast = false;                           // the default preset until detectPreset answers for this load
+    presentationDelay = PRESENTATION_DELAY_S;
     var custom = media.customData || {};
     var title = typeof custom.title === 'string' ? custom.title :
         (media.metadata && typeof media.metadata.title === 'string' ? media.metadata.title : '');
@@ -1042,8 +1044,11 @@
     if (custom.debug === true) { loadDebugOverlay(); }
     setState('loading', 'load accepted');
     // CAF waits for the promise: the preset (Shaka goals for 1 s or 2 s segments) is chosen before the player loads.
+    var presetGeneration = loadGeneration;
     return new Promise(function (resolve) {
       detectPreset(parsed.base, function (isFast) {
+        // A newer LOAD, a stop or a reject moved on meanwhile: this answer must not install its preset (MEDIA-2).
+        if (presetGeneration !== loadGeneration) { resolve(request); return; }
         fast = isFast;
         presentationDelay = isFast ? FAST_PRESENTATION_DELAY_S : PRESENTATION_DELAY_S;
         info('segment preset:', isFast ? '1 s (fast)' : '2 s (default)');
