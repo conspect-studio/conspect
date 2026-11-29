@@ -1408,6 +1408,76 @@ control run (its negative control is `n_a_shared_stall_fails_the_relative_isolat
 **Not built here.** The receiver's `rtc.js` and the hook; a live-socket WebRTC session in a test (the transport
 tests drive str0m sans-IO); the device tests.
 
+### 13. Receiver rungs (slices 4 and 5, receiver half, as built)
+
+The Web Receiver now plays the MoQ and WebRTC rungs the engine offers. Files (all ES5, loaded by `index.html`
+after `probe.js`; `moq.js`, `moq-vendor.js` and `rtc.js` only when the engine offered that rung):
+`ladder.js` (the client: attempt, deadline, step-down, memory, tracks), `moq.js` (WebTransport session and MSE
+player), `moq-vendor.js` (`@moq/net` 0.4.7 and the `@moq/hang` CMAF writers 0.5.4, MIT OR Apache-2.0, built by
+`tools/cast-proof/moq-vendor`, 360 KB), `rtc.js` (WHEP and the element hook). `receiver.js` gained `rungs()` calls
+in `onLoad` (own loads pass), the error and finish handlers (the ladder consumes the events of its own swap),
+`captureChoice` (track choice) and a `MEDIA_STATUS` interceptor that gives senders the cast URL back (a copy).
+
+**Flow.** HLS starts as before. The probe's answer names the rung; `ladder.js` builds the rung's player and, once
+CAF is `PLAYING` (a replacement during CAF's own load ends in an unhandled rejection inside CAF), loads the same
+item with `contentUrl` = the MoQ `MediaSource`'s `blob:` URL or the WebRTC placeholder, with a per-load
+`PlaybackConfig` (`autoResumeDuration` 0.1 s: CAF's default holds playback until seconds are buffered). First frame
+is counted from presented frames after the swap. Deadline 3 s per rung; no frame for 2 s, a transport closed more
+than 3 times in 10 s, or two latency windows over three times the target step down: the next ladder call carries
+`failed`, the engine answers with the next rung, HLS is the floor (`reload`). A failed rung is written to the 15
+minute memory; there is no step up inside a load. The reported rung, resets and latency go through `probe.js`.
+
+**MoQ player findings (harness, Chrome 156, real CAF 3.0.0162).** Frames are Varint(timestamp us) + payload, group =
+GOP. Video is wrapped one sample per fragment (`tfdt = ts - B`, duration = spacing - 2 us). Audio needed three
+things before the picture was smooth: the audio track is read in arrival order (`recvGroup`; `ordered()` skips the
+groups that overtake each other on separate QUIC streams), the frames are put back in timestamp order in a 120 ms
+window, and they are laid down back to back at 1024 samples each (the engine's AAC packets are stamped at 21 and 43
+ms steps; holes and overlaps stalled the element), re-anchored only past 250 ms. The playhead target is 0.4 s
+(0.15 s stalled a 30 fps element on this host), catch-up rate 1.03 above 0.8 s, a jump above 1.5 s, and a jump over
+a gap. Soft and hard resets, the 60 fragment / 4 MiB / 1 s pending ceiling, the 16 MiB account and the 2 s append
+deadline are as in "Receiver buffers"; the reset budget (3 hard or 10 soft in 60 s) steps down.
+
+**WebRTC.** The `src` hook on the element instance took in the harness with CAF 3.0.0162 (`srcObject` is the
+remote stream, `currentSrc` is not the placeholder); the harness check `test-ladder-rungs.mjs --expect webrtc`
+pins it. Latency uses `metadata.rtpTimestamp` unwrapped against the clock pair; without it the method is
+`unavailable` and there is no latency step-down.
+
+**Panel review (Grok 4.6 security, GPT-6.2 Sol latency, Gemini 4 Neon receiver UX) and what changed.** Applied: a sender
+STOP is never consumed by the ladder (only ERROR and END_OF_STREAM of our own swap are); every async callback checks
+the load AND the attempt it was started for; the attempt is registered before any fallible call; a lease is validated
+(`https` URL, codec, sizes, base64 bounds, track names) before anything opens; log text redacts `ticket=` and
+`/cast/<token>`; WebRTC is not started for a session that needs another audio slot or subtitles; subtitle rows are
+declared to CAF; the 3 s deadline starts at the swap, the first frame must come from the new source (a `blob:` element
+or the hooked stream); the push-rung `PlaybackConfig` is applied in `playbackInfo` (the per-load `LoadRequestData` field
+was ignored by CAF); a rung swap holds the last picture (no opaque loading screen); hidden/paused over 2 s ends the pushed
+rung and re-attaches by a new ladder call; the successor session of a renewal hands over at one cutover keyframe and a
+successor that never delivers is dropped without failing the active one; `remove()` has the append deadline; retired
+`SourceBuffer` events cannot reset their replacement; `need.audio` and `resets.last` are cut to the engine's 32
+characters; the WebRTC element is re-attached once or twice if it stays at `readyState` 0 (seen in about half the
+harness loads before, 6 of 6 after); the web sender follows the new media session after a swap
+(`SessionWatch` listens to `MEDIA_SESSION`, test in `castController.test.ts`). Not done, stated: server-side fencing of a MoQ lease when the client closes (the
+lease runs to its 30 s TTL and holds one of 16 registry slots until then; the WebRTC DELETE does release at once), `latency_s` of the overlay for the pushed rungs, and the device test.
+
+**Engine changes.** (1) The cast WebRTC rung was built before `main` installed the registry and cast-output slots, so
+it never served; `CliCastWebRtc` now resolves them on use. (2) Nothing else on the data plane changed: no queue, no
+clock-thread work, so the chaos tests of sections 11 and 12 stand.
+
+**Measured (harness, one host, loopback, release engine, 640x360, tick to presented frame, steady state).**
+
+| Rung | first_frame_ms | latency median | p95 |
+| --- | --- | --- | --- |
+| HLS | 391 | 8 363 ms | 8 366 ms |
+| MoQ | 387 | 660 ms | 662 ms |
+| WebRTC | 594 | 232 ms | 234 ms |
+
+Step-down chains tested: MoQ unreachable to WebRTC (connect, 96 ms), MoQ and WebRTC unavailable to HLS. These are
+not device numbers: the open device questions of this ADR stand.
+
+**mda001.** `[cast] ladder = ["moq", "webrtc", "hls"]` (validates; test `the_full_moq_webrtc_hls_ladder_is_valid_and_ordered`),
+the receiver hosted at `cast.conspect.studio` redeployed with the new files, the MoQ listener and the WHEP lane on
+UDP 443, and `webrtc.advertised_addresses` or `[network] advertise` set to the public address. Sender LOAD
+unchanged.
+
 ## Rationale
 
 - **Why a ladder decided by the receiver's report, not by the sender.** The sender cannot see what the device's

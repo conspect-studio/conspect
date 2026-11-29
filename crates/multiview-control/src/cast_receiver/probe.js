@@ -382,7 +382,7 @@
 
   var run = null;   // the current load's state; replaced on every start()
 
-  function ladderCall(r, body, onAnswer) {
+  function ladderCall(r, body, onAnswer, onError) {
     if (r.stopped) { return; }
     var t0 = monoUs();
     body.clock = { t0: t0 };
@@ -395,12 +395,15 @@
       xhr.onload = function () {
         if (r.stopped) { return; }
         var t3 = monoUs();
-        if (xhr.status !== 200) { r.ladderStatus = xhr.status; return; }
+        if (xhr.status !== 200) { r.ladderStatus = xhr.status; if (onError) { onError(); } return; }
         var answer = null;
         try { answer = JSON.parse(xhr.responseText); } catch (e) { answer = null; }
-        if (!answer || answer.v !== 1) { return; }
+        if (!answer || answer.v !== 1) { if (onError) { onError(); } return; }
         r.ladderStatus = 200;
         var c = answer.clock;
+        if (c && typeof c.media_us === 'number' && typeof c.wall_unix_us === 'number') {
+          r.epoch = { media_us: c.media_us, wall_unix_us: c.wall_unix_us, generation: c.epoch_generation };
+        }
         if (c && typeof c.t1_unix_us === 'number' && typeof c.t2_unix_us === 'number') {
           var stepped = r.clock.add(t0, c.t1_unix_us, c.t2_unix_us, t3, c.epoch_generation);
           if (stepped) {
@@ -413,10 +416,10 @@
         }
         if (onAnswer) { onAnswer(answer); }
       };
-      xhr.onerror = function () { r.ladderStatus = 0; };
+      xhr.onerror = function () { r.ladderStatus = 0; if (onError) { onError(); } };
       xhr.ontimeout = xhr.onerror;
       xhr.send(JSON.stringify(body));
-    } catch (e) { r.ladderStatus = 0; }
+    } catch (e) { r.ladderStatus = 0; if (onError) { onError(); } }
   }
 
   /**
@@ -438,15 +441,47 @@
     } catch (e) { return null; }
   };
 
-  function absoluteUs(r, mediaTime) { return P.wallUsForMediaTime(r.playerManager, r.video(), mediaTime); }
+  /**
+   * Engine wall time (us) of engine media time `e` (us) from the last ladder `clock` pair, or null (ADR-0114
+   * decision 2: wall = wall_unix_us + (E - media_us)).
+   */
+  P.wallUsForEngineTime = function (e) {
+    var ep = run && run.epoch;
+    return ep && typeof e === 'number' && isFinite(e) ? ep.wall_unix_us + (e - ep.media_us) : null;
+  };
 
-  function onPresented(r, presentUs, mediaTime) {
+  /**
+   * The engine media time E (us) a push rung expects to be presenting now, from the epoch pair and the receiver
+   * clock offset; used to unwrap a 32-bit RTP time. null without both.
+   */
+  P.expectedEngineTimeUs = function (presentUs) {
+    var ep = run && run.epoch;
+    var clock = run && run.clock.usable();
+    return ep && clock ? ep.media_us + (presentUs + clock.offset_us - ep.wall_unix_us) : null;
+  };
+
+  /**
+   * A push rung (MoQ, WebRTC) supplies its own frame mapping: fn(mediaTime, metadata, presentUs) -> engine wall
+   * time in us or null. Without it the HLS mapping (Shaka's date-time) is used.
+   */
+  P.setMapper = function (fn) { if (run) { run.mapper = fn || null; run.latency.mapped = null; } };
+
+  function absoluteUs(r, mediaTime, md, presentUs) {
+    if (r.mapper) {
+      try { return r.mapper(mediaTime, md, presentUs); } catch (e) { return null; }
+    }
+    return P.wallUsForMediaTime(r.playerManager, r.video(), mediaTime);
+  }
+
+  function onPresented(r, presentUs, mediaTime, md) {
     if (r.firstFrameUs === null) {
       r.firstFrameUs = presentUs;
       r.firstFrameMs = Math.max(0, Math.round((presentUs - r.loadUs) / 1000));
       r.latency.reset(presentUs);
     }
-    r.latency.sample(presentUs, absoluteUs(r, mediaTime), r.clock.usable());
+    r.frames += 1;
+    var done = r.latency.sample(presentUs, absoluteUs(r, mediaTime, md, presentUs), r.clock.usable());
+    if (done && P.onWindow) { try { P.onWindow(done); } catch (e) { /* a hook never breaks the loop */ } }
   }
 
   /**
@@ -464,18 +499,24 @@
       base: opts.base, playerManager: opts.playerManager, video: opts.video, stopped: false,
       loadUs: typeof opts.loadUs === 'number' ? opts.loadUs : monoUs(),
       clock: new Clock(), latency: new Latency(P.methodFor(hasRvfc, hasAbs)),
-      firstFrameUs: null, firstFrameMs: null, rung: null, ladderStatus: null,
+      firstFrameUs: null, firstFrameMs: null, rung: null, ladderStatus: null, frames: 0, epoch: null, mapper: null,
+      resets: null, need: opts.need || null, reloadHls: opts.reloadHls || null,
       timers: [], watchdog: null, stalled: false
     };
     run = r;
-    r.watchdog = new FrameWatchdog(opts.video, function (stalled) {
-      r.stalled = stalled;
-      info(stalled ? 'no frame presented for 2 s: stalled' : 'frames presented again');
-    }, hasRvfc ? function (now, md) {
-      var origin = originMs();
-      var shown = md && typeof md.expectedDisplayTime === 'number' ? md.expectedDisplayTime : now;
-      onPresented(r, (origin + shown) * 1000, md ? md.mediaTime : NaN);
-    } : null);
+    r.hasRvfc = hasRvfc;
+    r.makeWatchdog = function () {
+      r.watchdog = new FrameWatchdog(opts.video, function (stalled) {
+        r.stalled = stalled;
+        info(stalled ? 'no frame presented for 2 s: stalled' : 'frames presented again');
+        if (stalled && P.onStall) { try { P.onStall(); } catch (e) { /* hook */ } }
+      }, hasRvfc ? function (now, md) {
+        var origin = originMs();
+        var shown = md && typeof md.expectedDisplayTime === 'number' ? md.expectedDisplayTime : now;
+        onPresented(r, (origin + shown) * 1000, md ? md.mediaTime : NaN, md);
+      } : null);
+    };
+    r.makeWatchdog();
     if (!hasRvfc) {
       var last = -1;
       r.timers.push(setInterval(function () {
@@ -484,7 +525,7 @@
         var t = v.currentTime;
         if (t === last) { return; }
         last = t;
-        onPresented(r, monoUs(), t);
+        onPresented(r, monoUs(), t, null);
       }, PLAYHEAD_EVERY_MS));
     }
     var codecs = P.codecsFromMaster(opts.master);
@@ -497,13 +538,16 @@
         v: 1,
         receiver: { kind: 'web', build: P.BUILD, ua: String(env.navigator ? env.navigator.userAgent : '').slice(0, 200) },
         caps: caps,
-        need: { subtitles: false, audio: null },
+        need: P.needNow(r),
         skip: P.readSkip(storage, Date.now()),
         failed: null
       };
       ladderCall(r, body, function (answer) {
-        r.rung = answer.attach && typeof answer.attach.rung === 'string' ? answer.attach.rung : null;
-        info('ladder: attach', r.rung, 'then', JSON.stringify(answer.then || []), 'clock', answer.clock ? 'epoch' : 'none');
+        // The rung PLAYING is HLS until the ladder client (ladder.js) has switched; the offer is the engine's.
+        var offered = answer.attach && typeof answer.attach.rung === 'string' ? answer.attach.rung : null;
+        r.rung = offered === null ? null : 'hls';
+        info('ladder: attach', offered, 'then', JSON.stringify(answer.then || []), 'clock', answer.clock ? 'epoch' : 'none');
+        if (P.onAnswer) { try { P.onAnswer(answer); } catch (e) { info('ladder client failed:', e && e.message); } }
       });
     });
     r.timers.push(setInterval(function () { ladderCall(r, { v: 1 }); }, CLOCK_EVERY_MS));
@@ -513,6 +557,7 @@
   P.stop = function () {
     if (!run) { return; }
     run.stopped = true;
+    if (P.onStop) { try { P.onStop(); } catch (e) { /* hook */ } }
     if (run.watchdog) { run.watchdog.stop(); }
     for (var i = 0; i < run.timers.length; i++) { clearInterval(run.timers[i]); }
     run = null;
@@ -531,11 +576,63 @@
       latency_method: method,
       latency_ms: method === 'unavailable' ? null : run.latency.last,
       clock_error_ms: clock ? Math.round(clock.error_us / 1000) : null,
-      resets: { soft: 0, hard: 0, last: null },
+      resets: P.boundResets(run.resets ? run.resets() : null),
       stalled: run.stalled
     };
   };
 
-  P.BUILD = 'probe-1';
+  /** What the session must carry (decision 2, Tracks), from receiver.js's opts.need (a function) or nothing. */
+  P.needNow = function (r) {
+    var n = null;
+    try { n = r && r.need ? r.need() : null; } catch (e) { n = null; }
+    // The engine refuses strings over 32 characters in `need` (400 would cost the clock and the ladder).
+    return { subtitles: !!(n && n.subtitles), audio: n && typeof n.audio === 'string' && n.audio ? n.audio.slice(0, 32) : null };
+  };
+
+  /** The current load's state (read by ladder.js: base, caps, playerManager, video(), reloadHls), or null. */
+  P.ctx = function () { return run; };
+
+  /** A full ladder call (probe body) for the ladder client: `failed` is {rung, stage, ms} or null. cb(answer|null). */
+  P.call = function (failed, cb) {
+    var r = run;
+    if (!r || !r.caps) { cb(null); return; }
+    var storage = null;
+    try { storage = root.localStorage; } catch (e) { storage = null; }
+    var body = {
+      v: 1,
+      receiver: { kind: 'web', build: P.BUILD, ua: String(root.navigator ? root.navigator.userAgent : '').slice(0, 200) },
+      caps: r.caps, need: P.needNow(r), skip: P.readSkip(storage, Date.now()), failed: failed || null
+    };
+    ladderCall(r, body, function (answer) { cb(answer); }, function () { cb(null); });
+  };
+
+  /** resets for the report: counts and a cause of at most 32 characters (the engine drops the rest of the report). */
+  P.boundResets = function (r) {
+    r = r || { soft: 0, hard: 0, last: null };
+    return { soft: r.soft | 0, hard: r.hard | 0, last: typeof r.last === 'string' ? r.last.slice(0, 32) : null };
+  };
+
+  /** The rung now playing (reported as transport.rung); ladder.js sets it on every switch. */
+  P.setRung = function (rung) { if (run) { run.rung = rung; } };
+  /** resets: function returning {soft, hard, last} for the report. */
+  P.setResets = function (fn) { if (run) { run.resets = fn || null; } };
+  /** Presented frames since the last rearm(). */
+  P.attemptFrames = function () { return run ? run.frames : 0; };
+  /** A new rung's attempt: fresh frame counters, stall state and a latency warm-up (first_frame_ms is kept). */
+  P.rearm = function () {
+    var r = run;
+    if (!r) { return; }
+    if (r.watchdog) { r.watchdog.stop(); }
+    r.frames = 0;
+    r.stalled = false;
+    r.latency.reset(null);
+    r.latency.mapped = null;
+    r.latency.locked = r.latency.method === 'unavailable';
+    r.makeWatchdog();
+  };
+  /** Restart the warm-up of the latency windows from now (after the first frame of a new rung). */
+  P.latencyFrom = function (us) { if (run) { run.latency.reset(us); } };
+
+  P.BUILD = 'probe-2';
   root.ConspectProbe = P;
 }(this));

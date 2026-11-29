@@ -1,0 +1,9 @@
+{
+  "name": "conspect-cast-moq-vendor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Builds crates/multiview-control/src/cast_receiver/moq-vendor.js: @moq/net (MoQ client over WebTransport) + the hang CMAF segment writers, as one IIFE (global MoqVendor). Licence of the inputs: MIT OR Apache-2.0.",
+  "type": "module",
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": { "@moq/hang": "0.5.4", "@moq/net": "0.4.7", "esbuild": "0.25.12" }
+}

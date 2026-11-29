@@ -142,20 +142,20 @@ pub fn spawn_unified_webrtc(
     let want_serve = crate::webrtc_outputs::has_whep_outputs(egress_registry) || want_cast;
     let (builder, whep_output, cast_webrtc) = if want_serve {
         let (builder, handle) = builder.with_serve();
+        // The registry and cast-outputs slots are installed after this runs (main.rs): the rung resolves them on use.
         let cast_webrtc = want_cast.then(|| {
-            let windows = crate::cast_output::installed_cast_windows();
-            let outputs = crate::cast_output::installed_cast_outputs();
-            windows.zip(outputs).map(|(windows, outputs)| {
-                let rung: multiview_control::cast_webrtc::SharedCastWebRtc = Arc::new(
-                    crate::cast_webrtc::CliCastWebRtc::new(handle.clone(), windows, outputs),
-                );
-                rung
-            })
+            let rung: multiview_control::cast_webrtc::SharedCastWebRtc =
+                Arc::new(crate::cast_webrtc::CliCastWebRtc::new(
+                    handle.clone(),
+                    crate::cast_output::installed_cast_windows(),
+                    crate::cast_output::installed_cast_outputs(),
+                ));
+            rung
         });
         (
             builder,
             crate::webrtc_outputs::provider_for_handle(egress_registry, handle),
-            cast_webrtc.flatten(),
+            cast_webrtc,
         )
     } else {
         (builder, None, None)

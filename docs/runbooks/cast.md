@@ -57,14 +57,17 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
    cast-proof harness against 7.9 s for 2 s segments. Takes effect on engine restart / config apply of the pipeline;
    mda001 accepted state: set `config.cast.segment_ms = 1000`.
 5. Transport ladder ([ADR-0114](../decisions/ADR-0114-cast-low-latency-ladder.md)): `[cast] ladder = ["hls"]` is
-   the default. `["moq", "hls"]` also offers MoQ (engine side only: the receiver's MoQ player is a later slice, so
-   leave the default until it ships). MoQ is offered only while the engine's MoQ listener runs and a registry
-   subscription is free (16 per run, shared with the desk's MoQ viewers); otherwise the receiver gets HLS.
-   `"webrtc"` offers the WebRTC rung on the WHEP-serve lane of the shared UDP 443 socket (ICE-TCP on TCP 443 when
-   enabled); it needs the `webrtc-native` build and adds one Opus encoder per cast output while it has viewers.
-   Leave it out until the receiver's `rtc.js` ships; removing it is the kill switch. `srt` is not built yet and
-   fails validation. The receiver probes the device on every cast; the
-   probe is stored with the stream.
+   the default. The receiver plays every rung it is offered, in the order of the list, and steps down on failure,
+   a stall (no frame for 2 s), a closed transport or a latency above three times the target; HLS is the floor.
+   The low-latency ladder is `[cast] ladder = ["moq", "webrtc", "hls"]` and needs, on the engine:
+   a build with `moq-output` and `webrtc-native`; the MoQ listener (`MULTIVIEW_MOQ_ENDPOINT=https://<host>/moq`,
+   `MULTIVIEW_MOQ_PROTOCOL`, on the front door's UDP 443); the WHEP lane of the same socket with
+   `[network]`/`webrtc.advertised_addresses` naming the public address (a loopback address is enough for a test).
+   MoQ is offered only while a registry subscription is free (16 per run, shared with the desk) and the output
+   is labelled; WebRTC adds one Opus encoder per cast output while it has viewers. Removing a rung from the list
+   is the kill switch. Measured in the harness (loopback, 640x360, tick to picture): HLS 8.4 s, MoQ 0.66 s,
+   WebRTC 0.23 s; device numbers are still to be measured (ADR-0114 section 13). `srt` is not built yet and fails
+   validation. The probe and every step-down are stored with the stream.
 
 ## 2. Cast
 

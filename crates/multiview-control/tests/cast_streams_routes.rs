@@ -1191,6 +1191,10 @@ async fn receiver_app_routes_headers_and_precedence() {
         ),
         ("/cast/receiver/receiver.css", "text/css; charset=utf-8"),
         ("/cast/receiver/probe.js", "text/javascript; charset=utf-8"),
+        (
+            "/cast/receiver/moq-vendor.js",
+            "text/javascript; charset=utf-8",
+        ),
     ] {
         let r = send(
             &rig.router,
@@ -1277,6 +1281,65 @@ async fn receiver_app_routes_headers_and_precedence() {
         html.find("<script src=\"receiver.js\">").unwrap(),
     );
     assert!(p < r, "probe.js loads before receiver.js");
+}
+
+/// ADR-0114 slices 4 and 5: the rung scripts are served with the receiver's
+/// headers, byte for byte, and `ladder.js` loads between `probe.js` and
+/// `receiver.js`.
+#[tokio::test]
+async fn the_rung_scripts_are_served_and_ordered() {
+    let rig = rig();
+    let files: [(&str, &[u8]); 4] = [
+        (
+            "ladder.js",
+            include_bytes!("../src/cast_receiver/ladder.js"),
+        ),
+        ("moq.js", include_bytes!("../src/cast_receiver/moq.js")),
+        (
+            "moq-vendor.js",
+            include_bytes!("../src/cast_receiver/moq-vendor.js"),
+        ),
+        ("rtc.js", include_bytes!("../src/cast_receiver/rtc.js")),
+    ];
+    for (name, bytes) in files {
+        let r = send(
+            &rig.router,
+            public("GET", &format!("/cast/receiver/{name}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK, "{name}");
+        assert_eq!(
+            r.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8",
+            "{name}"
+        );
+        assert!(r.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+        assert_eq!(body_bytes(r).await, bytes, "{name}");
+    }
+    let html = String::from_utf8(
+        body_bytes(
+            send(
+                &rig.router,
+                public("GET", "/cast/receiver/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await,
+        )
+        .await,
+    )
+    .unwrap();
+    let (p, l, r) = (
+        html.find("<script src=\"probe.js\">").unwrap(),
+        html.find("<script src=\"ladder.js\">").unwrap(),
+        html.find("<script src=\"receiver.js\">").unwrap(),
+    );
+    assert!(
+        p < l && l < r,
+        "ladder.js loads between probe.js and receiver.js"
+    );
 }
 
 /// Captures every tracing event and span field as text.
