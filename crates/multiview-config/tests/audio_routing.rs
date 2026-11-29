@@ -450,3 +450,38 @@ fn propagate_routing_change_with_no_prior_document_is_a_no_op() {
     assert_eq!(updates.len(), 0);
     assert_eq!(cfg.outputs, before);
 }
+
+/// #611: a switcher whose program source is excluded from the program bus is
+/// valid config but yields a silent program mix. The advisory names the source;
+/// a contributing program source yields none.
+#[test]
+fn program_source_excluded_from_bus_is_advised_not_rejected() {
+    let excluded = format!(
+        "{BASE}\n[switcher]\n[[switcher.mix_effects]]\nid = \"me1\"\nprogram = \"main\"\n\
+         program_source = \"cam_a\"\npreview_source = \"cam_b\"\n"
+    );
+    // cam_a is routed onto the program bus in BASE, so it contributes: no advisory.
+    let cfg = parse(&excluded);
+    cfg.validate().expect("the document must validate");
+    assert_eq!(
+        cfg.program_source_warnings(),
+        Vec::<String>::new(),
+        "a contributing program source must raise no advisory"
+    );
+
+    // Re-route cam_a off the program bus: still valid, but now advised.
+    let off = excluded.replacen(
+        "include_in_program_bus = true\ngain_db = -3.0",
+        "include_in_program_bus = false\ngain_db = -3.0",
+        1,
+    );
+    let cfg = parse(&off);
+    cfg.validate()
+        .expect("an excluded program source is advised, not a load error");
+    let warnings = cfg.program_source_warnings();
+    assert_eq!(warnings.len(), 1, "exactly one advisory: {warnings:?}");
+    assert!(
+        warnings[0].contains("cam_a"),
+        "the advisory names the excluded source: {warnings:?}"
+    );
+}
