@@ -20,8 +20,8 @@ use multiview_output::SharedEpoch;
 
 use super::ring::{Preroll, PrerollRing, RingKind, RingPacket};
 use super::{
-    claim_cast_dir, purge_owned, unix_nanos, unlink_failed, CastGate, CAST_TARGET_SEGMENT_NANOS,
-    CAST_WINDOW, PREROLL_BYTES, PREROLL_NANOS,
+    claim_cast_dir, purge_owned, unix_nanos, unlink_failed, CastGate, CAST_WINDOW, PREROLL_BYTES,
+    PREROLL_NANOS,
 };
 use crate::binding_delivery::LeasedPacket;
 
@@ -75,6 +75,8 @@ pub(crate) struct CastSetup {
     /// The same receiver goes to every packager generation; while none runs
     /// the runner drains and discards it (bounded per call).
     pub(crate) subtitle_feed: Option<Arc<SubtitleFeedReceiver>>,
+    /// Target segment duration, nanoseconds (`[cast] segment_ms`).
+    pub(crate) segment_ns: i64,
 }
 
 /// Which delivered audio stream feeds which audio rendition of a cast
@@ -316,7 +318,7 @@ impl CastRunner {
             dir: self.setup.dir.clone(),
             generation,
             window: CAST_WINDOW,
-            target_segment_ns: CAST_TARGET_SEGMENT_NANOS,
+            target_segment_ns: self.setup.segment_ns,
             video: self.setup.video.clone(),
             audio: self.setup.audio.clone(),
             subtitles: self.setup.subtitles.clone(),
