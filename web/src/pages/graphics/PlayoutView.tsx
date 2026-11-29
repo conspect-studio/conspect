@@ -189,6 +189,10 @@ export function PlayoutView(): JSX.Element {
     return <p role="status"><Trans>Graphics are unavailable: this server does not provide them yet (backend not deployed).</Trans></p>;
   }
   if (channel === undefined) {
+    // A successful response with no channels is a valid empty state, not a load failure.
+    if (channels.isSuccess && channels.data.length === 0) {
+      return <p role="status"><Trans>No graphics channels are configured yet.</Trans></p>;
+    }
     return <p><Trans>Could not load graphics channels.</Trans></p>;
   }
 

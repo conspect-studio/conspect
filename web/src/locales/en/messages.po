@@ -883,7 +883,7 @@ msgstr "About the tile lifecycle"
 msgid "About tile lifecycle states"
 msgstr "About tile lifecycle states"
 
-#: src/pages/graphics/PlayoutView.tsx:475
+#: src/pages/graphics/PlayoutView.tsx:479
 msgid "Accent"
 msgstr "Accent"
 
@@ -1021,7 +1021,7 @@ msgid "Ad-break automation"
 msgstr "Ad-break automation"
 
 #: src/layout/components/SourcePalette.tsx:103
-#: src/pages/graphics/PlayoutView.tsx:451
+#: src/pages/graphics/PlayoutView.tsx:455
 #: src/pages/IptvPage.tsx:220
 msgid "Add"
 msgstr "Add"
@@ -1108,7 +1108,7 @@ msgstr "Add subtitle slot"
 msgid "Add to layout"
 msgstr "Add to layout"
 
-#: src/pages/graphics/PlayoutView.tsx:428
+#: src/pages/graphics/PlayoutView.tsx:432
 msgid "Add to rundown"
 msgstr "Add to rundown"
 
@@ -1915,7 +1915,7 @@ msgid "Backends"
 msgstr "Backends"
 
 #: src/pages/graphics/LibraryView.tsx:138
-#: src/pages/graphics/PlayoutView.tsx:473
+#: src/pages/graphics/PlayoutView.tsx:477
 msgid "Background"
 msgstr "Background"
 
@@ -2612,7 +2612,7 @@ msgid "Changing the mode restarts the device's own pipeline: its bound sources r
 msgstr "Changing the mode restarts the device's own pipeline: its bound sources ride the tile ladder until it returns. Conspect is designed to maintain program-output timing independently."
 
 #: src/iptv/SourceLinks.tsx:55
-#: src/pages/graphics/PlayoutView.tsx:216
+#: src/pages/graphics/PlayoutView.tsx:220
 msgid "Channel"
 msgstr "Channel"
 
@@ -2702,7 +2702,7 @@ msgstr "Choose an audio feed…"
 msgid "Choose an input"
 msgstr "Choose an input"
 
-#: src/pages/graphics/PlayoutView.tsx:437
+#: src/pages/graphics/PlayoutView.tsx:441
 msgid "Choose an item…"
 msgstr "Choose an item…"
 
@@ -2846,7 +2846,7 @@ msgstr "Clean (Program without labels and tally)"
 msgid "Clear"
 msgstr "Clear"
 
-#: src/pages/graphics/PlayoutView.tsx:284
+#: src/pages/graphics/PlayoutView.tsx:288
 msgid "CLEAR"
 msgstr "CLEAR"
 
@@ -3616,7 +3616,7 @@ msgstr "Could not load discovery:"
 msgid "Could not load for editing"
 msgstr "Could not load for editing"
 
-#: src/pages/graphics/PlayoutView.tsx:192
+#: src/pages/graphics/PlayoutView.tsx:196
 msgid "Could not load graphics channels."
 msgstr "Could not load graphics channels."
 
@@ -3905,7 +3905,7 @@ msgstr "Create account-only scoped token"
 msgid "Create item"
 msgstr "Create item"
 
-#: src/pages/graphics/PlayoutView.tsx:258
+#: src/pages/graphics/PlayoutView.tsx:262
 msgid "Create PVW/PGM sources"
 msgstr "Create PVW/PGM sources"
 
@@ -4030,7 +4030,7 @@ msgstr "Cue player to in-point"
 msgid "Cued"
 msgstr "Cued"
 
-#: src/pages/graphics/PlayoutView.tsx:236
+#: src/pages/graphics/PlayoutView.tsx:240
 msgid "Cued:"
 msgstr "Cued:"
 
@@ -4064,7 +4064,7 @@ msgstr "Custom…"
 msgid "Cut"
 msgstr "Cut"
 
-#: src/pages/graphics/PlayoutView.tsx:314
+#: src/pages/graphics/PlayoutView.tsx:318
 msgid "CUT"
 msgstr "CUT"
 
@@ -4106,7 +4106,7 @@ msgid "Data"
 msgstr "Data"
 
 #: src/pages/graphics/LibraryView.tsx:129
-#: src/pages/graphics/PlayoutView.tsx:471
+#: src/pages/graphics/PlayoutView.tsx:475
 msgid "Data source"
 msgstr "Data source"
 
@@ -4780,7 +4780,7 @@ msgstr "Dual (analogue face + digital readout)"
 msgid "Duration"
 msgstr "Duration"
 
-#: src/pages/graphics/PlayoutView.tsx:319
+#: src/pages/graphics/PlayoutView.tsx:323
 msgid "Duration (frames)"
 msgstr "Duration (frames)"
 
@@ -7819,7 +7819,7 @@ msgstr "Missing source:"
 msgid "Mix"
 msgstr "Mix"
 
-#: src/pages/graphics/PlayoutView.tsx:314
+#: src/pages/graphics/PlayoutView.tsx:318
 msgid "MIX"
 msgstr "MIX"
 
@@ -7920,12 +7920,12 @@ msgid "Mount point"
 msgstr "Mount point"
 
 #. placeholder {0}: nameOf(id)
-#: src/pages/graphics/PlayoutView.tsx:407
+#: src/pages/graphics/PlayoutView.tsx:411
 msgid "Move {0} down"
 msgstr "Move {0} down"
 
 #. placeholder {0}: nameOf(id)
-#: src/pages/graphics/PlayoutView.tsx:404
+#: src/pages/graphics/PlayoutView.tsx:408
 msgid "Move {0} up"
 msgstr "Move {0} up"
 
@@ -8013,7 +8013,7 @@ msgstr "MUTED"
 #: src/pages/DevicesPage.tsx:125
 #: src/pages/DevicesPage.tsx:533
 #: src/pages/graphics/LibraryView.tsx:117
-#: src/pages/graphics/PlayoutView.tsx:467
+#: src/pages/graphics/PlayoutView.tsx:471
 #: src/pages/IptvPage.tsx:253
 #: src/pages/LayoutsPage.tsx:87
 #: src/pages/OutputFormatFields.tsx:313
@@ -8200,7 +8200,7 @@ msgstr "New sync group"
 msgid "Next"
 msgstr "Next"
 
-#: src/pages/graphics/PlayoutView.tsx:296
+#: src/pages/graphics/PlayoutView.tsx:300
 msgid "NEXT"
 msgstr "NEXT"
 
@@ -8380,6 +8380,10 @@ msgstr "No GPUs are reported on this host."
 #: src/pages/graphics/PlayoutView.tsx:135
 msgid "No graphics channel"
 msgstr "No graphics channel"
+
+#: src/pages/graphics/PlayoutView.tsx:194
+msgid "No graphics channels are configured yet."
+msgstr "No graphics channels are configured yet."
 
 #: src/pages/graphics/LibraryView.tsx:164
 msgid "No graphics items yet."
@@ -9048,7 +9052,7 @@ msgstr "ON AIR"
 msgid "On air filter unavailable: the program bus is not confirmed right now (switcher state missing or stale), so no source can be confirmed on air."
 msgstr "On air filter unavailable: the program bus is not confirmed right now (switcher state missing or stale), so no source can be confirmed on air."
 
-#: src/pages/graphics/PlayoutView.tsx:242
+#: src/pages/graphics/PlayoutView.tsx:246
 msgid "On air:"
 msgstr "On air:"
 
@@ -9549,8 +9553,8 @@ msgstr "Permission unavailable (retrying)"
 
 #: src/components/switcher/MixerInputBank.tsx:67
 #: src/pages/AudioPage.tsx:477
-#: src/pages/graphics/PlayoutView.tsx:240
-#: src/pages/graphics/PlayoutView.tsx:402
+#: src/pages/graphics/PlayoutView.tsx:244
+#: src/pages/graphics/PlayoutView.tsx:406
 #: src/pages/OutputFeedRow.tsx:308
 msgid "PGM"
 msgstr "PGM"
@@ -10195,8 +10199,8 @@ msgid "Push to/from streaming platforms"
 msgstr "Push to/from streaming platforms"
 
 #: src/components/switcher/MixerInputBank.tsx:66
-#: src/pages/graphics/PlayoutView.tsx:234
-#: src/pages/graphics/PlayoutView.tsx:403
+#: src/pages/graphics/PlayoutView.tsx:238
+#: src/pages/graphics/PlayoutView.tsx:407
 #: src/pages/OutputFeedRow.tsx:309
 msgid "PVW"
 msgstr "PVW"
@@ -10585,7 +10589,7 @@ msgid "Remove {0}"
 msgstr "Remove {0}"
 
 #. placeholder {0}: nameOf(id)
-#: src/pages/graphics/PlayoutView.tsx:413
+#: src/pages/graphics/PlayoutView.tsx:417
 msgid "Remove {0} from the rundown"
 msgstr "Remove {0} from the rundown"
 
@@ -11080,8 +11084,8 @@ msgstr "Run \"Test login\" to enable Premium capture."
 msgid "Run Conspect with Docker — single container or the compose stack — with optional GPU access, persistent volumes, and healthchecks."
 msgstr "Run Conspect with Docker — single container or the compose stack — with optional GPU access, persistent volumes, and healthchecks."
 
-#: src/pages/graphics/PlayoutView.tsx:349
-#: src/pages/graphics/PlayoutView.tsx:357
+#: src/pages/graphics/PlayoutView.tsx:353
+#: src/pages/graphics/PlayoutView.tsx:361
 msgid "Rundown"
 msgstr "Rundown"
 
@@ -11478,7 +11482,7 @@ msgstr "Select cell"
 msgid "Select crosspoints first"
 msgstr "Select crosspoints first"
 
-#: src/pages/graphics/PlayoutView.tsx:464
+#: src/pages/graphics/PlayoutView.tsx:468
 msgid "Select or cue an item to see its fields."
 msgstr "Select or cue an item to see its fields."
 
@@ -11498,7 +11502,7 @@ msgstr "Selectable tracks"
 msgid "Selected"
 msgstr "Selected"
 
-#: src/pages/graphics/PlayoutView.tsx:460
+#: src/pages/graphics/PlayoutView.tsx:464
 msgid "Selected item"
 msgstr "Selected item"
 
@@ -11618,7 +11622,7 @@ msgstr "shares anonymised usage counts that help us prioritise the features and 
 msgid "Short-term (3 s)"
 msgstr "Short-term (3 s)"
 
-#: src/pages/graphics/PlayoutView.tsx:339
+#: src/pages/graphics/PlayoutView.tsx:343
 msgid "Shortcuts: F1 = TAKE (preview to air), F2 = CLEAR (off air), Space = NEXT (cue the next rundown item). Click a rundown row to cue it. Drag rows, or press Alt+↑ / Alt+↓ on a row, to reorder."
 msgstr "Shortcuts: F1 = TAKE (preview to air), F2 = CLEAR (off air), Space = NEXT (cue the next rundown item). Click a rundown row to cue it. Drag rows, or press Alt+↑ / Alt+↓ on a row, to reorder."
 
@@ -12472,7 +12476,7 @@ msgstr "Tags"
 msgid "Take"
 msgstr "Take"
 
-#: src/pages/graphics/PlayoutView.tsx:272
+#: src/pages/graphics/PlayoutView.tsx:276
 msgid "TAKE"
 msgstr "TAKE"
 
@@ -12712,7 +12716,7 @@ msgid "Temperature"
 msgstr "Temperature"
 
 #: src/pages/graphics/LibraryView.tsx:121
-#: src/pages/graphics/PlayoutView.tsx:469
+#: src/pages/graphics/PlayoutView.tsx:473
 #: src/pages/WindyFillDialog.tsx:752
 msgid "Template"
 msgstr "Template"
@@ -12863,7 +12867,7 @@ msgstr "The cell extends outside the canvas."
 msgid "The cell is too small."
 msgstr "The cell is too small."
 
-#: src/pages/graphics/PlayoutView.tsx:250
+#: src/pages/graphics/PlayoutView.tsx:254
 msgid "The channel is a source the switcher uses: put its PGM source in a layout cell above program/video (it is transparent when clear), or use it full-screen."
 msgstr "The channel is a source the switcher uses: put its PGM source in a layout cell above program/video (it is transparent when clear), or use it full-screen."
 
@@ -13292,7 +13296,7 @@ msgstr "The REST base, long-running operations, ETags, the WebSocket and SSE str
 msgid "The reviewed change was refused"
 msgstr "The reviewed change was refused"
 
-#: src/pages/graphics/PlayoutView.tsx:354
+#: src/pages/graphics/PlayoutView.tsx:358
 msgid "The rundown is empty. Add items from the library below."
 msgstr "The rundown is empty. Add items from the library below."
 
@@ -13958,8 +13962,8 @@ msgstr "Transfer"
 msgid "Transfer ownership"
 msgstr "Transfer ownership"
 
-#: src/pages/graphics/PlayoutView.tsx:301
-#: src/pages/graphics/PlayoutView.tsx:302
+#: src/pages/graphics/PlayoutView.tsx:305
+#: src/pages/graphics/PlayoutView.tsx:306
 msgid "Transition"
 msgstr "Transition"
 
