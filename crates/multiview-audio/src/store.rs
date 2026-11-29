@@ -1116,19 +1116,16 @@ pub fn audio_decode_loop_live(
 /// One 33-bit MPEG-TS PTS wrap period (2^33 ticks at 90 kHz) in ns.
 const TS_WRAP_NS: i64 = 95_443_717_688_889;
 
-/// Reduce a raw-clock delta (audio raw − anchor raw) by whole 33-bit PTS wrap
-/// periods when it exceeds half a period. Video and audio of one source can be
-/// unwrapped by the demuxer onto different wrap cycles (#602: audio exactly
-/// 3 periods behind its video anchor, so every block mapped ~1.37e10 frames
-/// behind the cursor and was dropped as "late"). No real intra-source delta
-/// approaches 13 h, so only a genuine cycle mismatch is touched.
-fn wrap_reduce_ns(delta: i64) -> i64 {
-    let (d, w) = (i128::from(delta), i128::from(TS_WRAP_NS));
-    if d.abs() <= w / 2 {
+/// Reduce a clock delta by whole 33-bit PTS wrap periods when it exceeds
+/// half a period. Video and audio of one source can be unwrapped by the
+/// demuxer onto different cycles (#602: audio 3 periods behind its video).
+fn wrap_reduce_ns(delta: i128) -> i128 {
+    let w = i128::from(TS_WRAP_NS);
+    if delta.abs() <= w / 2 {
         return delta;
     }
-    let cycles = (d + d.signum() * (w / 2)) / w;
-    i64::try_from(d - cycles * w).unwrap_or(delta)
+    let cycles = (delta + delta.signum() * (w / 2)) / w;
+    delta - cycles * w
 }
 
 /// A source's mapping from its container clock to the OUTPUT timeline — the
@@ -1148,8 +1145,15 @@ impl PtsAnchor {
     /// The output time (ns) of raw container time `raw_pts_ns`.
     #[must_use]
     pub fn output_ns(&self, raw_pts_ns: i64) -> i64 {
-        self.out0_ns
-            .saturating_add(wrap_reduce_ns(raw_pts_ns.saturating_sub(self.raw_pts0_ns)))
+        let ns = self.output_ns_near(raw_pts_ns, i128::from(self.out0_ns));
+        i64::try_from(ns).unwrap_or(if ns < 0 { i64::MIN } else { i64::MAX })
+    }
+
+    /// Resolve the wrap cycle near `reference_ns`, without changing the
+    /// video anchor's raw-to-output clock phase.
+    fn output_ns_near(&self, raw_pts_ns: i64, reference_ns: i128) -> i128 {
+        let at = i128::from(self.out0_ns) + i128::from(raw_pts_ns) - i128::from(self.raw_pts0_ns);
+        reference_ns + wrap_reduce_ns(at - reference_ns)
     }
 
     /// The absolute store frame (output time × `rate`, floored) of raw
@@ -1163,7 +1167,11 @@ impl PtsAnchor {
 /// Output time (ns) → absolute frame at `rate` (floored, exact integer math).
 #[must_use]
 pub fn output_ns_to_frame(ns: i64, rate: u32) -> i64 {
-    let f = (i128::from(ns) * i128::from(rate)).div_euclid(1_000_000_000);
+    wide_output_ns_to_frame(i128::from(ns), rate)
+}
+
+fn wide_output_ns_to_frame(ns: i128, rate: u32) -> i64 {
+    let f = (ns * i128::from(rate)).div_euclid(1_000_000_000);
     i64::try_from(f).unwrap_or(if f < 0 { i64::MIN } else { i64::MAX })
 }
 
@@ -1397,9 +1405,14 @@ impl AnchorMap {
     /// belonging to this audio.
     #[must_use]
     pub fn map(&self, raw_ns: i64, epoch: u64, epochs: &EpochLog, cursor: i64) -> Mapped {
-        let not_far_ahead = |a: &PtsAnchor| {
-            a.frame_for(raw_ns, self.rate).saturating_sub(cursor) <= self.far_frames
-        };
+        // A retained anchor can be older than half a wrap. Resolve its clock
+        // phase near playout, but still select only anchors in this raw epoch.
+        let cursor_ns =
+            (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
+        let video_frame =
+            |a: &PtsAnchor| wide_output_ns_to_frame(a.output_ns_near(raw_ns, cursor_ns), self.rate);
+        let not_far_ahead =
+            |a: &PtsAnchor| video_frame(a).saturating_sub(cursor) <= self.far_frames;
         let mine = || {
             self.anchors
                 .iter()
@@ -1411,7 +1424,7 @@ impl AnchorMap {
             .max_by_key(|a| (a.raw_pts0_ns, a.generation))
             .or_else(|| mine().min_by_key(|a| (a.raw_pts0_ns, a.generation)));
         if let Some(a) = video {
-            let at = a.frame_for(raw_ns, self.rate);
+            let at = video_frame(a);
             // A generation covers output only up to where the next one starts:
             // audio it maps past that point is media video skipped (a gap close
             // or a dropped frame) and must not overwrite what the next shows.
@@ -2658,9 +2671,13 @@ mod resync_tests {
             assert_eq!(a.frame_for(raw, 48_000), 6 * RATE, "cycles={cycles}");
         }
         // Just under half a period is real skew: untouched. Extremes don't panic.
-        assert_eq!(wrap_reduce_ns(TS_WRAP_NS / 2), TS_WRAP_NS / 2);
-        assert_eq!(wrap_reduce_ns(-TS_WRAP_NS / 2), -TS_WRAP_NS / 2);
-        let _ = (wrap_reduce_ns(i64::MIN), wrap_reduce_ns(i64::MAX));
+        let half_wrap = i128::from(TS_WRAP_NS / 2);
+        assert_eq!(wrap_reduce_ns(half_wrap), half_wrap);
+        assert_eq!(wrap_reduce_ns(-half_wrap), -half_wrap);
+        let _ = (
+            wrap_reduce_ns(i128::from(i64::MIN)),
+            wrap_reduce_ns(i128::from(i64::MAX)),
+        );
         // End to end: a late-dropping placer must place, not drop, wrapped audio.
         let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
         let store = AudioStore::timeline(format, 20 * 48_000);
@@ -2682,6 +2699,61 @@ mod resync_tests {
             std::time::Instant::now(),
         );
         assert_eq!(placer.stats.late, 0, "wrapped audio dropped as late");
+    }
+
+    #[test]
+    fn reconnect_after_pts_wrap_preserves_true_lateness() {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let before_wrap = 95_174_116_266_667;
+        let reopened = 244_382_577_778;
+        let offset = 1_000 * SEC;
+        // Both anchors describe the same clock phase. The stale anchor is
+        // from the preceding cycle of a continuous video clock, over a wrap
+        // period old; its raw PTS differs from the reopened PTS by > half a wrap.
+        let videos = [
+            anchor(1, offset + before_wrap - TS_WRAP_NS, before_wrap),
+            anchor(2, offset + before_wrap, before_wrap),
+        ];
+        let true_behind = 192_768;
+        let cursor = output_ns_to_frame(offset + TS_WRAP_NS + reopened, 48_000) + true_behind;
+
+        let [stale, recent] = videos.map(|video| {
+            // The output bus has advanced the same store to cursor while the
+            // decoder connection was down. Only the queue and placer start fresh.
+            let store = AudioStore::timeline(format, 20 * 48_000);
+            store.seek_to(cursor);
+            let cursor = store.read_cursor();
+            let mut queue = DecodedQueue::default();
+            queue.push(
+                stamped(format, reopened),
+                reopened,
+                48_000,
+                DECODED_QUEUE_CAP,
+            );
+            let mut placer = Placer::new(48_000, 3 * RATE, ANCHOR_WAIT).require_video_anchor();
+            placer.step(
+                &store,
+                &mut queue,
+                Some(video),
+                cursor,
+                std::time::Instant::now(),
+            );
+            assert!(queue.is_empty());
+            assert_eq!(placer.locked, Some(true));
+            assert_eq!(
+                placer.stats.late, 4_800,
+                "genuinely late audio must be dropped"
+            );
+            let Mapped::Video(at) = placer.map.map(reopened, 0, &queue.epochs, cursor) else {
+                panic!("reopened audio did not lock to video");
+            };
+            cursor - at
+        });
+        assert_eq!(
+            (stale, recent),
+            (true_behind, true_behind),
+            "behind_frames: stale={stale}, recent={recent}"
+        );
     }
 
     #[test]
