@@ -6,11 +6,11 @@
 // always-present per-column status region, and per-destination attempt
 // ownership (a column disabled while pending; an older attempt's late
 // response never overwrites a newer attempt's result — review UI2-1).
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../../test/strictServer';
 import type { Envelope } from '../../realtime/envelope';
 
 type Listener = (envelope: Envelope) => void;
@@ -90,7 +90,7 @@ const sourcesBody = [
 ];
 const outputsBody = [{ id: 'out-1', name: 'Main HLS Output', body: { kind: 'hls', path: '/srv/hls' } }];
 
-const server = setupServer(
+const server = createStrictServer(
   http.get('*/api/v1/sources', () => HttpResponse.json(sourcesBody)),
   http.get('*/api/v1/outputs', () => HttpResponse.json(outputsBody)),
   http.get('*/api/v1/patch', () => HttpResponse.json(patchBody)),
@@ -123,9 +123,6 @@ const server = setupServer(
   }),
 );
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   listeners.clear();
@@ -137,9 +134,6 @@ afterEach(() => {
   takeOperationId = 'sub-op-1';
   holdTake = false;
   releaseTake = undefined;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('SubtitlePatchPanel', () => {

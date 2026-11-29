@@ -1,8 +1,8 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 import { renderWithProviders } from '../test/render';
 import { SourceEventsButton } from './SourceEventsButton';
 import { instantMs, rawHex, secondsUntil } from './sourceEvents';
@@ -31,16 +31,13 @@ const snapshot = (changes: Partial<SourceEvents> = {}): SourceEvents => ({
 });
 const events = '*/api/v1/inputs/:id/events';
 const journal = '*/api/v1/inputs/:id/events/journal';
-const server = setupServer(
+const server = createStrictServer(
   http.get('*/api/v1/inputs/:id/events/automation', () => HttpResponse.json({
     rule: null, log: [], bars_sources: [], executor_running: true,
     status: { phase: 'disarmed', armed: false, test: false, replaced: [] },
   })),
   http.get(events, () => HttpResponse.json(snapshot())),
 );
-beforeAll(() => { server.listen({ onUnhandledRequest: 'error' }); });
-afterEach(() => { server.resetHandlers(); });
-afterAll(() => { server.close(); });
 
 async function open() {
   renderWithProviders(<SourceEventsButton id="source-a" name="Camera A" />);

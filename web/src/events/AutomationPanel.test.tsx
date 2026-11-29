@@ -1,8 +1,8 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 import { renderWithProviders } from '../test/render';
 import { AutomationPanel } from './AutomationPanel';
 import type { AutomationView } from './sourceEvents';
@@ -15,10 +15,7 @@ const base = (changes: Partial<AutomationView> = {}): AutomationView => ({
   executor_running: true,
   ...changes,
 });
-const server = setupServer();
-beforeAll(() => { server.listen({ onUnhandledRequest: 'error' }); });
-afterEach(() => { server.resetHandlers(); });
-afterAll(() => { server.close(); });
+const server = createStrictServer();
 const endpoint = '*/api/v1/inputs/:id/events/automation';
 
 describe('event automation panel', () => {

@@ -5,12 +5,12 @@
 // `PUT /api/v1/layouts/{id}`, `DELETE /api/v1/layouts/{id}`) — the paths the
 // generated schema declares. They FAIL until `useSaveLayout`/`useDeleteLayout`
 // are rewritten to call the typed client instead of the bespoke fetch helpers.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { createApiClient } from './client';
 import {
@@ -31,7 +31,7 @@ let lastCreatedId: string | null = null;
 // The old bespoke helpers POST to `/api/v1/layouts` (collection), so any test
 // that reaches this server before the refactor will get an unhandled-request
 // error (the server is strict), confirming the test is genuinely red.
-const server = setupServer(
+const server = createStrictServer(
   http.get(`${BASE}/api/v1/layouts`, () => HttpResponse.json(store)),
   // READ ONE — a save with no cached ETag asks the server first; an unknown id is 404.
   http.get(`${BASE}/api/v1/layouts/:id`, ({ params }) => {
@@ -82,19 +82,10 @@ function newClient(): QueryClient {
   });
 }
 
-beforeAll(() => {
-  // Strict: any request not matched above fails the test, proving the typed
-  // client is calling the right paths.
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
-  server.resetHandlers();
   store = [];
   lastIfMatch = null;
   lastCreatedId = null;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('useSaveLayout via generated typed client', () => {

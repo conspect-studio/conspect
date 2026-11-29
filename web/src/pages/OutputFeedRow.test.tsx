@@ -1,10 +1,10 @@
 // OutputFeedRow (ADR-0108 §8): plan → cost line → take → accepted, then the
 // verdict only from the correlated `route.output` event; refusals become the
 // Take key's visible disabled reason; tally distinguishes PGM vs direct.
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 import type { Envelope } from '../realtime/envelope';
 
 type Listener = (envelope: Envelope) => void;
@@ -28,7 +28,7 @@ let planResponse: Record<string, unknown> = {
   refusals: [],
 };
 
-const server = setupServer(
+const server = createStrictServer(
   http.post('*/api/v1/routing/plan', async ({ request }) => {
     planBody = await request.json();
     return HttpResponse.json(planResponse);
@@ -39,18 +39,12 @@ const server = setupServer(
   }),
 );
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   listeners.clear();
   planBody = null;
   takeKey = null;
   planResponse = { class: 'class1', cost: { new_encoders: 1, fits: true }, refusals: [] };
-});
-afterAll(() => {
-  server.close();
 });
 
 const programRow: OutputRouteState = {

@@ -1,12 +1,12 @@
 // Tests for the logs hook (MSW-mocked HTTP). These assert real behaviour: the
 // read GETs /api/v1/logs with the bearer token, threads the level + resource
 // filters into the query string, and surfaces the returned records.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { useLogs } from './logsQueries';
 import type { LogRecord } from './logsQueries';
@@ -26,7 +26,7 @@ const record: LogRecord = {
   resource_kind: 'source',
 };
 
-const server = setupServer(
+const server = createStrictServer(
   http.get(`${BASE}/api/v1/logs`, ({ request }) => {
     lastAuth = request.headers.get('Authorization');
     lastUrl = request.url;
@@ -46,16 +46,10 @@ function newClient(): QueryClient {
   });
 }
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   lastAuth = null;
   lastUrl = '';
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('useLogs', () => {
