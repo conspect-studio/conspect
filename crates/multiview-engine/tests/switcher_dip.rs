@@ -671,13 +671,15 @@ fn a_transition_flood_on_a_real_clock_keeps_cadence_with_a_stalled_consumer() {
     assert!(run.finished, "the engine finished within the deadline");
     assert!(
         run.max_gap < MAX_GAP,
-        "the clock never stalled: largest gap between ticks {:?}",
-        run.max_gap
+        "the clock never stalled: largest gap between ticks {:?} (repeats {} of {TICKS_RT})",
+        run.max_gap,
+        run.repeats
     );
     assert!(
         run.repeats <= TICKS_RT / 10,
-        "repeats {} of {TICKS_RT}",
-        run.repeats
+        "repeats {} of {TICKS_RT} (largest gap {:?})",
+        run.repeats,
+        run.max_gap
     );
     assert!(run.full > 0, "the flood met a full mailbox");
     assert!(run.completions > 0, "takes really ran");
