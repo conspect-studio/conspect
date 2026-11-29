@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import { messages } from '../locales/en/messages';
 import { EMPTY_TRACKS, MAX_TRACKS, deriveTracks } from './castTracks';
-import type { ChromeCastMedia, ChromeCastMediaInfo, ChromeCastTrack } from './castTypes';
+import type { ChromeCastMedia, ChromeCastTrack, ChromeCastMediaInfoData } from './castTypes';
 
 i18n.load('en', messages);
 i18n.activate('en');
@@ -12,7 +12,7 @@ i18n.activate('en');
 function media(tracks: readonly ChromeCastTrack[] | null, activeTrackIds: readonly number[] | null): ChromeCastMedia {
   // Real SDK shape: tracks live on the nested `MediaInfo` (`Media.media`),
   // not on `Media` itself; only `activeTrackIds` is on the outer `Media`.
-  const mediaInfo: ChromeCastMediaInfo = {
+  const mediaInfo: ChromeCastMediaInfoData = {
     contentId: 'content',
     contentType: 'application/vnd.apple.mpegurl',
     streamType: 'LIVE',

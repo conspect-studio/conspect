@@ -4,19 +4,7 @@
 // their own teardown so this stays a pure factory.
 import { vi } from 'vitest';
 import type { Mock } from 'vitest';
-import type {
-  CastContext,
-  CastDevice,
-  CastError,
-  CastSession,
-  CastSessionStateEventData,
-  CastVolumeEventData,
-  ChromeCastMedia,
-  ChromeCastMediaInfo,
-  ChromeCastMediaNamespace,
-  ChromeCastNamespace,
-  ChromeCastTrack,
-} from './castTypes';
+import type { CastContext, CastDevice, CastError, CastSession, CastSessionStateEventData, CastVolumeEventData, ChromeCastMedia, ChromeCastMediaNamespace, ChromeCastNamespace, ChromeCastTrack, ChromeCastMediaInfoData } from './castTypes';
 
 // `castTypes.ts` declares the SDK's media constructors as `declare class`
 // (type-only — there is no runtime SDK to load in tests). These are minimal
@@ -120,7 +108,7 @@ export function installMockCastSdk(options: { deviceName?: string } = {}): MockC
   // The real `chrome.cast.media.Media` exposes its state as properties; the
   // tracks list lives on the nested `media` (`MediaInfo`), not on `Media`
   // itself — only `activeTrackIds` is on the outer `Media`.
-  const nestedMediaInfo: ChromeCastMediaInfo = {
+  const nestedMediaInfo: ChromeCastMediaInfoData = {
     contentId: '',
     contentType: '',
     streamType: '',
@@ -150,6 +138,7 @@ export function installMockCastSdk(options: { deviceName?: string } = {}): MockC
   // Real CAF: endSession(true) stops the receiver, then the context fires
   // SESSION_ENDED with errorCode null.
   const endSession = vi.fn((stopCasting: boolean) => {
+    // eslint-disable-next-line @typescript-eslint/no-meaningless-void-operator -- real CAF endSession(stopCasting) signature
     void stopCasting;
     hasSession = false;
     sessionStateHandler?.({ sessionState: 'SESSION_ENDED', errorCode: null });
@@ -173,7 +162,9 @@ export function installMockCastSdk(options: { deviceName?: string } = {}): MockC
     return Promise.resolve();
   });
   const sendMessage = vi.fn((namespace: string, data: unknown) => {
+    // eslint-disable-next-line @typescript-eslint/no-meaningless-void-operator -- real CAF sendMessage(namespace, data) signature
     void namespace;
+    // eslint-disable-next-line @typescript-eslint/no-meaningless-void-operator -- real CAF sendMessage(namespace, data) signature
     void data;
     return Promise.resolve();
   });
