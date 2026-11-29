@@ -81,7 +81,7 @@ describe('unacknowledged MoQ release', () => {
     await advance(0);
     expect(view.getByTestId('whep')).toBeInTheDocument();
     expect(view.queryByTestId('jpeg-rung')).toBeNull();
-    expect(view.getByTestId('moq-fallback-note')).toHaveTextContent('release-unacknowledged');
+    expect(view.getByTestId('moq-fallback-note')).toHaveAttribute('data-reason', 'release-unacknowledged');
     await advance(MOQ_UNACKNOWLEDGED_HOLD_MS - 1);
     expect(view.getByTestId('whep')).toBeInTheDocument();
     expect(releasedCalls(onLeaseState)).toBe(0);

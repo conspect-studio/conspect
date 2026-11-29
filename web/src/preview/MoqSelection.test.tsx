@@ -44,7 +44,7 @@ describe('transport ladder: MoQ, then WebRTC, then stills',()=>{
  it.each(['moq-capacity','moq-codec','session-failed'])('names the reason %s to the user',(reason)=>{
   const view=surface(both);
   fireEvent.click(view.getByText(reason));
-  expect(view.getByTestId('moq-fallback-note')).toHaveTextContent(reason);
+  expect(view.getByTestId('moq-fallback-note')).toHaveAttribute('data-reason', reason);
  });
  it.each(['unsupported','moq-unavailable'])('adds no note for the normal state %s',(reason)=>{
   const view=surface(both);
@@ -55,7 +55,7 @@ describe('transport ladder: MoQ, then WebRTC, then stills',()=>{
   const view=surface(both);
   fireEvent.click(view.getByText('release-unacknowledged'));
   expect(view.getByTestId('whep')).toBeInTheDocument(); expect(view.queryByTestId('jpeg-rung')).toBeNull();
-  expect(view.getByTestId('moq-fallback-note')).toHaveTextContent('release-unacknowledged');
+  expect(view.getByTestId('moq-fallback-note')).toHaveAttribute('data-reason', 'release-unacknowledged');
   expect(last()).toEqual({transport:'webrtc',reason:'release-unacknowledged'});
   view.unmount();
   const stills=surface(moqOnly);

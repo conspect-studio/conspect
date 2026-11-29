@@ -7891,7 +7891,7 @@ msgid "Mono"
 msgstr ""
 
 #: src/preview/PreviewSurface.tsx:306
-msgid "MoQ video is not in use ({moqReason}). Showing the next available preview."
+msgid "MoQ video is not in use. Showing the next available preview."
 msgstr ""
 
 #: src/preview/PreviewSurface.tsx:305
