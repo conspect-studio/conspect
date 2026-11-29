@@ -6,7 +6,7 @@
 //! rendition and one `WebVTT` playlist per subtitle rendition. Video and audio
 //! segments are single-track CMAF files built by [`super::cmaf`]. Every
 //! playlist lists the same media-sequence numbers for the same time ranges:
-//! audio segment `n` holds the AAC frames that start inside video segment `n`,
+//! audio segment `n` holds the AAC frames nearest-assigned to video segment `n` (a frame belongs to the segment containing its start plus half a frame),
 //! subtitle segment `n` the cues shown during it.
 //!
 //! ## File names (#418)
@@ -963,7 +963,8 @@ enum AudioTake {
 }
 
 impl AudioState {
-    /// Find the frames with pts in `[start, end)` (video time base `vtb`),
+    /// Find the frames whose pts + half a frame lies in `[start, end)` (video
+    /// time base `vtb`; the frame nearest each boundary starts its segment),
     /// without taking them. The range is complete once a frame at or after
     /// `end` is buffered; `force` takes what is there.
     fn probe_segment(&mut self, start: i64, end: i64, vtb: Rational, force: bool) -> AudioTake {

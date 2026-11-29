@@ -38,7 +38,7 @@ const shakaJs = fs.readFileSync(path.join(here, 'node_modules', 'shaka-player', 
 const workletJs = `class D extends AudioWorkletProcessor { constructor() { super(); this.quiet = 0; this.on = false; this.n = 0; }
   process(inputs) { this.cnt=(this.cnt||0)+1; if(this.cnt%375===0) this.port.postMessage({dbg:1}); const ch = inputs[0] && inputs[0][0]; if (!ch) return true;
     let s = 0; for (let i = 0; i < ch.length; i++) s += ch[i] * ch[i]; const rms = Math.sqrt(s / ch.length);
-    // onset: first 128-frame block above 0.1 after >= 0.3 s of silence; sub-block position from the first sample > 0.05
+    // onset: first 128-frame block above 0.03 after >= 0.3 s of silence; sub-block position from the first sample > 0.02
     if (rms > 0.03) { if (!this.on && this.quiet >= 0.3 * sampleRate) { let k = 0; while (k < ch.length && Math.abs(ch[k]) < 0.02) k++; this.port.postMessage({ frame: currentFrame + k }); } this.on = true; this.quiet = 0; }
     else { this.quiet += ch.length; if (this.quiet > 0.05 * sampleRate) this.on = false; }
     return true; } }
@@ -99,7 +99,7 @@ try {
   }
   const sk = rows.slice(3).map((r) => r.skew_ms);        // drop the start-up pairs
   const stalls = samples.length ? samples[samples.length - 1] : null;
-  out = { config: args.config, onsets: { video: R.v.length, audio: R.a.length, paired: rows.length }, skew_ms: { median: median(sk), min: Math.min(...sk), max: Math.max(...sk), p95abs: median(sk.map(Math.abs).sort((x, y) => y - x).slice(0, Math.max(1, Math.floor(sk.length * 0.05)))) },
+  out = { config: args.config, onsets: { video: R.v.length, audio: R.a.length, paired: rows.length }, skew_ms: { median: median(sk), min: Math.min(...sk), max: Math.max(...sk), max_abs: Math.max(...sk.map(Math.abs)) },
     errors: R.errors, rebuffer_events: R.buffering.length, stats: stalls, outputLatency_s: R.outLat, dbg: R.dbg, lastCt: R.lastCt, vpaused: R.vpaused, vmuted: R.vmuted, vol: R.vol, rows, pass: sk.length >= 5 };
   console.log('AVSYNC ' + JSON.stringify({ ...out, rows: undefined }));
   save(`${args.label}.json`, out);
