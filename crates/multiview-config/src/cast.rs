@@ -177,8 +177,8 @@ mod tests {
         assert!(config.enables("moq"));
     }
 
-    /// The full low-latency ladder of ADR-0114 section 13 (mda001): MoQ, then
-    /// WebRTC, then HLS, in that offer order.
+    /// The full low-latency ladder of ADR-0114 section 13 (mda001): `MoQ`, then
+    /// `WebRTC`, then HLS, in that offer order.
     #[test]
     fn the_full_moq_webrtc_hls_ladder_is_valid_and_ordered() {
         let config = parse("ladder = [\"moq\", \"webrtc\", \"hls\"]");
