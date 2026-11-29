@@ -675,11 +675,13 @@ fn a_transition_flood_on_a_real_clock_keeps_cadence_with_a_stalled_consumer() {
         run.max_gap,
         run.repeats
     );
-    assert!(
-        run.repeats <= TICKS_RT / 10,
-        "repeats {} of {TICKS_RT} (largest gap {:?})",
-        run.repeats,
-        run.max_gap
+    // Repeats are wall-clock dependent under full CI load (#631: 19 of 150 with
+    // a 45 ms largest gap, a healthy clock). The deterministic zero-repeat gate
+    // is `a_transition_command_flood_never_moves_the_output_clock` (pinned pace).
+    // Report the count here; the stall bound above remains the blocking judgement.
+    eprintln!(
+        "real-clock repeats {} of {TICKS_RT} (largest gap {:?}); not judged here",
+        run.repeats, run.max_gap
     );
     assert!(run.full > 0, "the flood met a full mailbox");
     assert!(run.completions > 0, "takes really ran");
