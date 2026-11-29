@@ -264,7 +264,8 @@ describe("AudioPage", () => {
   it("toggles mute and program mix in the draft only — no request, saved state unchanged", async () => {
     renderAudio();
     const { overview, focused } = await console();
-    const mute = within(focused).getByRole("button", { name: /Camera 1 MUTE/i });
+    // Wait for the strip to render before querying it; a synchronous query races the panel.
+    const mute = await within(focused).findByRole("button", { name: /Camera 1 MUTE/i });
     expect(mute).toHaveAttribute("aria-pressed", "false");
     await userEvent.click(mute);
     expect(mute).toHaveAttribute("aria-pressed", "true");
