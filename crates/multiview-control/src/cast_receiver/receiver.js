@@ -1366,7 +1366,8 @@
         body.appendChild(b);
         remoteButtons[c].push(b);
       }
-      if (c === 0 && list.length <= 1) { body.appendChild(remoteMake('div', 'remote-empty', cols[c][3])); }
+      if (!tracksReady && list.length <= 1) { body.appendChild(remoteMake('div', 'remote-empty', S.loadingTracks)); }
+      else if (c === 0 && list.length <= 1) { body.appendChild(remoteMake('div', 'remote-empty', cols[c][3])); }
       box.appendChild(body);
     }
     remoteFocus();
@@ -1383,6 +1384,7 @@
       for (var r = 0; r < remoteButtons[c].length; r++) {
         var on = c === remotePos.col && r === remotePos.row;
         if (on) { remoteButtons[c][r].classList.add('is-focus'); } else { remoteButtons[c][r].classList.remove('is-focus'); }
+        remoteButtons[c][r].setAttribute('tabindex', on ? '0' : '-1');
       }
     }
     document.getElementById('remote-audio').className = 'remote-col' + (remotePos.col === 0 ? ' is-active' : '');
