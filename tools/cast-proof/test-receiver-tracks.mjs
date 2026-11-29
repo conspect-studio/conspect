@@ -320,7 +320,8 @@ async function caseG() {
     const prevented = await press(ctx, '', 19);          // DPAD_UP, as Google TV delivers it (key empty)
     let p = await panel(ctx);
     checks.push(check('D-pad Up (keyCode 19) opens OUR panel at once and is consumed', p.visible && prevented, `visible ${p.visible}, prevented ${prevented}`, 'visible, prevented'));
-    checks.push(check('our panel is the only thing displayed after a key', (await chrome(ctx)).every((h) => /^(div|span)#remote|remote-/.test(h) || /remote/.test(h)), 'only #remote*', 'only panel'));
+    const ch1 = await chrome(ctx);
+    checks.push(check('our panel is the only thing displayed after a key (and the walker does see it)', ch1.length > 0 && ch1.every((h) => /remote/.test(h)), JSON.stringify(ch1), 'only #remote*'));
     const nat1 = await native(ctx);
     checks.push(check('no native bar is visible with our panel open', !nat1.visible, JSON.stringify(nat1), 'none visible'));
     await sleep(1500);
