@@ -576,7 +576,7 @@
       latency_method: method,
       latency_ms: method === 'unavailable' ? null : run.latency.last,
       clock_error_ms: clock ? Math.round(clock.error_us / 1000) : null,
-      resets: run.resets ? run.resets() : { soft: 0, hard: 0, last: null },
+      resets: P.boundResets(run.resets ? run.resets() : null),
       stalled: run.stalled
     };
   };
@@ -585,7 +585,8 @@
   P.needNow = function (r) {
     var n = null;
     try { n = r && r.need ? r.need() : null; } catch (e) { n = null; }
-    return { subtitles: !!(n && n.subtitles), audio: n && typeof n.audio === 'string' ? n.audio : null };
+    // The engine refuses strings over 32 characters in `need` (400 would cost the clock and the ladder).
+    return { subtitles: !!(n && n.subtitles), audio: n && typeof n.audio === 'string' && n.audio ? n.audio.slice(0, 32) : null };
   };
 
   /** The current load's state (read by ladder.js: base, caps, playerManager, video(), reloadHls), or null. */
@@ -605,6 +606,12 @@
     ladderCall(r, body, function (answer) { cb(answer); }, function () { cb(null); });
   };
 
+  /** resets for the report: counts and a cause of at most 32 characters (the engine drops the rest of the report). */
+  P.boundResets = function (r) {
+    r = r || { soft: 0, hard: 0, last: null };
+    return { soft: r.soft | 0, hard: r.hard | 0, last: typeof r.last === 'string' ? r.last.slice(0, 32) : null };
+  };
+
   /** The rung now playing (reported as transport.rung); ladder.js sets it on every switch. */
   P.setRung = function (rung) { if (run) { run.rung = rung; } };
   /** resets: function returning {soft, hard, last} for the report. */
@@ -620,7 +627,7 @@
     r.stalled = false;
     r.latency.reset(null);
     r.latency.mapped = null;
-    r.latency.locked = r.latency.method === 'unavailable' && r.latency.locked;
+    r.latency.locked = r.latency.method === 'unavailable';
     r.makeWatchdog();
   };
   /** Restart the warm-up of the latency windows from now (after the first frame of a new rung). */

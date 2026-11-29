@@ -1442,6 +1442,24 @@ remote stream, `currentSrc` is not the placeholder); the harness check `test-lad
 pins it. Latency uses `metadata.rtpTimestamp` unwrapped against the clock pair; without it the method is
 `unavailable` and there is no latency step-down.
 
+**Panel review (Grok 4.6 security, GPT-6.2 Sol latency, Gemini 4 Neon receiver UX) and what changed.** Applied: a sender
+STOP is never consumed by the ladder (only ERROR and END_OF_STREAM of our own swap are); every async callback checks
+the load AND the attempt it was started for; the attempt is registered before any fallible call; a lease is validated
+(`https` URL, codec, sizes, base64 bounds, track names) before anything opens; log text redacts `ticket=` and
+`/cast/<token>`; WebRTC is not started for a session that needs another audio slot or subtitles; subtitle rows are
+declared to CAF; the 3 s deadline starts at the swap, the first frame must come from the new source (a `blob:` element
+or the hooked stream); the push-rung `PlaybackConfig` is applied in `playbackInfo` (the per-load `LoadRequestData` field
+was ignored by CAF); a rung swap holds the last picture (no opaque loading screen); hidden/paused over 2 s ends the pushed
+rung and re-attaches by a new ladder call; the successor session of a renewal hands over at one cutover keyframe and a
+successor that never delivers is dropped without failing the active one; `remove()` has the append deadline; retired
+`SourceBuffer` events cannot reset their replacement; `need.audio` and `resets.last` are cut to the engine's 32
+characters; the WebRTC element is re-attached once or twice if it stays at `readyState` 0 (seen in about half the
+harness loads before, 6 of 6 after). Not done, stated: server-side fencing of a MoQ lease when the client closes (the
+lease runs to its 30 s TTL and holds one of 16 registry slots until then; the WebRTC DELETE does release at once), a
+sender-side re-bind to the new `mediaSessionId` after a swap (`web/src/cast/castSessionWatch.ts`: the web sender's
+track pickers stop working after the first swap until it listens to `MEDIA_SESSION`; tracked as a follow-up, the
+receiver-side overlay of #618 is unaffected), `latency_s` of the overlay for the pushed rungs, and the device test.
+
 **Engine changes.** (1) The cast WebRTC rung was built before `main` installed the registry and cast-output slots, so
 it never served; `CliCastWebRtc` now resolves them on use. (2) Nothing else on the data plane changed: no queue, no
 clock-thread work, so the chaos tests of sections 11 and 12 stand.

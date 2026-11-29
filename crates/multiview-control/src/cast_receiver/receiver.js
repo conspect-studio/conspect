@@ -452,6 +452,17 @@
    * playbackConfig is copied, never changed: the preference belongs to this load only.
    */
   function playbackInfo(loadRequest, playbackConfig) {
+    if (rungs('own', loadRequest) && playbackConfig) {
+      // A MoQ / WebRTC picture of the ladder: CAF's default holds playback until autoResumeDuration seconds are
+      // buffered (4 s here, for HLS), which a 0.4 s live edge never reaches. Per load, never the shared config.
+      try {
+        var push = new cast.framework.PlaybackConfig();
+        for (var pk in playbackConfig) { if (Object.prototype.hasOwnProperty.call(playbackConfig, pk)) { push[pk] = playbackConfig[pk]; } }
+        push.autoResumeDuration = 0.1;
+        push.autoPauseDuration = 0;
+        return push;
+      } catch (e0) { info('push playback config not adapted:', e0 && e0.message); return playbackConfig; }
+    }
     var want = current && current.choice ? current.choice.audio : null;
     if ((!want && !fast) || !playbackConfig) { return playbackConfig; }
     try {
@@ -520,7 +531,7 @@
   /** ladder.js (ADR-0114 slices 4, 5), when it loaded: rungs('begin', opts), rungs('stop'), rungs('own', request), ... */
   function rungs(what, arg, arg2) {
     var l = window.ConspectLadder;
-    var fn = l ? l[what === 'chosen' ? 'chosen' : what] : null;
+    var fn = l ? l[what] : null;
     try { return typeof fn === 'function' ? fn(arg, arg2) : null; } catch (e) { return null; }
   }
 
@@ -784,7 +795,7 @@
   function onFinished(e) {
     var reason = e && e.endedReason;
     info('media finished:', reason);
-    if (rungs('consume', 'finished')) { return; }
+    if (rungs('consume', 'finished', reason)) { return; }
     tracksReady = false;
     pausedTimer = clear(pausedTimer);
     bufferingTimer = clear(bufferingTimer);
@@ -812,11 +823,12 @@
   // ---------------------------------------------------------------- player events
 
   function onLoading() {
+    var swapping = hadPlaying && !!rungs('swapping');     // a rung swap holds the last picture, no opaque screen
     tracksReady = false;
     idleTimer = clear(idleTimer);
     stopTimer = clear(stopTimer);
     hadPlaying = false;
-    if (current) { setState('loading', 'player loading'); report('loading'); }
+    if (current) { setState(swapping ? 'buffering' : 'loading', 'player loading'); report('loading'); }
   }
 
   function armBufferingWatchdog() {
@@ -921,7 +933,8 @@
     var r = buildReport();
     broadcast(r);
     post(r);
-    if (window.ConspectLadder && window.ConspectLadder.rung && window.ConspectLadder.rung() !== 'hls') { return; }  // HLS-only catch-up
+    var onRung = rungs('rung');
+    if (onRung && onRung !== 'hls') { return; }   // the HLS catch-up seek is HLS-only
     var lat = r.stats ? r.stats.latency_s : null;
     var behind = behindLive();
     if (state !== 'playing' || lat === null || behind === null || now() - liveSeekAt < 60000) { return; }
@@ -979,7 +992,11 @@
 
   function onLoad(request) {
     // The ladder client's own LOAD of a MoQ / WebRTC picture (ladder.js): CAF plays it as it is.
-    if (rungs('own', request)) { return request; }
+    if (rungs('own', request)) {
+      retryTimer = clear(retryTimer);
+      bufferingTimer = clear(bufferingTimer);
+      return request;
+    }
     var mine = selfLoad;
     selfLoad = false;
     var media = request && request.media ? request.media : null;
@@ -988,6 +1005,8 @@
     if (!parsed) {
       info('LOAD rejected: not a Conspect cast stream URL:', redact(String(raw).slice(0, 120)));
       rejectedAt = now();
+      ladder('stop');
+      rungs('stop');
       current = null;
       loadGeneration += 1;    // invalidates every probe/report in flight for the stream just dropped (MEDIA-2)
       terminal = false;
@@ -1448,13 +1467,15 @@
   // writing into CAF's own object made it load that URL, ADR-0114 "Cast media status" rule 3).
   playerManager.setMessageInterceptor(messages.MessageType.MEDIA_STATUS, function (status) {
     try {
-      var url = rungs('senderUrl');
+      var url = rungs('senderUrl') || (current && current.url) || null;
       var media = status && status.media;
-      if (!url || !media || typeof media.contentUrl !== 'string' || media.contentUrl === url) { return status; }
+      var shown = media && typeof media.contentUrl === 'string' ? media.contentUrl : '';
+      // Only the ladder's own URLs are rewritten: a blob: URL or the WebRTC placeholder (also in a final IDLE).
+      if (!url || !shown || (shown.indexOf('blob:') !== 0 && shown.indexOf('/cast/receiver/rtc-') < 0)) { return status; }
       var copy = {};
-      for (var k in status) { copy[k] = status[k]; }
+      for (var k in status) { if (Object.prototype.hasOwnProperty.call(status, k)) { copy[k] = status[k]; } }
       var m = {};
-      for (var j in media) { m[j] = media[j]; }
+      for (var j in media) { if (Object.prototype.hasOwnProperty.call(media, j)) { m[j] = media[j]; } }
       m.contentUrl = url;
       copy.media = m;
       return copy;

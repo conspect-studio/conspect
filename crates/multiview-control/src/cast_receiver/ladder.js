@@ -33,9 +33,20 @@
   var MODULE_TIMEOUT_MS = 4000;
 
   var st = null;                      // the current load's ladder state, or null
+  var loadSeq = 0;
+
+  /** Is `S` still the current load's state and `my` its current attempt? (Attempt numbers restart per load.) */
+  function cur(S, my) { return st === S && S !== null && S.attempt === my; }
+
+  /** Log text without a lease ticket or a cast token (WebTransport errors carry the URL they failed on). */
+  function clean(v) {
+    return String(v === undefined || v === null ? '' : v)
+      .replace(/ticket=[^&\s"']*/g, 'ticket=…').replace(/\/cast\/[A-Za-z0-9_-]{6}[A-Za-z0-9_-]*/g, '/cast/…').slice(0, 120);
+  }
+  L.clean = clean;
 
   function info() {
-    var a = Array.prototype.slice.call(arguments);
+    var a = Array.prototype.slice.call(arguments).map(function (x) { return typeof x === 'string' ? clean(x) : x; });
     a.unshift(LOG);
     try { console.info.apply(console, a); } catch (e) { /* console missing */ }
   }
@@ -66,6 +77,25 @@
     }
     return out;
   };
+
+  /** EXT-X-MEDIA TYPE=SUBTITLES rows: [{name, language}]. */
+  L.textRows = function (master) {
+    var out = [];
+    var lines = String(master || '').split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      if (lines[i].indexOf('#EXT-X-MEDIA:') !== 0 || !/TYPE=SUBTITLES/.test(lines[i])) { continue; }
+      var n = /NAME="([^"]*)"/.exec(lines[i]);
+      var l = /LANGUAGE="([^"]*)"/.exec(lines[i]);
+      out.push({ name: n ? n[1].slice(0, 64) : '', language: l ? l[1].slice(0, 16) : '' });
+    }
+    return out;
+  };
+
+  /** Index of the audio row the session needs (by name), 0 without a preference or a match. */
+  function audioIndexFor(name, rows) {
+    for (var i = 0; name && i < rows.length; i++) { if (rows[i].name.slice(0, 32) === String(name).slice(0, 32)) { return i; } }
+    return 0;
+  }
 
   function rungReady(rung) {
     if (rung === 'moq') { return !!(root.ConspectMoq && root.MoqVendor); }
@@ -100,9 +130,9 @@
 
   function fresh(opts) {
     return {
-      env: opts, rung: 'hls', rungName: null, player: null, attempt: 0, tried: {}, closes: [], slow: 0,
+      id: ++loadSeq, env: opts, rung: 'hls', quietUntil: 0, swapped: false, rungName: null, player: null, attempt: 0, tried: {}, closes: [], slow: 0,
       timer: null, renewTimer: null, deadline: null, attemptAt: 0, firstFrame: false, audio: 0, busy: false,
-      rows: L.audioRows(opts.master), hlsAfter: false, history: [], placeholder: null
+      rows: L.audioRows(opts.master), texts: L.textRows(opts.master), hlsAfter: false, history: [], placeholder: null
     };
   }
 
@@ -131,24 +161,32 @@
   function tryRung(attach, then) {
     var rung = attach.rung;
     var c = ctx();
-    if (!st || !c || (rung !== 'moq' && rung !== 'webrtc') || st.tried[rung]) { return; }
-    if (st.env.need && st.env.need().subtitles) { info('subtitles needed: staying on HLS'); return; }
-    st.busy = true;
-    st.tried[rung] = true;
-    var my = ++st.attempt;
-    st.attemptAt = nowMs();
-    st.swapped = false;            // frames of an earlier rung's element never count for this attempt
+    var S = st;
+    if (!S || !c || (rung !== 'moq' && rung !== 'webrtc') || S.tried[rung]) { return; }
+    var need = S.env.need ? S.env.need() : { subtitles: false, audio: null };
+    if (need.subtitles) { info('subtitles needed: staying on HLS'); return; }
+    var want = audioIndexFor(need.audio, S.rows);
+    if (rung === 'webrtc' && want !== 0) { info('audio track', want, 'needed: WebRTC carries one track'); return; }
+    S.busy = true;
+    S.tried[rung] = true;
+    S.audio = want;
+    var my = ++S.attempt;
+    S.attemptAt = nowMs();
+    S.swapped = false;             // frames of an earlier rung's element never count for this attempt
+    S.rungName = rung;             // registered before anything can fail (a failed script load steps down too)
+    S.firstFrame = false;
     ensureModules(rung, function (ok) {
-      if (!st || st.attempt !== my) { return; }
+      if (!cur(S, my)) { return; }
       if (!ok) { failed(rung, 'connect', 'script'); return; }
       if (rung === 'moq') { startMoq(attach, my); } else { startRtc(attach, my); }
     });
   }
 
   function armDeadline(rung, my) {
-    if (st.deadline) { clearTimeout(st.deadline); }
-    st.deadline = setTimeout(function () {
-      if (st && st.attempt === my && !st.firstFrame) { failed(rung, 'first-frame', 'no frame within ' + DEADLINE_MS[rung] + ' ms'); }
+    var S = st;
+    if (S.deadline) { clearTimeout(S.deadline); }
+    S.deadline = setTimeout(function () {
+      if (cur(S, my) && !S.firstFrame) { failed(rung, 'first-frame', 'no frame within ' + DEADLINE_MS[rung] + ' ms'); }
     }, DEADLINE_MS[rung]);
   }
 
@@ -167,6 +205,15 @@
         t.trackContentType = 'audio/mp4';
         tracks.push(t);
       }
+      var texts = st.texts || [];
+      for (var j = 0; j < texts.length; j++) {
+        var x = new M.Track(100 + j, M.TrackType.TEXT);
+        x.name = texts[j].name || ('Subtitles ' + (j + 1));
+        if (texts[j].language) { x.language = texts[j].language; }
+        x.trackContentType = 'text/vtt';
+        x.subtype = M.TextTrackType.SUBTITLES;
+        tracks.push(x);
+      }
     } catch (e) { return []; }
     return tracks;
   }
@@ -176,11 +223,12 @@
     // Replacing a load CAF is still making ends in an unhandled rejection inside CAF (its cancel): wait until the
     // HLS load that started this attempt has completed (at most 2.5 s), then swap.
     var waited = 0;
-    var my = st.attempt;
+    var S = st;
+    var my = S.attempt;
     (function go() {
-      if (!st || st.attempt !== my) { return; }
+      if (!cur(S, my)) { return; }
       var ps = '';
-      try { ps = st.env.playerManager.getPlayerState(); } catch (e) { ps = ''; }
+      try { ps = S.env.playerManager.getPlayerState(); } catch (e) { ps = ''; }
       if (ps !== 'PLAYING' && waited < 2500) { waited += 50; setTimeout(go, 50); return; }
       cafLoadNow(url, tracks);
     }());
@@ -190,6 +238,12 @@
     var c = ctx();
     P.rearm();            // the HLS element's frames never count for the rung
     st.swapped = true;
+    st.quietUntil = nowMs() + 2500;
+    if (st.rungName) { armDeadline(st.rungName, st.attempt); }      // the rung's 3 s start at the swap, not at the offer
+    if (st.rungName === 'webrtc' && st.player) {
+      var Sw = st; var myw = st.attempt; var pw = st.player;
+      setTimeout(function () { if (cur(Sw, myw) && pw && !pw.hooked()) { failed('webrtc', 'hook', 'element took no stream'); } }, 1500);
+    }
     var M = cast.framework.messages;
     var media = new M.MediaInformation();
     media.contentId = st.env.url;
@@ -203,15 +257,7 @@
     var req = new M.LoadRequestData();
     req.media = media;
     req.autoplay = true;
-    try {
-      // CAF's default holds playback until autoResumeDuration seconds are buffered (the HLS config sets 4 s): for a
-      // 150 ms live edge that is a stall. Per load, for the pushed rungs only.
-      var pc = new cast.framework.PlaybackConfig();
-      pc.autoResumeDuration = 0.1;
-      pc.autoPauseDuration = 0;
-      // req.playbackConfig = pc;
-    } catch (e) { /* the default config applies */ }
-    if (tracks && tracks.length) { req.activeTrackIds = [st.audio + 1]; }
+    if (tracks && tracks.length) { req.activeTrackIds = [st.audio + 1]; }   // the pushed rungs' playback config is set in receiver.js playbackInfo
     st.ownUrl = url;
     st.ownAt = nowMs();
     var p = st.env.playerManager.load(req);
@@ -231,10 +277,14 @@
    * flight) is not a failure, and an error of the rung's own picture is the rung's failure (step down), never an HLS
    * retry of receiver.js. HLS again (after a step down) is receiver.js's as before.
    */
-  L.consume = function (kind) {
-    if (!st || !st.rungName) { return false; }
-    if (nowMs() - (st.ownAt || 0) < 2500) { return true; }
-    if (kind === 'error' || kind === 'finished') { failed(st.rungName, 'stall', 'player ' + kind); return true; }
+  L.consume = function (kind, reason) {
+    if (!st) { return false; }
+    // A sender's STOP (or any end that is not an error or the stream's end) is never ours.
+    if (kind === 'finished' && reason !== 'ERROR' && reason !== 'END_OF_STREAM') { return false; }
+    // The teardown or swap of our own loads (errors, END_OF_STREAM of a replaced MediaSource) is quiet.
+    if (nowMs() < st.quietUntil || (st.swapped && nowMs() - (st.ownAt || 0) < 2500)) { return true; }
+    // An error of the rung's own picture is the rung's failure; before the swap the HLS item's errors are HLS's.
+    if (st.rungName && st.swapped) { failed(st.rungName, 'stall', 'player ' + kind); return true; }
     return false;
   };
 
@@ -243,26 +293,42 @@
 
   // ---------------------------------------------------------------- MoQ
 
+  /** The engine's lease, checked before anything is opened (a lease is data, not trust). */
+  function leaseOk(l) {
+    if (!l || typeof l.url !== 'string' || !/^https:\/\/[^\s\/]+\//.test(l.url)) { return false; }
+    if (typeof l.broadcast !== 'string' || !/^[A-Za-z0-9._\/-]{1,128}$/.test(l.broadcast)) { return false; }
+    var v = l.video;
+    if (!v || !/^avc1\.[0-9A-Fa-f]{6}$/.test(v.codec || '') || !(v.coded_width > 0 && v.coded_width <= 8192) || !(v.coded_height > 0 && v.coded_height <= 8192)) { return false; }
+    if (v.description !== undefined && v.description !== null && (typeof v.description !== 'string' || v.description.length > 4096 || !/^[A-Za-z0-9+\/=]*$/.test(v.description))) { return false; }
+    var a = l.audio || [];
+    if (a.length > 16) { return false; }
+    for (var i = 0; i < a.length; i++) {
+      if (!/^[A-Za-z0-9._-]{1,64}$/.test(a[i].track || '') || !/^mp4a\.40\.[0-9]{1,2}$/.test(a[i].codec || '')) { return false; }
+      if (a[i].description && (typeof a[i].description !== 'string' || a[i].description.length > 256 || !/^[A-Za-z0-9+\/=]*$/.test(a[i].description))) { return false; }
+    }
+    return true;
+  }
+
   function startMoq(attach, my) {
+    var S = st;
+    if (!leaseOk(attach)) { failed('moq', 'connect', 'lease refused by the receiver'); return; }
     var lease = attach;
-    var rows = st.rows;
     var audioCount = lease.audio ? lease.audio.length : 0;
-    st.audio = Math.min(st.audio, Math.max(0, audioCount - 1));
+    S.audio = Math.min(S.audio, Math.max(0, audioCount - 1));
     var player;
     try {
       player = root.ConspectMoq.open(lease, {
-        audioIndex: st.audio,
-        video: st.env.video,
-        onReady: function () { onRungReady('moq', my); },
-        onFail: function (stage, detail) { if (st && st.attempt === my) { failed('moq', stage, detail); } },
+        audioIndex: S.audio,
+        video: S.env.video,
+        onReady: function () { /* the first frame is detected by tick() from presented frames, never by the player */ },
+        onFail: function (stage, detail) { if (cur(S, my)) { failed('moq', stage, detail); } },
         onSoft: function () { /* counted by the player; the budget lives there */ },
-        onHard: function (cause) { if (st && st.attempt === my) { hardReload(); } },
-        onClosed: function () { if (st && st.attempt === my) { transportClosed('moq', my); } }
+        onHard: function () { if (cur(S, my)) { hardReload(); } },
+        onClosed: function () { if (cur(S, my)) { transportClosed('moq', my); } }
       });
     } catch (e) { failed('moq', 'connect', e && e.message); return; }
-    st.player = player;
-    st.rungName = 'moq';
-    st.lease = lease;
+    S.player = player;
+    S.lease = lease;
     armDeadline('moq', my);
     if (P.setResets) { P.setResets(function () { return player.counts(); }); }
     // CAF plays the player's MediaSource through its blob: URL.
@@ -276,20 +342,23 @@
     // A new MediaSource needs a new load in CAF (ADR decision 3, "Hard reset"); the transport session is kept.
     s.firstFrame = false;
     s.resumed = true;      // the first-frame figure and history keep the attempt's own values
-    cafLoad(s.player.url, declaredTracks(s.lease));
+    s.quietUntil = nowMs() + 5000;      // the old MediaSource's end of stream and cancel are ours
+    if (s.deadline) { clearTimeout(s.deadline); s.deadline = null; }
+    cafLoadNow(s.player.url, declaredTracks(s.lease));
   }
 
   function scheduleRenew(lease, my) {
-    if (st.renewTimer) { clearTimeout(st.renewTimer); }
+    var S = st;
+    if (S.renewTimer) { clearTimeout(S.renewTimer); }
     var ms = Math.max(2000, Math.round((lease.expires_in_ms || 30000) * RENEW_FRACTION));
-    st.renewTimer = setTimeout(function () {
-      if (!st || st.attempt !== my || st.rungName !== 'moq') { return; }
+    S.renewTimer = setTimeout(function () {
+      if (!cur(S, my) || S.rungName !== 'moq') { return; }
       P.call(null, function (answer) {
-        if (!st || st.attempt !== my || st.rungName !== 'moq' || !st.player) { return; }
+        if (!cur(S, my) || S.rungName !== 'moq' || !S.player) { return; }
         var a = answer && answer.attach;
-        if (a && a.rung === 'moq') {
-          st.player.renew(a, function (err) { if (err) { info('moq renewal failed:', err); } });
-          st.lease = a;
+        if (a && a.rung === 'moq' && leaseOk(a)) {
+          S.player.renew(a, function (err) { if (err) { info('moq renewal failed:', err); } });
+          S.lease = a;
           scheduleRenew(a, my);
         } else {
           info('no MoQ lease on renewal: the session runs to its end, then steps down');
@@ -299,17 +368,22 @@
   }
 
   function transportClosed(rung, my) {
+    if (!st) { return; }
     var t = nowMs();
     st.closes.push(t);
     while (st.closes.length && t - st.closes[0] > CLOSE_WINDOW_MS) { st.closes.shift(); }
     if (st.closes.length > MAX_CLOSES) { failed(rung, 'stall', 'transport closed ' + st.closes.length + ' times in 10 s'); return; }
     // The lease ended (expiry, a feed change): attach again on the same rung; not a failure.
+    var S = st;
+    if (S.closing) { return; }       // one adoption at a time: a second close of the same session is the same event
+    S.closing = true;
     P.call(null, function (answer) {
-      if (!st || st.attempt !== my || !st.player) { return; }
+      S.closing = false;
+      if (!cur(S, my) || !S.player) { return; }
       var a = answer && answer.attach;
-      if (a && a.rung === 'moq') {
-        st.lease = a;
-        st.player.adopt(a, function () {});
+      if (a && a.rung === 'moq' && leaseOk(a)) {
+        S.lease = a;
+        S.player.adopt(a, function () {});
         scheduleRenew(a, my);
       } else { failed(rung, 'connect', 'no lease after the transport closed'); }
     });
@@ -318,24 +392,21 @@
   // ---------------------------------------------------------------- WebRTC
 
   function startRtc(attach, my) {
+    var S = st;
     var player;
-    st.placeholder = root.location.origin + '/cast/receiver/rtc-' + Math.random().toString(36).slice(2) + '.mp4';
+    S.placeholder = root.location.origin + '/cast/receiver/rtc-' + Math.random().toString(36).slice(2) + '.mp4';
     try {
       player = root.ConspectRtc.open({
-        base: st.base, whep: attach.whep || 'whep', video: st.env.video, placeholder: st.placeholder,
+        base: S.base, whep: attach.whep || 'whep', video: S.env.video, placeholder: S.placeholder,
         onTracks: function () {
-          if (!st || st.attempt !== my) { return; }
-          cafLoad(st.placeholder, declaredTracks({ audio: st.rows.length ? st.rows : [1] }));
-          setTimeout(function () {
-            if (st && st.attempt === my && player && !player.hooked()) { failed('webrtc', 'hook', 'element took no stream'); }
-          }, 1000);
+          if (!cur(S, my)) { return; }
+          cafLoad(S.placeholder, declaredTracks({ audio: [1] }));
         },
-        onFail: function (stage, detail) { if (st && st.attempt === my) { failed('webrtc', stage, detail); } },
-        onClosed: function () { if (st && st.attempt === my) { failed('webrtc', 'stall', 'peer connection closed'); } }
+        onFail: function (stage, detail) { if (cur(S, my)) { failed('webrtc', stage, detail); } },
+        onClosed: function () { if (cur(S, my)) { failed('webrtc', 'stall', 'peer connection closed'); } }
       });
     } catch (e) { failed('webrtc', 'connect', e && e.message); return; }
-    st.player = player;
-    st.rungName = 'webrtc';
+    S.player = player;
     if (P.setResets) { P.setResets(null); }
     armDeadline('webrtc', my);
   }
@@ -351,9 +422,50 @@
     return function (mt, md, presentUs) { return st && st.player ? st.player.wallUs(md, presentUs, P) : null; };
   }
 
+  /**
+   * ADR-0114 "Not playing": a pushed rung is not kept while the element is paused or the page hidden for over 2 s (a
+   * live stream nobody sees); it is attached again when playing and visible, by a new ladder call. Not a failure.
+   */
+  function watchIdle() {
+    var S = st;
+    if (!S || !S.swapped || !S.firstFrame) { if (S && S.suspended) { resumeRung(S); } return; }
+    var v = S.env.video();
+    var away = !!(root.document && root.document.hidden) || !!(v && v.paused);
+    if (away) {
+      if (!S.awaySince) { S.awaySince = nowMs(); }
+      if (nowMs() - S.awaySince > 2000 && S.rungName) { suspendRung(S); }
+    } else { S.awaySince = 0; }
+  }
+
+  function suspendRung(S) {
+    info('paused or hidden for 2 s: ending the pushed rung');
+    P.onWindow = null; P.onStall = null;
+    if (S.deadline) { clearTimeout(S.deadline); S.deadline = null; }
+    if (S.renewTimer) { clearTimeout(S.renewTimer); S.renewTimer = null; }
+    S.attempt += 1;                    // callbacks of the closed player are stale
+    closeRung(S);
+    S.suspended = true; S.firstFrame = false; S.swapped = false; S.awaySince = 0;
+  }
+
+  function resumeRung(S) {
+    if (!S.suspended) { return; }
+    var v = S.env.video();
+    if ((root.document && root.document.hidden) || (v && v.paused)) { return; }
+    S.suspended = false; S.tried = {}; S.rung = 'hls'; S.busy = false;
+    P.call(null, function (answer) {
+      if (st !== S) { return; }
+      var a = answer && answer.attach;
+      if (a && (a.rung === 'moq' || a.rung === 'webrtc')) { tryRung(a, answer.then || []); } else { toHls(); }
+    });
+  }
+
   function tick() {
+    watchIdle();
     if (!st || !st.rungName || st.firstFrame || !st.swapped) { return; }
     if (P.attemptFrames() <= 0) { return; }
+    var vel = st.env.video();
+    if (st.rungName === 'moq' && !(vel && String(vel.currentSrc).indexOf('blob:') === 0)) { return; }
+    if (st.rungName === 'webrtc' && !(st.player && st.player.hooked())) { return; }
     st.firstFrame = true;
     var rung = st.rungName;
     if (st.deadline) { clearTimeout(st.deadline); st.deadline = null; }
@@ -367,7 +479,11 @@
     P.setMapper(mapperFor(rung));
     P.latencyFrom(P.monoUs());
     P.onWindow = function (w) { onWindow(rung, w); };
-    P.onStall = function () { if (st && st.rung === rung) {  failed(rung, 'stall', 'no frame for 2 s'); } };
+    P.onStall = function () {
+      // A hidden page (the TV shows another input) stops frame callbacks: not a stall of the stream.
+      if (root.document && root.document.hidden) { return; }
+      if (st && st.rung === rung) { failed(rung, 'stall', 'no frame for 2 s'); }
+    };
     info('rung', rung, 'first frame after', ms, 'ms');
   }
 
@@ -382,7 +498,7 @@
     var s = st;
     if (!s || s.rungName !== rung) { return; }
     var ms = Math.max(0, Math.round(nowMs() - s.attemptAt));
-    info('rung', rung, 'failed:', stage, String(detail || '').slice(0, 120));
+    info('rung', rung, 'failed:', stage, clean(detail));
     if (P.rememberFailure && storage()) { P.rememberFailure(storage(), rung, REMEMBER_S, Date.now()); }
     P.onWindow = null; P.onStall = null;
     if (s.deadline) { clearTimeout(s.deadline); s.deadline = null; }
@@ -392,9 +508,11 @@
     s.firstFrame = false;
     s.swapped = false;
     s.busy = true;
+    s.slow = 0;
+    s.quietUntil = nowMs() + 4000;      // the torn-down rung's errors and endings are not HLS failures
     var my = ++s.attempt;
     P.call({ rung: rung, stage: stage, ms: ms }, function (answer) {
-      if (!st || st.attempt !== my) { return; }
+      if (!cur(s, my)) { return; }
       var a = answer && answer.attach;
       if (a && (a.rung === 'webrtc' || a.rung === 'moq') && !st.tried[a.rung]) { st.busy = false; tryRung(a, answer.then || []); return; }
       toHls();
@@ -410,6 +528,7 @@
     s.rung = 'hls';
     closeRung(s);
     P.onWindow = null; P.onStall = null;
+    s.quietUntil = nowMs() + 4000;
     P.rearm();
     P.setMapper(null);
     P.setRung('hls');
@@ -422,7 +541,7 @@
 
   /** The sender's audio or subtitle choice changed: `audio` = {language, name} | null, `textOn` = boolean. */
   L.chosen = function (audio, textOn) {
-    if (!st || !st.rungName) { return; }
+    if (!st || !st.rungName || !st.swapped) { return; }
     if (textOn) { info('subtitles chosen: moving to HLS'); toHls(); return; }
     var idx = 0;
     if (audio) {
@@ -436,6 +555,9 @@
   };
 
   /** What the session must carry, for the ladder call (receiver.js passes it in begin()). */
+  /** receiver.js asks from onLoading: is a rung swap or step-down in progress (hold the picture)? */
+  L.swapping = function () { return !!st && nowMs() < st.quietUntil; };
+
   L.rung = function () { return st ? st.rung : null; };
   L.history = function () { return st ? st.history.slice() : []; };
 

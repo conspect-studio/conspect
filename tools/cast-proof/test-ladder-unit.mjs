@@ -118,5 +118,34 @@ function ctx(extra = {}) {
   check('stop closes everything and clears the state', L.rung() === null);
 }
 
+// ---- review findings: a sender STOP is never consumed; a stale attempt cannot act; need.audio bounds; WebRTC only slot 0
+{
+  const loads = [];
+  const sb = ctx({ localStorage: { getItem: () => null, setItem() {} },
+    cast: { framework: { messages: { Track: function () {}, TrackType: { AUDIO: 'AUDIO', TEXT: 'TEXT' }, TextTrackType: { SUBTITLES: 'SUBTITLES' }, MediaInformation: function () {}, StreamType: { LIVE: 'LIVE' }, LoadRequestData: function () {} } } },
+    location: { origin: 'https://h' }, MoqVendor: {}, ConspectMoq: { open() { return { url: 'blob:x', counts: () => ({}), close() {}, renew() {}, setAudio: () => true, engineTime: () => null }; } },
+    ConspectRtc: { open(o) { sb.rtcOpened = true; return { hooked: () => true, close() {}, wallUs: () => null }; } } });
+  const probe = { ctx: () => ({}), rearm() {}, attemptFrames: () => 0, call(f, cb) { cb(null); }, rememberFailure() {}, setRung() {}, setMapper() {}, setResets() {}, latencyFrom() {}, monoUs: () => 1 };
+  sb.ConspectProbe = probe; load('ladder.js', sb);
+  const L = sb.ConspectLadder;
+  const pm = { getPlayerState: () => 'PLAYING', load(r) { loads.push(r); return null; } };
+  const lease = { rung: 'moq', url: 'https://h/m', broadcast: 'media', video: { codec: 'avc1.64001F', coded_width: 640, coded_height: 360 }, audio: [{ track: 'a', codec: 'mp4a.40.2', sample_rate: 48000, number_of_channels: 2 }], expires_in_ms: 30000 };
+  const master = '#EXT-X-MEDIA:TYPE=AUDIO,NAME="Program",LANGUAGE="en"\n#EXT-X-MEDIA:TYPE=AUDIO,NAME="Commentary",LANGUAGE="de"\n#EXT-X-MEDIA:TYPE=SUBTITLES,NAME="English",LANGUAGE="en"';
+  check('textRows lists SUBTITLES renditions', L.textRows(master).length === 1 && L.textRows(master)[0].name === 'English');
+  let need = { subtitles: false, audio: 'Commentary' };
+  L.begin({ base: 'https://h/cast/t/', master, video: () => ({ currentSrc: '', buffered: { length: 0 } }), playerManager: pm, url: 'u', customData: {}, metadata: {}, need: () => need, reloadHls() {} });
+  L.onAnswer({ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: [] });
+  check('a non-default audio need keeps WebRTC (one audio track) from starting', !sb.rtcOpened);
+  check('stop of a sender is never consumed by the ladder', L.consume('finished', 'STOPPED') === false && L.consume('finished', 'CANCELLED') === false);
+  check('an HLS error before the swap is HLS\'s (not consumed)', L.consume('error') === false);
+  L.stop();
+  check('after stop nothing is consumed', L.consume('error') === false && L.consume('finished', 'ERROR') === false);
+  check('the probe bounds need.audio and resets.last to 32 characters', (() => {
+    const p2 = ctx({ XMLHttpRequest: function () {}, localStorage: null, navigator: { userAgent: 'x' } }); load('probe.js', p2);
+    const P2 = p2.ConspectProbe; const long = 'x'.repeat(80);
+    return P2.needNow({ need: () => ({ audio: long }) }).audio.length === 32 && P2.boundResets({ soft: 1, hard: 2, last: long }).last.length === 32;
+  })());
+}
+
 console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
 process.exit(failed);

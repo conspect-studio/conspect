@@ -37,7 +37,9 @@
   var LOG = '[conspect-cast]';
 
   function info() {
-    var a = Array.prototype.slice.call(arguments);
+    var a = Array.prototype.slice.call(arguments).map(function (x) {
+      return typeof x === 'string' ? x.replace(/ticket=[^&\s"']*/g, 'ticket=…').replace(/\/cast\/[A-Za-z0-9_-]{6}[A-Za-z0-9_-]*/g, '/cast/…').slice(0, 120) : x;
+    });
     a.unshift(LOG);
     try { console.info.apply(console, a); } catch (e) { /* console missing */ }
   }
@@ -72,12 +74,18 @@
     var self = this;
     this.sb = ms.addSourceBuffer(this.mime);
     try { this.sb.mode = 'segments'; } catch (e) { /* default */ }
-    this.sb.addEventListener('updateend', function () { self.updateEnd(); });
-    this.sb.addEventListener('error', function () { self.player.hard(self.kind + ' sourcebuffer error'); });
+    this.sb.addEventListener('updateend', function () { if (!self.retired) { self.updateEnd(); } });
+    this.sb.addEventListener('error', function () { if (!self.retired) { self.player.hard(self.kind + ' sourcebuffer error'); } });
     // Frames that arrived before the element opened the MediaSource are kept (pre-roll): the init segment goes first.
     this.queue.unshift(this.init); this.bytes += this.init.length;
     this.inflight = null; this.retry = null; this.quota = false; this.ring = []; this.retained = 0;
     this.pump();
+  };
+  /** A remove() has the same 2 s to end as an append (hard reset otherwise). */
+  Track.prototype.armDeadline = function (what) {
+    var self = this;
+    this.clearTimer();
+    this.timer = setTimeout(function () { self.timer = null; if (!self.retired) { self.player.hard('no updateend for 2 s (' + what + ' ' + self.kind + ')'); } }, APPEND_DEADLINE_MS);
   };
   Track.prototype.clearTimer = function () { if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; } };
   Track.prototype.push = function (frag, ts) {
@@ -110,7 +118,7 @@
     this.inflight = buf;
     var self = this;
     this.clearTimer();
-    this.timer = setTimeout(function () { self.timer = null; self.player.hard('no updateend for 2 s (' + self.kind + ')'); }, APPEND_DEADLINE_MS);
+    this.timer = setTimeout(function () { self.timer = null; if (!self.retired) { self.player.hard('no updateend for 2 s (' + self.kind + ')'); } }, APPEND_DEADLINE_MS);
     try {
       sb.appendBuffer(buf);
       this.ring.push({ ts: ts, size: buf.length }); this.retained += buf.length;
@@ -120,7 +128,8 @@
       if (e && e.name === 'QuotaExceededError' && !this.quota) {
         this.quota = true; this.retry = buf; this.inflight = null;
         var ct = this.player.currentTime();
-        try { sb.remove(0, Math.max(0, ct - 0.5)); } catch (e2) { this.player.hard('quota remove failed'); }
+        try { sb.remove(0, Math.max(0, ct - 0.5)); } catch (e2) { this.player.hard('quota remove failed'); return; }
+        this.armDeadline('quota remove');
         return;
       }
       this.inflight = null;
@@ -141,6 +150,7 @@
     try {
       if (sb.buffered.length && sb.buffered.start(0) < ct - BACK_S - 0.5) {
         sb.remove(0, ct - BACK_S);
+        this.armDeadline('trim');
         // The account: forget what was removed (appended before the playhead minus the back buffer).
         var limit = ct - BACK_S;
         while (this.ring.length > 1 && this.player.mediaSeconds(this.ring[0].ts) < limit) { this.retained -= this.ring.shift().size; }
@@ -182,8 +192,8 @@
         self.conn = conn;
         conn.closed.then(function () { if (!self.closed) { self.player.sessionClosed(self); } });
         if (!done) { done = true; cb(null); }
-      }, function (e) { clearTimeout(timer); fail('connect: ' + (e && e.message)); });
-    } catch (e) { clearTimeout(timer); fail('connect threw: ' + (e && e.message)); }
+      }, function () { clearTimeout(timer); fail('connect refused or unreachable'); });
+    } catch (e) { clearTimeout(timer); fail('connect failed'); }
   };
   Session.prototype.subscribe = function () {
     var self = this;
@@ -203,7 +213,9 @@
     }
     this.req = req;
     setTimeout(function () {
-      if (!self.closed && !self.gotGroup && !self.player.failed) { self.player.fail('first-frame', 'no group within ' + GROUP_DEADLINE_MS + ' ms'); }
+      if (self.closed || self.gotGroup || self.player.failed) { return; }
+      if (self.player.active === self) { self.player.fail('first-frame', 'no group within ' + GROUP_DEADLINE_MS + ' ms'); }
+      else { self.player.dropSession(self); }      // a successor that never delivers costs nothing: the old session runs on
     }, GROUP_DEADLINE_MS - (now() - started));
   };
   Session.prototype.readTrack = function (kind, track) {
@@ -295,6 +307,8 @@
   Player.prototype.newMediaSource = function () {
     var self = this;
     if (this.url) { try { root.URL.revokeObjectURL(this.url); } catch (e) { /* ignore */ } }
+    if (this.vt) { this.vt.retired = true; this.vt.clearTimer(); }
+    if (this.at) { this.at.retired = true; this.at.clearTimer(); }
     var ms = new root.MediaSource();
     this.ms = ms;
     this.url = root.URL.createObjectURL(ms);
@@ -350,9 +364,9 @@
     info('moq hard reset:', cause);
     if (budget(this.hard_n, 3)) { this.fail('stall', 'more than 3 hard resets in 60 s'); return; }
     var ms = this.ms;
-    this.vt.clearTimer(); if (this.at) { this.at.clearTimer(); }
     this.newMediaSource();
-    try { if (ms.readyState === 'open') { ms.endOfStream(); } } catch (e) { /* ignore */ }
+    // The old MediaSource is released without endOfStream: that would end the item CAF is still replacing.
+    try { void ms; } catch (e) { /* ignore */ }
     if (this.opts.onHard) { this.opts.onHard(cause); }
   };
 
@@ -428,7 +442,7 @@
     var s = new Session(this, lease, ++this.sid);
     this.sessions.push(s);
     s.open(function (err) {
-      if (err) { s.close(); cb(err); return; }
+      if (err) { self.dropSession(s); cb(err); return; }
       if (self.closed) { s.close(); return; }
       if (asSuccessor) { self.successor = s; } else { self.active = s; }
       try { s.subscribe(); } catch (e) { s.close(); cb('subscribe: ' + (e && e.message)); return; }
@@ -465,39 +479,52 @@
     this.connect(lease, function (err) { cb && cb(err); if (err) { self.fail('connect', err); } }, false);
   };
 
+  /** Close a session that is not the active one and forget it. */
+  Player.prototype.dropSession = function (s) {
+    if (this.successor === s) { this.successor = null; }
+    var i = this.sessions.indexOf(s);
+    if (i >= 0) { this.sessions.splice(i, 1); }
+    s.held = []; s.heldBytes = 0;
+    s.close();
+  };
+
   Player.prototype.holdFrame = function (s, kind, ts, data, key) {
+    // A successor's frames wait until the old session has played past its own cutover keyframe (one that starts
+    // after everything already appended): older ones are of no use.
+    if (this.lastVTs !== null && ts <= this.lastVTs && kind === 'video') { return; }
     if (s.firstKeyTs === null) {
       if (kind !== 'video' || !key) { return; }
-      s.firstKeyTs = ts;
     }
+    if (kind === 'video' && key && (this.lastVTs === null || ts > this.lastVTs) && s.cutover === undefined) { s.cutover = ts; s.firstKeyTs = ts; }
+    if (s.cutover === undefined) { return; }
     s.held.push({ kind: kind, ts: ts, data: data, key: key });
     s.heldBytes += data.length;
-    if (s.held.length > MAX_PENDING_FRAGMENTS * 2 || s.heldBytes > MAX_PENDING_BYTES) { s.close(); this.successor = null; return; }
+    if (s.held.length > MAX_PENDING_FRAGMENTS * 2 || s.heldBytes > MAX_PENDING_BYTES) { this.dropSession(s); return; }
     this.checkSwitch(null, null);
   };
 
-  Player.prototype.checkSwitch = function (kind, ts) {
+  /** Hand over at the successor's cutover keyframe once the old session has reached it: each timestamp is admitted from one session only. */
+  Player.prototype.checkSwitch = function () {
     var s = this.successor;
-    if (!s || s.firstKeyTs === null) { return; }
-    var ahead = this.lastVTs !== null && this.lastVTs >= s.firstKeyTs;
-    if (!ahead) { return; }
-    // The old session has reached the successor's first keyframe: hand over.
+    if (!s || s.cutover === undefined) { return; }
+    if (this.lastVTs === null || this.lastVTs < s.cutover - 100000) { return; }
     var old = this.active;
     this.active = s; this.successor = null; s.activated = true;
-    this.lastVTs = s.firstKeyTs - 1;
     var held = s.held; s.held = []; s.heldBytes = 0;
+    // The old session appended up to lastVTs; the successor continues from its first keyframe above it.
+    var floor = this.lastVTs;
     for (var i = 0; i < held.length; i++) {
+      if (held[i].kind === 'video' && held[i].ts <= floor) { continue; }
       if (held[i].kind === 'audio' && held[i].ts <= (this.aTs || 0)) { continue; }
       this.accept(held[i].kind, held[i].ts, held[i].data, held[i].key);
     }
-    if (old) { old.closed = true; var o = old; setTimeout(function () { o.closed = false; o.close(); }, 0); }
-    var idx = this.sessions.indexOf(old); if (idx >= 0) { this.sessions.splice(idx, 1); }
+    if (old) { var o = old; this.dropSession(o); }
     info('moq session handed over');
   };
 
   Player.prototype.sessionClosed = function (s, err) {
     if (this.closed || this.failed) { return; }
-    if (s === this.successor) { this.successor = null; return; }
+    if (s === this.successor) { this.dropSession(s); return; }
     if (s !== this.active) { return; }
     if (this.opts.onClosed) { this.opts.onClosed(s, err); }
   };
@@ -576,7 +603,7 @@
     try { this.vt.clearTimer(); if (this.at) { this.at.clearTimer(); } } catch (e) { /* ignore */ }
     var ms = this.ms; var url = this.url;
     // The element still holds the URL until CAF unloads it: revoke after a moment.
-    setTimeout(function () { try { root.URL.revokeObjectURL(url); } catch (e2) { /* ignore */ } try { if (ms.readyState === 'open') { ms.endOfStream(); } } catch (e3) { /* ignore */ } }, 2000);
+    setTimeout(function () { try { root.URL.revokeObjectURL(url); } catch (e2) { /* ignore */ } void ms; }, 2000);
   };
 
   root.ConspectMoq = {

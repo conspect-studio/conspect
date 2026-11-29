@@ -22,7 +22,9 @@
   var OFFER_TIMEOUT_MS = 2500;
 
   function info() {
-    var a = Array.prototype.slice.call(arguments);
+    var a = Array.prototype.slice.call(arguments).map(function (x) {
+      return typeof x === 'string' ? x.replace(/ticket=[^&\s"']*/g, 'ticket=…').replace(/\/cast\/[A-Za-z0-9_-]{6}[A-Za-z0-9_-]*/g, '/cast/…').slice(0, 120) : x;
+    });
     a.unshift(LOG);
     try { console.info.apply(console, a); } catch (e) { /* console missing */ }
   }
@@ -83,13 +85,13 @@
         if (self.closed) { return; }
         if (xhr.status !== 201 && xhr.status !== 200) { self.opts.onFail('connect', 'whep ' + xhr.status); return; }
         self.pc.setRemoteDescription({ type: 'answer', sdp: xhr.responseText }).then(null, function (e) {
-          if (!self.closed) { self.opts.onFail('connect', 'answer: ' + (e && e.message)); }
+          if (!self.closed) { self.opts.onFail('connect', 'answer refused'); }
         });
       };
       xhr.onerror = function () { if (!self.closed) { self.opts.onFail('connect', 'whep network'); } };
       xhr.ontimeout = xhr.onerror;
       xhr.send(self.pc.localDescription.sdp);
-    }).then(null, function (e) { if (!self.closed) { self.opts.onFail('connect', 'offer: ' + (e && e.message)); } });
+    }).then(null, function (e) { if (!self.closed) { self.opts.onFail('connect', 'offer failed'); } });
   };
 
   /** Define `src` on the element instance: the placeholder URL becomes srcObject (ADR decision 3). */
@@ -106,7 +108,11 @@
         configurable: true,
         get: function () { return desc && desc.get ? desc.get.call(el) : ''; },
         set: function (v) {
-          if (!self.closed && String(v) === self.opts.placeholder) { try { el.srcObject = self.stream; } catch (e) { /* ignore */ } return; }
+          if (!self.closed && String(v) === self.opts.placeholder) {
+            try { el.srcObject = self.stream; } catch (e) { /* ignore */ }
+            self.nudge(el);
+            return;
+          }
           if (desc && desc.set) { desc.set.call(el, v); }
         }
       });
@@ -119,6 +125,26 @@
         try { delete el.src; delete el.removeAttribute; } catch (e) { /* ignore */ }
       };
     } catch (e2) { info('element hook not installed:', e2 && e2.message); }
+  };
+
+  /**
+   * Measured in the harness: in about half the loads the element took the stream but stayed at readyState 0 although
+   * RTP was decoded (CAF's own load() raced the assignment). If it has not woken within 800 ms, assign the stream
+   * again and play, once more after another 800 ms.
+   */
+  Rtc.prototype.nudge = function (el) {
+    var self = this;
+    var tries = 0;
+    (function check() {
+      setTimeout(function () {
+        if (self.closed || tries >= 2) { return; }
+        if (el.srcObject === self.stream && el.readyState === 0) {
+          tries += 1;
+          try { el.srcObject = null; el.srcObject = self.stream; var p = el.play(); if (p && p.catch) { p.catch(function () { /* autoplay policy: CAF plays */ }); } } catch (e) { /* ignore */ }
+          check();
+        }
+      }, 800);
+    }());
   };
 
   Rtc.prototype.hooked = function () {
