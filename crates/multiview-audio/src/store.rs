@@ -1403,6 +1403,9 @@ impl AnchorMap {
     /// (its picture has aired): the caller drops it, never re-seats it
     /// unlocked. Only a mapping more than `far_frames` AHEAD is taken as not
     /// belonging to this audio.
+    ///
+    /// With a stale anchor, a genuine jump of about one wrap can still look
+    /// on time when resolved near the cursor.
     #[must_use]
     pub fn map(&self, raw_ns: i64, epoch: u64, epochs: &EpochLog, cursor: i64) -> Mapped {
         // A retained anchor can be older than half a wrap. Resolve its clock
@@ -1431,7 +1434,10 @@ impl AnchorMap {
             let superseded = mine()
                 .filter(|n| n.raw_pts0_ns > raw_ns && n.generation > a.generation)
                 .min_by_key(|n| (n.raw_pts0_ns, n.generation))
-                .is_some_and(|n| at >= output_ns_to_frame(n.out0_ns, self.rate));
+                .is_some_and(|n| {
+                    let cutoff = n.output_ns_near(n.raw_pts0_ns, cursor_ns);
+                    at >= wide_output_ns_to_frame(cutoff, self.rate)
+                });
             return if superseded {
                 Mapped::Skipped
             } else {
@@ -2699,6 +2705,65 @@ mod resync_tests {
             std::time::Instant::now(),
         );
         assert_eq!(placer.stats.late, 0, "wrapped audio dropped as late");
+    }
+
+    #[test]
+    fn placer_keeps_audio_before_successor_in_the_resolved_wrap_cycle() {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 20 * 48_000);
+        let raw = 5 * SEC;
+        let cursor = output_ns_to_frame(TS_WRAP_NS + raw, 48_000);
+        store.seek_to(cursor);
+        let mut queue = DecodedQueue::default();
+        let mut placer = Placer::new(48_000, 3 * RATE, ANCHOR_WAIT).require_video_anchor();
+        let now = std::time::Instant::now();
+        placer.step(&store, &mut queue, Some(anchor(1, 0, 0)), cursor, now);
+
+        let block = stamped(format, raw);
+        queue.push(block.clone(), raw, 48_000, DECODED_QUEUE_CAP);
+        placer.step(
+            &store,
+            &mut queue,
+            Some(anchor(2, 10 * SEC, 10 * SEC)),
+            cursor,
+            now,
+        );
+        assert_eq!(placer.stats.skipped, 0, "successor starts after this audio");
+        assert_eq!(placer.stats.late, 0);
+        assert_eq!(placer.stats.placed, 4_800);
+        assert_eq!(placer.locked, Some(true));
+        assert!(queue.is_empty());
+        assert_eq!(store.read(4_800).interleaved(), block.interleaved());
+    }
+
+    #[test]
+    fn placer_locks_audio_exactly_three_pts_wraps_behind_video() {
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 20 * 48_000);
+        let raw = 1_000 * SEC;
+        let video = anchor(1, 5 * SEC, raw + 3 * TS_WRAP_NS);
+        let cursor = video_frame(&video, video.raw_pts0_ns);
+        store.seek_to(cursor);
+        let block = stamped(format, raw);
+        let mut queue = DecodedQueue::default();
+        queue.push(block.clone(), raw, 48_000, DECODED_QUEUE_CAP);
+        let mut placer = Placer::new(48_000, 3 * RATE, ANCHOR_WAIT).require_video_anchor();
+        placer.step(
+            &store,
+            &mut queue,
+            Some(video),
+            cursor,
+            std::time::Instant::now(),
+        );
+        let Mapped::Video(at) = placer.map.map(raw, 0, &queue.epochs, cursor) else {
+            panic!("audio three wraps behind did not lock to video");
+        };
+        assert_eq!(cursor - at, 0, "behind_frames");
+        assert_eq!(placer.stats.placed, 4_800);
+        assert_eq!(placer.stats.late, 0);
+        assert_eq!(placer.stats.skipped, 0);
+        assert!(queue.is_empty());
+        assert_eq!(store.read(4_800).interleaved(), block.interleaved());
     }
 
     #[test]
