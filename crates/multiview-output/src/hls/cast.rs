@@ -88,6 +88,14 @@ use crate::error::{Error, Result};
 
 /// Samples per AAC frame.
 const AAC_FRAME_SAMPLES: i64 = 1024;
+/// Audio frames are assigned to a video segment by their pts plus half a
+/// frame, i.e. the frame *nearest* the segment boundary starts the segment.
+/// An AAC frame cannot be split, so the audio `tfdt` (the first frame's pts)
+/// differs from the video start by a sub-frame amount: the nearest-frame rule
+/// bounds that to +-512 samples (+-10.7 ms, mean 0) instead of the 0..+21 ms
+/// sawtooth (always late, mean +10.7 ms) of taking the first frame at or after
+/// the boundary. Segments stay back-to-back (no gap, no overlap).
+const AUDIO_ALIGN_SAMPLES: i64 = AAC_FRAME_SAMPLES / 2;
 /// Video units skipped while no parameter sets are known before
 /// `push_video` reports the stream as unusable.
 const MAX_UNITS_WITHOUT_PARAMETER_SETS: u32 = 300;
@@ -963,7 +971,12 @@ impl AudioState {
         let mut count = 0usize;
         let mut complete = false;
         for frame in &self.buffer {
-            if time_ge(frame.pts, self.tb, end, vtb) {
+            if time_ge(
+                frame.pts.saturating_add(AUDIO_ALIGN_SAMPLES),
+                self.tb,
+                end,
+                vtb,
+            ) {
                 complete = true;
                 break;
             }
@@ -972,10 +985,10 @@ impl AudioState {
         if !complete && !force {
             return AudioTake::Wait;
         }
-        // The first frame must start within one frame of the video start.
+        // The first frame must start within half a frame of the video start.
         let aligned = self.buffer.front().is_some_and(|frame| {
             !time_ge(
-                frame.pts.saturating_sub(AAC_FRAME_SAMPLES),
+                frame.pts.saturating_sub(AUDIO_ALIGN_SAMPLES),
                 self.tb,
                 start,
                 vtb,
@@ -990,7 +1003,12 @@ impl AudioState {
     /// Drop the buffered frames that start before `start` (time base `vtb`).
     fn drop_before(&mut self, start: i64, vtb: Rational) {
         while let Some(front) = self.buffer.front() {
-            if time_ge(front.pts, self.tb, start, vtb) {
+            if time_ge(
+                front.pts.saturating_add(AUDIO_ALIGN_SAMPLES),
+                self.tb,
+                start,
+                vtb,
+            ) {
                 break;
             }
             self.buffer.pop_front();
@@ -1106,7 +1124,7 @@ impl CastPackager {
         let uncovered = self.audio.iter().any(|audio| {
             audio.resume_floor.is_some_and(|floor| {
                 time_ge(
-                    floor.saturating_sub(AAC_FRAME_SAMPLES),
+                    floor.saturating_sub(AUDIO_ALIGN_SAMPLES),
                     audio.tb,
                     sample.pts,
                     vtb,

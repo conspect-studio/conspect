@@ -931,8 +931,8 @@ fn program_date_time_follows_the_shared_epoch() {
         ]
     );
     let audio = pdts("audio.m3u8");
-    // The first audio frame at or after 10.010 s is frame 470 (10.02667 s).
-    assert_eq!(audio[0], "2026-01-02T03:04:15.026Z");
+    // The audio frame nearest 10.010 s is frame 469 (10.00533 s).
+    assert_eq!(audio[0], "2026-01-02T03:04:15.005Z");
     assert_eq!(audio.len(), video.len());
 }
 
@@ -1096,8 +1096,8 @@ fn a_video_gap_mid_gop_closes_the_segment_and_resumes_at_the_next_keyframe() {
             "#EXT-X-MAP:URI=\"init-a-7-0.mp4\"".to_owned()
         )]
     );
-    // The first AAC frame at or after frame 240 (384384 samples).
-    assert_eq!(tfdt(dir.path(), "seg-a-7-4.m4s"), 376 * 1024);
+    // The AAC frame nearest frame 240 (384384 samples): frame 375 (384000).
+    assert_eq!(tfdt(dir.path(), "seg-a-7-4.m4s"), 375 * 1024);
     // PDT stays on the one anchor: it jumps by the real gap (0.667 -> 1.335 s).
     assert_eq!(count(dir.path(), "init-"), 2);
 }
@@ -1491,4 +1491,41 @@ fn one_second_segments_have_target_duration_two_and_the_same_codecs() {
     }
     assert!(read(dir.path(), "master.m3u8").contains("CODECS=\"avc1.640028,mp4a.40.2\""));
     assert!(feeder.packager.is_ready());
+}
+
+/// Audio `tfdt` is within half an AAC frame of the video segment start in
+/// both directions (the nearest-frame rule) with no running offset.
+#[test]
+fn audio_tfdt_tracks_the_video_start_within_half_an_aac_frame_both_ways() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path(), true);
+    config.target_segment_ns = 1_000_000_000;
+    config.window = 40;
+    let mut feeder = Feeder::new(config);
+    feeder.run(0..901).unwrap();
+    let video = read(dir.path(), "video.m3u8");
+    let audio = read(dir.path(), "audio.m3u8");
+    let (vu, au) = (uris(&video), uris(&audio));
+    assert!(vu.len() >= 25, "{}", vu.len());
+    assert_eq!(vu.len(), au.len());
+    let (mut early, mut late) = (false, false);
+    let mut sum = 0i64;
+    for (v, a) in vu.iter().zip(&au) {
+        let vstart = i64::try_from(tfdt(dir.path(), v)).unwrap() * 48_000 / 30_000;
+        let astart = i64::try_from(tfdt(dir.path(), a)).unwrap();
+        let skew = astart - vstart;
+        assert!(
+            skew.abs() <= 513,
+            "{a}: audio starts {skew} samples off video"
+        );
+        early |= skew < -64;
+        late |= skew > 64;
+        sum += skew;
+    }
+    assert!(
+        early && late,
+        "the offset is centered, not a one-sided sawtooth"
+    );
+    let mean = sum / i64::try_from(vu.len()).unwrap();
+    assert!(mean.abs() < 200, "mean offset {mean} samples");
 }
