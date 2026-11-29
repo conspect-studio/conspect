@@ -2,12 +2,12 @@
 // resolved-state read sends the token; setting an override PUTs the target+color
 // and returns the 202 operation id; and a profile replace pre-reads the ETag and
 // sends it as `If-Match`.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import {
   useSaveProfile,
@@ -28,7 +28,7 @@ const entry: TallyEntry = {
   state: { color: 'Red', brightness: 3, source: { kind: 'program' } },
 };
 
-const server = setupServer(
+const server = createStrictServer(
   http.get(`${BASE}/api/v1/tally`, ({ request }) => {
     lastAuth = request.headers.get('Authorization');
     return HttpResponse.json([entry]);
@@ -47,18 +47,12 @@ function newClient(): QueryClient {
   });
 }
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   lastAuth = null;
   overrideMethod = '';
   overrideBody = null;
   putIfMatch = null;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('useTally', () => {

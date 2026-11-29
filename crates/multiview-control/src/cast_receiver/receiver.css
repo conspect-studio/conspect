@@ -45,3 +45,35 @@ cast-media-player {
 }
 @-webkit-keyframes conspect-spin { to { -webkit-transform: rotate(360deg); } }
 @keyframes conspect-spin { to { transform: rotate(360deg); } }
+
+/* Remote panel (P1): 10-foot UI. Selection and focus never rely on colour alone: a filled/empty mark, a text tag,
+   and a thick outline plus an inverted row for focus. Sizes in vh so it scales with the TV's resolution.
+   Logical properties throughout so a right-to-left catalog only needs dir="rtl". */
+.remote { position: absolute; inset-inline: 0; bottom: 0; z-index: 20; box-sizing: border-box;
+  padding: 0 5vw 5vh; display: flex; justify-content: center; }
+.remote[hidden] { display: none; }
+.remote-panel { width: 100%; box-sizing: border-box; padding: 2.5vh 3vw; background: rgba(5, 7, 11, 0.96);
+  border: 0.4vh solid #fff; border-radius: 2vh; color: #fff; }
+.remote-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 1.5vh; }
+.remote-title { font-size: 4vh; font-weight: 700; margin-inline-end: 3vw; }
+.remote-status { font-size: 3vh; color: #d6dbe3; text-align: end; }
+.remote-cols { display: flex; }
+.remote-col { -webkit-box-flex: 1; flex: 1 1 50%; min-width: 0; margin-inline-end: 3vw; }
+.remote-col:last-child { margin-inline-end: 0; }
+.remote-col-title { font-size: 3.2vh; font-weight: 700; padding-bottom: 0.8vh; margin-bottom: 0.8vh;
+  border-bottom: 0.3vh solid #5c6572; color: #c3cad4; }
+.remote-col.is-active .remote-col-title { color: #fff; border-bottom: 0.6vh solid #ffd54a; }
+.remote-col-body { max-height: 24vh; overflow-y: auto; overflow-x: hidden; }
+.remote-row { display: flex; align-items: center; box-sizing: border-box; min-height: 6.4vh; padding: 0.8vh 1.5vw;
+  margin: 0.5vh 0; font-size: 3.6vh; border: 0.5vh solid transparent; border-radius: 1vh; outline: none; }
+.remote-mark { width: 4vh; flex: 0 0 4vh; }
+.remote-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.remote-sub { margin-inline-start: 1.5vw; font-size: 3vh; color: #c3cad4; white-space: nowrap; }
+.remote-tag { margin-inline-start: auto; font-size: 2.6vh; font-weight: 700; white-space: nowrap;
+  border: 0.3vh solid currentColor; border-radius: 0.8vh; padding: 0.2vh 0.8vh; }
+.remote-row.is-selected { font-weight: 700; }
+.remote-row.is-focus { background: #fff; color: #000; border-color: #000; box-shadow: 0 0 0 0.5vh #ffd54a; }
+.remote-row.is-focus .remote-sub { color: #000; }
+.remote-empty { font-size: 2.8vh; color: #c3cad4; padding: 1vh 1.5vw; }
+.remote-hint { margin-top: 1.5vh; font-size: 2.8vh; color: #d6dbe3; }
+.remote-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }

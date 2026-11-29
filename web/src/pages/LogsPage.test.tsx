@@ -1,11 +1,11 @@
 // LogsPage: a focused render test over MSW. Verifies the page reads the log tail
 // and renders the level + target + message, and that choosing a level filter
 // re-requests with the `level` query parameter.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { LogsPage } from './LogsPage';
 import { I18nProvider as AppI18nProvider } from '../i18n/I18nProvider';
@@ -22,7 +22,7 @@ function renderLogs(): void {
 
 let lastLevel: string | null = null;
 
-const server = setupServer(
+const server = createStrictServer(
   http.get('http://localhost:3000/api/v1/logs', ({ request }) => {
     lastLevel = new URL(request.url).searchParams.get('level');
     return HttpResponse.json([
@@ -39,15 +39,9 @@ const server = setupServer(
   }),
 );
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   lastLevel = null;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('LogsPage', () => {

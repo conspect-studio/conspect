@@ -217,7 +217,7 @@ describe('<PreviewSurface>', () => {
     expect(getByTestId('jpeg-rung')).toBeInTheDocument();
 
     // Wait for the rejected POST and player cleanup before retrying.
-    await waitFor(() => expect(getByRole('button', { name: /retry live preview/i })).toBeInTheDocument());
+    await waitFor(() => { expect(getByRole('button', { name: /retry live preview/i })).toBeInTheDocument(); });
     act(() => {
       fireEvent.click(getByRole('button', { name: /retry live preview/i }));
     });

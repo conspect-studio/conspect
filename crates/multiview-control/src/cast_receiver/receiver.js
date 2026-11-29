@@ -166,6 +166,7 @@
     if (state !== next) { info('state', state, '->', next, why || ''); }
     state = next;
     overlay.setAttribute('data-state', next);
+    remoteStateChanged();
     var title = current && current.title ? current.title : '';
     elBusyTitle.textContent = title;
     elBusyLine.textContent = next === 'buffering' ? 'Buffering' : (retryCount > 0 ? 'Reconnecting' : 'Connecting');
@@ -406,6 +407,7 @@
     current.choice.text = text ? choiceOf(text) : null;
     info('track choice: audio', JSON.stringify(current.choice.audio), 'text', JSON.stringify(current.choice.text));
     report('tracks');
+    if (remoteOpen) { remoteRender(); }
   }
 
   function scheduleCapture() {
@@ -1056,6 +1058,364 @@
       });
     });
   }
+
+  // ---------------------------------------------------------------- on-TV remote panel (P1)
+  // A 10-foot panel opened with a remote key: current audio + subtitles + stream status, and lists to pick both.
+  // The pure part (key classification, rows, focus moves, status line) sits between the markers below and is
+  // unit-tested by tools/cast-proof/test-receiver-remote-unit.mjs; the DOM part after it is covered by
+  // tools/cast-proof/test-receiver-remote.mjs (synthetic key events in the real CAF page).
+
+  // Strings by language (UI language = navigator.language prefix, English when unknown). Track names come from the
+  // stream and are never translated. {0}, {1} are replaced in order.
+  var STRINGS = {
+    en: {
+      title: 'Playback settings', audio: 'Audio', subtitles: 'Subtitles', off: 'Off', selected: 'Selected',
+      none: 'Only one audio track', loadingTracks: 'Tracks are still loading', noText: 'No subtitles in this stream', track: 'Track {0}',
+      status: 'Status',playing: 'Playing', buffering: 'Buffering', loading: 'Connecting',
+      behind: '{0} s behind live', latencyUnknown: 'latency unknown',rung: 'via {0}',
+      hint: 'Up/Down: choose \u00b7 Left/Right: audio or subtitles \u00b7 OK: apply \u00b7 Back: close',
+      changed: '{0}: {1}'
+    },
+    de: {
+      title: 'Wiedergabe-Einstellungen', audio: 'Audio', subtitles: 'Untertitel', off: 'Aus', selected: 'Ausgew\u00e4hlt',
+      none: 'Nur eine Tonspur', loadingTracks: 'Spuren werden noch geladen', noText: 'Keine Untertitel in diesem Stream', track: 'Spur {0}',
+      status: 'Status',playing: 'Wiedergabe', buffering: 'Puffern', loading: 'Verbinden',
+      behind: '{0} s hinter Live', latencyUnknown: 'Latenz unbekannt',rung: 'via {0}',
+      hint: 'Hoch/Runter: w\u00e4hlen \u00b7 Links/Rechts: Audio oder Untertitel \u00b7 OK: \u00fcbernehmen \u00b7 Zur\u00fcck: schlie\u00dfen',
+      changed: '{0}: {1}'
+    },
+    fr: {
+      title: 'Param\u00e8tres de lecture', audio: 'Audio', subtitles: 'Sous-titres', off: 'D\u00e9sactiv\u00e9s', selected: 'S\u00e9lectionn\u00e9',
+      none: 'Une seule piste audio', loadingTracks: 'Chargement des pistes en cours', noText: 'Aucun sous-titre dans ce flux', track: 'Piste {0}',
+      status: '\u00c9tat',playing: 'Lecture', buffering: 'Mise en m\u00e9moire tampon', loading: 'Connexion',
+      behind: '{0} s de retard sur le direct', latencyUnknown: 'latence inconnue',rung: 'via {0}',
+      hint: 'Haut/Bas : choisir \u00b7 Gauche/Droite : audio ou sous-titres \u00b7 OK : valider \u00b7 Retour : fermer',
+      changed: '{0} : {1}'
+    },
+    es: {
+      title: 'Ajustes de reproducci\u00f3n', audio: 'Audio', subtitles: 'Subt\u00edtulos', off: 'Desactivados', selected: 'Seleccionado',
+      none: 'Solo una pista de audio', loadingTracks: 'Las pistas a\u00fan se est\u00e1n cargando', noText: 'Sin subt\u00edtulos en esta emisi\u00f3n', track: 'Pista {0}',
+      status: 'Estado',playing: 'Reproduciendo', buffering: 'Almacenando en b\u00fafer', loading: 'Conectando',
+      behind: '{0} s por detr\u00e1s del directo', latencyUnknown: 'latencia desconocida',rung: 'v\u00eda {0}',
+      hint: 'Arriba/Abajo: elegir \u00b7 Izquierda/Derecha: audio o subt\u00edtulos \u00b7 OK: aplicar \u00b7 Atr\u00e1s: cerrar',
+      changed: '{0}: {1}'
+    }
+  };
+  var REMOTE_HIDE_MS = 15000;                 // the panel closes after this long without a key
+
+  // <remote-pure>
+  /** The catalog for a language tag such as "de-AT"; English when there is none. */
+  function pickStrings(tag) {
+    var base = String(tag || '').toLowerCase().split(/[-_]/)[0];
+    return Object.prototype.hasOwnProperty.call(STRINGS, base) ? STRINGS[base] : STRINGS.en;
+  }
+
+  /** Fill {0}, {1} ... in a catalog string. */
+  function fmt(text, args) {
+    return String(text).replace(/\{(\d+)\}/g, function (m, i) { return args && args[+i] !== undefined ? String(args[+i]) : ''; });
+  }
+
+  /**
+   * What a key press means: 'open', 'close', 'up', 'down', 'left', 'right', 'select', 'toggle' or null.
+   * Handles DOM `key` names and the keyCodes of Android TV / Google TV remotes (DPAD 19-23, Back 4, Menu 82/93,
+   * Info 457, Captions 460), webOS Back 461 and Tizen Back 10009. While the panel is closed only keys that
+   * (OK, Menu, Info, Captions) open it; arrows do not (Back and Escape are left to CAF).
+   */
+  function classifyKey(e, isOpen) {
+    var k = e && typeof e.key === 'string' ? e.key : '';
+    var c = e && typeof e.keyCode === 'number' ? e.keyCode : 0;
+    if (k && k !== 'Unidentified') { c = 0; }     // a named key never also matches a legacy keyCode (82 is "r")
+    var dir = null;
+    if (k === 'ArrowUp' || c === 38 || c === 19) { dir = 'up'; }
+    else if (k === 'ArrowDown' || c === 40 || c === 20) { dir = 'down'; }
+    else if (k === 'ArrowLeft' || c === 37 || c === 21) { dir = 'left'; }
+    else if (k === 'ArrowRight' || c === 39 || c === 22) { dir = 'right'; }
+    var ok = k === 'Enter' || k === 'Select' || k === ' ' || k === 'Spacebar' || c === 13 || c === 23 || c === 32;
+    var menu = k === 'ContextMenu' || k === 'Menu' || k === 'Info' || k === 'Settings' || k === 'ClosedCaptionToggle' ||
+      k === 'Subtitle' || k === 'MediaTrackSelect' || c === 93 || c === 82 || c === 457 || c === 460;
+    var back = k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || c === 27 || c === 4 || c === 461 || c === 10009;
+    if (isOpen) {
+      if (dir) { return dir; }
+      if (ok) { return 'select'; }
+      if (back || menu) { return 'close'; }
+      return null;
+    }
+    if (menu || ok) { return 'open'; }          // a bare D-pad nudge does not cover the picture
+    return null;
+  }
+
+  /** "de" -> "Deutsch" in the language itself when the TV's engine has Intl.DisplayNames; else the code. */
+  function langName(code) {
+    try {
+      if (typeof Intl !== 'undefined' && Intl.DisplayNames) {
+        var n = new Intl.DisplayNames([code], { type: 'language' }).of(code);
+        if (n && n !== code) { return n.charAt(0).toUpperCase() + n.slice(1); }
+      }
+    } catch (e) { /* unknown code or old engine */ }
+    return code;
+  }
+
+  /** A readable label for a track: its name, else its language, else "Track N" (names come from the stream). */
+  function trackLabel(track, index, S) {
+    var name = cleanText(track && track.name);
+    var lang = cleanText(track && track.language);
+    if (name && lang && name.toLowerCase().indexOf(lang.toLowerCase()) < 0 && name.toLowerCase().indexOf(langName(lang).toLowerCase()) < 0) { return { label: name, sub: langName(lang) }; }
+    if (name) { return { label: name, sub: '' }; }
+    if (lang) { return { label: langName(lang), sub: '' }; }
+    return { label: fmt(S.track, [index + 1]), sub: '' };
+  }
+
+  /**
+   * The two lists of the panel from loadedTracks() output (or null): {audio: [row], text: [row]}; a row is
+   * {id, label, sub, selected}. The subtitle list always starts with Off (id null).
+   */
+  function buildRows(t, S) {
+    var audio = [];
+    var text = [{ id: null, label: S.off, sub: '', selected: true }];
+    if (!t) { return { audio: audio, text: text }; }
+    var i;
+    for (i = 0; i < t.audio.length && i < MAX_TRACKS; i++) {
+      var a = trackLabel(t.audio[i], i, S);
+      audio.push({ id: t.audio[i].trackId, label: a.label, sub: a.sub, selected: t.audio[i].trackId === t.audioActive });
+    }
+    for (i = 0; i < t.text.length && i < MAX_TRACKS; i++) {
+      var x = trackLabel(t.text[i], i, S);
+      var on = t.textActive.indexOf(t.text[i].trackId) >= 0;
+      text.push({ id: t.text[i].trackId, label: x.label, sub: x.sub, selected: on });
+      if (on) { text[0].selected = false; }
+    }
+    return { audio: audio, text: text };
+  }
+
+  /**
+   * Move the highlight. pos = {col: 0 audio | 1 subtitles, row}; lens = [audio rows, subtitle rows]. Up/Down stay in
+   * the list (they stop at the ends: nothing wraps, so a held key cannot lose its place), Left/Right change list and
+   * land on the row nearest the same height. An empty list is skipped.
+   */
+  function moveFocus(pos, dir, lens) {
+    var col = pos.col;
+    var row = pos.row;
+    if (dir === 'up') { row = Math.max(0, row - 1); }
+    else if (dir === 'down') { row = Math.min(lens[col] - 1, row + 1); }
+    else if (dir === 'left' || dir === 'right') {
+      var other = dir === 'left' ? 0 : 1;
+      if (other !== col && lens[other] > 0) { col = other; row = Math.min(row, lens[col] - 1); }
+    }
+    if (lens[col] <= 0) { col = lens[0] > 0 ? 0 : 1; row = 0; }
+    return { col: col, row: Math.max(0, Math.min(row, Math.max(0, lens[col] - 1))) };
+  }
+
+  /** The row to highlight when the panel opens: the selected audio row, else the selected subtitle row. */
+  function initialFocus(rows) {
+    for (var i = 0; i < rows.audio.length; i++) { if (rows.audio[i].selected) { return { col: 0, row: i }; } }
+    return { col: rows.audio.length ? 0 : 1, row: 0 };
+  }
+
+  /** One-line stream status: "Playing \u00b7 6.8 s behind live \u00b7 1280x720 via hls". */
+  function statusLine(st, S) {
+    var parts = [];
+    var stateName = st.state === 'buffering' ? S.buffering : (st.state === 'loading' ? S.loading : S.playing);
+    parts.push(stateName);
+    parts.push(typeof st.latency === 'number' ? fmt(S.behind, [st.latency.toFixed(1)]) : S.latencyUnknown);
+    if (st.width && st.height) {
+      parts.push(st.width + '\u00d7' + st.height + (st.rung ? ' ' + fmt(S.rung, [String(st.rung).toUpperCase()]) : ''));
+    } else if (st.rung) { parts.push(fmt(S.rung, [String(st.rung).toUpperCase()])); }
+    return parts.join(' \u00b7 ');
+  }
+  // </remote-pure>
+
+  var remoteEl = document.getElementById('remote');
+  var remoteOpen = false;
+  var remotePos = { col: 0, row: 0 };
+  var remoteRows = { audio: [], text: [] };
+  var remoteHideTimer = null;
+  var remoteTick = null;
+  var remoteStrings = pickStrings(remoteLangTag());
+  var remoteLang = pickStrings(remoteLangTag()) === STRINGS.en ? 'en' : String(remoteLangTag()).toLowerCase().split(/[-_]/)[0];
+  var remoteButtons = [[], []];
+  var remoteReturnFocus = null;
+
+  function remoteMake(tag, cls, text) {
+    var el = document.createElement(tag);
+    if (cls) { el.className = cls; }
+    if (text !== undefined) { el.textContent = text; }
+    return el;
+  }
+
+  function remoteActive(rows) {
+    for (var i = 0; i < rows.length; i++) { if (rows[i].selected) { return rows[i].label; } }
+    return remoteStrings.off;
+  }
+
+  var remoteSig = '';
+  var remoteLive = document.getElementById('remote-live');
+
+  function remoteLangTag() {
+    var n = typeof navigator !== 'undefined' ? navigator : {};
+    return (n.languages && n.languages[0]) || n.language || 'en';
+  }
+
+  function remoteStatusText() {
+    var tr = ladder('transport');
+    var stats = buildStats() || {};
+    return remoteStrings.status + ': ' + statusLine({
+      state: state, latency: stats.latency_s, width: stats.width, height: stats.height, rung: tr && tr.rung
+    }, remoteStrings);
+  }
+
+  /** Rebuild the rows only when the track set or the selection changed; the status text is refreshed on its own. */
+  function remoteRender(force) {
+    if (!remoteEl || !document.getElementById('remote-status') || !document.getElementById('remote-audio') || !document.getElementById('remote-text')) { return; }
+    var S = remoteStrings;
+    var rows = buildRows(loadedTracks(), S);
+    var sig = JSON.stringify(rows);
+    var statusEl = document.getElementById('remote-status');
+    var text = remoteStatusText();
+    if (statusEl.textContent !== text) { statusEl.textContent = text; }
+    if (!force && sig === remoteSig) { return; }
+    remoteSig = sig;
+    remoteRows = rows;
+    remotePos = moveFocus(remotePos, null, [rows.audio.length, rows.text.length]);
+    remoteEl.setAttribute('lang', remoteLang);
+    document.getElementById('remote-title').textContent = S.title;
+    document.getElementById('remote-hint').textContent = S.hint;
+    var cols = [['remote-audio', S.audio, rows.audio, S.none], ['remote-text', S.subtitles, rows.text, S.noText]];
+    remoteButtons = [[], []];
+    for (var c = 0; c < 2; c++) {
+      var box = document.getElementById(cols[c][0]);
+      while (box.firstChild) { box.removeChild(box.firstChild); }
+      var head = remoteMake('div', 'remote-col-title', cols[c][1]);
+      head.id = cols[c][0] + '-title';
+      box.appendChild(head);
+      box.setAttribute('aria-labelledby', head.id);
+      var list = cols[c][2];
+      var body = remoteMake('div', 'remote-col-body');
+      for (var r = 0; r < list.length; r++) {
+        var b = remoteMake('div', 'remote-row' + (list[r].selected ? ' is-selected' : ''));
+        b.setAttribute('role', 'radio');
+        b.setAttribute('aria-checked', list[r].selected ? 'true' : 'false');
+        b.setAttribute('tabindex', '-1');
+        var mark = remoteMake('span', 'remote-mark', list[r].selected ? '\u25cf' : '\u25cb');
+        mark.setAttribute('aria-hidden', 'true');
+        b.appendChild(mark);
+        var label = remoteMake('span', 'remote-label', list[r].label);
+        label.setAttribute('dir', 'auto');
+        b.appendChild(label);
+        if (list[r].sub) { b.appendChild(remoteMake('span', 'remote-sub', list[r].sub)); }
+        if (list[r].selected) {
+          var tag = remoteMake('span', 'remote-tag', S.selected);
+          tag.setAttribute('aria-hidden', 'true');
+          b.appendChild(tag);
+        }
+        body.appendChild(b);
+        remoteButtons[c].push(b);
+      }
+      if (c === 0 && list.length <= 1) { body.appendChild(remoteMake('div', 'remote-empty', cols[c][3])); }
+      box.appendChild(body);
+    }
+    remoteFocus();
+  }
+
+
+  /** Spoken confirmation through the one live region. */
+  function remoteSay(text) {
+    if (remoteLive) { remoteLive.textContent = ''; setTimeout(function () { remoteLive.textContent = text; }, 60); }
+  }
+
+  function remoteFocus() {
+    for (var c = 0; c < 2; c++) {
+      for (var r = 0; r < remoteButtons[c].length; r++) {
+        var on = c === remotePos.col && r === remotePos.row;
+        if (on) { remoteButtons[c][r].classList.add('is-focus'); } else { remoteButtons[c][r].classList.remove('is-focus'); }
+      }
+    }
+    document.getElementById('remote-audio').className = 'remote-col' + (remotePos.col === 0 ? ' is-active' : '');
+    document.getElementById('remote-text').className = 'remote-col' + (remotePos.col === 1 ? ' is-active' : '');
+    var cur = remoteButtons[remotePos.col] && remoteButtons[remotePos.col][remotePos.row];
+    if (cur) {
+      try { cur.focus(); } catch (e) { /* not focusable */ }
+      if (cur.scrollIntoView) { try { cur.scrollIntoView({ block: 'nearest' }); } catch (e2) { /* old engine */ } }
+    }
+  }
+
+  function remoteArmHide() {
+    remoteHideTimer = clear(remoteHideTimer);
+    remoteHideTimer = setTimeout(remoteClose, REMOTE_HIDE_MS);
+  }
+
+  function remoteShow() {
+    if (!remoteEl || !current || (state !== 'playing' && state !== 'buffering' && state !== 'loading')) { return; }
+    remoteOpen = true;
+    remoteReturnFocus = document.activeElement;
+    remoteRows = buildRows(loadedTracks(), remoteStrings);
+    remotePos = initialFocus(remoteRows);
+    remoteEl.removeAttribute('hidden');
+    remoteEl.setAttribute('data-open', 'true');
+    remoteRender(true);
+    remoteArmHide();
+    remoteTick = remoteTick || setInterval(function () { if (remoteOpen) { remoteRender(); } }, 1000);
+  }
+
+  function remoteClose() {
+    remoteHideTimer = clear(remoteHideTimer);
+    if (remoteTick !== null) { clearInterval(remoteTick); remoteTick = null; }
+    if (!remoteOpen) { return; }
+    remoteOpen = false;
+    if (remoteEl) { remoteEl.setAttribute('hidden', ''); remoteEl.setAttribute('data-open', 'false'); }
+    try {
+      if (remoteReturnFocus && remoteReturnFocus.focus && remoteReturnFocus !== document.body) { remoteReturnFocus.focus(); }
+      else if (document.activeElement && document.activeElement.blur) { document.activeElement.blur(); }
+    } catch (e) { /* none */ }
+    remoteReturnFocus = null;
+  }
+
+  /** setState hook: the panel only exists over a picture. */
+  function remoteStateChanged() {
+    if (remoteOpen && state !== 'playing' && state !== 'buffering' && state !== 'loading') { remoteClose(); }
+  }
+
+  /** The selected row: apply it with CAF's own track managers (as an EDIT_TRACKS_INFO would), then remember + report. */
+  function remoteSelect() {
+    var rows = remotePos.col === 0 ? remoteRows.audio : remoteRows.text;
+    var row = rows[remotePos.row];
+    if (!row) { return; }
+    if (!tracksReady) { remoteSay(remoteStrings.loadingTracks); return; }
+    try {
+      if (remotePos.col === 0) {
+        playerManager.getAudioTracksManager().setActiveById(row.id);
+      } else {
+        playerManager.getTextTracksManager().setActiveByIds(row.id === null ? [] : [row.id]);
+      }
+      info('remote: ' + (remotePos.col === 0 ? 'audio' : 'text') + ' ->', row.label);
+    } catch (e) { info('remote: track not applied:', e && e.message); return; }
+    for (var i = 0; i < rows.length; i++) { rows[i].selected = i === remotePos.row; }
+    remoteSay(fmt(remoteStrings.changed, [remotePos.col === 0 ? remoteStrings.audio : remoteStrings.subtitles, row.label]));
+    remoteSig = '';
+    remoteRender();
+    scheduleCapture();            // remembers language + name, reports to the senders, then re-renders from CAF's truth
+  }
+
+  function onRemoteKey(e) {
+    if (e && e.repeat) { if (remoteOpen) { e.preventDefault(); e.stopPropagation(); } return; }   // a held key never opens, then selects
+    var action = classifyKey(e, remoteOpen);
+    if (!action) { return; }
+    if (action === 'open') {
+      if (!current) { return; }
+      remoteShow();
+      if (remoteOpen) { e.preventDefault(); e.stopPropagation(); }
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    if (action === 'close') { remoteClose(); return; }
+    remoteArmHide();
+    if (action === 'select') { remoteSelect(); return; }
+    var lens = [remoteRows.audio.length, remoteRows.text.length];
+    remotePos = moveFocus(remotePos, action, lens);
+    remoteFocus();
+  }
+
+  document.addEventListener('keydown', onRemoteKey, true);
 
   // ---------------------------------------------------------------- start
 

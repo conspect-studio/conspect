@@ -1,10 +1,10 @@
 // OutputAudioRow (ADR-0108 §8 "Audio [ Follow (program mix) ▾ ]"): the current
 // value selected, plan (`stream: audio`) → audio cost line, a refusal as the
 // Take key's disabled reason, and the audio-only take body.
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 import type { Envelope } from '../realtime/envelope';
 
 type Listener = (envelope: Envelope) => void;
@@ -29,7 +29,7 @@ let planResponse: Record<string, unknown> = {
   refusals: [],
 };
 
-const server = setupServer(
+const server = createStrictServer(
   http.post('*/api/v1/routing/plan', async ({ request }) => {
     planBody = await request.json();
     return HttpResponse.json(planResponse);
@@ -41,9 +41,6 @@ const server = setupServer(
   }),
 );
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   listeners.clear();
@@ -55,9 +52,6 @@ afterEach(() => {
     cost: { new_encoders: 0, fits: true, audio_encoders: 1, audio_cost: '+1 audio encode (transient, CPU)' },
     refusals: [],
   };
-});
-afterAll(() => {
-  server.close();
 });
 
 const followRow: OutputRouteState = {

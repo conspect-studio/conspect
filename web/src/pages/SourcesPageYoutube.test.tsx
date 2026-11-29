@@ -17,7 +17,8 @@ const server = setupServer(
 );
 
 beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'bypass' });
+  server.listen();
+  server.events.on('request:unhandled', () => undefined);
 });
 afterEach(() => {
   server.resetHandlers();

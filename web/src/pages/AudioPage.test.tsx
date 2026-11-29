@@ -568,7 +568,7 @@ describe("AudioPage", () => {
     await screen.findByLabelText(/sample rate/i);
     await userEvent.click(screen.getByTestId("audio-save"));
     const status = screen.getByRole("status");
-    await waitFor(() => expect(status).toHaveTextContent(/stored, not applied live/i));
+    await waitFor(() => { expect(status).toHaveTextContent(/stored, not applied live/i); });
     await userEvent.click(screen.getByTestId("audio-save"));
     await waitFor(() => {
       expect(lastPut?.ifMatch).toBe('W/"8"');
@@ -591,7 +591,7 @@ describe("AudioPage", () => {
     const focused = (await console()).focused;
     await userEvent.click(within(focused).getByRole("button", { name: /Camera 1 gain \+1 dB/i }));
     await userEvent.click(screen.getByTestId("audio-save"));
-    await waitFor(() => expect(within(focused).getByTestId("audio-strip-readout")).toHaveTextContent(/Draft -6 dB.*Saved -6 dB/s));
+    await waitFor(() => { expect(within(focused).getByTestId("audio-strip-readout")).toHaveTextContent(/Draft -6 dB.*Saved -6 dB/s); });
     expect(screen.queryByTestId("audio-draft-summary")).not.toBeInTheDocument();
     expect(within(focused).queryByTestId("audio-strip-undo")).not.toBeInTheDocument();
     await userEvent.click(within(focused).getByRole("button", { name: /Camera 1 gain \+1 dB/i }));
@@ -718,7 +718,7 @@ describe("AudioPage", () => {
     await screen.findByLabelText(/sample rate/i);
     await userEvent.click(screen.getByTestId("audio-save"));
     const status = screen.getByRole("status");
-    await waitFor(() => expect(status).toHaveTextContent(/program mix.*apply live/i));
+    await waitFor(() => { expect(status).toHaveTextContent(/program mix.*apply live/i); });
     expect(status).toHaveTextContent(/tracks remain pending/i);
     expect(status).not.toHaveTextContent(/program mix is unchanged/i);
   });
@@ -737,7 +737,7 @@ describe("AudioPage", () => {
     await userEvent.click(screen.getByTestId("audio-save"));
     const status = screen.getByRole("status");
     await waitFor(() =>
-      expect(status).toHaveTextContent(/could not save the audio routing: precondition failed/i),
+      { expect(status).toHaveTextContent(/could not save the audio routing: precondition failed/i); },
     );
     expect(screen.queryByTestId("audio-outputs-updated-note")).not.toBeInTheDocument();
   });

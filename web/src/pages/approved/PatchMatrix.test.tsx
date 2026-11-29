@@ -2,12 +2,12 @@
 // multi-select arming a set, Plan (SetPlan) → Take all → patch.take outcome,
 // take-lock confirm, read-only, stale/disconnected, salvo store/recall, and
 // the data-driven Subtitle tab empty state.
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { focusManager } from '@tanstack/react-query';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../../test/strictServer';
 import type { Envelope } from '../../realtime/envelope';
 
 type Listener = (envelope: Envelope) => void;
@@ -95,7 +95,7 @@ let planRequests: unknown[] = [];
 let salvoPut: unknown = null;
 let planResponse: Record<string, unknown> = { can_take: true, class: 'class2', crosspoints: [] };
 
-const server = setupServer(
+const server = createStrictServer(
   http.get('*/api/v1/patch', () => HttpResponse.json(liveBody(patchBody))),
   http.get('*/api/v1/sources', () =>
     HttpResponse.json([
@@ -134,7 +134,6 @@ const server = setupServer(
   }),
 );
 
-beforeAll(() => { server.listen({ onUnhandledRequest: 'error' }); });
 afterEach(() => {
   server.resetHandlers();
   listeners = new Set();
@@ -145,7 +144,6 @@ afterEach(() => {
   planResponse = { can_take: true, class: 'class2', crosspoints: [] };
   setSalvos([{ id: 'abc-salvo', display_name: 'ABC switch' }]);
 });
-afterAll(() => { server.close(); });
 
 function renderMatrix() {
   return renderWithProviders(<PatchMatrix />);

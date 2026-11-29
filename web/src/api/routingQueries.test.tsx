@@ -2,12 +2,12 @@
 // plan POSTs the crosspoint to /routing/plan, take POSTs to /routing/{kind}/take
 // with a fresh Idempotency-Key, and a take branches on the 200 (hot) vs 202
 // (migration) status.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { usePlanRoute, useTakeRoute } from './routingQueries';
 import type { RouteTakeRequest } from './routingQueries';
@@ -27,7 +27,7 @@ const request: RouteTakeRequest = {
 // 202 migration to exercise the accepted branch.
 let takeStatus: 200 | 202 = 200;
 
-const server = setupServer(
+const server = createStrictServer(
   http.post(`${BASE}/api/v1/routing/plan`, async ({ request: req }) => {
     lastPlanBody = await req.json();
     return HttpResponse.json({ class: 'class2', coerced: false });
@@ -60,18 +60,12 @@ function newClient(): QueryClient {
   });
 }
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   lastPlanBody = null;
   lastTakeUrl = '';
   lastIdempotencyKey = null;
   takeStatus = 200;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('usePlanRoute', () => {

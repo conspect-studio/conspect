@@ -2,12 +2,12 @@
 // list read sends the token; an arm POSTs to .../arm and returns the 202
 // operation id; and a replace pre-reads the ETag via GET, then sends it as
 // `If-Match` on the PUT.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import {
   useSalvoOperation,
@@ -23,7 +23,7 @@ let armPath = '';
 let putIfMatch: string | null = null;
 let getCount = 0;
 
-const server = setupServer(
+const server = createStrictServer(
   http.get(`${BASE}/api/v1/salvos`, ({ request }) => {
     lastAuth = request.headers.get('Authorization');
     const salvo: Salvo = { id: 's1', display_name: 'Wide' };
@@ -43,18 +43,12 @@ function newClient(): QueryClient {
   });
 }
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   lastAuth = null;
   armPath = '';
   putIfMatch = null;
   getCount = 0;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('useSalvos', () => {

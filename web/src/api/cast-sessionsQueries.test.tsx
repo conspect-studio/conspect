@@ -2,12 +2,12 @@
 // behaviour: the list GETs /api/v1/cast/sessions; start POSTs (201); stop
 // DELETEs (204); save POSTs and returns the device resource (201); volume POSTs
 // and returns the 202 operation id.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import {
   useCastSessions,
@@ -34,7 +34,7 @@ const session: CastSession = {
   state: 'ONLINE',
 };
 
-const server = setupServer(
+const server = createStrictServer(
   http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json([session])),
   http.post(`${BASE}/api/v1/cast/sessions`, async ({ request }) => {
     lastStartBody = await request.json();
@@ -72,18 +72,12 @@ function newClient(): QueryClient {
   });
 }
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
   server.resetHandlers();
   lastStartBody = null;
   lastSaveBody = null;
   lastVolumeBody = null;
   lastDeletedId = null;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('useCastSessions', () => {

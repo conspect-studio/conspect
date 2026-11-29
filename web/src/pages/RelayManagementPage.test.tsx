@@ -36,7 +36,7 @@ describe("relay management", () => {
     const create = screen.getByRole("button", { name: "Create account-only scoped token" });
     expect(create).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Check all token pages" }));
-    await waitFor(() => expect(create).toBeEnabled());
+    await waitFor(() => { expect(create).toBeEnabled(); });
     expect(api.createScopedToken).not.toHaveBeenCalled();
     fireEvent.click(create);
     await waitFor(() => { expect(api.createScopedToken).toHaveBeenCalledOnce(); });

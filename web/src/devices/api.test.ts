@@ -3,9 +3,9 @@
 // never over-claimed — managed-devices.md §8), the engine-monotonic last-seen
 // age math, and the typed action calls (set-mode declared impact, discovery
 // scan, projection endpoints) against an MSW double of the control plane.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import {
   driverSyncTier,
@@ -21,17 +21,8 @@ import {
   weakestMemberTier,
 } from './api';
 
-const server = setupServer();
+const server = createStrictServer();
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
-afterEach(() => {
-  server.resetHandlers();
-});
-afterAll(() => {
-  server.close();
-});
 
 describe('toDeviceView', () => {
   it('projects a stored device record with typed field guards', () => {

@@ -60,7 +60,7 @@ be told to produce (held segments, corrupt segments, an unreachable server, gene
 
 ## Tracks (#418): `test-receiver-tracks.mjs`
 
-Run by `run-all.sh` (skip with `--skip-tracks`) or alone: `node test-receiver-tracks.mjs [--cases a,b,c,d,e,f]
+Run by `run-all.sh` (skip with `--skip-tracks`) or alone: `node test-receiver-tracks.mjs [--cases a,b,c,d,e,f,g]
 [--offset 100000]`. Its stream comes from `gen-tracks-stream.mjs`: ffmpeg writes video + two AAC renditions
 ("Program"/en 440 Hz, "Commentary"/de 880 Hz) as CMAF fMP4 with the media timeline (`tfdt`) starting at `--offset`
 seconds (default 100000 s, past the 33-bit MPEG-TS wrap at 95443.7 s, like an engine that has run for a day); the
@@ -146,3 +146,7 @@ passed, 3 of 3, 61 s each.
 the 1 s latency windows. Only test 2 (our receiver) is meaningful: tests 1 and 3 play with CAF's default Shaka config
 (rebufferingGoal 10 s against a 10 s window) and are expected to fail or stall; that is why the receiver tunes goals.
 Measured (player figure): 2 s segments 7.9 s behind live, 1 s segments 3.8 s; time to playing 193 ms vs 166 ms.
+
+Case g is the on-TV remote panel: synthetic key events (DOM keys and Android TV keyCodes) open it, pick audio and
+subtitles through CAF, and close it; `test-receiver-remote-unit.mjs` (no browser) covers the pure logic (keys, rows, focus,
+status line, catalogs).

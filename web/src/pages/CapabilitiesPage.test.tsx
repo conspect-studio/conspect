@@ -1,10 +1,10 @@
 // CapabilitiesPage: a focused render test over MSW. Verifies the page reads the
 // build capability + licence surface and renders the backend availability, the
 // compositor class, and the effective licence.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { screen, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { CapabilitiesPage } from './CapabilitiesPage';
 import { I18nProvider as AppI18nProvider } from '../i18n/I18nProvider';
@@ -38,21 +38,12 @@ const REPORT = {
   },
 };
 
-const server = setupServer(
+const server = createStrictServer(
   http.get('http://localhost:3000/api/v1/system/capabilities', () =>
     HttpResponse.json(REPORT),
   ),
 );
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
-afterEach(() => {
-  server.resetHandlers();
-});
-afterAll(() => {
-  server.close();
-});
 
 describe('CapabilitiesPage', () => {
   it('renders backend availability, the compositor class and the effective licence', async () => {

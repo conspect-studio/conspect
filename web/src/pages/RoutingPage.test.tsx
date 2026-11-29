@@ -1,11 +1,11 @@
 // RoutingPage: a focused render test over MSW. Verifies that Plan POSTs the
 // composed crosspoint to /routing/plan and shows the returned class banner, and
 // that Take POSTs to /routing/{kind}/take and surfaces a hot vs migration result.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 import { MemoryRouter } from 'react-router-dom';
 
 import { RoutingPage } from './RoutingPage';
@@ -15,7 +15,14 @@ let lastPlanBody: unknown = null;
 let lastTakePath = '';
 let lastTakeIdempotency: string | null = null;
 
-const server = setupServer(
+const server = createStrictServer(
+// main tolerates these four endpoints (unmatched, not asserted on). Keep the strict
+// guard for everything else by answering them explicitly with an empty 200.
+http.get('*/api/v1/media/players', () => HttpResponse.json([])),
+http.get('*/api/v1/salvos', () => HttpResponse.json([])),
+http.post('*/api/v1/ws/ticket', () => HttpResponse.json({})),
+http.post('*/api/v1/patch/plan', () => HttpResponse.json({})),
+
   // The composed page also reads the PGM state, sources and outputs.
   http.get('*/api/v1/switcher/me1', () =>
     HttpResponse.json({ in_flight: false, preview_source: 'cam-b', program_source: 'cam-a', tick: 1 }),
@@ -40,17 +47,10 @@ const server = setupServer(
   }),
 );
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
 afterEach(() => {
-  server.resetHandlers();
   lastPlanBody = null;
   lastTakePath = '';
   lastTakeIdempotency = null;
-});
-afterAll(() => {
-  server.close();
 });
 
 describe('RoutingPage', () => {

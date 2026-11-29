@@ -2,11 +2,11 @@
 // Cast Web Sender SDK, the cast config over MSW and a fake stream API.
 import { StrictMode } from 'react';
 import type { ReactElement } from 'react';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { setupServer } from 'msw/node';
+import { createStrictServer } from '../test/strictServer';
 
 import { CastButton } from './CastButton';
 import { CastController } from './castController';
@@ -21,7 +21,7 @@ import { TestProviders } from '../test/render';
 
 const TARGET = { key: 'feed:bus:program', name: 'Program', feed: { bus: 'program' as const } };
 
-const server = setupServer(
+createStrictServer(
   http.get('http://localhost:3000/api/v1/cast/config', () =>
     HttpResponse.json({
       receiver_app_id: '8E05190C',
@@ -32,15 +32,6 @@ const server = setupServer(
   ),
 );
 
-beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
-});
-afterEach(() => {
-  server.resetHandlers();
-});
-afterAll(() => {
-  server.close();
-});
 
 describe('CastButton', () => {
   let sdk: MockCastSdk;
