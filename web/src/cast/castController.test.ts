@@ -394,6 +394,24 @@ describe('CastController', () => {
       expect(snap.activeTextId).toBe(10);
     });
 
+    it('follows a new media session (the receiver moved to another rung): tracks and selection keep working', async () => {
+      make();
+      await controller.start(PROGRAM);
+      sdk.emitTracks([{ trackId: 1, type: 'AUDIO', name: 'English', language: 'en' }], [1]);
+      const before = sdk.editTracksInfo.mock.calls.length;
+      sdk.emitMediaSession();
+      sdk.emitTracks(
+        [
+          { trackId: 1, type: 'AUDIO', name: 'English', language: 'en' },
+          { trackId: 2, type: 'AUDIO', name: 'French', language: 'fr' },
+        ],
+        [1],
+      );
+      expect(controller.getSnapshot().audioTracks).toHaveLength(2);
+      await controller.selectAudio(2);
+      expect(sdk.editTracksInfo.mock.calls.length).toBe(before + 1);
+    });
+
     it('selectAudio sends editTracksInfo with the chosen audio id and the current text id', async () => {
       make();
       await controller.start(PROGRAM);

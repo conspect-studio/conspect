@@ -43,6 +43,7 @@ export class SessionWatch {
   private volumeHandler: ((event: CastVolumeEventData) => void) | null = null;
   private media: ChromeCastMedia | null = null;
   private mediaListener: (() => void) | null = null;
+  private mediaSessionHandler: (() => void) | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private lastReportAt = 0;
 
@@ -82,6 +83,16 @@ export class SessionWatch {
       };
       this.volumeHandler = volume;
       this.session.addEventListener(volumeType, volume);
+    }
+    // The receiver's ladder (ADR-0114) loads the same item again when it moves to another rung: CAF then creates a
+    // new media session. Follow it, or the track pickers and the end detection stay on the dead one.
+    const mediaType = framework?.SessionEventType.MEDIA_SESSION;
+    if (mediaType !== undefined) {
+      const rebind = (): void => {
+        if (!this.detached && this.media !== null) this.attachMedia();
+      };
+      this.mediaSessionHandler = rebind;
+      this.session.addEventListener(mediaType, rebind);
     }
     this.handlers.volume(this.session.getVolume(), this.session.isMute());
     this.timer = setInterval(() => {
@@ -166,5 +177,10 @@ export class SessionWatch {
       this.session.removeEventListener(volumeType, this.volumeHandler);
     }
     this.volumeHandler = null;
+    const mediaType = framework?.SessionEventType.MEDIA_SESSION;
+    if (mediaType !== undefined && this.mediaSessionHandler !== null) {
+      this.session.removeEventListener(mediaType, this.mediaSessionHandler);
+    }
+    this.mediaSessionHandler = null;
   }
 }

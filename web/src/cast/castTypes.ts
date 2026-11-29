@@ -151,7 +151,7 @@ export interface CastContext {
 export interface CastFrameworkNamespace {
   CastContext: { getInstance: () => CastContext };
   CastContextEventType: { SESSION_STATE_CHANGED: string };
-  SessionEventType: { VOLUME_CHANGED: string };
+  SessionEventType: { VOLUME_CHANGED: string; MEDIA_SESSION?: string };
   SessionState: Record<string, CastSessionState>;
 }
 

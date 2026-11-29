@@ -1454,11 +1454,9 @@ rung and re-attaches by a new ladder call; the successor session of a renewal ha
 successor that never delivers is dropped without failing the active one; `remove()` has the append deadline; retired
 `SourceBuffer` events cannot reset their replacement; `need.audio` and `resets.last` are cut to the engine's 32
 characters; the WebRTC element is re-attached once or twice if it stays at `readyState` 0 (seen in about half the
-harness loads before, 6 of 6 after). Not done, stated: server-side fencing of a MoQ lease when the client closes (the
-lease runs to its 30 s TTL and holds one of 16 registry slots until then; the WebRTC DELETE does release at once), a
-sender-side re-bind to the new `mediaSessionId` after a swap (`web/src/cast/castSessionWatch.ts`: the web sender's
-track pickers stop working after the first swap until it listens to `MEDIA_SESSION`; tracked as a follow-up, the
-receiver-side overlay of #618 is unaffected), `latency_s` of the overlay for the pushed rungs, and the device test.
+harness loads before, 6 of 6 after); the web sender follows the new media session after a swap
+(`SessionWatch` listens to `MEDIA_SESSION`, test in `castController.test.ts`). Not done, stated: server-side fencing of a MoQ lease when the client closes (the
+lease runs to its 30 s TTL and holds one of 16 registry slots until then; the WebRTC DELETE does release at once), `latency_s` of the overlay for the pushed rungs, and the device test.
 
 **Engine changes.** (1) The cast WebRTC rung was built before `main` installed the registry and cast-output slots, so
 it never served; `CliCastWebRtc` now resolves them on use. (2) Nothing else on the data plane changed: no queue, no

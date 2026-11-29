@@ -63,6 +63,8 @@ export interface MockCastSdk {
   emitMessage: (namespace: string, message: unknown) => void;
   /** Simulate a receiver volume change (properties change, then VOLUME_CHANGED). */
   emitVolume: (level: number, muted?: boolean) => void;
+  /** Simulate CAF creating a new media session (the receiver loaded the item again): MEDIA_SESSION fires. */
+  emitMediaSession: () => void;
   /**
    * Simulate the receiver publishing `media.tracks` + `activeTrackIds` in
    * MEDIA_STATUS (CAF: properties change, then the update listener fires).
@@ -148,6 +150,7 @@ export function installMockCastSdk(options: { deviceName?: string } = {}): MockC
   let muted = false;
   const messageListeners = new Map<string, Set<(namespace: string, message: string) => void>>();
   const volumeHandlers = new Set<(event: CastVolumeEventData) => void>();
+  const mediaSessionHandlers = new Set<(event: CastVolumeEventData) => void>();
   const notifyVolume = (): void => {
     volumeHandlers.forEach((handler) => { handler({ volume, isMute: muted }); });
   };
@@ -180,11 +183,11 @@ export function installMockCastSdk(options: { deviceName?: string } = {}): MockC
     setVolume,
     setMute,
     // Real CAF: session.addEventListener(cast.framework.SessionEventType.*, handler).
-    addEventListener: (_eventType: string, handler: (event: CastVolumeEventData) => void) => {
-      volumeHandlers.add(handler);
+    addEventListener: (eventType: string, handler: (event: CastVolumeEventData) => void) => {
+      (eventType === 'mediasession' ? mediaSessionHandlers : volumeHandlers).add(handler);
     },
-    removeEventListener: (_eventType: string, handler: (event: CastVolumeEventData) => void) => {
-      volumeHandlers.delete(handler);
+    removeEventListener: (eventType: string, handler: (event: CastVolumeEventData) => void) => {
+      (eventType === 'mediasession' ? mediaSessionHandlers : volumeHandlers).delete(handler);
     },
     addMessageListener: (namespace, listener) => {
       const set = messageListeners.get(namespace) ?? new Set();
@@ -243,7 +246,7 @@ export function installMockCastSdk(options: { deviceName?: string } = {}): MockC
     framework: {
       CastContext: { getInstance: () => context },
       CastContextEventType: { SESSION_STATE_CHANGED: 'sessionstatechanged' },
-      SessionEventType: { VOLUME_CHANGED: 'volumechanged' },
+      SessionEventType: { VOLUME_CHANGED: 'volumechanged', MEDIA_SESSION: 'mediasession' },
       SessionState: {
         NO_SESSION: 'NO_SESSION',
         SESSION_STARTING: 'SESSION_STARTING',
@@ -281,6 +284,9 @@ export function installMockCastSdk(options: { deviceName?: string } = {}): MockC
       // CAF hands the listener the raw JSON text.
       const text = typeof message === 'string' ? message : JSON.stringify(message);
       messageListeners.get(namespace)?.forEach((listener) => { listener(namespace, text); });
+    },
+    emitMediaSession: (): void => {
+      mediaSessionHandlers.forEach((handler) => { handler({ volume, isMute: muted }); });
     },
     emitVolume: (level: number, isMute = false): void => {
       volume = level;
