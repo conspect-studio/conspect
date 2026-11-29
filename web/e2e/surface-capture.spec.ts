@@ -15,7 +15,14 @@ for (const path of surfaces) {
     await page.setViewportSize({ width: 1600, height: 900 });
     await page.route('**/api/v1/**', (route) => route.fulfill({ json: [] }));
     await page.route('**/api/v1/auth/status*', (route) => route.fulfill({ json: { auth_required: false, authenticated: true } }));
+    // Audio's page waits on this document; an empty list fails its type guard,
+    // so serve the real "not configured" state an empty install returns.
+    // IPTV's page waits on this document; serve the real not-configured state
+    // (no config, entries or feeds, and no playlist path) an empty install returns.
+    await page.route('**/api/v1/iptv', (route) => route.fulfill({ json: { config: {}, entries: [], feeds: [], playlist_path: '', guide_path: '' } }));
+    await page.route('**/api/v1/audio-routing', (route) => route.fulfill({ json: { configured: false, routing: null, selectable_tracks: [] } }));
     await page.routeWebSocket('**/api/v1/ws*', (ws) => { ws.onMessage(() => { /* keep the mock engine open */ }); });
+    await page.goto(path);
     await page.goto(path);
     await expect(page.locator('main, [role="main"], #root > *').first()).toBeVisible({ timeout: 15000 });
     if (process.env.SURFACE_SCREENSHOTS) {
