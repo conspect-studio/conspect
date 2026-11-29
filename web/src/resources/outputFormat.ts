@@ -181,6 +181,16 @@ export function subtitleFollowUpIssue(kind: OutputKind, format: SubtitleFormat):
   return undefined;
 }
 
+/** `extra` without `slots`; named so no unused rest-sibling binding is needed. */
+function withoutSlots(extra: OutputFormState['extra']): OutputFormState['extra'] {
+  return Object.fromEntries(Object.entries(extra).filter(([k]) => k !== 'slots'));
+}
+
+/** `extra` without `format`; named so no unused rest-sibling binding is needed. */
+function withoutFormat(extra: OutputFormState['extra']): OutputFormState['extra'] {
+  return Object.fromEntries(Object.entries(extra).filter(([k]) => k !== 'format'));
+}
+
 function asSubtitleFormat(value: unknown): SubtitleFormat {
   return SUBTITLE_FORMATS.find((f) => f === value) ?? 'webvtt';
 }
@@ -220,8 +230,7 @@ export function withSubtitleSlots(
       return slot;
     });
   }
-  const { slots: _dropped, ...rest } = form.extra;
-  void _dropped;
+  const rest = withoutSlots(form.extra);
   return Object.keys(slots).length === 0
     ? { ...form, extra: rest }
     : { ...form, extra: { ...rest, slots } };
@@ -338,8 +347,7 @@ export function withFormat(
   form: OutputFormState,
   next: { width: string; height: string; mode: FitMode; anchor: Anchor },
 ): OutputFormState {
-  const { format: _dropped, ...rest } = form.extra;
-  void _dropped;
+  const rest = withoutFormat(form.extra);
   if (next.width.trim() === '' && next.height.trim() === '') {
     return { ...form, extra: rest };
   }
@@ -379,8 +387,7 @@ export function withBitrate(form: OutputFormState, value: string): OutputFormSta
   } else {
     slots.video = video;
   }
-  const { slots: _dropped, ...rest } = form.extra;
-  void _dropped;
+  const rest = withoutSlots(form.extra);
   return Object.keys(slots).length === 0
     ? { ...form, extra: rest }
     : { ...form, extra: { ...rest, slots } };

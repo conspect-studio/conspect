@@ -621,7 +621,7 @@ export function MediaPlayersPage(): JSX.Element {
     mediaPlayerIdentity(queryClient);
     getOperationTracker(queryClient).resetIdentity(getStoredToken());
   }, [queryClient, identityEpoch]);
-  const operationsQuery = useQuery<MediaPlayerOperations>({
+  useQuery<MediaPlayerOperations>({
     queryKey: mediaPlayerOperationsKey(identityEpoch),
     queryFn: (): MediaPlayerOperations => ({}),
     enabled: false,
@@ -632,8 +632,7 @@ export function MediaPlayersPage(): JSX.Element {
   // Never render an old observer's data during a token-change render. The
   // token is compared only in memory, never copied into query keys/devtools.
   const ops: MediaPlayerOperations = readMediaPlayerOperations(queryClient);
-  void operationsQuery.data;
-  const trackerQuery = useQuery<OperationOutcomeState>({
+  useQuery<OperationOutcomeState>({
     queryKey: OPERATION_TRACKER_QUERY_KEY,
     queryFn: () => getOperationTracker(queryClient).snapshot(),
     enabled: false,
@@ -643,8 +642,6 @@ export function MediaPlayersPage(): JSX.Element {
   // render. Old records cannot be joined because ops is credential-guarded.
   const tracker = queryClient.getQueryData<OperationOutcomeState>(OPERATION_TRACKER_QUERY_KEY)
     ?? createOperationOutcomeState();
-  void operationsQuery;
-  void trackerQuery;
 
   const data = useMemo<MediaPlayer[]>(() => players.data ?? [], [players.data]);
   const focusedId = effectiveSelectedPlayerId(selectedId, data);

@@ -12,7 +12,9 @@ if (typeof window !== 'undefined') {
       matches: false,
       media: query,
       onchange: null,
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- DOM MediaQueryList still declares these members; the stub must provide them to satisfy the type
       addListener: () => undefined,
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- DOM MediaQueryList still declares these members; the stub must provide them to satisfy the type
       removeListener: () => undefined,
       addEventListener: () => undefined,
       removeEventListener: () => undefined,
