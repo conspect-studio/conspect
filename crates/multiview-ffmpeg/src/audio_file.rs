@@ -201,6 +201,17 @@ impl AudioFileDecoder {
         target_channels: u16,
         headers: &HttpHeaders,
     ) -> Result<Self> {
+        let options = Self::live_demux_options(path, headers);
+        let mut decoder = Self::from_demuxer(
+            Demuxer::open_with_interrupt(path, &options)?,
+            target_rate,
+            target_channels,
+        )?;
+        decoder.live = true;
+        Ok(decoder)
+    }
+
+    fn live_demux_options(path: &Path, headers: &HttpHeaders) -> DemuxOptions {
         let is_hls = path
             .to_string_lossy()
             .split(['?', '#'])
@@ -220,15 +231,11 @@ impl AudioFileDecoder {
                 // allowed_segment_extensions") and the rail rides silence.
                 // The scheme/protocol allowlist above still bounds what opens.
                 ("extension_picky", "0"),
+                // CNN HLS can fail when libav tries to reuse an HTTP connection across hosts.
+                ("http_persistent", "0"),
             ]);
         }
-        let mut decoder = Self::from_demuxer(
-            Demuxer::open_with_interrupt(path, &options)?,
-            target_rate,
-            target_channels,
-        )?;
-        decoder.live = true;
-        Ok(decoder)
+        options
     }
 
     /// Select `demuxer`'s best audio stream and build the decoder.
@@ -543,6 +550,22 @@ pub(crate) fn interleave_fltp(frame: &Audio, channels: u16) -> Result<Vec<f32>> 
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod live_options_tests {
+    use super::*;
+
+    #[test]
+    fn hls_live_options_disable_http_persistence() {
+        let headers = HttpHeaders::default();
+        let hls =
+            AudioFileDecoder::live_demux_options(Path::new("live.m3u8?token=example"), &headers);
+        assert!(hls.extra().contains(&("http_persistent", "0")));
+
+        let non_hls = AudioFileDecoder::live_demux_options(Path::new("live.aac"), &headers);
+        assert_eq!(non_hls.extra(), []);
+    }
 }
 
 #[cfg(test)]
