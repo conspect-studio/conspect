@@ -537,6 +537,7 @@
     s.busy = false;
     s.hlsAfter = true;
     s.rung = 'hls';
+    s.attempt += 1;                     // every pending module load, CAF load or ladder answer of the left rung is stale
     closeRung(s);
     P.onWindow = null; P.onStall = null;
     s.quietUntil = nowMs() + 4000;
@@ -584,21 +585,37 @@
    */
   L.setMode = function (mode, rung, cb) {
     var S = st;
-    var done = function (ok) { if (typeof cb === 'function') { try { cb(!!ok); } catch (e) { /* ignore */ } } };
+    var fired = false;
+    var done = function (ok) { if (fired) { return; } fired = true; if (typeof cb === 'function') { try { cb(!!ok); } catch (e) { /* ignore */ } } };
     if (!S || !P || typeof P.call !== 'function') { done(false); return; }
+    var mySeq = S.modeSeq = (S.modeSeq || 0) + 1;       // a newer choice makes every older request stale
+    function live() { return st === S && S.modeSeq === mySeq; }
+    var settled = false;
+    var guard = null;
+    // The ladder call has exactly one outcome (answer or 8 s timeout). The running rung's own attempt number is not
+    // touched while the offer is pending, so its renewals and failure handling keep working if the offer is refused.
+    function ask(onAnswer, onGiveUp) {
+      S.busy = true;
+      guard = setTimeout(function () {
+        if (settled) { return; }
+        settled = true;
+        if (live()) { S.busy = false; onGiveUp(); }
+        done(false);
+      }, 8000);
+      P.call(null, function (answer) {
+        if (settled) { return; }
+        settled = true; clearTimeout(guard);
+        if (!live()) { done(false); return; }
+        S.busy = false;
+        onAnswer(answer);
+      });
+    }
+    function forget(r) { if (P.forgetFailure && storage()) { P.forgetFailure(storage(), r); } }
     if (mode === 'auto') {
       S.lock = null; S.tried = {}; S.hlsAfter = false;
+      forget(null);
       if (S.rung !== 'hls') { done(true); return; }
-      S.busy = true;
-      var myA = ++S.attempt;
-      var guardA = setTimeout(function () { if (cur(S, myA)) { S.busy = false; done(false); } }, 8000);
-      P.call(null, function (answer) {
-        clearTimeout(guardA);
-        if (!cur(S, myA)) { return; }
-        S.busy = false;
-        L.onAnswer(answer);
-        done(true);
-      });
+      ask(function (answer) { L.onAnswer(answer); done(true); }, function () { /* nothing to restore */ });
       return;
     }
     if (mode !== 'lock' || !/^(hls|moq|webrtc)$/.test(String(rung))) { done(false); return; }
@@ -607,28 +624,22 @@
     var prior = S.lock;
     S.lock = rung;
     if (rung === 'hls') {
+      S.busy = false;
       if (S.rungName || S.rung !== 'hls') { pushStep(from, 'hls', 'manual'); toHls(); }
       done(true);
       return;
     }
-    S.tried = {}; S.hlsAfter = false; S.busy = true;
-    var my = ++S.attempt;
-    var prevLock = prior;
-    var guard = setTimeout(function () {       // an unanswered ladder call must not leave the ladder stuck busy
-      if (cur(S, my)) { S.busy = false; S.lock = prevLock; done(false); }
-    }, 8000);
-    P.call(null, function (answer) {
-      clearTimeout(guard);
-      if (!cur(S, my)) { return; }
+    S.tried = {}; S.hlsAfter = false;
+    forget(rung);                                       // the viewer asked for this rung: its failure memory no longer applies
+    ask(function (answer) {
       var a = answer && answer.attach;
-      S.busy = false;
-      if (a && a.rung === rung) {
+      if (S.lock === rung && a && a.rung === rung) {
         pushStep(from, rung, 'manual');
         if (S.rung !== 'hls' || S.rungName) { closeRung(S); S.rung = 'hls'; S.swapped = false; S.firstFrame = false; }
         tryRung(a, answer.then || []);
         done(true);
-      } else { S.lock = prevLock; done(false); }
-    });
+      } else { S.lock = prior; done(false); }
+    }, function () { S.lock = prior; });
   };
   L.history = function () { return st ? st.history.slice() : []; };
 

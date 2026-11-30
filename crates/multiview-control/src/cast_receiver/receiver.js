@@ -566,7 +566,7 @@
 
   function broadcast(report, senderId) {
     try {
-      if (report && report.nerd && utf8Length(JSON.stringify(report)) > MAX_REPORT_BODY * 2) { report.nerd = shrinkNerd(report.nerd); }
+      if (report && fitReport(report, MAX_REPORT_BODY) === null) { return; }
       if (!senderId && context.getSenders().length === 0) { return; }
       context.sendCustomMessage(NS, senderId, report);
     } catch (e) { info('custom message not sent:', redact(e && e.message ? e.message : e)); }
@@ -590,6 +590,25 @@
       res: n.res, frames: n.frames, steps: n.steps ? n.steps.slice(-3) : null, env: n.env };
   }
 
+  /**
+   * The JSON of `report` within `limit` UTF-8 bytes, shrinking in a fixed order: nerd to its essentials, keys to 3, the
+   * tracks, the keys, nerd, the device string, the error message; null when it still does not fit. Mutates `report`.
+   * One function for the engine POST and the Cast channel (the same cap: senders and engine see one document).
+   */
+  function fitReport(report, limit) {
+    var body = JSON.stringify(report);
+    function over() { return utf8Length(body) > limit; }
+    function step(cond, fn) { if (over() && cond) { fn(); body = JSON.stringify(report); } }
+    step(report.nerd, function () { report.nerd = shrinkNerd(report.nerd); });
+    step(report.keys, function () { report.keys = report.keys.slice(-3); });
+    step(report.tracks, function () { report.tracks = null; });
+    step(report.keys, function () { report.keys = null; });
+    step(report.nerd, function () { report.nerd = null; });
+    step(report.device, function () { report.device = String(report.device).slice(0, 60); });
+    step(report.error && report.error.message, function () { report.error.message = String(report.error.message).slice(0, 120); });
+    return over() ? null : body;
+  }
+
   /** POST the report to <token base>report: at most one per second, dropped (not queued) when too soon. */
   function post(report) {
     if (!current || terminal) { return; }
@@ -597,15 +616,8 @@
     var t = now();
     if (t - lastPostAt < POST_MIN_GAP_MS) { return; }
     lastPostAt = t;
-    var body = JSON.stringify(report);
-    // Over the engine's limit (in UTF-8 bytes, as the engine counts): the tracks go first (the sender has them in
-    // MEDIA_STATUS), then the device string.
-    if (utf8Length(body) > MAX_REPORT_BODY && report.keys) { report.keys = report.keys.slice(-3); body = JSON.stringify(report); }
-    if (utf8Length(body) > MAX_REPORT_BODY && report.tracks) { report.tracks = null; body = JSON.stringify(report); }
-    if (utf8Length(body) > MAX_REPORT_BODY && report.keys) { report.keys = null; body = JSON.stringify(report); }
-    if (utf8Length(body) > MAX_REPORT_BODY && report.nerd) { report.nerd = shrinkNerd(report.nerd); body = JSON.stringify(report); }
-    if (utf8Length(body) > MAX_REPORT_BODY) { report.device = report.device.slice(0, 60); body = JSON.stringify(report); }
-    if (utf8Length(body) > MAX_REPORT_BODY) { return; }
+    var body = fitReport(report, MAX_REPORT_BODY);
+    if (body === null) { return; }
     try {
       var xhr = new XMLHttpRequest();
       xhr.open('POST', current.base + 'report', true);
