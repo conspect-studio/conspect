@@ -150,3 +150,12 @@ status line, catalogs).
 the 1 s latency windows. Only test 2 (our receiver) is meaningful: tests 1 and 3 play with CAF's default Shaka config
 (rebufferingGoal 10 s against a 10 s window) and are expected to fail or stall; that is why the receiver tunes goals.
 Measured (player figure): 2 s segments 7.9 s behind live, 1 s segments 3.8 s; time to playing 193 ms vs 166 ms.
+
+## A/V skew at the renderer: `test-avsync.mjs`
+
+`gen-avsync-stream.sh <separate|muxed> <dir> <seconds> [seg]` writes a live fMP4 HLS stream whose video flashes white
+and whose audio beeps for 100 ms at every whole second. `node test-avsync.mjs <masterUrl> [--seconds 60]
+[--config fast|receiver|caf-default]` plays it in Shaka 4.15.56 with the receiver's config and prints `skew_ms`
+(audio onset - video onset, + = audio late): video onsets from `requestVideoFrameCallback` (8x8 canvas luma
+readback), audio onsets from an AudioWorklet on the media element mapped through `AudioContext.getOutputTimestamp()`.
+Headless Chrome adds a constant ~45 ms (the muxed ffmpeg reference too), so compare configurations, not the absolute value.

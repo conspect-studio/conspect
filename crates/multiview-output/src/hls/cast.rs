@@ -6,7 +6,7 @@
 //! rendition and one `WebVTT` playlist per subtitle rendition. Video and audio
 //! segments are single-track CMAF files built by [`super::cmaf`]. Every
 //! playlist lists the same media-sequence numbers for the same time ranges:
-//! audio segment `n` holds the AAC frames that start inside video segment `n`,
+//! audio segment `n` holds the AAC frames nearest-assigned to video segment `n` (a frame belongs to the segment containing its start plus half a frame),
 //! subtitle segment `n` the cues shown during it.
 //!
 //! ## File names (#418)
@@ -88,6 +88,14 @@ use crate::error::{Error, Result};
 
 /// Samples per AAC frame.
 const AAC_FRAME_SAMPLES: i64 = 1024;
+/// Audio frames are assigned to a video segment by their pts plus half a
+/// frame, i.e. the frame *nearest* the segment boundary starts the segment.
+/// An AAC frame cannot be split, so the audio `tfdt` (the first frame's pts)
+/// differs from the video start by a sub-frame amount: the nearest-frame rule
+/// bounds that to +-512 samples (+-10.7 ms, mean 0) instead of the 0..+21 ms
+/// sawtooth (always late, mean +10.7 ms) of taking the first frame at or after
+/// the boundary. Segments stay back-to-back (no gap, no overlap).
+const AUDIO_ALIGN_SAMPLES: i64 = AAC_FRAME_SAMPLES / 2;
 /// Video units skipped while no parameter sets are known before
 /// `push_video` reports the stream as unusable.
 const MAX_UNITS_WITHOUT_PARAMETER_SETS: u32 = 300;
@@ -955,7 +963,8 @@ enum AudioTake {
 }
 
 impl AudioState {
-    /// Find the frames with pts in `[start, end)` (video time base `vtb`),
+    /// Find the frames whose pts + half a frame lies in `[start, end)` (video
+    /// time base `vtb`; the frame nearest each boundary starts its segment),
     /// without taking them. The range is complete once a frame at or after
     /// `end` is buffered; `force` takes what is there.
     fn probe_segment(&mut self, start: i64, end: i64, vtb: Rational, force: bool) -> AudioTake {
@@ -963,7 +972,12 @@ impl AudioState {
         let mut count = 0usize;
         let mut complete = false;
         for frame in &self.buffer {
-            if time_ge(frame.pts, self.tb, end, vtb) {
+            if time_ge(
+                frame.pts.saturating_add(AUDIO_ALIGN_SAMPLES),
+                self.tb,
+                end,
+                vtb,
+            ) {
                 complete = true;
                 break;
             }
@@ -972,7 +986,9 @@ impl AudioState {
         if !complete && !force {
             return AudioTake::Wait;
         }
-        // The first frame must start within one frame of the video start.
+        // The first frame must start within one frame of the video start (after
+        // a gap audio may resume up to a frame late; in steady state the
+        // nearest-frame rule keeps it within half a frame).
         let aligned = self.buffer.front().is_some_and(|frame| {
             !time_ge(
                 frame.pts.saturating_sub(AAC_FRAME_SAMPLES),
@@ -990,7 +1006,12 @@ impl AudioState {
     /// Drop the buffered frames that start before `start` (time base `vtb`).
     fn drop_before(&mut self, start: i64, vtb: Rational) {
         while let Some(front) = self.buffer.front() {
-            if time_ge(front.pts, self.tb, start, vtb) {
+            if time_ge(
+                front.pts.saturating_add(AUDIO_ALIGN_SAMPLES),
+                self.tb,
+                start,
+                vtb,
+            ) {
                 break;
             }
             self.buffer.pop_front();
