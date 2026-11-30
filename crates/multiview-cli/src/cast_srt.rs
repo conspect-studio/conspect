@@ -648,7 +648,7 @@ impl CliCastSrt {
     fn admit_connection(&self, socket: SrtSocket) {
         let refuse = |why: &str| {
             self.stats.attach_refused.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(why, "cast srt connection refused");
+            tracing::info!(why, "cast srt connection refused after the handshake");
         };
         if self.live.load(Ordering::Acquire) >= MAX_SRT_CONNECTIONS {
             return refuse("cap");
@@ -827,12 +827,25 @@ fn writer_main(session: &Arc<Session>, socket: SrtSocket, spec: &StreamSpec) {
                 .is_ok()
         },
     );
-    let Ok(mut muxer) = Muxer::create_with_writer("mpegts", LIVE_PAYLOAD, stop, writer) else {
-        return;
+    let muxer = Muxer::create_with_writer("mpegts", LIVE_PAYLOAD, stop, writer);
+    let mut muxer = match muxer {
+        Ok(muxer) => muxer,
+        Err(error) => {
+            tracing::warn!(%error, stream = %session.attachment.stream_id, "cast srt session: muxer not created");
+            return;
+        }
     };
     let result = write_session(&mut muxer, session, spec);
-    if let Err(error) = result {
-        tracing::debug!(%error, "cast srt session ended");
+    let written = session.written.load(Ordering::Relaxed);
+    match result {
+        Err(error) => tracing::warn!(
+            %error, written, stream = %session.attachment.stream_id,
+            "cast srt session ended on a write error"
+        ),
+        Ok(()) => tracing::info!(
+            written, stream = %session.attachment.stream_id,
+            "cast srt session closed"
+        ),
     }
 }
 
@@ -995,6 +1008,11 @@ impl FeedWorker {
             .list
             .clone();
         let Some(ticks) = self.ticks(packets) else {
+            tracing::warn!(
+                packets = packets.len(),
+                sessions = sessions.len(),
+                "cast srt feed: a window has a packet without a usable timestamp; attachments fenced"
+            );
             for s in &sessions {
                 s.attachment.fence();
             }
@@ -1011,7 +1029,14 @@ impl FeedWorker {
             {
                 Ok(()) => passed.push(Arc::clone(s)),
                 Err(GateRefusal::NotYet) => return false,
-                Err(GateRefusal::Fenced) => {}
+                Err(GateRefusal::Fenced) => {
+                    let why = refusal_detail(&s.attachment, &ticks);
+                    tracing::warn!(
+                        stream = %s.attachment.stream_id,
+                        %why,
+                        "cast srt feed: the identity gate refused a window; attachment fenced"
+                    );
+                }
             }
         }
         if passed.is_empty() {
@@ -1032,6 +1057,25 @@ impl FeedWorker {
         }
         true
     }
+}
+
+/// The first `(component, tick)` the gate cannot clear for `attachment`, as a
+/// bounded log string (component name, tick, label state; never a token).
+fn refusal_detail(attachment: &CastAttachment, ticks: &[(Component, u64)]) -> String {
+    let lists = attachment.labels().lists();
+    let clearance = attachment.clearance();
+    for (component, tick) in ticks {
+        match lists.get(component).and_then(|l| l.resolve(*tick)) {
+            None => {
+                return format!("{component:?} tick {tick}: no label (labelled components {})", lists.len());
+            }
+            Some(id) if !clearance.clears(component, id) => {
+                return format!("{component:?} tick {tick}: label not in the attachment's clearance");
+            }
+            Some(_) => {}
+        }
+    }
+    "fenced concurrently".to_owned()
 }
 
 /// The output tick a timestamp `pts` in `base` lies in.

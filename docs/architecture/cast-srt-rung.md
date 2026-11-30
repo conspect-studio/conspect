@@ -47,6 +47,18 @@ output's order (PIDs 0x101.. from libav's MPEG-TS muxer). The cap is
   WebVTT). The app's track menu lists text groups if a stream ever has them, but
   the engine does not send any today, and the app does not yet request
   subtitles in its ladder call.
+* **Track identity (fix after #657).** A discrete track's identity component is
+  its declared NAME (`target_track`): the cast labeller records
+  `Component::Track(name)`, and the effective binding's `AudioDescriptor.track`
+  (which the feed worker and the per-attachment gate use) must be that same
+  name. #657 filled it from the route's input id, so on a real engine the gate
+  found no label for any track packet and fenced the attachment before the
+  first byte (libsrt "Connection was broken", 0 bytes); the loopback tests
+  built bindings by hand and never saw it. Regression: the pipeline test
+  `effective_bindings_name_discrete_tracks_by_declared_name_not_input`.
+* **Diagnostics.** A refusal after the handshake, a feed fence (with the
+  component and tick that failed the gate) and a session end (packets written)
+  log at info/warn once per event. Nothing per packet, no token or selector.
 * **Android TV.** MENU (or a long press of the centre button) opens an audio and
   text track dialog driven by the D-pad; the choice is a Media3
   `TrackSelectionOverride`, so no reconnect.
