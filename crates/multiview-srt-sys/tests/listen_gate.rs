@@ -105,10 +105,7 @@ fn the_gate_admits_the_issued_selector_and_refuses_everything_else() {
     let t = Duration::from_secs(3);
     // Unknown selector: refused.
     let r = SrtSocket::connect(to, "#!::r=cast/nope,m=request", PASS, 32, 250, t);
-    let err = r
-        .err()
-        .expect("unknown selector must be refused")
-        .to_string();
+    let err = r.expect_err("unknown selector must be refused").to_string();
     assert!(err.contains("srt_connect"), "{err}");
     // Right selector, wrong passphrase: libsrt refuses the key exchange.
     let r = SrtSocket::connect(
