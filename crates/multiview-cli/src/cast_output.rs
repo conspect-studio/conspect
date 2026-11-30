@@ -988,6 +988,31 @@ pub fn installed_cast_webrtc() -> Option<multiview_control::cast_webrtc::SharedC
         .clone()
 }
 
+#[cfg(feature = "srt-libsrt")]
+fn installed_srt_slot() -> &'static Mutex<Option<multiview_control::cast_srt::SharedCastSrt>> {
+    static SLOT: std::sync::OnceLock<Mutex<Option<multiview_control::cast_srt::SharedCastSrt>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Install the cast `SRT` rung for the control plane (ADR-0114 slice 6).
+#[cfg(feature = "srt-libsrt")]
+pub fn install_cast_srt(rung: Option<multiview_control::cast_srt::SharedCastSrt>) {
+    *installed_srt_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = rung;
+}
+
+/// The installed cast `SRT` rung, if any.
+#[cfg(feature = "srt-libsrt")]
+#[must_use]
+pub fn installed_cast_srt() -> Option<multiview_control::cast_srt::SharedCastSrt> {
+    installed_srt_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// The installed cast-outputs slot, if any.
 #[must_use]
 pub fn installed_cast_outputs() -> Option<CastOutputsSlot> {

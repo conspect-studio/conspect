@@ -273,12 +273,13 @@ async fn report(
     body: Body,
 ) -> Response {
     let origin = headers.get(header::ORIGIN).cloned();
-    let response = no_store(take_report(&state, path, body).await);
+    let response = no_store(take_report(&state, &headers, path, body).await);
     with_cors(response, origin.as_ref())
 }
 
 async fn take_report(
     state: &AppState,
+    headers: &HeaderMap,
     path: Result<Path<(String, String)>, PathRejection>,
     body: Body,
 ) -> Response {
@@ -289,7 +290,7 @@ async fn take_report(
         return not_found();
     };
     if file == "ladder" {
-        return take_ladder(state, &token, body).await;
+        return take_ladder(state, headers, &token, body).await;
     }
     if file == "whep" {
         return take_whep(state, &token, &admitted, body).await;
@@ -346,7 +347,7 @@ fn too_many() -> Response {
 /// same), body at most 2 KiB, strict validation, then the answer. Only
 /// control-plane state is touched: the registry (one short lock) and the
 /// engine's epoch cell (a nanosecond read). No data-plane thread is reached.
-async fn take_ladder(state: &AppState, token: &str, body: Body) -> Response {
+async fn take_ladder(state: &AppState, headers: &HeaderMap, token: &str, body: Body) -> Response {
     // `t1`: when the request reached the engine (before the body is read).
     let t1 = unix_micros();
     let Some(admitted) = crate::cast_streams::reauth::admit(state, token) else {
@@ -384,6 +385,7 @@ async fn take_ladder(state: &AppState, token: &str, body: Body) -> Response {
             &again,
             request.probe.as_ref(),
             failed.as_deref(),
+            headers,
         ))
     } else {
         None
@@ -448,6 +450,9 @@ fn served_now(state: &AppState, config_id: &str) -> Vec<&'static str> {
     if labelled && state.moq.available() {
         served.insert(0, "moq");
     }
+    if labelled && state.cast_srt.available(config_id) {
+        served.insert(0, "srt");
+    }
     served
 }
 
@@ -461,6 +466,7 @@ fn attach_best(
     admitted: &crate::cast_streams::Admitted,
     probe: Option<&crate::cast_streams::ladder::ReceiverProbe>,
     failed: Option<&str>,
+    headers: &HeaderMap,
 ) -> Offered {
     // A call reporting `failed` answers with the next rung: the failed one
     // is left out of this answer (the device's own memory keeps it out of
@@ -477,6 +483,15 @@ fn attach_best(
                 attach: serde_json::json!({ "rung": "hls" }),
                 then: rest,
             };
+        }
+        if candidate == "srt" {
+            if let Some(attach) = attach_srt(state, token, admitted, headers) {
+                return Offered {
+                    rung: "srt",
+                    attach,
+                    then: rest,
+                };
+            }
         }
         if candidate == "moq" {
             if let Some(attach) = attach_moq(state, token, admitted) {
@@ -502,6 +517,105 @@ fn attach_best(
             rest.remove(0)
         };
     }
+}
+
+/// The public host the Android app dials when `[cast.srt] host` is unset: the request's `Host` without its port (an IPv6 literal without brackets).
+/// `None` when neither is a plain DNS name or IP literal.
+fn srt_host(headers: &HeaderMap) -> Option<String> {
+    let raw = {
+        let host = headers.get(header::HOST)?.to_str().ok()?;
+        let host = match host.strip_prefix('[') {
+            Some(rest) => rest.split_once(']')?.0,
+            None => host.rsplit_once(':').map_or(host, |(h, port)| {
+                if port.bytes().all(|b| b.is_ascii_digit()) {
+                    h
+                } else {
+                    host
+                }
+            }),
+        };
+        host.to_owned()
+    };
+    let ok = !raw.is_empty()
+        && raw.len() <= 253
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+    ok.then_some(raw)
+}
+
+/// Issue the `SRT` rung (ADR-0114 slice 6, decision 5.7): a fresh attachment
+/// cleared for the identities current now, a one-time selector, and a
+/// registrar the listener runs ONCE after libsrt authenticated the connection
+/// (the key exchange succeeded with the passphrase only this token can
+/// derive): it re-runs the shared check, requires the token still armed at
+/// the same generation and the same labels, and registers the attachment
+/// (make-before-break; an older SRT attachment of the token is fenced only
+/// then). Nothing is registered at issue time.
+fn attach_srt(
+    state: &AppState,
+    token: &str,
+    admitted: &crate::cast_streams::Admitted,
+    headers: &HeaderMap,
+) -> Option<serde_json::Value> {
+    let (labels, clearance) =
+        crate::cast_streams::reauth::clearance_now(state, &admitted.config_id)?;
+    let attachment = std::sync::Arc::new(crate::cast_streams::identity::CastAttachment::new(
+        &admitted.stream_id,
+        &admitted.config_id,
+        "srt",
+        labels,
+        clearance,
+    ));
+    let registrar: crate::cast_srt::Registrar = {
+        let (state, token, generation) = (state.clone(), token.to_owned(), admitted.generation);
+        std::sync::Arc::new(move |attachment| {
+            let same_generation =
+                crate::cast_streams::reauth::admit(&state, &token).is_some_and(|again| {
+                    again.generation == generation
+                        && again.stream_id == attachment.stream_id
+                        && again.config_id == attachment.config_id
+                });
+            let same_labels =
+                crate::cast_streams::reauth::clearance_now(&state, &attachment.config_id)
+                    .is_some_and(|(_, now)| now == *attachment.clearance());
+            if !(same_generation && same_labels) {
+                return false;
+            }
+            if !state.cast_streams.attach(attachment, generation) {
+                return false;
+            }
+            // The attachment is registered: from here every revoke fences it.
+            // Re-check once more so a change in between is not served.
+            let still = crate::cast_streams::reauth::admit(&state, &token)
+                .is_some_and(|again| again.generation == generation)
+                && crate::cast_streams::reauth::clearance_now(&state, &attachment.config_id)
+                    .is_some_and(|(_, now)| now == *attachment.clearance());
+            if !still {
+                attachment.fence();
+            }
+            still
+        })
+    };
+    let offer = state
+        .cast_srt
+        .issue(&admitted.config_id, token, attachment.clone(), registrar);
+    let Some(offer) = offer else {
+        attachment.fence();
+        return None;
+    };
+    let Some(host) = offer.host.or_else(|| srt_host(headers)) else {
+        attachment.fence();
+        return None;
+    };
+    Some(serde_json::json!({
+        "rung": "srt",
+        "host": host,
+        "port": offer.port,
+        "latency_ms": offer.latency_ms,
+        "sid": offer.sid,
+        "expires_in_ms": offer.expires_in_ms,
+    }))
 }
 
 /// Admit a `MoQ` cast lease for `admitted` (ADR-0114 slice 4): the attachment

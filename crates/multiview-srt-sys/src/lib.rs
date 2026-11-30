@@ -45,8 +45,11 @@
 //! not cover the 1.5.7 heap overflow (Debian trixie 1.5.4-1+deb13u1 does not).
 //!
 //! All FFI is in this crate (`unsafe_code = deny` with `// SAFETY:` notes); the
-//! consumers stay `forbid(unsafe_code)`. No callback is registered with libsrt,
-//! so no Rust code ever runs on a libsrt thread.
+//! consumers stay `forbid(unsafe_code)`. The only callback ever registered with
+//! libsrt is the listen (admission) hook of [`SrtListener::bind_gated`], used by
+//! the cast SRT listener (ADR-0114 decision 5.7); it runs a bounded, non-blocking
+//! [`ListenGate`] on a libsrt worker thread inside `catch_unwind`. Every other
+//! listener registers nothing.
 
 // reason: this leaf IS the raw libsrt FFI boundary; every block carries a SAFETY note.
 #![allow(unsafe_code)]
@@ -70,6 +73,19 @@ const EPOLL_IN: c_int = 0x1;
 const EPOLL_ERR: c_int = 0x8;
 /// `SRT_SOCKOPT` values from libsrt 1.5.4 `srt.h` (stable ABI since 1.3/1.4).
 const SRTO_SNDSYN: c_int = 1;
+const SRTO_SNDBUF: c_int = 5;
+const SRTO_CONNTIMEO: c_int = 36;
+const SRTO_KMSTATE: c_int = 28;
+const SRTO_RCVKMSTATE: c_int = 41;
+const SRTO_STREAMID: c_int = 46;
+const SRTO_ENFORCEDENCRYPTION: c_int = 53;
+const SRTO_PEERIDLETIMEO: c_int = 55;
+/// `SRT_KM_S_SECURED`: the stream is encrypted and the keys are exchanged.
+const SRT_KM_S_SECURED: c_int = 2;
+/// The one application reject code every listen-callback refusal uses
+/// (`SRT_REJC_PREDEFINED + 403`, "forbidden"): a refusal never says which
+/// check failed (ADR-0114 decision 5.7).
+const REJECT_CODE: c_int = 1403;
 const SRTO_RCVSYN: c_int = 2;
 const SRTO_SNDTIMEO: c_int = 13;
 const SRTO_RCVTIMEO: c_int = 14;
@@ -242,6 +258,12 @@ type FnEpollCreate = unsafe extern "C" fn() -> c_int;
 type FnEpollAdd = unsafe extern "C" fn(c_int, SrtSock, *const c_int) -> c_int;
 type FnEpollUwait = unsafe extern "C" fn(c_int, *mut EpollEvent, c_int, i64) -> c_int;
 type FnEpollRelease = unsafe extern "C" fn(c_int) -> c_int;
+type FnConnect = unsafe extern "C" fn(SrtSock, *const sa::Sockaddr, c_int) -> c_int;
+type FnGetFlag = unsafe extern "C" fn(SrtSock, c_int, *mut c_void, *mut c_int) -> c_int;
+type FnSetReject = unsafe extern "C" fn(SrtSock, c_int) -> c_int;
+type FnListenCb =
+    unsafe extern "C" fn(*mut c_void, SrtSock, c_int, *const sa::Sockaddr, *const c_char) -> c_int;
+type FnSetListenCb = unsafe extern "C" fn(SrtSock, Option<FnListenCb>, *mut c_void) -> c_int;
 
 /// The resolved libsrt function table. Holds the `Library` so every function
 /// pointer stays valid for the table's lifetime.
@@ -263,6 +285,10 @@ pub struct SrtLib {
     epoll_add_usock: FnEpollAdd,
     epoll_uwait: FnEpollUwait,
     epoll_release: FnEpollRelease,
+    connect: FnConnect,
+    getsockflag: FnGetFlag,
+    setrejectreason: FnSetReject,
+    listen_callback: FnSetListenCb,
 }
 
 impl std::fmt::Debug for SrtLib {
@@ -365,6 +391,10 @@ impl SrtLib {
             epoll_add_usock: sym!(b"srt_epoll_add_usock\0", FnEpollAdd),
             epoll_uwait: sym!(b"srt_epoll_uwait\0", FnEpollUwait),
             epoll_release: sym!(b"srt_epoll_release\0", FnEpollRelease),
+            connect: sym!(b"srt_connect\0", FnConnect),
+            getsockflag: sym!(b"srt_getsockflag\0", FnGetFlag),
+            setrejectreason: sym!(b"srt_setrejectreason\0", FnSetReject),
+            listen_callback: sym!(b"srt_listen_callback\0", FnSetListenCb),
             _lib: lib,
         };
         // SAFETY: library-wide init, balanced by `srt_cleanup` in `Drop`.
@@ -413,6 +443,22 @@ impl SrtLib {
         Ok(())
     }
 
+    fn set_passphrase(&self, sock: SrtSock, passphrase: &str) -> Result<()> {
+        if passphrase.as_bytes().contains(&0) {
+            return Err(SrtError::Invalid("passphrase contains NUL"));
+        }
+        let len = c_int::try_from(passphrase.len())
+            .map_err(|_| SrtError::Invalid("passphrase length"))?;
+        // SAFETY: libsrt copies `len` bytes from the buffer, which outlives
+        // the call.
+        let r =
+            unsafe { (self.setsockflag)(sock, SRTO_PASSPHRASE, passphrase.as_ptr().cast(), len) };
+        if r == SRT_ERROR {
+            return Err(self.call_error("SRTO_PASSPHRASE"));
+        }
+        Ok(())
+    }
+
     fn set_i64(&self, sock: SrtSock, opt: c_int, value: i64, call: &'static str) -> Result<()> {
         let size = c_int::try_from(std::mem::size_of::<i64>()).unwrap_or(8);
         // SAFETY: as `set_int`, for the 64-bit options (`SRTO_MAXBW`).
@@ -438,6 +484,13 @@ pub struct ListenerOptions {
     pub maxbw: Option<i64>,
     /// `true` for a sender (output), `false` for a receiver (input).
     pub sender: bool,
+    /// `SRTO_SNDBUF` in bytes (libsrt's default is about 12 MiB).
+    pub sndbuf_bytes: Option<u32>,
+    /// `SRTO_PEERIDLETIMEO` in milliseconds.
+    pub peer_idle_ms: Option<u32>,
+    /// Set `SRTO_ENFORCEDENCRYPTION` explicitly on (a connection whose key
+    /// state is not secured on both sides is rejected).
+    pub enforce_encryption: bool,
 }
 
 impl ListenerOptions {
@@ -467,6 +520,16 @@ impl ListenerOptions {
     #[must_use]
     pub fn with_encryption(mut self, key_len: u32, passphrase: String) -> Self {
         self.encryption = Some((key_len, passphrase));
+        self
+    }
+
+    /// Bound the send buffer (bytes), the peer-idle timeout (ms) and enforce
+    /// encryption explicitly: the cast listener's hardening set.
+    #[must_use]
+    pub fn with_bounds(mut self, sndbuf_bytes: u32, peer_idle_ms: u32) -> Self {
+        self.sndbuf_bytes = Some(sndbuf_bytes);
+        self.peer_idle_ms = Some(peer_idle_ms);
+        self.enforce_encryption = true;
         self
     }
 
@@ -596,6 +659,88 @@ pub fn parse_listener_url(url: &str, sender: bool) -> Result<ListenerSpec> {
     Ok(ListenerSpec { addr, options })
 }
 
+/// The admission decision of a gated listener ([`SrtListener::bind_gated`]).
+pub trait ListenGate: Send + Sync + 'static {
+    /// Decide on one caller's handshake. It runs on a libsrt worker thread:
+    /// it must be quick, bounded and must not block. `Some(passphrase)`
+    /// admits (libsrt then does the key exchange with that passphrase and
+    /// rejects a caller whose passphrase differs); `None` refuses.
+    fn admit(&self, peer: Option<SocketAddr>, stream_id: &str) -> Option<String>;
+}
+
+struct GateState {
+    lib: Arc<SrtLib>,
+    gate: Arc<dyn ListenGate>,
+    key_len: c_int,
+}
+
+/// Longest stream id read from a handshake.
+const MAX_STREAM_ID: usize = 512;
+
+/// Decode the peer `sockaddr` libsrt hands the listen callback (family first,
+/// then only the bytes that family defines).
+fn decode_peer(ptr: *const sa::Sockaddr) -> Option<SocketAddr> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: libsrt passes a valid `sockaddr` of the family it carries; a
+    // `sockaddr_storage` is zeroed first and only the bytes of that family's
+    // struct are copied into it.
+    unsafe {
+        let mut storage: sa::SockaddrStorage = std::mem::zeroed();
+        let family = c_int::from(std::ptr::read_unaligned(ptr.cast::<sa::Family>()));
+        let len = match family {
+            sa::AF_INET6 => std::mem::size_of::<sa::SockaddrIn6>(),
+            sa::AF_INET => std::mem::size_of::<sa::SockaddrIn>(),
+            _ => return None,
+        };
+        std::ptr::copy_nonoverlapping(
+            ptr.cast::<u8>(),
+            std::ptr::from_mut(&mut storage).cast::<u8>(),
+            len,
+        );
+        decode_sockaddr(&storage)
+    }
+}
+
+/// libsrt's `srt_listen_callback_fn`. Never unwinds; refuses on any panic.
+unsafe extern "C" fn listen_trampoline(
+    opaque: *mut c_void,
+    ns: SrtSock,
+    _hs_version: c_int,
+    peer: *const sa::Sockaddr,
+    stream_id: *const c_char,
+) -> c_int {
+    // SAFETY: `opaque` is the leaked `GateState` installed by `bind_gated`,
+    // valid and immutable for the life of the process.
+    let state = unsafe { &*opaque.cast::<GateState>() };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let sid = if stream_id.is_null() {
+            String::new()
+        } else {
+            // SAFETY: libsrt passes a NUL-terminated stream id.
+            let raw = unsafe { CStr::from_ptr(stream_id) }.to_bytes();
+            String::from_utf8_lossy(raw.get(..raw.len().min(MAX_STREAM_ID)).unwrap_or(raw))
+                .into_owned()
+        };
+        state.gate.admit(decode_peer(peer), &sid)
+    }));
+    let passphrase = outcome.ok().flatten();
+    if let Some(passphrase) = passphrase {
+        let ok = state
+            .lib
+            .set_int(ns, SRTO_PBKEYLEN, state.key_len, "SRTO_PBKEYLEN")
+            .is_ok()
+            && state.lib.set_passphrase(ns, &passphrase).is_ok();
+        if ok {
+            return 0;
+        }
+    }
+    // SAFETY: plain call on the connection libsrt is deciding about.
+    unsafe { (state.lib.setrejectreason)(ns, REJECT_CODE) };
+    -1
+}
+
 /// A bound, listening SRT socket. Closed on drop.
 #[derive(Debug)]
 pub struct SrtListener {
@@ -603,6 +748,9 @@ pub struct SrtListener {
     sock: SrtSock,
     eid: c_int,
     local: SocketAddr,
+    /// The admission hook's state, when one is installed. Deliberately never
+    /// freed (see [`SrtListener::bind_gated`]).
+    _gate: Option<*const GateState>,
 }
 
 // SAFETY: libsrt socket ids and epoll ids are plain integers usable from any
@@ -668,6 +816,40 @@ impl SrtListener {
     /// option, bind or listen fails (e.g. the port is in use);
     /// [`SrtError::Invalid`] for a bad passphrase/key length.
     pub fn bind(addr: SocketAddr, options: &ListenerOptions, backlog: u16) -> Result<Self> {
+        Self::bind_inner(addr, options, backlog, None)
+    }
+
+    /// [`bind`](Self::bind) with an admission hook: libsrt's listen callback
+    /// runs `gate` for every caller that has returned the listener's cookie,
+    /// BEFORE the connection is accepted. The gate sees the caller's address
+    /// and stream id; it returns the passphrase of that one connection or
+    /// refuses. Every refusal carries one reject code, so the caller cannot
+    /// tell which check refused it. A panic in the gate is caught and refuses
+    /// (a Rust panic never unwinds into libsrt).
+    ///
+    /// The gate's state is leaked (one small allocation per bind): libsrt
+    /// offers no point after which its worker threads can no longer call the
+    /// hook, and a dangling hook would be a use-after-free in the receive
+    /// path. Listeners bind once per run (plus back-off retries).
+    ///
+    /// # Errors
+    /// As [`bind`](Self::bind).
+    pub fn bind_gated(
+        addr: SocketAddr,
+        options: &ListenerOptions,
+        backlog: u16,
+        key_len: u32,
+        gate: Arc<dyn ListenGate>,
+    ) -> Result<Self> {
+        Self::bind_inner(addr, options, backlog, Some((key_len, gate)))
+    }
+
+    fn bind_inner(
+        addr: SocketAddr,
+        options: &ListenerOptions,
+        backlog: u16,
+        gated: Option<(u32, Arc<dyn ListenGate>)>,
+    ) -> Result<Self> {
         let lib = SrtLib::shared()?;
         check_listener_floor(lib.version())?;
         // SAFETY: plain socket creation; the id is closed on every error path
@@ -694,6 +876,17 @@ impl SrtListener {
         if let Some(ms) = options.latency_ms {
             let ms = c_int::try_from(ms).map_err(|_| SrtError::Invalid("latency"))?;
             lib.set_int(sock, SRTO_LATENCY, ms, "SRTO_LATENCY")?;
+        }
+        if let Some(bytes) = options.sndbuf_bytes {
+            let bytes = c_int::try_from(bytes).map_err(|_| SrtError::Invalid("sndbuf"))?;
+            lib.set_int(sock, SRTO_SNDBUF, bytes, "SRTO_SNDBUF")?;
+        }
+        if let Some(ms) = options.peer_idle_ms {
+            let ms = c_int::try_from(ms).map_err(|_| SrtError::Invalid("peer idle"))?;
+            lib.set_int(sock, SRTO_PEERIDLETIMEO, ms, "SRTO_PEERIDLETIMEO")?;
+        }
+        if options.enforce_encryption {
+            lib.set_int(sock, SRTO_ENFORCEDENCRYPTION, 1, "SRTO_ENFORCEDENCRYPTION")?;
         }
         if let Some(pct) = options.oheadbw_pct {
             let pct = c_int::try_from(pct).map_err(|_| SrtError::Invalid("oheadbw"))?;
@@ -725,6 +918,25 @@ impl SrtListener {
         if unsafe { (lib.bind)(sock, std::ptr::from_ref(&sa).cast(), sa_len) } == SRT_ERROR {
             return Err(lib.call_error("srt_bind"));
         }
+        let gate_ptr = match gated {
+            Some((key_len, gate)) => {
+                let state = Box::into_raw(Box::new(GateState {
+                    lib: Arc::clone(&lib),
+                    gate,
+                    key_len: c_int::try_from(key_len).unwrap_or(32),
+                }));
+                // SAFETY: `state` is a valid leaked allocation that is never
+                // freed, so it outlives every callback; the function pointer
+                // has the `srt_listen_callback_fn` signature.
+                let r =
+                    unsafe { (lib.listen_callback)(sock, Some(listen_trampoline), state.cast()) };
+                if r == SRT_ERROR {
+                    return Err(lib.call_error("srt_listen_callback"));
+                }
+                Some(state.cast_const())
+            }
+            None => None,
+        };
         // SAFETY: plain call on our bound socket.
         if unsafe { (lib.listen)(sock, c_int::from(backlog.max(1))) } == SRT_ERROR {
             return Err(lib.call_error("srt_listen"));
@@ -748,6 +960,7 @@ impl SrtListener {
             sock,
             eid,
             local: addr,
+            _gate: gate_ptr,
         })
     }
 
@@ -898,6 +1111,109 @@ impl SrtSocket {
             }
         }
         Ok(())
+    }
+
+    /// The stream id the caller sent in its handshake (at most 512 bytes).
+    ///
+    /// # Errors
+    /// [`SrtError::Call`] when libsrt cannot read it.
+    pub fn stream_id(&self) -> Result<String> {
+        let mut buf = [0u8; MAX_STREAM_ID + 1];
+        let mut len = c_int::try_from(buf.len()).unwrap_or(513);
+        // SAFETY: `buf` has `len` writable bytes; libsrt writes at most that
+        // many and the actual length back.
+        let r = unsafe {
+            (self.lib.getsockflag)(
+                self.sock,
+                SRTO_STREAMID,
+                buf.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        if r == SRT_ERROR {
+            return Err(self.lib.call_error("SRTO_STREAMID"));
+        }
+        let used = usize::try_from(len).unwrap_or(0).min(buf.len());
+        let text = buf.get(..used).unwrap_or(&[]);
+        Ok(String::from_utf8_lossy(text).into_owned())
+    }
+
+    /// Whether the key exchange completed on both sides (`SRT_KM_S_SECURED`
+    /// for the sending and the receiving state). A connection that is not
+    /// secured must never be attached.
+    #[must_use]
+    pub fn key_secured(&self) -> bool {
+        let get = |opt: c_int| -> Option<c_int> {
+            let mut value: c_int = -1;
+            let mut len = c_int::try_from(std::mem::size_of::<c_int>()).unwrap_or(4);
+            // SAFETY: `value` is a writable `int` of `len` bytes.
+            let r = unsafe {
+                (self.lib.getsockflag)(
+                    self.sock,
+                    opt,
+                    std::ptr::from_mut(&mut value).cast(),
+                    &raw mut len,
+                )
+            };
+            (r != SRT_ERROR).then_some(value)
+        };
+        get(SRTO_KMSTATE) == Some(SRT_KM_S_SECURED)
+            && get(SRTO_RCVKMSTATE) == Some(SRT_KM_S_SECURED)
+    }
+
+    /// Connect as a **caller** (the client side of this crate: used by
+    /// tests and tools; the Android app uses its own binding). Live mode,
+    /// AES `key_len` bytes with `passphrase`, enforced encryption, `stream_id`
+    /// in the handshake. Blocks at most `timeout`.
+    ///
+    /// # Errors
+    /// [`SrtError::Unavailable`] without libsrt; [`SrtError::Call`] when the
+    /// handshake is refused or times out.
+    pub fn connect(
+        addr: SocketAddr,
+        stream_id: &str,
+        passphrase: &str,
+        key_len: u32,
+        latency_ms: u32,
+        timeout: std::time::Duration,
+    ) -> Result<Self> {
+        let lib = SrtLib::shared()?;
+        // SAFETY: plain socket creation; closed by the guard on error paths.
+        let sock = unsafe { (lib.create_socket)() };
+        if sock == SRT_ERROR {
+            return Err(lib.call_error("srt_create_socket"));
+        }
+        let mut guard = SockGuard {
+            lib: Arc::clone(&lib),
+            sock,
+            armed: true,
+        };
+        lib.set_int(sock, SRTO_TRANSTYPE, SRTT_LIVE, "SRTO_TRANSTYPE")?;
+        lib.set_int(sock, SRTO_IPV6ONLY, 0, "SRTO_IPV6ONLY")?;
+        let latency = c_int::try_from(latency_ms).map_err(|_| SrtError::Invalid("latency"))?;
+        lib.set_int(sock, SRTO_LATENCY, latency, "SRTO_LATENCY")?;
+        let conn_ms = c_int::try_from(timeout.as_millis()).unwrap_or(c_int::MAX);
+        lib.set_int(sock, SRTO_CONNTIMEO, conn_ms, "SRTO_CONNTIMEO")?;
+        lib.set_int(sock, SRTO_ENFORCEDENCRYPTION, 1, "SRTO_ENFORCEDENCRYPTION")?;
+        let sid_len =
+            c_int::try_from(stream_id.len()).map_err(|_| SrtError::Invalid("stream id"))?;
+        // SAFETY: libsrt copies `sid_len` bytes from the buffer for the call.
+        if unsafe { (lib.setsockflag)(sock, SRTO_STREAMID, stream_id.as_ptr().cast(), sid_len) }
+            == SRT_ERROR
+        {
+            return Err(lib.call_error("SRTO_STREAMID"));
+        }
+        let key_len = c_int::try_from(key_len).map_err(|_| SrtError::Invalid("pbkeylen"))?;
+        lib.set_int(sock, SRTO_PBKEYLEN, key_len, "SRTO_PBKEYLEN")?;
+        lib.set_passphrase(sock, passphrase)?;
+        let sa = sockaddr_v6(addr);
+        let sa_len = c_int::try_from(std::mem::size_of::<sa::SockaddrIn6>()).unwrap_or(28);
+        // SAFETY: `sa` is a fully initialised `sockaddr_in6` of `sa_len` bytes.
+        if unsafe { (lib.connect)(sock, std::ptr::from_ref(&sa).cast(), sa_len) } == SRT_ERROR {
+            return Err(lib.call_error("srt_connect"));
+        }
+        guard.armed = false;
+        Self::configure(lib, sock)
     }
 
     /// Receive one live-mode message into `buf` (at least [`LIVE_PAYLOAD`]

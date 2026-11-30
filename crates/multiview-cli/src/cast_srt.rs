@@ -1,0 +1,843 @@
+//! The engine half of the cast `SRT` rung (ADR-0114 slice 6, decisions 4, 5.7
+//! and 6): the dedicated cast SRT listener, one registry subscription per cast
+//! output that has an SRT attachment, and one bounded queue plus one writer
+//! thread per attachment.
+//!
+//! ```text
+//!   Android app --SRT(AES-256, stream id = one-time selector)--> [::]:port
+//!        libsrt listen callback  -> Budgets -> Selectors (bounded table, no writes)
+//!        accept thread           -> key state secured? -> redeem selector once
+//!                                -> Registrar (token live + armed + same labels)
+//!        feed worker (per output)-> identity gate per attachment, per window
+//!                                -> Session::push (try-only, caps) -> writer thread
+//!                                                                   -> MPEG-TS over SRT
+//! ```
+//!
+//! Invariants #1 and #10 (design note: `docs/architecture/cast-srt-rung.md`):
+//! nothing here runs on the output clock or the bake consumer. The feed worker
+//! is woken by the registry's bounded hand-off and never waits for a viewer.
+//! Every per-attachment queue is bounded by packet count, bytes AND age; when
+//! any ceiling is reached everything queued is discarded and the session is
+//! re-gated to the next keyframe (nothing grows, nothing blocks). A libsrt
+//! send that cannot complete ends at the 5 s write deadline and closes the
+//! attachment. The listen callback reads a bounded table and writes nothing.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use multiview_config::cast::CastSrtConfig;
+use multiview_control::cast_srt::{
+    Budgets, CastSrt, Registrar, Selectors, SrtOffer, KEY_LEN, MAX_SRT_CONNECTIONS, SELECTOR_TTL,
+};
+use multiview_control::cast_streams::identity::{CastAttachment, Component, GateRefusal};
+use multiview_core::time::Rational;
+use multiview_ffmpeg::{EncodedPacket, Muxer, StreamCodecParameters, StreamKind};
+use multiview_srt_sys::{ListenGate, ListenerOptions, SrtListener, SrtSocket, LIVE_PAYLOAD};
+
+use crate::output_window_registry::{EffectiveBinding, Subscription, WindowSubscriptionSlot};
+
+/// Packets one attachment's queue holds (decision 6, "SRT attachment queue").
+pub const QUEUE_PACKETS: usize = 512;
+/// Bytes one attachment's queue holds: 8 MiB.
+pub const QUEUE_BYTES: usize = 8 * 1024 * 1024;
+/// The oldest queued packet may be this old: 2 s.
+pub const QUEUE_AGE: Duration = Duration::from_secs(2);
+/// `SRTO_SNDBUF`: 2 MiB (libsrt's default is about 12 MiB).
+pub const SEND_BUFFER_BYTES: u32 = 2 * 1024 * 1024;
+/// A send that cannot complete within this closes the attachment.
+const WRITE_DEADLINE: Duration = Duration::from_secs(5);
+/// `SRTO_PEERIDLETIMEO`: 5 s of silence from the app ends the connection.
+const PEER_IDLE_MS: u32 = 5_000;
+/// Handshakes libsrt may queue between accepts (decision 5.7 table).
+const LISTEN_BACKLOG: u16 = 16;
+/// How long the feed worker parks between empty polls.
+const FEED_PARK: Duration = Duration::from_millis(5);
+/// A feed with no live attachment lingers this long before it retires.
+const FEED_LINGER: Duration = Duration::from_secs(2);
+
+/// One attachment's bounded hand-off to its writer thread.
+struct Queue {
+    packets: VecDeque<(Instant, EncodedPacket)>,
+    bytes: usize,
+    /// `false` until a video keyframe arrives (startup and after an overflow).
+    open: bool,
+    closed: bool,
+}
+
+/// One attached app: its queue, its writer's wake-up and its counters.
+pub(crate) struct Session {
+    attachment: Arc<CastAttachment>,
+    queue: Mutex<Queue>,
+    wake: Condvar,
+    stop: Arc<AtomicBool>,
+    /// Queue overflows (everything discarded, re-gated to a keyframe).
+    pub(crate) overflows: AtomicU64,
+    /// Packets discarded for any reason (gate closed, overflow).
+    pub(crate) dropped: AtomicU64,
+    /// Packets the writer sent.
+    pub(crate) written: AtomicU64,
+}
+
+impl Session {
+    fn new(attachment: Arc<CastAttachment>) -> Arc<Self> {
+        Arc::new(Self {
+            attachment,
+            queue: Mutex::new(Queue {
+                packets: VecDeque::new(),
+                bytes: 0,
+                open: false,
+                closed: false,
+            }),
+            wake: Condvar::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+            overflows: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// End the session: the writer wakes, aborts any blocked send and exits.
+    fn close(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.lock().closed = true;
+        self.wake.notify_all();
+    }
+
+    fn is_dead(&self) -> bool {
+        self.attachment.is_fenced() || self.lock().closed
+    }
+
+    /// Offer one packet. NEVER blocks and never grows past the ceilings:
+    /// packets, bytes and age. A closed gate admits only a video keyframe;
+    /// reaching a ceiling discards everything queued and closes the gate
+    /// (resume at the next keyframe: dropping from the middle of a GOP would
+    /// hand the muxer frames whose reference is gone).
+    pub(crate) fn push(&self, packet: &EncodedPacket, now: Instant) {
+        let key = matches!(packet.kind(), StreamKind::Video) && packet.is_keyframe();
+        let mut q = self.lock();
+        if q.closed {
+            return;
+        }
+        let size = packet.len();
+        let stale = q
+            .packets
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > QUEUE_AGE);
+        if q.open
+            && (q.packets.len() >= QUEUE_PACKETS
+                || q.bytes.saturating_add(size) > QUEUE_BYTES
+                || stale)
+        {
+            let n = u64::try_from(q.packets.len()).unwrap_or(u64::MAX);
+            self.dropped.fetch_add(n, Ordering::Relaxed);
+            self.overflows.fetch_add(1, Ordering::Relaxed);
+            q.packets.clear();
+            q.bytes = 0;
+            q.open = false;
+        }
+        if !q.open {
+            if !key {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            q.open = true;
+        }
+        q.bytes = q.bytes.saturating_add(size);
+        q.packets.push_back((now, packet.clone()));
+        drop(q);
+        self.wake.notify_one();
+    }
+
+    /// The writer's blocking pop (bounded wait so it sees `stop`).
+    fn pop(&self) -> Option<EncodedPacket> {
+        let mut q = self.lock();
+        loop {
+            if q.closed {
+                return None;
+            }
+            if let Some((_, packet)) = q.packets.pop_front() {
+                q.bytes = q.bytes.saturating_sub(packet.len());
+                return Some(packet);
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(q, Duration::from_millis(100))
+                .unwrap_or_else(PoisonError::into_inner);
+            q = guard;
+        }
+    }
+
+    /// Queue depth now (tests).
+    #[cfg(test)]
+    pub(crate) fn depth(&self) -> (usize, usize) {
+        let q = self.lock();
+        (q.packets.len(), q.bytes)
+    }
+}
+
+/// What every muxer of a feed needs (cloned per session).
+#[derive(Clone)]
+struct StreamSpec {
+    video: (StreamCodecParameters, Rational),
+    audio: Option<(StreamCodecParameters, Rational)>,
+}
+
+/// The stream layout of `binding` for an MPEG-TS mux, or `None` when the
+/// rung cannot carry it (decision 3: left out, never an error): H.264 or HEVC
+/// in Annex-B framing, optional AAC with its `AudioSpecificConfig`.
+fn spec_of(binding: &EffectiveBinding) -> Option<StreamSpec> {
+    use multiview_ffmpeg::NalFraming;
+    if binding.video.framing != NalFraming::AnnexB {
+        return None;
+    }
+    let codec = match binding.video.codec_id.as_str() {
+        "H264" => "h264",
+        "HEVC" => "hevc",
+        _ => return None,
+    };
+    let video = StreamCodecParameters::for_video(
+        codec,
+        binding.video.coded_width,
+        binding.video.coded_height,
+        &[],
+    )
+    .ok()?;
+    let audio = match binding.audio_for(StreamKind::Audio) {
+        Some(a) => {
+            let asc = a.config.as_deref()?;
+            Some((
+                StreamCodecParameters::for_aac(a.sample_rate, a.channels, asc).ok()?,
+                a.time_base,
+            ))
+        }
+        None => None,
+    };
+    Some(StreamSpec {
+        video: (video, binding.video.time_base),
+        audio,
+    })
+}
+
+/// A feed's sessions and whether the feed is closed (one lock decides both,
+/// as the WebRTC feed does).
+#[derive(Default)]
+struct Sessions {
+    list: Vec<Arc<Session>>,
+    closed: bool,
+}
+
+struct Feed {
+    sessions: Arc<Mutex<Sessions>>,
+    done: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Counters the status and the tests read.
+#[derive(Debug, Default)]
+pub struct CastSrtStats {
+    /// Handshakes the listen callback refused (budget, selector or panic).
+    pub refused: AtomicU64,
+    /// Connections admitted by the callback.
+    pub admitted: AtomicU64,
+    /// Attachments registered with their token.
+    pub attached: AtomicU64,
+    /// Authenticated connections refused after the key exchange.
+    pub attach_refused: AtomicU64,
+    /// Windows pushed to a feed.
+    pub windows: AtomicU64,
+}
+
+/// The listen callback (decision 5.7, "The listen callback, in this order"):
+/// budgets first (over budget: refuse, nothing else touched), then a lookup of
+/// the selector in the bounded table (no derivation for an unknown one), then
+/// the passphrase for libsrt. It never writes to an entry, a token or an
+/// attachment; a refusal says nothing about which step refused.
+struct Gate {
+    selectors: Arc<Selectors>,
+    budgets: Arc<Budgets>,
+    stats: Arc<CastSrtStats>,
+}
+
+impl ListenGate for Gate {
+    fn admit(&self, peer: Option<SocketAddr>, stream_id: &str) -> Option<String> {
+        let passphrase = if self.budgets.allow(peer) {
+            multiview_control::cast_srt::selector_of(stream_id)
+                .and_then(|selector| self.selectors.passphrase_for(selector))
+        } else {
+            None
+        };
+        let counter = if passphrase.is_some() {
+            &self.stats.admitted
+        } else {
+            &self.stats.refused
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        passphrase
+    }
+}
+
+/// Why the listener is not running, if it is not.
+#[derive(Debug, Default)]
+struct ListenerState {
+    running: AtomicBool,
+    last_error: Mutex<Option<String>>,
+}
+
+/// The cli's [`CastSrt`].
+pub struct CliCastSrt {
+    settings: CastSrtConfig,
+    windows: Option<WindowSubscriptionSlot>,
+    selectors: Arc<Selectors>,
+    budgets: Arc<Budgets>,
+    live: Arc<AtomicUsize>,
+    feeds: Mutex<std::collections::HashMap<String, Feed>>,
+    stats: Arc<CastSrtStats>,
+    state: Arc<ListenerState>,
+    stop: Arc<AtomicBool>,
+}
+
+impl CliCastSrt {
+    /// Over the run's registry slot. `windows` resolves on use when `None`.
+    #[must_use]
+    pub fn new(settings: CastSrtConfig, windows: Option<WindowSubscriptionSlot>) -> Arc<Self> {
+        Arc::new(Self {
+            settings,
+            windows,
+            selectors: Arc::new(Selectors::new(SELECTOR_TTL)),
+            budgets: Arc::new(Budgets::new()),
+            live: Arc::new(AtomicUsize::new(0)),
+            feeds: Mutex::new(std::collections::HashMap::new()),
+            stats: Arc::new(CastSrtStats::default()),
+            state: Arc::new(ListenerState::default()),
+            stop: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// The counters.
+    #[must_use]
+    pub fn stats(&self) -> Arc<CastSrtStats> {
+        Arc::clone(&self.stats)
+    }
+
+    /// Whether the listener is bound now.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.state.running.load(Ordering::Acquire)
+    }
+
+    /// Why the listener is not running (`srt-libsrt-too-old: ...`, a bind
+    /// error), or `None`.
+    #[must_use]
+    pub fn last_error(&self) -> Option<String> {
+        self.state
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// `(overflows, dropped, written)` of every live session, and how many
+    /// there are (status, chaos tests).
+    #[must_use]
+    pub fn session_totals(&self) -> (u64, u64, u64, usize) {
+        let feeds = self.feeds();
+        let (mut overflows, mut dropped, mut written, mut count) = (0, 0, 0, 0);
+        for feed in feeds.values() {
+            let s = feed.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            for session in &s.list {
+                overflows += session.overflows.load(Ordering::Relaxed);
+                dropped += session.dropped.load(Ordering::Relaxed);
+                written += session.written.load(Ordering::Relaxed);
+                count += 1;
+            }
+        }
+        (overflows, dropped, written, count)
+    }
+
+    /// Ask the listener and every feed to end.
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    fn windows_slot(&self) -> Option<WindowSubscriptionSlot> {
+        self.windows
+            .clone()
+            .or_else(crate::cast_output::installed_cast_windows)
+    }
+
+    fn feeds(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Feed>> {
+        self.feeds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Start the supervisor thread: bind `[::]:port` (refused below libsrt
+    /// 1.5.7, decision 4: reported, never fatal to the run), accept until
+    /// shutdown, re-bind with back-off after a socket failure.
+    ///
+    /// # Errors
+    /// The thread could not be spawned.
+    pub fn start(self: &Arc<Self>) -> std::io::Result<()> {
+        let this = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("cast-srt-listener".to_owned())
+            .spawn(move || this.supervise())?;
+        Ok(())
+    }
+
+    fn set_error(&self, error: Option<String>) {
+        *self
+            .state
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = error;
+    }
+
+    fn supervise(self: Arc<Self>) {
+        let mut wait = Duration::from_secs(2);
+        while !self.stop.load(Ordering::Acquire) {
+            let addr = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, self.settings.port));
+            let options = ListenerOptions::sender()
+                .with_latency_ms(Some(self.settings.latency_ms))
+                .with_bounds(SEND_BUFFER_BYTES, PEER_IDLE_MS);
+            let gate = Gate {
+                selectors: Arc::clone(&self.selectors),
+                budgets: Arc::clone(&self.budgets),
+                stats: Arc::clone(&self.stats),
+            };
+            match SrtListener::bind_gated(addr, &options, LISTEN_BACKLOG, KEY_LEN, Arc::new(gate)) {
+                Ok(listener) => {
+                    wait = Duration::from_secs(2);
+                    self.set_error(None);
+                    self.state.running.store(true, Ordering::Release);
+                    tracing::info!(%addr, "cast srt listener ready");
+                    let failure = self.accept_loop(&listener);
+                    self.state.running.store(false, Ordering::Release);
+                    if let Some(error) = failure {
+                        tracing::warn!(%error, "cast srt listener failed");
+                        self.set_error(Some(error));
+                    }
+                }
+                Err(error) => {
+                    // `srt-libsrt-too-old: ...` is the stable code (decision 4).
+                    tracing::warn!(%error, "cast srt listener not started");
+                    self.set_error(Some(error.to_string()));
+                }
+            }
+            let until = Instant::now() + wait;
+            while Instant::now() < until && !self.stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            wait = (wait * 2).min(Duration::from_secs(60));
+        }
+    }
+
+    /// Accept until stop (`None`) or the socket fails (`Some`).
+    fn accept_loop(&self, listener: &SrtListener) -> Option<String> {
+        loop {
+            let stop = Arc::clone(&self.stop);
+            let accepted = listener.accept(&move || stop.load(Ordering::Acquire));
+            match accepted {
+                Ok((socket, _peer)) => self.admit_connection(socket),
+                Err(multiview_srt_sys::SrtError::Interrupted) => return None,
+                Err(e) => return Some(e.to_string()),
+            }
+        }
+    }
+
+    /// An authenticated connection: the key exchange succeeded (libsrt only
+    /// returns such a socket with enforced encryption), the stream id names a
+    /// pending selector, the token is still live at the same generation.
+    fn admit_connection(&self, socket: SrtSocket) {
+        let refuse = |why: &str| {
+            self.stats.attach_refused.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(why, "cast srt connection refused");
+        };
+        if self.live.load(Ordering::Acquire) >= MAX_SRT_CONNECTIONS {
+            return refuse("cap");
+        }
+        if !socket.key_secured() {
+            return refuse("key");
+        }
+        let Some(selector) = socket
+            .stream_id()
+            .ok()
+            .and_then(|sid| multiview_control::cast_srt::selector_of(&sid).map(str::to_owned))
+        else {
+            return refuse("stream id");
+        };
+        let Some(redeemed) = self.selectors.redeem(&selector) else {
+            return refuse("selector");
+        };
+        if !(redeemed.register)(&redeemed.attachment) {
+            redeemed.attachment.fence();
+            return refuse("registrar");
+        }
+        let Ok(spec_binding) = self.binding_of(&redeemed.config_id) else {
+            redeemed.attachment.fence();
+            return refuse("output");
+        };
+        let Some(spec) = spec_of(&spec_binding) else {
+            redeemed.attachment.fence();
+            return refuse("layout");
+        };
+        let session = Session::new(Arc::clone(&redeemed.attachment));
+        {
+            let weak = Arc::downgrade(&session);
+            redeemed.attachment.set_closer(Box::new(move || {
+                if let Some(session) = weak.upgrade() {
+                    session.close();
+                }
+            }));
+        }
+        if !self.join_feed(&redeemed.config_id, &session) {
+            redeemed.attachment.fence();
+            return refuse("feed");
+        }
+        self.live.fetch_add(1, Ordering::AcqRel);
+        self.stats.attached.fetch_add(1, Ordering::Relaxed);
+        let live = Arc::clone(&self.live);
+        let writer_session = Arc::clone(&session);
+        let spawned = std::thread::Builder::new()
+            .name("cast-srt-writer".to_owned())
+            .spawn(move || {
+                writer_main(&writer_session, socket, &spec);
+                writer_session.attachment.fence();
+                writer_session.close();
+                live.fetch_sub(1, Ordering::AcqRel);
+            });
+        if spawned.is_err() {
+            session.close();
+            session.attachment.fence();
+            self.live.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn binding_of(&self, config_id: &str) -> Result<EffectiveBinding, ()> {
+        let factory = self.windows_slot().and_then(|s| s.load()).ok_or(())?;
+        factory
+            .resolve(&multiview_control::WhepScope::Output(config_id.to_owned()))
+            .map_err(|_| ())
+    }
+
+    /// Add `session` to the live feed of `config_id`, starting it if needed.
+    fn join_feed(&self, config_id: &str, session: &Arc<Session>) -> bool {
+        for _ in 0..2 {
+            let mut feeds = self.feeds();
+            feeds.retain(|_, f| !f.done.load(Ordering::Acquire));
+            if let Some(feed) = feeds.get(config_id) {
+                let mut sessions = feed.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                if !sessions.closed {
+                    sessions.list.push(Arc::clone(session));
+                    return true;
+                }
+            }
+            feeds.remove(config_id);
+            match self.start_feed(config_id) {
+                Some(feed) => {
+                    feeds.insert(config_id.to_owned(), feed);
+                }
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn start_feed(&self, config_id: &str) -> Option<Feed> {
+        let factory = self.windows_slot().and_then(|s| s.load())?;
+        let scope = multiview_control::WhepScope::Output(config_id.to_owned());
+        let binding = factory.resolve(&scope).ok()?;
+        let subscription = factory.subscribe(&scope, binding.config_generation).ok()?;
+        let sessions = Arc::new(Mutex::new(Sessions::default()));
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = FeedWorker::new(
+            &binding,
+            subscription,
+            Arc::clone(&sessions),
+            Arc::clone(&self.stats),
+        );
+        let (thread_stop, thread_done) = (Arc::clone(&stop), Arc::clone(&done));
+        std::thread::Builder::new()
+            .name("cast-srt-feed".to_owned())
+            .spawn(move || {
+                worker.run(&thread_stop);
+                thread_done.store(true, Ordering::Release);
+            })
+            .ok()?;
+        Some(Feed {
+            sessions,
+            done,
+            stop,
+        })
+    }
+}
+
+impl CastSrt for CliCastSrt {
+    fn available(&self, config_id: &str) -> bool {
+        self.running()
+            && self.selectors.len() + self.live.load(Ordering::Acquire) < MAX_SRT_CONNECTIONS
+            && self
+                .binding_of(config_id)
+                .is_ok_and(|b| spec_of(&b).is_some())
+    }
+
+    fn issue(
+        &self,
+        config_id: &str,
+        token: &str,
+        attachment: Arc<CastAttachment>,
+        register: Registrar,
+    ) -> Option<SrtOffer> {
+        if !self.available(config_id) {
+            return None;
+        }
+        let selector = self.selectors.issue(
+            token,
+            &attachment.stream_id.clone(),
+            config_id,
+            register,
+            attachment,
+            self.live.load(Ordering::Acquire),
+        )?;
+        Some(SrtOffer {
+            host: self.settings.host.clone(),
+            port: self.settings.port,
+            latency_ms: self.settings.latency_ms,
+            sid: selector,
+            expires_in_ms: u64::try_from(SELECTOR_TTL.as_millis()).unwrap_or(30_000),
+        })
+    }
+}
+
+/// One session's writer: header, then packets until the queue closes or a
+/// write fails. Every send runs under the muxer's operation-wide deadline.
+fn writer_main(session: &Arc<Session>, socket: SrtSocket, spec: &StreamSpec) {
+    let stop = Arc::clone(&session.stop);
+    let writer: multiview_ffmpeg::PacketWriter = Box::new(
+        move |data: &[u8], budget: &multiview_ffmpeg::IoBudget<'_>| {
+            let deadline = budget
+                .deadline()
+                .unwrap_or_else(|| Instant::now() + WRITE_DEADLINE);
+            socket
+                .send(data, deadline, &|| budget.should_stop())
+                .is_ok()
+        },
+    );
+    let Ok(mut muxer) = Muxer::create_with_writer("mpegts", LIVE_PAYLOAD, stop, writer) else {
+        return;
+    };
+    let result = write_session(&mut muxer, session, spec);
+    if let Err(error) = result {
+        tracing::debug!(%error, "cast srt session ended");
+    }
+}
+
+fn write_session(
+    muxer: &mut Muxer,
+    session: &Session,
+    spec: &StreamSpec,
+) -> Result<(), multiview_ffmpeg::FfmpegError> {
+    let video = muxer.add_stream_from_parameters(&spec.video.0, spec.video.1)?;
+    let audio = match &spec.audio {
+        Some((params, tb)) => Some(muxer.add_stream_from_parameters(params, *tb)?),
+        None => None,
+    };
+    muxer.arm_io_deadline(Some(WRITE_DEADLINE));
+    muxer.write_header()?;
+    while let Some(packet) = session.pop() {
+        let index = match packet.kind() {
+            StreamKind::Video => video,
+            StreamKind::Audio => match audio {
+                Some(i) => i,
+                None => continue,
+            },
+            _ => continue,
+        };
+        muxer.arm_io_deadline(Some(WRITE_DEADLINE));
+        muxer.write_packet(index, packet.into_owned_packet())?;
+        // One TS packet group per access unit: nothing waits in libav's buffers.
+        muxer.flush()?;
+        session.written.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// The off-clock thread of one cast output's SRT feed.
+struct FeedWorker {
+    subscription: Subscription,
+    sessions: Arc<Mutex<Sessions>>,
+    stats: Arc<CastSrtStats>,
+    video: Rational,
+    cadence: Rational,
+    audio: Option<(Rational, i64)>,
+    held: Option<crate::output_window_registry::SubscriptionWindow>,
+}
+
+impl FeedWorker {
+    fn new(
+        binding: &EffectiveBinding,
+        subscription: Subscription,
+        sessions: Arc<Mutex<Sessions>>,
+        stats: Arc<CastSrtStats>,
+    ) -> Self {
+        Self {
+            subscription,
+            sessions,
+            stats,
+            video: binding.video.time_base,
+            cadence: binding.video.cadence,
+            audio: binding
+                .audio_for(StreamKind::Audio)
+                .map(|a| (a.time_base, 1024_i64)),
+            held: None,
+        }
+    }
+
+    fn run(mut self, stop: &AtomicBool) {
+        let mut idle_since: Option<Instant> = None;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let idle = {
+                let mut s = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                s.list.retain(|v| !v.is_dead());
+                s.list.is_empty()
+            };
+            if !idle {
+                idle_since = None;
+            } else if idle_since.get_or_insert_with(Instant::now).elapsed() >= FEED_LINGER {
+                let mut s = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                s.list.retain(|v| !v.is_dead());
+                if s.list.is_empty() {
+                    s.closed = true;
+                    break;
+                }
+                idle_since = None;
+            }
+            let next = match self.held.take() {
+                Some(window) => Ok(Some(window)),
+                None => self.subscription.try_recv_window(),
+            };
+            match next {
+                Ok(Some(window)) => {
+                    if !self.publish(&window) {
+                        self.held = Some(window);
+                        std::thread::park_timeout(FEED_PARK);
+                    }
+                }
+                Ok(None) => std::thread::park_timeout(FEED_PARK),
+                Err(_) => break,
+            }
+        }
+        self.held = None;
+        let sessions = {
+            let mut s = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            s.closed = true;
+            std::mem::take(&mut s.list)
+        };
+        for session in sessions {
+            session.attachment.fence();
+            session.close();
+        }
+    }
+
+    /// The `(component, tick)` of every packet; `None`: a packet has none.
+    fn ticks(&self, packets: &[EncodedPacket]) -> Option<Vec<(Component, u64)>> {
+        let mut out = Vec::with_capacity(packets.len() + 4);
+        for packet in packets {
+            let pts = packet.pts()?;
+            match packet.kind() {
+                StreamKind::Video => {
+                    out.push((Component::Video, tick_of(pts, self.video, self.cadence)?));
+                }
+                StreamKind::Audio => {
+                    let (base, span) = self.audio?;
+                    let first = tick_of(pts, base, self.cadence)?;
+                    let last = tick_of(pts.checked_add(span - 1)?, base, self.cadence)?;
+                    if last < first || last - first > 64 {
+                        return None;
+                    }
+                    out.extend((first..=last).map(|t| (Component::Audio, t)));
+                }
+                // The SRT rung carries the program-audio slot only.
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
+    /// Judge `window` for every session (decision 5.4), then push its packets
+    /// to the sessions that passed. `false`: a gate holds it (not labelled
+    /// yet): try again.
+    fn publish(&mut self, window: &crate::output_window_registry::SubscriptionWindow) -> bool {
+        let packets = window.permit.packets();
+        let sessions: Vec<Arc<Session>> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .list
+            .clone();
+        let Some(ticks) = self.ticks(packets) else {
+            for s in &sessions {
+                s.attachment.fence();
+            }
+            return true;
+        };
+        let mut passed = Vec::with_capacity(sessions.len());
+        for s in &sessions {
+            if s.attachment.is_fenced() {
+                continue;
+            }
+            match s
+                .attachment
+                .admit_window(ticks.iter().map(|(c, t)| (c, *t)))
+            {
+                Ok(()) => passed.push(Arc::clone(s)),
+                Err(GateRefusal::NotYet) => return false,
+                Err(GateRefusal::Fenced) => {}
+            }
+        }
+        if passed.is_empty() {
+            return true;
+        }
+        self.stats.windows.fetch_add(1, Ordering::Relaxed);
+        let now = Instant::now();
+        for packet in packets {
+            if matches!(packet.kind(), StreamKind::AudioTrack(_)) {
+                continue;
+            }
+            for s in &passed {
+                s.push(packet, now);
+            }
+        }
+        true
+    }
+}
+
+/// The output tick a timestamp `pts` in `base` lies in.
+fn tick_of(pts: i64, base: Rational, cadence: Rational) -> Option<u64> {
+    let num = i128::from(pts)
+        .checked_mul(i128::from(base.num))?
+        .checked_mul(i128::from(cadence.num))?;
+    let den = i128::from(base.den).checked_mul(i128::from(cadence.den))?;
+    if den <= 0 {
+        return None;
+    }
+    u64::try_from(num.div_euclid(den)).ok()
+}
+
+#[cfg(test)]
+mod tests;

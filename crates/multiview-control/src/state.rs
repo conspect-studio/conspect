@@ -881,6 +881,8 @@ pub struct AppState {
     pub whep_output: crate::whep_output::SharedWhepOutput,
     /// The cast `WebRTC` rung (ADR-0114 slice 5); never available by default.
     pub cast_webrtc: crate::cast_webrtc::SharedCastWebRtc,
+    /// The cast `SRT` rung (ADR-0114 slice 6); `NoCastSrt` unless the run listens.
+    pub cast_srt: crate::cast_srt::SharedCastSrt,
     /// Whether authentication is **disabled** (every request runs as a local
     /// admin). Off by default — the control plane requires a verified API key.
     /// An operator turns this on **explicitly** (config/env) for a trusted/local
@@ -1191,6 +1193,7 @@ impl AppState {
             whip: crate::whip::no_whip(),
             whep_output: crate::whep_output::no_whep_output(),
             cast_webrtc: std::sync::Arc::new(crate::cast_webrtc::NoCastWebRtc),
+            cast_srt: std::sync::Arc::new(crate::cast_srt::NoCastSrt),
             // Secure default: authentication is REQUIRED. An operator opts out
             // explicitly via `with_auth_disabled` (config/env), never silently.
             auth_disabled: false,
@@ -1642,6 +1645,14 @@ impl AppState {
         self
     }
 
+    /// Declare the Android TV Cast Connect receiver to web senders
+    /// (`[cast] android_tv`, ADR-0114 slice 6).
+    #[must_use]
+    pub fn with_cast_android_tv(self, on: bool) -> Self {
+        self.cast_streams.set_android_tv(on);
+        self
+    }
+
     /// Set the rungs `[cast] ladder` enables (ADR-0114; already validated).
     #[must_use]
     pub fn with_cast_ladder(self, ladder: Vec<String>) -> Self {
@@ -1764,7 +1775,14 @@ impl AppState {
         self
     }
 
-    /// Install the engine's cast `WebRTC` rung (ADR-0114 slice 5).
+    /// Install the engine's cast `SRT` rung (ADR-0114 slice 6).
+    #[must_use]
+    pub fn with_cast_srt(mut self, rung: crate::cast_srt::SharedCastSrt) -> Self {
+        self.cast_srt = rung;
+        self
+    }
+
+    /// Install the cast `WebRTC` rung (ADR-0114 slice 5).
     #[must_use]
     pub fn with_cast_webrtc(mut self, rung: crate::cast_webrtc::SharedCastWebRtc) -> Self {
         self.cast_webrtc = rung;

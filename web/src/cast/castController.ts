@@ -64,6 +64,8 @@ export interface CastReceiverConfig {
   /** The registered Conspect receiver; `null` = Google's Default Media Receiver. */
   readonly appId: string | null;
   readonly namespace: string;
+  /** `[cast] android_tv`: pass `androidReceiverCompatible` to the Cast SDK. */
+  readonly androidTv?: boolean;
 }
 
 export interface CastSnapshot {
@@ -285,7 +287,9 @@ export class CastController {
    * re-attach to a cast this tab started before a reload.
    */
   configure(receiver: CastReceiverConfig): void {
-    const changed = this.receiver?.appId !== receiver.appId || this.receiver.namespace !== receiver.namespace;
+    const changed = this.receiver?.appId !== receiver.appId ||
+      this.receiver.namespace !== receiver.namespace ||
+      (this.receiver.androidTv ?? false) !== (receiver.androidTv ?? false);
     this.receiver = receiver;
     if (changed) {
       // One line in the console says which receiver app this page will use, so a wrong id is visible at once.
@@ -296,7 +300,7 @@ export class CastController {
       );
     }
     if (!changed || this.disposed || receiver.appId === null) return;
-    void loadCastSdk(receiver.appId)
+    void loadCastSdk(receiver.appId, receiver.androidTv === true)
       .then(() => this.reattach())
       .catch(() => undefined);
   }
@@ -344,7 +348,7 @@ export class CastController {
       if (stream !== null) void this.api.remove(stream.id).catch(() => undefined);
     };
     try {
-      const context = await loadCastSdk(receiver.appId);
+      const context = await loadCastSdk(receiver.appId, receiver.androidTv === true);
       if (!current()) return;
       try {
         stream = await this.api.create({
@@ -472,7 +476,7 @@ export class CastController {
       if (stream !== null) void this.api.remove(stream.id).catch(() => undefined);
     };
     try {
-      const context = await loadCastSdk(receiver.appId);
+      const context = await loadCastSdk(receiver.appId, receiver.androidTv === true);
       if (!current()) return;
       try {
         stream = await this.api.create({ output });
@@ -751,7 +755,7 @@ export class CastController {
     const generation = ++this.generation;
     const current = (): boolean => generation === this.generation && !this.disposed;
     try {
-      const context = await loadCastSdk(receiver.appId);
+      const context = await loadCastSdk(receiver.appId, receiver.androidTv === true);
       const session = context.getCurrentSession();
       const streams = await this.api.list();
       // A start may have begun while the list was in flight.

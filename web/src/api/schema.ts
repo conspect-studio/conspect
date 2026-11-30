@@ -4717,6 +4717,8 @@ export interface components {
              *     `null` = none registered (use Google's Default Media Receiver).
              */
             receiver_app_id?: string | null;
+            /** @description `[cast] android_tv`: set the Cast SDK `androidReceiverCompatible` option (default false). */
+            android_tv?: boolean;
             receiver_last_fetch?: null | components["schemas"]["ReceiverFetch"];
             /** @description Where the receiver app is served (`/cast/receiver/`). */
             receiver_path: string;

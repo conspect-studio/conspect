@@ -913,6 +913,7 @@ async fn serve_control_plane(
             ice_tcp_lane,
         );
         multiview_cli::cast_output::install_cast_webrtc(unified.cast_webrtc);
+        start_cast_srt(config);
         (unified.whep, unified.whip, unified.whep_output)
     };
     #[cfg(not(feature = "webrtc-native"))]
@@ -2169,4 +2170,38 @@ fn log_retention_summary(store: &multiview_telemetry::retention::RetentionStore)
         util_minutes,
         "consent-independent local metrics retained (7-day window) at shutdown"
     );
+}
+
+/// Start the cast SRT rung (ADR-0114 slice 6) when `[cast] ladder` lists `srt`
+/// and `[cast.srt] enabled`, and the config has a cast output. Never fatal: a
+/// libsrt below 1.5.7 or a busy port is reported on the listener and the
+/// ladder simply never offers `srt`.
+#[cfg(all(feature = "ffmpeg", feature = "srt-libsrt"))]
+fn start_cast_srt(config: &MultiviewConfig) {
+    let wanted = config.cast.enables("srt")
+        && config.cast.srt.enabled
+        && config
+            .outputs
+            .iter()
+            .any(|o| matches!(o, multiview_config::Output::Cast { .. }));
+    if !wanted {
+        return;
+    }
+    let rung = multiview_cli::cast_srt::CliCastSrt::new(config.cast.srt.clone(), None);
+    match rung.start() {
+        Ok(()) => {
+            let shared: multiview_control::cast_srt::SharedCastSrt = rung;
+            multiview_cli::cast_output::install_cast_srt(Some(shared));
+        }
+        Err(error) => tracing::warn!(%error, "cast srt listener thread did not start"),
+    }
+}
+
+#[cfg(not(all(feature = "ffmpeg", feature = "srt-libsrt")))]
+fn start_cast_srt(config: &MultiviewConfig) {
+    if config.cast.enables("srt") && config.cast.srt.enabled {
+        tracing::warn!(
+            "[cast] lists the srt rung but this build lacks the srt-libsrt feature: srt is not offered"
+        );
+    }
 }

@@ -16545,11 +16545,16 @@
         "type": "object",
         "description": "`GET /api/v1/cast/config`.",
         "required": [
+          "android_tv",
           "receiver_path",
           "namespace",
           "outputs"
         ],
         "properties": {
+          "android_tv": {
+            "type": "boolean",
+            "description": "`[cast] android_tv`: the web sender sets `androidReceiverCompatible`, so a\ncast to an Android TV with the Conspect app installed launches it\n(ADR-0114 slice 6)."
+          },
           "namespace": {
             "type": "string",
             "description": "The custom message namespace."

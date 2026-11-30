@@ -70,11 +70,12 @@ export function useCastReceiver(): {
   const supported = useMemo(() => isCastSupportedBrowser(), []);
   const config = useCastConfig(supported ? 30_000 : false, supported);
   const appId = config.data?.receiver_app_id ?? null;
+  const androidTv = config.data?.android_tv === true;
   const namespace = config.data?.namespace ?? CAST_NAMESPACE;
   const ready = config.data !== undefined && appId !== null;
   useEffect(() => {
-    if (ready) controller.configure({ appId, namespace });
-  }, [controller, ready, appId, namespace]);
+    if (ready) controller.configure({ appId, namespace, androidTv });
+  }, [controller, ready, appId, namespace, androidTv]);
   return { supported, ready, appId };
 }
 

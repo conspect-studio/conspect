@@ -66,8 +66,20 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
    MoQ is offered only while a registry subscription is free (16 per run, shared with the desk) and the output
    is labelled; WebRTC adds one Opus encoder per cast output while it has viewers. Removing a rung from the list
    is the kill switch. Measured in the harness (loopback, 640x360, tick to picture): HLS 8.4 s, MoQ 0.66 s,
-   WebRTC 0.23 s; device numbers are still to be measured (ADR-0114 section 13). `srt` is not built yet and fails
-   validation. The probe and every step-down are stored with the stream.
+   WebRTC 0.23 s; device numbers are still to be measured (ADR-0114 section 13). The Android TV rung `srt` is below. The probe and every step-down are stored with the stream.
+
+   **SRT for the Android TV app** (ADR-0114 slice 6; [design note](../architecture/cast-srt-rung.md)). Config:
+   `[cast] ladder = ["srt", "moq", "webrtc", "hls"]`, `android_tv = true`, and
+   `[cast.srt] enabled = true`, `port = 9010`, `latency_ms = 250`, `host = "<public name>"` (default: the
+   request's `Host`). Needs a build with `srt-libsrt` and a libsrt >= 1.5.7 at run time (below that the
+   listener reports `srt-libsrt-too-old` as its error and `srt` is never offered). The listener is a
+   dedicated dual-stack `[::]` UDP port, separate from any SRT output (mda001's `srt-multiview` is UDP 9000);
+   open **UDP 9010** (inside the estate's 9000 to 9100 SRT grant) and add the per-source nft limit for it as for UDP 443.
+   The rung is offered only to a client that declares `receiver.kind = android-tv` with `caps.srt >= 1.5.7`
+   (the Conspect Cast TV app, `clients/androidtv`), and only after the web sender sets
+   `androidReceiverCompatible` (`android_tv = true` in `GET /api/v1/cast/config`). The device steps (Cast Console
+   package registration, serial registration, sideload) are the app README's operator steps. Unverified on
+   hardware: see the PR description.
 
 ## 2. Cast
 

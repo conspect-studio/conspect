@@ -73,6 +73,7 @@ function isCastConfig(value: unknown): value is CastConfig {
     (value.receiver_app_id === undefined ||
       value.receiver_app_id === null ||
       typeof value.receiver_app_id === 'string') &&
+    (value.android_tv === undefined || typeof value.android_tv === 'boolean') &&
     Array.isArray(value.outputs) &&
     value.outputs.every(isCastOutput)
   );

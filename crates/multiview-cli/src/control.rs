@@ -412,6 +412,12 @@ where
     state = state.with_cast_app_id(cast_app_id(config));
     // `[cast] ladder` (ADR-0114): the rungs the ladder route may offer.
     state = state.with_cast_ladder(config.cast.ladder.clone());
+    // `[cast] android_tv`: web senders declare the Android TV receiver.
+    state = state.with_cast_android_tv(config.cast.android_tv);
+    #[cfg(all(feature = "ffmpeg", feature = "srt-libsrt"))]
+    if let Some(rung) = crate::cast_output::installed_cast_srt() {
+        state = state.with_cast_srt(rung);
+    }
     // The running engine's cast outputs (ADR-0111): activation gates behind
     // a lock-free slot, so the control plane never waits on the engine.
     #[cfg(feature = "ffmpeg")]
