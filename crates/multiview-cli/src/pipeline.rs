@@ -6448,6 +6448,7 @@ impl Pipeline {
             display_audio,
             self.program_audio_preview.clone(),
             live_track_inputs,
+            self.discrete_track_names.clone(),
             #[cfg(feature = "aes67")]
             aes67_send_handles,
             consumer_routing,
@@ -7859,6 +7860,7 @@ impl StreamEgress {
         display_audio: DisplayAudioFeed,
         program_audio_preview: Option<crate::preview::ProgramAudioSlot>,
         track_inputs: Arc<multiview_framestore::SwapCell<Arc<Vec<String>>>>,
+        declared_track_names: Vec<String>,
         #[cfg(feature = "aes67")] aes67_send_handles: Vec<
             multiview_output::aes67::Aes67SenderHandle,
         >,
@@ -7896,7 +7898,9 @@ impl StreamEgress {
         let bus_format = audio_bus
             .as_ref()
             .map(multiview_audio::program::ProgramBus::format);
-        let declared_track_ids = track_inputs.load();
+        // The registry labels a discrete track by its declared NAME (the
+        // cast labeller's `Component::Track(name)`), never by its route
+        // input: `track_inputs` holds input ids and must not be used here.
         // One effective-configuration generation per egress build: a subscriber
         // resolved against a previous build is refused by this registry.
         let window_generation = crate::output_window_registry::next_run_generation();
@@ -7939,7 +7943,7 @@ impl StreamEgress {
             audio: audio.as_ref(),
             audio_tracks: &track_streams,
             bus: bus_format,
-            declared_tracks: declared_track_ids.as_ref(),
+            declared_tracks: &declared_track_names,
             output_audio_meta: &output_audio_meta,
             dependencies: dependency_axes.as_ref(),
             generation: window_generation,
@@ -30596,6 +30600,93 @@ segment_ms = 1000
             assert!(driver.join().unwrap().is_ok());
             assert!(!factory.available());
             server.abort();
+        });
+    }
+
+    /// Regression (cast SRT dropped every attachment right after the
+    /// handshake): the effective binding must name a discrete audio track by
+    /// its declared NAME (`target_track`), the identity the cast labeller
+    /// records (`Component::Track(name)`), not by its route's input id. With
+    /// the input id the gate found no label for any track packet and fenced
+    /// the attachment before the first byte was sent.
+    #[test]
+    fn effective_bindings_name_discrete_tracks_by_declared_name_not_input() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let text = three_outputs_two_encodes().replace(
+                "segment_ms = 1000",
+                "segment_ms = 1000\n[outputs.audio]\nmode = \"tracks\"\ntracks = [\"main\", \"selected\"]",
+            ) + "\n[audio]\nsample_rate_hz = 48000\n[[audio.routes]]\ninput_id = \"in_a\"\nchannels = { kind = \"stereo\" }\ntarget_track = \"selected\"\ninclude_in_program_bus = true\n";
+            let config = MultiviewConfig::load_from_toml(&text).unwrap();
+            let mut pipeline = Pipeline::build(&config).unwrap();
+            pipeline.enable_program_audio();
+            let slot = pipeline.window_subscriptions();
+            let runners = (0..3)
+                .map(|_| -> TestSinkRunner {
+                    Box::new(|rx: Receiver<EncodedPacket>| {
+                        let mut frames = 0;
+                        while rx.recv().is_ok() {
+                            frames += 1;
+                        }
+                        TestSinkOutcome { frames }
+                    })
+                })
+                .collect();
+            let driver = std::thread::spawn(move || {
+                let clock = Arc::new(ManualTimeSource::new());
+                let stop_driver = Arc::new(AtomicBool::new(false));
+                spawn_clock_driver(clock.clone(), stop_driver.clone());
+                let runner = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let result = runner.block_on(pipeline.drive_streaming_for_test(
+                    StreamTestParams {
+                        time: clock,
+                        pacer: CooperativePacer,
+                        max_ticks: Some(50),
+                        policy: SendPolicy::BlockForExact,
+                        runners,
+                        hot_tick_observer: None,
+                        consumer_fault_after_ticks: None,
+                        shed_at_tick: None,
+                    },
+                    &StopSignal::new(),
+                ));
+                stop_driver.store(true, Ordering::Release);
+                result
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let tracks = loop {
+                let found: Vec<String> = slot
+                    .load()
+                    .map(|factory| {
+                        factory
+                            .admitted()
+                            .iter()
+                            .flat_map(|b| b.audio.iter())
+                            .filter(|a| matches!(a.kind, multiview_ffmpeg::StreamKind::AudioTrack(_)))
+                            .map(|a| a.track.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !found.is_empty() {
+                    break found;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "no discrete track in any effective binding"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert!(
+                tracks.iter().all(|t| t == "selected"),
+                "tracks are named by target_track, got {tracks:?}"
+            );
+            assert!(driver.join().unwrap().is_ok());
         });
     }
 
