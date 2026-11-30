@@ -47,10 +47,10 @@ cast-media-player {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .err-title { font-size: 3.4rem; font-weight: 700; color: var(--text-1); margin-bottom: 1.2rem; }
 .sentence { font-size: 2.3rem; line-height: 1.35; color: var(--text-1); }
-.next { margin: 2rem auto 0; max-width: 56rem; padding: 1.1rem 1.6rem; font-size: 1.9rem; line-height: 1.35; color: var(--text-1);
-  background: var(--bg-2); border: 0.15rem solid var(--line); border-inline-start: 0.4rem solid var(--blue); border-radius: 0.8rem; text-align: start; }
+.next { display: inline-block; margin: 2rem auto 0; max-width: 56rem; padding: 0.9rem 2.2rem; font-size: 1.9rem; line-height: 1.35; font-weight: 600; color: var(--bg-0);
+  background: var(--blue); border-radius: 99rem; text-align: center; }
 .next:empty { display: none; }
-.code { margin-top: 1.8rem; font-size: 1.6rem; color: var(--text-2); font-family: var(--mono); }
+.code { margin-top: 1.8rem; font-size: 1.6rem; color: var(--text-3); }
 .spinner {
   display: inline-block; width: 5rem; height: 5rem; box-sizing: border-box;
   border: 0.5rem solid rgba(255, 255, 255, 0.16); border-top-color: var(--blue); border-radius: 50%;
@@ -64,9 +64,9 @@ cast-media-player {
 .remote[hidden] { display: none; }
 .remote-scrim { position: absolute; inset: 0; background: linear-gradient(to top, rgba(0,0,0,0.78) 0%, rgba(0,0,0,0.5) 40%, rgba(0,0,0,0) 72%); }
 .remote-sheet { position: relative; width: 100%; box-sizing: border-box;
-  max-height: 80vh; display: flex; flex-direction: column; padding: 1.4rem 2rem 1.2rem; color: var(--text-1);
-  background: rgba(16, 19, 26, 0.97); border: 0.15rem solid var(--line); border-radius: 1.4rem;
-  box-shadow: 0 -0.6rem 3rem rgba(0, 0, 0, 0.6); }
+  height: 72vh; display: flex; flex-direction: column; padding: 1.4rem 2rem 1.2rem; color: var(--text-1);
+  background: rgba(16, 19, 26, 0.97); border: 0.1rem solid rgba(255,255,255,0.1); border-radius: 1.4rem;
+  box-shadow: 0 -1.2rem 3rem rgba(0, 0, 0, 0.55); }
 .remote[data-open="true"] .remote-sheet { -webkit-animation: conspect-rise 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both; animation: conspect-rise 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
 .remote[data-open="true"] .remote-scrim { -webkit-animation: conspect-fade 0.28s linear both; animation: conspect-fade 0.28s linear both; }
 @keyframes conspect-rise { from { opacity: 0; transform: translateY(3rem); } to { opacity: 1; transform: none; } }
@@ -93,24 +93,25 @@ cast-media-player {
 .remote-tab { padding: 0.7rem 1.6rem; font-size: 1.8rem; color: var(--text-2); border: 0.2rem solid transparent; border-bottom: 0; border-radius: 0.8rem 0.8rem 0 0;
   margin-bottom: -0.15rem; outline: none; white-space: nowrap; }
 .remote-tab.is-active { color: var(--text-1); font-weight: 700; box-shadow: inset 0 -0.35rem 0 var(--blue); }
-.remote-tab.is-focus { background: rgba(255,255,255,0.16); color: var(--text-1); border-color: #fff; }
-.remote-panes { flex: 1 1 auto; min-height: 0; overflow: hidden; }
-.remote-pane { display: none; max-height: 50vh; overflow-y: auto; overflow-x: hidden; }
+.remote-tab.is-focus { background: rgba(106,166,255,0.16); color: var(--text-1); border-color: transparent; box-shadow: 0 0 0 0.2rem rgba(106,166,255,0.6), inset 0 -0.35rem 0 var(--blue); }
+.remote-panes { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.remote-pane { display: none; max-height: 100%; overflow-y: auto; overflow-x: hidden; }
 .remote-sheet[data-tab="audio"] #remote-audio, .remote-sheet[data-tab="text"] #remote-text,
 .remote-sheet[data-tab="quality"] #remote-quality { display: block; }
 .remote-row, .remote-vrow { display: flex; align-items: center; box-sizing: border-box; min-height: 3.6rem; padding: 0.4rem 1rem; margin: 0.25rem 0;
   font-size: 2rem; border: 0.2rem solid transparent; border-radius: 0.8rem; outline: none; }
-.remote-mark { width: 2.2rem; flex: 0 0 2.2rem; color: var(--blue); }
+.remote-mark { flex: 0 0 1.5rem; width: 1.5rem; height: 1.5rem; margin-inline-end: 1rem; box-sizing: border-box; border-radius: 50%; border: 0.2rem solid rgba(106,166,255,0.6); }
+.remote-row.is-selected .remote-mark { background: var(--blue); border-color: var(--blue); box-shadow: inset 0 0 0 0.25rem var(--bg-1); }
 .remote-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .remote-sub { margin-inline-start: 1rem; font-size: 1.6rem; color: var(--text-2); min-width: 0; overflow-wrap: anywhere; }
 .remote-tag { margin-inline-start: auto; font-size: 1.3rem; font-weight: 700; white-space: nowrap; color: var(--blue);
-  border: 0.15rem solid currentColor; border-radius: 0.5rem; padding: 0.1rem 0.6rem; }
-.remote-val { margin-inline-start: auto; display: flex; align-items: center; font-family: var(--mono); font-size: 1.8rem; color: var(--text-1); white-space: nowrap; }
-.remote-val-arrow { color: var(--text-2); padding: 0 0.8rem; }
+  background: rgba(106,166,255,0.16); border-radius: 99rem; padding: 0.15rem 0.9rem; }
+.remote-val { margin-inline-start: auto; display: flex; align-items: center; font-variant-numeric: tabular-nums; font-size: 1.8rem; color: var(--text-1); white-space: nowrap; }
+.remote-val-arrow { color: var(--blue); padding: 0 0.6rem; font-size: 2.2rem; line-height: 1; }
 
 .remote-row.is-selected { font-weight: 700; }
 .remote-vrow.is-sep { margin-top: 1rem; }
-.remote-row.is-focus, .remote-vrow.is-focus { background: rgba(255,255,255,0.16); color: #fff; border-color: #fff; box-shadow: 0 0 0 0.2rem var(--bg-0), 0 0 0 0.4rem var(--blue); }
+.remote-row.is-focus, .remote-vrow.is-focus { background: rgba(106,166,255,0.14); color: #fff; border-color: var(--blue); box-shadow: 0 0 0 0.35rem rgba(106,166,255,0.22); }
 
 .remote-empty { font-size: 1.7rem; color: var(--text-2); padding: 0.6rem 1rem; }
 .remote-note { font-size: 1.5rem; color: var(--text-2); padding: 0.2rem 1rem 0.6rem; }
@@ -118,10 +119,10 @@ cast-media-player {
 .remote-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
 /* ---- stats for nerds: monospaced, high contrast, three columns of sections ---- */
-#remote-stats { font-family: var(--mono); display: none; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-column-gap: 2rem; column-gap: 2rem; align-content: start; max-height: 50vh; }
+#remote-stats { font-variant-numeric: tabular-nums; display: none; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-column-gap: 2rem; column-gap: 2rem; align-content: start; max-height: 100%; }
 .remote-sheet[data-tab="stats"] #remote-stats { display: grid; }
 .remote-st-sec { margin: 0 0 0.7rem; min-width: 0; }
-.remote-st-head { font-size: 1.3rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--blue); padding-bottom: 0.2rem; border-bottom: 0.1rem solid var(--line); margin-bottom: 0.2rem; }
+.remote-st-head { font-size: 1.3rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--blue); padding-bottom: 0.2rem; border-bottom: 0.1rem solid var(--line); margin-bottom: 0.2rem; }
 .remote-st-row { display: flex; justify-content: space-between; font-size: 1.45rem; line-height: 1.55; }
 .remote-st-k { color: var(--text-3); margin-inline-end: 1rem; white-space: nowrap; flex: none; }
 .remote-st-v { color: var(--text-1); text-align: end; min-width: 0; overflow-wrap: anywhere; }

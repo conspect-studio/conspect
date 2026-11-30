@@ -1470,7 +1470,7 @@
     add(sy, 'keys', x.keys);
     var st = S.sec_steps;
     var steps = n.steps || [];
-    if (!steps.length) { add(st, '-', S.noSteps); }
+    if (!steps.length) { add(st, S.noSteps, ''); }
     for (var i = Math.max(0, steps.length - 4); i < steps.length; i++) {
       add(st, steps[i].from + '\u2192' + steps[i].to, steps[i].reason + ' ' + Math.max(0, Math.round((x.now - steps[i].at_ms) / 1000)) + 's', 'warn');
     }
@@ -1755,7 +1755,7 @@
       b.setAttribute('aria-checked', list[r].selected ? 'true' : 'false');
       if (list[r].disabled) { b.setAttribute('aria-disabled', 'true'); }
       b.setAttribute('tabindex', '-1');
-      var mark = remoteMake('span', 'remote-mark', list[r].selected ? '\u25cf' : '\u25cb');
+      var mark = remoteMake('span', 'remote-mark');
       mark.setAttribute('aria-hidden', 'true');
       b.appendChild(mark);
       var label = remoteMake('span', 'remote-label', list[r].label);
@@ -1779,7 +1779,7 @@
       vr.appendChild(remoteMake('span', 'remote-label', valueRows[v].label));
       var val = remoteMake('span', 'remote-val');
       val.appendChild(remoteMake('span', 'remote-val-text', valueRows[v].value));
-      val.appendChild(remoteMake('span', 'remote-val-arrow', '\u21bb'));       // OK cycles to the next value
+      val.appendChild(remoteMake('span', 'remote-val-arrow', '\u203a'));       // OK cycles to the next value
       vr.appendChild(val);
       vr.setAttribute('data-style', valueRows[v].style);
       box.appendChild(vr);
@@ -1850,7 +1850,7 @@
     var box = document.getElementById('remote-stats');
     var tr = ladder('transport') || {};
     var keys = keyLog.length ? keyLog.slice(-3).map(function (k) { return (k.k || k.kc) + (k.a ? ':' + k.a : ''); }).join(' ') : null;
-    var rows = statsRows(collectNerd(false), S, { sid: current && current.tag, caf: String(cast.framework.VERSION || ''), shaka: shakaVersion(), keys: keys, now: now(), tr: tr });
+    var rows = statsRows(collectNerd(false), S, { sid: current && current.tag, caf: String(cast.framework.VERSION || ''), shaka: shakaVersion(), keys: keys, debug: !!(current && current.customData && current.customData.debug), now: now(), tr: tr });
     var sig = rows.map(function (r) { return r.sec + '|' + r.k; }).join('\n');
     var i;
     if (sig !== remoteStatsSig) {
