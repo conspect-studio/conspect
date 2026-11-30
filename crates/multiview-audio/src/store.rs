@@ -1191,6 +1191,12 @@ pub const ANCHOR_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// `require_video_anchor` set [`ANCHOR_WAIT`] is no escape hatch for such a hold.
 pub const HELD_STALL: std::time::Duration = std::time::Duration::from_secs(25);
 
+/// A held head that a video anchor of its own clock maps no further ahead of
+/// the bus cursor than this is only early (audio runs ahead of the picture
+/// after a splice or a late video open): it is placed as the cursor reaches it,
+/// so the watchdog does not count the hold. Anything beyond is a wrong clock.
+pub const HELD_AHEAD_MAX: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Frames a live timeline store retains: 30 s at 48 kHz.
 ///
 /// Audio is placed ahead of the bus cursor by the lead plus up to a whole HLS
@@ -1460,6 +1466,28 @@ impl AnchorMap {
             .map_or(Mapped::None, Mapped::Unlocked)
     }
 
+    /// How many frames AHEAD of `cursor` a block would land through a video
+    /// anchor of its own clock span, ignoring the "far ahead" rejection
+    /// [`map`](Self::map) applies. `Some(d)` with `d > far_frames` means the
+    /// audio is merely ahead of the picture and becomes placeable by itself as
+    /// the cursor advances; `None` means no anchor of this span exists.
+    #[must_use]
+    fn ahead_by(&self, raw_ns: i64, epoch: u64, epochs: &EpochLog, cursor: i64) -> Option<i64> {
+        let cursor_ns =
+            (i128::from(cursor) * 1_000_000_000).div_euclid(i128::from(self.rate.max(1)));
+        let mine = || {
+            self.anchors
+                .iter()
+                .filter(|a| epochs.epoch_of(a.raw_pts0_ns) == Some(epoch))
+        };
+        let a = mine()
+            .filter(|a| a.raw_pts0_ns <= raw_ns)
+            .max_by_key(|a| (a.raw_pts0_ns, a.generation))
+            .or_else(|| mine().min_by_key(|a| (a.raw_pts0_ns, a.generation)))?;
+        let at = wide_output_ns_to_frame(a.output_ns_near(raw_ns, cursor_ns), self.rate);
+        Some(at.saturating_sub(cursor))
+    }
+
     /// [`map`](Self::map) as a frame (either mapping), for placement.
     #[must_use]
     pub fn frame_for(
@@ -1663,6 +1691,10 @@ impl Placer {
         }
         let mut batch: Vec<PendingBlock> = Vec::new();
         let mut held = false;
+        // The held head maps through video but lies further ahead than the
+        // placement window: it becomes placeable as the cursor advances, so the
+        // hold is a legitimate wait, not a wedge (see `HELD_AHEAD_MAX`).
+        let mut waiting_ahead = false;
         // Scan only when the head has no mapping. Cache the newest proven
         // video-locked epoch for this pass so a long stale prefix is linear.
         let mut superseding_epoch = None;
@@ -1719,6 +1751,13 @@ impl Placer {
                 {
                     self.stats.held_steps = self.stats.held_steps.saturating_add(1);
                     held = true;
+                    let max_ahead = HELD_AHEAD_MAX
+                        .as_secs()
+                        .saturating_mul(i64::from(self.map.rate).unsigned_abs());
+                    waiting_ahead = self
+                        .map
+                        .ahead_by(front.raw_ns, front.epoch, &queue.epochs, cursor)
+                        .is_some_and(|d| d > 0 && d.unsigned_abs() <= max_ahead);
                     break;
                 }
                 tracing::warn!(
@@ -1739,7 +1778,7 @@ impl Placer {
         }
         // Only a hold DESPITE a published video anchor is a wedge; waiting for the
         // first usable video stamp (startup, video reconnect) is not.
-        self.held_since = if held && batch.is_empty() && latest.is_some() {
+        self.held_since = if held && batch.is_empty() && latest.is_some() && !waiting_ahead {
             Some(self.held_since.unwrap_or(now))
         } else {
             None
@@ -3507,6 +3546,48 @@ mod resync_tests {
         assert!(!stop.load(std::sync::atomic::Ordering::Acquire));
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
         assert_eq!(store.buffered_frames(), 0);
+    }
+
+    /// Audio that video maps 40 s ahead of the cursor (beyond the 30 s
+    /// placement window, as when the audio rail runs ahead of the picture after
+    /// an ad splice) is early, not wedged: the watchdog must not reopen the
+    /// rail, and the audio is placed once the cursor approaches it.
+    #[test]
+    fn audio_mapped_ahead_of_the_window_is_not_reopened_by_the_watchdog() {
+        use std::sync::atomic::AtomicBool;
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 288_000);
+        let stop = AtomicBool::new(false);
+        let mut raw = 100 * SEC;
+        let start = std::time::Instant::now();
+        anchored_publish_loop_with_stall(
+            || {
+                if start.elapsed() > std::time::Duration::from_millis(1500) {
+                    stop.store(true, std::sync::atomic::Ordering::Release);
+                    return Ok(None);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let block = AudioBlock::from_interleaved(format, vec![0.1; 2 * 960])?;
+                raw += 20_000_000;
+                Ok(Some((
+                    block,
+                    multiview_core::time::MediaTime::from_nanos(raw),
+                )))
+            },
+            &store,
+            &stop,
+            &|| Some(anchor(1, 40 * SEC, 100 * SEC)),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(20),
+            None,
+            "test",
+            true,
+            std::time::Duration::from_millis(400),
+        );
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(1500),
+            "the early audio must keep waiting, not be reopened"
+        );
     }
 
     /// Waiting for the first usable video stamp is not a wedge: no reopen.
