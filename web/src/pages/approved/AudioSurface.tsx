@@ -179,14 +179,14 @@ export function AudioMasterRegion({
           <div className="audio-fader-box fader-track master-track" data-testid="audio-master-fader" role="group" tabIndex={-1} aria-disabled="true" aria-label={t`PROGRAM master gain — unavailable`} title={reason} />
           <div className="audio-nudge-col">
             {(['+6', '+1', '−1', '−6'] as const).map((label) => (
-              <Button key={label} type="button" variant="outline" disabled className="audio-nudge-btn h-12 min-w-12 p-0 font-mono" aria-label={t`PROGRAM gain ${label} dB — unavailable`}>
+              <Button key={label} type="button" variant="outline" disabled aria-disabled="true" title={reason} className="audio-nudge-btn h-12 min-w-12 p-0 font-mono" aria-label={t`PROGRAM gain ${label} dB — unavailable`}>
                 {label}
               </Button>
             ))}
           </div>
         </div>
         <div className="master-keys">
-          <Button type="button" variant="outline" disabled title={reason} aria-label={t`PROGRAM MUTE — unavailable`} className="h-12 min-w-12 px-3">
+          <Button type="button" variant="outline" disabled aria-disabled="true" title={reason} aria-label={t`PROGRAM MUTE — unavailable`} className="h-12 min-w-12 px-3">
             <Trans>MUTE</Trans>
           </Button>
         </div>
