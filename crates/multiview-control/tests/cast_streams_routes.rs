@@ -4432,6 +4432,16 @@ mod srt_rung {
                 register,
             ));
             Some(SrtOffer {
+                tracks: vec![
+                    multiview_control::cast_srt::SrtTrack {
+                        name: "Program".into(),
+                        language: Some("eng".into()),
+                    },
+                    multiview_control::cast_srt::SrtTrack {
+                        name: "NewsOne".into(),
+                        language: None,
+                    },
+                ],
                 host: self.host.lock().unwrap().clone(),
                 port: 9010,
                 latency_ms: 250,
@@ -4511,6 +4521,7 @@ mod srt_rung {
         assert_eq!(
             body["attach"],
             serde_json::json!({"rung": "srt", "host": "cast.example.net", "port": 9010,
+                "audio": [{"name": "Program", "language": "eng"}, {"name": "NewsOne", "language": null}],
                 "latency_ms": 250, "sid": "AAAAAAAAAAAAAAAAAAAAAA", "expires_in_ms": 30000})
         );
         assert_eq!(body["then"], serde_json::json!(["hls"]));

@@ -1,6 +1,10 @@
 package studio.conspect.cast.tv
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.view.KeyEvent
+import androidx.media3.common.C
+import androidx.media3.common.TrackSelectionOverride
 import android.content.Intent
 import android.graphics.Color
 import android.os.Build
@@ -63,6 +67,60 @@ class MainActivity : Activity(), PlayerHost {
             }
         })
         handle(intent)
+    }
+
+    /**
+     * Remote: MENU, or a long press of the centre button, opens the track menu (audio, then text when the
+     * stream has any). The dialog is a plain list the D-pad drives; choosing a row switches the track in place.
+     */
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val open = keyCode == KeyEvent.KEYCODE_MENU ||
+            (keyCode == KeyEvent.KEYCODE_DPAD_CENTER && event.isLongPress)
+        if (open && showTrackMenu()) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun showTrackMenu(): Boolean {
+        val player = session?.player0 ?: return false
+        val groups = player.currentTracks.groups
+        val audio = groups.filter { it.type == C.TRACK_TYPE_AUDIO && it.isSupported }
+        val text = groups.filter { it.type == C.TRACK_TYPE_TEXT }
+        if (audio.size < 2 && text.isEmpty()) return false
+        val labels = ArrayList<String>()
+        val actions = ArrayList<() -> Unit>()
+        val audioNames = TrackMenu.audioLabels(
+            audio.map { it.mediaTrackGroup.getFormat(0).language },
+            session?.audioSlots ?: emptyList(),
+        )
+        audio.forEachIndexed { i, g ->
+            labels += (if (g.isSelected) "● " else "○ ") + "Audio: " + audioNames[i]
+            actions += {
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, 0)).build()
+            }
+        }
+        if (text.isNotEmpty()) {
+            val anyOn = text.any { it.isSelected }
+            labels += (if (!anyOn) "● " else "○ ") + "Subtitles: off"
+            actions += {
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+            }
+            text.forEachIndexed { i, g ->
+                val lang = g.mediaTrackGroup.getFormat(0).language
+                labels += (if (g.isSelected) "● " else "○ ") + "Subtitles: " + (lang ?: "Track ${i + 1}")
+                actions += {
+                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                        .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, 0)).build()
+                }
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Tracks")
+            .setItems(labels.toTypedArray()) { d, which -> actions[which](); d.dismiss() }
+            .show()
+        return true
     }
 
     override fun onNewIntent(intent: Intent) {

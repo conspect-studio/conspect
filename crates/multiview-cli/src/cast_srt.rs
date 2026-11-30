@@ -21,6 +21,11 @@
 //! re-gated to the next keyframe (nothing grows, nothing blocks). A libsrt
 //! send that cannot complete ends at the 5 s write deadline and closes the
 //! attachment. The listen callback reads a bounded table and writes nothing.
+//!
+//! Audio: the program mix is the first (default) audio stream; every discrete
+//! track the output carries is a further MPEG-TS audio PID, in order, with its
+//! ISO-639 language in the PMT. At most [`MAX_SRT_AUDIO`] audio streams; a larger
+//! set is left out of the ladder (HLS carries it), never truncated.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -30,7 +35,8 @@ use std::time::{Duration, Instant};
 
 use multiview_config::cast::CastSrtConfig;
 use multiview_control::cast_srt::{
-    Budgets, CastSrt, Registrar, Selectors, SrtOffer, KEY_LEN, MAX_SRT_CONNECTIONS, SELECTOR_TTL,
+    Budgets, CastSrt, Registrar, Selectors, SrtOffer, SrtTrack, KEY_LEN, MAX_SRT_AUDIO,
+    MAX_SRT_CONNECTIONS, SELECTOR_TTL,
 };
 use multiview_control::cast_streams::identity::{CastAttachment, Component, GateRefusal};
 use multiview_core::time::Rational;
@@ -43,6 +49,12 @@ use crate::output_window_registry::{EffectiveBinding, Subscription, WindowSubscr
 pub const QUEUE_PACKETS: usize = 512;
 /// Bytes one attachment's queue holds: 8 MiB.
 pub const QUEUE_BYTES: usize = 8 * 1024 * 1024;
+/// Extra queue packets granted per audio stream beyond the first (a 6-track
+/// output carries ~280 audio packets/s on top of the picture). The byte and
+/// age ceilings are unchanged, so memory stays bounded by `QUEUE_BYTES`.
+pub const QUEUE_PACKETS_PER_EXTRA_AUDIO: usize = 128;
+/// Bounded `try_lock` attempts a push makes before it drops and re-gates.
+const LOCK_SPINS: u32 = 64;
 /// The oldest queued packet may be this old: 2 s.
 pub const QUEUE_AGE: Duration = Duration::from_secs(2);
 /// `SRTO_SNDBUF`: 2 MiB (libsrt's default is about 12 MiB).
@@ -74,6 +86,8 @@ struct Queue {
 pub(crate) struct Session {
     attachment: Arc<CastAttachment>,
     queue: Mutex<Queue>,
+    /// Packet ceiling of this attachment's queue.
+    packet_cap: usize,
     wake: Condvar,
     stop: Arc<AtomicBool>,
     /// A push found the queue locked and dropped its packet.
@@ -87,9 +101,17 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
     fn new(attachment: Arc<CastAttachment>) -> Arc<Self> {
+        Self::with_audio(attachment, 1)
+    }
+
+    /// A session for a program with `audio` audio streams.
+    fn with_audio(attachment: Arc<CastAttachment>, audio: usize) -> Arc<Self> {
+        let extra = audio.saturating_sub(1).min(MAX_SRT_AUDIO);
         Arc::new(Self {
             attachment,
+            packet_cap: QUEUE_PACKETS + extra * QUEUE_PACKETS_PER_EXTRA_AUDIO,
             queue: Mutex::new(Queue {
                 packets: VecDeque::new(),
                 bytes: 0,
@@ -132,14 +154,36 @@ impl Session {
         // The feed worker never WAITS for the writer: when the lock is held
         // (the writer is popping) this packet is dropped and the session is
         // flagged to re-gate to the next keyframe (invariant #10).
-        let mut q = match self.queue.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
+        // The lock is held only for a `VecDeque` operation (no I/O), so a
+        // short bounded spin almost always wins it; a multi-track window
+        // pushes several packets back to back and one lost race would
+        // otherwise discard a whole GOP. Past the spin the packet is dropped
+        // and the session re-gates (never an unbounded wait).
+        let mut q = {
+            let mut got = None;
+            for spin in 0..LOCK_SPINS {
+                match self.queue.try_lock() {
+                    Ok(guard) => {
+                        got = Some(guard);
+                        break;
+                    }
+                    Err(std::sync::TryLockError::Poisoned(p)) => {
+                        got = Some(p.into_inner());
+                        break;
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if spin + 1 < LOCK_SPINS {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            }
+            let Some(guard) = got else {
                 self.contended.store(true, Ordering::Release);
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 return;
-            }
+            };
+            guard
         };
         if q.closed {
             return;
@@ -167,7 +211,7 @@ impl Session {
             .front()
             .is_some_and(|(at, _)| now.saturating_duration_since(*at) > QUEUE_AGE);
         if q.open
-            && (q.packets.len() >= QUEUE_PACKETS
+            && (q.packets.len() >= self.packet_cap
                 || q.bytes.saturating_add(size) > QUEUE_BYTES
                 || stale)
         {
@@ -232,29 +276,77 @@ impl Session {
     }
 }
 
+/// One audio stream of the program.
+#[derive(Clone)]
+struct AudioSpec {
+    kind: StreamKind,
+    component: Component,
+    params: StreamCodecParameters,
+    time_base: Rational,
+    /// Coded samples per frame (AAC: 1024), for the tick span.
+    span: i64,
+    /// ISO-639-2 code for the PMT, if the output declared a language.
+    language: Option<String>,
+    name: String,
+}
+
 /// What every muxer of a feed needs (cloned per session).
 #[derive(Clone)]
 struct StreamSpec {
     video: (StreamCodecParameters, Rational),
-    audio: Option<(StreamCodecParameters, Rational)>,
+    /// Program mix first (the default), then the discrete tracks in order.
+    audio: Vec<AudioSpec>,
+}
+
+/// The ISO-639-2 (three-letter) code for a language tag, or `None` when it is
+/// not one this table or the tag itself can express. The MPEG-TS PMT language
+/// descriptor carries exactly three letters.
+fn iso639_2(tag: &str) -> Option<String> {
+    let primary = tag.split(['-', '_']).next()?.to_ascii_lowercase();
+    if !primary.chars().all(|c| c.is_ascii_lowercase()) {
+        return None;
+    }
+    let three = match primary.as_str() {
+        "en" => "eng",
+        "es" => "spa",
+        "fr" => "fra",
+        "de" => "deu",
+        "it" => "ita",
+        "pt" => "por",
+        "nl" => "nld",
+        "sv" => "swe",
+        "no" | "nb" => "nor",
+        "da" => "dan",
+        "fi" => "fin",
+        "pl" => "pol",
+        "cs" => "ces",
+        "ru" => "rus",
+        "uk" => "ukr",
+        "tr" => "tur",
+        "ar" => "ara",
+        "he" => "heb",
+        "hi" => "hin",
+        "zh" => "zho",
+        "ja" => "jpn",
+        "ko" => "kor",
+        other if other.len() == 3 => other,
+        _ => return None,
+    };
+    Some(three.to_owned())
 }
 
 /// The stream layout of `binding` for an MPEG-TS mux, or `None` when the
 /// rung cannot carry it (decision 3: left out, never an error): H.264 or HEVC
-/// in Annex-B framing, optional AAC with its `AudioSpecificConfig`.
+/// in Annex-B framing, then every carried AAC stream (program mix and discrete
+/// tracks, with its `AudioSpecificConfig`), at most [`MAX_SRT_AUDIO`].
 fn spec_of(binding: &EffectiveBinding) -> Option<StreamSpec> {
     use multiview_ffmpeg::NalFraming;
     if binding.video.framing != NalFraming::AnnexB {
         return None;
     }
-    // The first version carries the program-audio slot only. An output with
-    // discrete audio tracks is withheld from SRT (the ladder offers the next
-    // rung) rather than silently dropping its tracks.
-    if binding
-        .audio
-        .iter()
-        .any(|a| !matches!(a.kind, StreamKind::Audio))
-    {
+    let carried: Vec<&crate::output_window_registry::AudioDescriptor> =
+        binding.audio.iter().filter(|a| a.carried).collect();
+    if carried.len() > MAX_SRT_AUDIO {
         return None;
     }
     let codec = match binding.video.codec_id.as_str() {
@@ -269,20 +361,39 @@ fn spec_of(binding: &EffectiveBinding) -> Option<StreamSpec> {
         &[],
     )
     .ok()?;
-    let audio = match binding.audio_for(StreamKind::Audio) {
-        Some(a) => {
-            let asc = a.config.as_deref()?;
-            Some((
-                StreamCodecParameters::for_aac(a.sample_rate, a.channels, asc).ok()?,
-                a.time_base,
-            ))
-        }
-        None => None,
-    };
+    let mut audio = Vec::with_capacity(carried.len());
+    for a in carried {
+        let component = match a.kind {
+            StreamKind::Audio => Component::Audio,
+            StreamKind::AudioTrack(_) => Component::Track(a.track.clone()),
+            _ => return None,
+        };
+        let asc = a.config.as_deref()?;
+        audio.push(AudioSpec {
+            kind: a.kind,
+            component,
+            params: StreamCodecParameters::for_aac(a.sample_rate, a.channels, asc).ok()?,
+            time_base: a.time_base,
+            span: 1024,
+            language: a.language.as_deref().and_then(iso639_2),
+            name: a.title.clone().unwrap_or_else(|| a.track.clone()),
+        });
+    }
     Some(StreamSpec {
         video: (video, binding.video.time_base),
         audio,
     })
+}
+
+/// The audio menu the ladder answer carries, in PMT order.
+fn tracks_of(spec: &StreamSpec) -> Vec<SrtTrack> {
+    spec.audio
+        .iter()
+        .map(|a| SrtTrack {
+            name: a.name.clone(),
+            language: a.language.clone(),
+        })
+        .collect()
 }
 
 /// A feed's sessions and whether the feed is closed (one lock decides both,
@@ -552,7 +663,7 @@ impl CliCastSrt {
             redeemed.attachment.fence();
             return refuse("layout");
         };
-        let session = Session::new(Arc::clone(&redeemed.attachment));
+        let session = Session::with_audio(Arc::clone(&redeemed.attachment), spec.audio.len());
         {
             let weak = Arc::downgrade(&session);
             redeemed.attachment.set_closer(Box::new(move || {
@@ -663,6 +774,11 @@ impl CastSrt for CliCastSrt {
         if !self.available(config_id) {
             return None;
         }
+        let tracks = self
+            .binding_of(config_id)
+            .ok()
+            .and_then(|b| spec_of(&b))
+            .map(|spec| tracks_of(&spec))?;
         let selector = self.selectors.issue(
             token,
             &attachment.stream_id.clone(),
@@ -672,6 +788,7 @@ impl CastSrt for CliCastSrt {
             self.live.load(Ordering::Acquire),
         )?;
         Some(SrtOffer {
+            tracks,
             host: self.settings.host.clone(),
             port: self.settings.port,
             latency_ms: self.settings.latency_ms,
@@ -710,20 +827,24 @@ fn write_session(
     spec: &StreamSpec,
 ) -> Result<(), multiview_ffmpeg::FfmpegError> {
     let video = muxer.add_stream_from_parameters(&spec.video.0, spec.video.1)?;
-    let audio = match &spec.audio {
-        Some((params, tb)) => Some(muxer.add_stream_from_parameters(params, *tb)?),
-        None => None,
-    };
+    // Stream order is PMT order: the program mix first, then the tracks.
+    let mut audio: Vec<(StreamKind, usize)> = Vec::with_capacity(spec.audio.len());
+    for a in &spec.audio {
+        let index = muxer.add_stream_from_parameters(&a.params, a.time_base)?;
+        if let Some(language) = &a.language {
+            muxer.set_stream_metadata(index, "language", language)?;
+        }
+        audio.push((a.kind, index));
+    }
     muxer.arm_io_deadline(Some(WRITE_DEADLINE));
     muxer.write_header()?;
     while let Some(packet) = session.pop() {
         let index = match packet.kind() {
             StreamKind::Video => video,
-            StreamKind::Audio => match audio {
-                Some(i) => i,
+            kind => match audio.iter().find(|(k, _)| *k == kind) {
+                Some((_, i)) => *i,
                 None => continue,
             },
-            _ => continue,
         };
         muxer.arm_io_deadline(Some(WRITE_DEADLINE));
         muxer.write_packet(index, packet.into_owned_packet())?;
@@ -741,7 +862,7 @@ struct FeedWorker {
     stats: Arc<CastSrtStats>,
     video: Rational,
     cadence: Rational,
-    audio: Option<(Rational, i64)>,
+    audio: Vec<(StreamKind, Component, Rational, i64)>,
     held: Option<crate::output_window_registry::SubscriptionWindow>,
 }
 
@@ -758,9 +879,14 @@ impl FeedWorker {
             stats,
             video: binding.video.time_base,
             cadence: binding.video.cadence,
-            audio: binding
-                .audio_for(StreamKind::Audio)
-                .map(|a| (a.time_base, 1024_i64)),
+            audio: spec_of(binding)
+                .map(|spec| {
+                    spec.audio
+                        .into_iter()
+                        .map(|a| (a.kind, a.component, a.time_base, a.span))
+                        .collect()
+                })
+                .unwrap_or_default(),
             held: None,
         }
     }
@@ -823,17 +949,18 @@ impl FeedWorker {
                 StreamKind::Video => {
                     out.push((Component::Video, tick_of(pts, self.video, self.cadence)?));
                 }
-                StreamKind::Audio => {
-                    let (base, span) = self.audio?;
-                    let first = tick_of(pts, base, self.cadence)?;
-                    let last = tick_of(pts.checked_add(span - 1)?, base, self.cadence)?;
+                kind => {
+                    // A stream the program does not describe has no identity:
+                    // the caller fences (never serves unlabelled audio).
+                    let (_, component, base, span) =
+                        self.audio.iter().find(|(k, _, _, _)| *k == kind)?;
+                    let first = tick_of(pts, *base, self.cadence)?;
+                    let last = tick_of(pts.checked_add(*span - 1)?, *base, self.cadence)?;
                     if last < first || last - first > 64 {
                         return None;
                     }
-                    out.extend((first..=last).map(|t| (Component::Audio, t)));
+                    out.extend((first..=last).map(|t| (component.clone(), t)));
                 }
-                // The SRT rung carries the program-audio slot only.
-                _ => {}
             }
         }
         Some(out)
@@ -876,9 +1003,6 @@ impl FeedWorker {
         self.stats.windows.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         for packet in packets {
-            if matches!(packet.kind(), StreamKind::AudioTrack(_)) {
-                continue;
-            }
             for s in &passed {
                 s.push(packet, now);
             }

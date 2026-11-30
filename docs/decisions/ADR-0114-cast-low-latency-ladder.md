@@ -152,7 +152,7 @@ One decoder means a switch is always visible. The rules keep switches rare and o
   (same encoder) or ends it with reason `feed-changed`; the receiver then re-attaches on the same rung without
   counting a failure.
 - **Tracks (#418).** A rung is offered only if it carries what the session needs. HLS carries every audio and
-  subtitle slot. MoQ and SRT carry every audio slot and no WebVTT subtitles in the first version; WebRTC carries
+  subtitle slot. MoQ and SRT carry every audio slot (SRT up to 8 audio streams, one PID each, ISO-639 in the PMT, names in the ladder answer; see [cast-srt-rung](../architecture/cast-srt-rung.md)) and no WebVTT subtitles in the first version; WebRTC carries
   one audio track. When the operator enables a subtitle track, or picks an audio track the playing rung does not
   carry, the receiver moves to the best rung that carries it (HLS for subtitles). This is an operator action and
   counts as neither failure nor memory.
@@ -390,7 +390,9 @@ The answer:
   ICE-TCP candidates on TCP 443 together (Read: [front door](../architecture/network-front-door.md) "Slice 4
   PR2"), so a network without UDP costs no extra round trip.
 - For `srt`, `attach` is `{ "rung": "srt", "host": "<public host>", "port": 9010, "latency_ms": 250,
-  "sid": "<22 characters>", "expires_in_ms": 30000 }`. `sid` is a one-time selector, not a secret: SRT sends
+  "sid": "<22 characters>", "expires_in_ms": 30000, "audio": [{ "name": "Program", "language": "eng" }] }`.
+  `audio` lists the program's audio streams in PMT order (first = default, at most 8; the engine leaves `srt`
+  out for a larger set and for a receiver that needs subtitles). `sid` is a one-time selector, not a secret: SRT sends
   it in clear. The app derives the passphrase from the token and `sid` (decision 5.7).
 - For `hls`, `attach` is `{ "rung": "hls" }`.
 

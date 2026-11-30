@@ -608,8 +608,15 @@ fn attach_srt(
         attachment.fence();
         return None;
     };
+    let audio: Vec<serde_json::Value> = offer
+        .tracks
+        .iter()
+        .take(crate::cast_srt::MAX_SRT_AUDIO)
+        .map(|t| serde_json::json!({ "name": t.name, "language": t.language }))
+        .collect();
     Some(serde_json::json!({
         "rung": "srt",
+        "audio": audio,
         "host": host,
         "port": offer.port,
         "latency_ms": offer.latency_ms,

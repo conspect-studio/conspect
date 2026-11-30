@@ -51,6 +51,9 @@ object LadderRequest {
     }
 }
 
+/** One audio stream the engine put in the SRT program: the slot's menu name and its ISO-639-2 language, if any. */
+data class AudioSlot(val name: String, val language: String?)
+
 /** What the engine said to a ladder call. */
 sealed class LadderAnswer {
     data class Srt(
@@ -59,6 +62,8 @@ sealed class LadderAnswer {
         val latencyMs: Int,
         val sid: String,
         val expiresInMs: Long,
+        /** The audio streams of the SRT program in PMT order (first = default); empty when the engine sent none. */
+        val audio: List<AudioSlot> = emptyList(),
     ) : LadderAnswer()
 
     /** Play HLS: an `hls` attach, an unknown rung (moq, webrtc: two rungs only here), or an old engine. */
@@ -147,6 +152,19 @@ object LadderParser {
         }
     }
 
+    /** At most 8 entries; a malformed entry ends the list (the app then falls back to player-derived labels). */
+    internal fun audioSlots(v: Any?): List<AudioSlot> {
+        val arr = v as? org.json.JSONArray ?: return emptyList()
+        val out = ArrayList<AudioSlot>()
+        for (i in 0 until minOf(arr.length(), 8)) {
+            val o = arr.optJSONObject(i) ?: break
+            val name = (o.opt("name") as? String)?.filter { it.code in 0x20..0x7e || it.code > 0xa0 }?.take(64) ?: break
+            val lang = (o.opt("language") as? String)?.takeIf { it.length == 3 && it.all { c -> c in 'a'..'z' } }
+            out.add(AudioSlot(name, lang))
+        }
+        return out
+    }
+
     private fun srt(a: JSONObject): LadderAnswer {
         val host = a.opt("host") as? String ?: return LadderAnswer.Unusable
         val port = longOf(a.opt("port")) ?: return LadderAnswer.Unusable
@@ -159,6 +177,6 @@ object LadderParser {
         val expires = if (a.has("expires_in_ms")) {
             longOf(a.opt("expires_in_ms"))?.takeIf { it in 1L..3_600_000L } ?: return LadderAnswer.Unusable
         } else 30_000L
-        return LadderAnswer.Srt(host, port.toInt(), latency, sid, expires)
+        return LadderAnswer.Srt(host, port.toInt(), latency, sid, expires, audioSlots(a.opt("audio")))
     }
 }

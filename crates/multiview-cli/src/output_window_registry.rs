@@ -141,6 +141,23 @@ pub(crate) struct AudioDescriptor {
     pub(crate) channels: u32,
     pub(crate) config: Option<Vec<u8>>,
     pub(crate) time_base: Rational,
+    /// ISO-639 language of the output's audio slot for this stream, if any.
+    pub(crate) language: Option<String>,
+    /// The output's menu label for this stream (slot name, else route title).
+    pub(crate) title: Option<String>,
+    /// Whether THIS output carries the stream (its windows contain it). The
+    /// descriptor list names every opened stream; a cast output's selection
+    /// may carry fewer.
+    pub(crate) carried: bool,
+}
+
+/// Per-output metadata of one carried audio stream (see [`OpenedRenditions`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AudioMeta {
+    /// Stream slot: 0 is the program mix, track `i` is `i + 1`.
+    pub(crate) slot: usize,
+    pub(crate) language: Option<String>,
+    pub(crate) title: Option<String>,
 }
 impl AudioDescriptor {
     /// Descriptor from the **opened** audio encoder snapshot plus the running
@@ -164,6 +181,9 @@ impl AudioDescriptor {
             channels: u32::try_from(bus.channel_count()).unwrap_or(0),
             config: params.codec_config_bytes(),
             time_base,
+            language: None,
+            title: None,
+            carried: true,
         }
     }
 }
@@ -1075,6 +1095,10 @@ pub(crate) struct OpenedRenditions<'a> {
     pub(crate) bus: Option<AudioFormat>,
     /// Declared discrete track identities, in the same order as `audio_tracks`.
     pub(crate) declared_tracks: &'a [String],
+    /// Per output index: the audio streams that output carries, with the
+    /// language and label it advertises. An index with no entry carries every
+    /// opened stream.
+    pub(crate) output_audio_meta: &'a [Vec<AudioMeta>],
     /// The run's program/source authorization axes.
     pub(crate) dependencies: &'a [Dependency],
     /// The effective-configuration generation of this build.
@@ -1127,6 +1151,17 @@ impl OpenedRenditions<'_> {
                     audio.push(AudioDescriptor::from_opened(
                         &track, kind, params, *time_base, bus,
                     ));
+                }
+            }
+            if let Some(meta) = self.output_audio_meta.get(index) {
+                for (slot, descriptor) in audio.iter_mut().enumerate() {
+                    match meta.iter().find(|m| m.slot == slot) {
+                        Some(m) => {
+                            descriptor.language.clone_from(&m.language);
+                            descriptor.title.clone_from(&m.title);
+                        }
+                        None => descriptor.carried = false,
+                    }
                 }
             }
             let mut dependencies = self.dependencies.to_vec();
@@ -1429,6 +1464,9 @@ pub(crate) mod tests {
                 channels: 2,
                 config: Some(vec![0x12, 0x10]),
                 time_base: Rational::new(1, 48_000),
+                language: None,
+                title: None,
+                carried: true,
             }],
             dependencies: vec![
                 Dependency {

@@ -16,6 +16,41 @@ The output clock, the encoder and the bake consumer are unchanged. The feed is
 a subscriber of the existing effective-output registry (one subscription per cast
 output, however many apps), so no encoder is added (invariant #7).
 
+## Multi-track audio (ADR-0114 slice 6b)
+
+The first version withheld SRT from any output with discrete audio tracks. Now
+the program is video, then the program mix as the first (default) audio PID,
+then each discrete track the output carries as a further audio PID in the
+output's order (PIDs 0x101.. from libav's MPEG-TS muxer). The cap is
+`MAX_SRT_AUDIO` = 8 audio streams; a larger set is left out of the ladder
+(`available` is false, HLS carries it), never truncated.
+
+* **Names and languages.** Each stream's PMT ISO-639-2 language descriptor is
+  the slot's `language` (two-letter tags map to three letters). MPEG-TS has no
+  per-stream title, so the names travel in the ladder answer
+  (`attach.audio: [{name, language}]`, PMT order). The app maps them by index
+  and only when the count equals the player's audio groups.
+* **Identity (decision 5.4).** Every audio packet is judged per component
+  (`Audio`, `Track(name)`) by the same gate as before; a packet of a stream the
+  binding does not describe fences the attachment.
+* **Bounds.** Same ceilings (8 MiB, 2 s, 5 s write deadline). The packet cap
+  grows by 128 per extra audio stream (512 + 6 x 128 = 1 280 for cast-1) so six
+  tracks at ~47 packets/s each do not overflow a healthy session; the byte and
+  age ceilings are unchanged, so worst-case memory stays 16 x (8 + 2) MiB.
+  `Session::push` retries `try_lock` up to 64 times with `yield_now` (the lock
+  covers one `VecDeque` operation, no I/O) before it drops and re-gates; it
+  never waits. A window pushes several packets back to back and one lost race
+  used to discard a GOP.
+* **Subtitles.** Not carried: WebVTT has no MPEG-TS carriage libav writes, and
+  in-band DVB/CEA-608 would need a caption encoder on the engine (not built). A
+  receiver that sends `need.subtitles = true` is not offered `srt` (HLS carries
+  WebVTT). The app's track menu lists text groups if a stream ever has them, but
+  the engine does not send any today, and the app does not yet request
+  subtitles in its ladder call.
+* **Android TV.** MENU (or a long press of the centre button) opens an audio and
+  text track dialog driven by the D-pad; the choice is a Media3
+  `TrackSelectionOverride`, so no reconnect.
+
 ## Bounds (invariant #10: drop, never grow, never await a client)
 
 | Hand-off | Count | Bytes | Age | When reached |
@@ -69,6 +104,12 @@ reached only if every app stalls at once.
   a never-reading consumer plus 160 failed connects while 720 x 200 KiB access units are
   offered (producer offers stay in milliseconds; queue overflows discard and re-gate);
   the three queue ceilings deterministically.
+* Multi-track: a libsrt caller with seven audio streams (mix + six tracks)
+  ffprobes seven AAC streams tagged `eng, eng, fra, deu, spa, eng, fra`, each
+  PID carries payload; an output over the cap is not available; the chaos test
+  offers 720 windows of video plus seven audio packets to a consumer that never
+  reads and asserts offers stay in milliseconds and the queue never exceeds its
+  packet or byte ceiling.
 * `multiview-control` `cast_srt` (selector, budgets, HKDF vector) and `srt_rung`
   route tests (offered only to an Android TV claim, registered only after
   authentication, revoked token and engine-minted label refused).
