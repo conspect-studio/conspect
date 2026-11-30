@@ -106,7 +106,7 @@ cast-media-player {
 .remote-tag { margin-inline-start: auto; font-size: 1.3rem; font-weight: 700; white-space: nowrap; color: var(--blue);
   border: 0.15rem solid currentColor; border-radius: 0.5rem; padding: 0.1rem 0.6rem; }
 .remote-val { margin-inline-start: auto; display: flex; align-items: center; font-family: var(--mono); font-size: 1.8rem; color: var(--text-1); white-space: nowrap; }
-.remote-val-arrow { color: var(--text-3); padding: 0 0.8rem; }
+.remote-val-arrow { color: var(--text-2); padding: 0 0.8rem; }
 
 .remote-row.is-selected { font-weight: 700; }
 .remote-vrow.is-sep { margin-top: 1rem; }
@@ -129,3 +129,4 @@ cast-media-player {
 .remote-st-v.is-bad { color: var(--red); }
 .remote-st-v.is-ok { color: var(--green); }
 .remote-row.is-disabled { opacity: 0.6; }
+#remote-stats:focus { outline: 0.25rem solid var(--blue); outline-offset: 0.2rem; border-radius: 0.6rem; }

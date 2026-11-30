@@ -956,6 +956,7 @@
   /** UNVERIFIED on a device: CAF pauses on visibilitychanged(false); resume when the app is visible again. */
   function onVisibility(e) {
     info('visibility', e && e.isVisible);
+    if (e && e.isVisible === false) { remoteClose(); }
     if (e && e.isVisible && current && !terminal &&
         playerManager.getPlayerState() === messages.PlayerState.PAUSED) {
       playerManager.play();
@@ -1153,7 +1154,7 @@
       playing: 'Playing', buffering: 'Buffering', loading: 'Connecting', paused: 'Paused', reconnecting: 'Reconnecting',
       behind: '{0} s behind live', latencyUnknown: 'latency unknown', rung: 'via {0}', live: 'LIVE',
       mono: 'Mono', stereo: 'Stereo', surround: '{0} channels',
-      hint: 'Up/Down: choose \u00b7 OK: apply \u00b7 Left/Right: tabs \u00b7 Info: stats \u00b7 Hold: jump \u00b7 Back: close',
+      hint: 'Up/Down: choose \u00b7 OK: apply \u00b7 Left/Right: tabs \u00b7 Back: close',
       hintStats: 'Info: back to settings \u00b7 Left/Right: tab \u00b7 Up/Down: scroll \u00b7 Back: close',
       changed: '{0}: {1}',
       auto: 'Auto', autoNote: 'Chooses the fastest transport that works', q_hls: 'HLS', q_hlsNote: 'Most compatible, about 7 s behind live',
@@ -1178,7 +1179,7 @@
       playing: 'Wiedergabe', buffering: 'Puffern', loading: 'Verbinden', paused: 'Pausiert', reconnecting: 'Neu verbinden',
       behind: '{0} s hinter Live', latencyUnknown: 'Latenz unbekannt', rung: 'via {0}', live: 'LIVE',
       mono: 'Mono', stereo: 'Stereo', surround: '{0} Kan\u00e4le',
-      hint: 'Hoch/Runter: w\u00e4hlen \u00b7 OK: \u00fcbernehmen \u00b7 Links/Rechts: Tabs \u00b7 Info: Statistik \u00b7 Halten: springen \u00b7 Zur\u00fcck: schlie\u00dfen',
+      hint: 'Hoch/Runter: w\u00e4hlen \u00b7 OK: \u00fcbernehmen \u00b7 Links/Rechts: Tabs \u00b7 Zur\u00fcck: schlie\u00dfen',
       hintStats: 'Info: zur\u00fcck zu den Einstellungen \u00b7 Links/Rechts: Tab \u00b7 Hoch/Runter: scrollen \u00b7 Zur\u00fcck: schlie\u00dfen',
       changed: '{0}: {1}',
       auto: 'Automatisch', autoNote: 'W\u00e4hlt den schnellsten funktionierenden Transport', q_hls: 'HLS', q_hlsNote: 'Am kompatibelsten, etwa 7 s hinter Live',
@@ -1203,7 +1204,7 @@
       playing: 'Lecture', buffering: 'Mise en m\u00e9moire tampon', loading: 'Connexion', paused: 'En pause', reconnecting: 'Reconnexion',
       behind: '{0} s de retard sur le direct', latencyUnknown: 'latence inconnue', rung: 'via {0}', live: 'DIRECT',
       mono: 'Mono', stereo: 'St\u00e9r\u00e9o', surround: '{0} canaux',
-      hint: 'Haut/Bas : choisir \u00b7 OK : valider \u00b7 Gauche/Droite : onglets \u00b7 Info : stats \u00b7 Maintenir : sauter \u00b7 Retour : fermer',
+      hint: 'Haut/Bas : choisir \u00b7 OK : valider \u00b7 Gauche/Droite : onglets \u00b7 Retour : fermer',
       hintStats: 'Info : retour aux r\u00e9glages \u00b7 Gauche/Droite : onglet \u00b7 Haut/Bas : d\u00e9filer \u00b7 Retour : fermer',
       changed: '{0} : {1}',
       auto: 'Auto', autoNote: 'Choisit le transport le plus rapide qui fonctionne', q_hls: 'HLS', q_hlsNote: 'Le plus compatible, environ 7 s de retard',
@@ -1228,7 +1229,7 @@
       playing: 'Reproduciendo', buffering: 'Almacenando en b\u00fafer', loading: 'Conectando', paused: 'En pausa', reconnecting: 'Reconectando',
       behind: '{0} s por detr\u00e1s del directo', latencyUnknown: 'latencia desconocida', rung: 'v\u00eda {0}', live: 'DIRECTO',
       mono: 'Mono', stereo: 'Est\u00e9reo', surround: '{0} canales',
-      hint: 'Arriba/Abajo: elegir \u00b7 OK: aplicar \u00b7 Izquierda/Derecha: pesta\u00f1as \u00b7 Info: estad\u00edsticas \u00b7 Mantener: saltar \u00b7 Atr\u00e1s: cerrar',
+      hint: 'Arriba/Abajo: elegir \u00b7 OK: aplicar \u00b7 Izquierda/Derecha: pesta\u00f1as \u00b7 Atr\u00e1s: cerrar',
       hintStats: 'Info: volver a los ajustes \u00b7 Izquierda/Derecha: pesta\u00f1a \u00b7 Arriba/Abajo: desplazar \u00b7 Atr\u00e1s: cerrar',
       changed: '{0}: {1}',
       auto: 'Autom\u00e1tico', autoNote: 'Elige el transporte m\u00e1s r\u00e1pido que funcione', q_hls: 'HLS', q_hlsNote: 'El m\u00e1s compatible, unos 7 s de retraso',
@@ -1248,7 +1249,7 @@
       e_generic_t: 'Reproducci\u00f3n detenida', e_generic: 'La reproducci\u00f3n ha fallado', e_generic_n: 'Vuelve a emitir. Si sigue fallando, da el c\u00f3digo de abajo a tu administrador.'
     }
   };
-  var REMOTE_HIDE_MS = 15000;                 // the sheet closes after this long without a key
+  var REMOTE_HIDE_MS = 30000;                 // the sheet closes after this long without a key
   var REMOTE_HIDE_STATS_MS = 90000;           // longer on the stats tab: people read it
   var REMOTE_TICK_MS = 500;                   // stats and header refresh while the sheet is open: 2 per second
   var LONG_PRESS_MS = 600;
@@ -1281,7 +1282,7 @@
    * What a key press means: 'open', 'close', 'up', 'down', 'left', 'right', 'select', 'stats' or null.
    * Handles DOM `key` names and the keyCodes of Android TV / Google TV remotes (DPAD 19-23, Back 4, Menu 82/93,
    * Info 457, Captions 460), webOS Back 461 and Tizen Back 10009. While the sheet is closed every D-pad, OK, Menu,
-   * Settings and Back key opens it ('open'; Captions 'open-text', Info 'open-stats'); while open, Info toggles the stats tab ('stats'), and
+   * Settings key opens it ('open'; Captions 'open-text', Info 'open-stats'); Back while closed is left to the platform; while open, Info toggles the stats tab ('stats'), and
    * Back, Menu and the others close it.
    */
   function classifyKey(e, isOpen) {
@@ -1302,14 +1303,15 @@
       if (dir) { return dir; }
       if (ok) { return 'select'; }
       if (info) { return 'stats'; }
+      if (c === 460 || k === 'ClosedCaptionToggle' || k === 'Subtitle') { return 'text'; }   // the captions key jumps to Subtitles
+      if (k === 'Tab') { return 'tab'; }
       if (back || menu) { return 'close'; }
       return null;
     }
     if (c === 460 || k === 'ClosedCaptionToggle' || k === 'Subtitle') { return 'open-text'; }   // the captions key lands on Subtitles
     if (info) { return 'open-stats'; }                                                          // Info lands on the stats
     if (dir || menu || ok) { return 'open'; }   // the first press of any navigation key opens the sheet; the second acts
-    if (back) { return 'open'; }                // Back also opens it (Google TV may deliver Back to the page); Back again closes
-    return null;
+    return null;                                // Back while the sheet is closed is the platform's: it leaves the app as on any TV
   }
 
   /** "de" -> "Deutsch" in the language itself when the TV's engine has Intl.DisplayNames; else the code. */
@@ -1582,7 +1584,7 @@
   function collectNerd(force) {
     if (!current) { return null; }
     var t0 = now();
-    if (!force && nerdCache && t0 - nerdAt < 450) { return nerdCache; }   // remoteRenderStats never forces: the 500 ms tick reads the cache window edge
+    if (!force && nerdCache && t0 - nerdAt < 600) { return nerdCache; }   // remoteRenderStats never forces: the 500 ms tick reads the cache window edge
     var st = {};
     try { st = playerManager.getStats() || {}; } catch (e) { st = {}; }
     var video = mediaElement();
@@ -1699,9 +1701,16 @@
     } catch (e) { info('subtitle style not applied:', e && e.message); }
   }
 
+  var channelCache = {};                      // trackId -> channel count, per load: the variant list never changes under it
+  var channelCacheLoad = -1;
   function channelsOf(track) {
+    if (channelCacheLoad !== loadGeneration) { channelCache = {}; channelCacheLoad = loadGeneration; }
+    var id = track && track.trackId;
+    if (channelCache[id] !== undefined) { return channelCache[id]; }
     var v = activeVariantForTrack(track);
-    return v ? v.channelsCount || null : null;
+    var n = v ? v.channelsCount || null : null;
+    if (n !== null) { channelCache[id] = n; }
+    return n;
   }
 
   function activeVariantForTrack(track) {
@@ -1736,6 +1745,10 @@
     var box = document.getElementById(boxId);
     while (box.firstChild) { box.removeChild(box.firstChild); }
     var out = [];
+    var group = remoteMake('div', 'remote-group');
+    group.setAttribute('role', 'radiogroup');
+    group.setAttribute('aria-labelledby', 'remote-tab-' + ['remote-audio', 'remote-text', 'remote-quality'].indexOf(boxId));
+    box.appendChild(group);
     for (var r = 0; r < list.length; r++) {
       var b = remoteMake('div', 'remote-row' + (list[r].selected ? ' is-selected' : '') + (list[r].disabled ? ' is-disabled' : ''));
       b.setAttribute('role', 'radio');
@@ -1754,24 +1767,19 @@
         tag.setAttribute('aria-hidden', 'true');
         b.appendChild(tag);
       }
-      box.appendChild(b);
+      group.appendChild(b);
       out.push(b);
     }
     if (emptyText) { box.appendChild(remoteMake('div', 'remote-empty', emptyText)); }
     for (var v = 0; valueRows && v < valueRows.length; v++) {
       var vr = remoteMake('div', 'remote-vrow' + (v === 0 ? ' is-sep' : ''));
-      vr.setAttribute('role', 'spinbutton');
-      vr.setAttribute('aria-valuetext', valueRows[v].value);
-      vr.setAttribute('aria-valuemin', '0');
-      vr.setAttribute('aria-valuemax', String(valueRows[v].count - 1));
-      vr.setAttribute('aria-valuenow', String(valueRows[v].index));
-      vr.setAttribute('aria-label', valueRows[v].label);
+      vr.setAttribute('role', 'button');
+      vr.setAttribute('aria-label', valueRows[v].label + ': ' + valueRows[v].value);
       vr.setAttribute('tabindex', '-1');
       vr.appendChild(remoteMake('span', 'remote-label', valueRows[v].label));
       var val = remoteMake('span', 'remote-val');
-      val.appendChild(remoteMake('span', 'remote-val-arrow', '\u25c2'));
       val.appendChild(remoteMake('span', 'remote-val-text', valueRows[v].value));
-      val.appendChild(remoteMake('span', 'remote-val-arrow', '\u25b8'));
+      val.appendChild(remoteMake('span', 'remote-val-arrow', '\u21bb'));       // OK cycles to the next value
       vr.appendChild(val);
       vr.setAttribute('data-style', valueRows[v].style);
       box.appendChild(vr);
@@ -1787,7 +1795,7 @@
     for (var pi = 0; pi < 4; pi++) {
       var pe = document.getElementById(panes[pi]);
       pe.setAttribute('aria-labelledby', 'remote-tab-' + pi);
-      if (pi < 3) { pe.setAttribute('role', 'radiogroup'); } else { pe.setAttribute('role', 'tabpanel'); }
+      pe.setAttribute('role', 'tabpanel');
     }
     var box = document.getElementById('remote-tabs');
     while (box.firstChild) { box.removeChild(box.firstChild); }
@@ -1810,7 +1818,7 @@
     var rows = buildRows(loadedTracks(), S, channelsOf);
     rows.quality = qualityRows();
     var styleRows = subtitleStyleRows();
-    var sig = JSON.stringify([rows.audio.map(function (r) { return [r.id, r.label, r.selected]; }), rows.text, rows.quality.map(function (r) { return [r.id, r.selected, r.disabled]; }), styleRows, tracksReady, rungs('mode'), rungs('rung')]);
+    var sig = JSON.stringify([rows.audio.map(function (r) { return [r.id, r.label, r.selected, r.sub]; }), rows.text, rows.quality.map(function (r) { return [r.id, r.selected, r.disabled]; }), styleRows, tracksReady, rungs('mode'), rungs('rung')]);
     var statusEl = document.getElementById('remote-status');
     var hdr = buildStats() || {};          // once per tick: status line and badges share it
     var text = remoteStatusText(hdr);
@@ -1897,6 +1905,7 @@
       }
     }
     document.getElementById('remote-hint').textContent = remotePos.tab === 3 ? remoteStrings.hintStats : remoteStrings.hint;
+    if (remotePos.tab === 3 && remotePos.row === 0) { return; }     // the stats pane itself holds the focus (see remoteMove)
     var cur = remotePos.row === -1 ? remoteTabEls[remotePos.tab] : (remoteButtons[remotePos.tab] && remoteButtons[remotePos.tab][remotePos.row]);
     if (cur) {
       try { cur.focus(); } catch (e) { /* not focusable */ }
@@ -1930,6 +1939,7 @@
     remoteOpen = false;
     nerdCache = null;
     heldKeys = {};
+    consumedKeys = {};
     if (remoteEl) { remoteEl.setAttribute('hidden', ''); remoteEl.setAttribute('data-open', 'false'); }
     try {
       if (remoteReturnFocus && remoteReturnFocus.focus && remoteReturnFocus !== document.body) { remoteReturnFocus.focus(); }
@@ -2047,6 +2057,8 @@
     var before = remotePos.tab;
     if ((action === 'up' || action === 'down') && remotePos.tab === 3) {
       var box = document.getElementById('remote-stats');
+      if (action === 'down' && remotePos.row === -1) { remotePos = { tab: 3, row: 0 }; box.setAttribute('tabindex', '0'); try { box.focus(); } catch (eF) { /* none */ } return; }
+      if (action === 'up' && box.scrollTop <= 0) { remotePos = { tab: 3, row: -1 }; remoteFocus(); return; }
       box.scrollTop += (action === 'down' ? 1 : -1) * box.clientHeight * 0.8;
       return;
     }
@@ -2070,7 +2082,7 @@
    */
   function onRemoteKey(e) {
     if (e && e.repeat) {
-      if (!remoteOpen) { return; }
+      if (!remoteOpen || !classifyKey(e, true)) { return; }     // media and volume keys pass through, held or not
       consumedKeys[keyId(e)] = true; e.preventDefault(); e.stopPropagation();
       var h = heldKeys[keyId(e)] || (heldKeys[keyId(e)] = { at: now(), fired: false });
       if (!h.fired && now() - h.at >= LONG_PRESS_MS) {
@@ -2082,11 +2094,8 @@
     }
     var action = classifyKey(e, remoteOpen);
     heldKeys[keyId(e)] = { at: now(), fired: false };
-    logKey(e, action);
+    if (action) { logKey(e, action); }          // unhandled keys (volume, media) are not logged or reported
     // Back must always be able to leave the app: it opens the sheet once, and a second Back soon after closing it is left alone.
-    if ((action === 'open') && isBackKey(e)) {
-      if (now() - lastBackCloseAt < BACK_GRACE_MS) { return; }
-    }
     if (action === 'close' && isBackKey(e)) { lastBackCloseAt = now(); }
     if (!action) { return; }
     if (action === 'open' || action === 'open-text' || action === 'open-stats') {
@@ -2103,6 +2112,8 @@
     if (action === 'close') { remoteClose(); return; }
     remoteArmHide();
     if (remoteNote) { remoteNote = ''; remoteSig = ''; }
+    if (action === 'tab') { remoteMove(e.shiftKey ? 'up' : 'down'); return; }     // keyboard Tab walks the sheet and never leaves it
+    if (action === 'text') { remotePos = { tab: 1, row: -1 }; remoteStatsSig = ''; remoteRender(true); return; }
     if (action === 'stats') { remoteToggleStats(); return; }
     if (action === 'select') { remoteSelect(); return; }
     remoteMove(action);

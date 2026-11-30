@@ -375,8 +375,8 @@ async function caseG() {
     checks.push(check('MENU (keyCode 82) opens it again', (await panel(ctx)).visible, 'visible', 'visible'));
     await press(ctx, 'Escape', 27);
     await press(ctx, 'ContextMenu', 93);
-    await sleep(15600);
-    checks.push(check('the panel auto-hides after 15 s without a key', !(await panel(ctx)).visible, 'hidden', 'hidden'));
+    await sleep(30600);
+    checks.push(check('the panel auto-hides after 30 s without a key', !(await panel(ctx)).visible, 'hidden', 'hidden'));
     checks.push(check('zero CSP violations', (await ctx.log.csp()).length === 0, (await ctx.log.csp()).length, '0'));
     return { name: 'g-remote-panel', checks, metrics: m };
   } finally { await ctx.close(); }
@@ -412,7 +412,7 @@ async function caseH() {
     await sleep(600);
     await shot(ctx, '03-sheet-audio');
     let s = await sheetState(ctx);
-    checks.push(check('sheet opens on the Audio tab with a live badge and the hint line', s.open && s.tab === 'audio' && /LIVE/.test(s.badge) && /Info: stats/.test(s.hint), JSON.stringify(s).slice(0, 200), 'audio + LIVE + hint'));
+    checks.push(check('sheet opens on the Audio tab with a live badge and the hint line', s.open && s.tab === 'audio' && /LIVE/.test(s.badge) && /Left\/Right: tabs/.test(s.hint), JSON.stringify(s).slice(0, 200), 'audio + LIVE + hint'));
     await press(ctx, 'ArrowUp', 38); await press(ctx, 'ArrowRight', 39);
     s = await sheetState(ctx); await sleep(300); await shot(ctx, '04-sheet-subtitles');
     checks.push(check('Up then Right moves to the Subtitles tab', s.tab === 'text', s.tab, 'text'));

@@ -26,9 +26,10 @@ if (pure && cat && clean && lang) {
   check('closed: Captions lands on Subtitles, Info on stats', k('', 460, false) === 'open-text' && k('Info', 457, false) === 'open-stats' && k('', 457, false) === 'open-stats', 'ok');
   // P6: the first D-pad press opens our panel (CAF's native bar must never be the thing a Google TV user reaches)
   for (const [n, key, code] of [['ArrowUp', 'ArrowUp', 38], ['DPAD_UP', '', 19], ['DPAD_DOWN', '', 20], ['DPAD_LEFT', '', 21], ['DPAD_RIGHT', '', 22],
-    ['ArrowRight', 'ArrowRight', 39], ['Settings', 'Settings', 0], ['Escape', 'Escape', 27], ['Android Back', '', 4]]) {
+    ['ArrowRight', 'ArrowRight', 39], ['Settings', 'Settings', 0]]) {
     check(`closed: ${n} opens`, k(key, code, false) === 'open', k(key, code, false));
   }
+  for (const [n, key, code] of [['Escape', 'Escape', 27], ['Android Back', '', 4], ['webOS Back', '', 461]]) check(`closed: ${n} is left to the platform`, k(key, code, false) === null, k(key, code, false));
   for (const [n, key, code] of [['letter a', 'a', 65], ['volume', 'AudioVolumeUp', 175], ['letter i', 'i', 73]]) {
     check(`closed: ${n} is ignored`, k(key, code, false) === null, k(key, code, false));
   }
@@ -68,6 +69,7 @@ if (pure && cat && clean && lang) {
   check('a tab without rows keeps the focus on the strip', mv({ tab: 2, row: 1 }, 'right', lens) === '{"tab":3,"row":-1}', mv({ tab: 2, row: 1 }, 'right', lens));
   check('null direction re-clamps after the list shrank', mv({ tab: 0, row: 5 }, null) === '{"tab":0,"row":2}', mv({ tab: 0, row: 5 }, null));
   check('long-press jumps: top, bottom, first tab, last tab', mv({ tab: 1, row: 2 }, 'top') === '{"tab":1,"row":0}' && mv({ tab: 1, row: 0 }, 'bottom') === '{"tab":1,"row":3}' && mv({ tab: 2, row: 1 }, 'firsttab').startsWith('{"tab":0') && mv({ tab: 0, row: 1 }, 'lasttab') === '{"tab":3,"row":-1}', 'ok');
+  check('open: Captions jumps to subtitles, Tab is swallowed', k('', 460, true) === 'text' && k('Tab', 9, true) === 'tab', 'ok');
   check('Info while open means stats', k('Info', 457, true) === 'stats' && k('', 457, true) === 'stats', 'ok');
 
   // stats rows: full object, partial object, hostile object

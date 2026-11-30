@@ -591,7 +591,9 @@
       if (S.rung !== 'hls') { done(true); return; }
       S.busy = true;
       var myA = ++S.attempt;
+      var guardA = setTimeout(function () { if (cur(S, myA)) { S.busy = false; done(false); } }, 8000);
       P.call(null, function (answer) {
+        clearTimeout(guardA);
         if (!cur(S, myA)) { return; }
         S.busy = false;
         L.onAnswer(answer);
