@@ -68,8 +68,12 @@
   // the 2 s segment cycle the load falls, plus the time to fetch a new segment). That 3.4 s spread only fits the
   // 6 to 10 s target with a delay of 6.5. The buffer swings between 4.2 and 6.7 s; a delay of 6 held 3.5 to 5.5 s
   // and froze for 0.25 s in a 5 s network hiccup, where 6.5 kept 1.1 to 1.5 s and did not.
-  // Fast preset, for the engine's `[cast] segment_ms = 1000` (video.m3u8 lists ~1.0 s EXTINFs): presentation delay 3 s (3 segments), rebufferingGoal and autoResumeDuration 1.5 s, bufferingGoal 6 s. The
-  // engine keeps a 10-segment window = 10 s seekable, above every goal (6 segments under CAF's 10 s goal loops).
+  // Fast preset, for the engine's `[cast] segment_ms = 1000` (video.m3u8 lists ~1.0 s EXTINFs). Measured on a real host:
+  // segment publish interval p50 1.00 s, p99 1.75 s, max 3.5 s (9 gaps > 1.5 s per 5 min), so the old 3 s delay / 1.5 s
+  // goals rebuffered. Base margin: presentation delay 5 s, rebufferingGoal and autoResumeDuration 2.5 s, bufferingGoal
+  // 10 s, bufferBehind 10 s. The margin is adaptive (see <margin-pure>): every stall adds a 0.5 s step to the delay and
+  // the goals (cap +3 s), given back one step per 5 minutes of stable playback. The engine keeps a 10-segment window
+  // = 10 s seekable: delay + rebufferingGoal must stay inside it (6 segments under CAF's 10 s goal loops).
   var PRESENTATION_DELAY_S = 6.5;
   var RETRY = { maxAttempts: 6, baseDelay: 500, backoffFactor: 1.5, fuzzFactor: 0.5, timeout: 8000 };
   var SHAKA_CONFIG = {
@@ -78,18 +82,44 @@
     },
     manifest: { retryParameters: RETRY, defaultPresentationDelay: PRESENTATION_DELAY_S }
   };
-  var FAST_PRESENTATION_DELAY_S = 3;
-  var FAST_AUTO_RESUME_S = 1.5;
+  var FAST_PRESENTATION_DELAY_S = 5;
+  var FAST_REBUFFERING_GOAL_S = 2.5;          // also the autoResumeDuration
+  var FAST_AUTO_RESUME_S = 2.5;
+  var FAST_WINDOW_S = 10;                     // the engine's 10 x 1 s playlist window
+  var MARGIN_STEP_S = 0.5;                    // one adaptive step per stall
+  var MARGIN_MAX_S = 3;                       // cap on the adaptive extra margin
+  var MARGIN_DECAY_MS = 5 * 60 * 1000;        // stable playback this long gives one step back
   var FAST_SHAKA_CONFIG = {
     streaming: {
-      bufferingGoal: 6, rebufferingGoal: 1.5, bufferBehind: 10, stallThreshold: 3, retryParameters: RETRY
+      bufferingGoal: 10, rebufferingGoal: FAST_REBUFFERING_GOAL_S, bufferBehind: 10, stallThreshold: 3, retryParameters: RETRY
     },
     manifest: { retryParameters: RETRY, defaultPresentationDelay: FAST_PRESENTATION_DELAY_S }
   };
+  // <margin-pure>
+  /** One step more margin after a stall, capped at MARGIN_MAX_S. */
+  function marginRaise(m) { return Math.min(MARGIN_MAX_S, Math.round((m + MARGIN_STEP_S) * 100) / 100); }
+  /** One step back after MARGIN_DECAY_MS of stable playback, never below 0. */
+  function marginDecay(m, stableMs) {
+    return stableMs >= MARGIN_DECAY_MS ? Math.max(0, Math.round((m - MARGIN_STEP_S) * 100) / 100) : m;
+  }
+  /**
+   * The fast preset's figures for margin m. The delay (buffer depth that absorbs a late segment) carries the whole
+   * margin; the goals rise with it while the playhead-reposition constraint holds: Shaka's seek range is the window
+   * minus the delay and must stay >= rebufferingGoal (else a reposition loops), so the goal is held to 9.5 s - delay
+   * (never below 2 s) and gives way to the delay at the top of the range.
+   */
+  function marginPlan(m) {
+    var delay = FAST_PRESENTATION_DELAY_S + m;
+    var goal = Math.max(2, Math.min(FAST_REBUFFERING_GOAL_S + m, FAST_WINDOW_S - 0.5 - delay));
+    return { margin: m, delay: delay, rebuffering: goal, autoResume: goal };
+  }
+  // </margin-pure>
   var FAST_SEGMENT_MAX_S = 1.5;               // every listed EXTINF at most this long = the engine's 1 s segments (2 s: 2.0+)
   var PRESET_TIMEOUT_MS = 1500;               // the one extra GET of video.m3u8 before LOAD proceeds; failure = default preset
   var fast = false;                           // the current stream uses the 1 s preset
   var presentationDelay = PRESENTATION_DELAY_S;
+  var marginS = 0;                            // adaptive extra margin of the fast preset (0..MARGIN_MAX_S)
+  var marginStableSince = 0;                  // start of the stable stretch the decay counts from
 
   var SENTENCE = {
     foreign: 'This receiver only plays Conspect cast streams',
@@ -493,7 +523,12 @@
       var shakaConfig = {};
       var base = fast ? FAST_SHAKA_CONFIG : (playbackConfig.shakaConfig || {});
       for (var s in base) { if (Object.prototype.hasOwnProperty.call(base, s)) { shakaConfig[s] = base[s]; } }
-      if (fast) { copy.autoResumeDuration = FAST_AUTO_RESUME_S; }
+      if (fast) {
+        var plan = marginPlan(marginS);
+        shakaConfig.streaming = Object.assign({}, base.streaming, { rebufferingGoal: plan.rebuffering });
+        shakaConfig.manifest = Object.assign({}, base.manifest, { defaultPresentationDelay: plan.delay });
+        copy.autoResumeDuration = plan.autoResume;
+      }
       if (want && want.language) { shakaConfig.preferredAudioLanguage = want.language; }
       if (want && want.name) { shakaConfig.preferredAudioLabel = want.name; }
       copy.shakaConfig = shakaConfig;
@@ -896,11 +931,44 @@
     }, BUFFERING_RELOAD_MS);
   }
 
+  /**
+   * Fast preset only: move to margin `next` while playing. Shaka takes the new goals at once; the playhead moves by the
+   * change of the delay inside the buffered range (back = more margin, forward = the slow give-back), so the delay is
+   * real without a reload. Returns true when the margin changed.
+   */
+  function setMargin(next, why) {
+    if (!fast || next === marginS) { return false; }
+    var before = marginPlan(marginS);
+    var plan = marginPlan(next);
+    marginS = next;
+    presentationDelay = plan.delay;
+    marginStableSince = now();
+    try {
+      var sp = shakaPlayer();
+      if (sp && sp.configure) {
+        sp.configure({ streaming: { rebufferingGoal: plan.rebuffering }, manifest: { defaultPresentationDelay: plan.delay } });
+      }
+    } catch (e) { /* the next load applies it */ }
+    try {
+      var onRung = rungs('rung');
+      var range = playerManager.getLiveSeekableRange();
+      if ((!onRung || onRung === 'hls') && range && typeof range.start === 'number') {
+        var target = Math.max(range.start, playerManager.getCurrentTimeSec() - (plan.delay - before.delay));
+        if (Math.abs(target - playerManager.getCurrentTimeSec()) > 0.05) { playerManager.seek(target); }
+      }
+    } catch (e2) { /* not live yet */ }
+    info('margin', why, '->', next, 's (delay', plan.delay, 's, rebufferingGoal', plan.rebuffering, 's)');
+    return true;
+  }
+
   function onBuffering(e) {
     if (!current || terminal || retryTimer !== null) { return; }
     if (e && e.isBuffering === false) { onPlaying(); return; }
     if (state === 'buffering') { return; }
-    if (hadPlaying && state === 'playing') { stalls += 1; }
+    if (hadPlaying && state === 'playing') {
+      stalls += 1;
+      setMargin(marginRaise(marginS), 'stall');
+    }
     playingResetTimer = clear(playingResetTimer);
     setState('buffering', 'player buffering');
     armBufferingWatchdog();
@@ -983,6 +1051,10 @@
     post(r);
     var onRung = rungs('rung');
     if (onRung && onRung !== 'hls') { return; }   // the HLS catch-up seek is HLS-only
+    if (fast && marginS > 0 && state === 'playing' && marginDecay(marginS, now() - Math.max(marginStableSince, playingSince)) < marginS) {
+      setMargin(marginDecay(marginS, MARGIN_DECAY_MS), 'stable for 5 min');
+      return;
+    }
     var lat = r.stats ? r.stats.latency_s : null;
     var behind = behindLive();
     if (state !== 'playing' || lat === null || behind === null || now() - liveSeekAt < 60000) { return; }
@@ -991,7 +1063,7 @@
     // (2) A stall leaves the player that much later for good (measured: 7.5 s -> 16 s after one 12 s stall). The
     //     extra buffer is kept while the network is unsteady and given back after 2 minutes of clean playback.
     var far = lat > LATENCY_SEEK_S && behind > LATENCY_SEEK_S - presentationDelay - 4;
-    var late = behind > CATCH_UP_BEHIND_S && now() - playingSince > CATCH_UP_AFTER_PLAYING_MS;
+    var late = behind > CATCH_UP_BEHIND_S + (fast ? marginS : 0) && now() - playingSince > CATCH_UP_AFTER_PLAYING_MS;
     if (far || late) {
       var range = playerManager.getLiveSeekableRange();
       liveSeekAt = now();
@@ -1080,6 +1152,8 @@
       retryCount = 0;
       bufferingReloadDone = false;
       stalls = 0;
+      marginS = 0;
+      marginStableSince = 0;
       liveSeekAt = 0;
       lastError = null;
       current = { at: now(), codec: '', choice: choiceFromCustom(custom), pendingIds: trackIds(request.activeTrackIds) };
@@ -1142,7 +1216,7 @@
         // A newer LOAD, a stop or a reject moved on meanwhile: this answer must not install its preset (MEDIA-2).
         if (presetGeneration !== loadGeneration) { resolve(request); return; }
         fast = isFast;
-        presentationDelay = isFast ? FAST_PRESENTATION_DELAY_S : PRESENTATION_DELAY_S;
+        presentationDelay = isFast ? marginPlan(marginS).delay : PRESENTATION_DELAY_S;
         info('segment preset:', isFast ? '1 s (fast)' : '2 s (default)');
         resolve(request);
       });
@@ -1458,6 +1532,7 @@
     var la = S.sec_latency;
     add(la, 'live', isNum(n.live_s) ? f1(n.live_s) + ' s' : null);
     add(la, 'target', isNum(n.lat_glass_s) ? f1(n.lat_glass_s) + ' s' : null);
+    add(la, 'live margin', isNum(n.margin_s) ? '+' + f1(n.margin_s) + ' s' : null, isNum(n.margin_s) && n.margin_s > 0 ? 'warn' : '');
     add(la, 'glass med/p95', lat && isNum(lat.median) ? lat.median + ' / ' + lat.p95 + ' ms' : null,
       lat && isNum(n.lat_glass_s) && lat.median > n.lat_glass_s * 3000 ? 'warn' : '');
     var bf = S.sec_buffer;
@@ -1649,6 +1724,7 @@
       rtt_ms: lastRttMs,
       live_s: num(lat, 1),
       lat_glass_s: rung === 'hls' ? presentationDelay : 1,
+      margin_s: rung === 'hls' && fast ? marginS : null,
       latency_ms: win && typeof win.median === 'number' ? { median: win.median, p95: win.p95 } : (typeof tr.latency_ms === 'number' ? { median: tr.latency_ms, p95: tr.latency_ms } : null),
       buffer_s: { video: num(bv, 1), audio: num(ba, 1) },
       bitrate_bps: { video: variant ? num(variant.videoBandwidth || variant.bandwidth) : num(st.streamBandwidth), audio: variant ? num(variant.audioBandwidth) : null, net: num(st.estimatedBandwidth) },
