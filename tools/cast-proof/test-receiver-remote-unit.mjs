@@ -21,8 +21,9 @@ if (pure && cat && clean && lang) {
   // closed: every navigation key opens
   for (const [n, key, code] of [['OK/Enter', 'Enter', 13], ['DPAD_CENTER', '', 23], ['Menu', 'ContextMenu', 93], ['KEYCODE_MENU', '', 82],
     ['Info', 'Info', 457], ['Captions', 'ClosedCaptionToggle', 460], ]) {
-    check(`closed: ${n} opens`, k(key, code, false) === 'open', k(key, code, false));
+    check(`closed: ${n} opens`, /^open/.test(k(key, code, false)), k(key, code, false));
   }
+  check('closed: Captions lands on Subtitles, Info on stats', k('', 460, false) === 'open-text' && k('Info', 457, false) === 'open-stats' && k('', 457, false) === 'open-stats', 'ok');
   // P6: the first D-pad press opens our panel (CAF's native bar must never be the thing a Google TV user reaches)
   for (const [n, key, code] of [['ArrowUp', 'ArrowUp', 38], ['DPAD_UP', '', 19], ['DPAD_DOWN', '', 20], ['DPAD_LEFT', '', 21], ['DPAD_RIGHT', '', 22],
     ['ArrowRight', 'ArrowRight', 39], ['Settings', 'Settings', 0], ['Escape', 'Escape', 27], ['Android Back', '', 4]]) {
@@ -67,7 +68,7 @@ if (pure && cat && clean && lang) {
   check('a tab without rows keeps the focus on the strip', mv({ tab: 2, row: 1 }, 'right', lens) === '{"tab":3,"row":-1}', mv({ tab: 2, row: 1 }, 'right', lens));
   check('null direction re-clamps after the list shrank', mv({ tab: 0, row: 5 }, null) === '{"tab":0,"row":2}', mv({ tab: 0, row: 5 }, null));
   check('long-press jumps: top, bottom, first tab, last tab', mv({ tab: 1, row: 2 }, 'top') === '{"tab":1,"row":0}' && mv({ tab: 1, row: 0 }, 'bottom') === '{"tab":1,"row":3}' && mv({ tab: 2, row: 1 }, 'firsttab').startsWith('{"tab":0') && mv({ tab: 0, row: 1 }, 'lasttab') === '{"tab":3,"row":-1}', 'ok');
-  check('Info while open means stats', k('Info', 457, true) === 'stats' && k('', 457, true) === 'stats' && k('Info', 457, false) === 'open', 'ok');
+  check('Info while open means stats', k('Info', 457, true) === 'stats' && k('', 457, true) === 'stats', 'ok');
 
   // stats rows: full object, partial object, hostile object
   const nerd = { rung: 'moq', rung_mode: 'locked', conn: 'playing', rtt_ms: 38, live_s: 1.2, lat_glass_s: 1, latency_ms: { median: 900, p95: 1400 }, buffer_s: { video: 1.4, audio: 0.2 },

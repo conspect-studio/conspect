@@ -602,6 +602,7 @@
     if (mode !== 'lock' || !/^(hls|moq|webrtc)$/.test(String(rung))) { done(false); return; }
     if (S.rung === rung && !S.busy) { S.lock = rung; done(true); return; }
     var from = S.rung;
+    var prior = S.lock;
     S.lock = rung;
     if (rung === 'hls') {
       if (S.rungName || S.rung !== 'hls') { pushStep(from, 'hls', 'manual'); toHls(); }
@@ -610,7 +611,12 @@
     }
     S.tried = {}; S.hlsAfter = false; S.busy = true;
     var my = ++S.attempt;
+    var prevLock = prior;
+    var guard = setTimeout(function () {       // an unanswered ladder call must not leave the ladder stuck busy
+      if (cur(S, my)) { S.busy = false; S.lock = prevLock; done(false); }
+    }, 8000);
     P.call(null, function (answer) {
+      clearTimeout(guard);
       if (!cur(S, my)) { return; }
       var a = answer && answer.attach;
       S.busy = false;
@@ -619,7 +625,7 @@
         if (S.rung !== 'hls' || S.rungName) { closeRung(S); S.rung = 'hls'; S.swapped = false; S.firstFrame = false; }
         tryRung(a, answer.then || []);
         done(true);
-      } else { S.lock = null; done(false); }
+      } else { S.lock = prevLock; done(false); }
     });
   };
   L.history = function () { return st ? st.history.slice() : []; };

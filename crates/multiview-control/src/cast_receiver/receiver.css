@@ -4,7 +4,7 @@
    with the TV. Logical properties throughout: a right-to-left catalog only needs dir="rtl". */
 :root {
   --bg-0: #0a0c0f; --bg-1: #10131a; --bg-2: #161b23; --bg-3: #1d242e; --bg-4: #242d39;
-  --line: #2e3947; --text-1: #e8ecf1; --text-2: #b4bdca; --text-3: #9aa4b2;
+  --line: #4a5668; --text-1: #e8ecf1; --text-2: #b4bdca; --text-3: #9aa4b2;
   --blue: #6aa6ff; --green: #3dd68c; --amber: #e8a33d; --red: #ff6b70;
   --sans: Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: "Roboto Mono", ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
@@ -40,7 +40,7 @@ cast-media-player {
 .overlay[data-state="error"] .pane-error { display: block; }
 .mark { width: 6.4rem; height: 6.4rem; margin: 0 auto 1.6rem; }
 .wordmark { font-size: 5rem; font-weight: 700; letter-spacing: 0.02em; color: var(--text-1); }
-.wordmark.small { font-size: 2.2rem; color: var(--text-3); margin-bottom: 2.4rem; }
+.wordmark.small { font-size: 2.2rem; color: var(--text-2); margin-bottom: 2.4rem; }
 .line { margin-top: 1.2rem; font-size: 1.9rem; color: var(--text-2); }
 .hint { margin-top: 1rem; font-size: 1.5rem; color: var(--text-3); min-height: 1.5rem; }
 .title { margin-top: 2.4rem; font-size: 2.8rem; font-weight: 500; color: var(--text-1);
@@ -50,7 +50,7 @@ cast-media-player {
 .next { margin: 2rem auto 0; max-width: 56rem; padding: 1.1rem 1.6rem; font-size: 1.9rem; line-height: 1.35; color: var(--text-1);
   background: var(--bg-2); border: 0.15rem solid var(--line); border-inline-start: 0.4rem solid var(--blue); border-radius: 0.8rem; text-align: start; }
 .next:empty { display: none; }
-.code { margin-top: 1.8rem; font-size: 1.4rem; color: var(--text-3); font-family: var(--mono); }
+.code { margin-top: 1.8rem; font-size: 1.6rem; color: var(--text-2); font-family: var(--mono); }
 .spinner {
   display: inline-block; width: 5rem; height: 5rem; box-sizing: border-box;
   border: 0.5rem solid rgba(255, 255, 255, 0.16); border-top-color: var(--blue); border-radius: 50%;
@@ -73,16 +73,17 @@ cast-media-player {
 @keyframes conspect-fade { from { opacity: 0; } to { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
   .remote[data-open="true"] .remote-sheet, .remote[data-open="true"] .remote-scrim { -webkit-animation: none; animation: none; }
-  .spinner { -webkit-animation-duration: 3s; animation-duration: 3s; }
+  .spinner { -webkit-animation: none; animation: none; border-top-color: rgba(255,255,255,0.16); border-inline-start-color: var(--blue); }
   .overlay, .overlay[data-state] { transition: none; }
 }
 .remote-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 1rem; }
 .remote-titles { min-width: 0; }
 .remote-title { font-size: 2.3rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.remote-status { margin-top: 0.2rem; font-size: 1.5rem; color: var(--text-2); font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.remote-status { margin-top: 0.2rem; font-size: 1.6rem; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .remote-badges { display: flex; flex: none; margin-inline-start: 2rem; }
-.remote-badge { margin-inline-start: 0.8rem; padding: 0.3rem 0.9rem; font-size: 1.4rem; font-weight: 700; font-family: var(--mono);
-  border: 0.15rem solid currentColor; border-radius: 0.6rem; white-space: nowrap; }
+.remote-badge { margin-inline-start: 0.8rem; padding: 0.35rem 1rem; font-size: 1.5rem; font-weight: 700; background: rgba(255,255,255,0.1);
+  border-radius: 99rem; white-space: nowrap; }
+.remote-badge-live::before { content: ''; display: inline-block; width: 0.8rem; height: 0.8rem; margin-inline-end: 0.6rem; border-radius: 50%; background: currentColor; }
 .remote-badge-live { color: var(--green); }
 .remote-badge-live.is-warn { color: var(--amber); }
 .remote-badge-live.is-off { color: var(--text-3); }
@@ -92,7 +93,7 @@ cast-media-player {
 .remote-tab { padding: 0.7rem 1.6rem; font-size: 1.8rem; color: var(--text-2); border: 0.2rem solid transparent; border-bottom: 0; border-radius: 0.8rem 0.8rem 0 0;
   margin-bottom: -0.15rem; outline: none; white-space: nowrap; }
 .remote-tab.is-active { color: var(--text-1); font-weight: 700; box-shadow: inset 0 -0.35rem 0 var(--blue); }
-.remote-tab.is-focus { background: var(--text-1); color: var(--bg-0); border-color: var(--blue); }
+.remote-tab.is-focus { background: rgba(255,255,255,0.16); color: var(--text-1); border-color: #fff; }
 .remote-panes { flex: 1 1 auto; min-height: 0; overflow: hidden; }
 .remote-pane { display: none; max-height: 50vh; overflow-y: auto; overflow-x: hidden; }
 .remote-sheet[data-tab="audio"] #remote-audio, .remote-sheet[data-tab="text"] #remote-text,
@@ -101,16 +102,16 @@ cast-media-player {
   font-size: 2rem; border: 0.2rem solid transparent; border-radius: 0.8rem; outline: none; }
 .remote-mark { width: 2.2rem; flex: 0 0 2.2rem; color: var(--blue); }
 .remote-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.remote-sub { margin-inline-start: 1rem; font-size: 1.6rem; color: var(--text-2); white-space: nowrap; }
+.remote-sub { margin-inline-start: 1rem; font-size: 1.6rem; color: var(--text-2); min-width: 0; overflow-wrap: anywhere; }
 .remote-tag { margin-inline-start: auto; font-size: 1.3rem; font-weight: 700; white-space: nowrap; color: var(--blue);
   border: 0.15rem solid currentColor; border-radius: 0.5rem; padding: 0.1rem 0.6rem; }
 .remote-val { margin-inline-start: auto; display: flex; align-items: center; font-family: var(--mono); font-size: 1.8rem; color: var(--text-1); white-space: nowrap; }
 .remote-val-arrow { color: var(--text-3); padding: 0 0.8rem; }
+
 .remote-row.is-selected { font-weight: 700; }
 .remote-vrow.is-sep { margin-top: 1rem; }
-.remote-row.is-focus, .remote-vrow.is-focus { background: var(--text-1); color: var(--bg-0); border-color: var(--blue); box-shadow: 0 0 0 0.25rem var(--blue); }
-.remote-row.is-focus .remote-sub, .remote-vrow.is-focus .remote-val, .remote-vrow.is-focus .remote-val-arrow, .remote-row.is-focus .remote-mark, .remote-row.is-focus .remote-tag,
-.remote-row.is-focus .remote-val, .remote-row.is-focus .remote-val-arrow { color: var(--bg-0); }
+.remote-row.is-focus, .remote-vrow.is-focus { background: rgba(255,255,255,0.16); color: #fff; border-color: #fff; box-shadow: 0 0 0 0.2rem var(--bg-0), 0 0 0 0.4rem var(--blue); }
+
 .remote-empty { font-size: 1.7rem; color: var(--text-2); padding: 0.6rem 1rem; }
 .remote-note { font-size: 1.5rem; color: var(--text-2); padding: 0.2rem 1rem 0.6rem; }
 .remote-hint { margin-top: 0.9rem; padding-top: 0.8rem; border-top: 0.1rem solid var(--line); font-size: 1.5rem; color: var(--text-2); }
@@ -122,8 +123,8 @@ cast-media-player {
 .remote-st-sec { margin: 0 0 0.7rem; min-width: 0; }
 .remote-st-head { font-size: 1.3rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--blue); padding-bottom: 0.2rem; border-bottom: 0.1rem solid var(--line); margin-bottom: 0.2rem; }
 .remote-st-row { display: flex; justify-content: space-between; font-size: 1.45rem; line-height: 1.55; }
-.remote-st-k { color: var(--text-3); margin-inline-end: 1rem; white-space: nowrap; }
-.remote-st-v { color: var(--text-1); text-align: end; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.remote-st-k { color: var(--text-3); margin-inline-end: 1rem; white-space: nowrap; flex: none; }
+.remote-st-v { color: var(--text-1); text-align: end; min-width: 0; overflow-wrap: anywhere; }
 .remote-st-v.is-warn { color: var(--amber); }
 .remote-st-v.is-bad { color: var(--red); }
 .remote-st-v.is-ok { color: var(--green); }

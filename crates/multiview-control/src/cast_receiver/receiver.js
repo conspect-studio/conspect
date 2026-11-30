@@ -566,6 +566,7 @@
 
   function broadcast(report, senderId) {
     try {
+      if (report && report.nerd && utf8Length(JSON.stringify(report)) > MAX_REPORT_BODY * 2) { report.nerd = shrinkNerd(report.nerd); }
       if (!senderId && context.getSenders().length === 0) { return; }
       context.sendCustomMessage(NS, senderId, report);
     } catch (e) { info('custom message not sent:', redact(e && e.message ? e.message : e)); }
@@ -1147,12 +1148,12 @@
   // (RTT, FPS, ...) and stay as they are in every language; the section headings are translated.
   var STRINGS = {
     en: {
-      title: 'Playback settings', audio: 'Audio', subtitles: 'Subtitles', quality: 'Quality', stats: 'Stats', off: 'Off', selected: 'Current',
+      title: 'Playback settings', audio: 'Audio', subtitles: 'Subtitles', quality: 'Transport', stats: 'Stats', off: 'Off', selected: 'Current',
       none: 'Only one audio track', loadingTracks: 'Tracks are still loading', noText: 'No subtitles in this stream', track: 'Track {0}',
       playing: 'Playing', buffering: 'Buffering', loading: 'Connecting', paused: 'Paused', reconnecting: 'Reconnecting',
       behind: '{0} s behind live', latencyUnknown: 'latency unknown', rung: 'via {0}', live: 'LIVE',
       mono: 'Mono', stereo: 'Stereo', surround: '{0} channels',
-      hint: 'Up/Down: choose \u00b7 Left/Right: tab or value \u00b7 OK: apply \u00b7 Info: stats \u00b7 Hold Up/Down: first/last \u00b7 Back: close',
+      hint: 'Up/Down: choose \u00b7 OK: apply \u00b7 Left/Right: tabs \u00b7 Info: stats \u00b7 Hold: jump \u00b7 Back: close',
       hintStats: 'Info: back to settings \u00b7 Left/Right: tab \u00b7 Up/Down: scroll \u00b7 Back: close',
       changed: '{0}: {1}',
       auto: 'Auto', autoNote: 'Chooses the fastest transport that works', q_hls: 'HLS', q_hlsNote: 'Most compatible, about 7 s behind live',
@@ -1172,12 +1173,12 @@
       e_generic_t: 'Playback stopped', e_generic: 'Playback failed', e_generic_n: 'Start the cast again. If it keeps failing, give the code below to your administrator.'
     },
     de: {
-      title: 'Wiedergabe-Einstellungen', audio: 'Audio', subtitles: 'Untertitel', quality: 'Qualit\u00e4t', stats: 'Statistik', off: 'Aus', selected: 'Aktuell',
+      title: 'Wiedergabe-Einstellungen', audio: 'Audio', subtitles: 'Untertitel', quality: 'Transport', stats: 'Statistik', off: 'Aus', selected: 'Aktuell',
       none: 'Nur eine Tonspur', loadingTracks: 'Spuren werden noch geladen', noText: 'Keine Untertitel in diesem Stream', track: 'Spur {0}',
       playing: 'Wiedergabe', buffering: 'Puffern', loading: 'Verbinden', paused: 'Pausiert', reconnecting: 'Neu verbinden',
       behind: '{0} s hinter Live', latencyUnknown: 'Latenz unbekannt', rung: 'via {0}', live: 'LIVE',
       mono: 'Mono', stereo: 'Stereo', surround: '{0} Kan\u00e4le',
-      hint: 'Hoch/Runter: w\u00e4hlen \u00b7 Links/Rechts: Tab oder Wert \u00b7 OK: \u00fcbernehmen \u00b7 Info: Statistik \u00b7 Halten Hoch/Runter: erste/letzte \u00b7 Zur\u00fcck: schlie\u00dfen',
+      hint: 'Hoch/Runter: w\u00e4hlen \u00b7 OK: \u00fcbernehmen \u00b7 Links/Rechts: Tabs \u00b7 Info: Statistik \u00b7 Halten: springen \u00b7 Zur\u00fcck: schlie\u00dfen',
       hintStats: 'Info: zur\u00fcck zu den Einstellungen \u00b7 Links/Rechts: Tab \u00b7 Hoch/Runter: scrollen \u00b7 Zur\u00fcck: schlie\u00dfen',
       changed: '{0}: {1}',
       auto: 'Automatisch', autoNote: 'W\u00e4hlt den schnellsten funktionierenden Transport', q_hls: 'HLS', q_hlsNote: 'Am kompatibelsten, etwa 7 s hinter Live',
@@ -1197,12 +1198,12 @@
       e_generic_t: 'Wiedergabe gestoppt', e_generic: 'Wiedergabe fehlgeschlagen', e_generic_n: 'Starte den Cast erneut. Bleibt der Fehler, gib den Code unten an deine Administration weiter.'
     },
     fr: {
-      title: 'Param\u00e8tres de lecture', audio: 'Audio', subtitles: 'Sous-titres', quality: 'Qualit\u00e9', stats: 'Stats', off: 'D\u00e9sactiv\u00e9s', selected: 'Actuel',
+      title: 'Param\u00e8tres de lecture', audio: 'Audio', subtitles: 'Sous-titres', quality: 'Transport', stats: 'Stats', off: 'D\u00e9sactiv\u00e9s', selected: 'Actuel',
       none: 'Une seule piste audio', loadingTracks: 'Chargement des pistes en cours', noText: 'Aucun sous-titre dans ce flux', track: 'Piste {0}',
       playing: 'Lecture', buffering: 'Mise en m\u00e9moire tampon', loading: 'Connexion', paused: 'En pause', reconnecting: 'Reconnexion',
       behind: '{0} s de retard sur le direct', latencyUnknown: 'latence inconnue', rung: 'via {0}', live: 'DIRECT',
       mono: 'Mono', stereo: 'St\u00e9r\u00e9o', surround: '{0} canaux',
-      hint: 'Haut/Bas : choisir \u00b7 Gauche/Droite : onglet ou valeur \u00b7 OK : valider \u00b7 Info : stats \u00b7 Maintenir Haut/Bas : premier/dernier \u00b7 Retour : fermer',
+      hint: 'Haut/Bas : choisir \u00b7 OK : valider \u00b7 Gauche/Droite : onglets \u00b7 Info : stats \u00b7 Maintenir : sauter \u00b7 Retour : fermer',
       hintStats: 'Info : retour aux r\u00e9glages \u00b7 Gauche/Droite : onglet \u00b7 Haut/Bas : d\u00e9filer \u00b7 Retour : fermer',
       changed: '{0} : {1}',
       auto: 'Auto', autoNote: 'Choisit le transport le plus rapide qui fonctionne', q_hls: 'HLS', q_hlsNote: 'Le plus compatible, environ 7 s de retard',
@@ -1222,12 +1223,12 @@
       e_generic_t: 'Lecture arr\u00eat\u00e9e', e_generic: 'La lecture a \u00e9chou\u00e9', e_generic_n: 'Relancez la diffusion. Si cela persiste, donnez le code ci-dessous \u00e0 votre administrateur.'
     },
     es: {
-      title: 'Ajustes de reproducci\u00f3n', audio: 'Audio', subtitles: 'Subt\u00edtulos', quality: 'Calidad', stats: 'Estad.', off: 'Desactivados', selected: 'Actual',
+      title: 'Ajustes de reproducci\u00f3n', audio: 'Audio', subtitles: 'Subt\u00edtulos', quality: 'Transporte', stats: 'Estad.', off: 'Desactivados', selected: 'Actual',
       none: 'Solo una pista de audio', loadingTracks: 'Las pistas a\u00fan se est\u00e1n cargando', noText: 'Sin subt\u00edtulos en esta emisi\u00f3n', track: 'Pista {0}',
       playing: 'Reproduciendo', buffering: 'Almacenando en b\u00fafer', loading: 'Conectando', paused: 'En pausa', reconnecting: 'Reconectando',
       behind: '{0} s por detr\u00e1s del directo', latencyUnknown: 'latencia desconocida', rung: 'v\u00eda {0}', live: 'DIRECTO',
       mono: 'Mono', stereo: 'Est\u00e9reo', surround: '{0} canales',
-      hint: 'Arriba/Abajo: elegir \u00b7 Izquierda/Derecha: pesta\u00f1a o valor \u00b7 OK: aplicar \u00b7 Info: estad\u00edsticas \u00b7 Mantener Arriba/Abajo: primero/\u00faltimo \u00b7 Atr\u00e1s: cerrar',
+      hint: 'Arriba/Abajo: elegir \u00b7 OK: aplicar \u00b7 Izquierda/Derecha: pesta\u00f1as \u00b7 Info: estad\u00edsticas \u00b7 Mantener: saltar \u00b7 Atr\u00e1s: cerrar',
       hintStats: 'Info: volver a los ajustes \u00b7 Izquierda/Derecha: pesta\u00f1a \u00b7 Arriba/Abajo: desplazar \u00b7 Atr\u00e1s: cerrar',
       changed: '{0}: {1}',
       auto: 'Autom\u00e1tico', autoNote: 'Elige el transporte m\u00e1s r\u00e1pido que funcione', q_hls: 'HLS', q_hlsNote: 'El m\u00e1s compatible, unos 7 s de retraso',
@@ -1280,7 +1281,7 @@
    * What a key press means: 'open', 'close', 'up', 'down', 'left', 'right', 'select', 'stats' or null.
    * Handles DOM `key` names and the keyCodes of Android TV / Google TV remotes (DPAD 19-23, Back 4, Menu 82/93,
    * Info 457, Captions 460), webOS Back 461 and Tizen Back 10009. While the sheet is closed every D-pad, OK, Menu,
-   * Info, Settings, Captions and Back key opens it ('open'); while open, Info toggles the stats tab ('stats'), and
+   * Settings and Back key opens it ('open'; Captions 'open-text', Info 'open-stats'); while open, Info toggles the stats tab ('stats'), and
    * Back, Menu and the others close it.
    */
   function classifyKey(e, isOpen) {
@@ -1304,7 +1305,9 @@
       if (back || menu) { return 'close'; }
       return null;
     }
-    if (dir || menu || ok || info) { return 'open'; }   // the first press of any navigation key opens the sheet; the second acts
+    if (c === 460 || k === 'ClosedCaptionToggle' || k === 'Subtitle') { return 'open-text'; }   // the captions key lands on Subtitles
+    if (info) { return 'open-stats'; }                                                          // Info lands on the stats
+    if (dir || menu || ok) { return 'open'; }   // the first press of any navigation key opens the sheet; the second acts
     if (back) { return 'open'; }                // Back also opens it (Google TV may deliver Back to the page); Back again closes
     return null;
   }
@@ -1486,7 +1489,7 @@
   var remoteSheet = remoteEl ? remoteEl.querySelector('.remote-sheet') : null;
   var remoteOpen = false;
   var remotePos = { tab: 0, row: 0 };
-  var remoteTabBefore = 0;                    // the tab Info returns to from the stats tab
+  var remoteTabBefore = { tab: 0, row: 0 };                    // the tab Info returns to from the stats tab
   var remoteRows = { audio: [], text: [], quality: [] };
   var remoteHideTimer = null;
   var remoteTick = null;
@@ -1499,7 +1502,7 @@
   var remoteStatsSig = '';
   var remoteStatsCells = [];
   var subStyle = { size: 1, bg: 1, edge: 1 };      // indexes into SUB_SIZES, SUB_BGS, SUB_EDGES; default medium, translucent, outline
-  var rungLockedNote = '';
+  var remoteNote = '';                        // an in-sheet message (a refused transport choice), cleared on the next key
   try {
     var savedStyle = JSON.parse(window.localStorage.getItem('conspect.subStyle') || 'null');
     if (savedStyle && savedStyle.size >= 0 && savedStyle.size < SUB_SIZES.length && savedStyle.bg >= 0 && savedStyle.bg < SUB_BGS.length &&
@@ -1507,7 +1510,7 @@
   } catch (eStyle) { /* no storage or bad value: defaults */ }
   try {
     document.documentElement.setAttribute('lang', remoteLang);
-    if (isRtl(remoteLangTag())) { document.documentElement.setAttribute('dir', 'rtl'); }
+    if (isRtl(remoteLang)) { document.documentElement.setAttribute('dir', 'rtl'); }    // from the catalog actually used: an English fallback stays left to right
   } catch (eLang) { /* none */ }
   var remoteLive = document.getElementById('remote-live');
 
@@ -1579,7 +1582,7 @@
   function collectNerd(force) {
     if (!current) { return null; }
     var t0 = now();
-    if (!force && nerdCache && t0 - nerdAt < 450) { return nerdCache; }
+    if (!force && nerdCache && t0 - nerdAt < 450) { return nerdCache; }   // remoteRenderStats never forces: the 500 ms tick reads the cache window edge
     var st = {};
     try { st = playerManager.getStats() || {}; } catch (e) { st = {}; }
     var video = mediaElement();
@@ -1640,17 +1643,17 @@
     return nerd;
   }
 
-  function remoteStatusText() {
+  function remoteStatusText(stats) {
     var tr = ladder('transport');
-    var stats = buildStats() || {};
+    stats = stats || {};
     return statusLine({ state: state, latency: stats.latency_s, width: stats.width, height: stats.height, rung: rungs('rung') || (tr && tr.rung) }, remoteStrings);
   }
 
-  function setBadges() {
+  function setBadges(stats) {
     var S = remoteStrings;
     var live = document.getElementById('remote-badge');
     var rung = document.getElementById('remote-rung');
-    var stats = buildStats() || {};
+    stats = stats || {};
     var text = S.live + (typeof stats.latency_s === 'number' ? ' \u00b7 ' + stats.latency_s.toFixed(1) + ' s' : '');
     if (live.textContent !== text) { live.textContent = text; }
     live.className = 'remote-badge remote-badge-live' + (state === 'playing' ? '' : ' is-warn');
@@ -1678,9 +1681,9 @@
   function subtitleStyleRows() {
     var S = remoteStrings;
     return [
-      { style: 'size', label: S.styleSize, value: S[SUB_SIZE_KEYS[subStyle.size]], count: SUB_SIZES.length },
-      { style: 'bg', label: S.styleBg, value: S[SUB_BG_KEYS[subStyle.bg]], count: SUB_BGS.length },
-      { style: 'edge', label: S.styleEdge, value: S[SUB_EDGE_KEYS[subStyle.edge]], count: SUB_EDGES.length }
+      { style: 'size', label: S.styleSize, value: S[SUB_SIZE_KEYS[subStyle.size]], index: subStyle.size, count: SUB_SIZES.length },
+      { style: 'bg', label: S.styleBg, value: S[SUB_BG_KEYS[subStyle.bg]], index: subStyle.bg, count: SUB_BGS.length },
+      { style: 'edge', label: S.styleEdge, value: S[SUB_EDGE_KEYS[subStyle.edge]], index: subStyle.edge, count: SUB_EDGES.length }
     ];
   }
 
@@ -1759,6 +1762,9 @@
       var vr = remoteMake('div', 'remote-vrow' + (v === 0 ? ' is-sep' : ''));
       vr.setAttribute('role', 'spinbutton');
       vr.setAttribute('aria-valuetext', valueRows[v].value);
+      vr.setAttribute('aria-valuemin', '0');
+      vr.setAttribute('aria-valuemax', String(valueRows[v].count - 1));
+      vr.setAttribute('aria-valuenow', String(valueRows[v].index));
       vr.setAttribute('aria-label', valueRows[v].label);
       vr.setAttribute('tabindex', '-1');
       vr.appendChild(remoteMake('span', 'remote-label', valueRows[v].label));
@@ -1777,12 +1783,20 @@
   function remoteRenderTabs() {
     var S = remoteStrings;
     var names = [S.audio, S.subtitles, S.quality, S.stats];
+    var panes = ['remote-audio', 'remote-text', 'remote-quality', 'remote-stats'];
+    for (var pi = 0; pi < 4; pi++) {
+      var pe = document.getElementById(panes[pi]);
+      pe.setAttribute('aria-labelledby', 'remote-tab-' + pi);
+      if (pi < 3) { pe.setAttribute('role', 'radiogroup'); } else { pe.setAttribute('role', 'tabpanel'); }
+    }
     var box = document.getElementById('remote-tabs');
     while (box.firstChild) { box.removeChild(box.firstChild); }
     remoteTabEls = [];
     for (var i = 0; i < 4; i++) {
       var t = remoteMake('div', 'remote-tab', names[i]);
       t.setAttribute('role', 'tab');
+      t.setAttribute('aria-controls', 'remote-' + ['audio', 'text', 'quality', 'stats'][i]);
+      t.id = 'remote-tab-' + i;
       t.setAttribute('tabindex', '-1');
       box.appendChild(t);
       remoteTabEls.push(t);
@@ -1796,11 +1810,12 @@
     var rows = buildRows(loadedTracks(), S, channelsOf);
     rows.quality = qualityRows();
     var styleRows = subtitleStyleRows();
-    var sig = JSON.stringify([rows, styleRows, tracksReady]);
+    var sig = JSON.stringify([rows.audio.map(function (r) { return [r.id, r.label, r.selected]; }), rows.text, rows.quality.map(function (r) { return [r.id, r.selected, r.disabled]; }), styleRows, tracksReady, rungs('mode'), rungs('rung')]);
     var statusEl = document.getElementById('remote-status');
-    var text = remoteStatusText();
+    var hdr = buildStats() || {};          // once per tick: status line and badges share it
+    var text = remoteStatusText(hdr);
     if (statusEl.textContent !== text) { statusEl.textContent = text; }
-    setBadges();
+    setBadges(hdr);
     var title = current && current.title ? current.title : S.title;
     var titleEl = document.getElementById('remote-title');
     if (titleEl.textContent !== title) { titleEl.textContent = title; }
@@ -1816,7 +1831,7 @@
     remoteButtons[1] = remoteBuild(rows.text, 'remote-text', !tracksReady && rows.text.length <= 1 ? S.loadingTracks : (rows.text.length <= 1 ? S.noText : ''), styleRows);
     remoteButtons[2] = remoteBuild(rows.quality, 'remote-quality', '', null);
     var q = document.getElementById('remote-quality');
-    var note = remoteMake('div', 'remote-note', fmt(rungs('mode') === 'locked' ? S.lockedTo : S.qualityNow, [String(rungs('rung') || 'hls').toUpperCase()]));
+    var note = remoteMake('div', 'remote-note', remoteNote || fmt(rungs('mode') === 'locked' ? S.lockedTo : S.qualityNow, [String(rungs('rung') || 'hls').toUpperCase()]));
     q.insertBefore(note, q.firstChild);
     remoteFocus();
   }
@@ -1827,7 +1842,7 @@
     var box = document.getElementById('remote-stats');
     var tr = ladder('transport') || {};
     var keys = keyLog.length ? keyLog.slice(-3).map(function (k) { return (k.k || k.kc) + (k.a ? ':' + k.a : ''); }).join(' ') : null;
-    var rows = statsRows(collectNerd(true), S, { sid: current && current.tag, caf: String(cast.framework.VERSION || ''), shaka: shakaVersion(), keys: keys, now: now(), tr: tr });
+    var rows = statsRows(collectNerd(false), S, { sid: current && current.tag, caf: String(cast.framework.VERSION || ''), shaka: shakaVersion(), keys: keys, now: now(), tr: tr });
     var sig = rows.map(function (r) { return r.sec + '|' + r.k; }).join('\n');
     var i;
     if (sig !== remoteStatsSig) {
@@ -1914,6 +1929,7 @@
     if (!remoteOpen) { return; }
     remoteOpen = false;
     nerdCache = null;
+    heldKeys = {};
     if (remoteEl) { remoteEl.setAttribute('hidden', ''); remoteEl.setAttribute('data-open', 'false'); }
     try {
       if (remoteReturnFocus && remoteReturnFocus.focus && remoteReturnFocus !== document.body) { remoteReturnFocus.focus(); }
@@ -1961,7 +1977,9 @@
       if (row.disabled) { remoteSay(remoteStrings.notSupported); return; }
       var S = remoteStrings;
       applyRungChoice(row.id === 'auto' ? 'auto' : 'lock', row.id, function (ok) {
+        if (!remoteOpen) { return; }
         remoteSay(ok ? fmt(S.changed, [S.quality, row.label]) : fmt(S.notOffered, [row.label]));
+        remoteNote = ok ? '' : fmt(S.notOffered, [row.label]);
         remoteSig = ''; remoteRender();
       });
       return;
@@ -2027,8 +2045,6 @@
 
   function remoteMove(action) {
     var before = remotePos.tab;
-    var at = remoteRowAt();
-    if ((action === 'left' || action === 'right') && at && at.kind === 'style') { cycleStyle(at.style, action === 'left' ? -1 : 1); return; }
     if ((action === 'up' || action === 'down') && remotePos.tab === 3) {
       var box = document.getElementById('remote-stats');
       box.scrollTop += (action === 'down' ? 1 : -1) * box.clientHeight * 0.8;
@@ -2041,8 +2057,8 @@
 
   /** Info: toggle the stats tab (back to the tab it came from). */
   function remoteToggleStats() {
-    if (remotePos.tab === 3) { remotePos = { tab: remoteTabBefore, row: -1 }; }
-    else { remoteTabBefore = remotePos.tab; remotePos = { tab: 3, row: -1 }; }
+    if (remotePos.tab === 3) { remotePos = { tab: remoteTabBefore.tab, row: remoteTabBefore.row }; }
+    else { remoteTabBefore = { tab: remotePos.tab, row: remotePos.row }; remotePos = { tab: 3, row: -1 }; }
     remoteStatsSig = '';
     remoteRender(true);
     remoteArmHide();
@@ -2068,14 +2084,16 @@
     heldKeys[keyId(e)] = { at: now(), fired: false };
     logKey(e, action);
     // Back must always be able to leave the app: it opens the sheet once, and a second Back soon after closing it is left alone.
-    if (action === 'open' && isBackKey(e)) {
+    if ((action === 'open') && isBackKey(e)) {
       if (now() - lastBackCloseAt < BACK_GRACE_MS) { return; }
     }
     if (action === 'close' && isBackKey(e)) { lastBackCloseAt = now(); }
     if (!action) { return; }
-    if (action === 'open') {
+    if (action === 'open' || action === 'open-text' || action === 'open-stats') {
       if (!current) { return; }
       remoteShow();
+      if (remoteOpen && action === 'open-text') { remotePos = { tab: 1, row: -1 }; remoteRender(true); }
+      if (remoteOpen && action === 'open-stats') { remoteToggleStats(); }
       if (remoteOpen) { consumedKeys[keyId(e)] = true; e.preventDefault(); e.stopPropagation(); }
       return;
     }
@@ -2084,6 +2102,7 @@
     e.stopPropagation();
     if (action === 'close') { remoteClose(); return; }
     remoteArmHide();
+    if (remoteNote) { remoteNote = ''; remoteSig = ''; }
     if (action === 'stats') { remoteToggleStats(); return; }
     if (action === 'select') { remoteSelect(); return; }
     remoteMove(action);
@@ -2214,7 +2233,8 @@
   disableNativeUi();
   context.start(options);
   setTimeout(disableNativeUi, 1500);
-  setInterval(disableNativeUi, 10000);
+  var nativeSweeps = 0;
+  var nativeSweep = setInterval(function () { disableNativeUi(); if (++nativeSweeps >= 6) { clearInterval(nativeSweep); } }, 10000);   // a minute is enough: CAF builds its bar once
   setInterval(tick, REPORT_EVERY_MS);
   setInterval(sync, 500);
   armIdleStop();
