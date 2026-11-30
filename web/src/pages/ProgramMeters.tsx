@@ -56,21 +56,21 @@ function Lufs({ testid, label, value }: { testid: string; label: string; value: 
 }
 
 /** Presentational view: rendered purely from the meter + loudness state. */
-export function ProgramMetersView({ status, current, inputs, loudness }: ProgramMetersProps): JSX.Element {
+export function ProgramMetersView({ current, inputs, loudness }: ProgramMetersProps): JSX.Element {
   if (current === undefined) {
+    // Outcome C: no dedicated empty "Program meters" pane and no invented
+    // master gain/mute controls — one compact status line covers both.
     return (
-      <section aria-label="Program meters" className="rounded-lg border border-border p-4">
-        <h3 className="text-sm font-medium">
-          <Trans>Program meters</Trans>
-        </h3>
-        <p className="mt-2 text-sm text-muted-foreground" aria-live="polite">
-          {status === 'open' ? (
-            <Trans>Waiting for meter telemetry…</Trans>
-          ) : (
-            <Trans>Waiting for meter telemetry (realtime offline)…</Trans>
-          )}
-        </p>
-      </section>
+      <p
+        className="audio-telemetry-status text-sm text-muted-foreground"
+        data-testid="audio-telemetry-status"
+        aria-live="polite"
+      >
+        <Trans>
+          Master gain and mute unavailable. Program metering and loudness
+          appear here once audio telemetry arrives.
+        </Trans>
+      </p>
     );
   }
   const count = current.peak_db.length;

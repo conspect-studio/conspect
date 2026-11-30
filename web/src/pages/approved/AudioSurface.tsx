@@ -8,8 +8,6 @@ import { useEffect, useState } from 'react';
 import type { JSX, ReactNode } from 'react';
 import { Trans, useLingui } from '@lingui/react/macro';
 
-import { Button } from '../../components/ui/button';
-
 import type { AudioLoudnessState } from '../../realtime/useAudioLoudness';
 import './audio-approved.css';
 
@@ -35,6 +33,25 @@ function useFreshSample(
   return now - state.receivedAt > LOUDNESS_STALE_MS
     ? undefined
     : state.current;
+}
+
+/** The single compact status line that replaces the empty "Program meters"
+ * and "Program loudness" panes AND states that master gain/mute is
+ * unavailable (outcome C, #661) — one honest sentence instead of two empty
+ * cards plus a disabled fader/MUTE/nudge set that invents no capability. */
+export function AudioTelemetryStatus(): JSX.Element {
+  return (
+    <p
+      className="audio-telemetry-status text-sm text-muted-foreground"
+      data-testid="audio-telemetry-status"
+      aria-live="polite"
+    >
+      <Trans>
+        Master gain and mute unavailable. Program metering and loudness
+        appear here once audio telemetry arrives.
+      </Trans>
+    </p>
+  );
 }
 
 /** The PROGRAM LOUDNESS readout: live telemetry or an honest Unknown. */
@@ -155,9 +172,9 @@ export function AudioPhoneMaster({
   );
 }
 
-/** Desktop master rail: the approved VERTICAL PROGRAM strip (fader track,
- * nudges, MUTE, status) rendered DISABLED — the control plane has no master
- * gain/mute — with the real program meters/loudness beneath (children). */
+/** Desktop master rail: the approved PROGRAM strip with NO invented master
+ * gain/mute controls — the control plane has no master gain/mute — plus the
+ * real program meters/loudness beneath (children). */
 export function AudioMasterRegion({
   children,
 }: {
@@ -175,21 +192,6 @@ export function AudioMasterRegion({
         <h2 id="audio-master-heading" className="strip-name">
           <Trans>PROGRAM</Trans>
         </h2>
-        <div className="master-fader-row" title={reason}>
-          <div className="audio-fader-box fader-track master-track" data-testid="audio-master-fader" role="group" tabIndex={-1} aria-disabled="true" aria-label={t`PROGRAM master gain — unavailable`} title={reason} />
-          <div className="audio-nudge-col">
-            {(['+6', '+1', '−1', '−6'] as const).map((label) => (
-              <Button key={label} type="button" variant="outline" disabled aria-disabled="true" title={reason} className="audio-nudge-btn h-12 min-w-12 p-0 font-mono" aria-label={t`PROGRAM gain ${label} dB — unavailable`}>
-                {label}
-              </Button>
-            ))}
-          </div>
-        </div>
-        <div className="master-keys">
-          <Button type="button" variant="outline" disabled aria-disabled="true" title={reason} aria-label={t`PROGRAM MUTE — unavailable`} className="h-12 min-w-12 px-3">
-            <Trans>MUTE</Trans>
-          </Button>
-        </div>
         {children}
       </section>
       {/* Normal-size, left-aligned, beside the PROGRAM strip — never the

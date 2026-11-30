@@ -85,6 +85,7 @@ import {
   AudioMixerLayout,
   AudioPhoneMaster,
   AudioSurface,
+  AudioTelemetryStatus,
 } from './approved/AudioSurface';
 import { useAudioLoudness } from '../realtime/useAudioLoudness';
 import { Fader } from './approved/Fader';
@@ -1414,9 +1415,18 @@ export function AudioPage(): JSX.Element {
           <AudioMasterRegion>
             {/* Live program-bus meters (AUD-8): conflated `audio.meter` /
                 `audio.loudness` telemetry; M/S/I/LRA/dBTP against the
-                compliance target. UI-only (invariant #10). */}
-            <ProgramMeters />
-            <LoudnessMeter />
+                compliance target. UI-only (invariant #10). Before either
+                arrives, ONE compact status line replaces both empty panes
+                and states master gain/mute is unavailable too (outcome C,
+                #661) — never two duplicate empty cards. */}
+            {meter.current === undefined && loudness.current === undefined ? (
+              <AudioTelemetryStatus />
+            ) : (
+              <>
+                <ProgramMeters />
+                <LoudnessMeter />
+              </>
+            )}
           </AudioMasterRegion>
           </>
             }

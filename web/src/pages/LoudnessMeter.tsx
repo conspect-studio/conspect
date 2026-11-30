@@ -89,28 +89,24 @@ function Readout({
  * {@link LoudnessMeter} wires it to {@link useAudioLoudness}.
  */
 export function LoudnessMeterView({
-  status,
   current,
   displayMomentary,
   heldPeakDbtp,
 }: AudioLoudnessState): JSX.Element {
   if (current === undefined) {
+    // Outcome C: no dedicated empty "Program loudness" pane and no invented
+    // master gain/mute controls — one compact status line covers both.
     return (
-      <section
-        aria-label="Program loudness"
-        className="rounded-lg border border-border p-4"
+      <p
+        className="audio-telemetry-status text-sm text-muted-foreground"
+        data-testid="audio-telemetry-status"
+        aria-live="polite"
       >
-        <h3 className="text-sm font-medium">
-          <Trans>Program loudness</Trans>
-        </h3>
-        <p className="mt-2 text-sm text-muted-foreground" aria-live="polite">
-          {status === 'open' ? (
-            <Trans>Waiting for loudness telemetry…</Trans>
-          ) : (
-            <Trans>Waiting for loudness telemetry (realtime offline)…</Trans>
-          )}
-        </p>
-      </section>
+        <Trans>
+          Master gain and mute unavailable. Program metering and loudness
+          appear here once audio telemetry arrives.
+        </Trans>
+      </p>
     );
   }
 
