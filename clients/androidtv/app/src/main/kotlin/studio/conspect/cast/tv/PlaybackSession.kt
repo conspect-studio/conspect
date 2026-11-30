@@ -78,6 +78,11 @@ class PlaybackSession(
 
     val player0: ExoPlayer? get() = player
 
+    /** The slot names of the playing SRT program (empty on HLS: HLS carries its own NAME attributes). */
+    @Volatile
+    var audioSlots: List<AudioSlot> = emptyList()
+        private set
+
     fun start(parsed: ParsedLoad) {
         if (disposed) return
         stop()
@@ -214,6 +219,7 @@ class PlaybackSession(
             return
         }
         rung = "srt"
+        audioSlots = a.audio
         attemptStartMs = clock.nowMs()
         val cfg = SrtConfig(a.host, a.port, a.latencyMs, a.sid, pass)
         val extractors = ExtractorsFactory {
@@ -243,6 +249,7 @@ class PlaybackSession(
 
     private fun playHls(p: ParsedLoad, gen: Int) {
         rung = "hls"
+        audioSlots = emptyList()
         firstFrameMs = null
         attemptStartMs = clock.nowMs()
         releasePlayer()

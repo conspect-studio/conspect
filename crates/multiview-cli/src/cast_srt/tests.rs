@@ -105,8 +105,29 @@ fn free_port() -> u16 {
 }
 
 fn rig() -> Rig {
+    rig_audio(0, false)
+}
+
+/// A rig whose output carries the program mix (when `program`) and `tracks`
+/// discrete AAC tracks `t0..`, languages cycling eng/fra/deu/spa.
+fn rig_audio(tracks: usize, program: bool) -> Rig {
     let mut b = binding("cast-1", 0);
+    let mix = b.audio.remove(0);
     b.audio.clear();
+    if program {
+        let mut m = mix.clone();
+        m.language = Some("en".into());
+        m.title = Some("Program".into());
+        b.audio.push(m);
+    }
+    for i in 0..tracks {
+        let mut t = mix.clone();
+        t.track = format!("t{i}");
+        t.kind = StreamKind::AudioTrack(u16::try_from(i).unwrap());
+        t.language = Some(["en", "fr", "de", "es"][i % 4].into());
+        t.title = Some(format!("Track {i}"));
+        b.audio.push(t);
+    }
     b.video.coded_width = 320;
     b.video.coded_height = 180;
     let generation = b.config_generation;
@@ -137,6 +158,16 @@ fn rig() -> Rig {
     }
     let labels = Arc::new(OutputLabels::new());
     labels.record(&Component::Video, 0, 77);
+    if program {
+        labels.record(&Component::Audio, 0, 78);
+    }
+    for i in 0..tracks {
+        labels.record(
+            &Component::Track(format!("t{i}")),
+            0,
+            100 + u64::try_from(i).unwrap(),
+        );
+    }
     labels.set_labelled_through(u64::MAX / 2);
     Rig {
         rung,
@@ -602,4 +633,194 @@ fn the_attachment_queue_is_bounded_by_packets_bytes_and_age() {
     let before = s.depth();
     s.push(&key(10), now);
     assert_eq!(s.depth(), before);
+}
+
+fn audio_packet(kind: StreamKind, pts: i64, size: usize) -> EncodedPacket {
+    let mut raw = Packet::copy(&vec![0x21u8; size]);
+    raw.set_pts(Some(pts));
+    raw.set_dts(Some(pts));
+    EncodedPacket::with_kind(raw, kind)
+}
+
+/// One window: the video AU plus one audio packet per stream (1/48 000 base,
+/// PTS = tick * 1 920, which lies in `tick`).
+fn offer_multi(
+    r: &mut Rig,
+    au: &[u8],
+    key: bool,
+    tick: i64,
+    tracks: usize,
+    program: bool,
+    audio_size: usize,
+) {
+    let mut w = vec![packet(au, key, tick)];
+    if program {
+        w.push(audio_packet(StreamKind::Audio, tick * 1920, audio_size));
+    }
+    for i in 0..tracks {
+        w.push(audio_packet(
+            StreamKind::AudioTrack(u16::try_from(i).unwrap()),
+            tick * 1920,
+            audio_size,
+        ));
+    }
+    r.registry
+        .offer_complete(0, 7, &w, Duration::from_millis(40), Instant::now());
+    r.registry.pump(Instant::now());
+}
+
+/// ADR-0114 multi-track: a libsrt caller receives MPEG-TS whose PMT lists the
+/// program mix first and then every discrete track, each with its ISO-639
+/// language, and every audio stream carries packets.
+#[test]
+fn a_libsrt_caller_sees_every_audio_track_with_language_tags() {
+    if !ready() {
+        return;
+    }
+    let mut r = rig_audio(6, true);
+    let aus = access_units();
+    let tok = token();
+    let a = attachment(&r, "multi");
+    let offer = r
+        .rung
+        .issue("cast-1", &tok, Arc::clone(&a), ok_register())
+        .expect("offer");
+    // The ladder answer carries the menu: Program first, then the tracks.
+    assert_eq!(offer.tracks.len(), 7);
+    assert_eq!(offer.tracks[0].name, "Program");
+    assert_eq!(offer.tracks[0].language.as_deref(), Some("eng"));
+    assert_eq!(offer.tracks[3].name, "Track 2");
+    assert_eq!(offer.tracks[3].language.as_deref(), Some("deu"));
+    let sock = connect(&r, &offer.sid, &tok).expect("connect");
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = spawn_reader(sock, Arc::clone(&stop));
+    wait("attached", || r.rung.session_totals().3 == 1);
+    for (k, (au, key)) in aus.iter().take(75).enumerate() {
+        offer_multi(
+            &mut r,
+            au,
+            *key,
+            100 + i64::try_from(k).unwrap(),
+            6,
+            true,
+            400,
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!a.is_fenced());
+    eprintln!("totals {:?}", r.rung.session_totals());
+    stop.store(true, Ordering::SeqCst);
+    let ts = reader.join().unwrap();
+    eprintln!("ts bytes {}", ts.len());
+    assert_eq!(ts.len() % 188, 0);
+    let path = std::env::temp_dir().join(format!("cast-srt-multi-{}.ts", std::process::id()));
+    std::fs::write(&path, &ts).unwrap();
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=index,codec_type,codec_name:stream_tags=language,title",
+            "-of",
+            "json",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    if std::env::var_os("KEEP_TS").is_some() {
+        let _ = std::fs::copy(&path, "/tmp/multi-debug.ts");
+    }
+    let _ = std::fs::remove_file(&path);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let streams = json["streams"].as_array().unwrap();
+    let audio: Vec<&serde_json::Value> = streams
+        .iter()
+        .filter(|s| s["codec_type"] == "audio")
+        .collect();
+    assert_eq!(audio.len(), 7, "{json}");
+    let langs: Vec<&str> = audio
+        .iter()
+        .map(|s| s["tags"]["language"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        langs,
+        ["eng", "eng", "fra", "deu", "spa", "eng", "fra"],
+        "{json}"
+    );
+    // Every audio PID carries payload on the wire (counted at TS level: the
+    // test payload is not decodable AAC, so a demuxer may drop it).
+    let mut seen = std::collections::HashSet::new();
+    for p in ts.chunks(188) {
+        let pid = (u16::from(p[1] & 0x1f) << 8) | u16::from(p[2]);
+        if (0x101..=0x107).contains(&pid) && p[1] & 0x40 != 0 {
+            seen.insert(pid);
+        }
+    }
+    assert_eq!(seen.len(), 7, "streams with packets: {seen:?}");
+}
+
+/// The cap: more audio streams than `MAX_SRT_AUDIO` is left out of the ladder.
+#[test]
+fn an_output_over_the_audio_cap_is_not_offered_srt() {
+    if !ready() {
+        return;
+    }
+    let r = rig_audio(MAX_SRT_AUDIO, true); // 9 streams
+    assert!(!r.rung.available("cast-1"));
+    let ok = rig_audio(MAX_SRT_AUDIO - 1, true); // exactly 8
+    assert!(ok.rung.available("cast-1"));
+}
+
+/// Chaos (R3, invariants #1 and #10): all tracks, ~64 KiB audio packets and a
+/// consumer that never reads. The producer's offers stay in milliseconds, the
+/// queue never exceeds its byte or packet ceiling, and overflow re-gates.
+#[test]
+fn all_tracks_with_a_slow_consumer_never_block_and_stay_bounded() {
+    if !ready() {
+        return;
+    }
+    let mut r = rig_audio(6, true);
+    let aus: Vec<(Vec<u8>, bool)> = access_units()
+        .into_iter()
+        .map(|(mut au, key)| {
+            au.resize(100 * 1024, 0);
+            (au, key)
+        })
+        .collect();
+    let tok = token();
+    let (sid, a) = issue(&r, "chaos", &tok);
+    let sock = connect(&r, &sid, &tok).expect("connect");
+    wait("attached", || r.rung.session_totals().3 == 1);
+    let mut worst = Duration::ZERO;
+    let ceiling = QUEUE_PACKETS + 6 * QUEUE_PACKETS_PER_EXTRA_AUDIO;
+    for k in 0..720usize {
+        let (au, key) = &aus[k % aus.len()];
+        let t = Instant::now();
+        offer_multi(
+            &mut r,
+            au,
+            *key,
+            i64::try_from(k).unwrap(),
+            6,
+            true,
+            32 * 1024,
+        );
+        worst = worst.max(t.elapsed());
+        let (n, bytes) = depth_of(&r);
+        assert!(
+            bytes <= QUEUE_BYTES && n <= ceiling,
+            "queue {n} pkts {bytes} B"
+        );
+    }
+    assert!(
+        worst < Duration::from_millis(250),
+        "an offer took {worst:?}"
+    );
+    let (overflows, _, _, _) = r.rung.session_totals();
+    assert!(
+        overflows > 0 || a.is_fenced() || r.rung.session_totals().3 == 0,
+        "neither overflow nor close"
+    );
+    drop(sock);
 }

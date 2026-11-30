@@ -97,9 +97,28 @@ pub fn selector_of(stream_id: &str) -> Option<&str> {
     .then_some(selector)
 }
 
+/// The most audio streams (program mix plus discrete tracks) one SRT
+/// attachment carries. An output whose audio set is larger is not offered
+/// `srt` (the ladder walks on to HLS), never silently truncated.
+pub const MAX_SRT_AUDIO: usize = 8;
+
+/// One audio stream of the SRT program, in PMT order (the first is the
+/// default). The names travel here, not in the TS: MPEG-TS has no per-stream
+/// title, only the ISO-639 language descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SrtTrack {
+    /// The menu label (the slot's name).
+    pub name: String,
+    /// ISO-639-2 language the PMT carries for this stream, if any.
+    pub language: Option<String>,
+}
+
 /// What the ladder answer carries for the rung (decision 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SrtOffer {
+    /// The audio streams of the program in PMT order (empty: an old engine
+    /// layout with one anonymous audio stream).
+    pub tracks: Vec<SrtTrack>,
     /// The configured public host, if any (else the request's `Host`).
     pub host: Option<String>,
     /// The listener's UDP port.

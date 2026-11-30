@@ -2621,6 +2621,9 @@ pub struct Pipeline {
     /// (#344 D2b: HLS with TS segments, slot-0 H.264/HEVC, a known format).
     output_passthrough: Vec<crate::output_routing::PassEligibility>,
     output_audio_tracks: Vec<Vec<usize>>,
+    /// Per runnable output (same order): the language and label of each
+    /// carried audio stream (the cast SRT rung's PMT descriptors and menu).
+    output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>>,
     /// The declared transport capability for each Program-rate output.
     output_audio_capabilities: Vec<multiview_config::OutputAudioCapability>,
     /// Outputs that EXPLICITLY declared an audio selection (per output: the id
@@ -3658,6 +3661,8 @@ impl Pipeline {
         let mut output_live_reset = Vec::with_capacity(outputs.len());
         let mut output_passthrough = Vec::with_capacity(outputs.len());
         let mut output_audio_tracks = Vec::with_capacity(outputs.len());
+        let mut output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>> =
+            Vec::with_capacity(outputs.len());
         let mut output_audio_capabilities = Vec::with_capacity(outputs.len());
         let mut declared_audio_outputs: Vec<(String, Vec<usize>)> = Vec::new();
         for output in &outputs {
@@ -3771,6 +3776,46 @@ impl Pipeline {
                 indexes
             });
             output_audio_tracks.push(tracks.clone());
+            // The language and label each carried stream advertises (the cast
+            // SRT rung maps them onto PMT language descriptors and the app's
+            // track menu).
+            output_audio_meta.push(match output {
+                RunnableOutput::Cast {
+                    audio,
+                    program_language,
+                    ..
+                } => {
+                    let mut meta = Vec::with_capacity(audio.tracks.len() + 1);
+                    if audio.program {
+                        meta.push(crate::output_window_registry::AudioMeta {
+                            slot: 0,
+                            language: program_language.clone(),
+                            title: Some(
+                                audio
+                                    .program_name
+                                    .clone()
+                                    .unwrap_or_else(|| "Program".to_owned()),
+                            ),
+                        });
+                    }
+                    meta.extend(audio.tracks.iter().map(|t| {
+                        crate::output_window_registry::AudioMeta {
+                            slot: usize::from(t.index) + 1,
+                            language: t.language.clone(),
+                            title: t.title.clone(),
+                        }
+                    }));
+                    meta
+                }
+                _ => tracks
+                    .iter()
+                    .map(|&slot| crate::output_window_registry::AudioMeta {
+                        slot,
+                        language: None,
+                        title: None,
+                    })
+                    .collect(),
+            });
             // Truthful audio binding (t62 finding): remember which outputs
             // EXPLICITLY declared an audio selection (an `[[outputs.audio]]`
             // block). At run time the binding is decided against the program
@@ -3993,6 +4038,7 @@ impl Pipeline {
             output_live_reset,
             output_passthrough,
             output_audio_tracks,
+            output_audio_meta,
             output_audio_capabilities,
             declared_audio_outputs,
             outputs,
@@ -5446,6 +5492,10 @@ impl Pipeline {
                 self.output_live_reset.insert(0, false);
                 self.output_passthrough
                     .insert(0, crate::output_routing::PassEligibility::NotSupported);
+                let hls_meta = hls_index
+                    .and_then(|i| self.output_audio_meta.get(i).cloned())
+                    .unwrap_or_default();
+                self.output_audio_meta.insert(0, hls_meta);
                 self.output_audio_tracks
                     .insert(0, hls_audio.unwrap_or_default());
                 self.output_audio_capabilities.insert(
@@ -6388,6 +6438,7 @@ impl Pipeline {
             video_encoders,
             self.output_video_keys.clone(),
             enforced_audio_tracks,
+            self.output_audio_meta.clone(),
             audio_encoder,
             audio_bus,
             self.audio_route.load(),
@@ -7798,6 +7849,7 @@ impl StreamEgress {
         video_encoders: Vec<VideoRenditionEncoder>,
         output_video_keys: Vec<usize>,
         output_audio_tracks: Vec<Vec<usize>>,
+        output_audio_meta: Vec<Vec<crate::output_window_registry::AudioMeta>>,
         audio_encoder: Option<AudioRenditionEncoder>,
         audio_bus: Option<multiview_audio::program::ProgramBus>,
         audio_route: Option<Arc<crate::audio::AudioControlHandle>>,
@@ -7888,6 +7940,7 @@ impl StreamEgress {
             audio_tracks: &track_streams,
             bus: bus_format,
             declared_tracks: declared_track_ids.as_ref(),
+            output_audio_meta: &output_audio_meta,
             dependencies: dependency_axes.as_ref(),
             generation: window_generation,
         };

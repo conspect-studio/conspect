@@ -332,6 +332,10 @@ pub fn offer(
         .filter(|rung| *rung == "hls" || !(no_frames && NEED_FRAME_COUNTER.contains(rung)))
         .filter(|rung| *rung == "hls" || !skipped(rung))
         .filter(|rung| *rung != "srt" || declares_android_srt(probe))
+        // WebVTT subtitles are not carried over SRT (ADR-0114 decision 3,
+        // "MoQ and SRT carry ... no WebVTT subtitles"): a receiver that needs
+        // them is offered the next rung.
+        .filter(|rung| *rung != "srt" || probe.is_none_or(|p| p.need.subtitles != Some(true)))
         .collect();
     rungs.dedup();
     if !rungs.contains(&"hls") {
@@ -998,5 +1002,16 @@ mod tests {
         )
         .is_none());
         assert!(parse_transport_report(&serde_json::json!({"state": "playing"})).is_none());
+    }
+
+    /// A receiver that must carry `WebVTT` subtitles is not offered `srt`
+    /// (the MPEG-TS program has no subtitle stream); HLS carries them.
+    #[test]
+    fn a_receiver_needing_subtitles_is_not_offered_srt() {
+        let all: Vec<String> = ["srt", "hls"].map(String::from).to_vec();
+        let mut probe = android(probe_with(Some(FrameCounter::Rvfc), &[]));
+        assert_eq!(offer(&all, &["srt", "hls"], Some(&probe)).0, "srt");
+        probe.need.subtitles = Some(true);
+        assert_eq!(offer(&all, &["srt", "hls"], Some(&probe)).0, "hls");
     }
 }
