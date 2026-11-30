@@ -1,80 +1,130 @@
-/* Conspect Cast receiver: state screens over <cast-media-player>. No external images or fonts. */
+/* Conspect Cast receiver: state screens and the remote sheet over <cast-media-player>. No external images or fonts.
+   Design tokens mirror web/ (the approved pages): bg-0..4, line, text-1..3, blue/green/amber/red. System fonts only
+   (Roboto ships on Cast devices). 1rem = 1/54 of the screen height (20 px at 1080p, 40 px at 4K), so the UI scales
+   with the TV. Logical properties throughout: a right-to-left catalog only needs dir="rtl". */
+:root {
+  --bg-0: #0a0c0f; --bg-1: #10131a; --bg-2: #161b23; --bg-3: #1d242e; --bg-4: #242d39;
+  --line: #2e3947; --text-1: #e8ecf1; --text-2: #b4bdca; --text-3: #9aa4b2;
+  --blue: #6aa6ff; --green: #3dd68c; --amber: #e8a33d; --red: #ff6b70;
+  --sans: Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: "Roboto Mono", ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --safe-y: 5vh; --safe-x: 5vw;                 /* TV overscan safe area */
+}
+html { font-size: calc(100vh / 54); }
 html, body {
   margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
-  background: #000; color: #f2f4f7;
-  font-family: Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: #000; color: var(--text-1); font-family: var(--sans);
 }
-cast-media-controls { display: none !important; }   /* CAF's own bar (LIVE, CC): never shown, our panel replaces it */
+cast-media-controls { display: none !important; }   /* CAF's own bar (LIVE, CC): never shown, our sheet replaces it */
 cast-media-player {
   position: absolute; top: 0; left: 0; width: 100%; height: 100%;
-  /* The element's own UI is covered by our overlay; keep its launch screen plain black. */
   --background: #000; --background-color: #000; --background-image: none;
   --splash-image: none; --logo-image: none; --spinner-image: none;
 }
+
+/* ---- state screens: idle, connecting, buffering, error ---- */
 .overlay {
   position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10;
-  display: flex; align-items: center; justify-content: center;
-  box-sizing: border-box; padding: 5vh 5vw;            /* TV overscan safe area */
-  background: #0b0d12; opacity: 1; visibility: visible;
+  display: flex; align-items: center; justify-content: center; box-sizing: border-box;
+  padding: var(--safe-y) var(--safe-x);
+  background: radial-gradient(ellipse at 50% 38%, #151b26 0%, var(--bg-0) 62%); opacity: 1; visibility: visible;
   transition: opacity 0.25s linear, visibility 0s linear 0s;
 }
-.overlay[data-state="playing"] {
-  opacity: 0; visibility: hidden;
-  transition: opacity 0.25s linear, visibility 0s linear 0.25s;
-}
+.overlay[data-state="playing"] { opacity: 0; visibility: hidden; transition: opacity 0.25s linear, visibility 0s linear 0.25s; }
 /* A short rebuffer must not flash a full screen: fade the scrim in after 0.6 s, keep the frozen picture visible. */
-.overlay[data-state="buffering"] {
-  background: rgba(11, 13, 18, 0.72);
-  transition: opacity 0.3s linear 0.6s, visibility 0s linear 0s;
-}
-.pane { display: none; text-align: center; max-width: 80vw; }
+.overlay[data-state="buffering"] { background: rgba(10, 12, 15, 0.72); transition: opacity 0.3s linear 0.6s, visibility 0s linear 0s; }
+.pane { display: none; text-align: center; max-width: 72vw; }
 .overlay[data-state="idle"] .pane-idle,
 .overlay[data-state="loading"] .pane-busy,
 .overlay[data-state="buffering"] .pane-busy,
 .overlay[data-state="error"] .pane-error { display: block; }
-.wordmark { font-size: 11vh; font-weight: 700; letter-spacing: 0.04em; color: #fff; }
-.wordmark.small { font-size: 5vh; color: #9aa4b2; margin-bottom: 5vh; }
-.line { margin-top: 3vh; font-size: 3.4vh; color: #9aa4b2; }
-.title { margin-top: 5vh; font-size: 5vh; font-weight: 500; color: #fff;
+.mark { width: 6.4rem; height: 6.4rem; margin: 0 auto 1.6rem; }
+.wordmark { font-size: 5rem; font-weight: 700; letter-spacing: 0.02em; color: var(--text-1); }
+.wordmark.small { font-size: 2.2rem; color: var(--text-3); margin-bottom: 2.4rem; }
+.line { margin-top: 1.2rem; font-size: 1.9rem; color: var(--text-2); }
+.hint { margin-top: 1rem; font-size: 1.5rem; color: var(--text-3); min-height: 1.5rem; }
+.title { margin-top: 2.4rem; font-size: 2.8rem; font-weight: 500; color: var(--text-1);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sentence { font-size: 4.6vh; line-height: 1.35; color: #fff; }
-.code { margin-top: 4vh; font-size: 2.6vh; color: #7d8794; font-family: "Roboto Mono", Consolas, monospace; }
+.err-title { font-size: 3.4rem; font-weight: 700; color: var(--text-1); margin-bottom: 1.2rem; }
+.sentence { font-size: 2.3rem; line-height: 1.35; color: var(--text-1); }
+.next { margin: 2rem auto 0; max-width: 56rem; padding: 1.1rem 1.6rem; font-size: 1.9rem; line-height: 1.35; color: var(--text-1);
+  background: var(--bg-2); border: 0.15rem solid var(--line); border-inline-start: 0.4rem solid var(--blue); border-radius: 0.8rem; text-align: start; }
+.next:empty { display: none; }
+.code { margin-top: 1.8rem; font-size: 1.4rem; color: var(--text-3); font-family: var(--mono); }
 .spinner {
-  display: inline-block; width: 9vh; height: 9vh; box-sizing: border-box;
-  border: 0.9vh solid rgba(255, 255, 255, 0.18); border-top-color: #fff; border-radius: 50%;
+  display: inline-block; width: 5rem; height: 5rem; box-sizing: border-box;
+  border: 0.5rem solid rgba(255, 255, 255, 0.16); border-top-color: var(--blue); border-radius: 50%;
   -webkit-animation: conspect-spin 1s linear infinite; animation: conspect-spin 1s linear infinite;
 }
 @-webkit-keyframes conspect-spin { to { -webkit-transform: rotate(360deg); } }
 @keyframes conspect-spin { to { transform: rotate(360deg); } }
 
-/* Remote panel (P1): 10-foot UI. Selection and focus never rely on colour alone: a filled/empty mark, a text tag,
-   and a thick outline plus an inverted row for focus. Sizes in vh so it scales with the TV's resolution.
-   Logical properties throughout so a right-to-left catalog only needs dir="rtl". */
-.remote { position: absolute; inset-inline: 0; bottom: 0; z-index: 20; box-sizing: border-box;
-  padding: 0 5vw 5vh; display: flex; justify-content: center; }
+/* ---- remote sheet: a bottom sheet over the picture, only after a remote key ---- */
+.remote { position: absolute; inset: 0; z-index: 20; box-sizing: border-box; display: flex; align-items: flex-end; justify-content: center; padding: 0 var(--safe-x) var(--safe-y); }
 .remote[hidden] { display: none; }
-.remote-panel { width: 100%; box-sizing: border-box; padding: 2.5vh 3vw; background: rgba(5, 7, 11, 0.96);
-  border: 0.4vh solid #fff; border-radius: 2vh; color: #fff; }
-.remote-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 1.5vh; }
-.remote-title { font-size: 4vh; font-weight: 700; margin-inline-end: 3vw; }
-.remote-status { font-size: 3vh; color: #d6dbe3; text-align: end; }
-.remote-cols { display: flex; }
-.remote-col { -webkit-box-flex: 1; flex: 1 1 50%; min-width: 0; margin-inline-end: 3vw; }
-.remote-col:last-child { margin-inline-end: 0; }
-.remote-col-title { font-size: 3.2vh; font-weight: 700; padding-bottom: 0.8vh; margin-bottom: 0.8vh;
-  border-bottom: 0.3vh solid #5c6572; color: #c3cad4; }
-.remote-col.is-active .remote-col-title { color: #fff; border-bottom: 0.6vh solid #ffd54a; }
-.remote-col-body { max-height: 24vh; overflow-y: auto; overflow-x: hidden; }
-.remote-row { display: flex; align-items: center; box-sizing: border-box; min-height: 6.4vh; padding: 0.8vh 1.5vw;
-  margin: 0.5vh 0; font-size: 3.6vh; border: 0.5vh solid transparent; border-radius: 1vh; outline: none; }
-.remote-mark { width: 4vh; flex: 0 0 4vh; }
+.remote-scrim { position: absolute; inset: 0; background: linear-gradient(to top, rgba(0,0,0,0.78) 0%, rgba(0,0,0,0.5) 40%, rgba(0,0,0,0) 72%); }
+.remote-sheet { position: relative; width: 100%; box-sizing: border-box;
+  max-height: 80vh; display: flex; flex-direction: column; padding: 1.4rem 2rem 1.2rem; color: var(--text-1);
+  background: rgba(16, 19, 26, 0.97); border: 0.15rem solid var(--line); border-radius: 1.4rem;
+  box-shadow: 0 -0.6rem 3rem rgba(0, 0, 0, 0.6); }
+.remote[data-open="true"] .remote-sheet { -webkit-animation: conspect-rise 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both; animation: conspect-rise 0.28s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.remote[data-open="true"] .remote-scrim { -webkit-animation: conspect-fade 0.28s linear both; animation: conspect-fade 0.28s linear both; }
+@keyframes conspect-rise { from { opacity: 0; transform: translateY(3rem); } to { opacity: 1; transform: none; } }
+@keyframes conspect-fade { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .remote[data-open="true"] .remote-sheet, .remote[data-open="true"] .remote-scrim { -webkit-animation: none; animation: none; }
+  .spinner { -webkit-animation-duration: 3s; animation-duration: 3s; }
+  .overlay, .overlay[data-state] { transition: none; }
+}
+.remote-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 1rem; }
+.remote-titles { min-width: 0; }
+.remote-title { font-size: 2.3rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.remote-status { margin-top: 0.2rem; font-size: 1.5rem; color: var(--text-2); font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.remote-badges { display: flex; flex: none; margin-inline-start: 2rem; }
+.remote-badge { margin-inline-start: 0.8rem; padding: 0.3rem 0.9rem; font-size: 1.4rem; font-weight: 700; font-family: var(--mono);
+  border: 0.15rem solid currentColor; border-radius: 0.6rem; white-space: nowrap; }
+.remote-badge-live { color: var(--green); }
+.remote-badge-live.is-warn { color: var(--amber); }
+.remote-badge-live.is-off { color: var(--text-3); }
+.remote-badge-rung { color: var(--blue); }
+.remote-badge:empty { display: none; }
+.remote-tabs { display: flex; border-bottom: 0.15rem solid var(--line); margin-bottom: 0.8rem; }
+.remote-tab { padding: 0.7rem 1.6rem; font-size: 1.8rem; color: var(--text-2); border: 0.2rem solid transparent; border-bottom: 0; border-radius: 0.8rem 0.8rem 0 0;
+  margin-bottom: -0.15rem; outline: none; white-space: nowrap; }
+.remote-tab.is-active { color: var(--text-1); font-weight: 700; box-shadow: inset 0 -0.35rem 0 var(--blue); }
+.remote-tab.is-focus { background: var(--text-1); color: var(--bg-0); border-color: var(--blue); }
+.remote-panes { flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.remote-pane { display: none; max-height: 50vh; overflow-y: auto; overflow-x: hidden; }
+.remote-sheet[data-tab="audio"] #remote-audio, .remote-sheet[data-tab="text"] #remote-text,
+.remote-sheet[data-tab="quality"] #remote-quality { display: block; }
+.remote-row, .remote-vrow { display: flex; align-items: center; box-sizing: border-box; min-height: 3.6rem; padding: 0.4rem 1rem; margin: 0.25rem 0;
+  font-size: 2rem; border: 0.2rem solid transparent; border-radius: 0.8rem; outline: none; }
+.remote-mark { width: 2.2rem; flex: 0 0 2.2rem; color: var(--blue); }
 .remote-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.remote-sub { margin-inline-start: 1.5vw; font-size: 3vh; color: #c3cad4; white-space: nowrap; }
-.remote-tag { margin-inline-start: auto; font-size: 2.6vh; font-weight: 700; white-space: nowrap;
-  border: 0.3vh solid currentColor; border-radius: 0.8vh; padding: 0.2vh 0.8vh; }
+.remote-sub { margin-inline-start: 1rem; font-size: 1.6rem; color: var(--text-2); white-space: nowrap; }
+.remote-tag { margin-inline-start: auto; font-size: 1.3rem; font-weight: 700; white-space: nowrap; color: var(--blue);
+  border: 0.15rem solid currentColor; border-radius: 0.5rem; padding: 0.1rem 0.6rem; }
+.remote-val { margin-inline-start: auto; display: flex; align-items: center; font-family: var(--mono); font-size: 1.8rem; color: var(--text-1); white-space: nowrap; }
+.remote-val-arrow { color: var(--text-3); padding: 0 0.8rem; }
 .remote-row.is-selected { font-weight: 700; }
-.remote-row.is-focus { background: #fff; color: #000; border-color: #000; box-shadow: 0 0 0 0.5vh #ffd54a; }
-.remote-row.is-focus .remote-sub { color: #000; }
-.remote-empty { font-size: 2.8vh; color: #c3cad4; padding: 1vh 1.5vw; }
-.remote-hint { margin-top: 1.5vh; font-size: 2.8vh; color: #d6dbe3; }
+.remote-vrow.is-sep { margin-top: 1rem; }
+.remote-row.is-focus, .remote-vrow.is-focus { background: var(--text-1); color: var(--bg-0); border-color: var(--blue); box-shadow: 0 0 0 0.25rem var(--blue); }
+.remote-row.is-focus .remote-sub, .remote-vrow.is-focus .remote-val, .remote-vrow.is-focus .remote-val-arrow, .remote-row.is-focus .remote-mark, .remote-row.is-focus .remote-tag,
+.remote-row.is-focus .remote-val, .remote-row.is-focus .remote-val-arrow { color: var(--bg-0); }
+.remote-empty { font-size: 1.7rem; color: var(--text-2); padding: 0.6rem 1rem; }
+.remote-note { font-size: 1.5rem; color: var(--text-2); padding: 0.2rem 1rem 0.6rem; }
+.remote-hint { margin-top: 0.9rem; padding-top: 0.8rem; border-top: 0.1rem solid var(--line); font-size: 1.5rem; color: var(--text-2); }
 .remote-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+/* ---- stats for nerds: monospaced, high contrast, three columns of sections ---- */
+#remote-stats { font-family: var(--mono); display: none; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-column-gap: 2rem; column-gap: 2rem; align-content: start; max-height: 50vh; }
+.remote-sheet[data-tab="stats"] #remote-stats { display: grid; }
+.remote-st-sec { margin: 0 0 0.7rem; min-width: 0; }
+.remote-st-head { font-size: 1.3rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--blue); padding-bottom: 0.2rem; border-bottom: 0.1rem solid var(--line); margin-bottom: 0.2rem; }
+.remote-st-row { display: flex; justify-content: space-between; font-size: 1.45rem; line-height: 1.55; }
+.remote-st-k { color: var(--text-3); margin-inline-end: 1rem; white-space: nowrap; }
+.remote-st-v { color: var(--text-1); text-align: end; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.remote-st-v.is-warn { color: var(--amber); }
+.remote-st-v.is-bad { color: var(--red); }
+.remote-st-v.is-ok { color: var(--green); }
+.remote-row.is-disabled { opacity: 0.6; }

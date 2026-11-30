@@ -22,7 +22,7 @@ import { startServer } from './server.mjs';
 import { startFakePlatform, NS_CONSPECT, NS_MEDIA } from './fake-cast-platform.mjs';
 import { parseArgs, openReceiver, waitForSegments, senderMedia, check, finish, save, sleep, waitUntil, outDir, here } from './lib.mjs';
 
-const args = parseArgs(process.argv.slice(2), { cases: 'a,b,c,d,e,f,g', offset: 100000, size: '1280x720' });
+const args = parseArgs(process.argv.slice(2), { cases: 'a,b,c,d,e,f,g,h', offset: 100000, size: '1280x720' });
 const wanted = String(args.cases).split(',');
 const TOKEN = 'tracksAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const streamDir = path.join(outDir, 'streams', 'tracks');
@@ -382,7 +382,76 @@ async function caseG() {
   } finally { await ctx.close(); }
 }
 
-const CASES = { g: caseG, a: caseA, b: caseB, c: caseC, d: caseD, e: caseE, f: caseF };
+
+/** Screenshots of the redesigned UI (set SHOTS=dir to keep them) and the stats / override channel (h). */
+const shotDir = process.env.SHOTS ? path.resolve(process.env.SHOTS) : null;
+const shot = async (ctx, name) => { if (shotDir) { const fs = await import('node:fs'); fs.mkdirSync(shotDir, { recursive: true }); await ctx.page.screenshot({ path: path.join(shotDir, `${name}.png`) }); } };
+const sheetState = (ctx) => ctx.page.evaluate(() => { const sh = document.querySelector('.remote-sheet'); const r = document.getElementById('remote');
+  return { open: !r.hidden, tab: sh && sh.getAttribute('data-tab'), hint: document.getElementById('remote-hint').textContent,
+    stats: [...document.querySelectorAll('#remote-stats .remote-st-row')].map((x) => x.textContent), badge: document.getElementById('remote-badge').textContent,
+    rows: [...document.querySelectorAll('.remote-pane:not([style*="none"]) .remote-row')].length,
+    focus: (document.querySelector('.is-focus') || {}).textContent || '' }; });
+async function caseH() {
+  const checks = []; const m = {};
+  // idle + error screens (screenshots + copy)
+  const early = await openReceiver(server.secureOrigin + '/cast/receiver/', startFakePlatform);
+  try {
+    await shot(early, '01-idle');
+    const idle = await early.page.evaluate(() => document.querySelector('.pane-idle').innerText.replace(/\s+/g, ' '));
+    checks.push(check('idle screen: wordmark, ready line and how-to hint', /Conspect/.test(idle) && /Ready to cast/.test(idle) && /Cast menu/.test(idle), idle, 'brand + hint'));
+    early.platform.load(senderMedia('https://example.com/not-conspect.m3u8'));
+    await waitUntil(async () => (await early.page.evaluate(() => document.getElementById('overlay').getAttribute('data-state'))) === 'error' ? true : null, 8000, 'error');
+    await shot(early, '02-error-foreign');
+    const err = await early.page.evaluate(() => document.querySelector('.pane-error').innerText.replace(/\s+/g, ' '));
+    checks.push(check('error screen: title, cause, next step and code', /Not a Conspect stream/.test(err) && /only plays Conspect/.test(err) && /Start the cast again/.test(err) && /905/.test(err), err, 'title+cause+next+code'));
+  } finally { await early.close(); }
+  const ctx = await loaded();
+  try {
+    await sleep(2500);
+    await press(ctx, '', 23);
+    await sleep(600);
+    await shot(ctx, '03-sheet-audio');
+    let s = await sheetState(ctx);
+    checks.push(check('sheet opens on the Audio tab with a live badge and the hint line', s.open && s.tab === 'audio' && /LIVE/.test(s.badge) && /Info: stats/.test(s.hint), JSON.stringify(s).slice(0, 200), 'audio + LIVE + hint'));
+    await press(ctx, 'ArrowUp', 38); await press(ctx, 'ArrowRight', 39);
+    s = await sheetState(ctx); await sleep(300); await shot(ctx, '04-sheet-subtitles');
+    checks.push(check('Up then Right moves to the Subtitles tab', s.tab === 'text', s.tab, 'text'));
+    await press(ctx, 'ArrowRight', 39); await sleep(300); await shot(ctx, '05-sheet-quality');
+    s = await sheetState(ctx);
+    checks.push(check('Right again: Quality tab', s.tab === 'quality', s.tab, 'quality'));
+    await press(ctx, 'Info', 457); await sleep(1300); await shot(ctx, '06-sheet-stats');
+    s = await sheetState(ctx);
+    const text = s.stats.join(' | ');
+    m.stats = text.slice(0, 600);
+    checks.push(check('Info opens the stats tab with the nerd figures', s.tab === 'stats' && /rung/.test(text) && /RTT/.test(text) && /CAF/.test(text) && /Shaka/.test(text) && /size/.test(text), text.slice(0, 160), 'stats rows'));
+    checks.push(check('stats tab hint documents Info to return', /Info/.test(s.hint), s.hint, 'hint'));
+    await press(ctx, 'Info', 457); await sleep(300);
+    s = await sheetState(ctx);
+    checks.push(check('Info again returns to the previous tab', s.tab === 'quality', s.tab, 'quality'));
+    // manual rung override over the sender channel, and the nerd block in the report
+    const t0 = Date.now();
+    ctx.platform.sendCustom(NS_CONSPECT, { v: 1, cmd: 'stats', on: true });
+    let rep = null; try { rep = await waitUntil(async () => reportsSince(ctx, t0).find((r) => r.nerd && r.nerd.v === 1), 6000, 'nerd'); } catch { /* reported */ }
+    checks.push(check('a sender stats request makes reports carry nerd (v1, rung, buffer, env)', !!rep && rep.nerd.rung && rep.nerd.buffer_s && rep.nerd.env && rep.nerd.env.build, rep ? JSON.stringify(rep.nerd).slice(0, 200) : 'none', 'nerd'));
+    checks.push(check('the report with nerd fits the engine\'s 2 KiB limit', !rep || Buffer.byteLength(JSON.stringify(rep)) <= 2048, rep ? Buffer.byteLength(JSON.stringify(rep)) : 0, '<= 2048'));
+    const t1 = Date.now();
+    ctx.platform.sendCustom(NS_CONSPECT, { v: 1, cmd: 'rung', mode: 'lock', rung: 'hls' });
+    let lk = null; try { lk = await waitUntil(async () => reportsSince(ctx, t1).find((r) => r.nerd && r.nerd.rung_mode === 'locked'), 6000, 'locked'); } catch { /* reported */ }
+    checks.push(check('inbound {cmd:rung, mode:lock, rung:hls} is echoed as rung_mode locked', !!lk, lk ? lk.nerd.rung_mode : 'no echo (the ladder needs the engine; informational on the harness server)', 'locked'));
+    await press(ctx, '', 4);
+    await sleep(500);
+    checks.push(check('Back closes the sheet and nothing remains visible', !(await sheetState(ctx)).open && (await chrome(ctx)).length === 0, 'closed', 'closed'));
+    // reduced motion: no animation on the sheet
+    await ctx.page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
+    await press(ctx, '', 23); await sleep(100);
+    const anim = await ctx.page.evaluate(() => getComputedStyle(document.querySelector('.remote-sheet')).animationName);
+    checks.push(check('prefers-reduced-motion: the sheet has no animation', anim === 'none', anim, 'none'));
+    await press(ctx, '', 4);
+    checks.push(check('zero CSP violations', (await ctx.log.csp()).length === 0, (await ctx.log.csp()).length, '0'));
+    return { name: 'h-ui-tour', checks, metrics: m };
+  } finally { await ctx.close(); }
+}
+const CASES = { h: caseH, g: caseG, a: caseA, b: caseB, c: caseC, d: caseD, e: caseE, f: caseF };
 let failures = 1;
 try {
   execFileSync(path.join(here, 'make-cert.sh'), [path.join(outDir, 'tls')]);

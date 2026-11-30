@@ -110,6 +110,12 @@
   var elBusyLine = document.getElementById('busy-line');
   var elErrSentence = document.getElementById('error-sentence');
   var elErrCode = document.getElementById('error-code');
+  var elErrTitle = document.getElementById('error-title');
+  var elErrNext = document.getElementById('error-next');
+  var elIdleLine = document.getElementById('idle-line');
+  var elIdleHint = document.getElementById('idle-hint');
+  var elBusyHint = document.getElementById('busy-hint');
+  var busyHintTimer = null;
 
   // The last accepted load: {url, base, tag, title, at, media, customData, codecs, choice, pendingIds}. null = nothing
   // to play. choice = the track choice to keep across this file's own reloads: {audio: {language, name} | null (no
@@ -172,9 +178,20 @@
     remoteStateChanged();
     var title = current && current.title ? current.title : '';
     elBusyTitle.textContent = title;
-    elBusyLine.textContent = next === 'buffering' ? 'Buffering' : (retryCount > 0 ? 'Reconnecting' : 'Connecting');
+    var S0 = remoteStrings;
+    elBusyLine.textContent = next === 'buffering' ? S0.buffering : (retryCount > 0 ? S0.reconnecting : S0.connecting);
+    elIdleLine.textContent = S0.idleLine;
+    elIdleHint.textContent = S0.idleHint;
+    elBusyHint.textContent = '';
+    if (next === 'loading' || next === 'buffering') {
+      busyHintTimer = clear(busyHintTimer);
+      busyHintTimer = setTimeout(function () { elBusyHint.textContent = remoteStrings.slowHint; }, 12000);
+    } else { busyHintTimer = clear(busyHintTimer); }
     if (next === 'error' && lastError) {
-      elErrSentence.textContent = lastError.message;
+      var copy = errorCopy(lastError.kind, S0, current && current.codec, codeLine(lastError));
+      elErrTitle.textContent = copy.title;
+      elErrSentence.textContent = copy.cause;
+      elErrNext.textContent = copy.next;
       elErrCode.textContent = codeLine(lastError);
     }
   }
@@ -522,6 +539,8 @@
       device: String(navigator.userAgent).slice(0, 200),
       transport: ladder('transport'),
       keys: keyLog.length ? keyLog.slice(-KEY_LOG_REPORT) : null,
+      nerd: nerdWanted() ? collectNerd(false) : null,
+      build: RECEIVER_BUILD,
       at_ms: now()
     };
   }
@@ -564,6 +583,12 @@
     return n;
   }
 
+  /** Fewer fields of a nerd object, for the 2 KiB budget: the essentials only. */
+  function shrinkNerd(n) {
+    return { v: 1, at_ms: n.at_ms, rung: n.rung, rung_mode: n.rung_mode, rtt_ms: n.rtt_ms, latency_ms: n.latency_ms, buffer_s: n.buffer_s,
+      res: n.res, frames: n.frames, steps: n.steps ? n.steps.slice(-3) : null, env: n.env };
+  }
+
   /** POST the report to <token base>report: at most one per second, dropped (not queued) when too soon. */
   function post(report) {
     if (!current || terminal) { return; }
@@ -577,6 +602,7 @@
     if (utf8Length(body) > MAX_REPORT_BODY && report.keys) { report.keys = report.keys.slice(-3); body = JSON.stringify(report); }
     if (utf8Length(body) > MAX_REPORT_BODY && report.tracks) { report.tracks = null; body = JSON.stringify(report); }
     if (utf8Length(body) > MAX_REPORT_BODY && report.keys) { report.keys = null; body = JSON.stringify(report); }
+    if (utf8Length(body) > MAX_REPORT_BODY && report.nerd) { report.nerd = shrinkNerd(report.nerd); body = JSON.stringify(report); }
     if (utf8Length(body) > MAX_REPORT_BODY) { report.device = report.device.slice(0, 60); body = JSON.stringify(report); }
     if (utf8Length(body) > MAX_REPORT_BODY) { return; }
     try {
@@ -584,7 +610,9 @@
       xhr.open('POST', current.base + 'report', true);
       xhr.setRequestHeader('Content-Type', 'application/json');
       xhr.timeout = 4000;
+      var sentAt = now();
       xhr.onload = function () {
+        lastRttMs = now() - sentAt;
         // Obsolete: a LOAD replaced `current`, or stop/finish cleared it, since this request was sent (MEDIA-2).
         if (generation !== loadGeneration) { return; }
         // The token no longer exists on the server: confirm on master.m3u8 and end the cast.
@@ -912,7 +940,7 @@
     if (playerManager.getPlayerState() !== messages.PlayerState.PAUSED) { return; }   // PAUSE also fires on teardown
     playingResetTimer = clear(playingResetTimer);
     setState('buffering', 'paused');
-    elBusyLine.textContent = 'Paused';
+    elBusyLine.textContent = remoteStrings.paused;
     report('paused');
     // UNVERIFIED: a paused live player is expected to keep refreshing its playlists, which would keep the token
     // (and the engine's encoder) alive for the full 12 h. Closing after 20 minutes bounds that either way.
@@ -1107,49 +1135,131 @@
     });
   }
 
-  // ---------------------------------------------------------------- on-TV remote panel (P1)
-  // A 10-foot panel opened with a remote key: current audio + subtitles + stream status, and lists to pick both.
-  // The pure part (key classification, rows, focus moves, status line) sits between the markers below and is
-  // unit-tested by tools/cast-proof/test-receiver-remote-unit.mjs; the DOM part after it is covered by
-  // tools/cast-proof/test-receiver-remote.mjs (synthetic key events in the real CAF page).
+  // ---------------------------------------------------------------- on-TV remote sheet (P1, redesigned)
+  // A 10-foot bottom sheet opened with a remote key, in tabs: Audio, Subtitles (with style), Quality (transport) and
+  // Stats for nerds. The pure part (catalogs, key classification, rows, focus moves, stats rows, error copy) sits
+  // between the markers below and is unit-tested by tools/cast-proof/test-receiver-remote-unit.mjs; the DOM part
+  // after it is covered by tools/cast-proof/test-receiver-tracks.mjs case g and test-receiver-ui.mjs (synthetic key
+  // events in the real CAF page, with screenshots).
 
   // Strings by language (UI language = navigator.language prefix, English when unknown). Track names come from the
-  // stream and are never translated. {0}, {1} are replaced in order.
+  // stream and are never translated. {0}, {1} are replaced in order. Stats labels are technical identifiers
+  // (RTT, FPS, ...) and stay as they are in every language; the section headings are translated.
   var STRINGS = {
     en: {
-      title: 'Playback settings', audio: 'Audio', subtitles: 'Subtitles', off: 'Off', selected: 'Selected',
+      title: 'Playback settings', audio: 'Audio', subtitles: 'Subtitles', quality: 'Quality', stats: 'Stats', off: 'Off', selected: 'Current',
       none: 'Only one audio track', loadingTracks: 'Tracks are still loading', noText: 'No subtitles in this stream', track: 'Track {0}',
-      status: 'Status',playing: 'Playing', buffering: 'Buffering', loading: 'Connecting',
-      behind: '{0} s behind live', latencyUnknown: 'latency unknown',rung: 'via {0}',
-      hint: 'Up/Down: choose \u00b7 Left/Right: audio or subtitles \u00b7 OK: apply \u00b7 Back: close',
+      playing: 'Playing', buffering: 'Buffering', loading: 'Connecting', paused: 'Paused', reconnecting: 'Reconnecting',
+      behind: '{0} s behind live', latencyUnknown: 'latency unknown', rung: 'via {0}', live: 'LIVE',
+      mono: 'Mono', stereo: 'Stereo', surround: '{0} channels',
+      hint: 'Up/Down: choose \u00b7 Left/Right: tab or value \u00b7 OK: apply \u00b7 Info: stats \u00b7 Hold Up/Down: first/last \u00b7 Back: close',
+      hintStats: 'Info: back to settings \u00b7 Left/Right: tab \u00b7 Up/Down: scroll \u00b7 Back: close',
       changed: '{0}: {1}',
+      auto: 'Auto', autoNote: 'Chooses the fastest transport that works', q_hls: 'HLS', q_hlsNote: 'Most compatible, about 7 s behind live',
+      q_moq: 'MoQ', q_moqNote: 'Low latency, about 1 s', q_webrtc: 'WebRTC', q_webrtcNote: 'Lowest latency, one audio track', q_srt: 'SRT',
+      notSupported: 'Not on this TV', qualityNow: 'Now playing via {0}', lockedTo: 'Locked to {0}', notOffered: 'The server does not offer {0} now',
+      styleSize: 'Size', styleBg: 'Background', styleEdge: 'Edge',
+      v_small: 'Small', v_medium: 'Medium', v_large: 'Large', v_xlarge: 'Extra large',
+      v_bgnone: 'None', v_bgtrans: 'Translucent', v_bgsolid: 'Solid', v_edgenone: 'None', v_edgeoutline: 'Outline', v_edgeshadow: 'Shadow',
+      sec_conn: 'Connection', sec_latency: 'Latency', sec_buffer: 'Buffer', sec_video: 'Video', sec_audio: 'Audio', sec_subs: 'Subtitles', sec_sys: 'System', sec_steps: 'Step-downs',
+      noSteps: 'none', na: 'n/a',
+      idleLine: 'Ready to cast', idleHint: 'Choose this TV in the Cast menu of Conspect.',
+      connecting: 'Connecting', slowHint: 'This is taking longer than usual. Check that the TV can reach the Conspect server.',
+      e_foreign_t: 'Not a Conspect stream', e_foreign: 'This receiver only plays Conspect cast streams.', e_foreign_n: 'Start the cast again from the Conspect app.',
+      e_ended_t: 'Cast ended', e_ended: 'The cast stream has ended or its link expired.', e_ended_n: 'Start the cast again from the Conspect app.',
+      e_network_t: 'No connection', e_network: 'The TV cannot reach the Conspect server.', e_network_n: 'Check the TV\u2019s network and that the server is online. Playback retries by itself.',
+      e_decode_t: 'Cannot play this video', e_decode: 'This TV cannot decode the stream', e_decode_n: 'Cast a different feed, or lower the output quality in Conspect.',
+      e_generic_t: 'Playback stopped', e_generic: 'Playback failed', e_generic_n: 'Start the cast again. If it keeps failing, give the code below to your administrator.'
     },
     de: {
-      title: 'Wiedergabe-Einstellungen', audio: 'Audio', subtitles: 'Untertitel', off: 'Aus', selected: 'Ausgew\u00e4hlt',
+      title: 'Wiedergabe-Einstellungen', audio: 'Audio', subtitles: 'Untertitel', quality: 'Qualit\u00e4t', stats: 'Statistik', off: 'Aus', selected: 'Aktuell',
       none: 'Nur eine Tonspur', loadingTracks: 'Spuren werden noch geladen', noText: 'Keine Untertitel in diesem Stream', track: 'Spur {0}',
-      status: 'Status',playing: 'Wiedergabe', buffering: 'Puffern', loading: 'Verbinden',
-      behind: '{0} s hinter Live', latencyUnknown: 'Latenz unbekannt',rung: 'via {0}',
-      hint: 'Hoch/Runter: w\u00e4hlen \u00b7 Links/Rechts: Audio oder Untertitel \u00b7 OK: \u00fcbernehmen \u00b7 Zur\u00fcck: schlie\u00dfen',
+      playing: 'Wiedergabe', buffering: 'Puffern', loading: 'Verbinden', paused: 'Pausiert', reconnecting: 'Neu verbinden',
+      behind: '{0} s hinter Live', latencyUnknown: 'Latenz unbekannt', rung: 'via {0}', live: 'LIVE',
+      mono: 'Mono', stereo: 'Stereo', surround: '{0} Kan\u00e4le',
+      hint: 'Hoch/Runter: w\u00e4hlen \u00b7 Links/Rechts: Tab oder Wert \u00b7 OK: \u00fcbernehmen \u00b7 Info: Statistik \u00b7 Halten Hoch/Runter: erste/letzte \u00b7 Zur\u00fcck: schlie\u00dfen',
+      hintStats: 'Info: zur\u00fcck zu den Einstellungen \u00b7 Links/Rechts: Tab \u00b7 Hoch/Runter: scrollen \u00b7 Zur\u00fcck: schlie\u00dfen',
       changed: '{0}: {1}',
+      auto: 'Automatisch', autoNote: 'W\u00e4hlt den schnellsten funktionierenden Transport', q_hls: 'HLS', q_hlsNote: 'Am kompatibelsten, etwa 7 s hinter Live',
+      q_moq: 'MoQ', q_moqNote: 'Geringe Latenz, etwa 1 s', q_webrtc: 'WebRTC', q_webrtcNote: 'Geringste Latenz, eine Tonspur', q_srt: 'SRT',
+      notSupported: 'Nicht auf diesem TV', qualityNow: 'L\u00e4uft \u00fcber {0}', lockedTo: 'Fest auf {0}', notOffered: 'Der Server bietet {0} gerade nicht an',
+      styleSize: 'Gr\u00f6\u00dfe', styleBg: 'Hintergrund', styleEdge: 'Kante',
+      v_small: 'Klein', v_medium: 'Mittel', v_large: 'Gro\u00df', v_xlarge: 'Sehr gro\u00df',
+      v_bgnone: 'Keiner', v_bgtrans: 'Transparent', v_bgsolid: 'Deckend', v_edgenone: 'Keine', v_edgeoutline: 'Kontur', v_edgeshadow: 'Schatten',
+      sec_conn: 'Verbindung', sec_latency: 'Latenz', sec_buffer: 'Puffer', sec_video: 'Video', sec_audio: 'Audio', sec_subs: 'Untertitel', sec_sys: 'System', sec_steps: 'Herabstufungen',
+      noSteps: 'keine', na: 'k. A.',
+      idleLine: 'Bereit zum Streamen', idleHint: 'W\u00e4hle diesen Fernseher im Cast-Men\u00fc von Conspect.',
+      connecting: 'Verbinden', slowHint: 'Das dauert l\u00e4nger als gew\u00f6hnlich. Pr\u00fcfe, ob der Fernseher den Conspect-Server erreicht.',
+      e_foreign_t: 'Kein Conspect-Stream', e_foreign: 'Dieser Empf\u00e4nger spielt nur Conspect-Cast-Streams.', e_foreign_n: 'Starte den Cast erneut in der Conspect-App.',
+      e_ended_t: 'Cast beendet', e_ended: 'Der Cast-Stream ist beendet oder der Link ist abgelaufen.', e_ended_n: 'Starte den Cast erneut in der Conspect-App.',
+      e_network_t: 'Keine Verbindung', e_network: 'Der Fernseher erreicht den Conspect-Server nicht.', e_network_n: 'Pr\u00fcfe das Netzwerk des Fernsehers und ob der Server online ist. Die Wiedergabe versucht es selbst erneut.',
+      e_decode_t: 'Video nicht abspielbar', e_decode: 'Dieser Fernseher kann den Stream nicht dekodieren', e_decode_n: 'Streame einen anderen Feed oder senke die Ausgabequalit\u00e4t in Conspect.',
+      e_generic_t: 'Wiedergabe gestoppt', e_generic: 'Wiedergabe fehlgeschlagen', e_generic_n: 'Starte den Cast erneut. Bleibt der Fehler, gib den Code unten an deine Administration weiter.'
     },
     fr: {
-      title: 'Param\u00e8tres de lecture', audio: 'Audio', subtitles: 'Sous-titres', off: 'D\u00e9sactiv\u00e9s', selected: 'S\u00e9lectionn\u00e9',
+      title: 'Param\u00e8tres de lecture', audio: 'Audio', subtitles: 'Sous-titres', quality: 'Qualit\u00e9', stats: 'Stats', off: 'D\u00e9sactiv\u00e9s', selected: 'Actuel',
       none: 'Une seule piste audio', loadingTracks: 'Chargement des pistes en cours', noText: 'Aucun sous-titre dans ce flux', track: 'Piste {0}',
-      status: '\u00c9tat',playing: 'Lecture', buffering: 'Mise en m\u00e9moire tampon', loading: 'Connexion',
-      behind: '{0} s de retard sur le direct', latencyUnknown: 'latence inconnue',rung: 'via {0}',
-      hint: 'Haut/Bas : choisir \u00b7 Gauche/Droite : audio ou sous-titres \u00b7 OK : valider \u00b7 Retour : fermer',
+      playing: 'Lecture', buffering: 'Mise en m\u00e9moire tampon', loading: 'Connexion', paused: 'En pause', reconnecting: 'Reconnexion',
+      behind: '{0} s de retard sur le direct', latencyUnknown: 'latence inconnue', rung: 'via {0}', live: 'DIRECT',
+      mono: 'Mono', stereo: 'St\u00e9r\u00e9o', surround: '{0} canaux',
+      hint: 'Haut/Bas : choisir \u00b7 Gauche/Droite : onglet ou valeur \u00b7 OK : valider \u00b7 Info : stats \u00b7 Maintenir Haut/Bas : premier/dernier \u00b7 Retour : fermer',
+      hintStats: 'Info : retour aux r\u00e9glages \u00b7 Gauche/Droite : onglet \u00b7 Haut/Bas : d\u00e9filer \u00b7 Retour : fermer',
       changed: '{0} : {1}',
+      auto: 'Auto', autoNote: 'Choisit le transport le plus rapide qui fonctionne', q_hls: 'HLS', q_hlsNote: 'Le plus compatible, environ 7 s de retard',
+      q_moq: 'MoQ', q_moqNote: 'Faible latence, environ 1 s', q_webrtc: 'WebRTC', q_webrtcNote: 'Latence minimale, une piste audio', q_srt: 'SRT',
+      notSupported: 'Pas sur ce t\u00e9l\u00e9viseur', qualityNow: 'Lecture via {0}', lockedTo: 'Fix\u00e9 sur {0}', notOffered: 'Le serveur ne propose pas {0} pour le moment',
+      styleSize: 'Taille', styleBg: 'Fond', styleEdge: 'Contour',
+      v_small: 'Petite', v_medium: 'Moyenne', v_large: 'Grande', v_xlarge: 'Tr\u00e8s grande',
+      v_bgnone: 'Aucun', v_bgtrans: 'Translucide', v_bgsolid: 'Opaque', v_edgenone: 'Aucun', v_edgeoutline: 'Contour', v_edgeshadow: 'Ombre',
+      sec_conn: 'Connexion', sec_latency: 'Latence', sec_buffer: 'Tampon', sec_video: 'Vid\u00e9o', sec_audio: 'Audio', sec_subs: 'Sous-titres', sec_sys: 'Syst\u00e8me', sec_steps: 'R\u00e9trogradations',
+      noSteps: 'aucune', na: 'n/d',
+      idleLine: 'Pr\u00eat \u00e0 diffuser', idleHint: 'Choisissez ce t\u00e9l\u00e9viseur dans le menu Cast de Conspect.',
+      connecting: 'Connexion', slowHint: 'Cela prend plus de temps que d\u2019habitude. V\u00e9rifiez que le t\u00e9l\u00e9viseur joint le serveur Conspect.',
+      e_foreign_t: 'Pas un flux Conspect', e_foreign: 'Ce r\u00e9cepteur ne lit que les flux Cast de Conspect.', e_foreign_n: 'Relancez la diffusion depuis l\u2019application Conspect.',
+      e_ended_t: 'Diffusion termin\u00e9e', e_ended: 'Le flux est termin\u00e9 ou son lien a expir\u00e9.', e_ended_n: 'Relancez la diffusion depuis l\u2019application Conspect.',
+      e_network_t: 'Pas de connexion', e_network: 'Le t\u00e9l\u00e9viseur ne joint pas le serveur Conspect.', e_network_n: 'V\u00e9rifiez le r\u00e9seau du t\u00e9l\u00e9viseur et que le serveur est en ligne. La lecture r\u00e9essaie seule.',
+      e_decode_t: 'Vid\u00e9o illisible', e_decode: 'Ce t\u00e9l\u00e9viseur ne peut pas d\u00e9coder le flux', e_decode_n: 'Diffusez un autre flux ou r\u00e9duisez la qualit\u00e9 de sortie dans Conspect.',
+      e_generic_t: 'Lecture arr\u00eat\u00e9e', e_generic: 'La lecture a \u00e9chou\u00e9', e_generic_n: 'Relancez la diffusion. Si cela persiste, donnez le code ci-dessous \u00e0 votre administrateur.'
     },
     es: {
-      title: 'Ajustes de reproducci\u00f3n', audio: 'Audio', subtitles: 'Subt\u00edtulos', off: 'Desactivados', selected: 'Seleccionado',
+      title: 'Ajustes de reproducci\u00f3n', audio: 'Audio', subtitles: 'Subt\u00edtulos', quality: 'Calidad', stats: 'Estad.', off: 'Desactivados', selected: 'Actual',
       none: 'Solo una pista de audio', loadingTracks: 'Las pistas a\u00fan se est\u00e1n cargando', noText: 'Sin subt\u00edtulos en esta emisi\u00f3n', track: 'Pista {0}',
-      status: 'Estado',playing: 'Reproduciendo', buffering: 'Almacenando en b\u00fafer', loading: 'Conectando',
-      behind: '{0} s por detr\u00e1s del directo', latencyUnknown: 'latencia desconocida',rung: 'v\u00eda {0}',
-      hint: 'Arriba/Abajo: elegir \u00b7 Izquierda/Derecha: audio o subt\u00edtulos \u00b7 OK: aplicar \u00b7 Atr\u00e1s: cerrar',
+      playing: 'Reproduciendo', buffering: 'Almacenando en b\u00fafer', loading: 'Conectando', paused: 'En pausa', reconnecting: 'Reconectando',
+      behind: '{0} s por detr\u00e1s del directo', latencyUnknown: 'latencia desconocida', rung: 'v\u00eda {0}', live: 'DIRECTO',
+      mono: 'Mono', stereo: 'Est\u00e9reo', surround: '{0} canales',
+      hint: 'Arriba/Abajo: elegir \u00b7 Izquierda/Derecha: pesta\u00f1a o valor \u00b7 OK: aplicar \u00b7 Info: estad\u00edsticas \u00b7 Mantener Arriba/Abajo: primero/\u00faltimo \u00b7 Atr\u00e1s: cerrar',
+      hintStats: 'Info: volver a los ajustes \u00b7 Izquierda/Derecha: pesta\u00f1a \u00b7 Arriba/Abajo: desplazar \u00b7 Atr\u00e1s: cerrar',
       changed: '{0}: {1}',
+      auto: 'Autom\u00e1tico', autoNote: 'Elige el transporte m\u00e1s r\u00e1pido que funcione', q_hls: 'HLS', q_hlsNote: 'El m\u00e1s compatible, unos 7 s de retraso',
+      q_moq: 'MoQ', q_moqNote: 'Baja latencia, unos 1 s', q_webrtc: 'WebRTC', q_webrtcNote: 'Latencia m\u00ednima, una pista de audio', q_srt: 'SRT',
+      notSupported: 'No en este televisor', qualityNow: 'Reproduciendo v\u00eda {0}', lockedTo: 'Fijado en {0}', notOffered: 'El servidor no ofrece {0} ahora',
+      styleSize: 'Tama\u00f1o', styleBg: 'Fondo', styleEdge: 'Borde',
+      v_small: 'Peque\u00f1o', v_medium: 'Mediano', v_large: 'Grande', v_xlarge: 'Muy grande',
+      v_bgnone: 'Ninguno', v_bgtrans: 'Transl\u00facido', v_bgsolid: 'S\u00f3lido', v_edgenone: 'Ninguno', v_edgeoutline: 'Contorno', v_edgeshadow: 'Sombra',
+      sec_conn: 'Conexi\u00f3n', sec_latency: 'Latencia', sec_buffer: 'B\u00fafer', sec_video: 'V\u00eddeo', sec_audio: 'Audio', sec_subs: 'Subt\u00edtulos', sec_sys: 'Sistema', sec_steps: 'Degradaciones',
+      noSteps: 'ninguna', na: 'n/d',
+      idleLine: 'Listo para emitir', idleHint: 'Elige este televisor en el men\u00fa Cast de Conspect.',
+      connecting: 'Conectando', slowHint: 'Tarda m\u00e1s de lo normal. Comprueba que el televisor llega al servidor de Conspect.',
+      e_foreign_t: 'No es una emisi\u00f3n de Conspect', e_foreign: 'Este receptor solo reproduce emisiones Cast de Conspect.', e_foreign_n: 'Vuelve a emitir desde la aplicaci\u00f3n de Conspect.',
+      e_ended_t: 'Emisi\u00f3n terminada', e_ended: 'La emisi\u00f3n ha terminado o su enlace ha caducado.', e_ended_n: 'Vuelve a emitir desde la aplicaci\u00f3n de Conspect.',
+      e_network_t: 'Sin conexi\u00f3n', e_network: 'El televisor no llega al servidor de Conspect.', e_network_n: 'Revisa la red del televisor y que el servidor est\u00e9 en l\u00ednea. La reproducci\u00f3n se reintenta sola.',
+      e_decode_t: 'No se puede reproducir el v\u00eddeo', e_decode: 'Este televisor no puede decodificar la emisi\u00f3n', e_decode_n: 'Emite otra se\u00f1al o baja la calidad de salida en Conspect.',
+      e_generic_t: 'Reproducci\u00f3n detenida', e_generic: 'La reproducci\u00f3n ha fallado', e_generic_n: 'Vuelve a emitir. Si sigue fallando, da el c\u00f3digo de abajo a tu administrador.'
     }
   };
-  var REMOTE_HIDE_MS = 15000;                 // the panel closes after this long without a key
+  var REMOTE_HIDE_MS = 15000;                 // the sheet closes after this long without a key
+  var REMOTE_HIDE_STATS_MS = 90000;           // longer on the stats tab: people read it
+  var REMOTE_TICK_MS = 500;                   // stats and header refresh while the sheet is open: 2 per second
+  var LONG_PRESS_MS = 600;
+  var TAB_IDS = ['audio', 'text', 'quality', 'stats'];
+  var SUB_SIZES = [0.75, 1, 1.5, 2];
+  var SUB_BGS = ['#00000000', '#000000A0', '#000000FF'];
+  var SUB_EDGES = ['NONE', 'OUTLINE', 'DROP_SHADOW'];
+  var SUB_SIZE_KEYS = ['v_small', 'v_medium', 'v_large', 'v_xlarge'];
+  var SUB_BG_KEYS = ['v_bgnone', 'v_bgtrans', 'v_bgsolid'];
+  var SUB_EDGE_KEYS = ['v_edgenone', 'v_edgeoutline', 'v_edgeshadow'];
+  var RECEIVER_BUILD = 'ui2';                 // shown in stats and reports; bump with a receiver UI change
+  var STATS_STEPS_MAX = 8;
 
   // <remote-pure>
   /** The catalog for a language tag such as "de-AT"; English when there is none. */
@@ -1163,11 +1273,15 @@
     return String(text).replace(/\{(\d+)\}/g, function (m, i) { return args && args[+i] !== undefined ? String(args[+i]) : ''; });
   }
 
+  /** Languages written right to left (a catalog for one only needs dir="rtl" on the page). */
+  function isRtl(tag) { return /^(ar|he|fa|ur)(-|_|$)/i.test(String(tag || '')); }
+
   /**
-   * What a key press means: 'open', 'close', 'up', 'down', 'left', 'right', 'select', 'toggle' or null.
+   * What a key press means: 'open', 'close', 'up', 'down', 'left', 'right', 'select', 'stats' or null.
    * Handles DOM `key` names and the keyCodes of Android TV / Google TV remotes (DPAD 19-23, Back 4, Menu 82/93,
-   * Info 457, Captions 460), webOS Back 461 and Tizen Back 10009. While the panel is closed every
-   * D-pad, OK, Menu, Info, Settings, Captions and Back key opens it ('open'); while open, Back and Menu close it.
+   * Info 457, Captions 460), webOS Back 461 and Tizen Back 10009. While the sheet is closed every D-pad, OK, Menu,
+   * Info, Settings, Captions and Back key opens it ('open'); while open, Info toggles the stats tab ('stats'), and
+   * Back, Menu and the others close it.
    */
   function classifyKey(e, isOpen) {
     var k = e && typeof e.key === 'string' ? e.key : '';
@@ -1179,16 +1293,18 @@
     else if (k === 'ArrowLeft' || c === 37 || c === 21) { dir = 'left'; }
     else if (k === 'ArrowRight' || c === 39 || c === 22) { dir = 'right'; }
     var ok = k === 'Enter' || k === 'Select' || k === ' ' || k === 'Spacebar' || c === 13 || c === 23 || c === 32;
-    var menu = k === 'ContextMenu' || k === 'Menu' || k === 'Info' || k === 'Settings' || k === 'ClosedCaptionToggle' ||
-      k === 'Subtitle' || k === 'MediaTrackSelect' || c === 93 || c === 82 || c === 457 || c === 460;
+    var info = k === 'Info' || c === 457;
+    var menu = k === 'ContextMenu' || k === 'Menu' || k === 'Settings' || k === 'ClosedCaptionToggle' ||
+      k === 'Subtitle' || k === 'MediaTrackSelect' || c === 93 || c === 82 || c === 460;
     var back = k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || c === 27 || c === 4 || c === 461 || c === 10009;
     if (isOpen) {
       if (dir) { return dir; }
       if (ok) { return 'select'; }
+      if (info) { return 'stats'; }
       if (back || menu) { return 'close'; }
       return null;
     }
-    if (dir || menu || ok) { return 'open'; }   // the first press of any navigation key opens the panel; the second acts
+    if (dir || menu || ok || info) { return 'open'; }   // the first press of any navigation key opens the sheet; the second acts
     if (back) { return 'open'; }                // Back also opens it (Google TV may deliver Back to the page); Back again closes
     return null;
   }
@@ -1214,18 +1330,30 @@
     return { label: fmt(S.track, [index + 1]), sub: '' };
   }
 
+  /** "Stereo" / "Mono" / "6 channels" for a channel count (the layout name of 5.1 and 7.1 is the count itself). */
+  function channelLabel(n, S) {
+    if (typeof n !== 'number' || !isFinite(n) || n < 1) { return ''; }
+    if (n === 1) { return S.mono; }
+    if (n === 2) { return S.stereo; }
+    if (n === 6) { return '5.1'; }
+    if (n === 8) { return '7.1'; }
+    return fmt(S.surround, [n]);
+  }
+
   /**
-   * The two lists of the panel from loadedTracks() output (or null): {audio: [row], text: [row]}; a row is
-   * {id, label, sub, selected}. The subtitle list always starts with Off (id null).
+   * The two lists of the sheet from loadedTracks() output (or null): {audio: [row], text: [row]}; a row is
+   * {id, label, sub, selected}. The subtitle list always starts with Off (id null). chOf(track) -> channel count|null
+   * adds the channel layout to an audio row's sub line.
    */
-  function buildRows(t, S) {
+  function buildRows(t, S, chOf) {
     var audio = [];
     var text = [{ id: null, label: S.off, sub: '', selected: true }];
     if (!t) { return { audio: audio, text: text }; }
     var i;
     for (i = 0; i < t.audio.length && i < MAX_TRACKS; i++) {
       var a = trackLabel(t.audio[i], i, S);
-      audio.push({ id: t.audio[i].trackId, label: a.label, sub: a.sub, selected: t.audio[i].trackId === t.audioActive });
+      var ch = chOf ? channelLabel(chOf(t.audio[i]), S) : '';
+      audio.push({ id: t.audio[i].trackId, label: a.label, sub: a.sub && ch ? a.sub + ' \u00b7 ' + ch : (a.sub || ch), selected: t.audio[i].trackId === t.audioActive });
     }
     for (i = 0; i < t.text.length && i < MAX_TRACKS; i++) {
       var x = trackLabel(t.text[i], i, S);
@@ -1237,30 +1365,45 @@
   }
 
   /**
-   * Move the highlight. pos = {col: 0 audio | 1 subtitles, row}; lens = [audio rows, subtitle rows]. Up/Down stay in
-   * the list (they stop at the ends: nothing wraps, so a held key cannot lose its place), Left/Right change list and
-   * land on the row nearest the same height. An empty list is skipped.
+   * Move the highlight. pos = {tab, row}: row -1 is the tab strip; lens = focusable rows per tab; landing = the row to
+   * land on per tab when the tab changes (the selected one). Up/Down stay in the tab and stop at the ends (nothing
+   * wraps, so a held key cannot lose its place); Left/Right change the tab; 'top'/'bottom'/'firsttab'/'lasttab'
+   * are the long-press jumps. A tab with no rows keeps the focus on the strip.
    */
-  function moveFocus(pos, dir, lens) {
-    var col = pos.col;
+  function moveFocus(pos, dir, lens, landing) {
+    var tab = pos.tab;
     var row = pos.row;
-    if (dir === 'up') { row = Math.max(0, row - 1); }
-    else if (dir === 'down') { row = Math.min(lens[col] - 1, row + 1); }
-    else if (dir === 'left' || dir === 'right') {
-      var other = dir === 'left' ? 0 : 1;
-      if (other !== col && lens[other] > 0) { col = other; row = Math.min(row, lens[col] - 1); }
+    var n = lens.length;
+    function cnt(t) { return lens[t] > 0 ? lens[t] : 0; }
+    if (dir === 'up') { row = row <= -1 ? -1 : row - 1; }
+    else if (dir === 'down') { if (row < cnt(tab) - 1) { row += 1; } }
+    else if (dir === 'top') { row = cnt(tab) ? 0 : -1; }
+    else if (dir === 'bottom') { row = cnt(tab) ? cnt(tab) - 1 : -1; }
+    else if (dir === 'left' || dir === 'right' || dir === 'firsttab' || dir === 'lasttab') {
+      var next = dir === 'left' ? tab - 1 : (dir === 'right' ? tab + 1 : (dir === 'firsttab' ? 0 : n - 1));
+      next = Math.max(0, Math.min(n - 1, next));
+      if (next !== tab) {
+        var onStrip = row === -1;
+        tab = next;
+        var want = landing && typeof landing[tab] === 'number' && landing[tab] >= 0 ? landing[tab] : 0;
+        row = onStrip || !cnt(tab) ? -1 : Math.min(want, cnt(tab) - 1);
+      }
     }
-    if (lens[col] <= 0) { col = lens[0] > 0 ? 0 : 1; row = 0; }
-    return { col: col, row: Math.max(0, Math.min(row, Math.max(0, lens[col] - 1))) };
+    if (row >= cnt(tab)) { row = cnt(tab) - 1; }
+    if (row < -1) { row = -1; }
+    return { tab: tab, row: row };
   }
 
-  /** The row to highlight when the panel opens: the selected audio row, else the selected subtitle row. */
+  /** Where the sheet opens: the selected audio row, else (no audio rows) the selected subtitle row. */
   function initialFocus(rows) {
-    for (var i = 0; i < rows.audio.length; i++) { if (rows.audio[i].selected) { return { col: 0, row: i }; } }
-    return { col: rows.audio.length ? 0 : 1, row: 0 };
+    var i;
+    for (i = 0; i < rows.audio.length; i++) { if (rows.audio[i].selected) { return { tab: 0, row: i }; } }
+    if (rows.audio.length) { return { tab: 0, row: 0 }; }
+    for (i = 0; i < rows.text.length; i++) { if (rows.text[i].selected) { return { tab: 1, row: i }; } }
+    return { tab: 1, row: 0 };
   }
 
-  /** One-line stream status: "Playing \u00b7 6.8 s behind live \u00b7 1280x720 via hls". */
+  /** One-line stream status: "Playing \u00b7 6.8 s behind live \u00b7 1280x720 via HLS". */
   function statusLine(st, S) {
     var parts = [];
     var stateName = st.state === 'buffering' ? S.buffering : (st.state === 'loading' ? S.loading : S.playing);
@@ -1271,18 +1414,107 @@
     } else if (st.rung) { parts.push(fmt(S.rung, [String(st.rung).toUpperCase()])); }
     return parts.join(' \u00b7 ');
   }
+
+  function isNum(v) { return typeof v === 'number' && isFinite(v); }
+  function f1(v) { return isNum(v) ? (Math.round(v * 10) / 10).toFixed(1) : null; }
+  function kbps(v) { return isNum(v) ? (v >= 1e6 ? (v / 1e6).toFixed(2) + ' Mb/s' : Math.round(v / 1000) + ' kb/s') : null; }
+
+  /**
+   * The rows of the stats tab from a nerd object (see collectNerd) and extras {sid, caf, shaka, keys}: [{sec, k, v,
+   * cls}] with cls '' | 'ok' | 'warn' | 'bad'. Missing figures read "n/a"; nothing here throws on a partial object.
+   */
+  function statsRows(n, S, x) {
+    n = n || {}; x = x || {};
+    var rows = [];
+    function add(sec, k, v, cls) { rows.push({ sec: sec, k: k, v: v === null || v === undefined || v === '' ? S.na : String(v), cls: cls || '' }); }
+    var lat = n.latency_ms; var buf = n.buffer_s; var br = n.bitrate_bps; var res = n.res; var fr = n.frames;
+    var cn = S.sec_conn;
+    add(cn, 'rung', n.rung ? String(n.rung).toUpperCase() + ' (' + (n.rung_mode || 'auto') + ')' : null);
+    add(cn, 'state', n.conn, n.conn === 'playing' ? 'ok' : (n.conn === 'error' ? 'bad' : 'warn'));
+    add(cn, 'RTT', isNum(n.rtt_ms) ? Math.round(n.rtt_ms) + ' ms' : null, isNum(n.rtt_ms) && n.rtt_ms > 400 ? 'warn' : '');
+    add(cn, 'stream', x.sid);
+    add(cn, 'build', n.env && n.env.build);
+    var la = S.sec_latency;
+    add(la, 'live', isNum(n.live_s) ? f1(n.live_s) + ' s' : null);
+    add(la, 'target', isNum(n.lat_glass_s) ? f1(n.lat_glass_s) + ' s' : null);
+    add(la, 'glass med/p95', lat && isNum(lat.median) ? lat.median + ' / ' + lat.p95 + ' ms' : null,
+      lat && isNum(n.lat_glass_s) && lat.median > n.lat_glass_s * 3000 ? 'warn' : '');
+    var bf = S.sec_buffer;
+    add(bf, 'video', buf && isNum(buf.video) ? f1(buf.video) + ' s' : null, buf && isNum(buf.video) && buf.video < 0.5 ? 'bad' : '');
+    add(bf, 'audio', buf && isNum(buf.audio) ? f1(buf.audio) + ' s' : null, buf && isNum(buf.audio) && buf.audio < 0.5 ? 'bad' : '');
+    add(bf, 'A/V skew', isNum(n.avsync_ms) ? (n.avsync_ms > 0 ? '+' : '') + Math.round(n.avsync_ms) + ' ms' : null);
+    add(bf, 'seg fetch', isNum(n.seg_ms) ? Math.round(n.seg_ms) + ' ms (avg ' + Math.round(n.seg_avg_ms) + ')' : null);
+    var vd = S.sec_video;
+    add(vd, 'size', res && res.w ? res.w + '\u00d7' + res.h + (isNum(res.fps) ? ' @' + Math.round(res.fps) + ' fps' : '') : null);
+    add(vd, 'codec', n.codec && n.codec.video);
+    add(vd, 'bitrate', br ? [kbps(br.video), kbps(br.audio)].filter(function (s) { return !!s; }).join(' + ') : null);
+    add(vd, 'network', br && kbps(br.net));
+    add(vd, 'dropped', fr && isNum(fr.dropped) ? fr.dropped + ' / ' + fr.decoded : null, fr && fr.decoded > 0 && fr.dropped / fr.decoded > 0.02 ? 'warn' : '');
+    add(vd, 'stalls', fr && isNum(fr.stalls) ? fr.stalls : null, fr && fr.stalls > 0 ? 'warn' : '');
+    var ad = S.sec_audio;
+    add(ad, 'codec', n.codec && n.codec.audio);
+    add(ad, 'channels', n.audio && isNum(n.audio.ch) ? n.audio.ch : null);
+    add(ad, 'sample rate', n.audio && isNum(n.audio.hz) ? n.audio.hz + ' Hz' : null);
+    var sb = S.sec_subs;
+    add(sb, 'format', n.sub && n.sub.fmt);
+    add(sb, 'cues', n.sub && isNum(n.sub.cues) ? n.sub.cues : null);
+    var sy = S.sec_sys;
+    add(sy, 'CAF', x.caf);
+    add(sy, 'Shaka', x.shaka);
+    add(sy, 'Chrome', n.env && n.env.chrome);
+    add(sy, 'keys', x.keys);
+    var st = S.sec_steps;
+    var steps = n.steps || [];
+    if (!steps.length) { add(st, '-', S.noSteps); }
+    for (var i = Math.max(0, steps.length - 4); i < steps.length; i++) {
+      add(st, steps[i].from + '\u2192' + steps[i].to, steps[i].reason + ' ' + Math.max(0, Math.round((x.now - steps[i].at_ms) / 1000)) + 's', 'warn');
+    }
+    return rows;
+  }
+
+  /** The error screen's copy for an error kind: {title, cause, next}; `codec` and `code` complete decode/generic. */
+  function errorCopy(kind, S, codec, code) {
+    var k = Object.prototype.hasOwnProperty.call({ foreign: 1, ended: 1, network: 1, decode: 1, generic: 1 }, kind) ? kind : 'generic';
+    var cause = S['e_' + k];
+    if (k === 'decode') { cause += ' (' + (codec || 'H.264') + ').'; }
+    else if (k === 'generic') { cause += ' (' + (code || 'unknown') + ').'; }
+    return { title: S['e_' + k + '_t'], cause: cause, next: S['e_' + k + '_n'] };
+  }
   // </remote-pure>
 
   var remoteEl = document.getElementById('remote');
+  var remoteSheet = remoteEl ? remoteEl.querySelector('.remote-sheet') : null;
   var remoteOpen = false;
-  var remotePos = { col: 0, row: 0 };
-  var remoteRows = { audio: [], text: [] };
+  var remotePos = { tab: 0, row: 0 };
+  var remoteTabBefore = 0;                    // the tab Info returns to from the stats tab
+  var remoteRows = { audio: [], text: [], quality: [] };
   var remoteHideTimer = null;
   var remoteTick = null;
   var remoteStrings = pickStrings(remoteLangTag());
   var remoteLang = pickStrings(remoteLangTag()) === STRINGS.en ? 'en' : String(remoteLangTag()).toLowerCase().split(/[-_]/)[0];
-  var remoteButtons = [[], []];
+  var remoteButtons = [[], [], [], []];
+  var remoteTabEls = [];
   var remoteReturnFocus = null;
+  var remoteSig = '';
+  var remoteStatsSig = '';
+  var remoteStatsCells = [];
+  var subStyle = { size: 1, bg: 1, edge: 1 };      // indexes into SUB_SIZES, SUB_BGS, SUB_EDGES; default medium, translucent, outline
+  var rungLockedNote = '';
+  try {
+    var savedStyle = JSON.parse(window.localStorage.getItem('conspect.subStyle') || 'null');
+    if (savedStyle && savedStyle.size >= 0 && savedStyle.size < SUB_SIZES.length && savedStyle.bg >= 0 && savedStyle.bg < SUB_BGS.length &&
+        savedStyle.edge >= 0 && savedStyle.edge < SUB_EDGES.length) { subStyle = { size: savedStyle.size | 0, bg: savedStyle.bg | 0, edge: savedStyle.edge | 0 }; }
+  } catch (eStyle) { /* no storage or bad value: defaults */ }
+  try {
+    document.documentElement.setAttribute('lang', remoteLang);
+    if (isRtl(remoteLangTag())) { document.documentElement.setAttribute('dir', 'rtl'); }
+  } catch (eLang) { /* none */ }
+  var remoteLive = document.getElementById('remote-live');
+
+  function remoteLangTag() {
+    var n = typeof navigator !== 'undefined' ? navigator : {};
+    return (n.languages && n.languages[0]) || n.language || 'en';
+  }
 
   function remoteMake(tag, cls, text) {
     var el = document.createElement(tag);
@@ -1291,82 +1523,341 @@
     return el;
   }
 
-  function remoteActive(rows) {
-    for (var i = 0; i < rows.length; i++) { if (rows[i].selected) { return rows[i].label; } }
-    return remoteStrings.off;
+  // ---- the stats collector: cheap (a few property reads), run at most twice a second, only while someone looks ----
+  var nerdCache = null;
+  var nerdAt = 0;
+  var statsWantedUntil = 0;                   // a sender asked for stats until then ({cmd:'stats'})
+  var lastRttMs = null;                       // round trip of the last report POST
+  var segSamples = [];                        // last segment fetch times (ms), at most 10
+  var hookedShaka = null;
+
+  function nerdWanted() { return remoteOpen || now() < statsWantedUntil; }
+
+  function hookSegments(sp) {
+    if (!sp || sp === hookedShaka) { return; }
+    hookedShaka = sp;
+    try {
+      var ne = sp.getNetworkingEngine();
+      ne.registerResponseFilter(function (type, response) {
+        // RequestType.SEGMENT = 1; the filter runs for every response: one comparison and a bounded array.
+        if (type === 1 && response && typeof response.timeMs === 'number') {
+          segSamples.push(Math.round(response.timeMs));
+          if (segSamples.length > 10) { segSamples.shift(); }
+        }
+      });
+    } catch (e) { /* no networking engine */ }
   }
 
-  var remoteSig = '';
-  try { document.documentElement.setAttribute('lang', remoteLang); } catch (eLang) { /* none */ }
-  var remoteLive = document.getElementById('remote-live');
+  function shakaPlayer() {
+    try { return playerManager.getShakaPlayer ? playerManager.getShakaPlayer() : null; } catch (e) { return null; }
+  }
 
-  function remoteLangTag() {
-    var n = typeof navigator !== 'undefined' ? navigator : {};
-    return (n.languages && n.languages[0]) || n.language || 'en';
+  function chromeVersion() {
+    var m = /Chrome\/([0-9.]+)/.exec(String(navigator.userAgent));
+    return m ? m[1].split('.').slice(0, 3).join('.') : null;
+  }
+
+  function activeVariant(sp) {
+    try {
+      var list = sp.getVariantTracks();
+      for (var i = 0; i < list.length; i++) { if (list[i].active) { return list[i]; } }
+    } catch (e) { /* no tracks yet */ }
+    return null;
+  }
+
+  function bufferedAhead(info, kind, t) {
+    try {
+      var ranges = info && info[kind];
+      for (var i = 0; ranges && i < ranges.length; i++) {
+        if (t >= ranges[i].start - 0.25 && t <= ranges[i].end) { return ranges[i].end - t; }
+      }
+    } catch (e) { /* none */ }
+    return null;
+  }
+
+  /** The `nerd` part of a report (schema v1, all fields optional, <= ~700 bytes); null without a load. */
+  function collectNerd(force) {
+    if (!current) { return null; }
+    var t0 = now();
+    if (!force && nerdCache && t0 - nerdAt < 450) { return nerdCache; }
+    var st = {};
+    try { st = playerManager.getStats() || {}; } catch (e) { st = {}; }
+    var video = mediaElement();
+    var sp = shakaPlayer();
+    hookSegments(sp);
+    var tr = ladder('transport') || {};
+    var run = null;
+    try { run = window.ConspectProbe && window.ConspectProbe.ctx ? window.ConspectProbe.ctx() : null; } catch (e1) { run = null; }
+    var win = run && run.latency && run.latency.last ? run.latency.last : null;
+    var rung = rungs('rung') || tr.rung || 'hls';
+    var lat = latency(st);
+    var q = null;
+    try { q = video && video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null; } catch (e2) { q = null; }
+    var variant = sp ? activeVariant(sp) : null;
+    var bi = null;
+    try { bi = sp && sp.getBufferedInfo ? sp.getBufferedInfo() : null; } catch (e3) { bi = null; }
+    var ct = video ? video.currentTime : 0;
+    var bv = bi ? bufferedAhead(bi, 'video', ct) : (video ? bufferAhead(video) : null);
+    var ba = bi ? bufferedAhead(bi, 'audio', ct) : null;
+    var tracks = loadedTracks();
+    var cues = 0;
+    var textFmt = null;
+    try {
+      for (var ti = 0; video && ti < video.textTracks.length; ti++) {
+        if (video.textTracks[ti].mode === 'showing') { cues += video.textTracks[ti].cues ? video.textTracks[ti].cues.length : 0; textFmt = 'WebVTT'; }
+      }
+    } catch (e4) { /* none */ }
+    var segAvg = null;
+    var segLast = segSamples.length ? segSamples[segSamples.length - 1] : null;
+    if (segSamples.length) {
+      var sum = 0;
+      for (var si = 0; si < segSamples.length; si++) { sum += segSamples[si]; }
+      segAvg = Math.round(sum / segSamples.length);
+    }
+    var w = num(st.width || (video && video.videoWidth));
+    var h = num(st.height || (video && video.videoHeight));
+    var caps = run && run.caps ? run.caps : null;
+    var nerd = {
+      v: 1, at_ms: t0, rung: rung, rung_mode: rungs('mode') || 'auto', conn: state,
+      rtt_ms: lastRttMs,
+      live_s: num(lat, 1),
+      lat_glass_s: rung === 'hls' ? presentationDelay : 1,
+      latency_ms: win && typeof win.median === 'number' ? { median: win.median, p95: win.p95 } : (typeof tr.latency_ms === 'number' ? { median: tr.latency_ms, p95: tr.latency_ms } : null),
+      buffer_s: { video: num(bv, 1), audio: num(ba, 1) },
+      bitrate_bps: { video: variant ? num(variant.videoBandwidth || variant.bandwidth) : num(st.streamBandwidth), audio: variant ? num(variant.audioBandwidth) : null, net: num(st.estimatedBandwidth) },
+      res: w ? { w: w, h: h, fps: variant && variant.frameRate ? num(variant.frameRate, 1) : null } : null,
+      frames: { decoded: num(q ? q.totalVideoFrames : st.decodedFrames), dropped: num(q ? q.droppedVideoFrames : st.droppedFrames), stalls: stalls },
+      avsync_ms: null,
+      codec: { video: variant ? String(variant.videoCodec || '').slice(0, 24) : (current.codec || null), audio: variant ? String(variant.audioCodec || '').slice(0, 24) : null },
+      audio: variant ? { ch: variant.channelsCount || null, hz: variant.audioSamplingRate || null } : null,
+      sub: { fmt: textFmt, cues: textFmt ? cues : null },
+      seg_ms: segLast, seg_avg_ms: segAvg,
+      steps: rungs('steps') || [],
+      env: { chrome: chromeVersion(), wt: caps ? !!caps.wt : (typeof window.WebTransport === 'function'), mse: caps ? !!caps.mse : null, rtc: caps ? !!caps.rtc : (typeof window.RTCPeerConnection === 'function'), build: RECEIVER_BUILD }
+    };
+    if (tracks && tracks.audio.length) { nerd.audio_tracks = tracks.audio.length; }
+    nerdCache = nerd; nerdAt = t0;
+    return nerd;
   }
 
   function remoteStatusText() {
     var tr = ladder('transport');
     var stats = buildStats() || {};
-    return remoteStrings.status + ': ' + statusLine({
-      state: state, latency: stats.latency_s, width: stats.width, height: stats.height, rung: tr && tr.rung
-    }, remoteStrings);
+    return statusLine({ state: state, latency: stats.latency_s, width: stats.width, height: stats.height, rung: rungs('rung') || (tr && tr.rung) }, remoteStrings);
   }
 
-  /** Rebuild the rows only when the track set or the selection changed; the status text is refreshed on its own. */
-  function remoteRender(force) {
-    if (!remoteEl || !document.getElementById('remote-status') || !document.getElementById('remote-audio') || !document.getElementById('remote-text')) { return; }
+  function setBadges() {
     var S = remoteStrings;
-    var rows = buildRows(loadedTracks(), S);
-    var sig = JSON.stringify(rows);
+    var live = document.getElementById('remote-badge');
+    var rung = document.getElementById('remote-rung');
+    var stats = buildStats() || {};
+    var text = S.live + (typeof stats.latency_s === 'number' ? ' \u00b7 ' + stats.latency_s.toFixed(1) + ' s' : '');
+    if (live.textContent !== text) { live.textContent = text; }
+    live.className = 'remote-badge remote-badge-live' + (state === 'playing' ? '' : ' is-warn');
+    var r = rungs('rung') || 'hls';
+    var rt = String(r).toUpperCase() + (rungs('mode') === 'locked' ? ' \u00b7 \u25a0' : '');
+    if (rung.textContent !== rt) { rung.textContent = rt; }
+  }
+
+  function qualityRows() {
+    var S = remoteStrings;
+    var run = null;
+    try { run = window.ConspectProbe && window.ConspectProbe.ctx ? window.ConspectProbe.ctx() : null; } catch (e) { run = null; }
+    var caps = run && run.caps ? run.caps : {};
+    var lockedTo = rungs('locked');
+    var cur = lockedTo || 'auto';
+    function row(id, label, note, ok) { return { id: id, label: label, sub: ok === false ? S.notSupported : note, selected: cur === id, disabled: ok === false }; }
+    return [
+      row('auto', S.auto, S.autoNote, true),
+      row('hls', S.q_hls, S.q_hlsNote, true),
+      row('moq', S.q_moq, S.q_moqNote, !!(caps.wt && caps.mse)),
+      row('webrtc', S.q_webrtc, S.q_webrtcNote, !!caps.rtc)
+    ];
+  }
+
+  function subtitleStyleRows() {
+    var S = remoteStrings;
+    return [
+      { style: 'size', label: S.styleSize, value: S[SUB_SIZE_KEYS[subStyle.size]], count: SUB_SIZES.length },
+      { style: 'bg', label: S.styleBg, value: S[SUB_BG_KEYS[subStyle.bg]], count: SUB_BGS.length },
+      { style: 'edge', label: S.styleEdge, value: S[SUB_EDGE_KEYS[subStyle.edge]], count: SUB_EDGES.length }
+    ];
+  }
+
+  function applySubStyle() {
+    try {
+      var s = new cast.framework.messages.TextTrackStyle();
+      s.fontScale = SUB_SIZES[subStyle.size];
+      s.backgroundColor = SUB_BGS[subStyle.bg];
+      s.foregroundColor = '#FFFFFFFF';
+      s.edgeType = SUB_EDGES[subStyle.edge];
+      s.edgeColor = '#000000FF';
+      playerManager.getTextTracksManager().setTextTrackStyle(s);
+    } catch (e) { info('subtitle style not applied:', e && e.message); }
+  }
+
+  function channelsOf(track) {
+    var v = activeVariantForTrack(track);
+    return v ? v.channelsCount || null : null;
+  }
+
+  function activeVariantForTrack(track) {
+    var sp = shakaPlayer();
+    if (!sp || !track) { return null; }
+    try {
+      var list = sp.getVariantTracks();
+      var name = cleanText(track.name);
+      for (var i = 0; i < list.length; i++) {
+        if ((name && list[i].label === name) || (!name && list[i].language === track.language)) { return list[i]; }
+      }
+    } catch (e) { /* none */ }
+    return null;
+  }
+
+  function remoteLandings() {
+    var land = [0, 0, 0, -1];
+    var k;
+    var lists = [remoteRows.audio, remoteRows.text, remoteRows.quality];
+    for (k = 0; k < 3; k++) {
+      for (var i = 0; i < lists[k].length; i++) { if (lists[k][i].selected) { land[k] = i; break; } }
+    }
+    return land;
+  }
+
+  /** Rows per tab for moveFocus: audio, text (Off + tracks + 3 style rows), quality, stats (none: the pane scrolls). */
+  function remoteLens() {
+    return [remoteRows.audio.length, remoteRows.text.length + 3, remoteRows.quality.length, 0];
+  }
+
+  function remoteBuild(list, boxId, emptyText, valueRows) {
+    var box = document.getElementById(boxId);
+    while (box.firstChild) { box.removeChild(box.firstChild); }
+    var out = [];
+    for (var r = 0; r < list.length; r++) {
+      var b = remoteMake('div', 'remote-row' + (list[r].selected ? ' is-selected' : '') + (list[r].disabled ? ' is-disabled' : ''));
+      b.setAttribute('role', 'radio');
+      b.setAttribute('aria-checked', list[r].selected ? 'true' : 'false');
+      if (list[r].disabled) { b.setAttribute('aria-disabled', 'true'); }
+      b.setAttribute('tabindex', '-1');
+      var mark = remoteMake('span', 'remote-mark', list[r].selected ? '\u25cf' : '\u25cb');
+      mark.setAttribute('aria-hidden', 'true');
+      b.appendChild(mark);
+      var label = remoteMake('span', 'remote-label', list[r].label);
+      label.setAttribute('dir', 'auto');
+      b.appendChild(label);
+      if (list[r].sub) { b.appendChild(remoteMake('span', 'remote-sub', list[r].sub)); }
+      if (list[r].selected) {
+        var tag = remoteMake('span', 'remote-tag', remoteStrings.selected);
+        tag.setAttribute('aria-hidden', 'true');
+        b.appendChild(tag);
+      }
+      box.appendChild(b);
+      out.push(b);
+    }
+    if (emptyText) { box.appendChild(remoteMake('div', 'remote-empty', emptyText)); }
+    for (var v = 0; valueRows && v < valueRows.length; v++) {
+      var vr = remoteMake('div', 'remote-vrow' + (v === 0 ? ' is-sep' : ''));
+      vr.setAttribute('role', 'spinbutton');
+      vr.setAttribute('aria-valuetext', valueRows[v].value);
+      vr.setAttribute('aria-label', valueRows[v].label);
+      vr.setAttribute('tabindex', '-1');
+      vr.appendChild(remoteMake('span', 'remote-label', valueRows[v].label));
+      var val = remoteMake('span', 'remote-val');
+      val.appendChild(remoteMake('span', 'remote-val-arrow', '\u25c2'));
+      val.appendChild(remoteMake('span', 'remote-val-text', valueRows[v].value));
+      val.appendChild(remoteMake('span', 'remote-val-arrow', '\u25b8'));
+      vr.appendChild(val);
+      vr.setAttribute('data-style', valueRows[v].style);
+      box.appendChild(vr);
+      out.push(vr);
+    }
+    return out;
+  }
+
+  function remoteRenderTabs() {
+    var S = remoteStrings;
+    var names = [S.audio, S.subtitles, S.quality, S.stats];
+    var box = document.getElementById('remote-tabs');
+    while (box.firstChild) { box.removeChild(box.firstChild); }
+    remoteTabEls = [];
+    for (var i = 0; i < 4; i++) {
+      var t = remoteMake('div', 'remote-tab', names[i]);
+      t.setAttribute('role', 'tab');
+      t.setAttribute('tabindex', '-1');
+      box.appendChild(t);
+      remoteTabEls.push(t);
+    }
+  }
+
+  /** Rebuild the rows only when the track set, the selection or a style changed; the header and stats refresh on their own. */
+  function remoteRender(force) {
+    if (!remoteEl || !remoteSheet) { return; }
+    var S = remoteStrings;
+    var rows = buildRows(loadedTracks(), S, channelsOf);
+    rows.quality = qualityRows();
+    var styleRows = subtitleStyleRows();
+    var sig = JSON.stringify([rows, styleRows, tracksReady]);
     var statusEl = document.getElementById('remote-status');
     var text = remoteStatusText();
     if (statusEl.textContent !== text) { statusEl.textContent = text; }
+    setBadges();
+    var title = current && current.title ? current.title : S.title;
+    var titleEl = document.getElementById('remote-title');
+    if (titleEl.textContent !== title) { titleEl.textContent = title; }
+    if (remotePos.tab === 3) { remoteRenderStats(); }
     if (!force && sig === remoteSig) { return; }
     remoteSig = sig;
     remoteRows = rows;
-    remotePos = moveFocus(remotePos, null, [rows.audio.length, rows.text.length]);
+    remotePos = moveFocus(remotePos, null, remoteLens(), remoteLandings());
     remoteEl.setAttribute('lang', remoteLang);
-    document.getElementById('remote-title').textContent = S.title;
-    document.getElementById('remote-hint').textContent = S.hint;
-    var cols = [['remote-audio', S.audio, rows.audio, S.none], ['remote-text', S.subtitles, rows.text, S.noText]];
-    remoteButtons = [[], []];
-    for (var c = 0; c < 2; c++) {
-      var box = document.getElementById(cols[c][0]);
-      while (box.firstChild) { box.removeChild(box.firstChild); }
-      var head = remoteMake('div', 'remote-col-title', cols[c][1]);
-      head.id = cols[c][0] + '-title';
-      box.appendChild(head);
-      box.setAttribute('aria-labelledby', head.id);
-      var list = cols[c][2];
-      var body = remoteMake('div', 'remote-col-body');
-      for (var r = 0; r < list.length; r++) {
-        var b = remoteMake('div', 'remote-row' + (list[r].selected ? ' is-selected' : ''));
-        b.setAttribute('role', 'radio');
-        b.setAttribute('aria-checked', list[r].selected ? 'true' : 'false');
-        b.setAttribute('tabindex', '-1');
-        var mark = remoteMake('span', 'remote-mark', list[r].selected ? '\u25cf' : '\u25cb');
-        mark.setAttribute('aria-hidden', 'true');
-        b.appendChild(mark);
-        var label = remoteMake('span', 'remote-label', list[r].label);
-        label.setAttribute('dir', 'auto');
-        b.appendChild(label);
-        if (list[r].sub) { b.appendChild(remoteMake('span', 'remote-sub', list[r].sub)); }
-        if (list[r].selected) {
-          var tag = remoteMake('span', 'remote-tag', S.selected);
-          tag.setAttribute('aria-hidden', 'true');
-          b.appendChild(tag);
-        }
-        body.appendChild(b);
-        remoteButtons[c].push(b);
-      }
-      if (!tracksReady && list.length <= 1) { body.appendChild(remoteMake('div', 'remote-empty', S.loadingTracks)); }
-      else if (c === 0 && list.length <= 1) { body.appendChild(remoteMake('div', 'remote-empty', cols[c][3])); }
-      box.appendChild(body);
-    }
+    document.getElementById('remote-hint').textContent = remotePos.tab === 3 ? S.hintStats : S.hint;
+    if (!remoteTabEls.length || force) { remoteRenderTabs(); }
+    remoteButtons[0] = remoteBuild(rows.audio, 'remote-audio', !tracksReady && rows.audio.length <= 1 ? S.loadingTracks : (rows.audio.length <= 1 ? S.none : ''), null);
+    remoteButtons[1] = remoteBuild(rows.text, 'remote-text', !tracksReady && rows.text.length <= 1 ? S.loadingTracks : (rows.text.length <= 1 ? S.noText : ''), styleRows);
+    remoteButtons[2] = remoteBuild(rows.quality, 'remote-quality', '', null);
+    var q = document.getElementById('remote-quality');
+    var note = remoteMake('div', 'remote-note', fmt(rungs('mode') === 'locked' ? S.lockedTo : S.qualityNow, [String(rungs('rung') || 'hls').toUpperCase()]));
+    q.insertBefore(note, q.firstChild);
     remoteFocus();
   }
 
+  /** The stats tab: sections of key/value rows, rebuilt only when the set of rows changes, else only the values. */
+  function remoteRenderStats() {
+    var S = remoteStrings;
+    var box = document.getElementById('remote-stats');
+    var tr = ladder('transport') || {};
+    var keys = keyLog.length ? keyLog.slice(-3).map(function (k) { return (k.k || k.kc) + (k.a ? ':' + k.a : ''); }).join(' ') : null;
+    var rows = statsRows(collectNerd(true), S, { sid: current && current.tag, caf: String(cast.framework.VERSION || ''), shaka: shakaVersion(), keys: keys, now: now(), tr: tr });
+    var sig = rows.map(function (r) { return r.sec + '|' + r.k; }).join('\n');
+    var i;
+    if (sig !== remoteStatsSig) {
+      remoteStatsSig = sig;
+      remoteStatsCells = [];
+      while (box.firstChild) { box.removeChild(box.firstChild); }
+      var sec = null;
+      var lastSec = null;
+      for (i = 0; i < rows.length; i++) {
+        if (rows[i].sec !== lastSec) {
+          lastSec = rows[i].sec;
+          sec = remoteMake('div', 'remote-st-sec');
+          sec.appendChild(remoteMake('div', 'remote-st-head', lastSec));
+          box.appendChild(sec);
+        }
+        var line = remoteMake('div', 'remote-st-row');
+        line.appendChild(remoteMake('span', 'remote-st-k', rows[i].k));
+        var v = remoteMake('span', 'remote-st-v');
+        line.appendChild(v);
+        sec.appendChild(line);
+        remoteStatsCells.push(v);
+      }
+    }
+    for (i = 0; i < rows.length; i++) {
+      var cell = remoteStatsCells[i];
+      if (cell.textContent !== rows[i].v) { cell.textContent = rows[i].v; }
+      var cls = 'remote-st-v' + (rows[i].cls ? ' is-' + rows[i].cls : '');
+      if (cell.className !== cls) { cell.className = cls; }
+    }
+  }
 
   /** Spoken confirmation through the one live region. */
   function remoteSay(text) {
@@ -1374,38 +1865,47 @@
   }
 
   function remoteFocus() {
-    for (var c = 0; c < 2; c++) {
+    var tabNames = ['audio', 'text', 'quality', 'stats'];
+    remoteSheet.setAttribute('data-tab', tabNames[remotePos.tab]);
+    for (var t = 0; t < remoteTabEls.length; t++) {
+      var activeTab = t === remotePos.tab;
+      var onStrip = activeTab && remotePos.row === -1;
+      remoteTabEls[t].className = 'remote-tab' + (activeTab ? ' is-active' : '') + (onStrip ? ' is-focus' : '');
+      remoteTabEls[t].setAttribute('aria-selected', activeTab ? 'true' : 'false');
+      remoteTabEls[t].setAttribute('tabindex', onStrip ? '0' : '-1');
+    }
+    for (var c = 0; c < remoteButtons.length; c++) {
       for (var r = 0; r < remoteButtons[c].length; r++) {
-        var on = c === remotePos.col && r === remotePos.row;
-        if (on) { remoteButtons[c][r].classList.add('is-focus'); } else { remoteButtons[c][r].classList.remove('is-focus'); }
+        var on = c === remotePos.tab && r === remotePos.row;
+        remoteButtons[c][r].classList.toggle ? remoteButtons[c][r].classList.toggle('is-focus', on) : null;
         remoteButtons[c][r].setAttribute('tabindex', on ? '0' : '-1');
       }
     }
-    document.getElementById('remote-audio').className = 'remote-col' + (remotePos.col === 0 ? ' is-active' : '');
-    document.getElementById('remote-text').className = 'remote-col' + (remotePos.col === 1 ? ' is-active' : '');
-    var cur = remoteButtons[remotePos.col] && remoteButtons[remotePos.col][remotePos.row];
+    document.getElementById('remote-hint').textContent = remotePos.tab === 3 ? remoteStrings.hintStats : remoteStrings.hint;
+    var cur = remotePos.row === -1 ? remoteTabEls[remotePos.tab] : (remoteButtons[remotePos.tab] && remoteButtons[remotePos.tab][remotePos.row]);
     if (cur) {
       try { cur.focus(); } catch (e) { /* not focusable */ }
-      if (cur.scrollIntoView) { try { cur.scrollIntoView({ block: 'nearest' }); } catch (e2) { /* old engine */ } }
+      if (remotePos.row !== -1 && cur.scrollIntoView) { try { cur.scrollIntoView({ block: 'nearest' }); } catch (e2) { /* old engine */ } }
     }
   }
 
   function remoteArmHide() {
     remoteHideTimer = clear(remoteHideTimer);
-    remoteHideTimer = setTimeout(remoteClose, REMOTE_HIDE_MS);
+    remoteHideTimer = setTimeout(remoteClose, remotePos.tab === 3 ? REMOTE_HIDE_STATS_MS : REMOTE_HIDE_MS);
   }
 
   function remoteShow() {
     if (!remoteEl || !current || (state !== 'playing' && state !== 'buffering' && state !== 'loading')) { return; }
     remoteOpen = true;
     remoteReturnFocus = document.activeElement;
-    remoteRows = buildRows(loadedTracks(), remoteStrings);
+    remoteRows = buildRows(loadedTracks(), remoteStrings, channelsOf);
+    remoteRows.quality = qualityRows();
     remotePos = initialFocus(remoteRows);
     remoteEl.removeAttribute('hidden');
     remoteEl.setAttribute('data-open', 'true');
     remoteRender(true);
     remoteArmHide();
-    remoteTick = remoteTick || setInterval(function () { if (remoteOpen) { remoteRender(); } }, 1000);
+    remoteTick = remoteTick || setInterval(function () { if (remoteOpen) { remoteRender(); } }, REMOTE_TICK_MS);
   }
 
   function remoteClose() {
@@ -1413,6 +1913,7 @@
     if (remoteTick !== null) { clearInterval(remoteTick); remoteTick = null; }
     if (!remoteOpen) { return; }
     remoteOpen = false;
+    nerdCache = null;
     if (remoteEl) { remoteEl.setAttribute('hidden', ''); remoteEl.setAttribute('data-open', 'false'); }
     try {
       if (remoteReturnFocus && remoteReturnFocus.focus && remoteReturnFocus !== document.body) { remoteReturnFocus.focus(); }
@@ -1421,34 +1922,78 @@
     remoteReturnFocus = null;
   }
 
-  /** setState hook: the panel only exists over a picture. */
+  /** setState hook: the sheet only exists over a picture. */
   function remoteStateChanged() {
     if (remoteOpen && state !== 'playing' && state !== 'buffering' && state !== 'loading') { remoteClose(); }
   }
 
-  /** The selected row: apply it with CAF's own track managers (as an EDIT_TRACKS_INFO would), then remember + report. */
+  /** The focused row's meaning, for OK and for Left/Right on a value row: {kind, index}. */
+  function remoteRowAt() {
+    if (remotePos.row < 0) { return null; }
+    var tab = remotePos.tab;
+    if (tab === 0) { return { kind: 'audio', row: remoteRows.audio[remotePos.row] }; }
+    if (tab === 1) {
+      if (remotePos.row < remoteRows.text.length) { return { kind: 'text', row: remoteRows.text[remotePos.row] }; }
+      return { kind: 'style', style: ['size', 'bg', 'edge'][remotePos.row - remoteRows.text.length] };
+    }
+    if (tab === 2) { return { kind: 'quality', row: remoteRows.quality[remotePos.row] }; }
+    return null;
+  }
+
+  function cycleStyle(style, delta) {
+    var counts = { size: SUB_SIZES.length, bg: SUB_BGS.length, edge: SUB_EDGES.length };
+    subStyle[style] = (subStyle[style] + delta + counts[style]) % counts[style];
+    try { window.localStorage.setItem('conspect.subStyle', JSON.stringify(subStyle)); } catch (e) { /* no storage */ }
+    applySubStyle();
+    remoteSig = '';
+    remoteRender();
+    remoteSay(fmt(remoteStrings.changed, [remoteStrings[{ size: 'styleSize', bg: 'styleBg', edge: 'styleEdge' }[style]], subtitleStyleRows()[{ size: 0, bg: 1, edge: 2 }[style]].value]));
+  }
+
+  /** The selected row: apply it with CAF's own track managers (as an EDIT_TRACKS_INFO would), the ladder, or the style. */
   function remoteSelect() {
-    var rows = remotePos.col === 0 ? remoteRows.audio : remoteRows.text;
-    var row = rows[remotePos.row];
+    var at = remoteRowAt();
+    if (!at) { return; }
+    if (at.kind === 'style') { cycleStyle(at.style, 1); return; }
+    var row = at.row;
     if (!row) { return; }
+    if (at.kind === 'quality') {
+      if (row.disabled) { remoteSay(remoteStrings.notSupported); return; }
+      var S = remoteStrings;
+      applyRungChoice(row.id === 'auto' ? 'auto' : 'lock', row.id, function (ok) {
+        remoteSay(ok ? fmt(S.changed, [S.quality, row.label]) : fmt(S.notOffered, [row.label]));
+        remoteSig = ''; remoteRender();
+      });
+      return;
+    }
     if (!tracksReady) { remoteSay(remoteStrings.loadingTracks); return; }
     try {
-      if (remotePos.col === 0) {
+      if (at.kind === 'audio') {
         playerManager.getAudioTracksManager().setActiveById(row.id);
       } else {
         playerManager.getTextTracksManager().setActiveByIds(row.id === null ? [] : [row.id]);
       }
-      info('remote: ' + (remotePos.col === 0 ? 'audio' : 'text') + ' ->', row.label);
+      info('remote: ' + at.kind + ' ->', row.label);
     } catch (e) { info('remote: track not applied:', e && e.message); return; }
-    for (var i = 0; i < rows.length; i++) { rows[i].selected = i === remotePos.row; }
-    remoteSay(fmt(remoteStrings.changed, [remotePos.col === 0 ? remoteStrings.audio : remoteStrings.subtitles, row.label]));
+    var list = at.kind === 'audio' ? remoteRows.audio : remoteRows.text;
+    for (var i = 0; i < list.length; i++) { list[i].selected = i === remotePos.row; }
+    remoteSay(fmt(remoteStrings.changed, [at.kind === 'audio' ? remoteStrings.audio : remoteStrings.subtitles, row.label]));
     remoteSig = '';
     remoteRender();
     scheduleCapture();            // remembers language + name, reports to the senders, then re-renders from CAF's truth
   }
 
+  /** Manual transport choice (TV sheet or the web sender): mode 'auto' | 'lock'. cb(ok). */
+  function applyRungChoice(mode, rung, cb) {
+    var l = window.ConspectLadder;
+    try {
+      if (l && typeof l.setMode === 'function') { l.setMode(mode, rung, cb); return; }
+    } catch (e) { info('rung choice failed:', e && e.message); }
+    if (cb) { cb(false); }
+  }
+
   // ---------------------------------------------------------------- key probe (P6)
-  // CAF's own player bar is never shown and nothing else is drawn during playback: the panel opens only on a key.
+  // CAF's own player bar is never shown and nothing else is drawn during playback: the sheet opens only on a key.
   var keyReportTimer = null;
 
   /** Remember what a key press looked like (key, code, keyCode, which), for the report's `keys`. */
@@ -1478,15 +2023,51 @@
     return k === 'Escape' || k === 'GoBack' || k === 'BrowserBack' || c === 27 || c === 4 || c === 461 || c === 10009;
   }
 
+  var heldKeys = {};                          // keyId -> {at, fired}: a long press fires once, after LONG_PRESS_MS of repeats
+
+  function remoteMove(action) {
+    var before = remotePos.tab;
+    var at = remoteRowAt();
+    if ((action === 'left' || action === 'right') && at && at.kind === 'style') { cycleStyle(at.style, action === 'left' ? -1 : 1); return; }
+    if ((action === 'up' || action === 'down') && remotePos.tab === 3) {
+      var box = document.getElementById('remote-stats');
+      box.scrollTop += (action === 'down' ? 1 : -1) * box.clientHeight * 0.8;
+      return;
+    }
+    remotePos = moveFocus(remotePos, action, remoteLens(), remoteLandings());
+    if (remotePos.tab !== before) { remoteStatsSig = ''; remoteArmHide(); }
+    remoteFocus();
+  }
+
+  /** Info: toggle the stats tab (back to the tab it came from). */
+  function remoteToggleStats() {
+    if (remotePos.tab === 3) { remotePos = { tab: remoteTabBefore, row: -1 }; }
+    else { remoteTabBefore = remotePos.tab; remotePos = { tab: 3, row: -1 }; }
+    remoteStatsSig = '';
+    remoteRender(true);
+    remoteArmHide();
+  }
+
   /**
    * Every key goes through here first, in the capture phase on window: CAF's own key handling (which shows its bar)
-   * never sees a key we take. The first navigation key opens the panel; the next ones act on it.
+   * never sees a key we take. The first navigation key opens the sheet; the next ones act on it.
    */
   function onRemoteKey(e) {
-    if (e && e.repeat) { if (remoteOpen) { consumedKeys[keyId(e)] = true; e.preventDefault(); e.stopPropagation(); } return; }   // a held key never opens, then selects
+    if (e && e.repeat) {
+      if (!remoteOpen) { return; }
+      consumedKeys[keyId(e)] = true; e.preventDefault(); e.stopPropagation();
+      var h = heldKeys[keyId(e)] || (heldKeys[keyId(e)] = { at: now(), fired: false });
+      if (!h.fired && now() - h.at >= LONG_PRESS_MS) {
+        var held = classifyKey(e, true);
+        var jump = held === 'up' ? 'top' : (held === 'down' ? 'bottom' : (held === 'left' ? 'firsttab' : (held === 'right' ? 'lasttab' : null)));
+        if (jump) { h.fired = true; remotePos = moveFocus(remotePos, jump, remoteLens(), remoteLandings()); remoteArmHide(); remoteFocus(); }
+      }
+      return;   // a held key never opens, then selects
+    }
     var action = classifyKey(e, remoteOpen);
+    heldKeys[keyId(e)] = { at: now(), fired: false };
     logKey(e, action);
-    // Back must always be able to leave the app: it opens the panel once, and a second Back soon after closing it is left alone.
+    // Back must always be able to leave the app: it opens the sheet once, and a second Back soon after closing it is left alone.
     if (action === 'open' && isBackKey(e)) {
       if (now() - lastBackCloseAt < BACK_GRACE_MS) { return; }
     }
@@ -1503,20 +2084,20 @@
     e.stopPropagation();
     if (action === 'close') { remoteClose(); return; }
     remoteArmHide();
+    if (action === 'stats') { remoteToggleStats(); return; }
     if (action === 'select') { remoteSelect(); return; }
-    var lens = [remoteRows.audio.length, remoteRows.text.length];
-    remotePos = moveFocus(remotePos, action, lens);
-    remoteFocus();
+    remoteMove(action);
   }
 
   window.addEventListener('keydown', onRemoteKey, true);
   // CAF may also act on keyup/keypress; while we own a key it must not see those either.
   // Only the keys whose keydown WE consumed lose their keyup/keypress: Back left to the platform, media and volume keys
-  // are never eaten, whatever the panel is doing.
+  // are never eaten, whatever the sheet is doing.
   var consumedKeys = {};
   function keyId(e) { return String(e && e.key) + '/' + String(e && e.keyCode); }
   function eatKeyUp(e) {
     var id = keyId(e);
+    if (e.type === 'keyup') { delete heldKeys[id]; }
     if (consumedKeys[id]) {
       e.preventDefault(); e.stopPropagation();
       if (e.type === 'keyup') { delete consumedKeys[id]; }
@@ -1587,7 +2168,16 @@
   playerManager.addEventListener(EventType.ERROR, onError);
 
   context.addCustomMessageListener(NS, function (e) {
-    if (e && e.data && e.data.type === 'ping') { broadcast(buildReport(), e.senderId); }
+    var d = e && e.data;
+    if (d && d.type === 'ping') { broadcast(buildReport(), e.senderId); return; }
+    if (!d || d.v !== 1) { return; }
+    if (d.cmd === 'stats') {
+      // The web Cast page asks for the nerd block for a while (it re-asks to keep it alive); never more than 60 s.
+      statsWantedUntil = d.on === false ? 0 : now() + 60000;
+      broadcast(buildReport(), e.senderId);
+    } else if (d.cmd === 'rung' && (d.mode === 'auto' || d.mode === 'lock') && /^(hls|moq|webrtc|srt)$/.test(String(d.rung || 'hls'))) {
+      applyRungChoice(d.mode, d.rung || 'hls', function () { nerdCache = null; report('rung'); });
+    }
   });
   context.addEventListener(cast.framework.system.EventType.VISIBILITY_CHANGED, onVisibility);
   context.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, function (e) {
