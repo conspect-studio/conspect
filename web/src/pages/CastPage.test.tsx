@@ -53,6 +53,9 @@ const server = createStrictServer(
     takes.push({ body: await request.json(), key: request.headers.get('Idempotency-Key') });
     return HttpResponse.json({ operation_id: 'op-take-1', status: 'accepted' }, { status: 202 });
   }),
+  // Live stills of what the TV shows: the engine serves none in these tests.
+  http.get(`${BASE}/api/v1/preview/program.jpg`, () => new HttpResponse(null, { status: 404 })),
+  http.get(`${BASE}/api/v1/preview/inputs/:id`, () => new HttpResponse(null, { status: 404 })),
   http.get(`${BASE}/api/v1/cast/sessions`, () => HttpResponse.json([session])),
   http.post(`${BASE}/api/v1/cast/sessions`, async ({ request }) => {
     lastStartBody = await request.json();

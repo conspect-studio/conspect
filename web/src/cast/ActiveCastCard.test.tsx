@@ -1,6 +1,6 @@
 // ActiveCastCard: the Video/Audio/Subtitles pickers (decision 2/7) — hidden
 // with one choice, visible and wired to the controller otherwise.
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -87,8 +87,8 @@ describe('ActiveCastCard', () => {
         [1],
       );
     });
-    expect(await screen.findByLabelText('Audio')).toBeInTheDocument();
-    expect(await screen.findByLabelText('Subtitles')).toBeInTheDocument();
+    expect(await screen.findByRole('radiogroup', { name: 'Audio' })).toBeInTheDocument();
+    expect(await screen.findByRole('radiogroup', { name: 'Subtitles' })).toBeInTheDocument();
   });
 
   it('selecting an audio track calls selectAudio via editTracksInfo', async () => {
@@ -104,8 +104,8 @@ describe('ActiveCastCard', () => {
         [1],
       );
     });
-    const select = await screen.findByLabelText('Audio');
-    await user.selectOptions(select, '2');
+    const group = await screen.findByRole('radiogroup', { name: 'Audio' });
+    await user.click(within(group).getByRole('radio', { name: /French/ }));
     await waitFor(() => {
       expect(sdk.editTracksInfo).toHaveBeenCalledWith(
         expect.objectContaining({ activeTrackIds: [2] }),
@@ -129,8 +129,8 @@ describe('ActiveCastCard', () => {
         [1, 10],
       );
     });
-    const select = await screen.findByLabelText('Subtitles');
-    await user.selectOptions(select, 'Off');
+    const group = await screen.findByRole('radiogroup', { name: 'Subtitles' });
+    await user.click(within(group).getByRole('radio', { name: 'Off' }));
     await waitFor(() => {
       expect(sdk.editTracksInfo).toHaveBeenCalledWith(
         expect.objectContaining({ activeTrackIds: [1] }),

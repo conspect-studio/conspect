@@ -26,10 +26,11 @@ import type { OutputVideoFeed } from '../api/outputRouting';
 import { receiverErrorCodes, receiverErrorSentence } from './castReport';
 import type { ReceiverReport } from './castReport';
 import { buildLoadRequest, describeCastError, isUserCancellation, waitPlayable } from './castLoad';
+import { rememberRecent } from './castFormat';
 import { SessionWatch } from './castSessionWatch';
 import { EMPTY_TRACKS, deriveTracks } from './castTracks';
 import type { CastTrackOption } from './castTracks';
-import type { CastContext, CastSession } from './castTypes';
+import type { CastContext, CastSession, ChromeCastMediaNamespace, ChromeCastTextTrackStyle } from './castTypes';
 import { loadCastSdk } from './sdkLoader';
 
 export { describeCastError } from './castLoad';
@@ -39,6 +40,20 @@ class CastEditTracksError extends Error {
   constructor(readonly castError: unknown) {
     super('editTracksInfo failed.');
     this.name = 'CastEditTracksError';
+  }
+}
+
+export type SubtitleStyle = 'default' | 'large' | 'contrast' | 'box';
+
+export const SUBTITLE_STYLES: readonly SubtitleStyle[] = ['default', 'large', 'contrast', 'box'];
+const STYLE_STORAGE_KEY = 'conspect.cast.textStyle';
+
+function readTextStyle(): SubtitleStyle {
+  try {
+    const raw = localStorage.getItem(STYLE_STORAGE_KEY);
+    return SUBTITLE_STYLES.find((s) => s === raw) ?? 'default';
+  } catch {
+    return 'default';
   }
 }
 
@@ -94,6 +109,10 @@ export interface CastSnapshot {
   readonly activeTextId: number | null;
   /** A failed `selectAudio`/`selectText`/video switch, as a sentence (no throw). */
   readonly trackError: string | null;
+  /** The subtitle look the operator chose (`default` = the receiver's own). */
+  readonly textStyle: SubtitleStyle;
+  /** The last `GET /cast/streams/{id}` answer the poll saw (transport, receiver probe, counters). */
+  readonly streamDoc: CastStream | null;
 }
 
 export const IDLE_SNAPSHOT: CastSnapshot = {
@@ -115,7 +134,29 @@ export const IDLE_SNAPSHOT: CastSnapshot = {
   activeAudioId: null,
   activeTextId: null,
   trackError: null,
+  textStyle: 'default',
+  streamDoc: null,
 };
+
+/** The CAF text style of a preset, or `undefined` for the receiver's own look / no SDK support. */
+function buildTextStyle(media: ChromeCastMediaNamespace, style: SubtitleStyle): ChromeCastTextTrackStyle | undefined {
+  const Style = media.TextTrackStyle;
+  if (Style === undefined || style === 'default') return undefined;
+  const s = new Style();
+  s.fontScale = style === 'large' ? 1.5 : 1;
+  if (style === 'contrast') {
+    s.foregroundColor = '#FFFF00FF';
+    s.backgroundColor = '#000000FF';
+  } else if (style === 'box') {
+    s.foregroundColor = '#FFFFFFFF';
+    s.backgroundColor = '#000000B3';
+  } else {
+    s.foregroundColor = '#FFFFFFFF';
+    s.edgeType = media.TextTrackEdgeType?.OUTLINE ?? 'OUTLINE';
+    s.edgeColor = '#000000FF';
+  }
+  return s;
+}
 
 /** The API the controller calls (injectable for tests). */
 export interface CastStreamApi {
@@ -238,7 +279,7 @@ function loadCustomDataFor(prefs: StoredTrackPrefs | null): Record<string, unkno
 
 /** The framework-agnostic browser-cast controller; one per tab (see `CastProvider`). */
 export class CastController {
-  private snapshot: CastSnapshot = IDLE_SNAPSHOT;
+  private snapshot: CastSnapshot = { ...IDLE_SNAPSHOT, textStyle: readTextStyle() };
   private readonly listeners = new Set<() => void>();
   private receiver: CastReceiverConfig | null = null;
   private watch: SessionWatch | null = null;
@@ -246,6 +287,8 @@ export class CastController {
   private generation = 0;
   private disposed = false;
   private loadedAt: number | null = null;
+  /** Whether the stats block was asked for (re-sent to a replacement watch). */
+  private statsOn = false;
   /** A Stop's DELETE not yet answered: re-sent with keepalive on pagehide. */
   private pendingDelete: string | null = null;
   private readonly onPageHide = (): void => {
@@ -423,7 +466,9 @@ export class CastController {
       }
       watch.attachMedia();
       watch.ping();
+      if (this.statsOn) watch.send({ v: 1, cmd: 'stats', on: true });
       this.loadedAt = this.now();
+      rememberRecent(session.getCastDevice?.()?.friendlyName ?? '', target.name, this.now());
       writeStored({ sessionId: session.sessionId ?? '', streamId: playable.id, key: target.key, name: target.name });
       if (previous !== null && previous.streamId !== playable.id) {
         void this.api.remove(previous.streamId).catch(() => undefined);
@@ -518,6 +563,7 @@ export class CastController {
       newWatch.start();
       newWatch.attachMedia();
       newWatch.ping();
+      if (this.statsOn) newWatch.send({ v: 1, cmd: 'stats', on: true });
       this.loadedAt = this.now();
       writeStored({ sessionId: session.sessionId ?? '', streamId: playable.id, key, name });
       void this.api.remove(previousStreamId).catch(() => undefined);
@@ -634,7 +680,18 @@ export class CastController {
     await this.editTracks(this.snapshot.activeAudioId, trackId);
   }
 
-  private async editTracks(audioId: number | null, textId: number | null): Promise<void> {
+  /** Change how subtitles look on the TV (applies now via `editTracksInfo`, and to the next LOAD). */
+  async setTextStyle(style: SubtitleStyle): Promise<void> {
+    try {
+      localStorage.setItem(STYLE_STORAGE_KEY, style);
+    } catch {
+      // Not persisted: the choice still applies to this cast.
+    }
+    this.emit({ textStyle: style });
+    await this.editTracks(this.snapshot.activeAudioId, this.snapshot.activeTextId, style);
+  }
+
+  private async editTracks(audioId: number | null, textId: number | null, style?: SubtitleStyle): Promise<void> {
     const watch = this.watch;
     if (watch === null) return;
     const media = watch.getMedia();
@@ -645,7 +702,7 @@ export class CastController {
     try {
       await new Promise<void>((resolve, reject) => {
         media.editTracksInfo(
-          new chromeCast.media.EditTracksInfoRequest(activeIds),
+          new chromeCast.media.EditTracksInfoRequest(activeIds, style === undefined ? undefined : buildTextStyle(chromeCast.media, style)),
           resolve,
           (error) => { reject(new CastEditTracksError(error)); },
         );
@@ -673,6 +730,7 @@ export class CastController {
   }
 
   private applyStream(doc: CastStream): void {
+    this.emit({ streamDoc: doc });
     const loadedAt = this.loadedAt;
     const unreachable =
       loadedAt !== null &&
@@ -728,6 +786,21 @@ export class CastController {
     else if (this.snapshot.errorText !== null) this.emit({ errorText: null, errorDetail: null });
   }
 
+  /**
+   * Ask the Conspect receiver to include its stats-for-nerds block in reports
+   * (`on`), or stop (it spends bytes of the 2 KiB report budget). Remembered so
+   * a replacing stream re-asks; ignored by a receiver that does not know it.
+   */
+  setStats(on: boolean): void {
+    this.statsOn = on;
+    this.watch?.send({ v: 1, cmd: 'stats', on });
+  }
+
+  /** Manual rung override (`auto` or lock one rung). The receiver echoes it as `nerd.rung_mode`. */
+  setRung(mode: 'auto' | 'lock', rung?: string): void {
+    this.watch?.send({ v: 1, cmd: 'rung', mode, ...(rung !== undefined && mode === 'lock' ? { rung } : {}) });
+  }
+
   /** Receiver volume, 0..1. */
   async setVolume(level: number): Promise<void> {
     const session = this.watch?.session;
@@ -781,6 +854,7 @@ export class CastController {
       watch.start();
       watch.attachMedia();
       watch.ping();
+      if (this.statsOn) watch.send({ v: 1, cmd: 'stats', on: true });
     } catch {
       // Nothing to restore.
     }

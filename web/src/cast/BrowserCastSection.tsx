@@ -10,8 +10,9 @@ import { useCastConfig } from '../api/castStreamsQueries';
 import { feedFromKey } from '../api/outputRouting';
 import { ActiveCastCard } from './ActiveCastCard';
 import { CastButton } from './CastButton';
+import { formatAgo, readRecents } from './castFormat';
 import { CastFeedPicker, useFeedOptions } from './CastFeedPicker';
-import { useCastReceiver } from './CastProvider';
+import { useCastReceiver, useCastSnapshot } from './CastProvider';
 import type { CastTarget } from './castController';
 
 const CONFIG_SNIPPET = `[[outputs]]
@@ -19,7 +20,9 @@ kind = "cast"
 id = "cast-1"`;
 
 export function BrowserCastSection(): JSX.Element {
-  const { t } = useLingui();
+  const { t, i18n } = useLingui();
+  const [recents] = useState(readRecents);
+  const [nowMs] = useState(() => Date.now());
   const receiver = useCastReceiver();
   const config = useCastConfig(5_000, receiver.supported);
   const options = useFeedOptions();
@@ -28,6 +31,7 @@ export function BrowserCastSection(): JSX.Element {
   const feed = option === undefined ? undefined : feedFromKey(option.key);
   const target: CastTarget | null =
     option === undefined || feed === undefined ? null : { key: `feed:${option.key}`, name: option.label, feed };
+  const casting = useCastSnapshot().status !== 'idle';
   const insecure = window.location.protocol !== 'https:';
 
   return (
@@ -41,9 +45,14 @@ export function BrowserCastSection(): JSX.Element {
           wherever the engine runs, as long as the TV can reach this address.
         </Trans>
       </p>
-      <p className="text-sm text-muted-foreground" data-testid="cast-desk-hint">
+      <p className="sr-only" data-testid="cast-desk-hint">
         <Trans>Tip: the Program and Preview monitors on the desk have their own Cast buttons.</Trans>
       </p>
+      {insecure ? (
+        <p role="alert" className="flex items-start gap-2 rounded-md border-2 border-destructive bg-destructive/15 px-3 py-2 text-sm font-medium text-foreground">
+          <span aria-hidden="true">⚠</span><Trans>This page is not served over HTTPS. A TV only plays an HTTPS address with a valid certificate.</Trans>
+        </p>
+      ) : null}
       {!receiver.supported ? (
         <p role="status" className="text-sm">
           <Trans>Cast needs Chrome or Edge on a computer or Android.</Trans>
@@ -54,7 +63,8 @@ export function BrowserCastSection(): JSX.Element {
         </p>
       ) : config.isError ? (
         <p role="alert" className="text-sm text-destructive">
-          <Trans>Could not load the cast settings:</Trans> {config.error.message}
+          <Trans>Could not load the cast settings:</Trans> {config.error.message}{' '}
+          <Trans>Check that the engine is reachable, then reload this page.</Trans>
         </p>
       ) : config.data.outputs.length === 0 ? (
         <div className="grid gap-2 rounded-md border border-dashed p-4 text-sm">
@@ -70,13 +80,6 @@ export function BrowserCastSection(): JSX.Element {
         </div>
       ) : (
         <>
-          {insecure ? (
-            <p role="alert" className="text-sm text-destructive">
-              <Trans>
-                This page is not served over HTTPS. A TV only plays an HTTPS address with a valid certificate.
-              </Trans>
-            </p>
-          ) : null}
           {receiver.appId === null ? (
             <p role="alert" className="text-sm text-destructive">
               <Trans>
@@ -89,7 +92,7 @@ export function BrowserCastSection(): JSX.Element {
               <Trans>Receiver: Conspect ({receiver.appId})</Trans>
             </p>
           )}
-          <div className="flex flex-wrap items-end gap-3">
+          <div className={`flex flex-wrap items-end gap-3 ${casting ? 'hidden' : ''}`}>
             <div className="min-w-64">
               <CastFeedPicker
                 options={options}
@@ -102,7 +105,13 @@ export function BrowserCastSection(): JSX.Element {
             </div>
             {target !== null ? <CastButton target={target} /> : null}
           </div>
-          <ActiveCastCard options={options} outputs={config.data.outputs} />
+          {recents.length > 0 ? (
+            <p className="text-xs text-muted-foreground" data-testid="cast-recents">
+              <Trans>Recent:</Trans>{' '}
+              {recents.slice(0, 3).map((r) => `${r.device === '' ? t`TV` : r.device} (${r.target}, ${formatAgo(r.atMs, nowMs, i18n.locale)})`).join(' · ')}
+            </p>
+          ) : null}
+          <ActiveCastCard options={options} outputs={config.data.outputs} shortcuts />
         </>
       )}
       <p className="text-xs text-muted-foreground">

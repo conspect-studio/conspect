@@ -78,8 +78,17 @@ export interface ChromeCastMedia {
   ) => void;
 }
 
+/** `chrome.cast.media.TextTrackStyle` (the subset the subtitle-style presets set). */
+export declare class ChromeCastTextTrackStyle {
+  foregroundColor?: string;
+  backgroundColor?: string;
+  edgeType?: string;
+  edgeColor?: string;
+  fontScale?: number;
+}
+
 export declare class ChromeCastEditTracksInfoRequest {
-  constructor(activeTrackIds: readonly number[]);
+  constructor(activeTrackIds: readonly number[], textTrackStyle?: ChromeCastTextTrackStyle);
   activeTrackIds: readonly number[];
 }
 
@@ -161,6 +170,9 @@ export interface ChromeCastMediaNamespace {
   GenericMediaMetadata: typeof ChromeCastGenericMediaMetadata;
   LoadRequest: typeof ChromeCastLoadRequest;
   EditTracksInfoRequest: typeof ChromeCastEditTracksInfoRequest;
+  /** Absent on very old senders: style presets then only apply to the next LOAD. */
+  TextTrackStyle?: typeof ChromeCastTextTrackStyle;
+  TextTrackEdgeType?: { NONE: string; OUTLINE: string; DROP_SHADOW: string };
   StreamType: { LIVE: string; BUFFERED: string; OTHER: string };
   HlsSegmentFormat: { TS: string; FMP4: string };
   HlsVideoSegmentFormat: { MPEG2_TS: string; FMP4: string };

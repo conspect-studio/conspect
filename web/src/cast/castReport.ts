@@ -8,6 +8,9 @@
 // Everything is untrusted JSON: parse defensively, keep only what the UI shows.
 import { t } from '@lingui/core/macro';
 
+import { parseNerd } from './castNerd';
+import type { ReceiverNerd } from './castNerd';
+
 /** The custom message namespace (also served as `namespace` by `/cast/config`). */
 export const CAST_NAMESPACE = 'urn:x-cast:studio.conspect.cast';
 
@@ -27,6 +30,8 @@ export interface ReceiverReport {
   readonly width: number | null;
   readonly height: number | null;
   readonly latencyS: number | null;
+  /** The agreed stats-for-nerds block; `null` unless a sender asked for it. */
+  readonly nerd: ReceiverNerd | null;
 }
 
 const STATES: readonly ReceiverState[] = ['idle', 'loading', 'buffering', 'playing', 'error'];
@@ -75,6 +80,7 @@ export function parseReceiverReport(raw: unknown): ReceiverReport | null {
     width: stats === null ? null : finite(stats.width),
     height: stats === null ? null : finite(stats.height),
     latencyS: stats === null ? null : finite(stats.latency_s),
+    nerd: parseNerd(value.nerd),
   };
 }
 
