@@ -68,10 +68,10 @@ describe('Stats for nerds', () => {
       sdk.emitMessage(CAST_NAMESPACE, { v: 1, state: 'playing', nerd: { v: 1, rung: 'hls', rung_mode: 'auto' } });
     });
     const ladder = await screen.findByTestId('transport-ladder');
-    expect(within(ladder).getByRole('listitem', { current: true })).toHaveTextContent('HLS');
-    await user.click(within(ladder).getByRole('radio', { name: 'Lock MoQ' }));
+    expect(within(ladder).getByRole('radio', { name: /HLS/ })).toHaveTextContent('playing now');
+    await user.click(within(ladder).getByRole('radio', { name: /MoQ/ }));
     expect(sdk.sendMessage).toHaveBeenCalledWith(CAST_NAMESPACE, { v: 1, cmd: 'rung', mode: 'lock', rung: 'moq' });
-    await user.click(within(ladder).getByRole('radio', { name: 'Auto' }));
+    await user.click(within(ladder).getByRole('radio', { name: /Auto/ }));
     expect(sdk.sendMessage).toHaveBeenCalledWith(CAST_NAMESPACE, { v: 1, cmd: 'rung', mode: 'auto' });
   });
 

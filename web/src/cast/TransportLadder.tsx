@@ -23,11 +23,6 @@ export function TransportLadder({
   const { t } = useLingui();
   const canOverride = live.rungMode !== null;
   const value: RungId | 'auto' = live.rungMode === 'locked' && live.rung !== null ? live.rung : 'auto';
-  const describe = (rung: RungId): string => {
-    const skip = live.skipped.get(rung);
-    if (rung === live.rung) return t`${rungName(rung)}: playing now`;
-    return skip === undefined ? t`${rungName(rung)}: available` : t`${rungName(rung)}: skipped for ${skip} s after a failure`;
-  };
   return (
     <div className="grid gap-2" data-testid="transport-ladder">
       <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -36,54 +31,47 @@ export function TransportLadder({
           {live.rung === null ? t`Not reported yet` : live.rungMode === 'locked' ? t`${rungName(live.rung)} (locked)` : t`${rungName(live.rung)} (auto)`}
         </span>
       </div>
-      <ol className="flex flex-wrap items-stretch gap-1" aria-label={t`Transport rungs, lowest latency first`}>
-        {RUNGS.map((rung) => {
-          const active = rung === live.rung;
-          const skip = live.skipped.get(rung);
-          return (
-            <li
-              key={rung}
-              aria-current={active ? 'true' : undefined}
-              aria-label={describe(rung)}
-              className={cn(
-                'flex min-w-16 flex-col items-center rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors motion-reduce:transition-none',
-                active ? 'border-status-live bg-status-live/15 text-foreground' : 'text-muted-foreground',
-                skip !== undefined && !active && 'border-dashed line-through decoration-1',
-              )}
-            >
-              <span aria-hidden="true">{active ? '● ' : '○ '}{NAMES[rung]}</span>
-              {skip !== undefined && !active ? <span aria-hidden="true" className="text-[10px] font-normal no-underline">{skip} s</span> : null}
-            </li>
-          );
-        })}
-      </ol>
       {canOverride ? (
-        <div role="radiogroup" aria-label={t`Transport override`} className="flex flex-wrap gap-1">
+        <div role="radiogroup" aria-label={t`Transport: auto or lock one rung`} className="flex flex-wrap gap-1">
           {(['auto', ...RUNGS] as const).map((option) => {
             const checked = option === value;
-            const label = option === 'auto' ? t`Auto` : t`Lock ${NAMES[option]}`;
+            const isLive = option !== 'auto' && option === live.rung;
+            const name = option === 'auto' ? t`Auto` : (NAMES[option] ?? option);
             return (
               <button
                 key={option}
                 type="button"
                 role="radio"
                 aria-checked={checked}
+                onClick={(): void => { onSelect(option === 'auto' ? null : option); }}
                 className={cn(
-                  'min-h-11 rounded-md border px-3 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                  checked ? 'border-primary bg-primary text-primary-foreground' : 'bg-background hover:bg-muted',
+                  'inline-flex min-h-11 min-w-14 items-center justify-center gap-1 rounded-md border px-3 text-sm font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  checked ? 'border-primary bg-primary/15' : 'hover:bg-muted',
+                  isLive && 'border-status-live',
                 )}
-                onClick={(): void => {
-                  onSelect(option === 'auto' ? null : option);
-                }}
               >
-                {label}
+                {checked ? <span aria-hidden="true">✓</span> : null}
+                {name}
+                {isLive ? <span aria-hidden="true" className="text-status-live"> ●</span> : null}
+                {isLive ? <span className="sr-only">{t`playing now`}</span> : null}
+                {option !== 'auto' && live.skipped.has(option) ? <span className="text-xs text-muted-foreground">{live.skipped.get(option)} s</span> : null}
               </button>
             );
           })}
         </div>
       ) : (
-        <p className="text-xs text-muted-foreground">{t`Manual rung lock needs the latest TV receiver; the TV chooses automatically.`}</p>
+        <ol className="flex flex-wrap items-stretch gap-1" aria-label={t`Transport rungs, lowest latency first`}>
+          {RUNGS.map((rung) => {
+            const active = rung === live.rung;
+            return (
+              <li key={rung} aria-current={active ? 'true' : undefined} className={cn('flex min-h-9 min-w-16 items-center justify-center gap-1 rounded-md border px-3 text-sm font-medium', active ? 'border-status-live bg-status-live/15' : 'text-muted-foreground')}>
+                {active ? <span aria-hidden="true">● </span> : null}{NAMES[rung]}{active ? <span className="sr-only">{t`playing now`}</span> : null}
+              </li>
+            );
+          })}
+        </ol>
       )}
+      {canOverride ? null : <p className="text-sm text-muted-foreground">{t`Manual rung lock needs the latest TV receiver; the TV chooses automatically.`}</p>}
     </div>
   );
 }

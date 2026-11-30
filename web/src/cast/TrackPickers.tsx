@@ -45,6 +45,7 @@ function TrackRadio({
   };
   return (
     <div role="radiogroup" aria-label={label} tabIndex={-1} className="grid gap-1" onKeyDown={onKey}>
+      <p aria-hidden="true" className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{label}</p>
       {rows.map((row) => {
         const checked = row.id === active;
         const track = row.track;
@@ -63,10 +64,10 @@ function TrackRadio({
             onClick={(): void => { onPick(row.id); }}
             className={cn(
               'grid min-h-11 grid-cols-[1.25rem_1fr] items-center gap-x-2 rounded-md border px-3 py-1.5 text-start text-sm transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60',
-              checked ? 'border-primary bg-primary/10 font-medium' : 'hover:bg-muted',
+              checked ? 'border-primary bg-primary/15 font-semibold' : 'hover:bg-muted',
             )}
           >
-            <span aria-hidden="true" className="text-xs">{checked ? '●' : '○'}</span>
+            <span aria-hidden="true" className="text-sm font-bold">{checked ? '✓' : ''}</span>
             <span className="min-w-0">
               <span className="flex flex-wrap items-baseline gap-x-2" lang="" dir="auto">
                 {flag !== null ? <span aria-hidden="true">{flag}</span> : null}
@@ -137,10 +138,10 @@ export function SubtitlePicker({ tracks, active, disabled, style, onPick, onStyl
               onClick={(): void => { onStyle(s); }}
               className={cn(
                 'min-h-11 rounded-md border px-3 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                s === style ? 'border-primary bg-primary text-primary-foreground' : 'hover:bg-muted',
+                s === style ? 'border-primary bg-primary/15 font-semibold' : 'hover:bg-muted',
               )}
             >
-              {names[s]}
+              {s === style ? '✓ ' : ''}{names[s]}
             </button>
           ))}
         </div>

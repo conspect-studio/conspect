@@ -12,7 +12,7 @@ import { ActiveCastCard } from './ActiveCastCard';
 import { CastButton } from './CastButton';
 import { formatAgo, readRecents } from './castFormat';
 import { CastFeedPicker, useFeedOptions } from './CastFeedPicker';
-import { useCastReceiver } from './CastProvider';
+import { useCastReceiver, useCastSnapshot } from './CastProvider';
 import type { CastTarget } from './castController';
 
 const CONFIG_SNIPPET = `[[outputs]]
@@ -31,10 +31,11 @@ export function BrowserCastSection(): JSX.Element {
   const feed = option === undefined ? undefined : feedFromKey(option.key);
   const target: CastTarget | null =
     option === undefined || feed === undefined ? null : { key: `feed:${option.key}`, name: option.label, feed };
+  const casting = useCastSnapshot().status !== 'idle';
   const insecure = window.location.protocol !== 'https:';
 
   return (
-    <section aria-labelledby="cast-browser" className="mb-8 grid gap-3 rounded-xl border bg-card/50 p-4 md:p-5">
+    <section aria-labelledby="cast-browser" className="mb-8 grid gap-3">
       <h2 id="cast-browser" className="text-sm font-semibold">
         <Trans>Cast from this browser</Trans>
       </h2>
@@ -44,9 +45,14 @@ export function BrowserCastSection(): JSX.Element {
           wherever the engine runs, as long as the TV can reach this address.
         </Trans>
       </p>
-      <p className="text-sm text-muted-foreground" data-testid="cast-desk-hint">
+      <p className="sr-only" data-testid="cast-desk-hint">
         <Trans>Tip: the Program and Preview monitors on the desk have their own Cast buttons.</Trans>
       </p>
+      {insecure ? (
+        <p role="alert" className="flex items-start gap-2 rounded-md border-2 border-destructive bg-destructive/15 px-3 py-2 text-sm font-medium text-foreground">
+          <span aria-hidden="true">⚠</span><Trans>This page is not served over HTTPS. A TV only plays an HTTPS address with a valid certificate.</Trans>
+        </p>
+      ) : null}
       {!receiver.supported ? (
         <p role="status" className="text-sm">
           <Trans>Cast needs Chrome or Edge on a computer or Android.</Trans>
@@ -74,13 +80,6 @@ export function BrowserCastSection(): JSX.Element {
         </div>
       ) : (
         <>
-          {insecure ? (
-            <p role="alert" className="text-sm text-destructive">
-              <Trans>
-                This page is not served over HTTPS. A TV only plays an HTTPS address with a valid certificate.
-              </Trans>
-            </p>
-          ) : null}
           {receiver.appId === null ? (
             <p role="alert" className="text-sm text-destructive">
               <Trans>
@@ -93,7 +92,7 @@ export function BrowserCastSection(): JSX.Element {
               <Trans>Receiver: Conspect ({receiver.appId})</Trans>
             </p>
           )}
-          <div className="flex flex-wrap items-end gap-3">
+          <div className={`flex flex-wrap items-end gap-3 ${casting ? 'hidden' : ''}`}>
             <div className="min-w-64">
               <CastFeedPicker
                 options={options}

@@ -566,5 +566,5 @@
  .production-desk[data-dense=true] .bd-wall-tile>small,
  .production-desk[data-dense=true] .bd-wall-tile>span:last-child{height:auto;min-height:14px;line-height:12px;padding:1px 3px;white-space:nowrap}
 }
-.bd-cast-launcher{min-height:36px;padding-inline:12px}
+.bd-cast-launcher{min-height:36px;padding-inline:10px}
 @media (max-width:640px){.bd-cast-launcher span:not([aria-hidden]){display:none}}

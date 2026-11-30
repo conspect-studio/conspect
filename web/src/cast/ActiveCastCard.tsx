@@ -266,7 +266,7 @@ export function ActiveCastCard({
           ) : null}
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-3 border-t pt-3">
+      <div className="sticky bottom-0 z-10 -mx-4 flex flex-wrap items-center gap-3 border-t bg-card/95 px-4 py-3 backdrop-blur md:-mx-5 md:px-5">
         <Button
           variant="outline"
           size="icon"
@@ -286,27 +286,27 @@ export function ActiveCastCard({
             step={1}
             value={volumePercent}
             aria-valuetext={`${String(volumePercent)}%`}
-            className="h-11 w-40 accent-[var(--primary)]"
+            className="h-11 w-40 accent-[var(--status-live)]"
             onChange={(e): void => { void controller.setVolume(Number(e.target.value) / 100); }}
           />
           <span aria-hidden="true" className="w-10 font-mono tabular-nums">{volumePercent}%</span>
         </label>
-        <span className="flex-1" />
-        <Button variant="outline" onClick={(): void => { setStatsOpen(true); }} aria-keyshortcuts="I">
+        <span className="hidden flex-1 sm:block" />
+        <Button variant="outline" className="min-h-11" onClick={(): void => { setStatsOpen(true); }} aria-keyshortcuts="I">
           <Activity aria-hidden="true" />
           <Trans>Stats for nerds</Trans>
         </Button>
-        <Button variant="outline" disabled={busy} onClick={recast}>
+        <Button variant="outline" className="min-h-11" disabled={busy} onClick={recast}>
           <RefreshCw aria-hidden="true" />
           <Trans>Recast</Trans>
         </Button>
-        <Button variant="destructive" disabled={cast.status === 'stopping'} onClick={(): void => { void controller.stop(); }}>
+        <Button variant="destructive" className="order-first min-h-11 w-full sm:order-none sm:w-auto" disabled={cast.status === 'stopping'} onClick={(): void => { void controller.stop(); }}>
           <Square aria-hidden="true" />
           <Trans>Stop casting</Trans>
         </Button>
       </div>
       {shortcuts ? (
-        <p className="text-xs text-muted-foreground" data-testid="cast-shortcuts">
+        <p className="text-sm text-muted-foreground" data-testid="cast-shortcuts">
           <Trans>Keys: <kbd>A</kbd> next audio · <kbd>S</kbd> next subtitle (through Off) · <kbd>M</kbd> mute · <kbd>I</kbd> stats</Trans>
         </p>
       ) : null}

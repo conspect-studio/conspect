@@ -113,7 +113,12 @@ export function StatsForNerds({ open, onOpenChange }: { readonly open: boolean; 
             <Trans>Live figures from the engine and from the TV. A dash means the TV did not report it; nothing here is guessed.</Trans>
           </DialogDescription>
         </DialogHeader>
-        {doc === null ? (
+        <div className="grid grid-cols-2 gap-2 rounded-md border bg-muted/40 p-2 text-center sm:grid-cols-4" aria-label={t`Key figures`} role="group">
+          {([[t`Rung`, rungName(live.rung)], [t`Latency`, formatMs(live.latencyMs)], [t`RTT`, formatMs(live.rttMs)], [t`Dropped`, dropPct === null ? '—' : `${dropPct.toFixed(1)} %`]] as const).map(([k, v]) => (
+            <div key={k}><div className="text-xs text-muted-foreground">{k}</div><div className="font-mono text-base font-semibold tabular-nums">{v}</div></div>
+          ))}
+        </div>
+        {doc === null && n === null ? (
           <p role="status" className="text-sm text-muted-foreground"><Trans>Waiting for the engine to describe this stream…</Trans></p>
         ) : null}
         {n === null && doc !== null ? (

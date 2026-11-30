@@ -45,11 +45,11 @@ msgstr ""
 msgid "(±{margin} s)"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:143
+#: src/cast/StatsForNerds.tsx:148
 msgid "(audio early)"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:143
+#: src/cast/StatsForNerds.tsx:148
 msgid "(audio late)"
 msgstr ""
 
@@ -99,12 +99,12 @@ msgid "{0} · {1} issued {2}"
 msgstr ""
 
 #. placeholder {0}: rungName(live.rung)
-#: src/cast/TransportLadder.tsx:36
+#: src/cast/TransportLadder.tsx:31
 msgid "{0} (auto)"
 msgstr ""
 
 #. placeholder {0}: rungName(live.rung)
-#: src/cast/TransportLadder.tsx:36
+#: src/cast/TransportLadder.tsx:31
 msgid "{0} (locked)"
 msgstr ""
 
@@ -216,21 +216,6 @@ msgstr ""
 #. placeholder {0}: view.location.name
 #: src/pages/graphics/DataView.tsx:185
 msgid "{0} today weather"
-msgstr ""
-
-#. placeholder {0}: rungName(rung)
-#: src/cast/TransportLadder.tsx:29
-msgid "{0}: available"
-msgstr ""
-
-#. placeholder {0}: rungName(rung)
-#: src/cast/TransportLadder.tsx:28
-msgid "{0}: playing now"
-msgstr ""
-
-#. placeholder {0}: rungName(rung)
-#: src/cast/TransportLadder.tsx:29
-msgid "{0}: skipped for {skip} s after a failure"
 msgstr ""
 
 #. placeholder {0}: preset.width
@@ -829,7 +814,7 @@ msgstr ""
 msgid "A WebRTC output consumes the H.264 program rendition with B-frames off — it does not spawn a separate encode."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:143
+#: src/cast/StatsForNerds.tsx:148
 msgid "A/V sync"
 msgstr ""
 
@@ -1709,8 +1694,8 @@ msgid "Attached automatically"
 msgstr ""
 
 #: src/app/navigation.tsx:58
-#: src/cast/StatsForNerds.tsx:147
-#: src/cast/TrackPickers.tsx:95
+#: src/cast/StatsForNerds.tsx:152
+#: src/cast/TrackPickers.tsx:96
 #: src/components/broadcast/BroadcastShell.tsx:35
 #: src/components/broadcast/library/Chips.tsx:139
 #: src/pages/approved/PatchMatrix.tsx:904
@@ -1728,7 +1713,7 @@ msgstr ""
 msgid "Audio change on {outputName}"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:181
+#: src/cast/StatsForNerds.tsx:186
 msgid "Audio decode"
 msgstr ""
 
@@ -1846,14 +1831,14 @@ msgstr ""
 msgid "Authentication required to read source events."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:130
+#: src/cast/StatsForNerds.tsx:135
 #: src/pages/OverlaysPage.tsx:77
 #: src/pages/OverlaysPage.tsx:88
 #: src/pages/OverlaysPage.tsx:99
 msgid "auto"
 msgstr ""
 
-#: src/cast/TransportLadder.tsx:64
+#: src/cast/TransportLadder.tsx:39
 #: src/components/switcher/KeyerStrip.tsx:110
 msgid "Auto"
 msgstr ""
@@ -1939,7 +1924,7 @@ msgstr ""
 msgid "Available for local TS/file sources with a teletext stream; page 100–899."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:168
+#: src/cast/StatsForNerds.tsx:173
 msgid "Avoiding for now:"
 msgstr ""
 
@@ -2047,7 +2032,7 @@ msgstr ""
 msgid "Bitrate"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:141
+#: src/cast/StatsForNerds.tsx:146
 msgid "Bitrate (video / audio / network)"
 msgstr ""
 
@@ -2192,7 +2177,7 @@ msgstr ""
 msgid "Browser-direct; TURN for hard NATs"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:140
+#: src/cast/StatsForNerds.tsx:145
 msgid "Buffer (video / audio)"
 msgstr ""
 
@@ -2502,7 +2487,7 @@ msgstr ""
 msgid "Cast from the engine (same network)"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:39
+#: src/cast/BrowserCastSection.tsx:40
 msgid "Cast from this browser"
 msgstr ""
 
@@ -2515,7 +2500,7 @@ msgstr ""
 msgid "Cast needs Chrome or Edge on a computer or Android"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:52
+#: src/cast/BrowserCastSection.tsx:58
 msgid "Cast needs Chrome or Edge on a computer or Android."
 msgstr ""
 
@@ -2523,7 +2508,7 @@ msgstr ""
 msgid "Cast needs Chrome or Edge on a computer or Android. Open Conspect there, or cast from the engine on the Cast page."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:186
+#: src/cast/StatsForNerds.tsx:191
 msgid "Cast output"
 msgstr ""
 
@@ -2726,7 +2711,7 @@ msgstr ""
 msgid "Check all token pages"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:61
+#: src/cast/BrowserCastSection.tsx:67
 msgid "Check that the engine is reachable, then reload this page."
 msgstr ""
 
@@ -2827,7 +2812,7 @@ msgstr ""
 msgid "Chroma subsampling"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:175
+#: src/cast/StatsForNerds.tsx:180
 msgid "Chrome"
 msgstr ""
 
@@ -3097,7 +3082,7 @@ msgstr ""
 msgid "codec not set"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:145
+#: src/cast/StatsForNerds.tsx:150
 #: src/iptv/ProbeSummary.tsx:45
 msgid "Codecs"
 msgstr ""
@@ -3250,7 +3235,7 @@ msgstr ""
 msgid "Configuration file"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:71
+#: src/cast/BrowserCastSection.tsx:77
 msgid "Configuration snippet"
 msgstr ""
 
@@ -3495,7 +3480,7 @@ msgstr ""
 msgid "Converted to free-form (not yet saved). Save to keep the absolute placement."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:192
+#: src/cast/StatsForNerds.tsx:197
 #: src/resources/FormControls.tsx:350
 msgid "Copied"
 msgstr ""
@@ -3525,7 +3510,7 @@ msgstr ""
 msgid "Copy {label}"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:192
+#: src/cast/StatsForNerds.tsx:197
 #: src/iptv/NetworkDialog.tsx:255
 msgid "Copy as JSON"
 msgstr ""
@@ -3778,7 +3763,7 @@ msgstr ""
 msgid "Could not load the audit log:"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:60
+#: src/cast/BrowserCastSection.tsx:66
 msgid "Could not load the cast settings:"
 msgstr ""
 
@@ -4131,7 +4116,7 @@ msgstr ""
 msgid "Cued:"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:148
+#: src/cast/StatsForNerds.tsx:153
 msgid "cues"
 msgstr ""
 
@@ -4194,7 +4179,7 @@ msgstr ""
 msgid "Daily forecast for {0}"
 msgstr ""
 
-#: src/cast/TrackPickers.tsx:118
+#: src/cast/TrackPickers.tsx:119
 msgid "Dark box"
 msgstr ""
 
@@ -4855,6 +4840,10 @@ msgstr ""
 msgid "Drop to off air"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:117
+msgid "Dropped"
+msgstr ""
+
 #: src/layout/components/SourcePalette.tsx:188
 msgid "Dropped onto the layout."
 msgstr ""
@@ -5226,7 +5215,7 @@ msgstr ""
 msgid "Engine not confirming: the tick has not advanced for over 2 s. Crosspoints show as unknown; takes stay enabled."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:184
+#: src/cast/StatsForNerds.tsx:189
 msgid "Engine stream"
 msgstr ""
 
@@ -5623,7 +5612,7 @@ msgstr ""
 msgid "first declared rendition"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:134
+#: src/cast/StatsForNerds.tsx:139
 msgid "First frame"
 msgstr ""
 
@@ -5814,7 +5803,7 @@ msgstr ""
 msgid "Frames"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:142
+#: src/cast/StatsForNerds.tsx:147
 msgid "Frames (decoded / dropped / stalls)"
 msgstr ""
 
@@ -5961,7 +5950,7 @@ msgstr ""
 msgid "Good; degrades over poor links"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:119
+#: src/cast/BrowserCastSection.tsx:118
 msgid "Google Cast and Chromecast are trademarks of Google LLC. This project is independent and not affiliated with or endorsed by Google."
 msgstr ""
 
@@ -6113,7 +6102,7 @@ msgstr ""
 msgid "Hand this machine to a new owner. The 72-hour transfer window and the same-machine fingerprint check apply when the licence server confirms the move."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:136
+#: src/cast/StatsForNerds.tsx:141
 msgid "hard"
 msgstr ""
 
@@ -6225,7 +6214,7 @@ msgstr ""
 msgid "High (6–30 s) / medium (2–5 s)"
 msgstr ""
 
-#: src/cast/TrackPickers.tsx:117
+#: src/cast/TrackPickers.tsx:118
 msgid "High contrast"
 msgstr ""
 
@@ -6772,6 +6761,10 @@ msgstr ""
 msgid "KEY {0} on air"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:116
+msgid "Key figures"
+msgstr ""
+
 #. placeholder {0}: row.id
 #: src/components/switcher/KeyerPanel.tsx:230
 msgid "Keyer {0} panel"
@@ -6791,7 +6784,7 @@ msgstr ""
 msgid "Keys: <0>A</0> next audio · <1>S</1> next subtitle (through Off) · <2>M</2> mute · <3>I</3> stats"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:174
+#: src/cast/StatsForNerds.tsx:179
 #: src/pages/AlarmsPage.tsx:218
 #: src/pages/OverlaysPage.tsx:173
 #: src/pages/OverlaysPage.tsx:289
@@ -6858,7 +6851,7 @@ msgstr ""
 msgid "Languages"
 msgstr ""
 
-#: src/cast/TrackPickers.tsx:116
+#: src/cast/TrackPickers.tsx:117
 msgid "Large"
 msgstr ""
 
@@ -6923,7 +6916,7 @@ msgstr ""
 msgid "last tick {0}s ago"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:187
+#: src/cast/StatsForNerds.tsx:192
 msgid "Last TV report"
 msgstr ""
 
@@ -6945,12 +6938,13 @@ msgstr ""
 msgid "latched"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:117
 #: src/docs/registry.ts:598
 #: src/pages/docs/concepts/LatencyPage.tsx:16
 msgid "Latency"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:133
+#: src/cast/StatsForNerds.tsx:138
 msgid "Latency (median / p95)"
 msgstr ""
 
@@ -7110,7 +7104,7 @@ msgstr ""
 msgid "Level"
 msgstr ""
 
-#: src/cast/TrackPickers.tsx:76
+#: src/cast/TrackPickers.tsx:77
 msgid "Level: {name}"
 msgstr ""
 
@@ -7497,7 +7491,7 @@ msgstr ""
 msgid "Loading tally state…"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:56
+#: src/cast/BrowserCastSection.tsx:62
 msgid "Loading the cast settings…"
 msgstr ""
 
@@ -7570,12 +7564,7 @@ msgstr ""
 msgid "Location id"
 msgstr ""
 
-#. placeholder {0}: NAMES[option]
-#: src/cast/TransportLadder.tsx:64
-msgid "Lock {0}"
-msgstr ""
-
-#: src/cast/StatsForNerds.tsx:130
+#: src/cast/StatsForNerds.tsx:135
 msgid "locked"
 msgstr ""
 
@@ -7777,7 +7766,7 @@ msgstr ""
 msgid "Manual override: an operator changed a replaced cell; automation will not restore this break."
 msgstr ""
 
-#: src/cast/TransportLadder.tsx:85
+#: src/cast/TransportLadder.tsx:74
 msgid "Manual rung lock needs the latest TV receiver; the TV chooses automatically."
 msgstr ""
 
@@ -8470,7 +8459,7 @@ msgstr ""
 msgid "No capture scheduling API exists yet."
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:66
+#: src/cast/BrowserCastSection.tsx:72
 msgid "No cast output is configured. Browser casting plays from a cast output: add one to the engine configuration and restart the engine."
 msgstr ""
 
@@ -8817,7 +8806,7 @@ msgstr ""
 msgid "No sources yet. Add a source to start the wall."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:154
+#: src/cast/StatsForNerds.tsx:159
 msgid "No step-downs: the TV has stayed on its first rung."
 msgstr ""
 
@@ -9017,7 +9006,7 @@ msgstr ""
 msgid "Not referenced by any slot"
 msgstr ""
 
-#: src/cast/TransportLadder.tsx:36
+#: src/cast/TransportLadder.tsx:31
 msgid "Not reported yet"
 msgstr ""
 
@@ -9174,7 +9163,7 @@ msgstr ""
 msgid "Observing: HLS cue/DATERANGE, SCTE-35 and timed ID3 are watched for this source."
 msgstr ""
 
-#: src/cast/TrackPickers.tsx:53
+#: src/cast/TrackPickers.tsx:54
 #: src/components/TallyLampBadge.tsx:48
 #: src/pages/DataPage.tsx:207
 #: src/pages/MeshPage.tsx:144
@@ -9443,7 +9432,7 @@ msgstr ""
 msgid "Optional for display nodes — an enrolled node is located by its keypair identity."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:179
+#: src/cast/StatsForNerds.tsx:184
 msgid "Opus (WebRTC)"
 msgstr ""
 
@@ -9929,7 +9918,7 @@ msgstr ""
 msgid "Play player"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:138
+#: src/cast/StatsForNerds.tsx:143
 msgid "Playback"
 msgstr ""
 
@@ -9963,7 +9952,7 @@ msgstr ""
 msgid "Player journal refused the load"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:136
+#: src/cast/StatsForNerds.tsx:141
 msgid "Player resets"
 msgstr ""
 
@@ -9975,6 +9964,11 @@ msgstr ""
 #: src/cast/castLabels.ts:21
 #: src/pages/MediaPlayersPage.tsx:657
 msgid "Playing"
+msgstr ""
+
+#: src/cast/TransportLadder.tsx:56
+#: src/cast/TransportLadder.tsx:68
+msgid "playing now"
 msgstr ""
 
 #: src/pages/IptvPage.tsx:185
@@ -10602,20 +10596,20 @@ msgstr ""
 msgid "Receiver address"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:172
+#: src/cast/StatsForNerds.tsx:177
 msgid "Receiver and capabilities"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:173
+#: src/cast/StatsForNerds.tsx:178
 msgid "Receiver build"
 msgstr ""
 
 #. placeholder {0}: receiver.appId
-#: src/cast/BrowserCastSection.tsx:93
+#: src/cast/BrowserCastSection.tsx:92
 msgid "Receiver: Conspect ({0})"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:111
+#: src/cast/BrowserCastSection.tsx:110
 msgid "Recent:"
 msgstr ""
 
@@ -10989,7 +10983,7 @@ msgstr ""
 msgid "Resilience & the tile lifecycle"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:139
+#: src/cast/StatsForNerds.tsx:144
 #: src/components/broadcast/library/MetadataInspector.tsx:359
 #: src/iptv/ProbeSummary.tsx:36
 msgid "Resolution"
@@ -11298,7 +11292,8 @@ msgstr ""
 msgid "RTSP, NDI, SRT, RTMP, HLS, MPEG-TS, and files: how each carries video and which to use where."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:132
+#: src/cast/StatsForNerds.tsx:117
+#: src/cast/StatsForNerds.tsx:137
 msgid "RTT"
 msgstr ""
 
@@ -11323,7 +11318,8 @@ msgstr ""
 msgid "Rundown unavailable"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:130
+#: src/cast/StatsForNerds.tsx:117
+#: src/cast/StatsForNerds.tsx:135
 msgid "Rung"
 msgstr ""
 
@@ -11647,7 +11643,7 @@ msgstr ""
 msgid "Segment duration (ms, optional)"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:149
+#: src/cast/StatsForNerds.tsx:154
 msgid "Segments / playlist fetches"
 msgstr ""
 
@@ -11970,7 +11966,7 @@ msgstr ""
 msgid "Silent (gated)"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:131
+#: src/cast/StatsForNerds.tsx:136
 msgid "Since"
 msgstr ""
 
@@ -12004,7 +12000,7 @@ msgstr ""
 msgid "Snapshot {0} assembled."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:136
+#: src/cast/StatsForNerds.tsx:141
 msgid "soft"
 msgstr ""
 
@@ -12222,7 +12218,7 @@ msgstr ""
 msgid "Stale frame"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:135
+#: src/cast/StatsForNerds.tsx:140
 msgid "Stalled"
 msgstr ""
 
@@ -12347,7 +12343,7 @@ msgstr ""
 msgid "Step {label} forward one word"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:152
+#: src/cast/StatsForNerds.tsx:157
 msgid "Step-down history"
 msgstr ""
 
@@ -12517,7 +12513,7 @@ msgstr ""
 msgid "Stream"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:185
+#: src/cast/StatsForNerds.tsx:190
 #: src/pages/RoutingPage.tsx:516
 msgid "Stream id"
 msgstr ""
@@ -12592,7 +12588,7 @@ msgstr ""
 msgid "Subtitle slots"
 msgstr ""
 
-#: src/cast/TrackPickers.tsx:130
+#: src/cast/TrackPickers.tsx:131
 msgid "Subtitle style"
 msgstr ""
 
@@ -12600,8 +12596,8 @@ msgstr ""
 msgid "Subtitle track (id / language)"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:148
-#: src/cast/TrackPickers.tsx:123
+#: src/cast/StatsForNerds.tsx:153
+#: src/cast/TrackPickers.tsx:124
 msgid "Subtitles"
 msgstr ""
 
@@ -13256,7 +13252,7 @@ msgstr ""
 msgid "The engine did not have the cast stream ready within 15 seconds. Try again; if it keeps failing, check the cast output on the Outputs page."
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:86
+#: src/cast/BrowserCastSection.tsx:85
 msgid "The engine did not report a Cast receiver app id, so casting is disabled. Set the receiver app id in the engine configuration; Conspect never falls back to Google's Default Media Receiver."
 msgstr ""
 
@@ -13378,7 +13374,7 @@ msgstr ""
 msgid "The last catalogue sync reported an error; showing the previous snapshot."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:127
+#: src/cast/StatsForNerds.tsx:132
 msgid "The last TV report is {ageS} s old: the figures may be out of date."
 msgstr ""
 
@@ -13700,7 +13696,7 @@ msgstr ""
 msgid "The TV has not reached this server. Check that the TV can open https://{host} (certificate, DNS, firewall)."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:123
+#: src/cast/StatsForNerds.tsx:128
 msgid "The TV has not sent its detailed stats yet (it starts within a second of opening this view). Engine-side figures are shown meanwhile."
 msgstr ""
 
@@ -13789,7 +13785,7 @@ msgstr ""
 msgid "This area has no cell, so nothing will render in it."
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:42
+#: src/cast/BrowserCastSection.tsx:43
 msgid "This browser is the Cast sender; the TV fetches the stream straight from this server over HTTPS. Works wherever the engine runs, as long as the TV can reach this address."
 msgstr ""
 
@@ -13919,7 +13915,7 @@ msgstr ""
 msgid "This overlay kind has no configurable parameters in this build. Parameters authored in a config file are preserved unchanged."
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:79
+#: src/cast/BrowserCastSection.tsx:53
 msgid "This page is not served over HTTPS. A TV only plays an HTTPS address with a valid certificate."
 msgstr ""
 
@@ -14020,7 +14016,7 @@ msgstr ""
 msgid "This toast is announced to assistive technology."
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:122
+#: src/cast/StatsForNerds.tsx:127
 msgid "This TV runs Google's default receiver, which reports nothing. Only engine-side figures are shown."
 msgstr ""
 
@@ -14121,7 +14117,7 @@ msgstr ""
 msgid "Timing & sync"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:48
+#: src/cast/BrowserCastSection.tsx:49
 msgid "Tip: the Program and Preview monitors on the desk have their own Cast buttons."
 msgstr ""
 
@@ -14286,8 +14282,8 @@ msgstr ""
 msgid "Transparent (key over video)"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:129
-#: src/cast/TransportLadder.tsx:34
+#: src/cast/StatsForNerds.tsx:134
+#: src/cast/TransportLadder.tsx:29
 #: src/pages/DataPage.tsx:109
 #: src/pages/docs/concepts/TransportsPage.tsx:257
 #: src/pages/LicencePage.tsx:247
@@ -14299,12 +14295,12 @@ msgstr ""
 msgid "Transport comparison: latency class, network fit, robustness, and typical use."
 msgstr ""
 
-#: src/cast/TransportLadder.tsx:61
-msgid "Transport override"
+#: src/cast/TransportLadder.tsx:63
+msgid "Transport rungs, lowest latency first"
 msgstr ""
 
-#: src/cast/TransportLadder.tsx:39
-msgid "Transport rungs, lowest latency first"
+#: src/cast/TransportLadder.tsx:35
+msgid "Transport: auto or lock one rung"
 msgstr ""
 
 #: src/docs/registry.ts:380
@@ -14344,12 +14340,12 @@ msgstr ""
 msgid "Turning it on"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:112
+#: src/cast/BrowserCastSection.tsx:111
 #: src/cast/CastLauncher.tsx:36
 msgid "TV"
 msgstr ""
 
-#: src/cast/TrackPickers.tsx:115
+#: src/cast/TrackPickers.tsx:116
 msgid "TV default"
 msgstr ""
 
@@ -14756,7 +14752,7 @@ msgid "Very low (~1 frame)"
 msgstr ""
 
 #: src/cast/ActiveCastCard.tsx:241
-#: src/cast/StatsForNerds.tsx:146
+#: src/cast/StatsForNerds.tsx:151
 #: src/components/broadcast/library/Chips.tsx:139
 #: src/pages/approved/PatchMatrix.tsx:903
 #: src/pages/OutputFeedRow.tsx:333
@@ -14771,7 +14767,7 @@ msgstr ""
 msgid "Video cells"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:180
+#: src/cast/StatsForNerds.tsx:185
 msgid "Video decode (any / hardware)"
 msgstr ""
 
@@ -14917,7 +14913,7 @@ msgstr ""
 msgid "Waiting for meter telemetry…"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:117
+#: src/cast/StatsForNerds.tsx:122
 msgid "Waiting for the engine to describe this stream…"
 msgstr ""
 
@@ -15092,7 +15088,7 @@ msgstr ""
 msgid "What this machine sends, and to whom. Two separate pipes: the mandatory licensing heartbeat and the opt-in product telemetry."
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:101
+#: src/cast/BrowserCastSection.tsx:100
 #: src/cast/CastLauncher.tsx:74
 msgid "What to cast"
 msgstr ""
@@ -15314,7 +15310,7 @@ msgstr ""
 msgid "Yes"
 msgstr ""
 
-#: src/cast/StatsForNerds.tsx:135
+#: src/cast/StatsForNerds.tsx:140
 msgid "yes — no frame for 2 s"
 msgstr ""
 

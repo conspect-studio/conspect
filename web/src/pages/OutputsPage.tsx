@@ -1428,7 +1428,7 @@ export function OutputsSurface({
             <Trans>Output sinks</Trans>
           </h2>
           <div data-testid="output-header-actions" className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
-            <CastLauncher />
+            <CastLauncher labelled />
             <ExportConfigButton compact />
             <Button data-testid="crud-new" className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words py-2" onClick={openCreate}>
               <Plus aria-hidden="true" />
@@ -1455,7 +1455,7 @@ export function OutputsSurface({
         }
         actions={
           <div data-testid="output-header-actions" className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
-            <CastLauncher />
+            <CastLauncher labelled />
             <ExportConfigButton compact />
             <Button data-testid="crud-new" className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words py-2" onClick={openCreate}>
               <Plus aria-hidden="true" />

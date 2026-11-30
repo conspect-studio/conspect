@@ -16,13 +16,13 @@ import { cn } from '../lib/utils';
 import { CastFeedPicker, useFeedOptions } from './CastFeedPicker';
 import { useCastController, useCastReceiver, useCastSnapshot, useHasCastProvider } from './CastProvider';
 
-export function CastLauncher({ className }: { readonly className?: string }): JSX.Element | null {
+export function CastLauncher({ className, labelled = false }: { readonly className?: string; /** Always show the word Cast (page headers); the top bar hides it on narrow screens. */ readonly labelled?: boolean }): JSX.Element | null {
   const hasProvider = useHasCastProvider();
   if (!hasProvider) return null;
-  return <LauncherInner {...(className !== undefined ? { className } : {})} />;
+  return <LauncherInner labelled={labelled} {...(className !== undefined ? { className } : {})} />;
 }
 
-function LauncherInner({ className }: { readonly className?: string }): JSX.Element {
+function LauncherInner({ className, labelled }: { readonly className?: string; readonly labelled: boolean }): JSX.Element {
   const { t } = useLingui();
   const controller = useCastController();
   const cast = useCastSnapshot();
@@ -39,7 +39,7 @@ function LauncherInner({ className }: { readonly className?: string }): JSX.Elem
         <Link to="/cast" aria-label={t`Casting to ${device}: open the Cast page`} data-testid="cast-launcher-live">
           <span aria-hidden="true" className="text-status-live motion-safe:animate-pulse">●</span>
           <Cast aria-hidden="true" />
-          <span className="max-w-32 truncate" lang="" dir="auto">{device}</span>
+          <span className={labelled ? 'max-w-40 truncate' : 'hidden max-w-28 truncate min-[1700px]:inline'} lang="" dir="auto">{device}</span>
         </Link>
       </Button>
     );
@@ -58,7 +58,7 @@ function LauncherInner({ className }: { readonly className?: string }): JSX.Elem
       <DialogTrigger asChild>
         <Button className={cn('min-h-11', className)} data-testid="cast-launcher" aria-label={t`Cast to a TV`}>
           <Cast aria-hidden="true" />
-          <Trans>Cast</Trans>
+          <span className={labelled ? undefined : 'hidden min-[1500px]:inline'}><Trans>Cast</Trans></span>
         </Button>
       </DialogTrigger>
       <DialogContent>

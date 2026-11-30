@@ -22,9 +22,11 @@ export function LevelMeter({ level, label }: { readonly level: NerdLevel | undef
     >
       <div className="relative h-2 w-full min-w-16 overflow-hidden rounded-full bg-muted">
         <div className={`h-full ${hot ? 'bg-status-nosignal' : 'bg-status-live'}`} style={{ width: `${String(Math.round(dbToFill(rms) * 100))}%` }} />
+        <div aria-hidden="true" className="absolute top-0 h-full w-px bg-background/60" style={{ insetInlineStart: '80%' }} />
+        <div aria-hidden="true" className="absolute top-0 h-full w-px bg-background/60" style={{ insetInlineStart: '90%' }} />
         {peak !== null ? <div className="absolute top-0 h-full w-0.5 bg-foreground" style={{ insetInlineStart: `${String(Math.round(dbToFill(peak) * 100))}%` }} /> : null}
       </div>
-      <span className="w-14 shrink-0 text-end font-mono text-[11px] tabular-nums text-muted-foreground">
+      <span className="w-14 shrink-0 text-end font-mono text-xs tabular-nums text-muted-foreground">
         {rms === null ? '—' : `${String(Math.round(rms))} dB`}
       </span>
     </div>

@@ -83,8 +83,8 @@ test('cast page: session card, ladder lock, tracks, stats drawer', async ({ page
   await expect(page.getByTestId('transport-ladder')).toBeVisible({ timeout: 15000 });
   await emitNerd(page);
   await expect(page.getByTestId('live-badge')).toBeVisible();
-  await expect(page.getByRole('radio', { name: 'Lock MoQ' })).toBeVisible();
-  await page.getByRole('radio', { name: 'Lock MoQ' }).click();
+  await expect(page.getByRole('radio', { name: /MoQ/ })).toBeVisible();
+  await page.getByRole('radio', { name: /MoQ/ }).click();
   expect(await page.evaluate(() => (window as unknown as { __sent: unknown[] }).__sent)).toContainEqual({ v: 1, cmd: 'rung', mode: 'lock', rung: 'moq' });
   await page.getByRole('radio', { name: /Français/ }).first().click();
   expect(await page.evaluate(() => (window as unknown as { __edits: unknown[] }).__edits)).toContainEqual([2, 10]);
@@ -96,7 +96,8 @@ test('cast page: session card, ladder lock, tracks, stats drawer', async ({ page
   if (process.env.CAST_SCREENSHOTS) await page.screenshot({ path: `${process.env.CAST_SCREENSHOTS}/cast-stats.png` });
   await page.keyboard.press('Escape');
   await page.setViewportSize({ width: 390, height: 844 });
-  if (process.env.CAST_SCREENSHOTS) await page.screenshot({ path: `${process.env.CAST_SCREENSHOTS}/cast-phone.png`, fullPage: true });
+  await page.getByRole('radiogroup', { name: 'Audio' }).scrollIntoViewIfNeeded();
+  if (process.env.CAST_SCREENSHOTS) await page.screenshot({ path: `${process.env.CAST_SCREENSHOTS}/cast-phone.png`, fullPage: false });
   await page.goto('/outputs');
   await expect(page.getByTestId('cast-launcher-live').first()).toBeVisible();
   if (process.env.CAST_SCREENSHOTS) await page.screenshot({ path: `${process.env.CAST_SCREENSHOTS}/outputs-cast.png` });
