@@ -513,27 +513,27 @@ msgstr ""
 msgid "⊘ Not available"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:54
+#: src/components/broadcast/ProductionDesk.tsx:62
 msgid "▲ PREVIEW"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:365
+#: src/components/broadcast/ProductionDesk.tsx:394
 msgid "▲ PVW KEY"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:54
+#: src/components/broadcast/ProductionDesk.tsx:62
 msgid "△ PREVIEW — unconfirmed"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "○ Dark — neither bus"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:54
+#: src/components/broadcast/ProductionDesk.tsx:62
 msgid "○ PROGRAM — unconfirmed"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "● Amber — PREVIEW"
 msgstr ""
 
@@ -541,7 +541,7 @@ msgstr ""
 msgid "● AMBER — preview"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:54
+#: src/components/broadcast/ProductionDesk.tsx:62
 msgid "● ON AIR — PROGRAM"
 msgstr ""
 
@@ -553,7 +553,7 @@ msgstr ""
 msgid "● on PGM"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:365
+#: src/components/broadcast/ProductionDesk.tsx:394
 msgid "● PGM KEY"
 msgstr ""
 
@@ -561,8 +561,12 @@ msgstr ""
 msgid "● RED — on air"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "● Red — PROGRAM"
+msgstr ""
+
+#: src/components/broadcast/ProductionDesk.tsx:389
+msgid "0 alerts"
 msgstr ""
 
 #: src/pages/approved/RoutingSurface.tsx:288
@@ -1028,11 +1032,11 @@ msgstr ""
 msgid "Active only"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Active system alarm summary"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Active system alarms only"
 msgstr ""
 
@@ -1060,7 +1064,7 @@ msgstr ""
 msgid "Add {title} as source"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:365
+#: src/components/broadcast/ProductionDesk.tsx:394
 msgid "Add a source — opens the New source dialog"
 msgstr ""
 
@@ -1117,8 +1121,8 @@ msgstr ""
 msgid "Add selected streams as sources"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:365
-#: src/components/broadcast/ProductionDesk.tsx:365
+#: src/components/broadcast/ProductionDesk.tsx:394
+#: src/components/broadcast/ProductionDesk.tsx:394
 msgid "Add source"
 msgstr ""
 
@@ -1249,7 +1253,7 @@ msgstr ""
 msgid "Alarm policy (dwell, severity, latching)"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Alarm summary unavailable"
 msgstr ""
 
@@ -1259,7 +1263,7 @@ msgstr ""
 
 #: src/app/navigation.tsx:70
 #: src/components/broadcast/BroadcastShell.tsx:50
-#: src/components/broadcast/ProductionDesk.tsx:360
+#: src/components/broadcast/ProductionDesk.tsx:389
 #: src/docs/registry.ts:262
 #: src/pages/AlarmsPage.tsx:152
 #: src/pages/docs/FeaturesPage.tsx:164
@@ -1267,7 +1271,7 @@ msgid "Alarms"
 msgstr ""
 
 #. placeholder {0}: alarms.data.length
-#: src/components/broadcast/ProductionDesk.tsx:360
+#: src/components/broadcast/ProductionDesk.tsx:389
 msgid "Alarms — {0} active system"
 msgstr ""
 
@@ -1275,7 +1279,7 @@ msgstr ""
 msgid "Alarms — {alarmCount} active system"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Alarms & engine health"
 msgstr ""
 
@@ -1570,7 +1574,7 @@ msgstr ""
 msgid "Apply requested configuration"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:386
+#: src/components/broadcast/ProductionDesk.tsx:418
 msgid "Apply to {kindLabel}"
 msgstr ""
 
@@ -1758,7 +1762,8 @@ msgstr ""
 msgid "Audio meters"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:63
+#: src/components/broadcast/ProductionDesk.tsx:78
+#: src/components/broadcast/ProductionDesk.tsx:86
 msgid "Audio meters unavailable — no measured level telemetry"
 msgstr ""
 
@@ -1855,16 +1860,16 @@ msgstr ""
 msgid "Auto (first usable track)"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:368
+#: src/components/broadcast/ProductionDesk.tsx:400
 msgid "AUTO {kindLabel} over {autoFrames} frames"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:369
+#: src/components/broadcast/ProductionDesk.tsx:401
 #: src/pages/SwitcherPage.tsx:283
 msgid "Auto frames"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:369
+#: src/components/broadcast/ProductionDesk.tsx:401
 msgid "AUTO frames"
 msgstr ""
 
@@ -2081,7 +2086,7 @@ msgstr ""
 msgid "Border"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:376
+#: src/components/broadcast/ProductionDesk.tsx:408
 #: src/pages/OverlaysPage.tsx:124
 msgid "Border colour"
 msgstr ""
@@ -2090,7 +2095,7 @@ msgstr ""
 msgid "Border colour must be a hex value like #101014 or #abc."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:375
+#: src/components/broadcast/ProductionDesk.tsx:407
 msgid "Border width"
 msgstr ""
 
@@ -2119,7 +2124,7 @@ msgstr ""
 msgid "Bounded skew: the decoder runs its own clock, so its presentation drifts within roughly ±100–500 ms between re-aligns. An optional scheduled re-align tightens it but blanks that device for one to three seconds — never silently, never mid-show without the policy enabled."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:356
+#: src/components/broadcast/ProductionDesk.tsx:379
 msgid "Box wipe"
 msgstr ""
 
@@ -2247,7 +2252,7 @@ msgid "Can take."
 msgstr ""
 
 #: src/components/broadcast/BroadcastShell.tsx:47
-#: src/components/broadcast/ProductionDesk.tsx:392
+#: src/components/broadcast/ProductionDesk.tsx:426
 #: src/components/switcher/KeyerPanel.tsx:358
 #: src/components/switcher/MixerInputBank.tsx:78
 #: src/events/AutomationPanel.tsx:135
@@ -2816,7 +2821,7 @@ msgstr ""
 msgid "Chrome"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:356
+#: src/components/broadcast/ProductionDesk.tsx:379
 msgid "Circle wipe"
 msgstr ""
 
@@ -2963,7 +2968,7 @@ msgid "Cleared only"
 msgstr ""
 
 #: src/components/broadcast/library/Chips.tsx:139
-#: src/components/broadcast/ProductionDesk.tsx:381
+#: src/components/broadcast/ProductionDesk.tsx:413
 #: src/components/switcher/KeyerPanel.tsx:271
 #: src/pages/AudioPage.tsx:195
 #: src/pages/ProgramMeters.tsx:85
@@ -3239,7 +3244,7 @@ msgstr ""
 msgid "Configuration snippet"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:346
+#: src/components/broadcast/ProductionDesk.tsx:369
 msgid "Configure a media player to use a stinger"
 msgstr ""
 
@@ -3311,11 +3316,11 @@ msgstr ""
 msgid "Confirm on-air re-patch"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:392
+#: src/components/broadcast/ProductionDesk.tsx:426
 msgid "Confirm program change"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:392
+#: src/components/broadcast/ProductionDesk.tsx:426
 #: src/pages/approved/PatchMatrix.tsx:1127
 #: src/pages/OutputFeedRow.tsx:466
 #: src/pages/RoutingPage.tsx:671
@@ -3451,7 +3456,7 @@ msgstr ""
 msgid "Control"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:361
+#: src/components/broadcast/ProductionDesk.tsx:396
 msgid "Controls disabled"
 msgstr ""
 
@@ -4154,7 +4159,7 @@ msgstr ""
 msgid "CUT"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:368
+#: src/components/broadcast/ProductionDesk.tsx:400
 msgid "CUT — Preview and Program carry the same source"
 msgstr ""
 
@@ -4166,7 +4171,7 @@ msgstr ""
 msgid "Cut Program"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:368
+#: src/components/broadcast/ProductionDesk.tsx:400
 msgid "Cuts to"
 msgstr ""
 
@@ -4560,7 +4565,7 @@ msgstr ""
 msgid "Diagnostics snapshot ready"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:356
+#: src/components/broadcast/ProductionDesk.tsx:379
 msgid "Diagonal wipe"
 msgstr ""
 
@@ -4576,8 +4581,8 @@ msgstr ""
 msgid "Digital (HH:MM:SS readout)"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:377
-#: src/components/broadcast/ProductionDesk.tsx:377
+#: src/components/broadcast/ProductionDesk.tsx:409
+#: src/components/broadcast/ProductionDesk.tsx:409
 msgid "Dip colour"
 msgstr ""
 
@@ -5215,15 +5220,19 @@ msgstr ""
 msgid "Engine not confirming: the tick has not advanced for over 2 s. Crosspoints show as unknown; takes stay enabled."
 msgstr ""
 
+#: src/components/broadcast/ProductionDesk.tsx:389
+msgid "Engine not connected"
+msgstr ""
+
 #: src/cast/StatsForNerds.tsx:189
 msgid "Engine stream"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:360
+#: src/components/broadcast/ProductionDesk.tsx:389
 msgid "ENGINE TICK"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:54
+#: src/components/broadcast/ProductionDesk.tsx:62
 msgid "Engine-confirmed bus"
 msgstr ""
 
@@ -5232,8 +5241,8 @@ msgstr ""
 msgid "Enrollment"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:323
-#: src/components/broadcast/ProductionDesk.tsx:349
+#: src/components/broadcast/ProductionDesk.tsx:346
+#: src/components/broadcast/ProductionDesk.tsx:372
 msgid "Enter 1–1000 frames"
 msgstr ""
 
@@ -6171,9 +6180,9 @@ msgstr ""
 msgid "Height (px)"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:360
-#: src/components/broadcast/ProductionDesk.tsx:360
-#: src/components/broadcast/ProductionDesk.tsx:360
+#: src/components/broadcast/ProductionDesk.tsx:389
+#: src/components/broadcast/ProductionDesk.tsx:389
+#: src/components/broadcast/ProductionDesk.tsx:389
 #: src/pages/approved/MediaSurface.tsx:135
 #: src/pages/approved/RoutingSurface.tsx:94
 #: src/pages/approved/ShowPage.tsx:41
@@ -6268,7 +6277,7 @@ msgstr ""
 msgid "Hold last good"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:356
+#: src/components/broadcast/ProductionDesk.tsx:379
 msgid "Horizontal wipe"
 msgstr ""
 
@@ -6407,7 +6416,7 @@ msgstr ""
 msgid "Idle"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:130
+#: src/components/broadcast/ProductionDesk.tsx:153
 msgid "Idle — not in use"
 msgstr ""
 
@@ -6585,7 +6594,7 @@ msgstr ""
 msgid "Input meters are pre-fader presence; they do not move with the staged gain. PGM = include in the program bus."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:70
+#: src/components/broadcast/ProductionDesk.tsx:93
 msgid "Input receiving"
 msgstr ""
 
@@ -7039,7 +7048,7 @@ msgstr ""
 
 #: src/app/navigation.tsx:53
 #: src/cast/CastFeedPicker.tsx:67
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 #: src/docs/registry.ts:227
 #: src/pages/approved/PatchMatrix.tsx:191
 #: src/pages/DashboardPage.tsx:58
@@ -7353,7 +7362,7 @@ msgstr ""
 msgid "Loading"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Loading alarm summary"
 msgstr ""
 
@@ -7667,7 +7676,7 @@ msgstr ""
 msgid "Luma threshold (0–255)"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:366
+#: src/components/broadcast/ProductionDesk.tsx:395
 msgid "M/E 1 — Switcher"
 msgstr ""
 
@@ -7875,7 +7884,7 @@ msgstr ""
 msgid "Media · VT & graphics"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:379
+#: src/components/broadcast/ProductionDesk.tsx:411
 msgid "Media player"
 msgstr ""
 
@@ -7885,7 +7894,7 @@ msgstr ""
 msgid "Media players"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:379
+#: src/components/broadcast/ProductionDesk.tsx:411
 msgid "Media players unavailable"
 msgstr ""
 
@@ -7980,7 +7989,7 @@ msgstr ""
 msgid "Missing source:"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:383
+#: src/components/broadcast/ProductionDesk.tsx:415
 msgid "Mix"
 msgstr ""
 
@@ -8137,7 +8146,7 @@ msgstr ""
 msgid "Multicast Listener Discovery version 2 — the IPv6 protocol a receiver uses to tell the network which multicast groups (and, with source-specific multicast, which senders) it wants. It is the IPv6 successor to IPv4's IGMP and the primary group-join mechanism in Conspect's IPv6-first multicast support."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:365
+#: src/components/broadcast/ProductionDesk.tsx:394
 msgid "Multiview wall"
 msgstr ""
 
@@ -8410,7 +8419,7 @@ msgstr ""
 msgid "No active stream."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "No active system alarms reported"
 msgstr ""
 
@@ -8487,7 +8496,7 @@ msgstr ""
 msgid "No compiled-in driver recognises this service."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:131
+#: src/components/broadcast/ProductionDesk.tsx:154
 msgid "No confirmed frame"
 msgstr ""
 
@@ -8653,7 +8662,7 @@ msgstr ""
 msgid "No media players are configured. Declare them under<0>media_players</0> in the config."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:379
+#: src/components/broadcast/ProductionDesk.tsx:411
 msgid "No media players configured"
 msgstr ""
 
@@ -8758,12 +8767,12 @@ msgstr ""
 msgid "No services discovered yet. Run a scan to browse the network."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:360
+#: src/components/broadcast/ProductionDesk.tsx:389
 msgid "No show clock in the engine API"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:70
-#: src/components/broadcast/ProductionDesk.tsx:124
+#: src/components/broadcast/ProductionDesk.tsx:93
+#: src/components/broadcast/ProductionDesk.tsx:147
 #: src/components/TileStateBadge.tsx:47
 msgid "No signal"
 msgstr ""
@@ -8777,10 +8786,6 @@ msgstr ""
 msgid "No source"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:365
-msgid "No source catalog available"
-msgstr ""
-
 #: src/components/routing/SubtitlePatchPanel.tsx:233
 msgid "No source declares captions."
 msgstr ""
@@ -8789,7 +8794,7 @@ msgstr ""
 msgid "No source events in the current server snapshot. When this source airs an ad break, a badge/countdown overlay will appear automatically on its multiview tile."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:367
+#: src/components/broadcast/ProductionDesk.tsx:398
 msgid "No sources available"
 msgstr ""
 
@@ -8802,7 +8807,7 @@ msgstr ""
 msgid "No sources match this filter."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:365
+#: src/components/broadcast/ProductionDesk.tsx:394
 msgid "No sources yet. Add a source to start the wall."
 msgstr ""
 
@@ -8858,7 +8863,7 @@ msgstr ""
 msgid "No tickets yet."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:360
+#: src/components/broadcast/ProductionDesk.tsx:389
 msgid "No timecode source in the engine API"
 msgstr ""
 
@@ -9155,7 +9160,7 @@ msgstr ""
 msgid "Observed {0} at {1}: {2} (feels like {3}), humidity {4}, wind {5} {6}, pressure {7}."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Observed tiles"
 msgstr ""
 
@@ -9320,7 +9325,7 @@ msgstr ""
 msgid "Open a ticket to read and reply to its thread."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Open alarms"
 msgstr ""
 
@@ -9337,7 +9342,7 @@ msgstr ""
 msgid "Open in VLC"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Open live monitoring"
 msgstr ""
 
@@ -9361,6 +9366,11 @@ msgstr ""
 #: src/components/account/chrome.tsx:83
 #: src/components/account/chrome.tsx:157
 msgid "Open the licence screen"
+msgstr ""
+
+#: src/components/broadcast/ProductionDesk.tsx:389
+#: src/components/broadcast/ProductionDesk.tsx:396
+msgid "Open the Switcher page"
 msgstr ""
 
 #: src/components/SystemFooter.tsx:225
@@ -9479,7 +9489,7 @@ msgstr ""
 msgid "Outbound publishing is a separate path (Routing)"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:361
+#: src/components/broadcast/ProductionDesk.tsx:390
 msgid "Outcome unknown; controls remain blocked until a correlated terminal event"
 msgstr ""
 
@@ -9753,7 +9763,7 @@ msgstr ""
 msgid "PGM (Program) is what is on air. PVW (Preview) is what you prepare before taking it to Program. A crosspoint connects one source to one destination. A salvo is a saved group of routes recalled together. Punch means take a route immediately."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:367
+#: src/components/broadcast/ProductionDesk.tsx:398
 msgid "PGM bus — direct taps always confirm"
 msgstr ""
 
@@ -10007,7 +10017,7 @@ msgstr ""
 msgid "Pre-fade listen (PFL / solo monitoring) is not available here. To check a source before it goes on air, listen on a separate external monitor connected to that source. The Program player on Monitoring can check the on-air mix, but it cannot solo an input."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:380
+#: src/components/broadcast/ProductionDesk.tsx:412
 #: src/events/JournalPanel.tsx:27
 msgid "Pre-roll"
 msgstr ""
@@ -10060,7 +10070,7 @@ msgid "Preview (not on air)"
 msgstr ""
 
 #. placeholder {0}: source.name
-#: src/components/broadcast/ProductionDesk.tsx:365
+#: src/components/broadcast/ProductionDesk.tsx:394
 msgid "Preview {0}"
 msgstr ""
 
@@ -10068,7 +10078,7 @@ msgstr ""
 msgid "Preview and Clean need a switcher in this run. Cast Program or a source instead."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:323
+#: src/components/broadcast/ProductionDesk.tsx:346
 msgid "Preview and Program carry the same source"
 msgstr ""
 
@@ -10076,8 +10086,8 @@ msgstr ""
 msgid "Preview diagnostics"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:52
-#: src/components/broadcast/ProductionDesk.tsx:52
+#: src/components/broadcast/ProductionDesk.tsx:60
+#: src/components/broadcast/ProductionDesk.tsx:60
 msgid "Preview monitor"
 msgstr ""
 
@@ -10086,7 +10096,7 @@ msgid "Preview negotiation failed."
 msgstr ""
 
 #. placeholder {0}: patternName(draft.pattern)
-#: src/components/broadcast/ProductionDesk.tsx:372
+#: src/components/broadcast/ProductionDesk.tsx:404
 msgid "Preview of {0} at 50%"
 msgstr ""
 
@@ -10095,8 +10105,8 @@ msgstr ""
 msgid "Preview of input {0}"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:52
-#: src/components/broadcast/ProductionDesk.tsx:125
+#: src/components/broadcast/ProductionDesk.tsx:60
+#: src/components/broadcast/ProductionDesk.tsx:148
 #: src/pages/SwitcherPage.tsx:42
 msgid "Preview request failed — retrying"
 msgstr ""
@@ -10105,7 +10115,8 @@ msgstr ""
 msgid "Preview selected source"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:52
+#: src/components/broadcast/ProductionDesk.tsx:60
+#: src/components/broadcast/ProductionDesk.tsx:60
 msgid "Preview unavailable — switcher backend not deployed"
 msgstr ""
 
@@ -10198,8 +10209,8 @@ msgstr ""
 
 #: src/app/navigation.tsx:51
 #: src/app/operatorRoutes.ts:11
-#: src/components/broadcast/ProductionDesk.tsx:359
-#: src/components/broadcast/ProductionDesk.tsx:360
+#: src/components/broadcast/ProductionDesk.tsx:388
+#: src/components/broadcast/ProductionDesk.tsx:389
 msgid "Production desk"
 msgstr ""
 
@@ -10298,7 +10309,7 @@ msgstr ""
 msgid "Program mix gain, mute, and source membership apply on the next audio tick with a short fade. New, removed, or renamed discrete tracks can remain pending while the program mix applies live. A changed output sample rate or unknown mixed source requires a config export and restart. X-Multiview-Apply reports live, partial, or restart."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:52
+#: src/components/broadcast/ProductionDesk.tsx:60
 msgid "Program monitor"
 msgstr ""
 
@@ -10328,7 +10339,8 @@ msgstr ""
 msgid "Program tally is not confirmed right now (switcher state missing or stale), so it is not guessed."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:360
+#: src/components/broadcast/ProductionDesk.tsx:389
+#: src/components/broadcast/ProductionDesk.tsx:389
 msgid "Program timecode"
 msgstr ""
 
@@ -10412,7 +10424,7 @@ msgstr ""
 msgid "PVW"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:367
+#: src/components/broadcast/ProductionDesk.tsx:398
 msgid "PVW bus"
 msgstr ""
 
@@ -11103,7 +11115,7 @@ msgstr ""
 msgid "Reveal {label}"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:373
+#: src/components/broadcast/ProductionDesk.tsx:405
 msgid "Reverse"
 msgstr ""
 
@@ -11200,7 +11212,7 @@ msgstr ""
 msgid "Route {row}"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:365
+#: src/components/broadcast/ProductionDesk.tsx:394
 msgid "Route / patch"
 msgstr ""
 
@@ -11673,11 +11685,11 @@ msgstr ""
 msgid "Select {name} for bulk add"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:354
+#: src/components/broadcast/ProductionDesk.tsx:377
 msgid "Select a DIP for the next AUTO"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:354
+#: src/components/broadcast/ProductionDesk.tsx:377
 msgid "Select a MIX for the next AUTO"
 msgstr ""
 
@@ -11685,15 +11697,15 @@ msgstr ""
 msgid "Select a source → select an output → review the route → send to output. A crosspoint is one source-to-output connection. A salvo is a saved group of routes."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:365
+#: src/components/broadcast/ProductionDesk.tsx:394
 msgid "Select a source to Preview"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:354
+#: src/components/broadcast/ProductionDesk.tsx:377
 msgid "Select a STINGER for the next AUTO"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:354
+#: src/components/broadcast/ProductionDesk.tsx:377
 msgid "Select a WIPE for the next AUTO"
 msgstr ""
 
@@ -11940,7 +11952,7 @@ msgstr ""
 msgid "Signal"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:69
+#: src/components/broadcast/ProductionDesk.tsx:92
 msgid "Signal unconfirmed"
 msgstr ""
 
@@ -12004,7 +12016,7 @@ msgstr ""
 msgid "soft"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:374
+#: src/components/broadcast/ProductionDesk.tsx:406
 msgid "Softness"
 msgstr ""
 
@@ -12044,7 +12056,7 @@ msgstr ""
 msgid "Source bound"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:365
+#: src/components/broadcast/ProductionDesk.tsx:394
 msgid "Source catalog unavailable"
 msgstr ""
 
@@ -12080,7 +12092,7 @@ msgstr ""
 msgid "Source list unavailable — type the source input id below."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:122
+#: src/components/broadcast/ProductionDesk.tsx:145
 msgid "Source live preview"
 msgstr ""
 
@@ -12092,17 +12104,13 @@ msgstr ""
 msgid "Source preview"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:127
-#: src/components/broadcast/ProductionDesk.tsx:129
+#: src/components/broadcast/ProductionDesk.tsx:150
+#: src/components/broadcast/ProductionDesk.tsx:152
 msgid "Source still preview"
 msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx:248
 msgid "Source to output routing matrix"
-msgstr ""
-
-#: src/components/broadcast/ProductionDesk.tsx:368
-msgid "source unknown"
 msgstr ""
 
 #: src/components/broadcast/library/MetadataInspector.tsx:406
@@ -12199,8 +12207,8 @@ msgstr ""
 msgid "Stage"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:52
-#: src/components/broadcast/ProductionDesk.tsx:70
+#: src/components/broadcast/ProductionDesk.tsx:60
+#: src/components/broadcast/ProductionDesk.tsx:93
 #: src/components/switcher/KeyerStrip.tsx:64
 #: src/components/TileStateBadge.tsx:35
 msgid "Stale"
@@ -12214,7 +12222,7 @@ msgstr ""
 msgid "Stale — last successful poll; the status poll is failing."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:129
+#: src/components/broadcast/ProductionDesk.tsx:152
 msgid "Stale frame"
 msgstr ""
 
@@ -12267,9 +12275,9 @@ msgstr ""
 msgid "started by an operator"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:70
-#: src/components/broadcast/ProductionDesk.tsx:127
-#: src/components/broadcast/ProductionDesk.tsx:128
+#: src/components/broadcast/ProductionDesk.tsx:93
+#: src/components/broadcast/ProductionDesk.tsx:150
+#: src/components/broadcast/ProductionDesk.tsx:151
 #: src/components/SourceDemandBadge.tsx:89
 #: src/pages/approved/SourcesSurface.tsx:350
 msgid "Starting"
@@ -12359,7 +12367,7 @@ msgstr ""
 msgid "Still preview (~1 fps)"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:54
+#: src/components/broadcast/ProductionDesk.tsx:62
 msgid "Still preview (~1 fps) — live video is unavailable for this preview"
 msgstr ""
 
@@ -12367,31 +12375,31 @@ msgstr ""
 msgid "Still preview (~1 fps) — live video is unavailable for this preview."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:378
+#: src/components/broadcast/ProductionDesk.tsx:410
 msgid "Stinger"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:381
+#: src/components/broadcast/ProductionDesk.tsx:413
 msgid "Stinger clip frames"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:346
+#: src/components/broadcast/ProductionDesk.tsx:369
 msgid "Stinger frame counts are 1–1000"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:379
+#: src/components/broadcast/ProductionDesk.tsx:411
 msgid "Stinger media player"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:383
+#: src/components/broadcast/ProductionDesk.tsx:415
 msgid "Stinger mix frames"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:380
+#: src/components/broadcast/ProductionDesk.tsx:412
 msgid "Stinger pre-roll frames"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:382
+#: src/components/broadcast/ProductionDesk.tsx:414
 msgid "Stinger trigger point frame"
 msgstr ""
 
@@ -12669,12 +12677,12 @@ msgid "Switched to the alternative"
 msgstr ""
 
 #: src/app/navigation.tsx:63
-#: src/components/broadcast/ProductionDesk.tsx:361
+#: src/components/broadcast/ProductionDesk.tsx:390
 #: src/pages/SwitcherPage.tsx:252
 msgid "Switcher"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:361
+#: src/components/broadcast/ProductionDesk.tsx:390
 #: src/pages/SwitcherPage.tsx:254
 msgid "Switcher operation rejected"
 msgstr ""
@@ -12806,7 +12814,7 @@ msgstr ""
 msgid "Take vamp exit on {0}"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:360
+#: src/components/broadcast/ProductionDesk.tsx:389
 msgid "Takes are disabled while locked. Unlock in the header, then confirm the named source before changing Program."
 msgstr ""
 
@@ -12846,7 +12854,7 @@ msgstr ""
 msgid "Takes locked — unlock in the header"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:368
+#: src/components/broadcast/ProductionDesk.tsx:396
 msgid "Takes locked — unlock in the header before sending video to air."
 msgstr ""
 
@@ -12866,7 +12874,7 @@ msgstr ""
 msgid "Tally"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Tally & engine status"
 msgstr ""
 
@@ -12878,15 +12886,15 @@ msgstr ""
 msgid "Tally borders"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Tally follows the engine bus IDs; source presence does not prove signal."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Tally is separate from signal and output transmission."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "Tally legend"
 msgstr ""
 
@@ -12902,7 +12910,7 @@ msgstr ""
 msgid "Tally unknown"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:360
+#: src/components/broadcast/ProductionDesk.tsx:389
 msgid "Tally vs signal: the wall border and lamp are tally (red = on program, amber = cue); the chip is signal state. A source can be live and red, or live and dark — never one merged state."
 msgstr ""
 
@@ -13265,7 +13273,7 @@ msgstr ""
 msgid "The engine is busy and did not switch the cast output in time. Try again."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:317
+#: src/components/broadcast/ProductionDesk.tsx:340
 msgid "The engine refused this plan"
 msgstr ""
 
@@ -13422,7 +13430,7 @@ msgstr ""
 msgid "The minimum monthly contact that keeps your entitlement live. This is the licensing keep-alive — not analytics — so it carries only what licensing needs."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:346
+#: src/components/broadcast/ProductionDesk.tsx:369
 msgid "The mix must end inside the clip (trigger point + mix frames ≤ clip frames)"
 msgstr ""
 
@@ -13520,7 +13528,7 @@ msgstr ""
 msgid "The production rundown is unavailable: no show-control contract exists. No video switch occurs here; the Desk PROGRAM monitor is the only truth for what viewers see."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:392
+#: src/components/broadcast/ProductionDesk.tsx:426
 msgid "The program bus changes what viewers see. Acceptance is not completion."
 msgstr ""
 
@@ -14255,10 +14263,10 @@ msgstr ""
 msgid "Transition duration: {durationSeconds} seconds"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:370
-#: src/components/broadcast/ProductionDesk.tsx:370
-#: src/components/broadcast/ProductionDesk.tsx:370
-#: src/components/broadcast/ProductionDesk.tsx:370
+#: src/components/broadcast/ProductionDesk.tsx:402
+#: src/components/broadcast/ProductionDesk.tsx:402
+#: src/components/broadcast/ProductionDesk.tsx:402
+#: src/components/broadcast/ProductionDesk.tsx:402
 msgid "Transition parameters"
 msgstr ""
 
@@ -14270,7 +14278,7 @@ msgstr ""
 msgid "Transition running"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:368
+#: src/components/broadcast/ProductionDesk.tsx:400
 msgid "Transition type"
 msgstr ""
 
@@ -14308,7 +14316,7 @@ msgstr ""
 msgid "Transports compared"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:382
+#: src/components/broadcast/ProductionDesk.tsx:414
 msgid "Trigger"
 msgstr ""
 
@@ -14379,12 +14387,12 @@ msgstr ""
 msgid "Unacknowledged"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:360
-#: src/components/broadcast/ProductionDesk.tsx:360
+#: src/components/broadcast/ProductionDesk.tsx:389
+#: src/components/broadcast/ProductionDesk.tsx:389
 msgid "unavailable"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 #: src/pages/approved/MediaSurface.tsx:30
 msgid "Unavailable"
 msgstr ""
@@ -14414,7 +14422,7 @@ msgstr ""
 msgid "Unclaimed"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:54
+#: src/components/broadcast/ProductionDesk.tsx:62
 msgid "Unconfirmed / stale"
 msgstr ""
 
@@ -14445,8 +14453,8 @@ msgstr ""
 
 #: src/components/broadcast/library/MetadataInspector.tsx:201
 #: src/components/broadcast/ProducerStatus.tsx:72
-#: src/components/broadcast/ProductionDesk.tsx:392
-#: src/components/broadcast/ProductionDesk.tsx:392
+#: src/components/broadcast/ProductionDesk.tsx:426
+#: src/components/broadcast/ProductionDesk.tsx:426
 #: src/pages/approved/RoutingSurface.tsx:44
 #: src/pages/approved/RoutingSurface.tsx:236
 #: src/pages/approved/SourcesSurface.tsx:354
@@ -14472,11 +14480,11 @@ msgstr ""
 msgid "Unknown feed"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:368
+#: src/components/broadcast/ProductionDesk.tsx:400
 msgid "unknown source"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:54
+#: src/components/broadcast/ProductionDesk.tsx:62
 msgid "Unknown source"
 msgstr ""
 
@@ -14701,7 +14709,7 @@ msgstr ""
 msgid "USK"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:390
+#: src/components/broadcast/ProductionDesk.tsx:424
 msgid "USK, DSK and AUX have no supported control contract."
 msgstr ""
 
@@ -14734,7 +14742,7 @@ msgstr ""
 msgid "version"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:356
+#: src/components/broadcast/ProductionDesk.tsx:379
 msgid "Vertical wipe"
 msgstr ""
 
@@ -14875,7 +14883,7 @@ msgid "VT transport, graphics, capture and the clip library."
 msgstr ""
 
 #: src/cast/ActiveCastCard.tsx:58
-#: src/components/broadcast/ProductionDesk.tsx:52
+#: src/components/broadcast/ProductionDesk.tsx:60
 #: src/pages/MonitoringPage.tsx:87
 #: src/preview/PreviewSurface.tsx:47
 msgid "Waiting for a frame…"
@@ -14921,15 +14929,15 @@ msgstr ""
 msgid "Waiting for the first metrics sample…"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:248
+#: src/components/broadcast/ProductionDesk.tsx:271
 msgid "Wall tiles are live video from one shared MoQ stream; a tile without a live cell shows its still."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:248
+#: src/components/broadcast/ProductionDesk.tsx:271
 msgid "Wall tiles are live video from one shared WebRTC session; a tile without a live cell shows its still."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:249
+#: src/components/broadcast/ProductionDesk.tsx:272
 msgid "Wall tiles are still previews refreshed every ~2 s — not live video."
 msgstr ""
 
@@ -15258,19 +15266,19 @@ msgstr ""
 msgid "Windy requires a minimum width of 1024px (desktop geometry)."
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:376
+#: src/components/broadcast/ProductionDesk.tsx:408
 msgid "Wipe border colour"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:375
+#: src/components/broadcast/ProductionDesk.tsx:407
 msgid "Wipe border width"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:371
+#: src/components/broadcast/ProductionDesk.tsx:403
 msgid "Wipe pattern"
 msgstr ""
 
-#: src/components/broadcast/ProductionDesk.tsx:374
+#: src/components/broadcast/ProductionDesk.tsx:406
 msgid "Wipe softness"
 msgstr ""
 

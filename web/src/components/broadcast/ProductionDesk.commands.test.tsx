@@ -84,7 +84,8 @@ describe('ProductionDesk single-authority completion', { timeout: 15000 }, () =>
     const { container } = page();
     await waitFor(() => { expect(screen.getByRole('button', { name: 'CUT' })).not.toBeDisabled(); }, { timeout: 6000 });
     const keys = [...container.querySelectorAll('.bd-takes button')];
-    expect(keys.map((key) => key.textContent)).toEqual(['MIX', 'WIPE', 'DIP', 'STING', 'AUTO', 'CUT · cam-2']);
+    // #647-r5: CUT is a single word — the take source is in its accessible description, not its label.
+    expect(keys.map((key) => key.textContent)).toEqual(['MIX', 'WIPE', 'DIP', 'STING', 'AUTO', 'CUT']);
     // ADR-0112 §4: the transition keys are a supported control contract now.
     for (const key of keys.slice(0, 3)) expect(key).not.toBeDisabled();
     // ADR-0112 §5: no configured media player, so STING says why it is off.
@@ -165,10 +166,12 @@ describe('ProductionDesk single-authority completion', { timeout: 15000 }, () =>
     expect(within(pvw).getByRole('button', { name: /CAM 4/ }).title).toContain('Source failed');
   });
 
-  it('pairs CUT with its real source and an alarm button; AUTO frames sit in a disclosure', async () => {
+  it('pairs CUT with its real source via its accessible description, and an alarm button; AUTO frames sit in a disclosure', async () => {
     const { container } = page();
     await waitFor(() => { expect(screen.getByRole('button', { name: 'CUT' })).not.toBeDisabled(); }, { timeout: 6000 });
-    expect(screen.getByRole('button', { name: 'CUT' })).toHaveTextContent('CUT · cam-2');
+    // #647-r5: CUT is a single word; the real take source is in its accessible description, not its label.
+    expect(screen.getByRole('button', { name: 'CUT' })).toHaveTextContent('CUT');
+    expect(screen.getByRole('button', { name: 'CUT' })).toHaveAccessibleDescription(/cam-2/);
     expect(container.querySelector('.bd-heading-side .bd-alarm-btn')).toHaveAttribute('href', '/alarms');
     expect(container.querySelector('.bd-more')).toContainElement(screen.getByRole('spinbutton', { name: 'Auto frames' }));
     expect(container.querySelector('.bd-takes>label')).toBeNull();
@@ -473,10 +476,14 @@ describe('ProductionDesk single-authority completion', { timeout: 15000 }, () =>
     expect(screen.queryByRole('button', { name: 'Confirm take' })).not.toBeInTheDocument();
     expect(bodies[0]).toMatchObject({ action: 'set_transition', transition: { kind: 'stinger', player: 'vt2', pre_roll: 3, clip_duration: 40, trigger_point: 12, mix_rate: 1 } });
     expect(bodies[0]).not.toHaveProperty('duration_frames');
-    // The engine applied it: STING is pressed and AUTO names the stinger's own length.
+    // The engine applied it: STING is pressed. This test never resolves op-s
+    // with a tracked outcome event, so the desk stays genuinely blocked on
+    // that unresolved operation (#647-r7 item 2: AUTO's title while blocked
+    // names the same reason the "Controls disabled" banner shows, not the
+    // frame count a disabled control cannot honour).
     engine.selection = { kind: 'stinger', player: 'vt2', pre_roll: 3, clip_duration: 40, trigger_point: 12, mix_rate: 1 };
     await waitFor(() => { expect(sting).toHaveAttribute('aria-pressed', 'true'); }, { timeout: 6000 });
-    expect(screen.getByRole('button', { name: 'AUTO' }).title).toContain('AUTO STINGER over 43 frames');
+    expect(screen.getByRole('button', { name: 'AUTO' }).title).toContain('AUTO — Operation outcome pending or unknown');
   });
 
   it('STING is refused locally when the mix would end after the clip', async () => {

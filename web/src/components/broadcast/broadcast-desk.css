@@ -49,44 +49,99 @@
 .bd-tick{display:grid;gap:4px;text-align:right;font:12px monospace;color:var(--bd-muted)}
 .bd-tick b{font-size:22px;color:var(--bd-text)}
 .bd-operation[hidden]{display:none}
-.bd-operation{min-height:30px;margin-bottom:14px;font:12px/1.5 monospace;color:var(--bd-amber)}
+/* "Controls disabled: …" is prose, not a counter: normal UI font (Fix#647-5). */
+.bd-operation{min-height:30px;margin-bottom:14px;font-size:12px;line-height:1.5;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;color:var(--bd-amber)}
+/* #647-r5: "Controls disabled: …" moved to .bd-take-reason, one status line
+   directly above the take group (never on the panel border); see below. */
+.bd-controls-disabled-action{color:#6aa6ff;white-space:nowrap}
 .bd-desk-grid{display:grid;gap:14px;grid-template-columns:minmax(0,2.3fr) minmax(0,1.4fr) minmax(340px,1.05fr);grid-template-areas:'pgm pvw sw' 'mv mv rail';align-items:start}
 .bd-pgm{grid-area:pgm}
 .bd-pvw{grid-area:pvw}
 .bd-monitor{margin:0;background:var(--bd-bg1);border:1px solid var(--bd-line2);border-radius:12px;overflow:hidden;min-width:0}
 .bd-monitor[data-tally=program]{border-color:var(--bd-red);box-shadow:0 0 0 1px var(--bd-red),0 0 24px #e5484d40}
 .bd-monitor[data-tally=preview]{border-color:var(--bd-amber)}
-.bd-picture{aspect-ratio:16/9;max-height:none;width:100%;position:relative;overflow:hidden;background:radial-gradient(120% 90% at 30% 20%,#232b36 0%,#12151c 60%,#0c0f14 100%);display:flex;align-items:center;justify-content:center;font:13px monospace;color:var(--bd-muted);text-align:center}
+/* Fix#647-5: the placeholder prose inside the monitor picture ("Waiting for a
+   frame…", "Preview unavailable — …") uses the normal UI font; monospace is
+   reserved for timecode/counters (.bd-tick, .bd-idx, .bd-meters, etc). */
+.bd-picture{aspect-ratio:16/9;max-height:none;width:100%;position:relative;overflow:hidden;background:radial-gradient(120% 90% at 30% 20%,#232b36 0%,#12151c 60%,#0c0f14 100%);display:flex;align-items:center;justify-content:center;font-size:13px;font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;color:var(--bd-muted);text-align:center}
 .bd-picture>div{width:100%}
 .bd-picture img,.bd-picture video,.bd-video{width:100%;height:100%;object-fit:contain}
-.bd-monitor figcaption{display:flex;gap:10px;flex-wrap:wrap;padding:10px 12px;border-top:1px solid var(--bd-line);background:var(--bd-bg2);font-size:13px}
+/* Fix#647-6: PROGRAM and PREVIEW get identical fixed-height footer slots —
+   the figcaption (label + Cast button) and the meter row below it — so the
+   two panes align regardless of which one has live meter data. */
+.bd-monitor figcaption{display:flex;gap:10px;flex-wrap:wrap;padding:10px 12px;border-top:1px solid var(--bd-line);background:var(--bd-bg2);font-size:13px;min-height:52px;box-sizing:border-box}
 .bd-monitor figcaption small{width:100%;font-size:12px;color:var(--bd-muted)}
 .bd-pgm figcaption b,.bd-red{color:var(--bd-red)}
 .bd-pvw figcaption b,.bd-amber{color:var(--bd-amber)}
-.bd-meter-note{padding:8px 12px;border-top:1px solid var(--bd-line);font-size:12px;color:var(--bd-muted)}
+.bd-meter-note{padding:8px 12px;border-top:1px solid var(--bd-line);font-size:12px;color:var(--bd-muted);min-height:36px;box-sizing:border-box}
+.bd-meters{min-height:36px;box-sizing:border-box}
 .bd-switcher,.bd-wall,.bd-rail section{padding:12px;background:var(--bd-bg1);border:1px solid var(--bd-line);border-radius:12px;min-width:0}
 .bd-switcher{grid-area:sw;display:flex;flex-direction:column}
 .production-desk h2{font-size:13px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--bd-muted);margin:0 0 10px}
-.bd-buses{display:grid;gap:8px}
+/* #647-r5 decided layout: one left-aligned take-area strip inside the take
+   panel — the PVW/PGM bus column (~320px), then the transition keys with
+   their duration/parameters below, then AUTO/CUT fixed on the right. */
+.bd-take-reason{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin:0 0 8px;font-size:12px;line-height:1.4}
+.bd-take-reason[hidden]{display:none}
+.bd-take-reason-switcher{display:inline-flex;align-items:center;gap:8px;color:var(--bd-amber)}
+.bd-take-reason-switcher>svg{flex:none}
+.bd-take-reason-lock{color:var(--bd-muted)}
+.bd-take-strip{display:flex;gap:16px;align-items:flex-start}
+/* The bus column is flexible — its key grid must stay usable at any source
+   count — while the transition/execute column keeps a fixed width so AUTO
+   and CUT never move as the source count changes (#647-r5 acceptance). */
+.bd-buses{display:grid;gap:8px;flex:1;min-width:0}
 .bd-bus{display:flex;gap:10px;align-items:flex-start}
 .bd-bus>b{width:44px;flex:none;padding:6px 0;margin-top:12px;text-align:center;font-size:12px;border-radius:4px}
 .bd-bus-preview>b{background:var(--bd-amber);color:#14100a}
 .bd-bus-program>b{background:var(--bd-red);color:#1c0509}
 .bd-bus>div{display:flex;gap:6px;flex-wrap:wrap;min-width:0;flex:1}
-.bd-bus button{min-width:68px;padding:4px 10px;border:1px solid var(--bd-line2);border-radius:4px;background:var(--bd-bg3);color:var(--bd-text);font-size:12px;font-weight:700;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bd-bus button{min-width:68px;min-height:44px;padding:4px 10px;border:1px solid var(--bd-line2);border-radius:4px;background:var(--bd-bg3);color:var(--bd-text);font-size:12px;font-weight:700;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bd-bus-preview button[aria-pressed=true]{background:var(--bd-amber);color:#14100a}
 .bd-bus-program button[aria-pressed=true]{background:var(--bd-red);color:#1c0509}
 .bd-bus span{font-size:12px;color:var(--bd-muted);padding:14px 0}
-.bd-takes{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
+.bd-take-col{flex:0 0 360px;min-width:0;display:flex;flex-direction:column;gap:8px}
+.bd-takes{display:flex;gap:16px;align-items:flex-start}
 .bd-takes label{display:flex;gap:8px;align-items:center;width:100%;font-size:12px;color:var(--bd-muted)}
 .bd-takes input{width:80px;background:var(--bd-bg2);color:var(--bd-text);border:1px solid var(--bd-line2);border-radius:4px;min-height:48px;padding:6px}
-.bd-takes>button{flex:1;min-width:48px;min-height:64px;border-radius:8px;font-size:16px;font-weight:900;letter-spacing:.1em}
+/* The execute pair sits at a fixed position on the right of the strip: its own
+   column, never reflowing with the transition keys above it. */
+.bd-execute{flex:0 0 220px;display:flex;flex-direction:column;gap:8px;align-self:stretch}
+.bd-execute>button,.bd-execute .bd-cutrow{flex:1}
+.bd-execute>button{min-width:48px;min-height:64px;border-radius:8px;font-size:16px;font-weight:900;letter-spacing:.1em;width:100%}
 .bd-auto{background:var(--bd-bg3);color:var(--bd-text);border:1px solid var(--bd-line2)}
-.bd-cutrow{flex:0 0 100%;display:flex;gap:10px}
-.bd-takes .bd-cutrow>.bd-cut{flex:1;width:auto;background:var(--bd-red);color:#1c0509;border:1px solid var(--bd-red)}
-.bd-cut-src{font-weight:700;letter-spacing:.04em;margin-left:.3em}
-.bd-alarm-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:64px;min-height:64px;border:1px solid var(--bd-amber);border-radius:8px;background:var(--bd-bg2);color:var(--bd-amber);font-size:18px;font-weight:800}
+.bd-cutrow{display:flex}
+.bd-cutrow>.bd-cut{flex:1;width:auto;min-height:64px;border-radius:8px;font-size:16px;font-weight:900;letter-spacing:.1em;background:var(--bd-red);color:#1c0509;border:1px solid var(--bd-red)}
+/* #647-r7 item 2: AUTO/CUT while the desk itself is blocked (the same
+   `reason` that drives the "Controls disabled" banner, carried in
+   data-desk-blocked). Desaturated + reduced opacity — distinct from either
+   key's normal lit look — with no hover/active affordance (neither key has
+   a hover/active rule) and the inherited not-allowed cursor. A key disabled
+   for a local reason only (e.g. CUT with identical PVW/PGM, AUTO with bad
+   frame count) keeps its current look: data-desk-blocked is false there.
+   #647-r8: `border-style:solid` overrides the generic disabled-button dashed
+   rule above — a blocked AUTO/CUT must keep the enabled key's solid button
+   chrome (border + background shape), only dimmed, never read as bare text. */
+.broadcast-shell .bd-takes button.bd-auto[data-desk-blocked=true]:disabled{background:var(--bd-bg2);color:#5b6472;border-style:solid;border-color:var(--bd-line);opacity:.55}
+.broadcast-shell .bd-takes button.bd-cut[data-desk-blocked=true]:disabled{background:var(--bd-bg2);color:#6b4448;border-style:solid;border-color:var(--bd-line);opacity:.55}
+.bd-alarm-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:64px;min-height:64px;border:1px solid var(--bd-line2);border-radius:8px;background:var(--bd-bg2);color:var(--bd-muted);font-size:18px;font-weight:800}
 .bd-alarm-btn b{font:800 14px monospace}
+/* Amber only when at least one active system alarm is reported; a true zero is neutral, never a false warning. */
+.bd-alarm-btn[data-alarm-count=active]{border-color:var(--bd-amber);color:var(--bd-amber)}
+/* Fix#647-r3b: a true zero is a neutral label, never the warning triangle —
+   that mark is reserved for an actual count of one or more. */
+.bd-alarm-zero{font:700 12px 'Helvetica Neue',Helvetica,Arial,sans-serif;white-space:nowrap}
+/* #647-r7 item 3: a true zero is a quiet inline chip — no border, no filled
+   box, no fixed square footprint — distinct from the boxed look an actual
+   alarm count (one or more) keeps via the unmodified .bd-alarm-btn rule
+   above. The link keeps its accessible 48px tap target (padding, not a
+   visible box) so it stays as easy to reach as the boxed state. */
+.bd-alarm-btn[data-alarm-count=none]{min-width:0;min-height:48px;padding:0 10px;border:0;background:none;font-size:12px;font-weight:700}
+/* Fix#647-r3a: the no-switcher sentence overlays the (still-mounted) program
+   fallback picture without participating in .bd-picture's flex layout, so the
+   PreviewSurface fallback badge/still keeps filling the box exactly as the
+   layout guard (e2e/desk-fallback-layout.spec.ts) requires. */
+.bd-no-switcher-picture{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:center;padding:8px;margin:0;background:#0c0f14;pointer-events:none}
 .bd-btn{justify-content:center;border:1px solid var(--bd-line2);border-radius:8px;background:var(--bd-bg2);font-weight:700}
 .bd-link48{display:inline-flex;align-items:center;min-height:48px}
 .bd-more{border:1px dashed var(--bd-line2);border-radius:4px;margin-top:12px;padding:0 10px;font-size:12px;color:var(--bd-muted)}
@@ -107,6 +162,19 @@
 .bd-wall-tile span{color:var(--bd-muted)}
 .bd-wall p,.bd-rail p,.bd-rail small{font-size:12px}
 .bd-wall p{color:var(--bd-muted);margin:10px 2px 0}
+/* Fix#647-4 / Fix#647-r3d: the no-sources empty state is centred on BOTH axes
+   of the wall card (not pinned top-left) — a taller slot than one tile row so
+   centring is visible against the whole card, not just a corner of it. Its
+   prose keeps a readable measure, carries the one merged no-sources
+   statement, and its secondary "Add source" reference link never wraps
+   mid-phrase (the header's own "Add source" button stays the primary action). */
+.bd-wall-empty{grid-column:1/-1;grid-row:1/-1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;text-align:center;max-width:520px;margin:0 auto;min-height:220px}
+/* #647-r5: a zero-source wall is one row — its single empty-state message and
+   one Add source action, not a grid sized for tiles that do not exist. */
+.bd-wall[data-wall-empty=true] .bd-wall-grid{grid-template-rows:minmax(0,1fr)}
+.production-desk .bd-wall[data-wall-empty=true] .bd-wall-grid{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
+.bd-wall-empty a,.bd-wall-empty-link{white-space:nowrap}
+.bd-wall-empty-link{color:var(--bd-muted);font-size:12px;text-decoration:underline}
 .bd-wall a,.bd-rail a{color:#6aa6ff}
 .bd-rail{grid-area:rail;display:grid;gap:14px}
 .bd-rail a{display:flex;align-items:center;min-height:48px}
@@ -134,9 +202,10 @@
 .bd-bus button{min-width:68px;max-width:150px}
 .bd-desk-grid{grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);grid-template-areas:'pgm pvw' 'sw sw' 'mv mv' 'rail rail'}
 
-.bd-takes{order:-1;margin:0 0 8px}
+.bd-take-strip{order:-1;margin:0 0 8px;flex-direction:column}
 .bd-switcher h2{order:-2}
 .bd-takes label{width:auto}
+.bd-buses{flex:none;width:100%}
 .bd-rail{grid-template-columns:1fr 1fr}
 .bd-tabs a{padding:0 10px}
 .bd-tabs a span{display:none}
@@ -166,6 +235,11 @@
 .bd-meter-note{font-size:12px;padding:6px 8px}
 .bd-switcher{padding:10px}
 .bd-takes label{width:100%}
+/* Narrow phones: the transition keys and the execute pair stack instead of
+   forcing a fixed-width AUTO/CUT column into a too-narrow strip. */
+.bd-takes{flex-wrap:wrap}
+.bd-transitions{flex:1 1 100%;min-width:0}
+.bd-execute{flex:1 1 100%}
 .bd-wall-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 .bd-rail{grid-template-columns:1fr}
 /* the 'meters unavailable' statement is the only truthful meter UI without telemetry: never hide it on phones */
@@ -177,7 +251,14 @@
 
 .bd-transitions button{min-width:48px;min-height:48px;padding:4px 6px;border:1px solid var(--bd-line2);border-radius:4px;background:var(--bd-bg3);color:var(--bd-text);font-size:12px;font-weight:700}
 
-.bd-transitions button[aria-pressed=true]{border-color:#6aa6ff;color:#6aa6ff}
+/* #647-r7 item 1: the selected transition key (MIX/WIPE/DIP/STING) is a
+   solid filled key at rest — never the dashed ring the generic
+   `button:disabled` rule paints, which read as an accidental focus outline
+   left on screen. `:disabled` on the selector matches that rule's own
+   specificity so the solid border/fill wins whether or not the desk is
+   blocked; the visible focus ring stays exclusive to :focus-visible (the
+   shared rule above, untouched). */
+.bd-transitions button[aria-pressed=true],.bd-transitions button[aria-pressed=true]:disabled{border-style:solid;border-color:#6aa6ff;background:#1a2c45;color:#bcd6ff}
 .bd-more .bd-transition-menu{position:relative;margin:0;border:0;padding:0;font-size:12px;color:inherit}
 .bd-transition-menu>summary{min-height:48px;display:flex;align-items:center;padding:0 10px;cursor:pointer;list-style:none;color:var(--bd-text);font-weight:700}
 .bd-transition-menu>summary::-webkit-details-marker{display:none}
@@ -287,9 +368,24 @@
 .bd-desk-clock .bd-cell{display:grid;gap:2px;text-align:left}
 .bd-desk-clock .bd-lbl{font:800 11px monospace;letter-spacing:.08em;color:var(--bd-muted)}
 .bd-cell-na{border:1px dashed var(--bd-line2);border-radius:4px;padding:2px 8px;cursor:help}
+/* #647-r7 item 4: timecode, elapsed and engine tick collapsed to one chip —
+   no `title` tooltip (there is no single reason to summarise), so the
+   generic help cursor the other PGM-TC/SHOW-ELAPSED cells carry does not
+   apply here; the link (when the banner names the switcher itself) sits
+   inline with the sentence instead of stacking under it. */
+.bd-desk-clock-collapsed .bd-cell-na{cursor:default;display:inline-flex;align-items:center;gap:8px;font-size:12px;color:var(--bd-muted)}
 .bd-clock-na{font:600 13px monospace;color:#b4bdc9}
 .bd-desk-clock .bd-tick{text-align:left}
-.bd-desk-clock .bd-tick b{font-size:20px}
+/* Fix#647-r3b: a fixed-width numeric slot for the tick value — its digit
+   count grows over a long session, and the slot keeps the strip's layout
+   stable (and the value legible) instead of letting it reflow/clip. */
+.bd-desk-clock .bd-tick b{font-size:20px;min-width:2.5em;display:inline-block;text-align:right}
+/* Fix#647-3: the ENGINE TICK value gets a right gutter matching the header's
+   own right padding (20px at the default main-content padding), so it never
+   sits flush against the viewport edge. The strip already wraps (flex-wrap on
+   .bd-desk-clock, inherited everywhere below) if a narrower viewport still
+   cannot fit it on one line. */
+.bd-desk-clock{padding-right:20px}
 @media(max-width:767px){.bd-desk-clock{padding:6px 10px;gap:8px}.bd-heading-side{flex-wrap:wrap;gap:8px}.bd-cell-na{padding:2px 6px}}
 
 @media(max-width:1279px){.bd-pgm .bd-picture,.bd-pvw .bd-picture{max-height:128px}}
@@ -437,7 +533,11 @@
 .production-desk .bd-more{margin:0;padding:0;border:0;display:flex;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0}
 .production-desk .bd-more label{padding:0;gap:6px;display:flex;align-items:center;flex:none}
 .production-desk .bd-more .bd-transition-menu{flex:1;min-width:0}
-.production-desk .bd-more .bd-transition-menu>summary{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 6px}
+/* #647-r6: the disclosure must never clip its label ("Transition parar…" —
+   defect #1). Instead of an ellipsis that cuts the text, the label wraps onto
+   a second line within the summary's own width; the disclosure's min-height
+   grows from 48px to fit two lines rather than truncating. */
+.production-desk .bd-more .bd-transition-menu>summary{min-width:0;height:auto;min-height:48px;white-space:normal;overflow:visible;text-overflow:clip;padding:4px 6px;line-height:1.25}
 .bd-monitor-actions{float:right;min-width:44px;min-height:44px}
 @media(min-width:1280px) and (min-height:600px){
  .production-desk .bd-desk-status{grid-area:status}
@@ -447,13 +547,25 @@
  .production-desk .bd-heading h1{font-size:20px;margin:0}
  .production-desk .bd-help-btn{min-height:44px}
  .production-desk .bd-help-panel{position:absolute;top:112px;left:16px;z-index:20;box-shadow:0 8px 32px #0008}
- .production-desk .bd-desk-clock{padding:0;border:0;gap:12px;background:none}
+ /* Fix#647-r3b: the dense/fullscreen desk layout sets main's own right margin
+    to 16px (see the :has(.production-desk) rule above); the clock strip must
+    keep that same right gutter instead of zeroing it, or the tick value sits
+    flush against the viewport edge and clips. */
+ .production-desk .bd-desk-clock{padding:0 16px 0 0;border:0;gap:12px;background:none}
  .production-desk .bd-desk-clock .bd-cell{display:flex;align-items:center;gap:6px;border:0;padding:0}
- .production-desk .bd-desk-clock .bd-tick b{font-size:14px}
+ .production-desk .bd-desk-clock .bd-tick b{font-size:14px;min-width:2.5em;text-align:right;display:inline-block}
  .production-desk .bd-clock-na{font-size:11px}
  .production-desk .bd-operation{margin:0;min-height:0;flex:none;font-size:11px}
  .production-desk .bd-operation p{margin:0}
  .production-desk .bd-desk-grid{flex:1;min-height:0;display:grid;gap:6px;grid-template-columns:1fr 1fr;grid-template-rows:minmax(0,.8fr) minmax(0,1.2fr) auto 44px;grid-template-areas:'pgm pvw' 'mv mv' 'sw sw' 'status status';align-items:stretch}
+ /* #647-r6: zero sources means the wall shows only its one empty-state
+    message — no tile grid to fill — so its row sizes to that content instead
+    of claiming its usual large fraction of the fixed-height desk grid; the
+    freed height goes to the viewer row above it and the take panel below it.
+    The grid-template-areas/columns are unchanged, and with sources present
+    (data-wall-empty absent) the base rule above still applies unmodified, so
+    the wall keeps its full tile-grid fraction. */
+ .production-desk:has(.bd-wall[data-wall-empty=true]) .bd-desk-grid{grid-template-rows:minmax(0,1.1fr) auto minmax(0,.9fr) 44px}
  .production-desk .bd-monitor{align-self:stretch;display:flex;flex-direction:column;min-height:0;border-radius:7px}
  .production-desk .bd-monitor .bd-picture{flex:1;aspect-ratio:auto;min-height:0;height:0;max-height:230px}
  .production-desk .bd-monitor figcaption{flex:none;padding:4px 8px;font-size:12px;min-height:52px}
@@ -467,22 +579,52 @@
  .production-desk .bd-wall{align-self:stretch;display:flex;flex-direction:column;gap:4px;padding:0 6px 4px;min-height:0;border-radius:7px}
  .production-desk .bd-wall-grid{flex:1;min-height:0;grid-template-columns:repeat(var(--desk-columns),minmax(0,1fr));grid-template-rows:repeat(var(--desk-rows),minmax(0,1fr));gap:6px}
  .production-desk .bd-wall-tile{aspect-ratio:auto;min-height:44px}
+ /* #647-r6: zero sources — the wall has only its one empty-state message, so
+    it takes its content height (the mv grid row above shrinks to fit via the
+    .bd-desk-grid override) instead of stretching a mostly-empty card; the
+    freed height is given back to the desk grid's other rows. With sources
+    present (data-wall-empty absent) the base rules above still apply, so the
+    full tile grid still fills the mv row exactly as before. */
+ .production-desk .bd-wall[data-wall-empty=true]{flex:none;align-self:auto}
+ .production-desk .bd-wall[data-wall-empty=true] .bd-wall-grid{flex:none}
+ .production-desk .bd-wall[data-wall-empty=true] .bd-wall-empty{min-height:0}
  .production-desk .bd-wall p{margin:0;font-size:11px;line-height:14px}
- .production-desk .bd-switcher{align-self:stretch;padding:6px;display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:6px 12px;border-radius:7px}
+ /* #647-r7 item 5: the dense-desk reset above (".bd-wall p", one class + one
+    type = higher specificity than ".bd-wall-empty" alone) zeroes every wall
+    <p>'s margin, including the empty-wall message — collapsing its
+    horizontal auto-centring (.bd-wall-empty's own margin:0 auto) to
+    flush-left at this breakpoint. Match that selector's own specificity
+    (class + type) to restore centring for that one message only, without
+    touching the reset for ordinary wall prose (.bd-wall-still-note). */
+ .production-desk .bd-wall p.bd-wall-empty{margin:0 auto}
+ /* #647-r6: the reason line is a normal in-flow row inside the take panel,
+    directly above the bus/key row, with the panel's own padding on every
+    side — never an absolute overlay sitting on (or outside) a card border
+    (#647-5 defect). Freed height for the wall/take split when the wall is
+    empty comes from the .bd-desk-grid row-fraction override above instead. */
+ .production-desk .bd-switcher{align-self:stretch;padding:6px;display:flex;flex-direction:column;border-radius:7px;min-height:0}
  .production-desk .bd-switcher h2{display:none}
- .production-desk .bd-buses{grid-row:1/3;gap:4px}
+ .production-desk .bd-take-reason{position:static;margin:0 0 6px;flex:none}
+ .production-desk .bd-take-strip{flex:1;min-height:0;gap:10px}
+ /* The bus column flexes to keep its key grid usable at any source count; the
+    transition/execute column (.bd-take-col) keeps a fixed width instead, so
+    AUTO/CUT's position never depends on the source count (#647-r5 accept). */
+ .production-desk .bd-buses{flex:1;gap:4px;min-height:0;min-width:0}
+ .production-desk .bd-take-col{flex:0 0 260px}
  .production-desk .bd-bus{gap:6px;align-items:center}
  .production-desk .bd-bus>b{margin:0;width:36px;font-size:11px}
  .production-desk .bd-bus>div{grid-template-columns:repeat(min(var(--desk-inputs),12),minmax(0,1fr));grid-auto-rows:44px;gap:3px}
  .production-desk .bd-bus button{min-height:44px;padding:2px;gap:0}
  .production-desk .bd-bus button .bd-idx{font-size:10px}
- .production-desk .bd-takes{margin:0;display:grid;grid-template-columns:auto 72px minmax(90px,1fr);gap:6px;align-self:start}
- .production-desk .bd-takes>button,.production-desk .bd-cut{min-height:48px;font-size:16px;font-weight:900;border-radius:6px}
- .production-desk .bd-transitions{display:grid;grid-template-columns:repeat(4,1fr);gap:2px}
- .production-desk .bd-transitions button{min-width:36px;padding:2px;font-size:10px}
+ /* The execute pair (AUTO/CUT) keeps a fixed-width column on the right of the
+    take strip: its position never depends on the source count or the
+    transition column content (#647-r5 acceptance: AUTO/CUT do not move). */
+ .production-desk .bd-execute{flex:0 0 110px}
+ .production-desk .bd-execute>button,.production-desk .bd-cut{min-height:44px;font-size:14px;font-weight:900;border-radius:6px}
+ .production-desk .bd-transitions{display:grid;grid-template-columns:repeat(4,1fr);gap:2px;flex:1;min-width:0}
+ .production-desk .bd-transitions button{min-width:36px;min-height:44px;padding:2px;font-size:10px}
  .production-desk .bd-cutrow{min-width:0}
- .production-desk .bd-cut-src{display:none}
- .production-desk .bd-more{grid-column:2;font-size:11px}
+ .production-desk .bd-more{font-size:11px}
  .production-desk .bd-more input{min-height:44px;width:72px}
  .production-desk .bd-desk-status>summary{justify-content:flex-end}
  .production-desk .bd-picture [data-testid=fallback-badge] button{min-height:44px;min-width:44px;height:auto}
@@ -493,29 +635,45 @@
  .production-desk{position:relative}
  .production-desk .bd-help-panel{top:48px;left:0}
  .production-desk[data-dense=true] .bd-desk-grid{grid-template-rows:minmax(120px,.65fr) minmax(0,1.35fr) auto 44px}
- .production-desk .bd-cut-src{display:block;font-size:10px;letter-spacing:0;margin:0;line-height:12px}
  .production-desk .bd-cut{overflow-wrap:anywhere;padding:2px}
 }
 @media(min-width:1280px) and (min-height:600px){
- .production-desk[data-dense=true] .bd-switcher{grid-template-columns:minmax(0,1fr) 180px}
- .production-desk[data-dense=true] .bd-buses{grid-column:1/-1;grid-row:1}
+ /* Dense (>12 sources): the bus key grid becomes one row of --desk-inputs
+    columns (never wraps, so the switcher card's height — and the wall's
+    share of the fixed row budget below it — never grows with the source
+    count). The take-col (transitions + execute, including AUTO/CUT's fixed
+    width and position) is UNCHANGED here: at 16 sources — the densest case
+    in the #647-r5 0/8/16 acceptance matrix — the flexible bus column already
+    has enough room for 16 44px keys without shrinking it. Only a much
+    higher source count (e.g. 24, outside that matrix) needs the narrower
+    take-col below. */
  .production-desk[data-dense=true] .bd-bus>div{grid-template-columns:repeat(var(--desk-inputs),minmax(0,1fr))}
  .production-desk[data-dense=true] .bd-bus button .bd-key-name{font-size:9px;line-height:10px}
- .production-desk[data-dense=true] .bd-takes{grid-row:2;grid-column:1;grid-template-columns:auto 120px 180px;justify-content:end}
- .production-desk[data-dense=true] .bd-more{grid-row:2;grid-column:2}
- /* The dense column is narrow: the toggle becomes a fixed 44x44 icon key (never below target) and the text label is dropped — the accessible name still comes from aria-label/title on the summary. */
- .production-desk[data-dense=true] .bd-more .bd-transition-menu{flex:none}
- .production-desk[data-dense=true] .bd-more .bd-transition-menu>summary{min-width:44px;min-height:44px;width:44px;height:44px;padding:0;justify-content:center;overflow:visible}
- .production-desk[data-dense=true] .bd-more .bd-transition-menu>summary::before{content:none;margin:0}
- .production-desk[data-dense=true] .bd-transition-menu-icon{display:inline-flex}
- .production-desk[data-dense=true] .bd-transition-menu-label{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
  .production-desk[data-dense=true] .bd-wall-tile{grid-template-rows:minmax(0,1fr) 28px}
+ /* Ultra-dense (>16 sources, outside the #647-r5 acceptance matrix): the key
+    grid needs more width than the default take-col leaves, so it shrinks to
+    its narrowest 2-column layout; the execute pair keeps its own fixed
+    width and position within that narrower column. */
+ .production-desk[data-ultra-dense=true] .bd-take-strip{gap:6px}
+ .production-desk[data-ultra-dense=true] .bd-take-col{flex:0 0 132px}
+ .production-desk[data-ultra-dense=true] .bd-takes{gap:2px}
+ .production-desk[data-ultra-dense=true] .bd-transitions{grid-template-columns:repeat(2,1fr);gap:2px;flex:0 0 66px}
+ .production-desk[data-ultra-dense=true] .bd-execute{flex:0 0 64px}
+ /* The narrower ultra-dense take-col has no room for the "AUTO frames"
+    caption text: drop it visually (the input keeps its aria-label) and
+    collapse the transition-parameters toggle to its fixed 44x44 icon form. */
+ .production-desk[data-ultra-dense=true] .bd-more label{font-size:0;gap:0}
+ .production-desk[data-ultra-dense=true] .bd-more input{font-size:11px;width:44px}
+ .production-desk[data-ultra-dense=true] .bd-more .bd-transition-menu{flex:none}
+ .production-desk[data-ultra-dense=true] .bd-more .bd-transition-menu>summary{min-width:44px;min-height:44px;width:44px;height:44px;padding:0;justify-content:center;overflow:visible}
+ .production-desk[data-ultra-dense=true] .bd-more .bd-transition-menu>summary::before{content:none;margin:0}
+ .production-desk[data-ultra-dense=true] .bd-transition-menu-icon{display:inline-flex}
+ .production-desk[data-ultra-dense=true] .bd-transition-menu-label{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
  .production-desk[data-dense=true] .bd-wall-tile .bd-source-picture{height:calc(100% - 28px)}
  .production-desk[data-dense=true] .bd-wall-tile>span:last-child{bottom:30px}
 }
 @media(min-width:1280px) and (min-height:600px){
  .production-desk[data-dense=true] .bd-switcher{gap:4px}
- .production-desk[data-dense=true] .bd-takes{grid-template-columns:auto 100px 160px}
  .production-desk[data-dense=true] .bd-bus button .bd-key-name{font-size:10px;line-height:11px}
 }
 @media(min-width:1280px) and (min-height:600px) and (max-height:700px){
@@ -548,23 +706,18 @@
  .production-desk .bd-more .bd-transition-menu>summary{white-space:normal;min-height:44px}
 }
 
-/* The lock explanation is its own row, never a fourth transition-grid cell. */
-.production-desk .bd-lock-reason{grid-column:1/-1;flex-basis:100%;font-size:12px;line-height:16px;margin:0;color:var(--bd-muted)}
+/* The disabled reason is one status line above the take group (#647-r5); it
+   never sits on the take panel's border, so it needs no absolute overlay. */
 @media(min-width:1280px) and (min-height:600px){
- .production-desk .bd-takes{position:relative}
- .production-desk .bd-lock-reason{transform:translateY(-16px)}
- .production-desk .bd-lock-reason{position:absolute;top:0;left:0;right:0}
+ .production-desk .bd-take-reason{font-size:11px}
 }
 
 @media(min-width:1280px) and (min-height:600px){
  .production-desk .bd-wall-tile>span:last-child{top:3px;bottom:auto;right:3px;max-width:calc(100% - 6px);font-size:9px;line-height:11px}
  .production-desk .bd-wall-tile>small{top:17px;left:3px;max-width:calc(100% - 6px);font-size:9px;line-height:11px}
- .production-desk .bd-lock-reason{font-size:11px;line-height:14px}
 }
 
 @media(min-width:1280px) and (min-height:600px){
  .production-desk[data-dense=true] .bd-wall-tile>small,
  .production-desk[data-dense=true] .bd-wall-tile>span:last-child{height:auto;min-height:14px;line-height:12px;padding:1px 3px;white-space:nowrap}
 }
-.bd-cast-launcher{min-height:36px;padding-inline:10px}
-@media (max-width:640px){.bd-cast-launcher span:not([aria-hidden]){display:none}}
