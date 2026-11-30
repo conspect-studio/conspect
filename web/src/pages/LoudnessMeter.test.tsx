@@ -32,7 +32,14 @@ describe('LoudnessMeterView', () => {
         heldPeakDbtp={undefined}
       />,
     );
-    expect(screen.getByText(/waiting for loudness/i)).toBeInTheDocument();
+    // Outcome C: the empty pane collapses into the shared compact status line
+    // that also covers master gain/mute unavailability — not a dedicated
+    // "waiting for loudness telemetry" pane.
+    expect(
+      screen.getByText(
+        'Master gain and mute unavailable. Program metering and loudness appear here once audio telemetry arrives.',
+      ),
+    ).toBeInTheDocument();
   });
 
   it('renders the measured M/S/I/LRA/dBTP values and the compliance target', () => {
