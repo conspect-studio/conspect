@@ -15,11 +15,13 @@ const SDK_URL = 'https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCast
 let sdkPromise: Promise<CastContext> | null = null;
 /** The receiver app id last passed to `setOptions` (CAF wants it set once per change). */
 let configuredAppId: string | null = null;
+let configuredAndroid = false;
 
 /** Reset the cached loader promise — test-only hook. */
 export function resetCastSdkLoaderForTests(): void {
   sdkPromise = null;
   configuredAppId = null;
+  configuredAndroid = false;
 }
 
 function loadContext(): Promise<CastContext> {
@@ -70,19 +72,21 @@ function loadContext(): Promise<CastContext> {
  * Receiver). Rejects if the SDK reports itself unavailable or the script
  * fails to load.
  */
-export async function loadCastSdk(receiverAppId: string | null): Promise<CastContext> {
+export async function loadCastSdk(receiverAppId: string | null, androidReceiverCompatible = false): Promise<CastContext> {
   const context = await loadContext();
   const chromeCast = window.chrome?.cast;
   if (chromeCast === undefined) {
     throw new Error('Cast SDK loaded without chrome.cast.');
   }
   const appId = receiverAppId ?? chromeCast.media.DEFAULT_MEDIA_RECEIVER_APP_ID;
-  if (configuredAppId !== appId) {
+  if (configuredAppId !== appId || configuredAndroid !== androidReceiverCompatible) {
     context.setOptions({
       receiverApplicationId: appId,
       autoJoinPolicy: chromeCast.AutoJoinPolicy.ORIGIN_SCOPED,
+      ...(androidReceiverCompatible ? { androidReceiverCompatible: true } : {}),
     });
     configuredAppId = appId;
+    configuredAndroid = androidReceiverCompatible;
   }
   return context;
 }

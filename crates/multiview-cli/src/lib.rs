@@ -392,6 +392,11 @@ pub mod webrtc_ingest;
 #[cfg(feature = "webrtc-native")]
 pub mod webrtc_endpoint;
 
+/// The cast `SRT` rung's engine half (ADR-0114 slice 6): the dedicated
+/// listener, one-time selectors and bounded per-attachment queues.
+#[cfg(all(feature = "srt-libsrt", feature = "ffmpeg"))]
+pub mod cast_srt;
+
 /// The cast `WebRTC` rung's engine half (ADR-0114 slice 5).
 #[cfg(all(feature = "webrtc-native", feature = "ffmpeg"))]
 pub mod cast_webrtc;

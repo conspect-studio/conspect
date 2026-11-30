@@ -4393,3 +4393,232 @@ mod webrtc_rung {
         assert!(fake.offers.lock().unwrap().is_empty());
     }
 }
+
+// ---------------------------------------------------------------- ADR-0114 slice 6: the SRT rung
+
+mod srt_rung {
+    use super::*;
+    use multiview_control::cast_srt::{CastSrt, Registrar, SrtOffer};
+    use multiview_control::cast_streams::identity::{
+        engine_minted, identity, CastAttachment, Component,
+    };
+
+    type Issued = (String, String, Arc<CastAttachment>, Registrar);
+
+    #[derive(Default)]
+    struct Fake {
+        issued: Mutex<Vec<Issued>>,
+        refuse: std::sync::atomic::AtomicBool,
+        host: Mutex<Option<String>>,
+    }
+    impl CastSrt for Fake {
+        fn available(&self, _: &str) -> bool {
+            true
+        }
+        fn issue(
+            &self,
+            config_id: &str,
+            token: &str,
+            attachment: Arc<CastAttachment>,
+            register: Registrar,
+        ) -> Option<SrtOffer> {
+            if self.refuse.load(Ordering::SeqCst) {
+                return None;
+            }
+            self.issued.lock().unwrap().push((
+                config_id.to_owned(),
+                token.to_owned(),
+                attachment,
+                register,
+            ));
+            Some(SrtOffer {
+                host: self.host.lock().unwrap().clone(),
+                port: 9010,
+                latency_ms: 250,
+                sid: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                expires_in_ms: 30_000,
+            })
+        }
+    }
+
+    fn srt_rig() -> (Rig, Arc<Fake>) {
+        let fake = Arc::new(Fake::default());
+        let rung: multiview_control::cast_srt::SharedCastSrt = fake.clone();
+        let rig = rig_with(move |state| {
+            state
+                .with_cast_srt(rung)
+                .with_cast_ladder(vec!["srt".into(), "hls".into()])
+        });
+        (rig, fake)
+    }
+
+    async fn scoped(rig: &Rig) -> (String, String) {
+        let (status, doc) = create(
+            rig,
+            SCOPED,
+            serde_json::json!({"output": "output-0", "feed": {"source": "a"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{doc}");
+        (doc["id"].as_str().unwrap().to_owned(), token_of(&doc))
+    }
+
+    fn android() -> serde_json::Value {
+        let mut body = probe_body();
+        body["receiver"] =
+            serde_json::json!({"kind": "android-tv", "build": "t", "ua": "Conspect-AndroidTV/1"});
+        body["caps"] = serde_json::json!({"srt": "1.5.7", "frames": null});
+        body
+    }
+
+    async fn ladder_host(
+        rig: &Rig,
+        token: &str,
+        body: &serde_json::Value,
+        host: &str,
+    ) -> serde_json::Value {
+        let req = public("POST", &format!("/cast/{token}/ladder"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::HOST, host)
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        let r = send(&rig.router, req).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        serde_json::from_slice(&body_bytes(r).await).unwrap()
+    }
+
+    /// The rung is offered to an Android TV app and only to it, with the
+    /// request's host when none is configured; nothing is registered with the
+    /// token until the listener authenticated a connection.
+    #[tokio::test]
+    async fn offered_only_to_the_android_app_and_registered_only_after_auth() {
+        let (rig, fake) = srt_rig();
+        let (id, token) = scoped(&rig).await;
+        // A web receiver (and a probe-less call) gets HLS.
+        let (_, body, _) = ladder(&rig, &token, &probe_body()).await;
+        assert_eq!(body["attach"]["rung"], "hls");
+        assert!(fake.issued.lock().unwrap().is_empty());
+        // Android claim with libsrt too old: HLS.
+        let mut old = android();
+        old["caps"]["srt"] = serde_json::json!("1.5.6");
+        rig.now.fetch_add(2000, Ordering::SeqCst);
+        assert_eq!(
+            ladder_host(&rig, &token, &old, "cast.example.net:443").await["attach"]["rung"],
+            "hls"
+        );
+        rig.now.fetch_add(2000, Ordering::SeqCst);
+        let body = ladder_host(&rig, &token, &android(), "cast.example.net:443").await;
+        assert_eq!(
+            body["attach"],
+            serde_json::json!({"rung": "srt", "host": "cast.example.net", "port": 9010,
+                "latency_ms": 250, "sid": "AAAAAAAAAAAAAAAAAAAAAA", "expires_in_ms": 30000})
+        );
+        assert_eq!(body["then"], serde_json::json!(["hls"]));
+        assert!(
+            rig.state.cast_streams.attachments(&id).is_empty(),
+            "nothing registered at issue"
+        );
+        // The configured host wins; an IPv6 literal Host is unbracketed.
+        *fake.host.lock().unwrap() = Some("srt.example.net".into());
+        rig.now.fetch_add(2000, Ordering::SeqCst);
+        assert_eq!(
+            ladder_host(&rig, &token, &android(), "x").await["attach"]["host"],
+            "srt.example.net"
+        );
+        *fake.host.lock().unwrap() = None;
+        rig.now.fetch_add(2000, Ordering::SeqCst);
+        assert_eq!(
+            ladder_host(&rig, &token, &android(), "[2001:db8::1]:8443").await["attach"]["host"],
+            "2001:db8::1"
+        );
+        // A malformed Host: no SRT offer (and the unusable attachment is fenced).
+        rig.now.fetch_add(2000, Ordering::SeqCst);
+        assert_eq!(
+            ladder_host(&rig, &token, &android(), "a b").await["attach"]["rung"],
+            "hls"
+        );
+        let issued = fake.issued.lock().unwrap();
+        assert!(issued.last().unwrap().2.is_fenced());
+        // The registrar of the offer that was served registers after auth.
+        let (_, tok, attachment, register) = &issued[issued.len() - 2];
+        assert_eq!(tok, &token);
+        assert_eq!(attachment.rung, "srt");
+        assert!(attachment
+            .clearance()
+            .clears(&Component::Video, identity(&Component::Video, "program")));
+        assert!(register(attachment));
+        assert_eq!(rig.state.cast_streams.attachments(&id).len(), 1);
+    }
+
+    /// Reviewer finding D3 / lens 2: a connection authenticated after the
+    /// token was revoked, or after the content changed to an engine-minted
+    /// label, is never registered.
+    #[tokio::test]
+    async fn the_registrar_refuses_a_revoked_token_and_an_engine_minted_change() {
+        let (rig, fake) = srt_rig();
+        let (id, token) = scoped(&rig).await;
+        ladder_host(&rig, &token, &android(), "h.example").await;
+        let (_, _, attachment, register) = fake.issued.lock().unwrap()[0].clone();
+        rig.cast.labels["cast-1"].record(
+            &Component::Video,
+            5,
+            engine_minted(identity(&Component::Video, "src:secret-cam")),
+        );
+        assert!(!register(&attachment), "changed labels are never attached");
+        rig.cast.labels["cast-1"].record(
+            &Component::Video,
+            6,
+            identity(&Component::Video, "program"),
+        );
+        let (rig, fake) = srt_rig();
+        let (id2, token2) = scoped(&rig).await;
+        ladder_host(&rig, &token2, &android(), "h.example").await;
+        let (_, _, attachment, register) = fake.issued.lock().unwrap()[0].clone();
+        rig.state.cast_streams.revoke(&id2, "test").unwrap();
+        assert!(!register(&attachment), "a revoked token is never attached");
+        let _ = id;
+    }
+
+    /// No room / no listener: the offer falls through to HLS, never an error.
+    #[tokio::test]
+    async fn a_refusing_listener_falls_through_to_hls() {
+        let (rig, fake) = srt_rig();
+        let (_, token) = scoped(&rig).await;
+        fake.refuse.store(true, Ordering::SeqCst);
+        let body = ladder_host(&rig, &token, &android(), "h.example").await;
+        assert_eq!(body["attach"]["rung"], "hls");
+    }
+
+    /// `[cast] ladder` without `srt` never offers it.
+    #[tokio::test]
+    async fn the_ladder_kill_switch_turns_srt_off() {
+        let fake = Arc::new(Fake::default());
+        let rung: multiview_control::cast_srt::SharedCastSrt = fake.clone();
+        let rig = rig_with(move |state| state.with_cast_srt(rung));
+        let (_, token) = scoped(&rig).await;
+        let body = ladder_host(&rig, &token, &android(), "h.example").await;
+        assert_eq!(body["attach"]["rung"], "hls");
+        assert!(fake.issued.lock().unwrap().is_empty());
+    }
+
+    /// `GET /api/v1/cast/config` carries `android_tv` (default false).
+    #[tokio::test]
+    async fn config_reports_android_tv() {
+        let rig = rig_with(|state| state.with_cast_android_tv(true));
+        let r = send(
+            &rig.router,
+            support::get("/api/v1/cast/config", OPERATOR_TOKEN),
+        )
+        .await;
+        let doc: serde_json::Value = serde_json::from_slice(&body_bytes(r).await).unwrap();
+        assert_eq!(doc["android_tv"], true);
+        let rig = super::rig();
+        let r = send(
+            &rig.router,
+            support::get("/api/v1/cast/config", OPERATOR_TOKEN),
+        )
+        .await;
+        let doc: serde_json::Value = serde_json::from_slice(&body_bytes(r).await).unwrap();
+        assert_eq!(doc["android_tv"], false);
+    }
+}

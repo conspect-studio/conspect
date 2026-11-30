@@ -1,0 +1,74 @@
+# Cast SRT rung: engine design note (R3)
+
+ADR-0114 slice 6, engine half. R3 because it adds per-viewer egress next to the
+output clock (invariants #1 and #10). The app half is `clients/androidtv`.
+
+## What runs where
+
+| Piece | Thread | Touches the clock? |
+| --- | --- | --- |
+| `[cast.srt]` listener, libsrt listen callback | libsrt worker thread (callback), `cast-srt-listener` (accept) | No. The callback reads the bounded selector table and the budgets; it writes nothing |
+| `POST /cast/<token>/ladder` issuing a selector | control plane (tokio) | No. One short lock on the selector table |
+| Per-output feed (`cast-srt-feed`) | one off-clock thread per cast output with an SRT attachment, woken by the registry's bounded hand-off (`try_recv_window`) | No. It is a registry subscriber like the WebRTC feed |
+| Per-attachment writer (`cast-srt-writer`) | one thread per attachment | No |
+
+The output clock, the encoder and the bake consumer are unchanged. The feed is
+a subscriber of the existing effective-output registry (one subscription per cast
+output, however many apps), so no encoder is added (invariant #7).
+
+## Bounds (invariant #10: drop, never grow, never await a client)
+
+| Hand-off | Count | Bytes | Age | When reached |
+| --- | --- | --- | --- | --- |
+| Registry hand-off to the feed | 2 windows (existing) | existing | existing | window dropped by the registry |
+| Attachment queue | 512 packets | 8 MiB | 2 s | everything queued is discarded and the session is re-gated to the next video keyframe (`Session::push`) |
+| libsrt send buffer | `SRTO_SNDBUF` 2 MiB (explicit) | | libsrt too-late drop | libsrt drops; a send that cannot finish ends at the 5 s write deadline and the attachment closes |
+| Pending selectors + live connections | 16 | | selector 30 s | the ladder does not offer SRT |
+| Pre-auth budgets | per source (IPv4 or IPv6 /64) burst 32, 4/s; 1 024 sources; listener burst 128, 32/s | | | the callback refuses |
+
+`Session::push` never blocks: it takes one uncontended mutex held only for a
+`VecDeque` operation (no I/O under it), so the feed worker cannot wait on a
+slow app. The writer owns all socket I/O. Dropping from the middle of a GOP is
+never done: the queue is cleared and only a keyframe re-opens it.
+
+Worst case memory: 16 x (8 + 2) MiB = 160 MiB of referenced encoder output,
+reached only if every app stalls at once.
+
+## Security (decision 5.7)
+
+* The selector is 16 OS-random bytes, one per ladder answer, 30 s, consumed by the
+  first authenticated connection, one unconsumed per token.
+* Passphrase = HKDF-SHA256 of the token and the selector (`derive_passphrase`);
+  the engine and the app share a test vector.
+* The callback order is budget, table lookup (constant time over all entries, no
+  derivation for an unknown selector), passphrase to libsrt. Every refusal is
+  reject code 1403. Nothing is counted per selector or per token, so a flood
+  can neither evict nor lock out a valid receiver.
+* After `srt_accept`, the engine requires `SRT_KM_S_SECURED` on both key states
+  (enforced encryption is set explicitly), redeems the selector, and runs the
+  registrar: the shared token check at the issuing generation and the same
+  labels, make-before-break registration, then once more. Failure closes the
+  socket; an older attachment is untouched.
+* A libsrt below 1.5.7 refuses every listener bind, including this one
+  (`srt-libsrt-too-old`); the listener reports it as `last_error`, the run goes on and
+  the ladder never offers `srt`.
+* Binds dual-stack `[::]` (`SRTO_IPV6ONLY = 0`). The passphrase goes through the
+  socket option only. A Rust panic in the gate is caught in the trampoline and
+  refuses; none unwinds into libsrt.
+* The listen-callback state is leaked once per bind (libsrt has no point after
+  which its threads can no longer call the hook).
+
+## Tests
+
+* `multiview-srt-sys/tests/listen_gate.rs`: gate admits only the issued stream id;
+  wrong passphrase, unknown selector and a panicking gate are refused.
+* `multiview-cli` `cast_srt::tests` (real libsrt caller, real registry, real H.264):
+  valid MPEG-TS with wire PTS equal to engine time; one-time selectors; 100
+  wrong-passphrase handshakes from 4 threads while an attachment plays (no
+  overflow, no reconnect, still written) and a valid receiver still attaches;
+  a never-reading consumer plus 160 failed connects while 720 x 200 KiB access units are
+  offered (producer offers stay in milliseconds; queue overflows discard and re-gate);
+  the three queue ceilings deterministically.
+* `multiview-control` `cast_srt` (selector, budgets, HKDF vector) and `srt_rung`
+  route tests (offered only to an Android TV claim, registered only after
+  authentication, revoked token and engine-minted label refused).

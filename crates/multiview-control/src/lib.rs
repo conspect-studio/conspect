@@ -51,6 +51,7 @@ pub mod auth;
 pub mod automation;
 pub mod boot_model;
 pub mod cast_engine;
+pub mod cast_srt;
 pub mod cast_streams;
 pub mod cast_webrtc;
 pub mod catalogue;

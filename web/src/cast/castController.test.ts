@@ -113,6 +113,20 @@ describe('CastController', () => {
     expect(sdk.loadMedia).toHaveBeenCalledTimes(1);
   });
 
+  it('sets androidReceiverCompatible only when the config enables android_tv', async () => {
+    make();
+    await controller.start(PROGRAM);
+    expect(sdk.context.setOptions).toHaveBeenCalledWith({ receiverApplicationId: APP_ID, autoJoinPolicy: 'origin_scoped' });
+    expect(sdk.context.setOptions).not.toHaveBeenCalledWith(expect.objectContaining({ androidReceiverCompatible: expect.anything() }));
+    controller.configure({ appId: APP_ID, namespace: CAST_NAMESPACE, androidTv: true });
+    await flush();
+    expect(sdk.context.setOptions).toHaveBeenLastCalledWith({
+      receiverApplicationId: APP_ID,
+      autoJoinPolicy: 'origin_scoped',
+      androidReceiverCompatible: true,
+    });
+  });
+
   it('refuses to cast, with an error, when the config has no receiver app id (no Default Media Receiver fallback)', async () => {
     make(null);
     await controller.start(PROGRAM);
