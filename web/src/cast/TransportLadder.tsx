@@ -32,7 +32,20 @@ export function TransportLadder({
         </span>
       </div>
       {canOverride ? (
-        <div role="radiogroup" aria-label={t`Transport: auto or lock one rung`} className="flex flex-wrap gap-1">
+        <div
+          role="radiogroup"
+          aria-label={t`Transport: auto or lock one rung`}
+          tabIndex={-1}
+          className="flex flex-wrap gap-1"
+          onKeyDown={(event): void => {
+            const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 0;
+            if (step === 0) return;
+            event.preventDefault();
+            const all: readonly (RungId | 'auto')[] = ['auto', ...RUNGS];
+            const next = all[(all.indexOf(value) + step + all.length) % all.length];
+            if (next !== undefined) onSelect(next === 'auto' ? null : next);
+          }}
+        >
           {(['auto', ...RUNGS] as const).map((option) => {
             const checked = option === value;
             const isLive = option !== 'auto' && option === live.rung;
@@ -43,6 +56,7 @@ export function TransportLadder({
                 type="button"
                 role="radio"
                 aria-checked={checked}
+                tabIndex={checked ? 0 : -1}
                 onClick={(): void => { onSelect(option === 'auto' ? null : option); }}
                 className={cn(
                   'inline-flex min-h-11 min-w-14 items-center justify-center gap-1 rounded-md border px-3 text-sm font-medium transition-colors motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',

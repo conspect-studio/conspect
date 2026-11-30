@@ -110,7 +110,7 @@ export function ActiveCastCard({
   useEffect(() => {
     if (!active || !shortcuts) return undefined;
     const onKey = (event: KeyboardEvent): void => {
-      if (event.ctrlKey || event.metaKey || event.altKey || isTyping(event.target)) return;
+      if (event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || isTyping(event.target)) return;
       const key = event.key.toLowerCase();
       if (key === 'a') cycleAudio();
       else if (key === 's') cycleText();

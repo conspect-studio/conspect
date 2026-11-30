@@ -54,8 +54,8 @@ function TrackRadio({
         const name = track === null ? t`Off` : track.name;
         const level = levels?.find((l) => l.id === row.id);
         return (
+          <div key={row.id} className="grid gap-1">
           <button
-            key={row.id}
             type="button"
             role="radio"
             aria-checked={checked}
@@ -74,9 +74,10 @@ function TrackRadio({
                 <span>{name}</span>
                 {lang !== null && lang !== name ? <span className="text-xs text-muted-foreground">{lang}</span> : null}
               </span>
-              {levels !== undefined && level !== undefined ? <LevelMeter level={level} label={t`Level: ${name}`} /> : null}
             </span>
           </button>
+          {levels !== undefined && level !== undefined ? <div className="px-3"><LevelMeter level={level} label={t`Level: ${name}`} /></div> : null}
+          </div>
         );
       })}
     </div>
@@ -141,7 +142,7 @@ export function SubtitlePicker({ tracks, active, disabled, style, onPick, onStyl
                 s === style ? 'border-primary bg-primary/15 font-semibold' : 'hover:bg-muted',
               )}
             >
-              {s === style ? '✓ ' : ''}{names[s]}
+              {s === style ? <span aria-hidden="true">✓ </span> : null}{names[s]}
             </button>
           ))}
         </div>

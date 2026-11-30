@@ -1695,7 +1695,7 @@ msgstr "Attached automatically"
 
 #: src/app/navigation.tsx:58
 #: src/cast/StatsForNerds.tsx:152
-#: src/cast/TrackPickers.tsx:96
+#: src/cast/TrackPickers.tsx:97
 #: src/components/broadcast/BroadcastShell.tsx:35
 #: src/components/broadcast/library/Chips.tsx:139
 #: src/pages/approved/PatchMatrix.tsx:904
@@ -1838,7 +1838,7 @@ msgstr "Authentication required to read source events."
 msgid "auto"
 msgstr "auto"
 
-#: src/cast/TransportLadder.tsx:39
+#: src/cast/TransportLadder.tsx:52
 #: src/components/switcher/KeyerStrip.tsx:110
 msgid "Auto"
 msgstr "Auto"
@@ -4179,7 +4179,7 @@ msgstr "D:HH:MM:SS (drop day when zero)"
 msgid "Daily forecast for {0}"
 msgstr "Daily forecast for {0}"
 
-#: src/cast/TrackPickers.tsx:119
+#: src/cast/TrackPickers.tsx:120
 msgid "Dark box"
 msgstr "Dark box"
 
@@ -6214,7 +6214,7 @@ msgstr "Hide {label}"
 msgid "High (6–30 s) / medium (2–5 s)"
 msgstr "High (6–30 s) / medium (2–5 s)"
 
-#: src/cast/TrackPickers.tsx:118
+#: src/cast/TrackPickers.tsx:119
 msgid "High contrast"
 msgstr "High contrast"
 
@@ -6851,7 +6851,7 @@ msgstr "Language tag"
 msgid "Languages"
 msgstr "Languages"
 
-#: src/cast/TrackPickers.tsx:117
+#: src/cast/TrackPickers.tsx:118
 msgid "Large"
 msgstr "Large"
 
@@ -7104,7 +7104,7 @@ msgstr "Letting many viewers watch the composed wall: HLS, or LL-HLS when delay 
 msgid "Level"
 msgstr "Level"
 
-#: src/cast/TrackPickers.tsx:77
+#: src/cast/TrackPickers.tsx:79
 msgid "Level: {name}"
 msgstr "Level: {name}"
 
@@ -7766,7 +7766,7 @@ msgstr "Manual override"
 msgid "Manual override: an operator changed a replaced cell; automation will not restore this break."
 msgstr "Manual override: an operator changed a replaced cell; automation will not restore this break."
 
-#: src/cast/TransportLadder.tsx:74
+#: src/cast/TransportLadder.tsx:88
 msgid "Manual rung lock needs the latest TV receiver; the TV chooses automatically."
 msgstr "Manual rung lock needs the latest TV receiver; the TV chooses automatically."
 
@@ -9966,8 +9966,8 @@ msgstr "Players"
 msgid "Playing"
 msgstr "Playing"
 
-#: src/cast/TransportLadder.tsx:56
-#: src/cast/TransportLadder.tsx:68
+#: src/cast/TransportLadder.tsx:70
+#: src/cast/TransportLadder.tsx:82
 msgid "playing now"
 msgstr "playing now"
 
@@ -12588,7 +12588,7 @@ msgstr "subtitle route"
 msgid "Subtitle slots"
 msgstr "Subtitle slots"
 
-#: src/cast/TrackPickers.tsx:131
+#: src/cast/TrackPickers.tsx:132
 msgid "Subtitle style"
 msgstr "Subtitle style"
 
@@ -12597,7 +12597,7 @@ msgid "Subtitle track (id / language)"
 msgstr "Subtitle track (id / language)"
 
 #: src/cast/StatsForNerds.tsx:153
-#: src/cast/TrackPickers.tsx:124
+#: src/cast/TrackPickers.tsx:125
 msgid "Subtitles"
 msgstr "Subtitles"
 
@@ -14295,11 +14295,11 @@ msgstr "Transport"
 msgid "Transport comparison: latency class, network fit, robustness, and typical use."
 msgstr "Transport comparison: latency class, network fit, robustness, and typical use."
 
-#: src/cast/TransportLadder.tsx:63
+#: src/cast/TransportLadder.tsx:77
 msgid "Transport rungs, lowest latency first"
 msgstr "Transport rungs, lowest latency first"
 
-#: src/cast/TransportLadder.tsx:35
+#: src/cast/TransportLadder.tsx:37
 msgid "Transport: auto or lock one rung"
 msgstr "Transport: auto or lock one rung"
 
@@ -14345,7 +14345,7 @@ msgstr "Turning it on"
 msgid "TV"
 msgstr "TV"
 
-#: src/cast/TrackPickers.tsx:116
+#: src/cast/TrackPickers.tsx:117
 msgid "TV default"
 msgstr "TV default"
 

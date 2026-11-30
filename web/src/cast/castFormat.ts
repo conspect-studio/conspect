@@ -32,6 +32,7 @@ export function formatSigned(ms: number | null | undefined): string {
 
 /** A coarse relative time (`just now`, `5 min ago`) through Intl, so it localises. */
 export function formatAgo(thenMs: number, nowMs: number, locale?: string): string {
+  if (!Number.isFinite(thenMs) || !Number.isFinite(nowMs)) return '—';
   const diff = Math.round((thenMs - nowMs) / 1000);
   const rtf = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' });
   const abs = Math.abs(diff);
@@ -106,7 +107,7 @@ export function readRecents(): readonly CastRecent[] {
       .flatMap((r: unknown): CastRecent[] => {
         if (typeof r !== 'object' || r === null) return [];
         const o: Record<string, unknown> = Object.fromEntries(Object.entries(r));
-        return typeof o.device === 'string' && typeof o.target === 'string' && typeof o.atMs === 'number'
+        return typeof o.device === 'string' && typeof o.target === 'string' && typeof o.atMs === 'number' && Number.isFinite(o.atMs)
           ? [{ device: o.device, target: o.target, atMs: o.atMs }]
           : [];
       })
