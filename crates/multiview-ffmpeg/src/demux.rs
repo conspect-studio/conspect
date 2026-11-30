@@ -928,6 +928,75 @@ impl Demuxer {
         self.input.streams().best(ty).map(|s| s.index())
     }
 
+    /// The stream indices of every program of this input, in program order.
+    ///
+    /// A multi-program HLS master (one program per variant) or a multi-program
+    /// TS reports one row per program; a single-program input reports one row
+    /// (or none when the container declares no programs).
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn program_stream_indices(&self) -> Vec<Vec<usize>> {
+        // SAFETY: `Input::as_ptr` is the live `AVFormatContext` this `Input`
+        // owns, valid for the borrow of `self`. `programs` is an array of
+        // `nb_programs` valid `AVProgram*` and each `stream_index` an array of
+        // `nb_stream_indexes` `u32`; we read them (never write) and null-check
+        // every pointer before dereferencing.
+        unsafe {
+            let ctx = self.input.as_ptr();
+            if ctx.is_null() || (*ctx).programs.is_null() {
+                return Vec::new();
+            }
+            let count = usize::try_from((*ctx).nb_programs).unwrap_or(0);
+            (0..count)
+                .filter_map(|i| {
+                    let program = *(*ctx).programs.add(i);
+                    if program.is_null() || (*program).stream_index.is_null() {
+                        return None;
+                    }
+                    let n = usize::try_from((*program).nb_stream_indexes).unwrap_or(0);
+                    Some(
+                        (0..n)
+                            .map(|j| {
+                                usize::try_from(*(*program).stream_index.add(j))
+                                    .unwrap_or(usize::MAX)
+                            })
+                            .collect(),
+                    )
+                })
+                .collect()
+        }
+    }
+
+    /// The first audio stream of the first program that has one, but only when
+    /// the input is multi-program (more than one program with streams);
+    /// [`None`] for a single-program input, where [`Demuxer::best_stream`]
+    /// suffices.
+    #[must_use]
+    pub fn first_program_audio(&self) -> Option<usize> {
+        let programs: Vec<Vec<usize>> = self
+            .program_stream_indices()
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect();
+        if programs.len() < 2 {
+            return None;
+        }
+        let streams = self.streams();
+        programs.iter().find_map(|p| {
+            let mut audio: Vec<usize> = p
+                .iter()
+                .copied()
+                .filter(|i| {
+                    streams
+                        .iter()
+                        .any(|s| s.index == *i && s.kind == MediaKind::Audio)
+                })
+                .collect();
+            audio.sort_unstable();
+            audio.first().copied()
+        })
+    }
+
     /// Clone the codec [`Parameters`] of the stream at `index`, or [`None`] if
     /// there is no such stream.
     ///

@@ -82,6 +82,7 @@ impl AudioSamplesF32 {
 /// `Send + !Sync`: it owns libav contexts (a [`Demuxer`], a
 /// [`StreamAudioDecoder`], and a lazily-built [`Resampler`]) that must not be
 /// shared across threads unsynchronized (CLAUDE.md §7).
+#[allow(clippy::struct_excessive_bools)] // reason: independent decoder-state flags (finished/eof/live/pinned), not a state machine.
 pub struct AudioFileDecoder {
     demuxer: Demuxer,
     decoder: StreamAudioDecoder,
@@ -99,6 +100,9 @@ pub struct AudioFileDecoder {
     finished: bool,
     /// Pending input packets have all been sent; only draining remains.
     eof_sent: bool,
+    /// The input is multi-program and the audio is pinned to one program: a
+    /// move is followed only onto a stream of the same program.
+    pinned_program: bool,
     /// Live inputs only: follow the audio onto a new stream when it moves, and
     /// report a connection that has lost its audio ([`FfmpegError::AudioStarved`]).
     live: bool,
@@ -245,9 +249,15 @@ impl AudioFileDecoder {
                 "target rate and channel count must be non-zero",
             ));
         }
-        let stream_index = demuxer
-            .best_stream(MediaKind::Audio)
+        // A multi-program input (an HLS master with one program per variant)
+        // pins audio to the first program's audio stream: libav's "best" audio
+        // stream can belong to any variant, and the other programs' audio
+        // arrives in bursts that must never be mistaken for a move.
+        let program_audio = demuxer.first_program_audio();
+        let stream_index = program_audio
+            .or_else(|| demuxer.best_stream(MediaKind::Audio))
             .ok_or(FfmpegError::StreamNotFound("audio"))?;
+        let pinned_program = program_audio.is_some();
 
         // Read the chosen stream's parameters + time-base from the ALREADY-OPEN
         // demuxer. Re-opening the URL just for them (the old path) fails on
@@ -271,6 +281,7 @@ impl AudioFileDecoder {
             demuxer,
             decoder,
             stream_index,
+            pinned_program,
             target_rate,
             target_channels,
             target_layout,
@@ -311,9 +322,13 @@ impl AudioFileDecoder {
                 .streams()
                 .into_iter()
                 .find(|st| st.index == pkt.stream_index);
+            // Another program's audio is a different variant, never a move of ours
+            // (see `may_follow`); it is accounted like any non-audio packet, so a
+            // vanished pinned stream still ends in `AudioStarved` and a reopen.
             let is_audio = stream
                 .as_ref()
-                .is_some_and(|st| st.kind == MediaKind::Audio);
+                .is_some_and(|st| st.kind == MediaKind::Audio)
+                && self.may_follow(pkt.stream_index);
             if is_audio {
                 self.quiet_ns = 0;
                 self.quiet_last.clear();
@@ -362,6 +377,19 @@ impl AudioFileDecoder {
                 });
             }
         }
+    }
+
+    /// Whether a move onto audio stream `index` may be followed. In a
+    /// multi-program input another program's audio is a different variant, not
+    /// a move: only a stream of the pinned stream's own program qualifies.
+    fn may_follow(&self, index: usize) -> bool {
+        if !self.pinned_program {
+            return true;
+        }
+        self.demuxer
+            .program_stream_indices()
+            .iter()
+            .any(|p| p.contains(&self.stream_index) && p.contains(&index))
     }
 
     /// Move decoding onto audio stream `index`; `false` if it cannot be

@@ -1183,6 +1183,14 @@ pub const ANCHORED_LEAD: std::time::Duration = std::time::Duration::from_secs(3)
 /// it. All expired blocks drop in one pass; audio stays silent without a lock.
 pub const ANCHOR_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// A decoded block held at the queue head, unplaceable, for this long means the
+/// rail is wedged (placed stays 0, the queue fills, decoding freezes) while the
+/// source still reads as ready: the connection is ended so the supervisor
+/// reopens it with its bounded backoff. It counts only while a video anchor IS
+/// published (waiting for the first usable video stamp never trips it), and with
+/// `require_video_anchor` set [`ANCHOR_WAIT`] is no escape hatch for such a hold.
+pub const HELD_STALL: std::time::Duration = std::time::Duration::from_secs(25);
+
 /// Frames a live timeline store retains: 30 s at 48 kHz.
 ///
 /// Audio is placed ahead of the bus cursor by the lead plus up to a whole HLS
@@ -1562,6 +1570,9 @@ pub struct Placer {
     late_dropped: u64,
     /// Per-window telemetry, summarised every [`STATS_PERIOD`].
     stats: PlacerStats,
+    /// When the queue head first became (and has stayed) unplaceable for want of
+    /// a usable video anchor; cleared as soon as a step does not hold.
+    held_since: Option<std::time::Instant>,
 }
 
 /// How often the placer logs its per-source summary.
@@ -1596,6 +1607,7 @@ impl Placer {
             locked: None,
             require_video_anchor: false,
             late_dropped: 0,
+            held_since: None,
             stats: PlacerStats {
                 since: None,
                 placed: 0,
@@ -1636,6 +1648,7 @@ impl Placer {
     /// with the new mapping (so a step of one frame period repeats or drops
     /// that much audio exactly where video held or dropped a frame, and a
     /// stretch reads silence while the picture is frozen).
+    #[allow(clippy::too_many_lines)] // reason: one placement pass; splitting would scatter the shared batch/held state.
     pub fn step(
         &mut self,
         store: &AudioStore,
@@ -1649,6 +1662,7 @@ impl Placer {
             self.stats.generations = self.stats.generations.saturating_add(1);
         }
         let mut batch: Vec<PendingBlock> = Vec::new();
+        let mut held = false;
         // Scan only when the head has no mapping. Cache the newest proven
         // video-locked epoch for this pass so a long stale prefix is linear.
         let mut superseding_epoch = None;
@@ -1704,6 +1718,7 @@ impl Placer {
                     || now.saturating_duration_since(front.enqueued_at) < self.wait
                 {
                     self.stats.held_steps = self.stats.held_steps.saturating_add(1);
+                    held = true;
                     break;
                 }
                 tracing::warn!(
@@ -1722,6 +1737,13 @@ impl Placer {
                 }
             }
         }
+        // Only a hold DESPITE a published video anchor is a wedge; waiting for the
+        // first usable video stamp (startup, video reconnect) is not.
+        self.held_since = if held && batch.is_empty() && latest.is_some() {
+            Some(self.held_since.unwrap_or(now))
+        } else {
+            None
+        };
         if changed {
             self.stats.replaces = self.stats.replaces.saturating_add(1);
             let _ = store.publish_window(cursor, &[]);
@@ -1749,6 +1771,15 @@ impl Placer {
             };
             self.history_frames = self.history_frames.saturating_sub(old.block.frame_count());
         }
+    }
+
+    /// How long the queue head has been continuously unplaceable (held for want
+    /// of a usable video anchor), or zero when it is not held.
+    #[must_use]
+    pub fn held_for(&self, now: std::time::Instant) -> std::time::Duration {
+        self.held_since.map_or(std::time::Duration::ZERO, |t| {
+            now.saturating_duration_since(t)
+        })
     }
 
     /// Account for an unmappable old head superseded by a video-locked epoch.
@@ -1857,6 +1888,37 @@ impl Placer {
 /// (invariants #1/#10).
 #[allow(clippy::too_many_arguments)] // reason: each input is distinct (decoder, store, stop, anchor source, two bounds, log, source id); a struct would only hide the data flow.
 pub fn anchored_publish_loop(
+    next: impl FnMut() -> Result<Option<(AudioBlock, multiview_core::time::MediaTime)>>,
+    store: &AudioStore,
+    stop: &std::sync::atomic::AtomicBool,
+    anchor: &(dyn Fn() -> Option<PtsAnchor> + Sync),
+    lead: std::time::Duration,
+    max_queued: std::time::Duration,
+    log: Option<std::sync::Arc<crate::sync_log::SyncLog>>,
+    source: &str,
+    require_video_anchor: bool,
+) {
+    anchored_publish_loop_with_stall(
+        next,
+        store,
+        stop,
+        anchor,
+        lead,
+        max_queued,
+        log,
+        source,
+        require_video_anchor,
+        HELD_STALL,
+    );
+}
+
+/// [`anchored_publish_loop`] with an explicit held-stall watchdog bound: when
+/// the queue head has been unplaceable for `held_stall`, the connection ends
+/// (queued and placed PCM dropped) so the caller reopens the rail. The placer
+/// thread only observes the queue; neither thread is on the output clock.
+#[allow(clippy::too_many_arguments)] // reason: same distinct inputs as `anchored_publish_loop` plus the watchdog bound.
+#[allow(clippy::too_many_lines)] // reason: one explicit two-thread publish path.
+pub fn anchored_publish_loop_with_stall(
     mut next: impl FnMut() -> Result<Option<(AudioBlock, multiview_core::time::MediaTime)>>,
     store: &AudioStore,
     stop: &std::sync::atomic::AtomicBool,
@@ -1866,6 +1928,7 @@ pub fn anchored_publish_loop(
     log: Option<std::sync::Arc<crate::sync_log::SyncLog>>,
     source: &str,
     require_video_anchor: bool,
+    held_stall: std::time::Duration,
 ) {
     use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
@@ -1882,6 +1945,7 @@ pub fn anchored_publish_loop(
     let queue: Mutex<DecodedQueue> = Mutex::new(DecodedQueue::default());
     let producer_done = AtomicBool::new(false);
     let producer_failed = AtomicBool::new(false);
+    let stalled = AtomicBool::new(false);
 
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -1909,14 +1973,30 @@ pub fn anchored_publish_loop(
                             return;
                         }
                     }
-                    placer.step(store, &mut q, anchor(), store.read_cursor(), Instant::now());
+                    let now = Instant::now();
+                    placer.step(store, &mut q, anchor(), store.read_cursor(), now);
+                    if placer.held_for(now) >= held_stall {
+                        tracing::warn!(
+                            source,
+                            decoded_frames = q.decoded_frames,
+                            queued_frames = q.frames,
+                            held_for = ?held_stall,
+                            cause = "queue head unplaceable (placed=0, decoder frozen)",
+                            "live audio: rail stalled while the source is ready; reopening the audio connection"
+                        );
+                        q.units.clear();
+                        q.frames = 0;
+                        let _ = store.publish_window(store.read_cursor(), &[]);
+                        stalled.store(true, Ordering::Release);
+                        return;
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
 
         let mut consecutive_errors: u32 = 0;
-        while !stop.load(Ordering::Acquire) {
+        while !stop.load(Ordering::Acquire) && !stalled.load(Ordering::Acquire) {
             // A full queue means the decoder is `max_queued` ahead of the
             // picture: wait for the placer to take what is due, never evict it
             // (evicting the front threw away the audio due NOW). This waits on
@@ -3390,6 +3470,115 @@ mod resync_tests {
             0,
             "old PCM must not survive a stall"
         );
+    }
+
+    /// A rail whose blocks can never be placed (no usable video anchor, the
+    /// production `placed=0, held_steps` wedge) while the source keeps
+    /// delivering must end its connection by itself, so the supervisor reopens
+    /// it, instead of filling the queue and freezing forever.
+    #[test]
+    fn a_wedged_rail_ends_its_connection_after_the_held_stall() {
+        use std::sync::atomic::AtomicBool;
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 288_000);
+        let stop = AtomicBool::new(false);
+        let mut raw = 100 * SEC;
+        let start = std::time::Instant::now();
+        anchored_publish_loop_with_stall(
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let block = AudioBlock::from_interleaved(format, vec![0.1; 2 * 960])?;
+                raw += 20_000_000;
+                Ok(Some((
+                    block,
+                    multiview_core::time::MediaTime::from_nanos(raw),
+                )))
+            },
+            &store,
+            &stop,
+            &|| Some(anchor(1, 1000 * SEC, 100 * SEC)), // published, but maps this audio far ahead: never placeable
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(20),
+            None,
+            "test",
+            true,
+            std::time::Duration::from_millis(400),
+        );
+        assert!(!stop.load(std::sync::atomic::Ordering::Acquire));
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(store.buffered_frames(), 0);
+    }
+
+    /// Waiting for the first usable video stamp is not a wedge: no reopen.
+    #[test]
+    fn waiting_for_a_video_anchor_does_not_trip_the_watchdog() {
+        use std::sync::atomic::AtomicBool;
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 288_000);
+        let stop = AtomicBool::new(false);
+        let mut raw = 100 * SEC;
+        let start = std::time::Instant::now();
+        anchored_publish_loop_with_stall(
+            || {
+                if start.elapsed() > std::time::Duration::from_millis(1500) {
+                    stop.store(true, std::sync::atomic::Ordering::Release);
+                    return Ok(None);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let block = AudioBlock::from_interleaved(format, vec![0.1; 2 * 960])?;
+                raw += 20_000_000;
+                Ok(Some((
+                    block,
+                    multiview_core::time::MediaTime::from_nanos(raw),
+                )))
+            },
+            &store,
+            &stop,
+            &|| None,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(20),
+            None,
+            "test",
+            true,
+            std::time::Duration::from_millis(400),
+        );
+        assert!(start.elapsed() >= std::time::Duration::from_millis(1500));
+    }
+
+    /// A healthy anchored rail is never reopened by the watchdog.
+    #[test]
+    fn a_placeable_rail_is_not_reopened_by_the_watchdog() {
+        use std::sync::atomic::AtomicBool;
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 288_000);
+        let stop = AtomicBool::new(false);
+        let raw0 = 100 * SEC;
+        let mut n: i64 = 0;
+        let start = std::time::Instant::now();
+        anchored_publish_loop_with_stall(
+            || {
+                if start.elapsed() > std::time::Duration::from_millis(1500) {
+                    return Ok(None);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let block = AudioBlock::from_interleaved(format, vec![0.1; 2 * 960])?;
+                n += 1;
+                Ok(Some((
+                    block,
+                    multiview_core::time::MediaTime::from_nanos(raw0 + n * 20_000_000),
+                )))
+            },
+            &store,
+            &stop,
+            &|| Some(anchor(1, 0, raw0)),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(20),
+            None,
+            "test",
+            true,
+            std::time::Duration::from_millis(400),
+        );
+        assert!(start.elapsed() >= std::time::Duration::from_millis(1500));
     }
 
     /// A finite stream still drains audio that already has a video mapping.
