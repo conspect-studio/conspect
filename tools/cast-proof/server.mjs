@@ -30,7 +30,7 @@ const TYPES = {
 const TOKEN_ROUTE = /^\/cast\/([A-Za-z0-9_-]{20,128})\/([A-Za-z0-9._-]+)$/;
 const here = path.dirname(fileURLToPath(import.meta.url));
 // The receiver files under test are the ones the engine embeds (include_str!): never a second copy.
-export const RECEIVER_DIR = path.resolve(here, '..', '..', 'crates', 'multiview-control', 'src', 'cast_receiver');
+export const RECEIVER_DIR = process.env.RECEIVER_DIR ? path.resolve(process.env.RECEIVER_DIR) : path.resolve(here, '..', '..', 'crates', 'multiview-control', 'src', 'cast_receiver');
 
 export async function startServer(opts = {}) {
   const receiverDir = path.resolve(opts.receiverDir || RECEIVER_DIR);
