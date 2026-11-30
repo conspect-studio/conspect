@@ -202,6 +202,8 @@ pub struct CastStreams {
     app_id: Mutex<Option<String>>,
     /// The rungs `[cast] ladder` enables, best first (ADR-0114).
     ladder: Mutex<Vec<String>>,
+    /// `[cast] android_tv`: web senders declare the Android TV receiver.
+    android_tv: std::sync::atomic::AtomicBool,
     #[cfg(any(test, feature = "_test-seams"))]
     before_arm: Mutex<Option<ArmHook>>,
     #[cfg(any(test, feature = "_test-seams"))]
@@ -239,6 +241,7 @@ impl CastStreams {
             sweeper: std::sync::atomic::AtomicBool::new(false),
             app_id: Mutex::new(None),
             ladder: Mutex::new(vec!["hls".to_owned()]),
+            android_tv: std::sync::atomic::AtomicBool::new(false),
             #[cfg(any(test, feature = "_test-seams"))]
             before_arm: Mutex::new(None),
             #[cfg(any(test, feature = "_test-seams"))]
@@ -268,6 +271,18 @@ impl CastStreams {
     /// validated).
     pub fn set_ladder(&self, ladder: Vec<String>) {
         *self.ladder.lock().unwrap_or_else(PoisonError::into_inner) = ladder;
+    }
+
+    /// Set `[cast] android_tv`.
+    pub fn set_android_tv(&self, on: bool) {
+        self.android_tv
+            .store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether `[cast] android_tv` is on.
+    #[must_use]
+    pub fn android_tv(&self) -> bool {
+        self.android_tv.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The rungs `[cast] ladder` enables, best first.

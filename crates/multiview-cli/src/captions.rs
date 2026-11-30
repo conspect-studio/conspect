@@ -879,7 +879,17 @@ fn resolve_caption_plan(
             return None;
         }
     };
-    let rendition = master.pick_subtitle(language)?;
+    let Some(rendition) = master.pick_subtitle(language) else {
+        // A source that declares captions but whose master has no WebVTT
+        // rendition (CNN's CloudFront master: video variants only, no in-band
+        // CEA-608 either) yields an empty subtitle track downstream: say so.
+        tracing::warn!(
+            source = %id,
+            "HLS master has no SUBTITLES rendition; the source's captions are empty \
+             (a cast subtitle slot patched to it carries no cues)"
+        );
+        return None;
+    };
     let uri = rendition.uri.as_deref()?;
     // Resolve the (usually relative) rendition URI against the master's EFFECTIVE
     // (post-redirect) URL — a redirecting/CDN-fronted master (c.mjh.nz -> Akamai)
@@ -2115,6 +2125,26 @@ mod tests {
             "https://abc.akamaized.net/out/v1/abcd/subtitles/eng/prog_index.m3u8",
             "the relative SUBTITLES URI must resolve under the post-redirect Akamai base, \
              not the requested c.mjh.nz origin"
+        );
+    }
+
+    #[test]
+    fn a_master_without_a_subtitles_rendition_yields_no_plan() {
+        // CNN USA's CloudFront master (the NewsOne cast "no subtitles" report):
+        // video variants only, no SUBTITLES group and no CLOSED-CAPTIONS: no plan.
+        let master = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-INDEPENDENT-SEGMENTS\n\
+            #EXT-X-STREAM-INF:CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,BANDWIDTH=8913722\n\
+            ../../../manifest/x/0.m3u8\n";
+        let fetcher = CannedFetcher(Ok(master.to_owned()));
+        let plan = resolve_caption_plan(
+            "cnn-usa",
+            "https://cdn.example/v1/master/abc/index.m3u8",
+            Some("en"),
+            &fetcher,
+        );
+        assert!(
+            plan.is_none(),
+            "no subtitle rendition means no caption plan"
         );
     }
 

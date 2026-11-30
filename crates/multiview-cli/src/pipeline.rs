@@ -17861,6 +17861,13 @@ fn ingest_open_options(location: &SourceLocation) -> ffmpeg::Dictionary<'static>
         // source never gets a video anchor. This does NOT touch
         // `allowed_extensions` (the variant pin still keeps `.vtt` out).
         opts.set("extension_picky", "0");
+        // Disable libav's HLS HTTP keep-alive for the video rail too. On
+        // cnn-usa the keep-alive reuses a connection opened to a second
+        // CloudFront host (did3h2ysc2rkk vs d3bp6dwmpbdajl); libav refuses it
+        // ("Cannot reuse HTTP connection for different host"), the keep-alive
+        // fails ("Invalid argument"), and the video rail reopens in a loop.
+        // Same fix as the audio opener (#645).
+        opts.set("http_persistent", "0");
     }
     opts
 }
@@ -24606,6 +24613,8 @@ mod reconnect_tests {
         let opts = ingest_open_options(&hls);
         assert_eq!(opts.get("strict"), Some("normal"));
         assert_eq!(opts.get("seg_max_retry"), Some("8"));
+        // Video HLS must also disable cross-host keep-alive reuse (cnn-usa loop).
+        assert_eq!(opts.get("http_persistent"), Some("0"));
         assert_eq!(
             opts.get("protocol_whitelist"),
             Some("file,http,https,tcp,tls,crypto,data")

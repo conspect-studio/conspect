@@ -144,6 +144,7 @@ export interface CastContext {
   setOptions: (options: {
     receiverApplicationId: string;
     autoJoinPolicy: string;
+    androidReceiverCompatible?: boolean;
   }) => void;
   requestSession: () => Promise<void>;
   getCurrentSession: () => CastSession | null;

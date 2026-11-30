@@ -1,0 +1,605 @@
+//! The cast SRT rung against the real libsrt (a libsrt CALLER is the client),
+//! the real registry and a real H.264 elementary stream: valid MPEG-TS with
+//! wire PTS equal to engine time; one-time selectors; the flood and slow
+//! consumer cases of ADR-0114 decision 5.7 / 6 (invariants #1 and #10).
+//! Skips only when libsrt is absent or below the 1.5.7 floor;
+//! `MULTIVIEW_REQUIRE_LIBSRT_FLOOR=1` turns a skip into a failure.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::print_stderr,
+    clippy::indexing_slicing
+)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ffmpeg_next::codec::packet::{Flags, Packet};
+use multiview_config::cast::CastSrtConfig;
+use multiview_control::cast_srt::{derive_passphrase, stream_id_of, CastSrt, Registrar};
+use multiview_control::cast_streams::identity::{CastAttachment, Clearance, OutputLabels};
+use multiview_ffmpeg::{EncodedPacket, StreamKind};
+use multiview_srt_sys::{SrtLib, SrtSocket, MIN_LISTENER_LIBSRT};
+
+use super::*;
+use crate::output_window_registry::{
+    tests::binding, window_subscription_slot, OutputWindowRegistry, SubscriptionFactory,
+};
+
+const SAMPLE: &[u8] = include_bytes!("../../tests/data/cast_srt_sample.h264");
+
+fn ready() -> bool {
+    let must = std::env::var_os("MULTIVIEW_REQUIRE_LIBSRT_FLOOR").is_some_and(|v| v == "1");
+    match SrtLib::shared() {
+        Ok(lib) if lib.version() >= MIN_LISTENER_LIBSRT => true,
+        other => {
+            assert!(!must, "libsrt >= 1.5.7 must load here: {other:?}");
+            eprintln!("SKIP: no libsrt >= 1.5.7");
+            false
+        }
+    }
+}
+
+/// The Annex-B access units of [`SAMPLE`] (x264 with AUDs), key flag set on IDR.
+fn access_units() -> Vec<(Vec<u8>, bool)> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 5 < SAMPLE.len() {
+        if SAMPLE[i..i + 4] == [0, 0, 0, 1] && SAMPLE[i + 4] & 0x1f == 9 {
+            starts.push(i);
+            i += 5;
+        } else {
+            i += 1;
+        }
+    }
+    starts.push(SAMPLE.len());
+    starts
+        .windows(2)
+        .map(|w| {
+            let au = SAMPLE[w[0]..w[1]].to_vec();
+            let mut key = false;
+            let mut j = 0;
+            while j + 4 < au.len() {
+                if au[j..j + 3] == [0, 0, 1] && au[j + 3] & 0x1f == 5 {
+                    key = true;
+                }
+                j += 1;
+            }
+            (au, key)
+        })
+        .collect()
+}
+
+fn packet(au: &[u8], key: bool, pts: i64) -> EncodedPacket {
+    let mut raw = Packet::copy(au);
+    raw.set_pts(Some(pts));
+    raw.set_dts(Some(pts));
+    if key {
+        raw.set_flags(Flags::KEY);
+    }
+    EncodedPacket::from_packet(raw)
+}
+
+fn token() -> String {
+    URL_SAFE_NO_PAD.encode((0..32u8).map(|i| i.wrapping_mul(7)).collect::<Vec<_>>())
+}
+
+struct Rig {
+    rung: Arc<CliCastSrt>,
+    registry: OutputWindowRegistry,
+    _factory: Arc<SubscriptionFactory>,
+    labels: Arc<OutputLabels>,
+    port: u16,
+}
+
+fn free_port() -> u16 {
+    std::net::UdpSocket::bind("[::1]:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn rig() -> Rig {
+    let mut b = binding("cast-1", 0);
+    b.audio.clear();
+    b.video.coded_width = 320;
+    b.video.coded_height = 180;
+    let generation = b.config_generation;
+    let (registry, factory) = OutputWindowRegistry::new(vec![b], generation).unwrap();
+    let factory = Arc::new(factory);
+    let slot = window_subscription_slot();
+    slot.store(Some(Arc::clone(&factory)));
+    let port = free_port();
+    let rung = CliCastSrt::new(
+        {
+            let mut c = CastSrtConfig::default();
+            c.enabled = true;
+            c.port = port;
+            c.latency_ms = 120;
+            c
+        },
+        Some(slot),
+    );
+    rung.start().unwrap();
+    let start = Instant::now();
+    while !rung.running() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "listener did not start: {:?}",
+            rung.last_error()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let labels = Arc::new(OutputLabels::new());
+    labels.record(&Component::Video, 0, 77);
+    labels.set_labelled_through(u64::MAX / 2);
+    Rig {
+        rung,
+        registry,
+        _factory: factory,
+        labels,
+        port,
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.rung.shutdown();
+    }
+}
+
+fn attachment(r: &Rig, stream: &str) -> Arc<CastAttachment> {
+    Arc::new(CastAttachment::new(
+        stream,
+        "cast-1",
+        "srt",
+        Arc::clone(&r.labels),
+        Clearance::of(&r.labels.current()),
+    ))
+}
+
+fn ok_register() -> Registrar {
+    Arc::new(|_| true)
+}
+
+fn issue(r: &Rig, stream: &str, tok: &str) -> (String, Arc<CastAttachment>) {
+    let a = attachment(r, stream);
+    let offer = r
+        .rung
+        .issue("cast-1", tok, Arc::clone(&a), ok_register())
+        .expect("offer");
+    (offer.sid, a)
+}
+
+fn connect(r: &Rig, sid: &str, tok: &str) -> Result<SrtSocket, multiview_srt_sys::SrtError> {
+    let pass = derive_passphrase(tok, sid).unwrap();
+    SrtSocket::connect(
+        format!("[::1]:{}", r.port).parse().unwrap(),
+        &stream_id_of(sid),
+        &pass,
+        32,
+        120,
+        Duration::from_secs(3),
+    )
+}
+
+/// Drive `n` access units (from AU `from`) into the registry, 40 ms apart in
+/// engine PTS; returns the longest a single offer took.
+fn drive(r: &mut Rig, aus: &[(Vec<u8>, bool)], from: usize, n: usize, realtime: bool) -> Duration {
+    let mut worst = Duration::ZERO;
+    for k in 0..n {
+        let (au, key) = &aus[(from + k) % aus.len()];
+        let pts = i64::try_from(from + k).unwrap();
+        let t = Instant::now();
+        r.registry.offer_complete(
+            0,
+            7,
+            &[packet(au, *key, pts)],
+            Duration::from_millis(40),
+            Instant::now(),
+        );
+        r.registry.pump(Instant::now());
+        worst = worst.max(t.elapsed());
+        if realtime {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    worst
+}
+
+fn spawn_reader(sock: SrtSocket, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 2048];
+        while !stop.load(Ordering::SeqCst) {
+            match sock.recv(&mut buf) {
+                Ok(Some(n)) => out.extend_from_slice(&buf[..n]),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        out
+    })
+}
+
+fn wait(what: &str, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "timed out: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// ADR-0114 slice 6 acceptance: a libsrt caller with the issued selector and
+/// the derived passphrase receives valid MPEG-TS whose wire PTS is engine time.
+#[test]
+fn a_libsrt_caller_with_the_selector_receives_valid_ts_in_engine_time() {
+    if !ready() {
+        return;
+    }
+    let mut r = rig();
+    let aus = access_units();
+    assert!(aus.len() >= 90 && aus[0].1, "{} AUs", aus.len());
+    let tok = token();
+    let (sid, a) = issue(&r, "s1", &tok);
+    let sock = connect(&r, &sid, &tok).expect("valid caller connects");
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = spawn_reader(sock, Arc::clone(&stop));
+    wait("attached", || r.rung.session_totals().3 == 1);
+    // Start late in the run (engine time 4 s = tick 100) at a keyframe: the
+    // sample's keyframes are at AU 0, 25, 50, 75.
+    for (k, (au, key)) in aus.iter().take(75).enumerate() {
+        let pts = 100 + i64::try_from(k).unwrap();
+        r.registry.offer_complete(
+            0,
+            7,
+            &[packet(au, *key, pts)],
+            Duration::from_millis(40),
+            Instant::now(),
+        );
+        r.registry.pump(Instant::now());
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!a.is_fenced());
+    stop.store(true, Ordering::SeqCst);
+    let ts = reader.join().unwrap();
+    assert!(ts.len() > 20_000, "{} bytes", ts.len());
+    assert_eq!(ts.len() % 188, 0, "whole TS packets");
+    assert!(ts.chunks(188).all(|p| p[0] == 0x47), "sync bytes");
+    let path = std::env::temp_dir().join(format!("cast-srt-{}.ts", std::process::id()));
+    std::fs::write(&path, &ts).unwrap();
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time,flags",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let rows: Vec<(f64, bool)> = text
+        .lines()
+        .filter_map(|l| {
+            let (t, f) = l.split_once(',')?;
+            Some((t.parse().ok()?, f.contains('K')))
+        })
+        .collect();
+    assert!(rows.len() >= 40, "decodable video packets: {text}");
+    assert!(rows[0].1, "starts on a keyframe");
+    // The first packet is a keyframe at or after tick 100 = 4.000 s; every
+    // packet is 40 ms apart: wire PTS = engine time, no offset.
+    assert!(rows[0].0 >= 4.0 - 1e-6, "first pts {}", rows[0].0);
+    let first_tick = (rows[0].0 * 25.0).round();
+    assert!(
+        (rows[0].0 * 25.0 - first_tick).abs() < 0.01,
+        "on the tick grid: {}",
+        rows[0].0
+    );
+    for pair in rows.windows(2) {
+        assert!(((pair[1].0 - pair[0].0) - 0.04).abs() < 1e-6, "{pair:?}");
+    }
+}
+
+/// Decision 5.7 table: unknown, reused, expired selectors, a wrong passphrase
+/// on a known selector, and a revoked token all get no media; a flood of
+/// wrong-passphrase handshakes neither evicts nor disturbs a playing
+/// attachment, and does not lock the valid receiver out.
+#[test]
+fn selectors_are_one_time_and_a_flood_neither_evicts_nor_locks_out() {
+    if !ready() {
+        return;
+    }
+    let mut r = rig();
+    let aus = access_units();
+    let tok = token();
+    let (sid, a) = issue(&r, "s1", &tok);
+    // Unknown selector: refused.
+    assert!(connect(&r, "AAAAAAAAAAAAAAAAAAAAAA", &tok).is_err());
+    // Right selector, wrong passphrase: refused, and the selector is NOT burned.
+    let wrong = SrtSocket::connect(
+        format!("[::1]:{}", r.port).parse().unwrap(),
+        &stream_id_of(&sid),
+        &derive_passphrase(&tok, "AAAAAAAAAAAAAAAAAAAAAA").unwrap(),
+        32,
+        120,
+        Duration::from_secs(3),
+    );
+    assert!(wrong.is_err());
+    let sock = connect(&r, &sid, &tok).expect("valid caller still connects after failures");
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = spawn_reader(sock, Arc::clone(&stop));
+    wait("attached", || r.rung.session_totals().3 == 1);
+    // The same selector again: consumed, refused.
+    assert!(connect(&r, &sid, &tok).is_err(), "a selector is used once");
+    // A flood of wrong-passphrase handshakes on a known (consumed) selector
+    // and on a fresh pending one from the same source.
+    let (sid2, a2) = issue(&r, "s2", &tok);
+    let port = r.port;
+    let flood: Vec<_> = (0..4)
+        .map(|_| {
+            let sid2 = sid2.clone();
+            std::thread::spawn(move || {
+                let mut refused = 0;
+                for _ in 0..25 {
+                    let res = SrtSocket::connect(
+                        format!("[::1]:{port}").parse().unwrap(),
+                        &stream_id_of(&sid2),
+                        "wrong-passphrase-wrong-passphrase",
+                        32,
+                        120,
+                        Duration::from_millis(400),
+                    );
+                    if res.is_err() {
+                        refused += 1;
+                    }
+                }
+                refused
+            })
+        })
+        .collect();
+    // The playing attachment keeps playing, gap free, while it runs.
+    let before = r.rung.session_totals();
+    for k in 0..50 {
+        let (au, key) = &aus[k % aus.len()];
+        r.registry.offer_complete(
+            0,
+            7,
+            &[packet(au, *key, i64::try_from(k).unwrap())],
+            Duration::from_millis(40),
+            Instant::now(),
+        );
+        r.registry.pump(Instant::now());
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let refused: u32 = flood.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(refused, 100, "every wrong-passphrase handshake refused");
+    assert!(!a.is_fenced(), "the playing attachment was not touched");
+    assert_eq!(
+        r.rung.session_totals().0,
+        before.0,
+        "no overflow, no reconnect"
+    );
+    assert!(r.rung.session_totals().2 > before.2, "still written");
+    // The pending selector of the second token survived the flood (no
+    // per-selector lockout) and its valid caller attaches.
+    assert!(!a2.is_fenced());
+    let sock2 = connect(&r, &sid2, &tok).expect("valid receiver is not locked out");
+    wait("second attached", || r.rung.session_totals().3 == 2);
+    drop(sock2);
+    stop.store(true, Ordering::SeqCst);
+    let _ = reader.join();
+    // A revoked token: the attachment is fenced before the connect; no media.
+    let (sid3, a3) = issue(&r, "s3", &tok);
+    a3.fence();
+    assert!(
+        connect(&r, &sid3, &tok).is_err(),
+        "a revoked token gets nothing"
+    );
+}
+
+/// Invariants #1 / #10: a consumer that connects and never reads, plus many
+/// connects, never makes an offer wait, never grows a queue past its caps,
+/// and the engine side recovers (session closed at the write deadline or the
+/// attachment fenced) without ever blocking the producer.
+#[test]
+fn a_slow_consumer_and_many_connects_never_block_the_producer() {
+    if !ready() {
+        return;
+    }
+    let mut r = rig();
+    // Inflate every access unit to ~200 KiB with trailing zero bytes (legal
+    // Annex-B padding): 720 AUs are ~140 MB against an 8 MiB queue cap and a
+    // 2 MiB libsrt send buffer, with a peer that never reads.
+    let aus: Vec<(Vec<u8>, bool)> = access_units()
+        .into_iter()
+        .map(|(mut au, key)| {
+            au.resize(200 * 1024, 0);
+            (au, key)
+        })
+        .collect();
+    let tok = token();
+    let (sid, a) = issue(&r, "slow", &tok);
+    // Connects and never reads.
+    let sock = connect(&r, &sid, &tok).expect("connect");
+    wait("attached", || r.rung.session_totals().3 == 1);
+    // Many connects from this source: the budget answers, nothing waits.
+    let port = r.port;
+    let many: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(move || {
+                (0..20)
+                    .filter(|_| {
+                        SrtSocket::connect(
+                            format!("[::1]:{port}").parse().unwrap(),
+                            &stream_id_of("BBBBBBBBBBBBBBBBBBBBBB"),
+                            "some-passphrase-some-passphrase",
+                            32,
+                            120,
+                            Duration::from_millis(300),
+                        )
+                        .is_err()
+                    })
+                    .count()
+            })
+        })
+        .collect();
+    // Push several times the stream's size as fast as possible (no pacing):
+    // the slow consumer cannot keep up.
+    let mut worst = Duration::ZERO;
+    for round in 0..8 {
+        worst = worst.max(drive(&mut r, &aus, round * 90, 90, false));
+        let (_, bytes) = depth_of(&r);
+        assert!(bytes <= QUEUE_BYTES, "queue bytes {bytes}");
+    }
+    let refused: usize = many.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(refused, 160);
+    assert!(
+        worst < Duration::from_millis(250),
+        "an offer took {worst:?}: the producer waited"
+    );
+    let (overflows, dropped, _, _) = r.rung.session_totals();
+    eprintln!("slow consumer: worst offer {worst:?}, overflows {overflows}, dropped {dropped}");
+    // The wedged caller ends at the write deadline or the peer-idle timeout;
+    // the engine closes it by itself, the attachment is fenced, nothing leaks.
+    // Either the queue overflowed (everything discarded, re-gated to a
+    // keyframe) or libsrt ended the wedged connection; never unbounded.
+    assert!(
+        overflows > 0 || a.is_fenced() || r.rung.session_totals().3 == 0,
+        "neither an overflow nor a close: overflows {overflows}"
+    );
+    drop(sock);
+    // Dropping the caller ends the session once the writer next sends (a
+    // write to a gone peer fails) or libsrt breaks the link (peer idle 5 s).
+    for round in 0..40 {
+        if r.rung.session_totals().3 == 0 || a.is_fenced() {
+            break;
+        }
+        drive(&mut r, &aus, round * 30, 30, true);
+    }
+    wait("the session closed", || {
+        r.rung.session_totals().3 == 0 || a.is_fenced()
+    });
+}
+
+fn depth_of(r: &Rig) -> (usize, usize) {
+    let feeds = r.rung.feeds();
+    let mut total = (0, 0);
+    for feed in feeds.values() {
+        for s in &feed.sessions.lock().unwrap().list {
+            let (p, b) = s.depth();
+            total.0 += p;
+            total.1 += b;
+        }
+    }
+    total
+}
+
+/// The queue's three ceilings, deterministically (no network): packets,
+/// bytes and age each discard everything queued and re-gate to a keyframe.
+#[test]
+fn the_attachment_queue_is_bounded_by_packets_bytes_and_age() {
+    let labels = Arc::new(OutputLabels::new());
+    let att = Arc::new(CastAttachment::new(
+        "s",
+        "cast-1",
+        "srt",
+        labels,
+        Clearance::default(),
+    ));
+    let att2 = Arc::clone(&att);
+    let key = |size: usize| packet(&vec![1u8; size], true, 0);
+    let delta = |size: usize| packet(&vec![1u8; size], false, 1);
+    assert!(matches!(key(1).kind(), StreamKind::Video));
+    let now = Instant::now();
+    // Not open: a delta is dropped, a keyframe opens.
+    let s = Session::new(Arc::clone(&att));
+    s.push(&delta(10), now);
+    assert_eq!(s.depth(), (0, 0));
+    s.push(&key(10), now);
+    for _ in 0..QUEUE_PACKETS - 1 {
+        s.push(&delta(10), now);
+    }
+    assert_eq!(s.depth().0, QUEUE_PACKETS);
+    // The 513th packet: everything discarded, gate closed.
+    s.push(&delta(10), now);
+    assert_eq!(
+        (s.depth(), s.overflows.load(Ordering::Relaxed)),
+        ((0, 0), 1)
+    );
+    s.push(&delta(10), now);
+    assert_eq!(s.depth().0, 0, "held until a keyframe");
+    s.push(&key(10), now);
+    assert_eq!(s.depth().0, 1);
+    // Bytes: 8 MiB.
+    let s = Session::new(Arc::clone(&att));
+    s.push(&key(QUEUE_BYTES / 2), now);
+    s.push(&delta(QUEUE_BYTES / 2), now);
+    assert_eq!(s.depth().1, QUEUE_BYTES);
+    s.push(&delta(1), now);
+    assert_eq!((s.depth().0, s.overflows.load(Ordering::Relaxed)), (0, 1));
+    // Age: 2 s.
+    let s = Session::new(att);
+    s.push(&key(10), now);
+    s.push(&delta(10), now + QUEUE_AGE);
+    assert_eq!(s.depth().0, 2, "at the ceiling still queued");
+    s.push(&delta(10), now + QUEUE_AGE + Duration::from_millis(1));
+    assert_eq!((s.depth().0, s.overflows.load(Ordering::Relaxed)), (0, 1));
+    // A packet larger than the byte ceiling is never queued (and clears).
+    let s = Session::new(Arc::clone(&att2));
+    s.push(&key(10), now);
+    s.push(&key(QUEUE_BYTES + 1), now);
+    assert_eq!(
+        (s.depth(), s.overflows.load(Ordering::Relaxed)),
+        ((0, 0), 1)
+    );
+    // Age at dequeue: a packet that waited past the ceiling is not sent.
+    let s = Session::new(Arc::clone(&att2));
+    s.push(
+        &key(10),
+        Instant::now()
+            .checked_sub(QUEUE_AGE + Duration::from_millis(50))
+            .unwrap(),
+    );
+    let closer = Arc::clone(&s);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        closer.close();
+    });
+    assert!(
+        s.pop().is_none(),
+        "the stale packet is discarded, nothing is sent"
+    );
+    assert_eq!(s.overflows.load(Ordering::Relaxed), 1);
+    // A push that finds the queue locked drops its packet and re-gates.
+    let s = Session::new(Arc::clone(&att2));
+    s.push(&key(10), now);
+    {
+        let _held = s.lock();
+        s.push(&delta(10), now);
+    }
+    s.push(&delta(10), now);
+    assert_eq!(s.depth().0, 0, "re-gated after contention");
+    s.push(&key(10), now);
+    assert_eq!(s.depth().0, 1);
+    // A closed session takes nothing.
+    s.close();
+    let before = s.depth();
+    s.push(&key(10), now);
+    assert_eq!(s.depth(), before);
+}

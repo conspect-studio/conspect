@@ -7,11 +7,26 @@
 //! ```
 //!
 //! `ladder` names the rungs the engine may offer a receiver on
-//! `POST /cast/<token>/ladder`, best first. `hls`, `moq` and `webrtc`
-//! exist (ADR-0114 slices 2, 4 and 5); `srt` is a reserved name that a
-//! later slice enables, and are refused until then so that a config never
-//! names a rung the build cannot serve. `hls` is the floor of every ladder
-//! and must be listed: a receiver always falls back to it.
+//! `POST /cast/<token>/ladder`, best first. `hls`, `moq`, `webrtc` and `srt`
+//! exist (ADR-0114 slices 2, 4, 5 and 6); an unknown name is refused so that
+//! a config never names a rung the build cannot serve. `hls` is the floor of
+//! every ladder and must be listed: a receiver always falls back to it.
+//!
+//! `srt` is the Android TV rung (a Cast Connect receiver app; a browser
+//! cannot open an SRT socket). It is offered only when the ladder lists it
+//! **and** `[cast.srt] enabled = true` (the listener is off by default, ADR-0114
+//! decision 4.6) **and** the receiver declares itself an Android TV app:
+//!
+//! ```toml
+//! [cast]
+//! ladder = ["srt", "moq", "webrtc", "hls"]
+//! android_tv = true            # web senders set androidReceiverCompatible
+//! [cast.srt]
+//! enabled = true
+//! port = 9010                  # UDP; dual-stack [::]; separate from any SRT output
+//! latency_ms = 250
+//! host = "cast.example.net"    # optional: the public name given to the app
+//! ```
 //!
 //! `segment_ms` is the target segment duration of every cast output's HLS
 //! stream. The encoder's GOP is 1 s, so segments are cut on every second
@@ -27,9 +42,15 @@ use serde::{Deserialize, Serialize};
 use crate::error::ConfigError;
 
 /// The rungs this build can serve.
-pub const SERVABLE_RUNGS: &[&str] = &["moq", "webrtc", "hls"];
-/// Rung names reserved for later slices of ADR-0114.
-pub const RESERVED_RUNGS: &[&str] = &["srt"];
+pub const SERVABLE_RUNGS: &[&str] = &["srt", "moq", "webrtc", "hls"];
+/// Rung names reserved for later slices of ADR-0114 (none left).
+pub const RESERVED_RUNGS: &[&str] = &[];
+/// The default UDP port of the cast SRT listener (ADR-0114 decision 4.2).
+pub const DEFAULT_SRT_PORT: u16 = 9010;
+/// The default SRT receive latency, milliseconds (ADR-0114 decision 4.5).
+pub const DEFAULT_SRT_LATENCY_MS: u32 = 250;
+/// Bounds of `[cast.srt] latency_ms` (the app accepts 20 to 8000).
+pub const SRT_LATENCY_RANGE: std::ops::RangeInclusive<u32> = 120..=2000;
 /// The cast segment durations (milliseconds) a config may choose: whole
 /// multiples of the 1 s GOP, so every cut is a keyframe.
 pub const SEGMENT_MS_CHOICES: &[u32] = &[1000, 2000];
@@ -48,6 +69,55 @@ pub struct CastConfig {
     /// `2000` (default). 1000 cuts end-to-end latency by about half.
     #[serde(default = "default_segment_ms")]
     pub segment_ms: u32,
+    /// Declare the Cast Connect Android TV receiver to web senders
+    /// (`androidReceiverCompatible`), so a cast to an Android TV with the app
+    /// installed launches it and the `srt` rung can be offered. Default off.
+    #[serde(default)]
+    pub android_tv: bool,
+    /// The cast SRT listener (`[cast.srt]`).
+    #[serde(default)]
+    pub srt: CastSrtConfig,
+}
+
+/// `[cast.srt]`: the engine's dedicated cast SRT listener (ADR-0114
+/// decision 4). Separate from every SRT output, with its own port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct CastSrtConfig {
+    /// Start the listener. Default `false`: an install whose firewall does not
+    /// forward the port would make every Android TV cast pay a failed attempt.
+    #[serde(default)]
+    pub enabled: bool,
+    /// UDP port, bound dual-stack on `[::]`. Default 9010.
+    #[serde(default = "default_srt_port")]
+    pub port: u16,
+    /// SRT receive latency told to the app, milliseconds. Default 250.
+    #[serde(default = "default_srt_latency_ms")]
+    pub latency_ms: u32,
+    /// The public host name or address given to the app. Absent: the `Host`
+    /// of the ladder request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+const fn default_srt_port() -> u16 {
+    DEFAULT_SRT_PORT
+}
+
+const fn default_srt_latency_ms() -> u32 {
+    DEFAULT_SRT_LATENCY_MS
+}
+
+impl Default for CastSrtConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_SRT_PORT,
+            latency_ms: DEFAULT_SRT_LATENCY_MS,
+            host: None,
+        }
+    }
 }
 
 const fn default_segment_ms() -> u32 {
@@ -63,6 +133,8 @@ impl Default for CastConfig {
         Self {
             ladder: default_ladder(),
             segment_ms: DEFAULT_SEGMENT_MS,
+            android_tv: false,
+            srt: CastSrtConfig::default(),
         }
     }
 }
@@ -73,7 +145,7 @@ impl CastConfig {
     pub fn with_ladder(ladder: Vec<String>) -> Self {
         Self {
             ladder,
-            segment_ms: DEFAULT_SEGMENT_MS,
+            ..Self::default()
         }
     }
 
@@ -101,6 +173,30 @@ impl CastConfig {
                 "cast.segment_ms = {} is not supported; use one of {SEGMENT_MS_CHOICES:?}",
                 self.segment_ms
             )));
+        }
+        if self.srt.port == 0 {
+            return Err(ConfigError::Validation(
+                "cast.srt.port must be a UDP port (1 to 65535)".to_owned(),
+            ));
+        }
+        if !SRT_LATENCY_RANGE.contains(&self.srt.latency_ms) {
+            return Err(ConfigError::Validation(format!(
+                "cast.srt.latency_ms = {} is outside {SRT_LATENCY_RANGE:?}",
+                self.srt.latency_ms
+            )));
+        }
+        if let Some(host) = &self.srt.host {
+            let ok = !host.is_empty()
+                && host.len() <= 253
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+            if !ok {
+                return Err(ConfigError::Validation(
+                    "cast.srt.host must be a DNS name or an IP literal without brackets or port"
+                        .to_owned(),
+                ));
+            }
         }
         if self.ladder.is_empty() {
             return Err(ConfigError::Validation(
@@ -160,8 +256,6 @@ mod tests {
         for (ladder, needle) in [
             ("[]", "empty"),
             ("[\"hls\", \"rtmp\"]", "unknown rung"),
-            ("[\"srt\", \"moq\", \"hls\"]", "not built yet"),
-            ("[\"srt\", \"hls\"]", "not built yet"),
             ("[\"hls\", \"hls\"]", "twice"),
         ] {
             let error = parse(&format!("ladder = {ladder}")).validate().unwrap_err();
@@ -189,6 +283,43 @@ mod tests {
         parse("ladder = [\"webrtc\", \"moq\", \"hls\"]")
             .validate()
             .unwrap();
+    }
+
+    /// ADR-0114 slice 6: `srt` is served by this build; the full ladder is valid
+    /// and ordered, and the listener stays off until `[cast.srt] enabled`.
+    #[test]
+    fn the_full_srt_moq_webrtc_hls_ladder_is_valid_and_srt_is_off_by_default() {
+        let config = parse("ladder = [\"srt\", \"moq\", \"webrtc\", \"hls\"]");
+        config.validate().unwrap();
+        assert_eq!(config.ladder, ["srt", "moq", "webrtc", "hls"]);
+        assert!(config.enables("srt"));
+        assert!(!config.srt.enabled, "off until configured");
+        assert!(!config.android_tv);
+        assert_eq!(config.srt.port, 9010);
+        parse("ladder = [\"srt\", \"hls\"]").validate().unwrap();
+        assert!(CastConfig::default().is_default());
+    }
+
+    #[test]
+    fn the_cast_srt_section_parses_and_is_bounded() {
+        let config = parse(
+            "android_tv = true\nladder = [\"srt\", \"hls\"]\n[srt]\nenabled = true\nport = 9011\nlatency_ms = 300\nhost = \"cast.example.net\"",
+        );
+        config.validate().unwrap();
+        assert!(config.android_tv && config.srt.enabled);
+        assert_eq!((config.srt.port, config.srt.latency_ms), (9011, 300));
+        assert!(!config.is_default());
+        for (text, needle) in [
+            ("[srt]\nport = 0", "port"),
+            ("[srt]\nlatency_ms = 5", "latency_ms"),
+            ("[srt]\nlatency_ms = 90000", "latency_ms"),
+            ("[srt]\nhost = \"a b\"", "host"),
+            ("[srt]\nhost = \"[::1]:9\"", "host"),
+        ] {
+            let error = parse(text).validate().unwrap_err();
+            assert!(error.to_string().contains(needle), "{text}: {error}");
+        }
+        assert!(toml::from_str::<CastConfig>("[srt]\npasword = \"x\"").is_err());
     }
 
     #[test]

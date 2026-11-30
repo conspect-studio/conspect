@@ -58,6 +58,10 @@ pub struct CastConfigDoc {
     /// The registered custom receiver app id (8 upper-case hex characters);
     /// `null` = none registered (use Google's Default Media Receiver).
     pub receiver_app_id: Option<String>,
+    /// `[cast] android_tv`: the web sender sets `androidReceiverCompatible`, so a
+    /// cast to an Android TV with the Conspect app installed launches it
+    /// (ADR-0114 slice 6).
+    pub android_tv: bool,
     /// Where the receiver app is served (`/cast/receiver/`).
     pub receiver_path: String,
     /// The custom message namespace.
@@ -223,6 +227,7 @@ pub(crate) async fn get_cast_config(
     }
     Ok(Json(CastConfigDoc {
         receiver_app_id: state.cast_streams.receiver_app_id(),
+        android_tv: state.cast_streams.android_tv(),
         receiver_path: RECEIVER_PATH.to_owned(),
         namespace: CAST_NAMESPACE.to_owned(),
         outputs,

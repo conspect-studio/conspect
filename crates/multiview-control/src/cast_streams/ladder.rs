@@ -309,7 +309,7 @@ impl LadderState {
 
 /// The rungs this build can serve (ADR-0114 slices 2 and 4). What a run
 /// serves at a given moment is narrower (`routes::cast_public::served_now`).
-pub const SERVED_RUNGS: &[&str] = &["moq", "webrtc", "hls"];
+pub const SERVED_RUNGS: &[&str] = &["srt", "moq", "webrtc", "hls"];
 
 /// The rung to attach and the rest, best first (decision 3, "What the
 /// engine leaves out", in that order): rungs the build or the run cannot
@@ -331,6 +331,7 @@ pub fn offer(
         .filter_map(|rung| served.iter().copied().find(|s| *s == rung))
         .filter(|rung| *rung == "hls" || !(no_frames && NEED_FRAME_COUNTER.contains(rung)))
         .filter(|rung| *rung == "hls" || !skipped(rung))
+        .filter(|rung| *rung != "srt" || declares_android_srt(probe))
         .collect();
     rungs.dedup();
     if !rungs.contains(&"hls") {
@@ -338,6 +339,32 @@ pub fn offer(
     }
     let attach = rungs.remove(0);
     (attach, rungs)
+}
+
+/// Whether the receiver declares itself the Android TV app with a libsrt at
+/// or above the listener floor 1.5.7 (`receiver.kind` `android-tv`/`android`
+/// and `caps.srt` a version string). Only a claim: it leaves the `srt` rung
+/// out for everyone else and never widens access (decision 3).
+#[must_use]
+pub fn declares_android_srt(probe: Option<&ReceiverProbe>) -> bool {
+    let Some(probe) = probe else {
+        return false;
+    };
+    if !matches!(probe.kind.as_deref(), Some("android-tv" | "android")) {
+        return false;
+    }
+    let Some(version) = probe.caps.srt.as_deref() else {
+        return false;
+    };
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    match (
+        parts.next().flatten(),
+        parts.next().flatten(),
+        parts.next().flatten(),
+    ) {
+        (Some(major), Some(minor), Some(patch)) => (major, minor, patch) >= (1, 5, 7),
+        _ => false,
+    }
 }
 
 /// A validated ladder request.
@@ -785,6 +812,13 @@ mod tests {
         );
     }
 
+    /// Declare the Android TV app with libsrt 1.5.7.
+    fn android(mut probe: ReceiverProbe) -> ReceiverProbe {
+        probe.kind = Some("android-tv".to_owned());
+        probe.caps.srt = Some("1.5.7".to_owned());
+        probe
+    }
+
     fn probe_with(frames: Option<FrameCounter>, skip: &[&str]) -> ReceiverProbe {
         ReceiverProbe {
             caps: ReceiverCaps {
@@ -803,7 +837,7 @@ mod tests {
     }
 
     /// ADR-0114 slices 4 and 5: this build serves `moq`, `webrtc` and `hls`;
-    /// `srt` is never offered, whatever the ladder enables.
+    /// `srt` is offered only to an Android TV claim (see the `frames` test).
     #[test]
     fn the_offer_of_this_build_is_moq_webrtc_then_hls() {
         let all: Vec<String> = ["srt", "moq", "webrtc", "hls"].map(String::from).to_vec();
@@ -833,14 +867,14 @@ mod tests {
         let all: Vec<String> = ["srt", "moq", "webrtc", "hls"].map(String::from).to_vec();
         let every = &["srt", "moq", "webrtc", "hls"];
         for frames in [Some(FrameCounter::Rvfc), Some(FrameCounter::Quality)] {
-            let probe = probe_with(frames, &[]);
+            let probe = android(probe_with(frames, &[]));
             assert_eq!(
                 offer(&all, every, Some(&probe)),
                 ("srt", vec!["moq", "webrtc", "hls"]),
                 "{frames:?}"
             );
         }
-        let none = probe_with(None, &[]);
+        let none = android(probe_with(None, &[]));
         assert_eq!(
             offer(&all, every, Some(&none)),
             ("srt", vec!["hls"]),
@@ -848,15 +882,36 @@ mod tests {
         );
         assert_eq!(
             offer(&all, every, None),
-            ("srt", vec!["hls"]),
-            "no probe: no counter claimed"
+            ("hls", vec![]),
+            "no probe: no android-tv claim, so no srt and no counter"
         );
         // Absent from the body is the same as null.
         let req = parse(&serde_json::json!({"v": 1, "caps": {"wt": true}})).unwrap();
         assert_eq!(req.probe.as_ref().unwrap().caps.frames, None);
+        assert_eq!(offer(&all, every, req.probe.as_ref()), ("hls", vec![]));
+        // `srt` only for an Android TV app that loaded libsrt >= 1.5.7.
+        let req = parse(
+            &serde_json::json!({"v": 1, "receiver": {"kind": "android-tv"},
+            "caps": {"srt": "1.5.7"}}),
+        )
+        .unwrap();
         assert_eq!(offer(&all, every, req.probe.as_ref()), ("srt", vec!["hls"]));
+        for (kind, srt) in [
+            ("web", "1.5.7"),
+            ("android-tv", "1.5.6"),
+            ("android-tv", "x"),
+        ] {
+            let req = parse(&serde_json::json!({"v": 1, "receiver": {"kind": kind},
+                "caps": {"srt": srt, "frames": "rvfc"}}))
+            .unwrap();
+            assert_eq!(
+                offer(&all, every, req.probe.as_ref()).0,
+                "moq",
+                "{kind} {srt}: no srt"
+            );
+        }
         // The device's skip list and the config's order apply too.
-        let skip = probe_with(Some(FrameCounter::Rvfc), &["srt", "hls"]);
+        let skip = android(probe_with(Some(FrameCounter::Rvfc), &["srt", "hls"]));
         let order: Vec<String> = ["webrtc", "moq", "hls"].map(String::from).to_vec();
         assert_eq!(
             offer(&order, every, Some(&skip)),

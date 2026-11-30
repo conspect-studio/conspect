@@ -2558,7 +2558,7 @@ msgstr "Casting"
 msgid "Casting from this browser"
 msgstr "Casting from this browser"
 
-#: src/api/castStreams.ts:176
+#: src/api/castStreams.ts:177
 msgid "Casting is not available right now: the engine has no usable cast output."
 msgstr "Casting is not available right now: the engine has no usable cast output."
 
@@ -3829,7 +3829,7 @@ msgstr "Could not measure"
 msgid "Could not plan the take"
 msgstr "Could not plan the take"
 
-#: src/api/castStreams.ts:213
+#: src/api/castStreams.ts:214
 msgid "Could not prepare the cast stream."
 msgstr "Could not prepare the cast stream."
 
@@ -5353,7 +5353,7 @@ msgstr "Events: {name}"
 msgid "Every account-side action — claim, transfer, lease, consent, enforcement change, and more. Immutable and append-only."
 msgstr "Every account-side action — claim, transfer, lease, consent, enforcement change, and more. Immutable and append-only."
 
-#: src/api/castStreams.ts:178
+#: src/api/castStreams.ts:179
 msgid "Every cast output is in use, or you have too many casts. Stop a cast and try again."
 msgstr "Every cast output is in use, or you have too many casts. Stop a cast and try again."
 
@@ -8527,7 +8527,7 @@ msgstr "No extra encoder"
 msgid "No frame-rate sample."
 msgstr "No frame-rate sample."
 
-#: src/api/castStreams.ts:180
+#: src/api/castStreams.ts:181
 msgid "No free encoder is left for this cast. Stop another output or cast what a cast output already shows."
 msgstr "No free encoder is left for this cast. Stop another output or cast what a cast output already shows."
 
@@ -10064,7 +10064,7 @@ msgstr "Preview (not on air)"
 msgid "Preview {0}"
 msgstr "Preview {0}"
 
-#: src/api/castStreams.ts:182
+#: src/api/castStreams.ts:183
 msgid "Preview and Clean need a switcher in this run. Cast Program or a source instead."
 msgstr "Preview and Clean need a switcher in this run. Cast Program or a source instead."
 
@@ -11226,7 +11226,7 @@ msgstr "Routing"
 msgid "Routing & outputs"
 msgstr "Routing & outputs"
 
-#: src/api/castStreams.ts:188
+#: src/api/castStreams.ts:189
 msgid "Routing is not available in this run, so the cast output cannot change what it shows."
 msgstr "Routing is not available in this run, so the cast output cannot change what it shows."
 
@@ -13043,7 +13043,7 @@ msgstr "Testing…"
 msgid "Text selection only — alignment, asset grid, interval order or transcript revision is unavailable."
 msgstr "Text selection only — alignment, asset grid, interval order or transcript revision is unavailable."
 
-#: src/api/castStreams.ts:190
+#: src/api/castStreams.ts:191
 msgid "That feed does not exist (any more). Choose another one."
 msgstr "That feed does not exist (any more). Choose another one."
 
@@ -13051,7 +13051,7 @@ msgstr "That feed does not exist (any more). Choose another one."
 msgid "That key was not accepted. Check it and try again."
 msgstr "That key was not accepted. Check it and try again."
 
-#: src/api/castStreams.ts:192
+#: src/api/castStreams.ts:193
 msgid "That layout cannot be cast right now."
 msgstr "That layout cannot be cast right now."
 
@@ -13119,11 +13119,11 @@ msgstr "The Cast receiver could not play this stream. Check that the address use
 msgid "The Cast request timed out."
 msgstr "The Cast request timed out."
 
-#: src/cast/castController.ts:360
+#: src/cast/castController.ts:364
 msgid "The cast settings are still loading. Try again in a moment."
 msgstr "The cast settings are still loading. Try again in a moment."
 
-#: src/cast/castController.ts:601
+#: src/cast/castController.ts:605
 msgid "The cast stream ended on the server (expired or stopped elsewhere)."
 msgstr "The cast stream ended on the server (expired or stopped elsewhere)."
 
@@ -13256,12 +13256,12 @@ msgstr "The engine did not have the cast stream ready within 15 seconds. Try aga
 msgid "The engine did not report a Cast receiver app id, so casting is disabled. Set the receiver app id in the engine configuration; Conspect never falls back to Google's Default Media Receiver."
 msgstr "The engine did not report a Cast receiver app id, so casting is disabled. Set the receiver app id in the engine configuration; Conspect never falls back to Google's Default Media Receiver."
 
-#: src/cast/castController.ts:366
+#: src/cast/castController.ts:370
 msgid "The engine has no Cast receiver app id configured, so casting is disabled. Set the receiver app id in the engine configuration (cast receiver_app_id)."
 msgstr "The engine has no Cast receiver app id configured, so casting is disabled. Set the receiver app id in the engine configuration (cast receiver_app_id)."
 
-#: src/api/castStreams.ts:194
-#: src/api/castStreams.ts:208
+#: src/api/castStreams.ts:195
+#: src/api/castStreams.ts:209
 msgid "The engine is busy and did not switch the cast output in time. Try again."
 msgstr "The engine is busy and did not switch the cast output in time. Try again."
 
@@ -13270,7 +13270,7 @@ msgid "The engine refused this plan"
 msgstr "The engine refused this plan"
 
 #. placeholder {0}: reason.slice(8)
-#: src/api/castStreams.ts:199
+#: src/api/castStreams.ts:200
 msgid "The engine refused to switch the cast output ({0})."
 msgstr "The engine refused to switch the cast output ({0})."
 
@@ -13789,7 +13789,7 @@ msgstr "This area has no cell, so nothing will render in it."
 msgid "This browser is the Cast sender; the TV fetches the stream straight from this server over HTTPS. Works wherever the engine runs, as long as the TV can reach this address."
 msgstr "This browser is the Cast sender; the TV fetches the stream straight from this server over HTTPS. Works wherever the engine runs, as long as the TV can reach this address."
 
-#: src/api/castStreams.ts:186
+#: src/api/castStreams.ts:187
 msgid "This cast output cannot be routed to another feed."
 msgstr "This cast output cannot be routed to another feed."
 
@@ -14145,11 +14145,11 @@ msgstr "Token inventory incomplete; creation disabled"
 msgid "Token revoked. Existing connected sessions are not terminated."
 msgstr "Token revoked. Existing connected sessions are not terminated."
 
-#: src/api/castStreams.ts:205
+#: src/api/castStreams.ts:206
 msgid "Too many cast requests. Wait a moment and try again."
 msgstr "Too many cast requests. Wait a moment and try again."
 
-#: src/api/castStreams.ts:184
+#: src/api/castStreams.ts:185
 msgid "Too many layouts are on air at once. Cast something else or free a layout output."
 msgstr "Too many layouts are on air at once. Cast something else or free a layout output."
 
@@ -15314,7 +15314,7 @@ msgstr "Yes"
 msgid "yes — no frame for 2 s"
 msgstr "yes — no frame for 2 s"
 
-#: src/api/castStreams.ts:202
+#: src/api/castStreams.ts:203
 msgid "You are not allowed to cast this feed or use this cast output."
 msgstr "You are not allowed to cast this feed or use this cast output."
 

@@ -344,6 +344,94 @@ impl StreamCodecParameters {
         }
     }
 
+    /// Parameters for a video stream rebuilt from an opened rendition's
+    /// descriptor (no encoder instance on this thread): `h264` or `hevc`,
+    /// coded size and the codec record. Pass `extradata` only when the packets
+    /// are length-prefixed (avcC/hvcC); for Annex-B packets pass empty
+    /// (parameter sets travel in band) so a muxer never converts twice.
+    ///
+    /// # Errors
+    /// [`FfmpegError::FrameMismatch`] for an unknown codec, a zero size or an
+    /// allocation failure.
+    #[allow(unsafe_code)]
+    pub fn for_video(
+        codec: &str,
+        width: u32,
+        height: u32,
+        extradata: &[u8],
+    ) -> crate::error::Result<Self> {
+        let id = match codec {
+            "h264" => ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264,
+            "hevc" => ffmpeg::ffi::AVCodecID::AV_CODEC_ID_HEVC,
+            _ => return Err(crate::error::FfmpegError::FrameMismatch("video codec")),
+        };
+        let (w, h) = (
+            i32::try_from(width).map_err(|_| crate::error::FfmpegError::FrameMismatch("width"))?,
+            i32::try_from(height)
+                .map_err(|_| crate::error::FfmpegError::FrameMismatch("height"))?,
+        );
+        if w <= 0 || h <= 0 {
+            return Err(crate::error::FfmpegError::FrameMismatch("size"));
+        }
+        let mut parameters = codec::Parameters::new();
+        // SAFETY: `parameters` exclusively owns a fresh AVCodecParameters; only
+        // plain scalar fields are written, and `set_extradata` below owns the
+        // one allocation.
+        unsafe {
+            let raw = parameters.as_mut_ptr();
+            (*raw).codec_type = ffmpeg::ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
+            (*raw).codec_id = id;
+            (*raw).width = w;
+            (*raw).height = h;
+        }
+        set_extradata(&mut parameters, extradata)?;
+        Ok(Self {
+            parameters,
+            configured_bit_rate: None,
+            video_dimensions: Some((width, height)),
+        })
+    }
+
+    /// Parameters for an AAC-LC audio stream rebuilt from a descriptor:
+    /// sample rate, channel count and the `AudioSpecificConfig`.
+    ///
+    /// # Errors
+    /// [`FfmpegError::FrameMismatch`] for a zero rate/channel count or an
+    /// allocation failure.
+    #[allow(unsafe_code)]
+    pub fn for_aac(
+        sample_rate: u32,
+        channels: u32,
+        audio_specific_config: &[u8],
+    ) -> crate::error::Result<Self> {
+        let (rate, ch) = (
+            i32::try_from(sample_rate)
+                .map_err(|_| crate::error::FfmpegError::FrameMismatch("sample rate"))?,
+            i32::try_from(channels)
+                .map_err(|_| crate::error::FfmpegError::FrameMismatch("channels"))?,
+        );
+        if rate <= 0 || ch <= 0 || audio_specific_config.is_empty() {
+            return Err(crate::error::FfmpegError::FrameMismatch("aac"));
+        }
+        let mut parameters = codec::Parameters::new();
+        // SAFETY: as in `for_video`: a fresh exclusively-owned allocation,
+        // plain scalar writes (`ch_layout.nb_channels` for an unspecified
+        // layout, which libav's TS muxer accepts).
+        unsafe {
+            let raw = parameters.as_mut_ptr();
+            (*raw).codec_type = ffmpeg::ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+            (*raw).codec_id = ffmpeg::ffi::AVCodecID::AV_CODEC_ID_AAC;
+            (*raw).sample_rate = rate;
+            (*raw).ch_layout.nb_channels = ch;
+        }
+        set_extradata(&mut parameters, audio_specific_config)?;
+        Ok(Self {
+            parameters,
+            configured_bit_rate: None,
+            video_dimensions: None,
+        })
+    }
+
     /// Configured encoder bitrate in bits per second, if specified.
     #[must_use]
     pub fn bit_rate(&self) -> Option<u64> {
@@ -586,6 +674,32 @@ pub(crate) fn nal_framing_from_config(
         return None;
     }
     Some(NalFraming::LengthPrefixed { nal_length_size })
+}
+
+/// Give `parameters` a padded copy of `extradata` (empty: none).
+#[allow(unsafe_code)]
+fn set_extradata(parameters: &mut codec::Parameters, extradata: &[u8]) -> crate::error::Result<()> {
+    if extradata.is_empty() {
+        return Ok(());
+    }
+    let len = i32::try_from(extradata.len())
+        .map_err(|_| crate::error::FfmpegError::FrameMismatch("extradata"))?;
+    let padded =
+        extradata.len() + usize::try_from(ffmpeg::ffi::AV_INPUT_BUFFER_PADDING_SIZE).unwrap_or(64);
+    // SAFETY: `av_mallocz` returns an owned zeroed buffer (or null, checked);
+    // ownership passes to the parameters, whose destructor `av_free`s it. The
+    // copy stays inside the `extradata.len()` bytes written.
+    unsafe {
+        let buf = ffmpeg::ffi::av_mallocz(padded).cast::<u8>();
+        if buf.is_null() {
+            return Err(crate::error::FfmpegError::FrameMismatch("extradata alloc"));
+        }
+        std::ptr::copy_nonoverlapping(extradata.as_ptr(), buf, extradata.len());
+        let raw = parameters.as_mut_ptr();
+        (*raw).extradata = buf;
+        (*raw).extradata_size = len;
+    }
+    Ok(())
 }
 
 impl Clone for StreamCodecParameters {

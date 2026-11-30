@@ -40,7 +40,7 @@ impl TokenDigest {
 /// Fill `buf` from the OS CSPRNG. `uuid` v4 is getrandom-backed (the same
 /// source `tls_setup/code.rs` uses); each 16-byte draw carries 122 random
 /// bits, mixed through SHA-256 so every output byte is uniform.
-fn random_bytes(buf: &mut [u8]) {
+pub(crate) fn random_bytes(buf: &mut [u8]) {
     for chunk in buf.chunks_mut(16) {
         let mut hasher = Sha256::new();
         hasher.update(uuid::Uuid::new_v4().into_bytes());
