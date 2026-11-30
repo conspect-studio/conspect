@@ -913,7 +913,6 @@ async fn serve_control_plane(
             ice_tcp_lane,
         );
         multiview_cli::cast_output::install_cast_webrtc(unified.cast_webrtc);
-        start_cast_srt(config);
         (unified.whep, unified.whip, unified.whep_output)
     };
     #[cfg(not(feature = "webrtc-native"))]
@@ -1231,6 +1230,7 @@ async fn run_pipeline_until_ctrl_c(
         ));
         multiview_cli::cast_output::install_cast_outputs(Some(pipeline.cast_outputs()));
         multiview_cli::cast_output::install_cast_windows(Some(pipeline.window_subscriptions()));
+        start_cast_srt(config);
         multiview_cli::output_routing_control::install_program_metrics(Some(
             pipeline.program_metrics(),
         ));
@@ -2197,7 +2197,7 @@ fn start_cast_srt(config: &MultiviewConfig) {
     }
 }
 
-#[cfg(not(all(feature = "ffmpeg", feature = "srt-libsrt")))]
+#[cfg(all(feature = "ffmpeg", not(feature = "srt-libsrt")))]
 fn start_cast_srt(config: &MultiviewConfig) {
     if config.cast.enables("srt") && config.cast.srt.enabled {
         tracing::warn!(

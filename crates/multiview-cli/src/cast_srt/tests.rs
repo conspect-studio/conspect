@@ -572,7 +572,9 @@ fn the_attachment_queue_is_bounded_by_packets_bytes_and_age() {
     let s = Session::new(Arc::clone(&att2));
     s.push(
         &key(10),
-        Instant::now() - QUEUE_AGE - Duration::from_millis(50),
+        Instant::now()
+            .checked_sub(QUEUE_AGE + Duration::from_millis(50))
+            .unwrap(),
     );
     let closer = Arc::clone(&s);
     std::thread::spawn(move || {
