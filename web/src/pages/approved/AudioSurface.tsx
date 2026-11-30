@@ -56,7 +56,13 @@ export function AudioLoudnessReadout({
       </span>
       {value === undefined ? (
         <span className="sr-only">
-          <Trans>Unknown: no current loudness telemetry</Trans>
+          {/* Same "no measured level" wording as the Program loudness panel
+              (LoudnessMeterView) — one reading reported once, in one voice. */}
+          {loudness.status === 'open' ? (
+            <Trans>Waiting for loudness telemetry…</Trans>
+          ) : (
+            <Trans>Waiting for loudness telemetry (realtime offline)…</Trans>
+          )}
         </span>
       ) : null}
       {momentary === undefined ? null : (
@@ -184,12 +190,18 @@ export function AudioMasterRegion({
             <Trans>MUTE</Trans>
           </Button>
         </div>
-        <p className="strip-status" data-testid="audio-master-unavailable">
-          {reason}. <Trans>Adjust each included input strip to change the mix; this is not a single master control.</Trans>
-        </p>
         {children}
       </section>
+      {/* Normal-size, left-aligned, beside the PROGRAM strip — never the
+          smallest text on the page and never nested inside the disabled
+          strip card (round-1 presentation fix). */}
+      <p className="audio-master-note text-sm text-left" data-testid="audio-master-unavailable">
+        {reason}. <Trans>Adjust each included input strip to change the mix; this is not a single master control.</Trans>
+      </p>
       <div className="mix-note">
+        <h3 className="monitor-heading text-sm font-medium">
+          <Trans>Monitoring limitations</Trans>
+        </h3>
         <p className="monitor-line" data-testid="audio-monitor-unavailable">
           <Trans>
             LISTEN (PFL) is unavailable: it cannot solo a source here. Use a separate external

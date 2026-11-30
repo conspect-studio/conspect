@@ -344,7 +344,9 @@
 }
 [data-approved-page="audio"] [data-testid="audio-toolbar"] [role="status"]:empty { display: none; }
 [data-approved-page="audio"] [data-testid="audio-toolbar"] [role="status"] { flex: 1 1 100%; }
-[data-approved-page="audio"] .audio-draft-note { font-size: 12px; color: var(--text-3); order: -1; margin-right: auto; }
+/* Round 1 (gate): the draft note sits immediately beside Save (its DOM
+   neighbour), never floated away from it to the toolbar's far edge. */
+[data-approved-page="audio"] .audio-draft-note { font-size: 12px; color: var(--text-3); }
 [data-approved-page="audio"] [data-testid="audio-toolbar"] > button { padding-top: 0; padding-bottom: 0; }
 
 /* Strip header: name only; dB line + peak chip under the fader. */
@@ -481,12 +483,13 @@
    PROGRAM strip + meters + loudness as one horizontal row UNDER the bank. <1280: compact 2-column block. ---- */
 [data-approved-page="audio"] .strip-master{align-items:stretch}
 @media (min-width:1024px){
-  [data-approved-page="audio"] .mixer{grid-template-columns:minmax(0,1fr) 232px;grid-template-rows:auto auto auto;align-items:start}
+  [data-approved-page="audio"] .mixer{grid-template-columns:minmax(0,1fr) 232px;grid-template-rows:auto auto auto auto;align-items:start}
   [data-approved-page="audio"] .master-col{display:contents}
   [data-approved-page="audio"] .master-col>.hidden.lg\:block{grid-column:2;grid-row:1;display:block;min-width:0}
   [data-approved-page="audio"] .master-col>.lg\:hidden{display:none}
   [data-approved-page="audio"] .master-col>.strip-master{grid-column:1/-1;grid-row:2;width:auto;max-width:none}
-  [data-approved-page="audio"] .master-col>.mix-note{grid-column:1/-1;grid-row:3}
+  [data-approved-page="audio"] .master-col>.audio-master-note{grid-column:1/-1;grid-row:3}
+  [data-approved-page="audio"] .master-col>.mix-note{grid-column:1/-1;grid-row:4}
   [data-approved-page="audio"] .mixer-main{grid-row:1}
 }
 @media (min-width:768px){
@@ -509,7 +512,8 @@
   [data-approved-page="audio"] .mixer-main{grid-column:1;grid-row:1}
   [data-approved-page="audio"] .master-col>.hidden.lg\:block{grid-column:1;grid-row:2}
   [data-approved-page="audio"] .master-col>.strip-master{grid-row:3}
-  [data-approved-page="audio"] .master-col>.mix-note{grid-row:4}
+  [data-approved-page="audio"] .master-col>.audio-master-note{grid-row:4}
+  [data-approved-page="audio"] .master-col>.mix-note{grid-row:5}
   [data-approved-page="audio"] .strip-bank [data-testid="audio-strip"]{min-width:0}
   [data-approved-page="audio"] [data-testid="audio-mix-overview"] ul{grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
   [data-approved-page="audio"] .mo-row{flex-wrap:nowrap;min-height:44px}
@@ -538,3 +542,9 @@
   }
   [data-approved-page="audio"] .strip-bank [data-testid="audio-strip-name"] { overflow-wrap: anywhere; }
 }
+
+/* ---- Round 1 (gate): the master gain/mute note is normal body-size text,
+   left-aligned, beside the PROGRAM strip — not the smallest text on the page
+   and not nested inside the disabled strip card. ---- */
+[data-approved-page="audio"] .audio-master-note { margin: 0; color: var(--text-1); text-align: left; }
+[data-approved-page="audio"] .monitor-heading { margin: 0 0 4px; color: var(--text-1); }

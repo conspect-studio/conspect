@@ -656,7 +656,6 @@ function SelectableTracks({ form }: { readonly form: AudioFormState }): JSX.Elem
         <HelpLink
           to="/help/concepts/glossary"
           label={t`Glossary: program bus and tracks`}
-          compact
         />
       </h2>
       <ul data-testid="audio-tracks-list" className="mt-2 flex flex-wrap gap-2">
@@ -897,10 +896,7 @@ function MixOverview({
         </li>
         {form.routes.length === 0 ? (
           <li className="p-2 text-sm text-muted-foreground">
-            <Trans>
-              No routes yet — without routes Conspect carries no managed
-              audio.
-            </Trans>
+            <Trans>Nothing on the mix</Trans>
           </li>
         ) : (
           form.routes.map((route, index) => (
@@ -1033,6 +1029,13 @@ export function AudioPage(): JSX.Element {
     if (errors !== undefined) {
       setErrors(validateAudioForm(next));
     }
+  };
+
+  /** Stage one new, empty route — the single code path both the toolbar
+   * "Add route" button and the page empty-state's primary action use. */
+  const addRoute = (): void => {
+    if (form === undefined) return;
+    update({ ...form, routes: [...form.routes, emptyAudioRoute()] }, [...rowIds, Math.max(nextRowId.current++, ...rowIds.map((id) => id + 1))]);
   };
 
   const setStripDetailsOpen = (index: number, next: boolean): void => {
@@ -1298,12 +1301,24 @@ export function AudioPage(): JSX.Element {
               <Trans>Mix bank</Trans>
             </h3>
             {form.routes.length === 0 ? (
-              <p className="text-sm text-muted-foreground">
-                <Trans>
-                  No routes yet — without routes Conspect carries no
-                  managed audio.
-                </Trans>
-              </p>
+              <div className="flex flex-col gap-3">
+                <p className="text-sm text-muted-foreground">
+                  <Trans>
+                    No routes yet — without routes Conspect carries no
+                    managed audio.
+                  </Trans>
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  data-testid="audio-empty-add-route"
+                  className="h-auto min-h-12 min-w-12 max-w-full self-start whitespace-normal break-words px-4"
+                  onClick={addRoute}
+                >
+                  <Plus aria-hidden="true" />
+                  <Trans>Add route</Trans>
+                </Button>
+              </div>
             ) : (
               <div className="strip-bank">
                 {form.routes.map((route, index) => (
@@ -1443,9 +1458,7 @@ export function AudioPage(): JSX.Element {
               variant="outline"
               data-testid="audio-add-route"
               className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words px-4"
-              onClick={(): void => {
-                update({ ...form, routes: [...form.routes, emptyAudioRoute()] }, [...rowIds, Math.max(nextRowId.current++, ...rowIds.map((id) => id + 1))]);
-              }}
+              onClick={addRoute}
             >
               <Plus aria-hidden="true" />
               <Trans>Add route</Trans>
@@ -1524,8 +1537,18 @@ export function AudioPage(): JSX.Element {
               <Trans>
                 Route each input's audio: program-mix membership and discrete tracks.
               </Trans>
-              <HelpLink to="/help/features#outputs" label={t`About outputs and audio`} />
+              {/* The "About outputs and audio" link already appears once, in
+                  the page header beside the title (AudioSurface's sub) — kept
+                  there only, per the round-1 presentation fix. */}
             </p>
+            {form.routes.length === 0 ? (
+              <p
+                data-testid="audio-no-routing-note"
+                className="rounded-md border p-3 text-sm text-muted-foreground"
+              >
+                <Trans>No inputs routed yet</Trans>
+              </p>
+            ) : null}
             <div className="max-w-full min-w-0 [&_button]:min-h-12 [&_button]:max-w-full [&_button]:whitespace-normal [&_button]:break-words"><ExportConfigButton compact /></div>
           </div>
           <ApplySemanticsCallout
