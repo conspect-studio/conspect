@@ -1186,8 +1186,9 @@ pub const ANCHOR_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// A decoded block held at the queue head, unplaceable, for this long means the
 /// rail is wedged (placed stays 0, the queue fills, decoding freezes) while the
 /// source still reads as ready: the connection is ended so the supervisor
-/// reopens it with its bounded backoff. Longer than [`ANCHOR_WAIT`] so an
-/// ordinary slow video anchor never trips it.
+/// reopens it with its bounded backoff. It counts only while a video anchor IS
+/// published (waiting for the first usable video stamp never trips it), and with
+/// `require_video_anchor` set [`ANCHOR_WAIT`] is no escape hatch for such a hold.
 pub const HELD_STALL: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// Frames a live timeline store retains: 30 s at 48 kHz.
@@ -1736,7 +1737,9 @@ impl Placer {
                 }
             }
         }
-        self.held_since = if held && batch.is_empty() {
+        // Only a hold DESPITE a published video anchor is a wedge; waiting for the
+        // first usable video stamp (startup, video reconnect) is not.
+        self.held_since = if held && batch.is_empty() && latest.is_some() {
             Some(self.held_since.unwrap_or(now))
         } else {
             None
@@ -3493,7 +3496,7 @@ mod resync_tests {
             },
             &store,
             &stop,
-            &|| None,
+            &|| Some(anchor(1, 1000 * SEC, 100 * SEC)), // published, but maps this audio far ahead: never placeable
             std::time::Duration::from_secs(3),
             std::time::Duration::from_secs(20),
             None,
@@ -3504,6 +3507,42 @@ mod resync_tests {
         assert!(!stop.load(std::sync::atomic::Ordering::Acquire));
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
         assert_eq!(store.buffered_frames(), 0);
+    }
+
+    /// Waiting for the first usable video stamp is not a wedge: no reopen.
+    #[test]
+    fn waiting_for_a_video_anchor_does_not_trip_the_watchdog() {
+        use std::sync::atomic::AtomicBool;
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 288_000);
+        let stop = AtomicBool::new(false);
+        let mut raw = 100 * SEC;
+        let start = std::time::Instant::now();
+        anchored_publish_loop_with_stall(
+            || {
+                if start.elapsed() > std::time::Duration::from_millis(1500) {
+                    stop.store(true, std::sync::atomic::Ordering::Release);
+                    return Ok(None);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let block = AudioBlock::from_interleaved(format, vec![0.1; 2 * 960])?;
+                raw += 20_000_000;
+                Ok(Some((
+                    block,
+                    multiview_core::time::MediaTime::from_nanos(raw),
+                )))
+            },
+            &store,
+            &stop,
+            &|| None,
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(20),
+            None,
+            "test",
+            true,
+            std::time::Duration::from_millis(400),
+        );
+        assert!(start.elapsed() >= std::time::Duration::from_millis(1500));
     }
 
     /// A healthy anchored rail is never reopened by the watchdog.
