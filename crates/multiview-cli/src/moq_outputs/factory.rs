@@ -1767,6 +1767,9 @@ mod tests {
             channels: 2,
             config: Some(vec![0x11, 0x90]),
             time_base: Rational::new(1, 48_000),
+            language: None,
+            title: None,
+            carried: true,
         }
     }
     fn binding(

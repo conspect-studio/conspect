@@ -54,7 +54,7 @@ pub const QUEUE_BYTES: usize = 8 * 1024 * 1024;
 /// age ceilings are unchanged, so memory stays bounded by `QUEUE_BYTES`.
 pub const QUEUE_PACKETS_PER_EXTRA_AUDIO: usize = 128;
 /// Bounded `try_lock` attempts a push makes before it drops and re-gates.
-const LOCK_SPINS: u32 = 64;
+const LOCK_SPINS: u32 = 16;
 /// The oldest queued packet may be this old: 2 s.
 pub const QUEUE_AGE: Duration = Duration::from_secs(2);
 /// `SRTO_SNDBUF`: 2 MiB (libsrt's default is about 12 MiB).
@@ -385,12 +385,27 @@ fn spec_of(binding: &EffectiveBinding) -> Option<StreamSpec> {
     })
 }
 
+/// A menu label safe for the public ladder JSON and the TV menu: printable
+/// characters only (no controls, no `"`), at most 64 characters, never empty.
+fn menu_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .take(64)
+        .collect();
+    if cleaned.trim().is_empty() {
+        "Audio".to_owned()
+    } else {
+        cleaned
+    }
+}
+
 /// The audio menu the ladder answer carries, in PMT order.
 fn tracks_of(spec: &StreamSpec) -> Vec<SrtTrack> {
     spec.audio
         .iter()
         .map(|a| SrtTrack {
-            name: a.name.clone(),
+            name: menu_name(&a.name),
             language: a.language.clone(),
         })
         .collect()
@@ -950,10 +965,12 @@ impl FeedWorker {
                     out.push((Component::Video, tick_of(pts, self.video, self.cadence)?));
                 }
                 kind => {
-                    // A stream the program does not describe has no identity:
-                    // the caller fences (never serves unlabelled audio).
-                    let (_, component, base, span) =
-                        self.audio.iter().find(|(k, _, _, _)| *k == kind)?;
+                    let Some((_, component, base, span)) =
+                        self.audio.iter().find(|(k, _, _, _)| *k == kind)
+                    else {
+                        // Not an audio stream of this program: the writer skips it.
+                        continue;
+                    };
                     let first = tick_of(pts, *base, self.cadence)?;
                     let last = tick_of(pts.checked_add(*span - 1)?, *base, self.cadence)?;
                     if last < first || last - first > 64 {
@@ -1003,6 +1020,12 @@ impl FeedWorker {
         self.stats.windows.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         for packet in packets {
+            if packet.kind() != StreamKind::Video
+                && !self.audio.iter().any(|(k, _, _, _)| *k == packet.kind())
+            {
+                // Not carried by this program: never queued.
+                continue;
+            }
             for s in &passed {
                 s.push(packet, now);
             }
@@ -1025,3 +1048,13 @@ fn tick_of(pts: i64, base: Rational, cadence: Rational) -> Option<u64> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod name_tests {
+    #[test]
+    fn menu_names_are_bounded_and_printable() {
+        assert_eq!(super::menu_name("a\u{7}\"b"), "ab");
+        assert_eq!(super::menu_name(&"x".repeat(500)).len(), 64);
+        assert_eq!(super::menu_name("\n"), "Audio");
+    }
+}
