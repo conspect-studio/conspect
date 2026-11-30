@@ -82,7 +82,8 @@ fn serve_connection(stream: TcpStream) -> io::Result<Vec<String>> {
 fn play(
     open: impl FnOnce(&Path) -> multiview_ffmpeg::Result<AudioFileDecoder>,
 ) -> (usize, Vec<Vec<String>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    // IPv6-first: loopback is [::1] (repo rule), not 127.0.0.1.
+    let listener = TcpListener::bind("[::1]:0").expect("bind IPv6 loopback");
     let url = format!(
         "http://{}{PLAYLIST_PATH}",
         listener.local_addr().expect("loopback address")
