@@ -693,6 +693,15 @@
  .production-desk[data-dense=true] .bd-wall-tile>small{top:2px;left:2px;font-size:9px;line-height:12px;padding:0 2px}
  .production-desk[data-dense=true] .bd-wall-tile>span:last-child{top:2px;bottom:auto;right:2px;font-size:8px;line-height:10px;padding:0 2px;max-width:65px}
  .production-desk[data-dense=true] .bd-wall-tile .bd-source-picture{height:calc(100% - 20px)}
+ /* At this short height the fixed desk-grid row budget leaves the wall too
+    short for --desk-rows (computed off the always-8-column dense layout) to
+    give every .bd-wall-tile its 44px min-height without rows overlapping
+    (#647 overlap defect @1366x650/24 sources). Ultra-dense (>16 sources)
+    switches the wall grid itself to 12 columns/2 rows here, which is enough
+    for up to 24 tiles (ceil(24/12)=2) and halves the row count the 44px
+    minimum has to fit into, instead of the 3 rows --desk-rows would ask
+    for. */
+ .production-desk[data-ultra-dense=true] .bd-wall-grid{grid-template-columns:repeat(12,minmax(0,1fr));grid-template-rows:repeat(2,minmax(0,1fr))}
 }
 
 /* Narrow production desks retain readable controls instead of clipped labels. */
