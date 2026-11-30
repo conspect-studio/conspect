@@ -65,6 +65,9 @@ struct Queue {
     /// `false` until a video keyframe arrives (startup and after an overflow).
     open: bool,
     closed: bool,
+    /// Set (without the lock) by a push that lost the race for it: the
+    /// next locked operation clears the queue and re-gates to a keyframe.
+    regate: bool,
 }
 
 /// One attached app: its queue, its writer's wake-up and its counters.
@@ -73,6 +76,8 @@ pub(crate) struct Session {
     queue: Mutex<Queue>,
     wake: Condvar,
     stop: Arc<AtomicBool>,
+    /// A push found the queue locked and dropped its packet.
+    contended: AtomicBool,
     /// Queue overflows (everything discarded, re-gated to a keyframe).
     pub(crate) overflows: AtomicU64,
     /// Packets discarded for any reason (gate closed, overflow).
@@ -90,9 +95,11 @@ impl Session {
                 bytes: 0,
                 open: false,
                 closed: false,
+                regate: false,
             }),
             wake: Condvar::new(),
             stop: Arc::new(AtomicBool::new(false)),
+            contended: AtomicBool::new(false),
             overflows: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             written: AtomicU64::new(0),
@@ -121,11 +128,40 @@ impl Session {
     /// hand the muxer frames whose reference is gone).
     pub(crate) fn push(&self, packet: &EncodedPacket, now: Instant) {
         let key = matches!(packet.kind(), StreamKind::Video) && packet.is_keyframe();
-        let mut q = self.lock();
+        let size = packet.len();
+        // The feed worker never WAITS for the writer: when the lock is held
+        // (the writer is popping) this packet is dropped and the session is
+        // flagged to re-gate to the next keyframe (invariant #10).
+        let mut q = match self.queue.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.contended.store(true, Ordering::Release);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
         if q.closed {
             return;
         }
-        let size = packet.len();
+        if self.contended.swap(false, Ordering::AcqRel) || q.regate {
+            q.regate = false;
+            q.packets.clear();
+            q.bytes = 0;
+            q.open = false;
+        }
+        // A packet that alone exceeds the byte ceiling is never queued.
+        if size > QUEUE_BYTES {
+            let n = u64::try_from(q.packets.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            self.dropped.fetch_add(n, Ordering::Relaxed);
+            self.overflows.fetch_add(1, Ordering::Relaxed);
+            q.packets.clear();
+            q.bytes = 0;
+            q.open = false;
+            return;
+        }
         let stale = q
             .packets
             .front()
@@ -162,8 +198,22 @@ impl Session {
             if q.closed {
                 return None;
             }
-            if let Some((_, packet)) = q.packets.pop_front() {
+            if let Some((at, packet)) = q.packets.pop_front() {
                 q.bytes = q.bytes.saturating_sub(packet.len());
+                // The age ceiling holds at dequeue too: after a blocked
+                // write nothing older than QUEUE_AGE is sent; the whole queue
+                // is discarded and the session re-gates to a keyframe.
+                if Instant::now().saturating_duration_since(at) > QUEUE_AGE {
+                    let n = u64::try_from(q.packets.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(1);
+                    self.dropped.fetch_add(n, Ordering::Relaxed);
+                    self.overflows.fetch_add(1, Ordering::Relaxed);
+                    q.packets.clear();
+                    q.bytes = 0;
+                    q.open = false;
+                    continue;
+                }
                 return Some(packet);
             }
             let (guard, _) = self
@@ -195,6 +245,16 @@ struct StreamSpec {
 fn spec_of(binding: &EffectiveBinding) -> Option<StreamSpec> {
     use multiview_ffmpeg::NalFraming;
     if binding.video.framing != NalFraming::AnnexB {
+        return None;
+    }
+    // The first version carries the program-audio slot only. An output with
+    // discrete audio tracks is withheld from SRT (the ladder offers the next
+    // rung) rather than silently dropping its tracks.
+    if binding
+        .audio
+        .iter()
+        .any(|a| !matches!(a.kind, StreamKind::Audio))
+    {
         return None;
     }
     let codec = match binding.video.codec_id.as_str() {

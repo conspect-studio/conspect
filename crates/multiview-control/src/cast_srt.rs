@@ -344,27 +344,32 @@ pub struct Budgets {
 #[derive(Debug)]
 struct BudgetState {
     listener: Bucket,
-    sources: HashMap<[u8; 8], Bucket>,
-    order: VecDeque<[u8; 8]>,
+    sources: HashMap<[u8; 9], Bucket>,
+    order: VecDeque<[u8; 9]>,
 }
 
 /// The budget key of `peer`: an IPv4 address, or an IPv6 /64.
-fn source_key(peer: Option<SocketAddr>) -> [u8; 8] {
+fn source_key(peer: Option<SocketAddr>) -> [u8; 9] {
+    let mut key = [0u8; 9];
     match peer.map(|p| p.ip()) {
         Some(IpAddr::V4(v4)) => {
-            let mut key = [0u8; 8];
             key[0] = 4;
             key[1..5].copy_from_slice(&v4.octets());
-            key
         }
         Some(IpAddr::V6(v6)) => {
-            let o = v6.octets();
-            let mut key = [0u8; 8];
-            key.copy_from_slice(o.get(..8).unwrap_or(&[0; 8]));
-            key
+            // A v4-mapped peer is the IPv4 host it names (same budget on
+            // either socket family).
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                key[0] = 4;
+                key[1..5].copy_from_slice(&v4.octets());
+            } else {
+                key[0] = 6;
+                key[1..9].copy_from_slice(v6.octets().get(..8).unwrap_or(&[0; 8]));
+            }
         }
-        None => [0xff; 8],
+        None => key = [0xff; 9],
     }
+    key
 }
 
 impl Default for Budgets {
@@ -519,7 +524,9 @@ mod tests {
             derive_passphrase(&token(), &s2).unwrap(),
         );
         assert_ne!(p1, p2);
-        assert!(!s1.contains(&s2[..8]) || s1[..8] != s2[..8]);
+        // No common 8-character window, and neither equals the passphrase.
+        assert!(!(0..=s1.len() - 8).any(|i| s2.contains(&s1[i..i + 8])));
+        assert!(s1 != p1[..22] && s2 != p2[..22]);
     }
 
     #[test]
@@ -582,6 +589,16 @@ mod tests {
         let later = now + Duration::from_secs(1);
         let n = (0..10).filter(|_| b.allow_at(Some(hostile), later)).count();
         assert_eq!(n, 4);
+        // Family tags: an IPv6 /64 never collides with an IPv4 host, and a
+        // v4-mapped peer shares its IPv4 host's budget.
+        let v4: SocketAddr = "4.0.0.0:1".parse().unwrap();
+        let v6_lookalike: SocketAddr = "[400::]:1".parse().unwrap();
+        assert_ne!(source_key(Some(v4)), source_key(Some(v6_lookalike)));
+        let mapped: SocketAddr = "[::ffff:198.51.100.7]:1".parse().unwrap();
+        assert_eq!(source_key(Some(mapped)), source_key(Some(other)));
+        let a: SocketAddr = "[2001:db8:1:2::1]:1".parse().unwrap();
+        let b: SocketAddr = "[2001:db8:1:3::1]:1".parse().unwrap();
+        assert_ne!(source_key(Some(a)), source_key(Some(b)), "different /64s");
         // The listener budget bounds many sources.
         let b = Budgets::new();
         let ok = (0..400u32)

@@ -484,7 +484,14 @@ fn a_slow_consumer_and_many_connects_never_block_the_producer() {
         "neither an overflow nor a close: overflows {overflows}"
     );
     drop(sock);
-    // Dropping the caller ends the session by itself (peer idle 5 s).
+    // Dropping the caller ends the session once the writer next sends (a
+    // write to a gone peer fails) or libsrt breaks the link (peer idle 5 s).
+    for round in 0..40 {
+        if r.rung.session_totals().3 == 0 || a.is_fenced() {
+            break;
+        }
+        drive(&mut r, &aus, round * 30, 30, true);
+    }
     wait("the session closed", || {
         r.rung.session_totals().3 == 0 || a.is_fenced()
     });
@@ -515,6 +522,7 @@ fn the_attachment_queue_is_bounded_by_packets_bytes_and_age() {
         labels,
         Clearance::default(),
     ));
+    let att2 = Arc::clone(&att);
     let key = |size: usize| packet(&vec![1u8; size], true, 0);
     let delta = |size: usize| packet(&vec![1u8; size], false, 1);
     assert!(matches!(key(1).kind(), StreamKind::Video));
@@ -552,8 +560,44 @@ fn the_attachment_queue_is_bounded_by_packets_bytes_and_age() {
     assert_eq!(s.depth().0, 2, "at the ceiling still queued");
     s.push(&delta(10), now + QUEUE_AGE + Duration::from_millis(1));
     assert_eq!((s.depth().0, s.overflows.load(Ordering::Relaxed)), (0, 1));
+    // A packet larger than the byte ceiling is never queued (and clears).
+    let s = Session::new(Arc::clone(&att2));
+    s.push(&key(10), now);
+    s.push(&key(QUEUE_BYTES + 1), now);
+    assert_eq!(
+        (s.depth(), s.overflows.load(Ordering::Relaxed)),
+        ((0, 0), 1)
+    );
+    // Age at dequeue: a packet that waited past the ceiling is not sent.
+    let s = Session::new(Arc::clone(&att2));
+    s.push(
+        &key(10),
+        Instant::now() - QUEUE_AGE - Duration::from_millis(50),
+    );
+    let closer = Arc::clone(&s);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        closer.close();
+    });
+    assert!(
+        s.pop().is_none(),
+        "the stale packet is discarded, nothing is sent"
+    );
+    assert_eq!(s.overflows.load(Ordering::Relaxed), 1);
+    // A push that finds the queue locked drops its packet and re-gates.
+    let s = Session::new(Arc::clone(&att2));
+    s.push(&key(10), now);
+    {
+        let _held = s.lock();
+        s.push(&delta(10), now);
+    }
+    s.push(&delta(10), now);
+    assert_eq!(s.depth().0, 0, "re-gated after contention");
+    s.push(&key(10), now);
+    assert_eq!(s.depth().0, 1);
     // A closed session takes nothing.
     s.close();
+    let before = s.depth();
     s.push(&key(10), now);
-    assert_eq!(s.depth().0, 0);
+    assert_eq!(s.depth(), before);
 }

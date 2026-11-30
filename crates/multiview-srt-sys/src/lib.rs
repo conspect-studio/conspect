@@ -688,6 +688,11 @@ fn decode_peer(ptr: *const sa::Sockaddr) -> Option<SocketAddr> {
     // struct are copied into it.
     unsafe {
         let mut storage: sa::SockaddrStorage = std::mem::zeroed();
+        // The family field of the platform's own `sockaddr` (BSD/Apple put
+        // `sa_len` first, so a raw first-byte read would be wrong there).
+        #[cfg(unix)]
+        let family = c_int::from((*ptr).sa_family);
+        #[cfg(not(unix))]
         let family = c_int::from(std::ptr::read_unaligned(ptr.cast::<sa::Family>()));
         let len = match family {
             sa::AF_INET6 => std::mem::size_of::<sa::SockaddrIn6>(),
