@@ -1601,6 +1601,8 @@ pub struct Placer {
     /// When the queue head first became (and has stayed) unplaceable for want of
     /// a usable video anchor; cleared as soon as a step does not hold.
     held_since: Option<std::time::Instant>,
+    /// Distance (frames) the held head was ahead of the cursor last step.
+    last_ahead: Option<i64>,
 }
 
 /// How often the placer logs its per-source summary.
@@ -1636,6 +1638,7 @@ impl Placer {
             require_video_anchor: false,
             late_dropped: 0,
             held_since: None,
+            last_ahead: None,
             stats: PlacerStats {
                 since: None,
                 placed: 0,
@@ -1694,7 +1697,7 @@ impl Placer {
         // The held head maps through video but lies further ahead than the
         // placement window: it becomes placeable as the cursor advances, so the
         // hold is a legitimate wait, not a wedge (see `HELD_AHEAD_MAX`).
-        let mut waiting_ahead = false;
+        let mut waiting_ahead: Option<i64> = None;
         // Scan only when the head has no mapping. Cache the newest proven
         // video-locked epoch for this pass so a long stale prefix is linear.
         let mut superseding_epoch = None;
@@ -1757,7 +1760,7 @@ impl Placer {
                     waiting_ahead = self
                         .map
                         .ahead_by(front.raw_ns, front.epoch, &queue.epochs, cursor)
-                        .is_some_and(|d| d > 0 && d.unsigned_abs() <= max_ahead);
+                        .filter(|d| *d > 0 && d.unsigned_abs() <= max_ahead);
                     break;
                 }
                 tracing::warn!(
@@ -1778,8 +1781,21 @@ impl Placer {
         }
         // Only a hold DESPITE a published video anchor is a wedge; waiting for the
         // first usable video stamp (startup, video reconnect) is not.
-        self.held_since = if held && batch.is_empty() && latest.is_some() && !waiting_ahead {
-            Some(self.held_since.unwrap_or(now))
+        // A head merely ahead of the window only gets credit while the cursor
+        // is demonstrably closing the distance: each step the distance shrinks
+        // restarts the clock, so a frozen cursor or a re-anchor that keeps the
+        // audio permanently ahead still trips the watchdog after `held_stall`.
+        let progressed = matches!(
+            (waiting_ahead, self.last_ahead),
+            (Some(d), Some(prev)) if d < prev
+        );
+        self.last_ahead = waiting_ahead;
+        self.held_since = if held && batch.is_empty() && latest.is_some() {
+            if progressed {
+                Some(now)
+            } else {
+                Some(self.held_since.unwrap_or(now))
+            }
         } else {
             None
         };
@@ -3550,15 +3566,16 @@ mod resync_tests {
 
     /// Audio that video maps 40 s ahead of the cursor (beyond the 30 s
     /// placement window, as when the audio rail runs ahead of the picture after
-    /// an ad splice) is early, not wedged: the watchdog must not reopen the
-    /// rail, and the audio is placed once the cursor approaches it.
+    /// an ad splice) is early, not wedged, while the cursor closes the gap: the
+    /// watchdog must not reopen the rail.
     #[test]
-    fn audio_mapped_ahead_of_the_window_is_not_reopened_by_the_watchdog() {
+    fn audio_ahead_of_the_window_with_an_advancing_cursor_is_not_reopened() {
         use std::sync::atomic::AtomicBool;
         let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
         let store = AudioStore::timeline(format, 288_000);
         let stop = AtomicBool::new(false);
         let mut raw = 100 * SEC;
+        let mut cursor = 0_i64;
         let start = std::time::Instant::now();
         anchored_publish_loop_with_stall(
             || {
@@ -3567,6 +3584,9 @@ mod resync_tests {
                     return Ok(None);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
+                // The bus advances the cursor 20 ms per 20 ms of wall time.
+                cursor += 960;
+                store.seek_to(cursor);
                 let block = AudioBlock::from_interleaved(format, vec![0.1; 2 * 960])?;
                 raw += 20_000_000;
                 Ok(Some((
@@ -3586,8 +3606,41 @@ mod resync_tests {
         );
         assert!(
             start.elapsed() >= std::time::Duration::from_millis(1500),
-            "the early audio must keep waiting, not be reopened"
+            "early audio with a closing cursor must keep waiting"
         );
+    }
+
+    /// The same early audio with a FROZEN cursor never arrives: the watchdog
+    /// must still reopen the rail (no infinite hold).
+    #[test]
+    fn audio_ahead_of_the_window_with_a_frozen_cursor_is_reopened() {
+        use std::sync::atomic::AtomicBool;
+        let format = AudioFormat::new(48_000, ChannelLayout::Stereo);
+        let store = AudioStore::timeline(format, 288_000);
+        let stop = AtomicBool::new(false);
+        let mut raw = 100 * SEC;
+        let start = std::time::Instant::now();
+        anchored_publish_loop_with_stall(
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let block = AudioBlock::from_interleaved(format, vec![0.1; 2 * 960])?;
+                raw += 20_000_000;
+                Ok(Some((
+                    block,
+                    multiview_core::time::MediaTime::from_nanos(raw),
+                )))
+            },
+            &store,
+            &stop,
+            &|| Some(anchor(1, 40 * SEC, 100 * SEC)),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(20),
+            None,
+            "test",
+            true,
+            std::time::Duration::from_millis(400),
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
     }
 
     /// Waiting for the first usable video stamp is not a wedge: no reopen.
