@@ -147,5 +147,43 @@ function ctx(extra = {}) {
   })());
 }
 
+
+// ---- manual transport lock (setMode): races reviewed on PR 655
+{
+  const stored = {};
+  let pending = null; const loads = []; let hlsReloads = 0;
+  const timers = [];
+  const sb = ctx({
+    setTimeout: (f, ms) => { timers.push({ f, ms }); return timers.length; }, clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].f = null; },
+    localStorage: { getItem: (k) => stored[k] || null, setItem: (k, v) => { stored[k] = v; } },
+    cast: { framework: { messages: { Track: function () {}, TrackType: { AUDIO: 'AUDIO' }, MediaInformation: function () {}, StreamType: { LIVE: 'LIVE' }, LoadRequestData: function () {} }, PlaybackConfig: function () {} } },
+    ConspectMoq: { open() { return { url: 'blob:x', counts: () => ({ soft: 0, hard: 0, last: null }), close() {}, renew() {}, setAudio: () => true, engineTime: () => null }; } },
+    location: { origin: 'https://h' }, MoqVendor: {}, ConspectRtc: { open() { return { hooked: () => true, close() {}, wallUs: () => null }; } } });
+  const probe = { ctx: () => ({ firstFrameMs: null }), rearm() {}, attemptFrames: () => 0, call(f, cb) { pending = cb; }, rememberFailure(st, r) { st.setItem('skip:' + r, '1'); },
+    forgetFailure(st, r) { delete stored['skip:' + r]; }, setRung() {}, setMapper() {}, setResets() {}, latencyFrom() {}, monoUs: () => 1, readSkip: () => ({}) };
+  sb.ConspectProbe = probe; load('ladder.js', sb);
+  const L = sb.ConspectLadder;
+  const pm = { getPlayerState: () => 'PLAYING', load(r) { loads.push(r); return null; } };
+  L.begin({ base: 'https://h/cast/t/', master: '', video: () => ({ currentTime: 0, buffered: { length: 0 } }), playerManager: pm, url: 'u', customData: {}, metadata: {}, need: () => ({ subtitles: false, audio: null }), reloadHls: () => { hlsReloads += 1; } });
+  const lease = { rung: 'moq', url: 'https://h/moq/?ticket=x', broadcast: 'media', video: { codec: 'avc1.64001F', coded_width: 640, coded_height: 360 }, audio: [{ track: 'main', codec: 'mp4a.40.2', sample_rate: 48000, number_of_channels: 2 }], expires_in_ms: 300000 };
+  let r1 = null; L.setMode('lock', 'moq', (ok) => { r1 = ok; });
+  L.setMode('lock', 'hls');
+  const late = pending; pending = null;
+  stored['skip:moq'] = '1';
+  check('lock hls after a pending lock moq: the lock is hls', L.locked() === 'hls', L.locked());
+  late({ v: 1, attach: lease, then: [] });
+  check('the stale moq answer does not switch away from the hls lock', L.rung() === 'hls' && r1 === false, `${L.rung()} ${r1}`);
+  L.setMode('lock', 'moq');
+  check('a manual lock forgets that rung\'s failure memory', stored['skip:moq'] === undefined, JSON.stringify(stored));
+  const t = timers.filter((x) => x.f && x.ms === 8000).pop(); let calls = 0;
+  const L2 = L; let r2 = 'unset'; L2.setMode('lock', 'webrtc', (ok) => { calls += 1; r2 = ok; });
+  const guard = timers.filter((x) => x.f && x.ms === 8000).pop();
+  guard.f(); const answerAfter = pending; pending = null;
+  check('a timed-out request completes once with false and restores the previous lock', calls === 1 && r2 === false && L.locked() === 'moq', `${calls} ${r2} ${L.locked()}`);
+  answerAfter({ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: [] });
+  check('a late answer after the timeout is ignored (no second callback, no rung change)', calls === 1 && L.rung() === 'hls', `${calls} ${L.rung()}`);
+  L.stop();
+}
+
 console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
 process.exit(failed);

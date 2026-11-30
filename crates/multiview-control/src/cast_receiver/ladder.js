@@ -132,7 +132,7 @@
     return {
       id: ++loadSeq, env: opts, rung: 'hls', quietUntil: 0, swapped: false, rungName: null, player: null, attempt: 0, tried: {}, closes: [], slow: 0,
       timer: null, renewTimer: null, deadline: null, attemptAt: 0, firstFrame: false, audio: 0, busy: false,
-      rows: L.audioRows(opts.master), texts: L.textRows(opts.master), hlsAfter: false, history: [], placeholder: null
+      rows: L.audioRows(opts.master), texts: L.textRows(opts.master), hlsAfter: false, history: [], placeholder: null, steps: [], lock: null
     };
   }
 
@@ -140,6 +140,7 @@
   L.onAnswer = function (answer) {
     if (!st || !answer || !answer.attach || typeof answer.attach.rung !== 'string') { return; }
     if (st.busy || st.rung !== 'hls' || st.hlsAfter) { return; }
+    if (st.lock && st.lock !== answer.attach.rung) { return; }     // manual lock: only the locked rung is attached
     var rung = answer.attach.rung;
     if (rung === 'hls') { return; }
     tryRung(answer.attach, answer.then || []);
@@ -455,7 +456,7 @@
     P.call(null, function (answer) {
       if (st !== S) { return; }
       var a = answer && answer.attach;
-      if (a && (a.rung === 'moq' || a.rung === 'webrtc')) { tryRung(a, answer.then || []); } else { toHls(); }
+      if (a && (a.rung === 'moq' || a.rung === 'webrtc') && (!S.lock || S.lock === a.rung)) { tryRung(a, answer.then || []); } else { toHls(); }
     });
   }
 
@@ -511,12 +512,22 @@
     s.slow = 0;
     s.quietUntil = nowMs() + 4000;      // the torn-down rung's errors and endings are not HLS failures
     var my = ++s.attempt;
+    pushStep(rung, 'hls', stage);
+    if (s.lock) { s.lock = 'hls'; s.busy = false; toHls(); return; }     // a failed locked rung: HLS, still locked, no further climb
     P.call({ rung: rung, stage: stage, ms: ms }, function (answer) {
       if (!cur(s, my)) { return; }
       var a = answer && answer.attach;
-      if (a && (a.rung === 'webrtc' || a.rung === 'moq') && !st.tried[a.rung]) { st.busy = false; tryRung(a, answer.then || []); return; }
+      if (a && (a.rung === 'webrtc' || a.rung === 'moq') && !st.tried[a.rung]) { st.busy = false; if (s.steps.length) { s.steps[s.steps.length - 1].to = a.rung; } tryRung(a, answer.then || []); return; }
       toHls();
     });
+  }
+
+  var MAX_STEPS = 8;
+  var REASONS = { connect: 1, 'first-frame': 1, stall: 1, latency: 1, hook: 1, manual: 1 };
+  function pushStep(from, to, reason) {
+    if (!st) { return; }
+    st.steps.push({ at_ms: Date.now(), from: String(from).slice(0, 8), to: String(to).slice(0, 8), reason: REASONS[reason] ? reason : 'stall' });
+    if (st.steps.length > MAX_STEPS) { st.steps.shift(); }
   }
 
   /** Play the original HLS item again (the floor). */
@@ -526,6 +537,7 @@
     s.busy = false;
     s.hlsAfter = true;
     s.rung = 'hls';
+    s.attempt += 1;                     // every pending module load, CAF load or ladder answer of the left rung is stale
     closeRung(s);
     P.onWindow = null; P.onStall = null;
     s.quietUntil = nowMs() + 4000;
@@ -559,6 +571,76 @@
   L.swapping = function () { return !!st && nowMs() < st.quietUntil; };
 
   L.rung = function () { return st ? st.rung : null; };
+  /** Step-down history for the stats view: [{at_ms, from, to, reason}], at most 8. */
+  L.steps = function () { return st ? st.steps.slice() : []; };
+  /** 'auto' or 'locked' (a manual choice of one rung), or null before begin(). */
+  L.mode = function () { return st ? (st.lock ? 'locked' : 'auto') : null; };
+  L.locked = function () { return st ? st.lock : null; };
+
+  /**
+   * The viewer's manual choice (TV panel or the web sender): mode 'auto' | 'lock', rung 'hls' | 'moq' | 'webrtc'.
+   * Lock hls: leave the pushed rung for HLS and stay. Lock moq/webrtc: ask the engine; attach only when it offers
+   * that rung (cb(false) otherwise). Auto: forget the lock and the failure marks, offer again. Never throws.
+   * cb(ok) is optional.
+   */
+  L.setMode = function (mode, rung, cb) {
+    var S = st;
+    var fired = false;
+    var done = function (ok) { if (fired) { return; } fired = true; if (typeof cb === 'function') { try { cb(!!ok); } catch (e) { /* ignore */ } } };
+    if (!S || !P || typeof P.call !== 'function') { done(false); return; }
+    var mySeq = S.modeSeq = (S.modeSeq || 0) + 1;       // a newer choice makes every older request stale
+    function live() { return st === S && S.modeSeq === mySeq; }
+    var settled = false;
+    var guard = null;
+    // The ladder call has exactly one outcome (answer or 8 s timeout). The running rung's own attempt number is not
+    // touched while the offer is pending, so its renewals and failure handling keep working if the offer is refused.
+    function ask(onAnswer, onGiveUp) {
+      S.busy = true;
+      guard = setTimeout(function () {
+        if (settled) { return; }
+        settled = true;
+        if (live()) { S.busy = false; onGiveUp(); }
+        done(false);
+      }, 8000);
+      P.call(null, function (answer) {
+        if (settled) { return; }
+        settled = true; clearTimeout(guard);
+        if (!live()) { done(false); return; }
+        S.busy = false;
+        onAnswer(answer);
+      });
+    }
+    function forget(r) { if (P.forgetFailure && storage()) { P.forgetFailure(storage(), r); } }
+    if (mode === 'auto') {
+      S.lock = null; S.tried = {}; S.hlsAfter = false;
+      forget(null);
+      if (S.rung !== 'hls') { done(true); return; }
+      ask(function (answer) { L.onAnswer(answer); done(true); }, function () { /* nothing to restore */ });
+      return;
+    }
+    if (mode !== 'lock' || !/^(hls|moq|webrtc)$/.test(String(rung))) { done(false); return; }
+    if (S.rung === rung && !S.busy) { S.lock = rung; done(true); return; }
+    var from = S.rung;
+    var prior = S.lock;
+    S.lock = rung;
+    if (rung === 'hls') {
+      S.busy = false;
+      if (S.rungName || S.rung !== 'hls') { pushStep(from, 'hls', 'manual'); toHls(); }
+      done(true);
+      return;
+    }
+    S.tried = {}; S.hlsAfter = false;
+    forget(rung);                                       // the viewer asked for this rung: its failure memory no longer applies
+    ask(function (answer) {
+      var a = answer && answer.attach;
+      if (S.lock === rung && a && a.rung === rung) {
+        pushStep(from, rung, 'manual');
+        if (S.rung !== 'hls' || S.rungName) { closeRung(S); S.rung = 'hls'; S.swapped = false; S.firstFrame = false; }
+        tryRung(a, answer.then || []);
+        done(true);
+      } else { S.lock = prior; done(false); }
+    }, function () { S.lock = prior; });
+  };
   L.history = function () { return st ? st.history.slice() : []; };
 
   // CAF rejects the promise of the load our own LOAD replaces (an object, not an Error): not a fault.

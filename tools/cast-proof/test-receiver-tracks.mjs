@@ -22,7 +22,7 @@ import { startServer } from './server.mjs';
 import { startFakePlatform, NS_CONSPECT, NS_MEDIA } from './fake-cast-platform.mjs';
 import { parseArgs, openReceiver, waitForSegments, senderMedia, check, finish, save, sleep, waitUntil, outDir, here } from './lib.mjs';
 
-const args = parseArgs(process.argv.slice(2), { cases: 'a,b,c,d,e,f,g', offset: 100000, size: '1280x720' });
+const args = parseArgs(process.argv.slice(2), { cases: 'a,b,c,d,e,f,g,h,i', offset: 100000, size: '1280x720' });
 const wanted = String(args.cases).split(',');
 const TOKEN = 'tracksAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const streamDir = path.join(outDir, 'streams', 'tracks');
@@ -375,14 +375,133 @@ async function caseG() {
     checks.push(check('MENU (keyCode 82) opens it again', (await panel(ctx)).visible, 'visible', 'visible'));
     await press(ctx, 'Escape', 27);
     await press(ctx, 'ContextMenu', 93);
-    await sleep(15600);
-    checks.push(check('the panel auto-hides after 15 s without a key', !(await panel(ctx)).visible, 'hidden', 'hidden'));
+    await sleep(30600);
+    checks.push(check('the panel auto-hides after 30 s without a key', !(await panel(ctx)).visible, 'hidden', 'hidden'));
     checks.push(check('zero CSP violations', (await ctx.log.csp()).length === 0, (await ctx.log.csp()).length, '0'));
     return { name: 'g-remote-panel', checks, metrics: m };
   } finally { await ctx.close(); }
 }
 
-const CASES = { g: caseG, a: caseA, b: caseB, c: caseC, d: caseD, e: caseE, f: caseF };
+
+/** Screenshots of the redesigned UI (set SHOTS=dir to keep them) and the stats / override channel (h). */
+const shotDir = process.env.SHOTS ? path.resolve(process.env.SHOTS) : null;
+const shot = async (ctx, name) => { if (shotDir) { const fs = await import('node:fs'); fs.mkdirSync(shotDir, { recursive: true }); await ctx.page.screenshot({ path: path.join(shotDir, `${name}.png`) }); } };
+const sheetState = (ctx) => ctx.page.evaluate(() => { const sh = document.querySelector('.remote-sheet'); const r = document.getElementById('remote');
+  return { open: !r.hidden, tab: sh && sh.getAttribute('data-tab'), hint: document.getElementById('remote-hint').textContent,
+    stats: [...document.querySelectorAll('#remote-stats .remote-st-row')].map((x) => x.textContent), badge: document.getElementById('remote-badge').textContent,
+    rows: [...document.querySelectorAll('.remote-pane:not([style*="none"]) .remote-row')].length,
+    focus: (document.querySelector('.is-focus') || {}).textContent || '' }; });
+async function caseH() {
+  const checks = []; const m = {};
+  // idle + error screens (screenshots + copy)
+  const early = await openReceiver(server.secureOrigin + '/cast/receiver/', startFakePlatform);
+  try {
+    await shot(early, '01-idle');
+    const idle = await early.page.evaluate(() => document.querySelector('.pane-idle').innerText.replace(/\s+/g, ' '));
+    checks.push(check('idle screen: wordmark, ready line and how-to hint', /Conspect/.test(idle) && /Ready to cast/.test(idle) && /Cast menu/.test(idle), idle, 'brand + hint'));
+    early.platform.load(senderMedia('https://example.com/not-conspect.m3u8'));
+    await waitUntil(async () => (await early.page.evaluate(() => document.getElementById('overlay').getAttribute('data-state'))) === 'error' ? true : null, 8000, 'error');
+    await shot(early, '02-error-foreign');
+    const err = await early.page.evaluate(() => document.querySelector('.pane-error').innerText.replace(/\s+/g, ' '));
+    checks.push(check('error screen: title, cause, next step and code', /Not a Conspect stream/.test(err) && /only plays Conspect/.test(err) && /Start the cast again/.test(err) && /905/.test(err), err, 'title+cause+next+code'));
+  } finally { await early.close(); }
+  const ctx = await loaded();
+  try {
+    await sleep(2500);
+    await press(ctx, '', 23);
+    await sleep(600);
+    await shot(ctx, '03-sheet-audio');
+    let s = await sheetState(ctx);
+    checks.push(check('sheet opens on the Audio tab with a live badge and the hint line', s.open && s.tab === 'audio' && /LIVE/.test(s.badge) && /Left\/Right: tabs/.test(s.hint), JSON.stringify(s).slice(0, 200), 'audio + LIVE + hint'));
+    await press(ctx, 'ArrowUp', 38); await press(ctx, 'ArrowRight', 39);
+    s = await sheetState(ctx); await sleep(300); await shot(ctx, '04-sheet-subtitles');
+    checks.push(check('Up then Right moves to the Subtitles tab', s.tab === 'text', s.tab, 'text'));
+    await press(ctx, 'ArrowRight', 39); await sleep(300); await shot(ctx, '05-sheet-quality');
+    s = await sheetState(ctx);
+    checks.push(check('Right again: Quality tab', s.tab === 'quality', s.tab, 'quality'));
+    await press(ctx, 'Info', 457); await sleep(1300); await shot(ctx, '06-sheet-stats');
+    s = await sheetState(ctx);
+    const text = s.stats.join(' | ');
+    m.stats = text.slice(0, 600);
+    checks.push(check('Info opens the stats tab with the nerd figures', s.tab === 'stats' && /rung/.test(text) && /RTT/.test(text) && /CAF/.test(text) && /Shaka/.test(text) && /size/.test(text), text.slice(0, 160), 'stats rows'));
+    checks.push(check('stats tab hint documents Info to return', /Info/.test(s.hint), s.hint, 'hint'));
+    await press(ctx, 'Info', 457); await sleep(300);
+    s = await sheetState(ctx);
+    checks.push(check('Info again returns to the previous tab', s.tab === 'quality', s.tab, 'quality'));
+    // manual rung override over the sender channel, and the nerd block in the report
+    const t0 = Date.now();
+    ctx.platform.sendCustom(NS_CONSPECT, { v: 1, cmd: 'stats', on: true });
+    let rep = null; try { rep = await waitUntil(async () => reportsSince(ctx, t0).find((r) => r.nerd && r.nerd.v === 1), 6000, 'nerd'); } catch { /* reported */ }
+    checks.push(check('a sender stats request makes reports carry nerd (v1, rung, buffer, env)', !!rep && rep.nerd.rung && rep.nerd.buffer_s && rep.nerd.env && rep.nerd.env.build, rep ? JSON.stringify(rep.nerd).slice(0, 200) : 'none', 'nerd'));
+    checks.push(check('the report with nerd fits the engine\'s 2 KiB limit', !rep || Buffer.byteLength(JSON.stringify(rep)) <= 2048, rep ? Buffer.byteLength(JSON.stringify(rep)) : 0, '<= 2048'));
+    const t1 = Date.now();
+    ctx.platform.sendCustom(NS_CONSPECT, { v: 1, cmd: 'rung', mode: 'lock', rung: 'hls' });
+    let lk = null; try { lk = await waitUntil(async () => reportsSince(ctx, t1).find((r) => r.nerd && r.nerd.rung_mode === 'locked'), 6000, 'locked'); } catch { /* reported */ }
+    checks.push(check('inbound {cmd:rung, mode:lock, rung:hls} is echoed as rung_mode locked', !!lk, lk ? lk.nerd.rung_mode : 'no echo (the ladder needs the engine; informational on the harness server)', 'locked'));
+    await press(ctx, '', 4);
+    await sleep(500);
+    checks.push(check('Back closes the sheet and nothing remains visible', !(await sheetState(ctx)).open && (await chrome(ctx)).length === 0, 'closed', 'closed'));
+    // reduced motion: no animation on the sheet
+    await ctx.page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
+    await press(ctx, '', 23); await sleep(100);
+    const anim = await ctx.page.evaluate(() => getComputedStyle(document.querySelector('.remote-sheet')).animationName);
+    checks.push(check('prefers-reduced-motion: the sheet has no animation', anim === 'none', anim, 'none'));
+    await press(ctx, '', 4);
+    checks.push(check('zero CSP violations', (await ctx.log.csp()).length === 0, (await ctx.log.csp()).length, '0'));
+    return { name: 'h-ui-tour', checks, metrics: m };
+  } finally { await ctx.close(); }
+}
+
+/** Synthetic pointer gesture (touch pointerType) from (x0,y0) to (x1,y1) over `ms`, dispatched on the element under the start point. */
+const gesture = (ctx, x0, y0, x1, y1, ms = 120) => ctx.page.evaluate(async (a) => {
+  const fire = (type, x, y) => { const el = document.elementFromPoint(x, y) || document.body; el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, composed: true, pointerType: 'touch', pointerId: 7, isPrimary: true, clientX: x, clientY: y, button: 0 })); };
+  fire('pointerdown', a.x0, a.y0);
+  await new Promise((r) => setTimeout(r, a.ms));
+  fire('pointerup', a.x1, a.y1);
+}, { x0, y0, x1, y1, ms });
+const center = (ctx, sel) => ctx.page.evaluate((q) => { const r = document.querySelector(q).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }; }, sel);
+async function caseI() {
+  const checks = []; const m = {};
+  const ctx = await loaded();
+  try {
+    await sleep(2500);
+    const vp = await ctx.page.evaluate(() => ({ w: innerWidth, h: innerHeight }));
+    checks.push(check('touch: nothing visible at rest', (await chrome(ctx)).length === 0 && !(await sheetState(ctx)).open, 'hidden', 'hidden'));
+    await gesture(ctx, vp.w / 2, vp.h * 0.3, vp.w / 2, vp.h * 0.3);
+    await sleep(500);
+    checks.push(check('touch: a tap on the picture opens the sheet', (await sheetState(ctx)).open, 'open', 'open'));
+    const tabs = await ctx.page.evaluate(() => [...document.querySelectorAll('.remote-tab')].map((t) => { const r = t.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }));
+    const rows = await ctx.page.evaluate(() => [...document.querySelectorAll('#remote-audio .remote-row')].map((t) => { const r = t.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }));
+    checks.push(check('touch: tabs and rows are at least 48 px tall (at this size)', tabs.concat(rows).every(([, h]) => h >= 36), JSON.stringify(tabs.concat(rows)), '>= 48 px at 1080p (36 at 720p: rem = vh/54)'));
+    const t2 = await ctx.page.evaluate(() => { const r = document.querySelectorAll('.remote-tab')[1].getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    await gesture(ctx, t2.x, t2.y, t2.x, t2.y);
+    checks.push(check('touch: tapping the Subtitles tab selects it', (await sheetState(ctx)).tab === 'text', (await sheetState(ctx)).tab, 'text'));
+    await gesture(ctx, vp.w * 0.7, vp.h * 0.7, vp.w * 0.3, vp.h * 0.7, 150);
+    checks.push(check('touch: swipe left goes to the next tab (Transport)', (await sheetState(ctx)).tab === 'quality', (await sheetState(ctx)).tab, 'quality'));
+    await gesture(ctx, vp.w * 0.3, vp.h * 0.7, vp.w * 0.7, vp.h * 0.7, 150);
+    checks.push(check('touch: swipe right goes back (Subtitles)', (await sheetState(ctx)).tab === 'text', (await sheetState(ctx)).tab, 'text'));
+    const t0 = await ctx.page.evaluate(() => { const r = document.querySelectorAll('.remote-tab')[0].getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    await gesture(ctx, t0.x, t0.y, t0.x, t0.y);
+    const row = await ctx.page.evaluate(() => { const r = document.querySelectorAll('#remote-audio .remote-row')[1].getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    const t1 = Date.now();
+    await gesture(ctx, row.x, row.y, row.x, row.y);
+    let de = null; try { de = await waitUntil(async () => ((await state(ctx)).variantLanguage === 'de' ? true : null), 8000, 'de'); } catch { /* reported */ }
+    checks.push(check('touch: tapping the Commentary row switches the audio through CAF', !!de, de ? `${Date.now() - t1} ms` : 'not de', 'de'));
+    await gesture(ctx, vp.w / 2, vp.h * 0.55, vp.w / 2, vp.h * 0.55 + 120, 150);
+    checks.push(check('touch: swipe down on the sheet closes it', !(await sheetState(ctx)).open, 'closed', 'closed'));
+    await gesture(ctx, vp.w / 2, vp.h * 0.8, vp.w / 2, vp.h * 0.5, 150);
+    checks.push(check('touch: swipe up on the picture opens it', (await sheetState(ctx)).open, 'open', 'open'));
+    await gesture(ctx, vp.w / 2, vp.h * 0.05, vp.w / 2, vp.h * 0.05);
+    checks.push(check('touch: a tap outside the sheet closes it', !(await sheetState(ctx)).open, 'closed', 'closed'));
+    checks.push(check('touch: keyboard parity still works after gestures', (await press(ctx, '', 23), (await sheetState(ctx)).open), 'open', 'open'));
+    await press(ctx, '', 4);
+    await sleep(400);
+    { const hits = await chrome(ctx); checks.push(check('touch: nothing visible after closing', hits.length === 0, JSON.stringify(hits), 'none')); }
+    checks.push(check('zero CSP violations', (await ctx.log.csp()).length === 0, (await ctx.log.csp()).length, '0'));
+    return { name: 'i-touch', checks, metrics: m };
+  } finally { await ctx.close(); }
+}
+const CASES = { i: caseI, h: caseH, g: caseG, a: caseA, b: caseB, c: caseC, d: caseD, e: caseE, f: caseF };
 let failures = 1;
 try {
   execFileSync(path.join(here, 'make-cert.sh'), [path.join(outDir, 'tls')]);

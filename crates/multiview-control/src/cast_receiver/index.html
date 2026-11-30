@@ -12,29 +12,45 @@
 <cast-media-player id="player"></cast-media-player>
 <div id="overlay" class="overlay" data-state="idle" aria-live="polite">
   <div class="pane pane-idle">
+    <div class="mark" aria-hidden="true"><svg viewBox="0 0 64 64" width="100%" height="100%"><rect x="2" y="2" width="60" height="60" rx="16" fill="#10131a" stroke="#2e3947" stroke-width="2"/><path d="M42 21.5A15 15 0 1 0 42 42.5" fill="none" stroke="#6aa6ff" stroke-width="6" stroke-linecap="round"/><circle cx="46" cy="32" r="4" fill="#3dd68c"/></svg></div>
     <div class="wordmark">Conspect</div>
-    <div class="line">Ready to cast</div>
+    <div class="line" id="idle-line">Ready to cast</div>
+    <div class="hint" id="idle-hint"></div>
   </div>
   <div class="pane pane-busy">
-    <div class="spinner"></div>
+    <div class="spinner" aria-hidden="true"></div>
     <div class="title" id="busy-title"></div>
     <div class="line" id="busy-line">Connecting</div>
+    <div class="hint" id="busy-hint"></div>
   </div>
   <div class="pane pane-error">
     <div class="wordmark small">Conspect</div>
+    <div class="err-title" id="error-title"></div>
     <div class="sentence" id="error-sentence"></div>
+    <div class="next" id="error-next"></div>
     <div class="code" id="error-code"></div>
   </div>
 </div>
 <div id="remote" class="remote" role="dialog" aria-modal="true" aria-labelledby="remote-title" aria-describedby="remote-hint" data-open="false" hidden>
-  <div class="remote-panel">
+  <div class="remote-scrim"></div>
+  <div class="remote-sheet">
     <div class="remote-head">
-      <div class="remote-title" id="remote-title"></div>
-      <div class="remote-status" id="remote-status"></div>
+      <div class="remote-titles">
+        <div class="remote-title" id="remote-title"></div>
+        <div class="remote-status" id="remote-status"></div>
+      </div>
+      <div class="remote-badges">
+        <span class="remote-badge remote-badge-live" id="remote-badge"></span>
+        <span class="remote-badge remote-badge-rung" id="remote-rung"></span>
+        <button type="button" class="remote-close" id="remote-close" tabindex="-1"><span aria-hidden="true">×</span></button>
+      </div>
     </div>
-    <div class="remote-cols">
-      <div class="remote-col" id="remote-audio" role="radiogroup"></div>
-      <div class="remote-col" id="remote-text" role="radiogroup"></div>
+    <div class="remote-tabs" id="remote-tabs" role="tablist"></div>
+    <div class="remote-panes">
+      <div class="remote-pane" id="remote-audio" role="radiogroup"></div>
+      <div class="remote-pane" id="remote-text" role="radiogroup"></div>
+      <div class="remote-pane" id="remote-quality" role="radiogroup"></div>
+      <div class="remote-pane" id="remote-stats" role="region"></div>
     </div>
     <div class="remote-hint" id="remote-hint"></div>
     <div class="remote-live" id="remote-live" role="status" aria-live="polite"></div>

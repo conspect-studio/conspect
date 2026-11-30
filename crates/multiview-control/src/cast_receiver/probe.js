@@ -290,6 +290,16 @@
     return out;
   };
 
+  /** A manual choice forgets the failure memory of `rung` (every rung when null): the viewer asked to retry it. */
+  P.forgetFailure = function (storage, rung) {
+    try {
+      var raw = storage && storage.getItem(SKIP_KEY);
+      var map = raw ? JSON.parse(raw) : {};
+      if (rung) { delete map[rung]; } else { map = {}; }
+      storage.setItem(SKIP_KEY, JSON.stringify(map));
+    } catch (e) { /* no storage */ }
+  };
+
   /** Remember that `rung` failed: skip it for `seconds`. HLS is never remembered. */
   P.rememberFailure = function (storage, rung, seconds, nowMs) {
     if (!/^(srt|moq|webrtc)$/.test(rung)) { return; }
