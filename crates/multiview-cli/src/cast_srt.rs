@@ -1067,10 +1067,15 @@ fn refusal_detail(attachment: &CastAttachment, ticks: &[(Component, u64)]) -> St
     for (component, tick) in ticks {
         match lists.get(component).and_then(|l| l.resolve(*tick)) {
             None => {
-                return format!("{component:?} tick {tick}: no label (labelled components {})", lists.len());
+                return format!(
+                    "{component:?} tick {tick}: no label (labelled components {})",
+                    lists.len()
+                );
             }
             Some(id) if !clearance.clears(component, id) => {
-                return format!("{component:?} tick {tick}: label not in the attachment's clearance");
+                return format!(
+                    "{component:?} tick {tick}: label not in the attachment's clearance"
+                );
             }
             Some(_) => {}
         }
