@@ -1093,6 +1093,7 @@ msgid "Add selected streams as sources"
 msgstr "Add selected streams as sources"
 
 #: src/components/broadcast/ProductionDesk.tsx:365
+#: src/components/broadcast/ProductionDesk.tsx:365
 msgid "Add source"
 msgstr "Add source"
 
@@ -8634,6 +8635,10 @@ msgstr "No sources configured."
 #: src/pages/approved/SourcesSurface.tsx:359
 msgid "No sources match this filter."
 msgstr "No sources match this filter."
+
+#: src/components/broadcast/ProductionDesk.tsx:365
+msgid "No sources yet. Add a source to start the wall."
+msgstr "No sources yet. Add a source to start the wall."
 
 #: src/devices/InputStreamsInspector.tsx:96
 msgid "No streams cached for this input yet — it appears once the input has been configured and probed."
