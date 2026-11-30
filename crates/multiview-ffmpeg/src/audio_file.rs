@@ -108,8 +108,10 @@ pub struct AudioFileDecoder {
     live: bool,
     /// Consecutive packets read since the last packet of the selected stream.
     since_ours: u32,
-    /// Packets per other audio stream within the current `since_ours` run.
-    other_audio: Vec<(usize, u32)>,
+    /// Per other audio stream within the current `since_ours` run: packets, the
+    /// media time (ns) it has advanced by (small forward PTS steps only) and its
+    /// latest PTS (ns).
+    other_audio: Vec<(usize, u32, i64, i64)>,
     /// Media time (ns) elapsed on non-audio streams since the last audio
     /// packet, with the latest PTS per stream it was measured from.
     quiet_ns: i64,
@@ -122,6 +124,12 @@ pub struct AudioFileDecoder {
 /// another audio stream delivers [`SWITCH_AFTER`] has moved (an ad splice or
 /// origin switch onto new PIDs).
 const SWITCH_AFTER: u32 = 100;
+
+/// Media time another audio stream must advance with none of ours before the
+/// pinned stream counts as vanished. Packet counts alone are not enough: an HLS
+/// master with several audio renditions delivers each in bursts (TWC flipped
+/// 58-76 times per 3 h), and a flip is a re-open of the resampler/decoder.
+const VANISHED_AFTER_NS: i64 = 10_000_000_000;
 
 /// Stream time (other streams' packet PTS) with no audio on any stream before a
 /// live input counts as having lost its audio. Measured in media time, not
@@ -255,6 +263,18 @@ impl AudioFileDecoder {
         // arrives in bursts that must never be mistaken for a move.
         let program_audio = demuxer.first_program_audio();
         let stream_index = program_audio
+            // Single program with several audio streams (HLS audio renditions,
+            // language / description tracks): libav's "best" pick can be any of
+            // them. Pin the lowest-index audio stream, the playlist's default
+            // order, so the choice is stable and never a later track.
+            .or_else(|| {
+                demuxer
+                    .streams()
+                    .into_iter()
+                    .filter(|s| s.kind == MediaKind::Audio)
+                    .map(|s| s.index)
+                    .min()
+            })
             .or_else(|| demuxer.best_stream(MediaKind::Audio))
             .ok_or(FfmpegError::StreamNotFound("audio"))?;
         let pinned_program = program_audio.is_some();
@@ -332,18 +352,41 @@ impl AudioFileDecoder {
             if is_audio {
                 self.quiet_ns = 0;
                 self.quiet_last.clear();
-                let count = if let Some((_, n)) = self
+                // A packet without a timestamp advances nothing (`None`).
+                let ns = pkt
+                    .pts()
+                    .or_else(|| pkt.dts())
+                    .zip(stream.as_ref())
+                    .map(|(pts, st)| {
+                        multiview_core::time::rescale(
+                            pts,
+                            st.time_base,
+                            multiview_core::time::Rational::new(1, 1_000_000_000),
+                        )
+                    });
+                let (count, span) = if let Some((_, n, span, last)) = self
                     .other_audio
                     .iter_mut()
-                    .find(|(i, _)| *i == pkt.stream_index)
+                    .find(|(i, ..)| *i == pkt.stream_index)
                 {
                     *n = n.saturating_add(1);
-                    *n
+                    if let Some(ns) = ns {
+                        let step = ns.saturating_sub(*last);
+                        if (0..=MAX_PTS_STEP_NS).contains(&step) {
+                            *span = span.saturating_add(step);
+                        }
+                        *last = ns;
+                    }
+                    (*n, *span)
                 } else {
-                    self.other_audio.push((pkt.stream_index, 1));
-                    1
+                    self.other_audio
+                        .push((pkt.stream_index, 1, 0, ns.unwrap_or(0)));
+                    (1, 0)
                 };
-                if count >= SWITCH_AFTER && self.switch_to(pkt.stream_index) {
+                if count >= SWITCH_AFTER
+                    && span >= VANISHED_AFTER_NS
+                    && self.switch_to(pkt.stream_index)
+                {
                     self.last_audio_packet = std::time::Instant::now();
                     return Ok(Some(pkt));
                 }
@@ -383,6 +426,18 @@ impl AudioFileDecoder {
     /// multi-program input another program's audio is a different variant, not
     /// a move: only a stream of the pinned stream's own program qualifies.
     fn may_follow(&self, index: usize) -> bool {
+        // Only a stream of the same codec and language is the same audio: a
+        // different language / audio-description track is a different variant.
+        let streams = self.demuxer.streams();
+        let ours = streams.iter().find(|s| s.index == self.stream_index);
+        let theirs = streams.iter().find(|s| s.index == index);
+
+        if let (Some(a), Some(b)) = (ours, theirs) {
+            let lang = |l: &Option<String>| l.clone().filter(|l| l != "und");
+            if a.codec_name != b.codec_name || lang(&a.language) != lang(&b.language) {
+                return false;
+            }
+        }
         if !self.pinned_program {
             return true;
         }
