@@ -8,3 +8,4 @@ export type { CastReceiverConfig, CastStatus, CastSnapshot, CastStreamApi, CastT
 export { castQualityLine, castStatusLabel } from './castLabels';
 export { CAST_NAMESPACE, receiverErrorCodes } from './castReport';
 export { DeskCastButton } from './DeskCastButton';
+export { CastLauncher } from './CastLauncher';

@@ -32,6 +32,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { feedFromKey } from '../api/outputRouting';
 import { BrowserCastSection } from '../cast/BrowserCastSection';
 import { CastFeedPicker, useFeedOptions } from '../cast/CastFeedPicker';
+import { formatAgo } from '../cast/castFormat';
 import { parseReceiverReport, receiverErrorCodes } from '../cast/castReport';
 import { PageHeader } from '../components/PageHeader';
 import { Badge } from '../components/ui/badge';
@@ -46,15 +47,6 @@ import {
 } from '../components/ui/dialog';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
-import {
-  Table,
-  TableBody,
-  TableCaption,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '../components/ui/table';
 import { toast } from '../components/ui/use-toast';
 
 /** The start-cast dialog draft. */
@@ -97,7 +89,8 @@ interface VolumeDraft {
 
 /** The cast-session management page. */
 export function CastPage(): JSX.Element {
-  const { t } = useLingui();
+  const { t, i18n } = useLingui();
+  const [nowMs] = useState(() => Date.now());
   const sessions = useCastSessions();
   const discovery = useDiscoveredInventory();
   const start = useStartCastSession();
@@ -137,8 +130,8 @@ export function CastPage(): JSX.Element {
     [discovery.data],
   );
 
-  const openStart = (address = '', name = ''): void => {
-    setStartDraft({ address, name, output: '', feed: '' });
+  const openStart = (address = '', name = '', feed = ''): void => {
+    setStartDraft({ address, name, output: '', feed });
   };
 
   const submitStart = (): void => {
@@ -312,54 +305,53 @@ export function CastPage(): JSX.Element {
             </Trans>
           </p>
         ) : (
-          <Table>
-            <TableCaption>{t`Cast receivers seen on the network (untrusted hints).`}</TableCaption>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t`Name`}</TableHead>
-                <TableHead>{t`Model`}</TableHead>
-                <TableHead>{t`Address`}</TableHead>
-                <TableHead>{t`Cast`}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {castDevices.map((service) => {
-                const friendly = service.txt.fn ?? service.name;
-                return (
-                <TableRow key={service.key}>
-                  <TableCell>
-                    <span lang="" dir="auto" className="font-medium">
-                      {friendly}
-                    </span>
-                  </TableCell>
-                  <TableCell>
-                    <span lang="" dir="auto" className="text-sm text-muted-foreground">
-                      {service.txt.md ?? '—'}
-                    </span>
-                  </TableCell>
-                  <TableCell>
-                    <code className="text-xs text-muted-foreground" lang="" dir="auto">
-                      {service.primaryAddress}
-                    </code>
-                  </TableCell>
-                  <TableCell>
+          <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label={t`Cast receivers seen on the network (untrusted hints).`}>
+            {castDevices.map((service) => {
+              const friendly = service.txt.fn ?? service.name;
+              const running = liveSessions.find((x) => x.address === service.primaryAddress);
+              const seen = service.lastSeenUnixNs > 0 ? formatAgo(Math.round(service.lastSeenUnixNs / 1e6), nowMs, i18n.locale) : null;
+              return (
+                <li key={service.key} className="grid gap-3 rounded-xl border bg-card p-4 shadow-sm">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <p lang="" dir="auto" className="truncate font-medium">{friendly}</p>
+                      <p lang="" dir="auto" className="truncate text-xs text-muted-foreground">{service.txt.md ?? '—'}</p>
+                    </div>
+                    {running !== undefined ? (
+                      <Badge variant="live"><span aria-hidden="true">●</span> <Trans>Casting</Trans></Badge>
+                    ) : (
+                      <Badge variant="outline"><span aria-hidden="true">○</span> <Trans>Available</Trans></Badge>
+                    )}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    <code lang="" dir="auto">{service.primaryAddress}</code>
+                    {seen !== null ? <> · <Trans>seen {seen}</Trans></> : null}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      className="min-h-11"
+                      disabled={start.isPending || running !== undefined}
+                      aria-label={`${t`Cast to`}: ${friendly}`}
+                      onClick={(): void => { openStart(service.primaryAddress, friendly, 'bus:program'); }}
+                    >
+                      <Cast aria-hidden="true" />
+                      <Trans>Cast Program</Trans>
+                    </Button>
                     <Button
                       variant="outline"
                       size="sm"
-                      aria-label={`${t`Cast to`}: ${friendly}`}
-                      onClick={(): void => {
-                        openStart(service.primaryAddress, friendly);
-                      }}
+                      className="min-h-11"
+                      aria-label={`${t`More feeds for`} ${friendly}`}
+                      onClick={(): void => { openStart(service.primaryAddress, friendly); }}
                     >
-                      <Cast aria-hidden="true" />
-                      <Trans>Cast to this</Trans>
+                      <Trans>Layout, source…</Trans>
                     </Button>
-                  </TableCell>
-                </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         )}
       </section>
 
@@ -382,89 +374,62 @@ export function CastPage(): JSX.Element {
             </p>
           </div>
         ) : (
-          <Table>
-            <TableCaption>{t`Live ephemeral cast sessions.`}</TableCaption>
-            <TableHeader>
-              <TableRow>
-                <TableHead>{t`Name`}</TableHead>
-                <TableHead>{t`Receiver`}</TableHead>
-                <TableHead>{t`Output`}</TableHead>
-                <TableHead>{t`State`}</TableHead>
-                <TableHead>{t`Actions`}</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {liveSessions.map((session) => (
-                <TableRow key={session.id}>
-                  <TableCell>
-                    <span lang="" dir="auto" className="font-medium">
-                      {session.name !== null && session.name !== undefined && session.name !== ''
-                        ? session.name
-                        : session.id}
-                    </span>
-                  </TableCell>
-                  <TableCell>
-                    <code className="text-xs text-muted-foreground" lang="" dir="auto">
-                      {session.address}
-                    </code>
-                  </TableCell>
-                  <TableCell>
-                    <code className="text-xs">{session.output}</code>
-                  </TableCell>
-                  <TableCell>
-                    <Badge variant="outline">{session.state}</Badge>
-                    {sessionStateLine(session) !== null ? (
-                      <p className="mt-1 text-xs text-muted-foreground" lang="" dir="auto">
-                        {sessionStateLine(session)}
-                      </p>
-                    ) : null}
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex items-center gap-1">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        aria-label={`${t`Set volume`}: ${session.id}`}
-                        onClick={(): void => {
-                          setVolumeDraft({ session, levelPercent: '50' });
-                        }}
-                      >
-                        <Volume2 aria-hidden="true" />
-                        <Trans>Volume</Trans>
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        aria-label={`${t`Save as device`}: ${session.id}`}
-                        onClick={(): void => {
-                          setSaveDraft({
-                            session,
-                            deviceId: '',
-                            displayName: session.name ?? '',
-                          });
-                        }}
-                      >
-                        <Save aria-hidden="true" />
-                        <Trans>Save as device</Trans>
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={stop.isPending}
-                        aria-label={`${t`Stop session`}: ${session.id}`}
-                        onClick={(): void => {
-                          setPendingStop(session);
-                        }}
-                      >
-                        <Trash2 aria-hidden="true" />
-                        <Trans>Stop</Trans>
-                      </Button>
-                    </div>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+          <ul className="grid gap-3 lg:grid-cols-2" aria-label={t`Live ephemeral cast sessions.`}>
+            {liveSessions.map((session) => {
+              const line = sessionStateLine(session);
+              const report = parseReceiverReport(session.last_report?.report);
+              const failed = report?.state === 'error';
+              return (
+                <li key={session.id} className="grid gap-3 rounded-xl border bg-card p-4 shadow-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p lang="" dir="auto" className="font-medium">
+                      {session.name !== null && session.name !== undefined && session.name !== '' ? session.name : session.id}
+                    </p>
+                    <Badge variant={failed ? 'nosignal' : report?.state === 'playing' ? 'live' : 'outline'}>
+                      <span aria-hidden="true">{failed ? '✕' : report?.state === 'playing' ? '●' : '○'}</span> {session.state}
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    <code lang="" dir="auto">{session.address}</code> · <code>{session.output}</code>
+                  </p>
+                  {line !== null ? <p className="text-sm text-muted-foreground" lang="" dir="auto">{line}</p> : null}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11"
+                      aria-label={`${t`Set volume`}: ${session.id}`}
+                      onClick={(): void => { setVolumeDraft({ session, levelPercent: '50' }); }}
+                    >
+                      <Volume2 aria-hidden="true" />
+                      <Trans>Volume</Trans>
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11"
+                      aria-label={`${t`Save as device`}: ${session.id}`}
+                      onClick={(): void => { setSaveDraft({ session, deviceId: '', displayName: session.name ?? '' }); }}
+                    >
+                      <Save aria-hidden="true" />
+                      <Trans>Save as device</Trans>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="min-h-11"
+                      disabled={stop.isPending}
+                      aria-label={`${t`Stop session`}: ${session.id}`}
+                      onClick={(): void => { setPendingStop(session); }}
+                    >
+                      <Trash2 aria-hidden="true" />
+                      <Trans>Stop</Trans>
+                    </Button>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
         )}
       </section>
 

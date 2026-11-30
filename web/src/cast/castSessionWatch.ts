@@ -105,6 +105,11 @@ export class SessionWatch {
     this.session.sendMessage(this.namespace, { type: 'ping' }).catch(() => undefined);
   }
 
+  /** Send a custom-namespace command to the Conspect receiver (ignored by other receivers); never throws. */
+  send(message: Readonly<Record<string, unknown>>): void {
+    this.session.sendMessage(this.namespace, message).catch(() => undefined);
+  }
+
   /** Listen to the media the last LOAD created (call after `loadMedia` resolves). */
   attachMedia(): void {
     this.detachMedia();

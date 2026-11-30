@@ -119,7 +119,7 @@ describe('ProductionDesk Cast buttons', () => {
     await user.click(settingsButton);
     expect(await screen.findByText('Casting from this browser')).toBeInTheDocument();
     // Only one audio track so far: Audio/Subtitles stay hidden.
-    expect(screen.queryByLabelText('Audio')).toBeNull();
+    expect(screen.queryByRole('radiogroup', { name: 'Audio' })).toBeNull();
     act(() => {
       sdk.emitTracks(
         [
@@ -129,6 +129,6 @@ describe('ProductionDesk Cast buttons', () => {
         [1],
       );
     });
-    expect(await screen.findByLabelText('Audio')).toBeInTheDocument();
+    expect(await screen.findByRole('radiogroup', { name: 'Audio' })).toBeInTheDocument();
   });
 });

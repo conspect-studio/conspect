@@ -103,6 +103,8 @@ const IDLE_VIEW: Omit<CastSnapshot, 'status'> = {
   activeAudioId: null,
   activeTextId: null,
   trackError: null,
+  textStyle: 'default',
+  streamDoc: null,
 };
 
 /** Hooks a component's Cast button into the shared one-per-tab controller. */

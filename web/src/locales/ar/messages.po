@@ -45,6 +45,14 @@ msgstr ""
 msgid "(±{margin} s)"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:143
+msgid "(audio early)"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:143
+msgid "(audio late)"
+msgstr ""
+
 #. placeholder {0}: device.desiredMode
 #: src/pages/DeviceDetailPage.tsx:477
 msgid "(desired: {0})"
@@ -88,6 +96,16 @@ msgstr ""
 #. placeholder {2}: f.issued_local ?? f.issued_utc
 #: src/pages/graphics/DataView.tsx:527
 msgid "{0} · {1} issued {2}"
+msgstr ""
+
+#. placeholder {0}: rungName(live.rung)
+#: src/cast/TransportLadder.tsx:36
+msgid "{0} (auto)"
+msgstr ""
+
+#. placeholder {0}: rungName(live.rung)
+#: src/cast/TransportLadder.tsx:36
+msgid "{0} (locked)"
 msgstr ""
 
 #. placeholder {0}: view.location.name
@@ -169,7 +187,7 @@ msgid "{0} of {1}"
 msgstr ""
 
 #. placeholder {0}: link.dropped
-#: src/pages/OutputsPage.tsx:277
+#: src/pages/OutputsPage.tsx:278
 msgid "{0} packets dropped"
 msgstr ""
 
@@ -200,6 +218,21 @@ msgstr ""
 msgid "{0} today weather"
 msgstr ""
 
+#. placeholder {0}: rungName(rung)
+#: src/cast/TransportLadder.tsx:29
+msgid "{0}: available"
+msgstr ""
+
+#. placeholder {0}: rungName(rung)
+#: src/cast/TransportLadder.tsx:28
+msgid "{0}: playing now"
+msgstr ""
+
+#. placeholder {0}: rungName(rung)
+#: src/cast/TransportLadder.tsx:29
+msgid "{0}: skipped for {skip} s after a failure"
+msgstr ""
+
 #. placeholder {0}: preset.width
 #. placeholder {1}: preset.height
 #: src/pages/OutputFormatFields.tsx:89
@@ -214,11 +247,11 @@ msgstr ""
 msgid "{desired} (desired)"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:269
+#: src/pages/OutputsPage.tsx:270
 msgid "{discardedKeyframe} packets discarded waiting for the first keyframe"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:262
+#: src/pages/OutputsPage.tsx:263
 msgid "{discardedNoClient} packets discarded while no caller was attached"
 msgstr ""
 
@@ -346,11 +379,11 @@ msgstr ""
 msgid "{short} NVENC encode sessions trend"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:250
+#: src/pages/OutputsPage.tsx:251
 msgid "{slowPeerDrops} packets dropped (slow peer, incl. keyframe resync)"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:257
+#: src/pages/OutputsPage.tsx:258
 msgid "{upstreamDrops} packets dropped upstream (queue full)"
 msgstr ""
 
@@ -491,7 +524,7 @@ msgstr ""
 msgid "<0>YouTube restream:</0> the inbound ingest and the outbound destination publishing (Routing) are separate paths — one failing never means the other is broken."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1013
+#: src/pages/OutputsPage.tsx:1014
 msgid "⊘ Not available"
 msgstr ""
 
@@ -595,11 +628,11 @@ msgstr ""
 msgid "6 characters, from an ambiguity-free alphabet (no 0/O/1/I/L). Case-insensitive."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:563
+#: src/pages/OutputsPage.tsx:564
 msgid "A bearer token a viewer presents on the WHEP POST. Leave blank to require a control-plane API key with View scope instead."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:621
+#: src/pages/OutputsPage.tsx:622
 msgid "A bearer token sent on the WHIP POST to the remote origin."
 msgstr ""
 
@@ -623,7 +656,7 @@ msgstr ""
 msgid "A CSS-grid layout with <0>columns</0> and <1>rows</1> track lists (<2>fr</2> / <3>px</3> / <4>%</4>), a <5>gap</5>, and an <6>areas</6> map that names where each cell sits."
 msgstr ""
 
-#: src/pages/CastPage.tsx:185
+#: src/pages/CastPage.tsx:178
 msgid "A device id is required"
 msgstr ""
 
@@ -719,7 +752,7 @@ msgstr ""
 msgid "A probe watches one cell for a fail state and raises an alarm after its dwell window."
 msgstr ""
 
-#: src/pages/CastPage.tsx:150
+#: src/pages/CastPage.tsx:143
 msgid "A receiver address is required"
 msgstr ""
 
@@ -792,8 +825,12 @@ msgstr ""
 msgid "A video stream does not just carry pixel values — it carries an agreement about what those values <0>mean</0>. Three standards cover almost everything: <1>BT.601</1> (standard definition), <2>BT.709</2> (high definition — the default assumption for most content today), and <3>BT.2020</3> (ultra-HD and HDR, with a much wider color gamut). Each defines its own recipe for turning the YUV numbers in the stream back into red, green, and blue."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:573
+#: src/pages/OutputsPage.tsx:574
 msgid "A WebRTC output consumes the H.264 program rendition with B-frames off — it does not spawn a separate encode."
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:143
+msgid "A/V sync"
 msgstr ""
 
 #: src/pages/AccountPage.tsx:65
@@ -805,7 +842,7 @@ msgid "About adopting devices"
 msgstr ""
 
 #: src/pages/docs/ConfigPage.tsx:321
-#: src/pages/OutputsPage.tsx:752
+#: src/pages/OutputsPage.tsx:753
 msgid "About codecs and transcoding"
 msgstr ""
 
@@ -881,6 +918,10 @@ msgstr ""
 
 #: src/pages/MonitoringPage.tsx:246
 msgid "About tile lifecycle states"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:98
+msgid "absent"
 msgstr ""
 
 #: src/pages/graphics/PlayoutView.tsx:479
@@ -959,7 +1000,6 @@ msgstr ""
 
 #: src/pages/AlarmsPage.tsx:221
 #: src/pages/approved/SourcesSurface.tsx:370
-#: src/pages/CastPage.tsx:393
 #: src/pages/DevicesPage.tsx:634
 #: src/pages/graphics/DataView.tsx:365
 #: src/pages/LayoutsPage.tsx:132
@@ -1117,10 +1157,6 @@ msgstr ""
 msgid "Added"
 msgstr ""
 
-#: src/pages/CastPage.tsx:321
-msgid "Address"
-msgstr ""
-
 #: src/pages/docs/DevicesAdoptHelpPage.tsx:40
 msgid "Addresses are presented IPv6-first; IPv4 results are explicitly labelled legacy. Scans are single-flight and rate-limited — a scan requested while one runs attaches to the running scan."
 msgstr ""
@@ -1190,7 +1226,7 @@ msgstr ""
 msgid "Adopting step by step"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:895
+#: src/pages/OutputsPage.tsx:896
 #: src/pages/SourcesPage.tsx:755
 msgid "Advanced"
 msgstr ""
@@ -1237,7 +1273,7 @@ msgid "Alarm when offline"
 msgstr ""
 
 #: src/app/navigation.tsx:70
-#: src/components/broadcast/BroadcastShell.tsx:48
+#: src/components/broadcast/BroadcastShell.tsx:50
 #: src/components/broadcast/ProductionDesk.tsx:360
 #: src/docs/registry.ts:262
 #: src/pages/AlarmsPage.tsx:152
@@ -1250,7 +1286,7 @@ msgstr ""
 msgid "Alarms — {0} active system"
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:48
+#: src/components/broadcast/BroadcastShell.tsx:50
 msgid "Alarms — {alarmCount} active system"
 msgstr ""
 
@@ -1304,7 +1340,7 @@ msgstr ""
 msgid "All kinds"
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:49
+#: src/components/broadcast/BroadcastShell.tsx:51
 msgid "All screens"
 msgstr ""
 
@@ -1388,7 +1424,7 @@ msgstr ""
 msgid "An ordinary managed source was created carrying device_ref {deviceId}."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1542
+#: src/pages/OutputsPage.tsx:1545
 msgid "An output is a sink/server that publishes the program."
 msgstr ""
 
@@ -1673,13 +1709,14 @@ msgid "Attached automatically"
 msgstr ""
 
 #: src/app/navigation.tsx:58
-#: src/cast/ActiveCastCard.tsx:182
-#: src/components/broadcast/BroadcastShell.tsx:34
+#: src/cast/StatsForNerds.tsx:147
+#: src/cast/TrackPickers.tsx:95
+#: src/components/broadcast/BroadcastShell.tsx:35
 #: src/components/broadcast/library/Chips.tsx:139
 #: src/pages/approved/PatchMatrix.tsx:904
 #: src/pages/OutputAudioRow.tsx:307
 #: src/pages/OutputFeedRow.tsx:434
-#: src/pages/OutputsPage.tsx:897
+#: src/pages/OutputsPage.tsx:898
 msgid "Audio"
 msgstr ""
 
@@ -1689,6 +1726,10 @@ msgstr ""
 
 #: src/pages/OutputAudioRow.tsx:378
 msgid "Audio change on {outputName}"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:181
+msgid "Audio decode"
 msgstr ""
 
 #: src/pages/OutputAudioRow.tsx:314
@@ -1805,12 +1846,14 @@ msgstr ""
 msgid "Authentication required to read source events."
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:130
 #: src/pages/OverlaysPage.tsx:77
 #: src/pages/OverlaysPage.tsx:88
 #: src/pages/OverlaysPage.tsx:99
 msgid "auto"
 msgstr ""
 
+#: src/cast/TransportLadder.tsx:64
 #: src/components/switcher/KeyerStrip.tsx:110
 msgid "Auto"
 msgstr ""
@@ -1849,7 +1892,7 @@ msgstr ""
 msgid "Automatic (default)"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:644
+#: src/pages/OutputsPage.tsx:645
 msgid "Automatic (EDID preferred mode)"
 msgstr ""
 
@@ -1887,12 +1930,17 @@ msgid "available"
 msgstr ""
 
 #: src/pages/CapabilitiesPage.tsx:94
+#: src/pages/CastPage.tsx:323
 #: src/pages/docs/components.tsx:143
 msgid "Available"
 msgstr ""
 
 #: src/pages/SourcesPage.tsx:796
 msgid "Available for local TS/file sources with a teletext stream; page 100–899."
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:168
+msgid "Avoiding for now:"
 msgstr ""
 
 #: src/pages/NotFoundPage.tsx:19
@@ -1940,8 +1988,12 @@ msgstr ""
 msgid "Base path"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:620
+#: src/pages/OutputsPage.tsx:621
 msgid "bearer token for the remote origin"
+msgstr ""
+
+#: src/cast/ActiveCastCard.tsx:178
+msgid "behind"
 msgstr ""
 
 #: src/pages/docs/concepts/TransportsPage.tsx:141
@@ -1993,6 +2045,10 @@ msgstr ""
 #: src/iptv/ProbeSummary.tsx:51
 #: src/pages/docs/concepts/GlossaryPage.tsx:26
 msgid "Bitrate"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:141
+msgid "Bitrate (video / audio / network)"
 msgstr ""
 
 #: src/components/switcher/ArmStrip.tsx:85
@@ -2128,12 +2184,16 @@ msgstr ""
 msgid "Browser publish/play, live preview"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:536
+#: src/pages/OutputsPage.tsx:537
 msgid "Browser viewers POST an SDP offer here. With no token, viewing needs a control-plane API key with View scope — never anonymous. Relative to the control plane origin."
 msgstr ""
 
 #: src/pages/docs/concepts/TransportsPage.tsx:319
 msgid "Browser-direct; TURN for hard NATs"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:140
+msgid "Buffer (video / audio)"
 msgstr ""
 
 #: src/pages/LogsPage.tsx:168
@@ -2201,7 +2261,7 @@ msgstr ""
 msgid "Can take."
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:46
+#: src/components/broadcast/BroadcastShell.tsx:47
 #: src/components/broadcast/ProductionDesk.tsx:392
 #: src/components/switcher/KeyerPanel.tsx:358
 #: src/components/switcher/MixerInputBank.tsx:78
@@ -2214,10 +2274,10 @@ msgstr ""
 #: src/layout/components/LayoutEditor.tsx:426
 #: src/pages/approved/PatchMatrix.tsx:1087
 #: src/pages/approved/PatchMatrix.tsx:1116
-#: src/pages/CastPage.tsx:545
-#: src/pages/CastPage.tsx:606
-#: src/pages/CastPage.tsx:655
-#: src/pages/CastPage.tsx:689
+#: src/pages/CastPage.tsx:510
+#: src/pages/CastPage.tsx:571
+#: src/pages/CastPage.tsx:620
+#: src/pages/CastPage.tsx:654
 #: src/pages/DeviceDetailPage.tsx:902
 #: src/pages/DeviceDetailPage.tsx:970
 #: src/pages/DeviceDetailPage.tsx:1092
@@ -2228,8 +2288,8 @@ msgstr ""
 #: src/pages/LayoutsPage.tsx:772
 #: src/pages/MediaPlayersPage.tsx:917
 #: src/pages/OutputFeedRow.tsx:458
-#: src/pages/OutputsPage.tsx:1614
-#: src/pages/OutputsPage.tsx:1663
+#: src/pages/OutputsPage.tsx:1617
+#: src/pages/OutputsPage.tsx:1666
 #: src/pages/RelayManagementPage.tsx:80
 #: src/pages/RoutingPage.tsx:668
 #: src/pages/SalvosPage.tsx:281
@@ -2407,9 +2467,9 @@ msgstr ""
 #: src/cast/CastButton.tsx:111
 #: src/cast/CastButton.tsx:127
 #: src/cast/CastButton.tsx:131
-#: src/components/broadcast/BroadcastShell.tsx:35
-#: src/pages/CastPage.tsx:266
-#: src/pages/CastPage.tsx:322
+#: src/cast/CastLauncher.tsx:61
+#: src/components/broadcast/BroadcastShell.tsx:36
+#: src/pages/CastPage.tsx:259
 msgid "Cast"
 msgstr ""
 
@@ -2418,7 +2478,7 @@ msgstr ""
 msgid "Cast {0} to a TV (Google Cast)"
 msgstr ""
 
-#: src/pages/CastPage.tsx:486
+#: src/pages/CastPage.tsx:451
 msgid "Cast a running output's rendition to a Cast receiver. Leave the output blank to use the first declared rendition."
 msgstr ""
 
@@ -2438,11 +2498,11 @@ msgstr ""
 msgid "Cast failed"
 msgstr ""
 
-#: src/pages/CastPage.tsx:280
+#: src/pages/CastPage.tsx:273
 msgid "Cast from the engine (same network)"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:36
+#: src/cast/BrowserCastSection.tsx:39
 msgid "Cast from this browser"
 msgstr ""
 
@@ -2455,11 +2515,23 @@ msgstr ""
 msgid "Cast needs Chrome or Edge on a computer or Android"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:49
+#: src/cast/BrowserCastSection.tsx:52
 msgid "Cast needs Chrome or Edge on a computer or Android."
 msgstr ""
 
-#: src/pages/CastPage.tsx:316
+#: src/cast/CastLauncher.tsx:70
+msgid "Cast needs Chrome or Edge on a computer or Android. Open Conspect there, or cast from the engine on the Cast page."
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:186
+msgid "Cast output"
+msgstr ""
+
+#: src/pages/CastPage.tsx:339
+msgid "Cast Program"
+msgstr ""
+
+#: src/pages/CastPage.tsx:308
 msgid "Cast receivers seen on the network (untrusted hints)."
 msgstr ""
 
@@ -2467,11 +2539,11 @@ msgstr ""
 msgid "Cast session error."
 msgstr ""
 
-#: src/pages/CastPage.tsx:165
+#: src/pages/CastPage.tsx:158
 msgid "Cast session started"
 msgstr ""
 
-#: src/pages/CastPage.tsx:250
+#: src/pages/CastPage.tsx:243
 msgid "Cast session stopped"
 msgstr ""
 
@@ -2484,15 +2556,20 @@ msgstr ""
 msgid "Cast targets"
 msgstr ""
 
-#: src/pages/CastPage.tsx:349
+#: src/pages/CastPage.tsx:335
 msgid "Cast to"
 msgstr ""
 
-#: src/pages/CastPage.tsx:355
-msgid "Cast to this"
+#: src/cast/CastLauncher.tsx:59
+#: src/cast/CastLauncher.tsx:66
+msgid "Cast to a TV"
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:89
+#: src/pages/CastPage.tsx:321
+msgid "Casting"
+msgstr ""
+
+#: src/cast/ActiveCastCard.tsx:169
 msgid "Casting from this browser"
 msgstr ""
 
@@ -2503,6 +2580,10 @@ msgstr ""
 #. placeholder {0}: cast.deviceName ?? t`this device`
 #: src/cast/CastButton.tsx:52
 msgid "Casting to {0}"
+msgstr ""
+
+#: src/cast/CastLauncher.tsx:39
+msgid "Casting to {device}: open the Cast page"
 msgstr ""
 
 #: src/iptv/IptvOrgPage.tsx:977
@@ -2645,6 +2726,10 @@ msgstr ""
 msgid "Check all token pages"
 msgstr ""
 
+#: src/cast/BrowserCastSection.tsx:61
+msgid "Check that the engine is reachable, then reload this page."
+msgstr ""
+
 #: src/iptv/SourceLinks.tsx:433
 msgid "Checked from this server."
 msgstr ""
@@ -2691,6 +2776,10 @@ msgstr ""
 msgid "Choose a source"
 msgstr ""
 
+#: src/cast/CastLauncher.tsx:79
+msgid "Choose a TV…"
+msgstr ""
+
 #: src/pages/OutputAudioRow.tsx:242
 msgid "Choose an audio feed and plan it first"
 msgstr ""
@@ -2715,7 +2804,7 @@ msgstr ""
 msgid "Choose light, dark, or follow the system."
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:93
+#: src/cast/ActiveCastCard.tsx:187
 msgid "Choosing a device…"
 msgstr ""
 
@@ -2736,6 +2825,10 @@ msgstr ""
 #: src/docs/registry.ts:633
 #: src/pages/docs/concepts/GlossaryPage.tsx:38
 msgid "Chroma subsampling"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:175
+msgid "Chrome"
 msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx:356
@@ -2991,8 +3084,8 @@ msgid "Code:"
 msgstr ""
 
 #: src/components/broadcast/library/MetadataInspector.tsx:356
-#: src/pages/OutputsPage.tsx:743
-#: src/pages/OutputsPage.tsx:1138
+#: src/pages/OutputsPage.tsx:744
+#: src/pages/OutputsPage.tsx:1139
 msgid "Codec"
 msgstr ""
 
@@ -3000,10 +3093,11 @@ msgstr ""
 msgid "Codec and compositor backends this build can use. A backend is available when it is compiled in and a usable device is present."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1030
+#: src/pages/OutputsPage.tsx:1031
 msgid "codec not set"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:145
 #: src/iptv/ProbeSummary.tsx:45
 msgid "Codecs"
 msgstr ""
@@ -3156,7 +3250,7 @@ msgstr ""
 msgid "Configuration file"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:67
+#: src/cast/BrowserCastSection.tsx:71
 msgid "Configuration snippet"
 msgstr ""
 
@@ -3164,7 +3258,7 @@ msgstr ""
 msgid "Configure a media player to use a stinger"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1447
+#: src/pages/OutputsPage.tsx:1449
 msgid "Configure output servers and renditions."
 msgstr ""
 
@@ -3190,7 +3284,7 @@ msgstr ""
 msgid "Configured multiview layouts."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1486
+#: src/pages/OutputsPage.tsx:1489
 msgid "Configured output sinks."
 msgstr ""
 
@@ -3258,13 +3352,13 @@ msgid "Connected"
 msgstr ""
 
 #. placeholder {0}: link.clients
-#: src/pages/OutputsPage.tsx:204
+#: src/pages/OutputsPage.tsx:205
 msgid "Connected ({0})"
 msgstr ""
 
 #: src/app/AppLayout.tsx:23
 #: src/components/ConnectionStatus.tsx:35
-#: src/pages/OutputsPage.tsx:206
+#: src/pages/OutputsPage.tsx:207
 msgid "Connecting"
 msgstr ""
 
@@ -3284,7 +3378,7 @@ msgstr ""
 msgid "Connection timed out. The network cause is unknown."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:655
+#: src/pages/OutputsPage.tsx:656
 msgid "Connector"
 msgstr ""
 
@@ -3296,7 +3390,7 @@ msgstr ""
 msgid "Conspect composites the canvas <0>once</0> per tick, encodes it <1>once per rendition</1>, and fans the same encoded packets out to every output that wants that rendition. Writing the wall to HLS while pushing it to an RTMP and an SRT destination at the same codec, resolution, and bitrate costs one encode — not three. A second encode is created only when an output genuinely needs a different codec, resolution, or bitrate."
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:40
+#: src/components/broadcast/BroadcastShell.tsx:41
 msgid "CONSPECT Control — Desk"
 msgstr ""
 
@@ -3320,7 +3414,7 @@ msgstr ""
 msgid "Conspect is source-available, so a source build can compile the heartbeat client out. We state that plainly: removing it does not grant a commercial right — the licence terms bind regardless of the binary. The official builds carry the heartbeat for the smooth claim and lease experience."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:406
+#: src/pages/OutputsPage.tsx:407
 msgid "Conspect Program"
 msgstr ""
 
@@ -3368,7 +3462,7 @@ msgstr ""
 msgid "Continuous output and fault isolation are design objectives, not warranties of uninterrupted operation. Inputs are sampled, never trusted to pace the output. A single fixed-cadence clock emits exactly one frame per tick. When a source drops, its tile holds its last good frame and shows a clear state while the engine reconnects in the background — the rest of the wall keeps running."
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:40
+#: src/components/broadcast/BroadcastShell.tsx:41
 msgid "Control"
 msgstr ""
 
@@ -3401,6 +3495,7 @@ msgstr ""
 msgid "Converted to free-form (not yet saved). Save to keep the absolute placement."
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:192
 #: src/resources/FormControls.tsx:350
 msgid "Copied"
 msgstr ""
@@ -3430,6 +3525,7 @@ msgstr ""
 msgid "Copy {label}"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:192
 #: src/iptv/NetworkDialog.tsx:255
 msgid "Copy as JSON"
 msgstr ""
@@ -3454,7 +3550,7 @@ msgstr ""
 msgid "Copy unavailable"
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:41
+#: src/components/broadcast/BroadcastShell.tsx:42
 msgid "Core screens"
 msgstr ""
 
@@ -3533,7 +3629,7 @@ msgstr ""
 msgid "Could not copy diagnostics. Select the safe technical details and copy them manually."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1388
+#: src/pages/OutputsPage.tsx:1389
 #: src/resources/CrudPage.tsx:281
 msgid "Could not create"
 msgstr ""
@@ -3546,7 +3642,7 @@ msgstr ""
 msgid "Could not create sources"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1411
+#: src/pages/OutputsPage.tsx:1412
 #: src/resources/CrudPage.tsx:300
 msgid "Could not delete"
 msgstr ""
@@ -3595,7 +3691,7 @@ msgstr ""
 msgid "Could not load capabilities."
 msgstr ""
 
-#: src/pages/CastPage.tsx:376
+#: src/pages/CastPage.tsx:368
 msgid "Could not load cast sessions:"
 msgstr ""
 
@@ -3607,12 +3703,12 @@ msgstr ""
 msgid "Could not load devices:"
 msgstr ""
 
-#: src/pages/CastPage.tsx:305
+#: src/pages/CastPage.tsx:298
 msgid "Could not load discovery:"
 msgstr ""
 
 #: src/pages/DevicesPage.tsx:518
-#: src/pages/OutputsPage.tsx:1348
+#: src/pages/OutputsPage.tsx:1349
 #: src/resources/CrudPage.tsx:248
 msgid "Could not load for editing"
 msgstr ""
@@ -3629,7 +3725,7 @@ msgstr ""
 msgid "Could not load media players:"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1478
+#: src/pages/OutputsPage.tsx:1481
 msgid "Could not load outputs:"
 msgstr ""
 
@@ -3682,7 +3778,7 @@ msgstr ""
 msgid "Could not load the audit log:"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:57
+#: src/cast/BrowserCastSection.tsx:60
 msgid "Could not load the cast settings:"
 msgstr ""
 
@@ -3769,12 +3865,12 @@ msgid "Could not reboot"
 msgstr ""
 
 #: src/pages/IptvPage.tsx:104
-#: src/pages/OutputsPage.tsx:1388
+#: src/pages/OutputsPage.tsx:1389
 #: src/resources/CrudPage.tsx:281
 msgid "Could not save"
 msgstr ""
 
-#: src/pages/CastPage.tsx:204
+#: src/pages/CastPage.tsx:197
 msgid "Could not save as a device"
 msgstr ""
 
@@ -3815,7 +3911,7 @@ msgstr ""
 msgid "Could not send the reply"
 msgstr ""
 
-#: src/pages/CastPage.tsx:234
+#: src/pages/CastPage.tsx:227
 msgid "Could not set the volume"
 msgstr ""
 
@@ -3823,7 +3919,7 @@ msgstr ""
 msgid "Could not show the test pattern"
 msgstr ""
 
-#: src/pages/CastPage.tsx:170
+#: src/pages/CastPage.tsx:163
 msgid "Could not start the cast session"
 msgstr ""
 
@@ -3831,7 +3927,7 @@ msgstr ""
 msgid "Could not start the scan"
 msgstr ""
 
-#: src/pages/CastPage.tsx:254
+#: src/pages/CastPage.tsx:247
 msgid "Could not stop the cast session"
 msgstr ""
 
@@ -3884,7 +3980,7 @@ msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx:1095
 #: src/pages/DeviceDetailPage.tsx:1214
-#: src/pages/OutputsPage.tsx:1621
+#: src/pages/OutputsPage.tsx:1624
 #: src/resources/CrudPage.tsx:386
 msgid "Create"
 msgstr ""
@@ -3932,7 +4028,7 @@ msgstr ""
 
 #: src/iptv/BulkAddDialog.tsx:105
 #: src/iptv/BulkAddDialog.tsx:184
-#: src/pages/OutputsPage.tsx:1379
+#: src/pages/OutputsPage.tsx:1380
 #: src/resources/CrudPage.tsx:274
 msgid "Created"
 msgstr ""
@@ -4035,6 +4131,10 @@ msgstr ""
 msgid "Cued:"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:148
+msgid "cues"
+msgstr ""
+
 #: src/iptv/SourceLinks.tsx:332
 #: src/pages/graphics/DataView.tsx:139
 msgid "Current"
@@ -4048,7 +4148,7 @@ msgstr ""
 msgid "Current mode: {currentMode}"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:763
+#: src/pages/OutputsPage.tsx:764
 msgid "Custom codec name"
 msgstr ""
 
@@ -4057,7 +4157,7 @@ msgid "Custom frame rate (num/den)"
 msgstr ""
 
 #: src/layout/components/FrameRateField.tsx:57
-#: src/pages/OutputsPage.tsx:747
+#: src/pages/OutputsPage.tsx:748
 msgid "Custom…"
 msgstr ""
 
@@ -4092,6 +4192,10 @@ msgstr ""
 #. placeholder {0}: view.location.name
 #: src/pages/graphics/DataView.tsx:537
 msgid "Daily forecast for {0}"
+msgstr ""
+
+#: src/cast/TrackPickers.tsx:118
+msgid "Dark box"
 msgstr ""
 
 #: src/app/navigation.tsx:52
@@ -4264,9 +4368,9 @@ msgstr ""
 #: src/pages/approved/SourcesSurface.tsx:277
 #: src/pages/LayoutsPage.tsx:196
 #: src/pages/LayoutsPage.tsx:775
-#: src/pages/OutputsPage.tsx:1106
-#: src/pages/OutputsPage.tsx:1225
-#: src/pages/OutputsPage.tsx:1671
+#: src/pages/OutputsPage.tsx:1107
+#: src/pages/OutputsPage.tsx:1226
+#: src/pages/OutputsPage.tsx:1674
 #: src/pages/SalvosPage.tsx:307
 #: src/pages/SalvosPage.tsx:436
 #: src/pages/TallyPage.tsx:392
@@ -4296,8 +4400,8 @@ msgstr ""
 msgid "Delete layout?"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1100
-#: src/pages/OutputsPage.tsx:1219
+#: src/pages/OutputsPage.tsx:1101
+#: src/pages/OutputsPage.tsx:1220
 msgid "Delete output"
 msgstr ""
 
@@ -4337,12 +4441,12 @@ msgstr ""
 msgid "Delete this relay? Active clients can disconnect. Imported resources also require explicit deletion."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1640
+#: src/pages/OutputsPage.tsx:1643
 #: src/resources/CrudPage.tsx:405
 msgid "Delete this resource?"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1405
+#: src/pages/OutputsPage.tsx:1406
 #: src/resources/CrudPage.tsx:296
 msgid "Deleted"
 msgstr ""
@@ -4372,11 +4476,11 @@ msgstr ""
 msgid "Desired mode (optional)"
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:33
+#: src/components/broadcast/BroadcastShell.tsx:34
 msgid "Desk"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1127
+#: src/pages/OutputsPage.tsx:1128
 msgid "Destination"
 msgstr ""
 
@@ -4385,9 +4489,9 @@ msgid "destination id"
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx:1176
-#: src/pages/OutputsPage.tsx:417
-#: src/pages/OutputsPage.tsx:431
-#: src/pages/OutputsPage.tsx:446
+#: src/pages/OutputsPage.tsx:418
+#: src/pages/OutputsPage.tsx:432
+#: src/pages/OutputsPage.tsx:447
 msgid "Destination URL"
 msgstr ""
 
@@ -4420,7 +4524,7 @@ msgstr ""
 #. placeholder {0}: record.record_id
 #: src/events/JournalPanel.tsx:49
 #: src/pages/MediaPlayersPage.tsx:565
-#: src/pages/OutputsPage.tsx:1182
+#: src/pages/OutputsPage.tsx:1183
 msgid "Details: {0}"
 msgstr ""
 
@@ -4433,13 +4537,13 @@ msgstr ""
 msgid "Detected: {0}"
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:92
+#: src/cast/ActiveCastCard.tsx:186
 #: src/devices/FromDevice.tsx:85
 #: src/pages/CapabilitiesPage.tsx:140
 msgid "Device"
 msgstr ""
 
-#: src/pages/CastPage.tsx:579
+#: src/pages/CastPage.tsx:544
 msgid "Device id"
 msgstr ""
 
@@ -4558,7 +4662,7 @@ msgstr ""
 msgid "Discovered peers (untrusted, read-only)."
 msgstr ""
 
-#: src/pages/CastPage.tsx:297
+#: src/pages/CastPage.tsx:290
 msgid "Discovered receivers"
 msgstr ""
 
@@ -4602,7 +4706,7 @@ msgstr ""
 msgid "Display name"
 msgstr ""
 
-#: src/pages/CastPage.tsx:592
+#: src/pages/CastPage.tsx:557
 msgid "Display name (optional)"
 msgstr ""
 
@@ -4821,7 +4925,7 @@ msgstr ""
 msgid "e.g. cam1-clean"
 msgstr ""
 
-#: src/pages/CastPage.tsx:584
+#: src/pages/CastPage.tsx:549
 msgid "e.g. cast-lobby"
 msgstr ""
 
@@ -4845,7 +4949,7 @@ msgstr ""
 msgid "e.g. eng"
 msgstr ""
 
-#: src/pages/CastPage.tsx:514
+#: src/pages/CastPage.tsx:479
 msgid "e.g. Lobby TV"
 msgstr ""
 
@@ -4866,7 +4970,7 @@ msgstr ""
 msgid "e.g. out-foyer"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1566
+#: src/pages/OutputsPage.tsx:1569
 msgid "e.g. program-hls"
 msgstr ""
 
@@ -4952,8 +5056,8 @@ msgstr ""
 
 #: src/pages/approved/SourcesSurface.tsx:274
 #: src/pages/LayoutsPage.tsx:173
-#: src/pages/OutputsPage.tsx:1096
-#: src/pages/OutputsPage.tsx:1215
+#: src/pages/OutputsPage.tsx:1097
+#: src/pages/OutputsPage.tsx:1216
 #: src/pages/SalvosPage.tsx:296
 #: src/resources/CrudPage.tsx:97
 msgid "Edit"
@@ -4991,11 +5095,11 @@ msgstr ""
 msgid "Edit location"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1082
 #: src/pages/OutputsPage.tsx:1083
-#: src/pages/OutputsPage.tsx:1201
+#: src/pages/OutputsPage.tsx:1084
 #: src/pages/OutputsPage.tsx:1202
-#: src/pages/OutputsPage.tsx:1539
+#: src/pages/OutputsPage.tsx:1203
+#: src/pages/OutputsPage.tsx:1542
 msgid "Edit output"
 msgstr ""
 
@@ -5037,7 +5141,7 @@ msgstr ""
 msgid "Edits are drafts until saved"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1034
+#: src/pages/OutputsPage.tsx:1035
 msgid "Effective (measured)"
 msgstr ""
 
@@ -5106,7 +5210,7 @@ msgstr ""
 msgid "Enforcement"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:887
+#: src/pages/OutputsPage.tsx:888
 msgid "Engine default (mixed program bus)"
 msgstr ""
 
@@ -5120,6 +5224,10 @@ msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx:875
 msgid "Engine not confirming: the tick has not advanced for over 2 s. Crosspoints show as unknown; takes stay enabled."
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:184
+msgid "Engine stream"
 msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx:360
@@ -5288,7 +5396,7 @@ msgstr ""
 msgid "Exact output rendition"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:712
+#: src/pages/OutputsPage.tsx:713
 msgid "Exact rational Hz (60000/1001) or a whole number — never a decimal."
 msgstr ""
 
@@ -5338,7 +5446,7 @@ msgstr ""
 msgid "Expired"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:891
+#: src/pages/OutputsPage.tsx:892
 msgid "Explicit track list"
 msgstr ""
 
@@ -5511,8 +5619,12 @@ msgstr ""
 msgid "Find devices with a network scan, then adopt them with an explicit confirmation — discovery alone never changes anything."
 msgstr ""
 
-#: src/pages/CastPage.tsx:535
+#: src/pages/CastPage.tsx:500
 msgid "first declared rendition"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:134
+msgid "First frame"
 msgstr ""
 
 #: src/layout/components/CellsForm.tsx:397
@@ -5525,7 +5637,7 @@ msgstr ""
 msgid "fits"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1609
+#: src/pages/OutputsPage.tsx:1612
 #: src/resources/CrudPage.tsx:378
 msgid "Fix the highlighted fields, then save again."
 msgstr ""
@@ -5631,7 +5743,7 @@ msgstr ""
 msgid "Force lamp"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:648
+#: src/pages/OutputsPage.tsx:649
 msgid "Forced CVT-RB timing (EDID-less screen)"
 msgstr ""
 
@@ -5700,6 +5812,10 @@ msgstr ""
 
 #: src/pages/WindyFillDialog.tsx:896
 msgid "Frames"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:142
+msgid "Frames (decoded / dropped / stalls)"
 msgstr ""
 
 #: src/pages/docs/concepts/ResiliencePage.tsx:36
@@ -5845,7 +5961,7 @@ msgstr ""
 msgid "Good; degrades over poor links"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:109
+#: src/cast/BrowserCastSection.tsx:119
 msgid "Google Cast and Chromecast are trademarks of Google LLC. This project is independent and not affiliated with or endorsed by Google."
 msgstr ""
 
@@ -5854,7 +5970,7 @@ msgstr ""
 msgid "GOP (Group of Pictures)"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:387
+#: src/pages/OutputsPage.tsx:388
 msgid "GOP (ms)"
 msgstr ""
 
@@ -5880,7 +5996,7 @@ msgstr ""
 msgid "GPU overlays"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:927
+#: src/pages/OutputsPage.tsx:928
 #: src/pages/SourcesPage.tsx:901
 msgid "GPU vendor"
 msgstr ""
@@ -5997,6 +6113,10 @@ msgstr ""
 msgid "Hand this machine to a new owner. The 72-hour transfer window and the same-machine fingerprint check apply when the licence server confirms the move."
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:136
+msgid "hard"
+msgstr ""
+
 #: src/docs/registry.ts:533
 #: src/pages/docs/concepts/CodecsPage.tsx:94
 msgid "Hardware acceleration"
@@ -6058,7 +6178,7 @@ msgstr ""
 #: src/layout/components/GridLayoutEditor.tsx:331
 #: src/layout/components/LayoutEditor.tsx:243
 #: src/pages/OutputFormatFields.tsx:119
-#: src/pages/OutputsPage.tsx:695
+#: src/pages/OutputsPage.tsx:696
 msgid "Height (px)"
 msgstr ""
 
@@ -6105,6 +6225,10 @@ msgstr ""
 msgid "High (6–30 s) / medium (2–5 s)"
 msgstr ""
 
+#: src/cast/TrackPickers.tsx:117
+msgid "High contrast"
+msgstr ""
+
 #: src/layout/components/CellPropertiesPanel.tsx:301
 msgid "Higher priority is shed last under load."
 msgstr ""
@@ -6122,8 +6246,8 @@ msgstr ""
 msgid "HLS and LL-HLS"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1056
-#: src/pages/OutputsPage.tsx:1157
+#: src/pages/OutputsPage.tsx:1057
+#: src/pages/OutputsPage.tsx:1158
 msgid "HLS link unavailable: output IDs resolve to colliding mounts; the runtime mount depends on configuration order."
 msgstr ""
 
@@ -6176,7 +6300,7 @@ msgid "Hosts, IPv4 vs IPv6"
 msgstr ""
 
 #: src/pages/AudioPage.tsx:1533
-#: src/pages/OutputsPage.tsx:1469
+#: src/pages/OutputsPage.tsx:1472
 #: src/pages/OverlaysPage.tsx:234
 #: src/pages/ProbesPage.tsx:496
 #: src/pages/SourcesPage.tsx:1271
@@ -6197,6 +6321,10 @@ msgstr ""
 
 #: src/pages/DevicesPage.tsx:698
 msgid "How device changes apply"
+msgstr ""
+
+#: src/cast/ActiveCastCard.tsx:177
+msgid "How far the TV is behind the engine"
 msgstr ""
 
 #: src/pages/IptvPage.tsx:179
@@ -6261,7 +6389,7 @@ msgstr ""
 #: src/pages/DeviceDetailPage.tsx:1135
 #: src/pages/DevicesPage.tsx:113
 #: src/pages/LayoutsPage.tsx:96
-#: src/pages/OutputsPage.tsx:1562
+#: src/pages/OutputsPage.tsx:1565
 #: src/pages/OverlaysPage.tsx:268
 #: src/pages/ProbesPage.tsx:520
 #: src/pages/SalvosPage.tsx:211
@@ -6286,7 +6414,7 @@ msgstr ""
 
 #: src/components/SourceDemandBadge.tsx:106
 #: src/pages/approved/SourcesSurface.tsx:351
-#: src/pages/OutputsPage.tsx:210
+#: src/pages/OutputsPage.tsx:211
 msgid "Idle"
 msgstr ""
 
@@ -6659,6 +6787,11 @@ msgstr ""
 msgid "Keyers"
 msgstr ""
 
+#: src/cast/ActiveCastCard.tsx:310
+msgid "Keys: <0>A</0> next audio · <1>S</1> next subtitle (through Off) · <2>M</2> mute · <3>I</3> stats"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:174
 #: src/pages/AlarmsPage.tsx:218
 #: src/pages/OverlaysPage.tsx:173
 #: src/pages/OverlaysPage.tsx:289
@@ -6673,7 +6806,7 @@ msgstr ""
 #. placeholder {0}: output.rawKind
 #. placeholder {0}: source.rawKind
 #: src/pages/approved/SourcesSurface.tsx:258
-#: src/pages/OutputsPage.tsx:989
+#: src/pages/OutputsPage.tsx:990
 #: src/pages/OverlaysPage.tsx:204
 #: src/pages/ProbesPage.tsx:462
 msgid "kind \"{0}\" isn't editable in this UI; the document is preserved as authored"
@@ -6725,6 +6858,10 @@ msgstr ""
 msgid "Languages"
 msgstr ""
 
+#: src/cast/TrackPickers.tsx:116
+msgid "Large"
+msgstr ""
+
 #: src/pages/SettingsPage.tsx:107
 msgid "Last applied:"
 msgstr ""
@@ -6760,7 +6897,7 @@ msgid "Last seen"
 msgstr ""
 
 #. placeholder {0}: link.last_session_error
-#: src/pages/OutputsPage.tsx:243
+#: src/pages/OutputsPage.tsx:244
 msgid "Last session ended: {0}"
 msgstr ""
 
@@ -6786,6 +6923,10 @@ msgstr ""
 msgid "last tick {0}s ago"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:187
+msgid "Last TV report"
+msgstr ""
+
 #: src/docs/registry.ts:673
 #: src/pages/docs/concepts/GlossaryPage.tsx:136
 msgid "Last-good frame"
@@ -6809,7 +6950,11 @@ msgstr ""
 msgid "Latency"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1450
+#: src/cast/StatsForNerds.tsx:133
+msgid "Latency (median / p95)"
+msgstr ""
+
+#: src/pages/OutputsPage.tsx:1452
 msgid "Latency & protocol guide"
 msgstr ""
 
@@ -6817,7 +6962,7 @@ msgstr ""
 msgid "Latency class"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:312
+#: src/pages/OutputsPage.tsx:313
 msgid "Latency profile (optional)"
 msgstr ""
 
@@ -6890,6 +7035,10 @@ msgstr ""
 msgid "Layout saved, not applied: the switcher is on"
 msgstr ""
 
+#: src/pages/CastPage.tsx:348
+msgid "Layout, source…"
+msgstr ""
+
 #: src/pages/OutputFeedRow.tsx:317
 msgid "layout: {id}"
 msgstr ""
@@ -6929,7 +7078,7 @@ msgstr ""
 msgid "Leases and challenges are Ed25519-signed and verified against a public key pinned in the binary. A spoofed or man-in-the-middle licence server cannot forge a valid lease — it lacks the private key — so impersonating the server achieves nothing. The exchange is safe to carry over any medium."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:561
+#: src/pages/OutputsPage.tsx:562
 msgid "leave blank to require a View API key"
 msgstr ""
 
@@ -6959,6 +7108,10 @@ msgstr ""
 
 #: src/pages/LogsPage.tsx:171
 msgid "Level"
+msgstr ""
+
+#: src/cast/TrackPickers.tsx:76
+msgid "Level: {name}"
 msgstr ""
 
 #: src/components/broadcast/library/LibraryBrowser.tsx:179
@@ -7019,7 +7172,7 @@ msgstr ""
 msgid "Linear"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:192
+#: src/pages/OutputsPage.tsx:193
 msgid "Link state unavailable — the status poll is failing."
 msgstr ""
 
@@ -7051,7 +7204,7 @@ msgstr ""
 msgid "LISTEN (PFL) is unavailable: it cannot solo a source here. Use a separate external monitor connected to the source before taking it on air. To hear the current on-air mix instead, use the Program player on Monitoring; it cannot isolate an input."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:202
+#: src/pages/OutputsPage.tsx:203
 msgid "Listening, no caller attached"
 msgstr ""
 
@@ -7066,6 +7219,7 @@ msgstr ""
 msgid "Live"
 msgstr ""
 
+#: src/cast/ActiveCastCard.tsx:172
 #: src/pages/docs/concepts/ResiliencePage.tsx:35
 msgid "LIVE"
 msgstr ""
@@ -7083,8 +7237,12 @@ msgstr ""
 msgid "Live engine status at a glance."
 msgstr ""
 
-#: src/pages/CastPage.tsx:386
+#: src/pages/CastPage.tsx:377
 msgid "Live ephemeral cast sessions."
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:113
+msgid "Live figures from the engine and from the TV. A dash means the TV did not report it; nothing here is guessed."
 msgstr ""
 
 #: src/pages/SystemPage.tsx:238
@@ -7120,7 +7278,7 @@ msgstr ""
 msgid "Live program output and per-input previews, with each tile's lifecycle state from the engine stream."
 msgstr ""
 
-#: src/pages/CastPage.tsx:368
+#: src/pages/CastPage.tsx:360
 msgid "Live sessions"
 msgstr ""
 
@@ -7230,7 +7388,7 @@ msgstr ""
 msgid "Loading capabilities…"
 msgstr ""
 
-#: src/pages/CastPage.tsx:372
+#: src/pages/CastPage.tsx:364
 msgid "Loading cast sessions…"
 msgstr ""
 
@@ -7282,7 +7440,7 @@ msgstr ""
 msgid "Loading on the TV…"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1474
+#: src/pages/OutputsPage.tsx:1477
 msgid "Loading outputs…"
 msgstr ""
 
@@ -7339,8 +7497,12 @@ msgstr ""
 msgid "Loading tally state…"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:53
+#: src/cast/BrowserCastSection.tsx:56
 msgid "Loading the cast settings…"
+msgstr ""
+
+#: src/cast/CastLauncher.tsx:72
+msgid "Loading the cast settings… If this stays, the engine has no Cast output or receiver app id configured."
 msgstr ""
 
 #: src/iptv/IptvOrgPage.tsx:392
@@ -7408,7 +7570,16 @@ msgstr ""
 msgid "Location id"
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:45
+#. placeholder {0}: NAMES[option]
+#: src/cast/TransportLadder.tsx:64
+msgid "Lock {0}"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:130
+msgid "locked"
+msgstr ""
+
+#: src/components/broadcast/BroadcastShell.tsx:46
 msgid "Locked"
 msgstr ""
 
@@ -7458,7 +7629,7 @@ msgstr ""
 msgid "Longitude"
 msgstr ""
 
-#: src/pages/CastPage.tsx:301
+#: src/pages/CastPage.tsx:294
 msgid "Looking for Cast receivers…"
 msgstr ""
 
@@ -7562,7 +7733,7 @@ msgstr ""
 msgid "Managed facility LAN"
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:49
+#: src/components/broadcast/BroadcastShell.tsx:51
 #: src/components/broadcast/ProducerStatus.tsx:122
 msgid "Management"
 msgstr ""
@@ -7604,6 +7775,10 @@ msgstr ""
 
 #: src/events/AutomationPanel.tsx:33
 msgid "Manual override: an operator changed a replaced cell; automation will not restore this break."
+msgstr ""
+
+#: src/cast/TransportLadder.tsx:85
+msgid "Manual rung lock needs the latest TV receiver; the TV chooses automatically."
 msgstr ""
 
 #: src/iptv/Badges.tsx:210
@@ -7659,7 +7834,7 @@ msgstr ""
 msgid "Max true-peak (dBTP)"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:547
+#: src/pages/OutputsPage.tsx:548
 msgid "Maximum concurrent viewers (optional)"
 msgstr ""
 
@@ -7703,7 +7878,7 @@ msgstr ""
 msgid "Measurement running"
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:34
+#: src/components/broadcast/BroadcastShell.tsx:35
 msgid "Media"
 msgstr ""
 
@@ -7848,7 +8023,7 @@ msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx:473
 #: src/pages/DevicesPage.tsx:576
-#: src/pages/OutputsPage.tsx:671
+#: src/pages/OutputsPage.tsx:672
 msgid "Mode"
 msgstr ""
 
@@ -7860,10 +8035,6 @@ msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx:978
 msgid "Mode change accepted"
-msgstr ""
-
-#: src/pages/CastPage.tsx:320
-msgid "Model"
 msgstr ""
 
 #: src/pages/docs/concepts/CodecsPage.tsx:96
@@ -7903,6 +8074,10 @@ msgstr ""
 msgid "More"
 msgstr ""
 
+#: src/pages/CastPage.tsx:345
+msgid "More feeds for"
+msgstr ""
+
 #: src/pages/approved/MediaSurface.tsx:102
 msgid "Most recent"
 msgstr ""
@@ -7916,7 +8091,7 @@ msgid "Mount a config file and an output directory, then point the binary at the
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx:1160
-#: src/pages/OutputsPage.tsx:301
+#: src/pages/OutputsPage.tsx:302
 msgid "Mount point"
 msgstr ""
 
@@ -7994,8 +8169,8 @@ msgstr ""
 msgid "Mute {label}"
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:121
-#: src/cast/ActiveCastCard.tsx:122
+#: src/cast/ActiveCastCard.tsx:274
+#: src/cast/ActiveCastCard.tsx:275
 msgid "Mute the TV"
 msgstr ""
 
@@ -8007,8 +8182,6 @@ msgstr ""
 #: src/components/broadcast/library/MetadataInspector.tsx:248
 #: src/events/JournalPanel.tsx:125
 #: src/pages/approved/MediaSurface.tsx:102
-#: src/pages/CastPage.tsx:319
-#: src/pages/CastPage.tsx:389
 #: src/pages/DeviceDetailPage.tsx:1043
 #: src/pages/DeviceDetailPage.tsx:1146
 #: src/pages/DevicesPage.tsx:125
@@ -8018,7 +8191,7 @@ msgstr ""
 #: src/pages/IptvPage.tsx:253
 #: src/pages/LayoutsPage.tsx:87
 #: src/pages/OutputFormatFields.tsx:313
-#: src/pages/OutputsPage.tsx:1574
+#: src/pages/OutputsPage.tsx:1577
 #: src/pages/OverlaysPage.tsx:168
 #: src/pages/OverlaysPage.tsx:280
 #: src/pages/ProbesPage.tsx:414
@@ -8031,7 +8204,7 @@ msgstr ""
 msgid "Name"
 msgstr ""
 
-#: src/pages/CastPage.tsx:509
+#: src/pages/CastPage.tsx:474
 msgid "Name (optional)"
 msgstr ""
 
@@ -8047,8 +8220,8 @@ msgstr ""
 msgid "Named recalls. Arm stages a salvo, Take applies it, and Cancel drops a staged one. Each command is accepted asynchronously; its outcome arrives on the realtime stream."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:808
-#: src/pages/OutputsPage.tsx:862
+#: src/pages/OutputsPage.tsx:809
+#: src/pages/OutputsPage.tsx:863
 msgid "Names declared by the audio routing block; the program bus is always available as \"prog\"."
 msgstr ""
 
@@ -8074,7 +8247,7 @@ msgstr ""
 msgid "NDI source name"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:403
+#: src/pages/OutputsPage.tsx:404
 msgid "NDI source name to advertise"
 msgstr ""
 
@@ -8166,9 +8339,9 @@ msgstr ""
 msgid "New layout"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1433
-#: src/pages/OutputsPage.tsx:1459
-#: src/pages/OutputsPage.tsx:1539
+#: src/pages/OutputsPage.tsx:1435
+#: src/pages/OutputsPage.tsx:1462
+#: src/pages/OutputsPage.tsx:1542
 msgid "New output"
 msgstr ""
 
@@ -8221,6 +8394,10 @@ msgstr ""
 #: src/components/switcher/ArmStrip.tsx:83
 #: src/components/switcher/ArmStrip.tsx:84
 msgid "Next transition"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:97
+msgid "no"
 msgstr ""
 
 #: src/pages/CapabilitiesPage.tsx:192
@@ -8293,7 +8470,7 @@ msgstr ""
 msgid "No capture scheduling API exists yet."
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:62
+#: src/cast/BrowserCastSection.tsx:66
 msgid "No cast output is configured. Browser casting plays from a cast output: add one to the engine configuration and restart the engine."
 msgstr ""
 
@@ -8301,11 +8478,11 @@ msgstr ""
 msgid "No Cast receiver is available on this network."
 msgstr ""
 
-#: src/pages/CastPage.tsx:309
+#: src/pages/CastPage.tsx:302
 msgid "No Cast receivers discovered. You can still start a session by entering a receiver address directly."
 msgstr ""
 
-#: src/pages/CastPage.tsx:381
+#: src/pages/CastPage.tsx:373
 msgid "No cast sessions are running."
 msgstr ""
 
@@ -8515,7 +8692,7 @@ msgstr ""
 msgid "No output tick observed"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1482
+#: src/pages/OutputsPage.tsx:1485
 msgid "No outputs configured."
 msgstr ""
 
@@ -8640,6 +8817,14 @@ msgstr ""
 msgid "No sources yet. Add a source to start the wall."
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:154
+msgid "No step-downs: the TV has stayed on its first rung."
+msgstr ""
+
+#: src/cast/ActiveCastCard.tsx:58
+msgid "No still is available for this feed."
+msgstr ""
+
 #: src/devices/InputStreamsInspector.tsx:96
 msgid "No streams cached for this input yet — it appears once the input has been configured and probed."
 msgstr ""
@@ -8688,7 +8873,7 @@ msgstr ""
 msgid "No timecode source in the engine API"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:835
+#: src/pages/OutputsPage.tsx:836
 msgid "No tracks declared yet on the Audio page."
 msgstr ""
 
@@ -8786,11 +8971,11 @@ msgstr ""
 msgid "Not created"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:850
+#: src/pages/OutputsPage.tsx:851
 msgid "not currently declared"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1339
+#: src/pages/OutputsPage.tsx:1340
 #: src/resources/CrudPage.tsx:239
 msgid "Not editable in this UI"
 msgstr ""
@@ -8832,6 +9017,10 @@ msgstr ""
 msgid "Not referenced by any slot"
 msgstr ""
 
+#: src/cast/TransportLadder.tsx:36
+msgid "Not reported yet"
+msgstr ""
+
 #: src/pages/approved/PatchMatrix.tsx:300
 msgid "Not routed"
 msgstr ""
@@ -8868,7 +9057,7 @@ msgstr ""
 msgid "Not watched"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:150
+#: src/pages/OutputsPage.tsx:151
 msgid "Not yet runnable in this build"
 msgstr ""
 
@@ -8985,7 +9174,7 @@ msgstr ""
 msgid "Observing: HLS cue/DATERANGE, SCTE-35 and timed ID3 are watched for this source."
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:215
+#: src/cast/TrackPickers.tsx:53
 #: src/components/TallyLampBadge.tsx:48
 #: src/pages/DataPage.tsx:207
 #: src/pages/MeshPage.tsx:144
@@ -9150,8 +9339,8 @@ msgstr ""
 msgid "open documentation"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1050
-#: src/pages/OutputsPage.tsx:1192
+#: src/pages/OutputsPage.tsx:1051
+#: src/pages/OutputsPage.tsx:1193
 msgid "Open HLS playlist"
 msgstr ""
 
@@ -9163,7 +9352,7 @@ msgstr ""
 msgid "Open live monitoring"
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:49
+#: src/components/broadcast/BroadcastShell.tsx:51
 msgid "Open navigation"
 msgstr ""
 
@@ -9174,6 +9363,10 @@ msgstr ""
 
 #: src/pages/docs/ApiPage.tsx:50
 msgid "Open the API playground"
+msgstr ""
+
+#: src/cast/CastLauncher.tsx:76
+msgid "Open the Cast page"
 msgstr ""
 
 #: src/components/account/chrome.tsx:83
@@ -9201,7 +9394,7 @@ msgid "Operation {0} · expected generation {1} · observed generation {2}"
 msgstr ""
 
 #. placeholder {0}: accepted.operation_id
-#: src/pages/CastPage.tsx:228
+#: src/pages/CastPage.tsx:221
 msgid "Operation {0}; the level arrives on the realtime stream."
 msgstr ""
 
@@ -9250,13 +9443,17 @@ msgstr ""
 msgid "Optional for display nodes — an enrolled node is located by its keypair identity."
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:179
+msgid "Opus (WebRTC)"
+msgstr ""
+
 #: src/components/broadcast/library/MetadataInspector.tsx:390
 #: src/events/JournalPanel.tsx:79
 #: src/events/JournalPanel.tsx:124
 msgid "Origin"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:618
+#: src/pages/OutputsPage.tsx:619
 msgid "Origin token (optional)"
 msgstr ""
 
@@ -9305,7 +9502,6 @@ msgstr ""
 msgid "Outcome unknown; refresh the engine state before taking again"
 msgstr ""
 
-#: src/pages/CastPage.tsx:391
 #: src/pages/IptvPage.tsx:232
 msgid "Output"
 msgstr ""
@@ -9332,24 +9528,24 @@ msgstr ""
 msgid "Output cards — program still images (JPEG, ~1 fps)"
 msgstr ""
 
-#: src/pages/CastPage.tsx:530
+#: src/pages/CastPage.tsx:495
 msgid "Output id (optional)"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:326
-#: src/pages/OutputsPage.tsx:353
+#: src/pages/OutputsPage.tsx:327
+#: src/pages/OutputsPage.tsx:354
 msgid "Output path"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1167
+#: src/pages/OutputsPage.tsx:1168
 msgid "Output playback unavailable: the configured playlist path is missing."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1427
+#: src/pages/OutputsPage.tsx:1428
 msgid "Output sinks"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1070
+#: src/pages/OutputsPage.tsx:1071
 msgid "Output sinks are not routing targets: the routing API accepts video cells, audio tracks and subtitle layers only."
 msgstr ""
 
@@ -9368,7 +9564,7 @@ msgstr ""
 #: src/docs/registry.ts:237
 #: src/pages/docs/ConfigPage.tsx:258
 #: src/pages/docs/FeaturesPage.tsx:65
-#: src/pages/OutputsPage.tsx:1443
+#: src/pages/OutputsPage.tsx:1445
 msgid "Outputs"
 msgstr "المخرجات"
 
@@ -9431,7 +9627,7 @@ msgstr ""
 msgid "Page not found"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:365
+#: src/pages/OutputsPage.tsx:366
 msgid "Part target (ms)"
 msgstr ""
 
@@ -9600,7 +9796,7 @@ msgstr ""
 msgid "Pick a source"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:646
+#: src/pages/OutputsPage.tsx:647
 msgid "Pick an exact EDID mode"
 msgstr ""
 
@@ -9610,6 +9806,10 @@ msgstr ""
 
 #: src/pages/ProbesPage.tsx:142
 msgid "Pick the cell this probe watches."
+msgstr ""
+
+#: src/cast/CastLauncher.tsx:67
+msgid "Pick what to show, then choose the TV in the browser's Cast picker."
 msgstr ""
 
 #. placeholder {0}: String(active.id)
@@ -9625,7 +9825,7 @@ msgstr ""
 msgid "Pin decode to a specific GPU"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:918
+#: src/pages/OutputsPage.tsx:919
 msgid "Pin encode to a specific GPU"
 msgstr ""
 
@@ -9655,7 +9855,7 @@ msgid "Plan (dry run)"
 msgstr ""
 
 #. placeholder {0}: output.name
-#: src/pages/OutputsPage.tsx:1072
+#: src/pages/OutputsPage.tsx:1073
 msgid "Plan a source → {0}"
 msgstr ""
 
@@ -9729,6 +9929,10 @@ msgstr ""
 msgid "Play player"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:138
+msgid "Playback"
+msgstr ""
+
 #: src/pages/MonitoringPage.tsx:229
 msgid "Playback transport"
 msgstr ""
@@ -9737,12 +9941,12 @@ msgstr ""
 msgid "Playback unavailable. The output may not be active, or this browser may not support its codec."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:488
+#: src/pages/OutputsPage.tsx:489
 msgid "Playback URL"
 msgstr ""
 
 #: src/pages/MonitoringPage.tsx:111
-#: src/pages/OutputsPage.tsx:479
+#: src/pages/OutputsPage.tsx:480
 msgid "Playback URLs are unavailable: this server does not provide them yet (backend not deployed)."
 msgstr ""
 
@@ -9757,6 +9961,10 @@ msgstr ""
 
 #: src/pages/WindyFillDialog.tsx:693
 msgid "Player journal refused the load"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:136
+msgid "Player resets"
 msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx:192
@@ -10049,7 +10257,7 @@ msgstr ""
 msgid "Program bus and discrete tracks — edits stage a draft; Save audio routing stores the whole document."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:889
+#: src/pages/OutputsPage.tsx:890
 msgid "Program bus only"
 msgstr ""
 
@@ -10134,7 +10342,7 @@ msgstr ""
 msgid "Program-output timing is designed to remain independent of this device: if it fails, bound sources ride the tile ladder and outputs ride their failover policy. Continuity is a design objective, not an uptime warranty."
 msgstr ""
 
-#: src/pages/CastPage.tsx:569
+#: src/pages/CastPage.tsx:534
 msgid "Promote this ephemeral session to a permanent managed Cast device."
 msgstr ""
 
@@ -10386,17 +10594,29 @@ msgstr ""
 msgid "Recalled layout"
 msgstr ""
 
-#: src/pages/CastPage.tsx:390
-msgid "Receiver"
+#: src/cast/ActiveCastCard.tsx:301
+msgid "Recast"
 msgstr ""
 
-#: src/pages/CastPage.tsx:496
+#: src/pages/CastPage.tsx:461
 msgid "Receiver address"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:172
+msgid "Receiver and capabilities"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:173
+msgid "Receiver build"
+msgstr ""
+
 #. placeholder {0}: receiver.appId
-#: src/cast/BrowserCastSection.tsx:89
+#: src/cast/BrowserCastSection.tsx:93
 msgid "Receiver: Conspect ({0})"
+msgstr ""
+
+#: src/cast/BrowserCastSection.tsx:111
+msgid "Recent:"
 msgstr ""
 
 #: src/pages/LicencePage.tsx:176
@@ -10419,7 +10639,7 @@ msgstr ""
 #: src/app/AppLayout.tsx:23
 #: src/components/ConnectionStatus.tsx:41
 #: src/components/TileStateBadge.tsx:41
-#: src/pages/OutputsPage.tsx:208
+#: src/pages/OutputsPage.tsx:209
 msgid "Reconnecting"
 msgstr ""
 
@@ -10474,7 +10694,7 @@ msgstr ""
 msgid "Refresh"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:707
+#: src/pages/OutputsPage.tsx:708
 msgid "Refresh (exact rational)"
 msgstr ""
 
@@ -10576,7 +10796,7 @@ msgstr ""
 msgid "Remote contribution feeds"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:601
+#: src/pages/OutputsPage.tsx:602
 msgid "Remote WHIP endpoint URL"
 msgstr ""
 
@@ -10641,7 +10861,7 @@ msgstr ""
 msgid "Removed from the registry. A device still referenced by a Source or Output (device_ref) is refused with a conflict instead."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1406
+#: src/pages/OutputsPage.tsx:1407
 #: src/pages/ProbesPage.tsx:500
 msgid "Removed from the store. The running engine is unchanged until a config export + restart."
 msgstr ""
@@ -10706,7 +10926,7 @@ msgstr ""
 msgid "Request headers"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1028
+#: src/pages/OutputsPage.tsx:1029
 msgid "Requested (config)"
 msgstr ""
 
@@ -10738,12 +10958,12 @@ msgstr ""
 msgid "Required in manual mode; credential-free http(s) only."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:139
+#: src/pages/OutputsPage.tsx:140
 msgid "Requires a display-kms build"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1063
-#: src/pages/OutputsPage.tsx:1174
+#: src/pages/OutputsPage.tsx:1064
+#: src/pages/OutputsPage.tsx:1175
 msgid "Requires an active output; saved settings do not confirm playback."
 msgstr ""
 
@@ -10769,6 +10989,7 @@ msgstr ""
 msgid "Resilience & the tile lifecycle"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:139
 #: src/components/broadcast/library/MetadataInspector.tsx:359
 #: src/iptv/ProbeSummary.tsx:36
 msgid "Resolution"
@@ -10811,7 +11032,7 @@ msgstr ""
 msgid "Restart state: Unknown — the API exposes no per-output restart readback."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1041
+#: src/pages/OutputsPage.tsx:1042
 msgid "Restart: Unknown"
 msgstr ""
 
@@ -11002,7 +11223,7 @@ msgid "Routes to"
 msgstr ""
 
 #: src/app/navigation.tsx:62
-#: src/components/broadcast/BroadcastShell.tsx:34
+#: src/components/broadcast/BroadcastShell.tsx:35
 msgid "Routing"
 msgstr ""
 
@@ -11077,6 +11298,10 @@ msgstr ""
 msgid "RTSP, NDI, SRT, RTMP, HLS, MPEG-TS, and files: how each carries video and which to use where."
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:132
+msgid "RTT"
+msgstr ""
+
 #: src/events/AutomationPanel.tsx:142
 msgid "Rule"
 msgstr ""
@@ -11098,7 +11323,11 @@ msgstr ""
 msgid "Rundown unavailable"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:128
+#: src/cast/StatsForNerds.tsx:130
+msgid "Rung"
+msgstr ""
+
+#: src/pages/OutputsPage.tsx:129
 msgid "Runnable"
 msgstr ""
 
@@ -11180,10 +11409,10 @@ msgid "Sample rate (Hz)"
 msgstr ""
 
 #: src/components/broadcast/library/VTReferenceSummary.tsx:246
-#: src/pages/CastPage.tsx:609
+#: src/pages/CastPage.tsx:574
 #: src/pages/IptvPage.tsx:125
 #: src/pages/LayoutsPage.tsx:502
-#: src/pages/OutputsPage.tsx:1621
+#: src/pages/OutputsPage.tsx:1624
 #: src/pages/SalvosPage.tsx:398
 #: src/pages/SettingsPage.tsx:422
 #: src/resources/CrudPage.tsx:386
@@ -11199,12 +11428,12 @@ msgstr ""
 msgid "Save & unload"
 msgstr ""
 
-#: src/pages/CastPage.tsx:566
+#: src/pages/CastPage.tsx:531
 msgid "Save as a device"
 msgstr ""
 
-#: src/pages/CastPage.tsx:438
-#: src/pages/CastPage.tsx:448
+#: src/pages/CastPage.tsx:411
+#: src/pages/CastPage.tsx:415
 msgid "Save as device"
 msgstr ""
 
@@ -11239,7 +11468,7 @@ msgid "Save Windy account"
 msgstr ""
 
 #: src/pages/AudioPage.tsx:425
-#: src/pages/OutputsPage.tsx:1379
+#: src/pages/OutputsPage.tsx:1380
 #: src/resources/CrudPage.tsx:274
 msgid "Saved"
 msgstr ""
@@ -11265,7 +11494,7 @@ msgstr ""
 msgid "Saved as {0}. Restart Conspect with this file to apply stored changes."
 msgstr ""
 
-#: src/pages/CastPage.tsx:199
+#: src/pages/CastPage.tsx:192
 msgid "Saved as device"
 msgstr ""
 
@@ -11406,12 +11635,20 @@ msgstr ""
 msgid "seen (age unknown)"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:376
+#: src/pages/CastPage.tsx:328
+msgid "seen {seen}"
+msgstr ""
+
+#: src/pages/OutputsPage.tsx:377
 msgid "Segment (ms)"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:337
+#: src/pages/OutputsPage.tsx:338
 msgid "Segment duration (ms, optional)"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:149
+msgid "Segments / playlist fetches"
 msgstr ""
 
 #: src/components/broadcast/library/LibraryBrowser.tsx:413
@@ -11575,7 +11812,7 @@ msgstr ""
 msgid "Set a channel count to route onto a discrete track; leave it blank to route onto the named program-bus channel."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:525
+#: src/pages/OutputsPage.tsx:526
 msgid "Set an identifier above; the WHEP play endpoint is derived from it and shown here once it is filled in."
 msgstr ""
 
@@ -11591,7 +11828,7 @@ msgstr ""
 msgid "Set at start"
 msgstr ""
 
-#: src/pages/CastPage.tsx:627
+#: src/pages/CastPage.tsx:592
 msgid "Set the receiver volume"
 msgstr ""
 
@@ -11599,8 +11836,8 @@ msgstr ""
 msgid "Set this player to loop at end of clip in its configuration for a continuously-refreshed fill to play seamlessly."
 msgstr ""
 
-#: src/pages/CastPage.tsx:427
-#: src/pages/CastPage.tsx:658
+#: src/pages/CastPage.tsx:401
+#: src/pages/CastPage.tsx:623
 msgid "Set volume"
 msgstr ""
 
@@ -11631,7 +11868,7 @@ msgstr ""
 msgid "Shortcuts: F1 = TAKE (preview to air), F2 = CLEAR (off air), Space = NEXT (cue the next rundown item). Click a rundown row to cue it. Drag rows, or press Alt+↑ / Alt+↓ on a row, to reorder."
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:33
+#: src/components/broadcast/BroadcastShell.tsx:34
 #: src/events/JournalPanel.tsx:50
 msgid "Show"
 msgstr ""
@@ -11653,7 +11890,7 @@ msgstr ""
 msgid "Show fewer"
 msgstr ""
 
-#: src/pages/CastPage.tsx:268
+#: src/pages/CastPage.tsx:261
 msgid "Show Program, Preview, a layout or a source on a Chromecast or Google Cast TV: from this browser, or from the engine when it shares the TV's network."
 msgstr ""
 
@@ -11665,7 +11902,7 @@ msgstr ""
 msgid "Show selected channel"
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:231
+#: src/cast/ActiveCastCard.tsx:260
 msgid "Show something else"
 msgstr ""
 
@@ -11689,7 +11926,7 @@ msgstr ""
 msgid "Shown past the target. Blank uses the default “+”."
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:94
+#: src/cast/ActiveCastCard.tsx:188
 msgid "Shows"
 msgstr ""
 
@@ -11733,6 +11970,10 @@ msgstr ""
 msgid "Silent (gated)"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:131
+msgid "Since"
+msgstr ""
+
 #: src/components/broadcast/library/MetadataInspector.tsx:368
 #: src/pages/WindyFillDialog.tsx:851
 msgid "Size"
@@ -11761,6 +12002,10 @@ msgstr ""
 #. placeholder {0}: ready.snapshot_id
 #: src/pages/DataPage.tsx:312
 msgid "Snapshot {0} assembled."
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:136
+msgid "soft"
 msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx:374
@@ -11882,7 +12127,7 @@ msgstr ""
 
 #: src/app/navigation.tsx:54
 #: src/cast/CastFeedPicker.tsx:68
-#: src/components/broadcast/BroadcastShell.tsx:33
+#: src/components/broadcast/BroadcastShell.tsx:34
 #: src/docs/registry.ts:138
 #: src/docs/registry.ts:232
 #: src/layout/components/SourcePalette.tsx:203
@@ -11941,7 +12186,7 @@ msgstr ""
 msgid "SRT (Secure Reliable Transport) is an open-source UDP transport built for contribution over unmanaged networks — the public internet included. It recovers lost packets by selective retransmission inside a configurable latency window, encrypts with AES, and connects in caller, listener, or rendezvous mode so either side can initiate through firewalls."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:936
+#: src/pages/OutputsPage.tsx:937
 #: src/pages/SourcesPage.tsx:910
 msgid "Stable device id"
 msgstr ""
@@ -11969,7 +12214,7 @@ msgstr ""
 msgid "STALE"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:229
+#: src/pages/OutputsPage.tsx:230
 msgid "Stale — last successful poll; the status poll is failing."
 msgstr ""
 
@@ -11977,8 +12222,12 @@ msgstr ""
 msgid "Stale frame"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:135
+msgid "Stalled"
+msgstr ""
+
 #: src/components/SourceLifecycleActions.tsx:53
-#: src/pages/CastPage.tsx:548
+#: src/pages/CastPage.tsx:513
 #: src/pages/SourcesPage.tsx:923
 msgid "Start"
 msgstr ""
@@ -11987,7 +12236,7 @@ msgstr ""
 msgid "Start {name}"
 msgstr ""
 
-#: src/pages/CastPage.tsx:483
+#: src/pages/CastPage.tsx:448
 msgid "Start a cast session"
 msgstr ""
 
@@ -11995,7 +12244,7 @@ msgstr ""
 msgid "Start a transfer"
 msgstr ""
 
-#: src/pages/CastPage.tsx:284
+#: src/pages/CastPage.tsx:277
 msgid "Start cast"
 msgstr ""
 
@@ -12038,9 +12287,8 @@ msgstr ""
 msgid "Starting: {startingPhase}"
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:96
+#: src/cast/ActiveCastCard.tsx:190
 #: src/pages/AlarmsPage.tsx:183
-#: src/pages/CastPage.tsx:392
 #: src/pages/DevicesPage.tsx:552
 msgid "State"
 msgstr ""
@@ -12060,6 +12308,11 @@ msgstr ""
 
 #: src/pages/graphics/DataView.tsx:301
 msgid "Station WMO id (optional)"
+msgstr ""
+
+#: src/cast/ActiveCastCard.tsx:297
+#: src/cast/StatsForNerds.tsx:111
+msgid "Stats for nerds"
 msgstr ""
 
 #: src/components/routing/SubtitlePatchPanel.tsx:324
@@ -12094,8 +12347,16 @@ msgstr ""
 msgid "Step {label} forward one word"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:152
+msgid "Step-down history"
+msgstr ""
+
 #: src/pages/AudioPage.tsx:101
 msgid "Stereo"
+msgstr ""
+
+#: src/cast/ActiveCastCard.tsx:64
+msgid "Still is out of date"
 msgstr ""
 
 #: src/pages/MonitoringPage.tsx:231
@@ -12141,8 +12402,8 @@ msgstr ""
 #: src/cast/CastButton.tsx:65
 #: src/components/broadcast/library/AssetAuditionControls.tsx:174
 #: src/components/SourceLifecycleActions.tsx:67
-#: src/pages/CastPage.tsx:460
-#: src/pages/CastPage.tsx:692
+#: src/pages/CastPage.tsx:426
+#: src/pages/CastPage.tsx:657
 #: src/pages/MediaPlayersPage.tsx:446
 msgid "Stop"
 msgstr ""
@@ -12156,7 +12417,7 @@ msgstr ""
 msgid "Stop {name}"
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:153
+#: src/cast/ActiveCastCard.tsx:305
 #: src/cast/CastButton.tsx:60
 #: src/cast/CastButton.tsx:61
 msgid "Stop casting"
@@ -12174,11 +12435,11 @@ msgstr ""
 msgid "Stop scheduled refresh"
 msgstr ""
 
-#: src/pages/CastPage.tsx:454
+#: src/pages/CastPage.tsx:422
 msgid "Stop session"
 msgstr ""
 
-#: src/pages/CastPage.tsx:676
+#: src/pages/CastPage.tsx:641
 msgid "Stop this cast session?"
 msgstr ""
 
@@ -12223,7 +12484,7 @@ msgstr ""
 msgid "Stored, not applied live: this change needs a restart (for example a changed sample rate, or an input with no audio on this run). The running program mix is unchanged until then."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1381
+#: src/pages/OutputsPage.tsx:1382
 msgid "Stored. A format or bitrate change resets this output (about 1 s); Program and other outputs are not affected. Any other change applies on the next restart."
 msgstr ""
 
@@ -12235,7 +12496,7 @@ msgstr ""
 msgid "Stored. Drift is measured against the group's target skew; the achieved tier is reported, never over-claimed."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1382
+#: src/pages/OutputsPage.tsx:1383
 #: src/pages/ProbesPage.tsx:499
 msgid "Stored. It goes live via config export + restart; the running engine is unchanged until then."
 msgstr ""
@@ -12256,6 +12517,7 @@ msgstr ""
 msgid "Stream"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:185
 #: src/pages/RoutingPage.tsx:516
 msgid "Stream id"
 msgstr ""
@@ -12330,11 +12592,16 @@ msgstr ""
 msgid "Subtitle slots"
 msgstr ""
 
+#: src/cast/TrackPickers.tsx:130
+msgid "Subtitle style"
+msgstr ""
+
 #: src/pages/SourcesPage.tsx:729
 msgid "Subtitle track (id / language)"
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:204
+#: src/cast/StatsForNerds.tsx:148
+#: src/cast/TrackPickers.tsx:123
 msgid "Subtitles"
 msgstr ""
 
@@ -12572,8 +12839,8 @@ msgstr ""
 msgid "Takes effect at the next frame boundary."
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:45
-#: src/components/broadcast/BroadcastShell.tsx:45
+#: src/components/broadcast/BroadcastShell.tsx:46
+#: src/components/broadcast/BroadcastShell.tsx:46
 msgid "Takes locked"
 msgstr ""
 
@@ -12587,8 +12854,8 @@ msgstr ""
 msgid "Takes locked — unlock in the header before sending video to air."
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:47
-#: src/components/broadcast/BroadcastShell.tsx:47
+#: src/components/broadcast/BroadcastShell.tsx:48
+#: src/components/broadcast/BroadcastShell.tsx:48
 msgid "Takes unlocked"
 msgstr ""
 
@@ -12816,7 +13083,7 @@ msgstr ""
 msgid "The API authenticates each request with a bearer token in the <0>Authorization</0> header. A coarse role (admin, operator, or viewer) gates what actions a token may take, and a per-object check confines a token to the resources it owns."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1042
+#: src/pages/OutputsPage.tsx:1043
 msgid "The API exposes no per-output restart readback."
 msgstr ""
 
@@ -12856,11 +13123,11 @@ msgstr ""
 msgid "The Cast request timed out."
 msgstr ""
 
-#: src/cast/castController.ts:317
+#: src/cast/castController.ts:360
 msgid "The cast settings are still loading. Try again in a moment."
 msgstr ""
 
-#: src/cast/castController.ts:555
+#: src/cast/castController.ts:601
 msgid "The cast stream ended on the server (expired or stopped elsewhere)."
 msgstr ""
 
@@ -12981,7 +13248,7 @@ msgstr ""
 msgid "The effective build-profile licence of this artifact (its codec-linking licence), distinct from the project’s source-available licence."
 msgstr ""
 
-#: src/pages/CastPage.tsx:288
+#: src/pages/CastPage.tsx:281
 msgid "The engine dials the TV itself, so this only works when the engine and the TV share a network. A session can be saved as a permanent device. The session list refreshes on its own."
 msgstr ""
 
@@ -12989,11 +13256,11 @@ msgstr ""
 msgid "The engine did not have the cast stream ready within 15 seconds. Try again; if it keeps failing, check the cast output on the Outputs page."
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:82
+#: src/cast/BrowserCastSection.tsx:86
 msgid "The engine did not report a Cast receiver app id, so casting is disabled. Set the receiver app id in the engine configuration; Conspect never falls back to Google's Default Media Receiver."
 msgstr ""
 
-#: src/cast/castController.ts:323
+#: src/cast/castController.ts:366
 msgid "The engine has no Cast receiver app id configured, so casting is disabled. Set the receiver app id in the engine configuration (cast receiver_app_id)."
 msgstr ""
 
@@ -13009,6 +13276,10 @@ msgstr ""
 #. placeholder {0}: reason.slice(8)
 #: src/api/castStreams.ts:199
 msgid "The engine refused to switch the cast output ({0})."
+msgstr ""
+
+#: src/cast/ActiveCastCard.tsx:58
+msgid "The engine serves no still for this feed."
 msgstr ""
 
 #: src/pages/docs/ComposePage.tsx:46
@@ -13099,12 +13370,16 @@ msgstr ""
 msgid "The keyer verb was refused"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:661
+#: src/pages/OutputsPage.tsx:662
 msgid "The KMS connector name (DP-1, HDMI-A-1). Use \"auto\" for the first connected screen."
 msgstr ""
 
 #: src/iptv/IptvOrgPage.tsx:386
 msgid "The last catalogue sync reported an error; showing the previous snapshot."
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:127
+msgid "The last TV report is {ageS} s old: the figures may be out of date."
 msgstr ""
 
 #: src/pages/docs/concepts/TransportsPage.tsx:118
@@ -13209,7 +13484,7 @@ msgstr ""
 msgid "The output clock, genlock, PTP, and wall-clock time — how frames are paced and aligned."
 msgstr ""
 
-#: src/pages/CastPage.tsx:521
+#: src/pages/CastPage.tsx:486
 msgid "The output's own rendition"
 msgstr ""
 
@@ -13265,7 +13540,7 @@ msgstr ""
 msgid "The Real Time Streaming Protocol — the standard way IP cameras and encoders serve a live stream by URL (for example <0>rtsp://camera.local:8554/main</0>). The control channel negotiates the session and the media flows as RTP, over UDP or interleaved in TCP, with latency well under a second."
 msgstr ""
 
-#: src/pages/CastPage.tsx:679
+#: src/pages/CastPage.tsx:644
 msgid "The receiver stops playing the cast output."
 msgstr ""
 
@@ -13281,7 +13556,7 @@ msgstr ""
 msgid "The refresh interval must be a whole number of minutes from {MIN_REFRESH_MINUTES} to {MAX_REFRESH_MINUTES}."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:607
+#: src/pages/OutputsPage.tsx:608
 msgid "The remote origin's WHIP ingest URL. Use https — the client follows only https redirects and aborts on a plaintext downgrade."
 msgstr ""
 
@@ -13417,12 +13692,16 @@ msgstr ""
 msgid "The transport the active lease arrived over, and when the next licensing contact is due."
 msgstr ""
 
-#: src/cast/castReport.ts:84
+#: src/cast/castReport.ts:90
 msgid "The TV could not play the stream."
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:110
+#: src/cast/ActiveCastCard.tsx:204
 msgid "The TV has not reached this server. Check that the TV can open https://{host} (certificate, DNS, firewall)."
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:123
+msgid "The TV has not sent its detailed stats yet (it starts within a second of opening this view). Engine-side figures are shown meanwhile."
 msgstr ""
 
 #: src/pages/docs/ApiPage.tsx:98
@@ -13441,12 +13720,12 @@ msgstr ""
 msgid "The vendor does not document this mount, so the URL is operator-supplied and unverified — enter the stream URL the device serves."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:940
+#: src/pages/OutputsPage.tsx:941
 #: src/pages/SourcesPage.tsx:914
 msgid "The vendor's stable handle (UUID / PCI bus id), never the index."
 msgstr ""
 
-#: src/pages/CastPage.tsx:630
+#: src/pages/CastPage.tsx:595
 msgid "The volume change is accepted asynchronously; the applied level arrives on the realtime stream."
 msgstr ""
 
@@ -13510,7 +13789,7 @@ msgstr ""
 msgid "This area has no cell, so nothing will render in it."
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:39
+#: src/cast/BrowserCastSection.tsx:42
 msgid "This browser is the Cast sender; the TV fetches the stream straight from this server over HTTPS. Works wherever the engine runs, as long as the TV can reach this address."
 msgstr ""
 
@@ -13551,7 +13830,7 @@ msgstr ""
 msgid "this document's shape isn't editable in this UI; it is preserved as authored"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1340
+#: src/pages/OutputsPage.tsx:1341
 #: src/resources/CrudPage.tsx:240
 msgid "This entry's kind has no form here; the stored document is preserved as authored."
 msgstr ""
@@ -13640,7 +13919,7 @@ msgstr ""
 msgid "This overlay kind has no configurable parameters in this build. Parameters authored in a config file are preserved unchanged."
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:75
+#: src/cast/BrowserCastSection.tsx:79
 msgid "This page is not served over HTTPS. A TV only plays an HTTPS address with a valid certificate."
 msgstr ""
 
@@ -13656,7 +13935,7 @@ msgstr ""
 msgid "This permanently removes the salvo definition."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1643
+#: src/pages/OutputsPage.tsx:1646
 #: src/resources/CrudPage.tsx:408
 msgid "This permanently removes the stored resource. The running engine is not affected until a new configuration is applied."
 msgstr ""
@@ -13739,6 +14018,10 @@ msgstr ""
 
 #: src/pages/SettingsPage.tsx:478
 msgid "This toast is announced to assistive technology."
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:122
+msgid "This TV runs Google's default receiver, which reports nothing. Only engine-side figures are shown."
 msgstr ""
 
 #: src/resources/FormControls.tsx:53
@@ -13838,7 +14121,7 @@ msgstr ""
 msgid "Timing & sync"
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:45
+#: src/cast/BrowserCastSection.tsx:48
 msgid "Tip: the Program and Preview monitors on the desk have their own Cast buttons."
 msgstr ""
 
@@ -13850,7 +14133,7 @@ msgstr ""
 msgid "To"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:435
+#: src/pages/OutputsPage.tsx:436
 msgid "To let callers pull the program, use srt://[::]:7001?mode=listener: one socket serves up to 16 IPv6 and IPv4 callers. 0.0.0.0 is IPv4 only."
 msgstr ""
 
@@ -13895,7 +14178,7 @@ msgstr ""
 msgid "Track id or language tag"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:907
+#: src/pages/OutputsPage.tsx:908
 msgid "Track selection applies on restart. Live switching of this output’s complete track list is not available yet."
 msgstr ""
 
@@ -13904,11 +14187,11 @@ msgid "Track title (route {row})"
 msgstr ""
 
 #: src/pages/OutputAudioRow.tsx:300
-#: src/pages/OutputsPage.tsx:831
+#: src/pages/OutputsPage.tsx:832
 msgid "Tracks"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:803
+#: src/pages/OutputsPage.tsx:804
 msgid "Tracks (comma-separated)"
 msgstr ""
 
@@ -13995,7 +14278,7 @@ msgstr ""
 msgid "Transition type"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1015
+#: src/pages/OutputsPage.tsx:1016
 msgid "Transmission: Unknown"
 msgstr ""
 
@@ -14003,15 +14286,25 @@ msgstr ""
 msgid "Transparent (key over video)"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:129
+#: src/cast/TransportLadder.tsx:34
 #: src/pages/DataPage.tsx:109
 #: src/pages/docs/concepts/TransportsPage.tsx:257
 #: src/pages/LicencePage.tsx:247
-#: src/pages/OutputsPage.tsx:1583
+#: src/pages/OutputsPage.tsx:1586
 msgid "Transport"
 msgstr ""
 
 #: src/pages/docs/concepts/TransportsPage.tsx:249
 msgid "Transport comparison: latency class, network fit, robustness, and typical use."
+msgstr ""
+
+#: src/cast/TransportLadder.tsx:61
+msgid "Transport override"
+msgstr ""
+
+#: src/cast/TransportLadder.tsx:39
+msgid "Transport rungs, lowest latency first"
 msgstr ""
 
 #: src/docs/registry.ts:380
@@ -14051,7 +14344,16 @@ msgstr ""
 msgid "Turning it on"
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:130
+#: src/cast/BrowserCastSection.tsx:112
+#: src/cast/CastLauncher.tsx:36
+msgid "TV"
+msgstr ""
+
+#: src/cast/TrackPickers.tsx:115
+msgid "TV default"
+msgstr ""
+
+#: src/cast/ActiveCastCard.tsx:281
 msgid "TV volume"
 msgstr ""
 
@@ -14091,7 +14393,7 @@ msgstr ""
 msgid "Unavailable"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1074
+#: src/pages/OutputsPage.tsx:1075
 msgid "Unavailable — no output routing target in the API"
 msgstr ""
 
@@ -14159,7 +14461,7 @@ msgstr ""
 msgid "Unknown"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1036
+#: src/pages/OutputsPage.tsx:1037
 msgid "Unknown — no measured readback"
 msgstr ""
 
@@ -14170,7 +14472,7 @@ msgstr ""
 msgid "Unknown error"
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:53
+#: src/cast/ActiveCastCard.tsx:132
 msgid "Unknown feed"
 msgstr ""
 
@@ -14227,19 +14529,19 @@ msgstr ""
 msgid "Unload"
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:46
+#: src/components/broadcast/BroadcastShell.tsx:47
 msgid "Unlock enables on-air controls when engine state is confirmed. Desk transitions still ask you to confirm the source before changing Program."
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:46
+#: src/components/broadcast/BroadcastShell.tsx:47
 msgid "Unlock takes"
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:46
+#: src/components/broadcast/BroadcastShell.tsx:47
 msgid "Unlock time-critical takes?"
 msgstr ""
 
-#: src/components/broadcast/BroadcastShell.tsx:47
+#: src/components/broadcast/BroadcastShell.tsx:48
 msgid "Unlocked"
 msgstr ""
 
@@ -14247,8 +14549,8 @@ msgstr ""
 msgid "Unmute {label}"
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:121
-#: src/cast/ActiveCastCard.tsx:122
+#: src/cast/ActiveCastCard.tsx:274
+#: src/cast/ActiveCastCard.tsx:275
 msgid "Unmute the TV"
 msgstr ""
 
@@ -14453,7 +14755,8 @@ msgstr ""
 msgid "Very low (~1 frame)"
 msgstr ""
 
-#: src/cast/ActiveCastCard.tsx:160
+#: src/cast/ActiveCastCard.tsx:241
+#: src/cast/StatsForNerds.tsx:146
 #: src/components/broadcast/library/Chips.tsx:139
 #: src/pages/approved/PatchMatrix.tsx:903
 #: src/pages/OutputFeedRow.tsx:333
@@ -14466,6 +14769,10 @@ msgstr ""
 
 #: src/pages/approved/RoutingSurface.tsx:193
 msgid "Video cells"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:180
+msgid "Video decode (any / hardware)"
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx:687
@@ -14510,11 +14817,11 @@ msgstr ""
 msgid "View the full telemetry schema"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:559
+#: src/pages/OutputsPage.tsx:560
 msgid "Viewer token (optional)"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:552
+#: src/pages/OutputsPage.tsx:553
 msgid "Viewers beyond this cap (or the endpoint pool) receive a 503. Default 8."
 msgstr ""
 
@@ -14526,19 +14833,19 @@ msgstr ""
 msgid "Visible"
 msgstr ""
 
-#: src/pages/CastPage.tsx:433
+#: src/pages/CastPage.tsx:405
 msgid "Volume"
 msgstr ""
 
-#: src/pages/CastPage.tsx:639
+#: src/pages/CastPage.tsx:604
 msgid "Volume (0–100)"
 msgstr ""
 
-#: src/pages/CastPage.tsx:227
+#: src/pages/CastPage.tsx:220
 msgid "Volume change accepted"
 msgstr ""
 
-#: src/pages/CastPage.tsx:219
+#: src/pages/CastPage.tsx:212
 msgid "Volume must be between 0 and 100"
 msgstr ""
 
@@ -14571,6 +14878,7 @@ msgstr ""
 msgid "VT transport, graphics, capture and the clip library."
 msgstr ""
 
+#: src/cast/ActiveCastCard.tsx:58
 #: src/components/broadcast/ProductionDesk.tsx:52
 #: src/pages/MonitoringPage.tsx:87
 #: src/preview/PreviewSurface.tsx:47
@@ -14607,6 +14915,10 @@ msgstr ""
 
 #: src/pages/ProgramMeters.tsx:68
 msgid "Waiting for meter telemetry…"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:117
+msgid "Waiting for the engine to describe this stream…"
 msgstr ""
 
 #: src/pages/SystemPage.tsx:346
@@ -14648,8 +14960,8 @@ msgstr ""
 msgid "Watch / live / channel URL"
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:1046
-#: src/pages/OutputsPage.tsx:1188
+#: src/pages/OutputsPage.tsx:1047
+#: src/pages/OutputsPage.tsx:1189
 msgid "Watch program"
 msgstr ""
 
@@ -14752,7 +15064,7 @@ msgid "What is sent when you opt in"
 msgstr ""
 
 #: src/pages/MonitoringPage.tsx:282
-#: src/pages/OutputsPage.tsx:542
+#: src/pages/OutputsPage.tsx:543
 msgid "What is WHEP?"
 msgstr ""
 
@@ -14768,6 +15080,10 @@ msgstr ""
 msgid "What the LIVE, STALE, RECONNECTING, and NO SIGNAL badges mean, and how the design isolates output timing from a bad input."
 msgstr ""
 
+#: src/cast/ActiveCastCard.tsx:52
+msgid "What the TV shows: {name}"
+msgstr ""
+
 #: src/pages/CapabilitiesPage.tsx:287
 msgid "What this build can do: available backends, the compositor tier, and the effective licence."
 msgstr ""
@@ -14776,11 +15092,12 @@ msgstr ""
 msgid "What this machine sends, and to whom. Two separate pipes: the mandatory licensing heartbeat and the opt-in product telemetry."
 msgstr ""
 
-#: src/cast/BrowserCastSection.tsx:97
+#: src/cast/BrowserCastSection.tsx:101
+#: src/cast/CastLauncher.tsx:74
 msgid "What to cast"
 msgstr ""
 
-#: src/pages/CastPage.tsx:523
+#: src/pages/CastPage.tsx:488
 msgid "What to show"
 msgstr ""
 
@@ -14822,7 +15139,7 @@ msgstr ""
 msgid "WHEP HTTP request failed."
 msgstr ""
 
-#: src/pages/OutputsPage.tsx:533
+#: src/pages/OutputsPage.tsx:534
 msgid "WHEP play endpoint"
 msgstr ""
 
@@ -14901,7 +15218,7 @@ msgstr ""
 #: src/layout/components/GridLayoutEditor.tsx:310
 #: src/layout/components/LayoutEditor.tsx:222
 #: src/pages/OutputFormatFields.tsx:110
-#: src/pages/OutputsPage.tsx:683
+#: src/pages/OutputsPage.tsx:684
 msgid "Width (px)"
 msgstr ""
 
@@ -14985,12 +15302,20 @@ msgstr ""
 msgid "Y"
 msgstr ""
 
+#: src/cast/StatsForNerds.tsx:96
+msgid "yes"
+msgstr ""
+
 #: src/pages/CapabilitiesPage.tsx:192
 #: src/pages/CapabilitiesPage.tsx:256
 #: src/pages/CapabilitiesPage.tsx:264
 #: src/pages/MeshPage.tsx:255
 #: src/pages/MeshPage.tsx:260
 msgid "Yes"
+msgstr ""
+
+#: src/cast/StatsForNerds.tsx:135
+msgid "yes — no frame for 2 s"
 msgstr ""
 
 #: src/api/castStreams.ts:202
