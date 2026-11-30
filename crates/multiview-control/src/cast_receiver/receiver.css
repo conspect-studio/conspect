@@ -131,3 +131,12 @@ cast-media-player {
 .remote-st-v.is-ok { color: var(--green); }
 .remote-row.is-disabled { opacity: 0.6; }
 #remote-stats:focus { outline: 0.25rem solid var(--blue); outline-offset: 0.2rem; border-radius: 0.6rem; }
+
+/* ---- touch: tap targets >= 48 px (max of the 10-foot size and 48 CSS px), no hover-only controls ---- */
+.remote-sheet { -ms-touch-action: none; touch-action: none; }
+.remote-panes { -ms-touch-action: pan-y; touch-action: pan-y; -webkit-overflow-scrolling: touch; }
+.remote-tab { min-height: max(3.4rem, 48px); box-sizing: border-box; display: flex; align-items: center; }
+.remote-row, .remote-vrow { min-height: max(3.6rem, 48px); }
+.remote-close { display: none; flex: none; margin-inline-start: 0.8rem; width: max(3.4rem, 48px); height: max(3.4rem, 48px); padding: 0; border: 0;
+  border-radius: 50%; background: rgba(255,255,255,0.1); color: var(--text-1); font: 700 2.4rem/1 var(--sans); cursor: pointer; }
+.is-touch .remote-close { display: block; }

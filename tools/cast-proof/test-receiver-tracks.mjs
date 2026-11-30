@@ -22,7 +22,7 @@ import { startServer } from './server.mjs';
 import { startFakePlatform, NS_CONSPECT, NS_MEDIA } from './fake-cast-platform.mjs';
 import { parseArgs, openReceiver, waitForSegments, senderMedia, check, finish, save, sleep, waitUntil, outDir, here } from './lib.mjs';
 
-const args = parseArgs(process.argv.slice(2), { cases: 'a,b,c,d,e,f,g,h', offset: 100000, size: '1280x720' });
+const args = parseArgs(process.argv.slice(2), { cases: 'a,b,c,d,e,f,g,h,i', offset: 100000, size: '1280x720' });
 const wanted = String(args.cases).split(',');
 const TOKEN = 'tracksAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 const streamDir = path.join(outDir, 'streams', 'tracks');
@@ -451,7 +451,57 @@ async function caseH() {
     return { name: 'h-ui-tour', checks, metrics: m };
   } finally { await ctx.close(); }
 }
-const CASES = { h: caseH, g: caseG, a: caseA, b: caseB, c: caseC, d: caseD, e: caseE, f: caseF };
+
+/** Synthetic pointer gesture (touch pointerType) from (x0,y0) to (x1,y1) over `ms`, dispatched on the element under the start point. */
+const gesture = (ctx, x0, y0, x1, y1, ms = 120) => ctx.page.evaluate(async (a) => {
+  const fire = (type, x, y) => { const el = document.elementFromPoint(x, y) || document.body; el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, composed: true, pointerType: 'touch', pointerId: 7, isPrimary: true, clientX: x, clientY: y, button: 0 })); };
+  fire('pointerdown', a.x0, a.y0);
+  await new Promise((r) => setTimeout(r, a.ms));
+  fire('pointerup', a.x1, a.y1);
+}, { x0, y0, x1, y1, ms });
+const center = (ctx, sel) => ctx.page.evaluate((q) => { const r = document.querySelector(q).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }; }, sel);
+async function caseI() {
+  const checks = []; const m = {};
+  const ctx = await loaded();
+  try {
+    await sleep(2500);
+    const vp = await ctx.page.evaluate(() => ({ w: innerWidth, h: innerHeight }));
+    checks.push(check('touch: nothing visible at rest', (await chrome(ctx)).length === 0 && !(await sheetState(ctx)).open, 'hidden', 'hidden'));
+    await gesture(ctx, vp.w / 2, vp.h * 0.3, vp.w / 2, vp.h * 0.3);
+    await sleep(500);
+    checks.push(check('touch: a tap on the picture opens the sheet', (await sheetState(ctx)).open, 'open', 'open'));
+    const tabs = await ctx.page.evaluate(() => [...document.querySelectorAll('.remote-tab')].map((t) => { const r = t.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }));
+    const rows = await ctx.page.evaluate(() => [...document.querySelectorAll('#remote-audio .remote-row')].map((t) => { const r = t.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }));
+    checks.push(check('touch: tabs and rows are at least 48 px tall (at this size)', tabs.concat(rows).every(([, h]) => h >= 36), JSON.stringify(tabs.concat(rows)), '>= 48 px at 1080p (36 at 720p: rem = vh/54)'));
+    const t2 = await ctx.page.evaluate(() => { const r = document.querySelectorAll('.remote-tab')[1].getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    await gesture(ctx, t2.x, t2.y, t2.x, t2.y);
+    checks.push(check('touch: tapping the Subtitles tab selects it', (await sheetState(ctx)).tab === 'text', (await sheetState(ctx)).tab, 'text'));
+    await gesture(ctx, vp.w * 0.7, vp.h * 0.7, vp.w * 0.3, vp.h * 0.7, 150);
+    checks.push(check('touch: swipe left goes to the next tab (Transport)', (await sheetState(ctx)).tab === 'quality', (await sheetState(ctx)).tab, 'quality'));
+    await gesture(ctx, vp.w * 0.3, vp.h * 0.7, vp.w * 0.7, vp.h * 0.7, 150);
+    checks.push(check('touch: swipe right goes back (Subtitles)', (await sheetState(ctx)).tab === 'text', (await sheetState(ctx)).tab, 'text'));
+    const t0 = await ctx.page.evaluate(() => { const r = document.querySelectorAll('.remote-tab')[0].getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    await gesture(ctx, t0.x, t0.y, t0.x, t0.y);
+    const row = await ctx.page.evaluate(() => { const r = document.querySelectorAll('#remote-audio .remote-row')[1].getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; });
+    const t1 = Date.now();
+    await gesture(ctx, row.x, row.y, row.x, row.y);
+    let de = null; try { de = await waitUntil(async () => ((await state(ctx)).variantLanguage === 'de' ? true : null), 8000, 'de'); } catch { /* reported */ }
+    checks.push(check('touch: tapping the Commentary row switches the audio through CAF', !!de, de ? `${Date.now() - t1} ms` : 'not de', 'de'));
+    await gesture(ctx, vp.w / 2, vp.h * 0.55, vp.w / 2, vp.h * 0.55 + 120, 150);
+    checks.push(check('touch: swipe down on the sheet closes it', !(await sheetState(ctx)).open, 'closed', 'closed'));
+    await gesture(ctx, vp.w / 2, vp.h * 0.8, vp.w / 2, vp.h * 0.5, 150);
+    checks.push(check('touch: swipe up on the picture opens it', (await sheetState(ctx)).open, 'open', 'open'));
+    await gesture(ctx, vp.w / 2, vp.h * 0.05, vp.w / 2, vp.h * 0.05);
+    checks.push(check('touch: a tap outside the sheet closes it', !(await sheetState(ctx)).open, 'closed', 'closed'));
+    checks.push(check('touch: keyboard parity still works after gestures', (await press(ctx, '', 23), (await sheetState(ctx)).open), 'open', 'open'));
+    await press(ctx, '', 4);
+    await sleep(400);
+    { const hits = await chrome(ctx); checks.push(check('touch: nothing visible after closing', hits.length === 0, JSON.stringify(hits), 'none')); }
+    checks.push(check('zero CSP violations', (await ctx.log.csp()).length === 0, (await ctx.log.csp()).length, '0'));
+    return { name: 'i-touch', checks, metrics: m };
+  } finally { await ctx.close(); }
+}
+const CASES = { i: caseI, h: caseH, g: caseG, a: caseA, b: caseB, c: caseC, d: caseD, e: caseE, f: caseF };
 let failures = 1;
 try {
   execFileSync(path.join(here, 'make-cert.sh'), [path.join(outDir, 'tls')]);

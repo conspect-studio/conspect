@@ -1165,6 +1165,7 @@
       v_bgnone: 'None', v_bgtrans: 'Translucent', v_bgsolid: 'Solid', v_edgenone: 'None', v_edgeoutline: 'Outline', v_edgeshadow: 'Shadow',
       sec_conn: 'Connection', sec_latency: 'Latency', sec_buffer: 'Buffer', sec_video: 'Video', sec_audio: 'Audio', sec_subs: 'Subtitles', sec_sys: 'System', sec_steps: 'Step-downs',
       noSteps: 'none', na: 'n/a',
+      touchHint: 'Tap a row to choose \u00b7 Swipe left/right: tabs \u00b7 Swipe down or tap outside: close', close: 'Close',
       idleLine: 'Ready to cast', idleHint: 'Choose this TV in the Cast menu of Conspect.',
       connecting: 'Connecting', slowHint: 'This is taking longer than usual. Check that the TV can reach the Conspect server.',
       e_foreign_t: 'Not a Conspect stream', e_foreign: 'This receiver only plays Conspect cast streams.', e_foreign_n: 'Start the cast again from the Conspect app.',
@@ -1190,6 +1191,7 @@
       v_bgnone: 'Keiner', v_bgtrans: 'Transparent', v_bgsolid: 'Deckend', v_edgenone: 'Keine', v_edgeoutline: 'Kontur', v_edgeshadow: 'Schatten',
       sec_conn: 'Verbindung', sec_latency: 'Latenz', sec_buffer: 'Puffer', sec_video: 'Video', sec_audio: 'Audio', sec_subs: 'Untertitel', sec_sys: 'System', sec_steps: 'Herabstufungen',
       noSteps: 'keine', na: 'k. A.',
+      touchHint: 'Zeile antippen \u00b7 Wischen links/rechts: Tabs \u00b7 Nach unten wischen oder daneben tippen: schlie\u00dfen', close: 'Schlie\u00dfen',
       idleLine: 'Bereit zum Streamen', idleHint: 'W\u00e4hle diesen Fernseher im Cast-Men\u00fc von Conspect.',
       connecting: 'Verbinden', slowHint: 'Das dauert l\u00e4nger als gew\u00f6hnlich. Pr\u00fcfe, ob der Fernseher den Conspect-Server erreicht.',
       e_foreign_t: 'Kein Conspect-Stream', e_foreign: 'Dieser Empf\u00e4nger spielt nur Conspect-Cast-Streams.', e_foreign_n: 'Starte den Cast erneut in der Conspect-App.',
@@ -1215,6 +1217,7 @@
       v_bgnone: 'Aucun', v_bgtrans: 'Translucide', v_bgsolid: 'Opaque', v_edgenone: 'Aucun', v_edgeoutline: 'Contour', v_edgeshadow: 'Ombre',
       sec_conn: 'Connexion', sec_latency: 'Latence', sec_buffer: 'Tampon', sec_video: 'Vid\u00e9o', sec_audio: 'Audio', sec_subs: 'Sous-titres', sec_sys: 'Syst\u00e8me', sec_steps: 'R\u00e9trogradations',
       noSteps: 'aucune', na: 'n/d',
+      touchHint: 'Touchez une ligne \u00b7 Balayez gauche/droite : onglets \u00b7 Balayez vers le bas ou touchez ailleurs : fermer', close: 'Fermer',
       idleLine: 'Pr\u00eat \u00e0 diffuser', idleHint: 'Choisissez ce t\u00e9l\u00e9viseur dans le menu Cast de Conspect.',
       connecting: 'Connexion', slowHint: 'Cela prend plus de temps que d\u2019habitude. V\u00e9rifiez que le t\u00e9l\u00e9viseur joint le serveur Conspect.',
       e_foreign_t: 'Pas un flux Conspect', e_foreign: 'Ce r\u00e9cepteur ne lit que les flux Cast de Conspect.', e_foreign_n: 'Relancez la diffusion depuis l\u2019application Conspect.',
@@ -1240,6 +1243,7 @@
       v_bgnone: 'Ninguno', v_bgtrans: 'Transl\u00facido', v_bgsolid: 'S\u00f3lido', v_edgenone: 'Ninguno', v_edgeoutline: 'Contorno', v_edgeshadow: 'Sombra',
       sec_conn: 'Conexi\u00f3n', sec_latency: 'Latencia', sec_buffer: 'B\u00fafer', sec_video: 'V\u00eddeo', sec_audio: 'Audio', sec_subs: 'Subt\u00edtulos', sec_sys: 'Sistema', sec_steps: 'Degradaciones',
       noSteps: 'ninguna', na: 'n/d',
+      touchHint: 'Toca una fila \u00b7 Desliza izquierda/derecha: pesta\u00f1as \u00b7 Desliza hacia abajo o toca fuera: cerrar', close: 'Cerrar',
       idleLine: 'Listo para emitir', idleHint: 'Elige este televisor en el men\u00fa Cast de Conspect.',
       connecting: 'Conectando', slowHint: 'Tarda m\u00e1s de lo normal. Comprueba que el televisor llega al servidor de Conspect.',
       e_foreign_t: 'No es una emisi\u00f3n de Conspect', e_foreign: 'Este receptor solo reproduce emisiones Cast de Conspect.', e_foreign_n: 'Vuelve a emitir desde la aplicaci\u00f3n de Conspect.',
@@ -1515,6 +1519,12 @@
     if (isRtl(remoteLang)) { document.documentElement.setAttribute('dir', 'rtl'); }    // from the catalog actually used: an English fallback stays left to right
   } catch (eLang) { /* none */ }
   var remoteLive = document.getElementById('remote-live');
+  var touchDevice = false;                    // the device reports touch_input_supported (smart displays)
+  try {
+    var caps0 = context.getDeviceCapabilities ? context.getDeviceCapabilities() : null;
+    touchDevice = !!(caps0 && caps0.touch_input_supported);
+  } catch (eCaps) { touchDevice = false; }
+  if (touchDevice) { try { document.documentElement.className += ' is-touch'; } catch (eT) { /* none */ } }
 
   function remoteLangTag() {
     var n = typeof navigator !== 'undefined' ? navigator : {};
@@ -1833,7 +1843,8 @@
     remoteRows = rows;
     remotePos = moveFocus(remotePos, null, remoteLens(), remoteLandings());
     remoteEl.setAttribute('lang', remoteLang);
-    document.getElementById('remote-hint').textContent = remotePos.tab === 3 ? S.hintStats : S.hint;
+    document.getElementById('remote-hint').textContent = hintText();
+    document.getElementById('remote-close').setAttribute('aria-label', S.close);
     if (!remoteTabEls.length || force) { remoteRenderTabs(); }
     remoteButtons[0] = remoteBuild(rows.audio, 'remote-audio', !tracksReady && rows.audio.length <= 1 ? S.loadingTracks : (rows.audio.length <= 1 ? S.none : ''), null);
     remoteButtons[1] = remoteBuild(rows.text, 'remote-text', !tracksReady && rows.text.length <= 1 ? S.loadingTracks : (rows.text.length <= 1 ? S.noText : ''), styleRows);
@@ -1887,6 +1898,12 @@
     if (remoteLive) { remoteLive.textContent = ''; setTimeout(function () { remoteLive.textContent = text; }, 60); }
   }
 
+  /** The hint line: touch wording on a touch display, key wording otherwise (a touch display often has no remote). */
+  function hintText() {
+    var S = remoteStrings;
+    return touchDevice ? S.touchHint : (remotePos.tab === 3 ? S.hintStats : S.hint);
+  }
+
   function remoteFocus() {
     var tabNames = ['audio', 'text', 'quality', 'stats'];
     remoteSheet.setAttribute('data-tab', tabNames[remotePos.tab]);
@@ -1904,7 +1921,7 @@
         remoteButtons[c][r].setAttribute('tabindex', on ? '0' : '-1');
       }
     }
-    document.getElementById('remote-hint').textContent = remotePos.tab === 3 ? remoteStrings.hintStats : remoteStrings.hint;
+    document.getElementById('remote-hint').textContent = hintText();
     if (remotePos.tab === 3 && remotePos.row === 0) { return; }     // the stats pane itself holds the focus (see remoteMove)
     var cur = remotePos.row === -1 ? remoteTabEls[remotePos.tab] : (remoteButtons[remotePos.tab] && remoteButtons[remotePos.tab][remotePos.row]);
     if (cur) {
@@ -2119,6 +2136,82 @@
     remoteMove(action);
   }
 
+  // ---- touch and pointer: tap the picture to open, tap a row to choose, swipe to change tab or close (WCAG 2.5.1/2.5.7:
+  // every gesture has a plain tap or key equivalent). A pointer is tracked from down to up; a move under TAP_PX is a tap.
+  var TAP_PX = 14;
+  var SWIPE_PX = 56;
+  var SWIPE_MS = 900;
+  var pointerStart = null;
+
+  function elIndexOf(list, el) {
+    for (var i = 0; i < list.length; i++) { if (list[i] === el || (list[i].contains && list[i].contains(el))) { return i; } }
+    return -1;
+  }
+
+  function onPointerDown(e) {
+    if (!e || (e.pointerType === 'mouse' && e.button !== 0)) { return; }
+    pointerStart = { x: e.clientX, y: e.clientY, t: now(), target: e.target, inPanes: !!(e.target && e.target.closest && e.target.closest('.remote-panes')) };
+    if (remoteOpen) { remoteArmHide(); }
+  }
+
+  function swipeTab(delta) {
+    var rtl = document.documentElement.getAttribute('dir') === 'rtl';
+    var next = remotePos.tab + (rtl ? -delta : delta);
+    if (next < 0 || next > 3) { return; }
+    remotePos = moveFocus(remotePos, null, remoteLens(), remoteLandings());
+    remotePos = { tab: next, row: -1 };
+    remoteStatsSig = '';
+    remoteFocus();
+  }
+
+  function tapAt(target) {
+    if (!remoteOpen) {
+      if (current) { remoteShow(); }
+      return;
+    }
+    if (!target || !target.closest || !target.closest('.remote-sheet')) { remoteClose(); return; }      // outside the sheet
+    if (target.closest('#remote-close')) { remoteClose(); return; }
+    var ti = elIndexOf(remoteTabEls, target);
+    if (ti >= 0) {
+      if (ti !== remotePos.tab) { remoteTabBefore = { tab: remotePos.tab, row: remotePos.row }; }
+      remotePos = { tab: ti, row: -1 };
+      remoteStatsSig = '';
+      remoteFocus();
+      return;
+    }
+    for (var c = 0; c < 3; c++) {
+      var ri = elIndexOf(remoteButtons[c], target);
+      if (ri >= 0) { remotePos = { tab: c, row: ri }; remoteFocus(); remoteSelect(); return; }
+    }
+  }
+
+  function onPointerUp(e) {
+    var st = pointerStart;
+    pointerStart = null;
+    if (!st || !e) { return; }
+    var dx = e.clientX - st.x;
+    var dy = e.clientY - st.y;
+    var ax = Math.abs(dx);
+    var ay = Math.abs(dy);
+    var dt = now() - st.t;
+    logKey({ key: 'Pointer:' + (e.pointerType || '?'), code: '', keyCode: null, which: null }, ax < TAP_PX && ay < TAP_PX ? 'tap' : 'swipe');
+    if (ax < TAP_PX && ay < TAP_PX) { tapAt(e.target); return; }
+    if (dt > SWIPE_MS) { return; }
+    if (!remoteOpen) {
+      if (dy < -SWIPE_PX && ay > ax && current) { remoteShow(); }       // swipe up from the picture: the sheet rises
+      return;
+    }
+    if (ax > SWIPE_PX && ax > ay * 1.5) { swipeTab(dx < 0 ? 1 : -1); return; }
+    var pane = document.getElementById('remote-' + ['audio', 'text', 'quality', 'stats'][remotePos.tab]);
+    var atTop = !st.inPanes || !pane || pane.scrollTop <= 0;
+    if (dy > SWIPE_PX && ay > ax && atTop) { remoteClose(); }
+  }
+
+  if (window.PointerEvent) {
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', function () { pointerStart = null; }, true);
+  }
   window.addEventListener('keydown', onRemoteKey, true);
   // CAF may also act on keyup/keypress; while we own a key it must not see those either.
   // Only the keys whose keydown WE consumed lose their keyup/keypress: Back left to the platform, media and volume keys
@@ -2239,7 +2332,9 @@
   options.playbackConfig.initialBandwidth = 6e6;
   options.playbackConfig.shakaConfig = SHAKA_CONFIG;
 
-  options.touchScreenOptimizedApp = false;
+  // Smart displays (Nest Hub, Lenovo Smart Display) report device capability touch_input_supported. Declaring the app touch
+  // optimised stops CAF drawing its own touch controls over ours; the sheet below handles touch itself (pointer events).
+  options.touchScreenOptimizedApp = true;
   setState('idle', 'start');
   disableNativeUi();
   context.start(options);
