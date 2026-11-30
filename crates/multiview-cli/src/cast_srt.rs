@@ -837,15 +837,16 @@ fn writer_main(session: &Arc<Session>, socket: SrtSocket, spec: &StreamSpec) {
     };
     let result = write_session(&mut muxer, session, spec);
     let written = session.written.load(Ordering::Relaxed);
-    match result {
-        Err(error) => tracing::warn!(
+    if let Err(error) = result {
+        tracing::warn!(
             %error, written, stream = %session.attachment.stream_id,
             "cast srt session ended on a write error"
-        ),
-        Ok(()) => tracing::info!(
+        );
+    } else {
+        tracing::info!(
             written, stream = %session.attachment.stream_id,
             "cast srt session closed"
-        ),
+        );
     }
 }
 
