@@ -895,12 +895,12 @@ function MixOverview({
             <Trans>Live program meters are in the PROGRAM region below.</Trans>
           </span>
         </li>
-        {form.routes.length === 0 ? (
-          <li className="p-2 text-sm text-muted-foreground">
-            <Trans>Nothing on the mix</Trans>
-          </li>
-        ) : (
-          form.routes.map((route, index) => (
+        {/* With zero routes the card is reduced to its PROGRAM counters row
+            only — the page-level "No routes yet" empty state (below) already
+            states the condition once; this card never repeats it (#661). */}
+        {form.routes.length === 0
+          ? null
+          : form.routes.map((route, index) => (
             <OverviewRow
               key={rowIds[index]}
               draft={route}
@@ -916,8 +916,7 @@ function MixOverview({
                 onRide(index);
               }}
             />
-          ))
-        )}
+          ))}
       </ul>
     </section>
   );
@@ -1551,14 +1550,8 @@ export function AudioPage(): JSX.Element {
                   the page header beside the title (AudioSurface's sub) — kept
                   there only, per the round-1 presentation fix. */}
             </p>
-            {form.routes.length === 0 ? (
-              <p
-                data-testid="audio-no-routing-note"
-                className="rounded-md border p-3 text-sm text-muted-foreground"
-              >
-                <Trans>No inputs routed yet</Trans>
-              </p>
-            ) : null}
+            {/* The zero-routes condition is stated once, in the page-level
+                empty state inside the Mix bank (#661) — never repeated here. */}
             <div className="max-w-full min-w-0 [&_button]:min-h-12 [&_button]:max-w-full [&_button]:whitespace-normal [&_button]:break-words"><ExportConfigButton compact /></div>
           </div>
           <ApplySemanticsCallout
