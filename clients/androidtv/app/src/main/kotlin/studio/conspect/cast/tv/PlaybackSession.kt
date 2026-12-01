@@ -238,7 +238,7 @@ class PlaybackSession(
             )
         }
         val source: MediaSource = ProgressiveMediaSource.Factory(
-            DataSource.Factory { SrtDataSource(cfg, srtEvents(gen)) },
+            DataSource.Factory { SrtDataSource(cfg, srtEvents(gen, att)) },
             extractors,
         ).setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(1)).createMediaSource(liveItem("srt://cast"))
         val pl = newPlayer()
@@ -289,7 +289,8 @@ class PlaybackSession(
             if (rung == "srt") {
                 load?.let { memory.forget(it.origin) }
                 val g = generation
-                main.postDelayed({ if (g == generation && rung == "srt") srtRetries = 0 }, SRT_STABLE_MS)
+                val att = attempt
+                main.postDelayed({ if (g == generation && att == attempt && rung == "srt") srtRetries = 0 }, SRT_STABLE_MS)
             }
             setState("playing")
             sendReport()
@@ -363,13 +364,13 @@ class PlaybackSession(
     }
 
     /** Callbacks of one SRT attempt; each is dropped when a newer attempt or LOAD has replaced it. */
-    private fun srtEvents(gen: Int) = object : SrtDataSource.Events {
+    private fun srtEvents(gen: Int, att: Int) = object : SrtDataSource.Events {
         override fun onConnectFailed() {
-            main.post { if (gate.isCurrent(gen)) srtFailed("connect", gen) }
+            main.post { if (gate.isCurrent(gen) && att == attempt) srtFailed("connect", gen) }
         }
 
         override fun onLoss() {
-            main.post { if (gate.isCurrent(gen)) handleLoss() }
+            main.post { if (gate.isCurrent(gen) && att == attempt) handleLoss() }
         }
     }
 

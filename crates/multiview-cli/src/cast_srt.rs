@@ -700,9 +700,8 @@ impl CliCastSrt {
             .spawn(move || {
                 // The slot is released on every exit, a panic included.
                 let _slot = SlotGuard(live);
+                let _close = SessionCloseGuard(Arc::clone(&writer_session));
                 writer_main(&writer_session, socket, &spec);
-                writer_session.attachment.fence();
-                writer_session.close();
             });
         if spawned.is_err() {
             session.close();
@@ -891,6 +890,16 @@ struct SlotGuard(Arc<AtomicUsize>);
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Fences and closes a session on drop (also while unwinding), so a writer panic leaves no orphan session.
+struct SessionCloseGuard(Arc<Session>);
+
+impl Drop for SessionCloseGuard {
+    fn drop(&mut self) {
+        self.0.attachment.fence();
+        self.0.close();
     }
 }
 
