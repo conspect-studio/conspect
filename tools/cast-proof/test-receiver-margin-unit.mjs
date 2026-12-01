@@ -30,12 +30,14 @@ if (pure && cfg) {
   check('stable period is 5 minutes', api.MARGIN_DECAY_MS === 300000, api.MARGIN_DECAY_MS);
   let bad = [];
   for (let k = 0; k <= 6; k++) {
-    const p = api.marginPlan(k * 0.5);   // the goal rises with the margin until the 10 s window leaves no more seek range (then 2 s)
+    const p = api.marginPlan(k * 0.5);   // the goal rises with the margin until the 10 s window leaves no more seek range (then 1.5 s)
     // Shaka seek range = window - delay; reposition needs it >= rebufferingGoal. The delay rises by the whole margin.
-    if (!(api.FAST_WINDOW_S - p.delay >= p.rebuffering)) bad.push(`m${k * 0.5}: seek ${api.FAST_WINDOW_S - p.delay} < goal ${p.rebuffering}`);
-    if (!(p.rebuffering >= 2 && p.delay === 5 + k * 0.5)) bad.push(`m${k * 0.5}: goal ${p.rebuffering} < 2 or delay ${p.delay} off`);
+    if (!(api.FAST_WINDOW_S - p.delay > p.rebuffering)) bad.push(`m${k * 0.5}: seek ${api.FAST_WINDOW_S - p.delay} <= goal ${p.rebuffering}`);
+    if (!(p.rebuffering >= 1.5 && p.delay === 5 + k * 0.5)) bad.push(`m${k * 0.5}: goal ${p.rebuffering} < 1.5 or delay ${p.delay} off`);
   }
-  check('seek range >= rebufferingGoal at every margin step (0..3 s)', bad.length === 0, bad.join('; ') || 'ok');
+  check('seek range > rebufferingGoal (strict) at every margin step (0..3 s)', bad.length === 0, bad.join('; ') || 'ok');
+  check('the receiver source has no Object.assign (ES5)', !/Object\.assign/.test(src), 'scan');
+  check('own margin seek is not counted as a stall', /now\(\) >= selfSeekUntil/.test(src), 'scan');
   check('delay at the cap is 8 s (latency cost <= +3 s)', api.marginPlan(3).delay === 8, api.marginPlan(3).delay);
   check('autoResume equals rebufferingGoal in every plan', [0, 0.5, 1.5, 3].every((x) => api.marginPlan(x).autoResume === api.marginPlan(x).rebuffering), 'ok');
   check('receiver wires the margin: stall raises, tick decays, nerd reports margin_s and a stats row',

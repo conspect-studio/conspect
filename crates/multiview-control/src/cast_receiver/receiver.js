@@ -106,11 +106,11 @@
    * The fast preset's figures for margin m. The delay (buffer depth that absorbs a late segment) carries the whole
    * margin; the goals rise with it while the playhead-reposition constraint holds: Shaka's seek range is the window
    * minus the delay and must stay >= rebufferingGoal (else a reposition loops), so the goal is held to 9.5 s - delay
-   * (never below 2 s) and gives way to the delay at the top of the range.
+   * (never below 1.5 s) and gives way to the delay at the top of the range.
    */
   function marginPlan(m) {
     var delay = FAST_PRESENTATION_DELAY_S + m;
-    var goal = Math.max(2, Math.min(FAST_REBUFFERING_GOAL_S + m, FAST_WINDOW_S - 0.5 - delay));
+    var goal = Math.max(1.5, Math.min(FAST_REBUFFERING_GOAL_S + m, FAST_WINDOW_S - 0.5 - delay));
     return { margin: m, delay: delay, rebuffering: goal, autoResume: goal };
   }
   // </margin-pure>
@@ -119,6 +119,7 @@
   var fast = false;                           // the current stream uses the 1 s preset
   var presentationDelay = PRESENTATION_DELAY_S;
   var marginS = 0;                            // adaptive extra margin of the fast preset (0..MARGIN_MAX_S)
+  var selfSeekUntil = 0;                      // BUFFERING until then comes from the receiver's own margin seek: not a stall
   var marginStableSince = 0;                  // start of the stable stretch the decay counts from
 
   var SENTENCE = {
@@ -501,6 +502,15 @@
    * Per load: Shaka starts on the remembered audio language/name (no switch after the start). The configured
    * playbackConfig is copied, never changed: the preference belongs to this load only.
    */
+  /** ES5 copy of `from` with `over` applied (old Cast firmware lacks ES2015 APIs). */
+  function copyOver(from, over) {
+    var out = {};
+    var k;
+    for (k in from) { if (Object.prototype.hasOwnProperty.call(from, k)) { out[k] = from[k]; } }
+    for (k in over) { if (Object.prototype.hasOwnProperty.call(over, k)) { out[k] = over[k]; } }
+    return out;
+  }
+
   function playbackInfo(loadRequest, playbackConfig) {
     if (rungs('own', loadRequest) && playbackConfig) {
       // A MoQ / WebRTC picture of the ladder: CAF's default holds playback until autoResumeDuration seconds are
@@ -525,8 +535,8 @@
       for (var s in base) { if (Object.prototype.hasOwnProperty.call(base, s)) { shakaConfig[s] = base[s]; } }
       if (fast) {
         var plan = marginPlan(marginS);
-        shakaConfig.streaming = Object.assign({}, base.streaming, { rebufferingGoal: plan.rebuffering });
-        shakaConfig.manifest = Object.assign({}, base.manifest, { defaultPresentationDelay: plan.delay });
+        shakaConfig.streaming = copyOver(base.streaming, { rebufferingGoal: plan.rebuffering });
+        shakaConfig.manifest = copyOver(base.manifest, { defaultPresentationDelay: plan.delay });
         copy.autoResumeDuration = plan.autoResume;
       }
       if (want && want.language) { shakaConfig.preferredAudioLanguage = want.language; }
@@ -954,7 +964,7 @@
       var range = playerManager.getLiveSeekableRange();
       if ((!onRung || onRung === 'hls') && range && typeof range.start === 'number') {
         var target = Math.max(range.start, playerManager.getCurrentTimeSec() - (plan.delay - before.delay));
-        if (Math.abs(target - playerManager.getCurrentTimeSec()) > 0.05) { playerManager.seek(target); }
+        if (Math.abs(target - playerManager.getCurrentTimeSec()) > 0.05) { selfSeekUntil = now() + 4000; playerManager.seek(target); }
       }
     } catch (e2) { /* not live yet */ }
     info('margin', why, '->', next, 's (delay', plan.delay, 's, rebufferingGoal', plan.rebuffering, 's)');
@@ -965,12 +975,14 @@
     if (!current || terminal || retryTimer !== null) { return; }
     if (e && e.isBuffering === false) { onPlaying(); return; }
     if (state === 'buffering') { return; }
-    if (hadPlaying && state === 'playing') {
+    var raise = false;
+    if (hadPlaying && state === 'playing' && now() >= selfSeekUntil) {
       stalls += 1;
-      setMargin(marginRaise(marginS), 'stall');
+      raise = true;
     }
     playingResetTimer = clear(playingResetTimer);
     setState('buffering', 'player buffering');
+    if (raise) { setMargin(marginRaise(marginS), 'stall'); }
     armBufferingWatchdog();
     report('buffering');
   }
@@ -1068,7 +1080,7 @@
       var range = playerManager.getLiveSeekableRange();
       liveSeekAt = now();
       // The range end is already presentationDelay behind the newest segment; stay 1 s inside it.
-      var target = Math.max(range.start || 0, range.end - 1);
+      var target = Math.max(range.start || 0, range.end - 1 - (fast ? marginS : 0));
       info('latency', lat, 's,', num(behind, 1), 's behind the live position: seeking to the live edge at', num(target, 1));
       playerManager.seek(target);
     }
