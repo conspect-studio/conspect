@@ -159,7 +159,9 @@
 
   function ctx() { return P && P.ctx ? P.ctx() : null; }
 
-  function tryRung(attach, then) {
+  function tryRung(attach, then, restoreHls) {
+    // Returns false when the rung is not started; restoreHls: the caller already closed the previous rung's player,
+    // so a refusal must play HLS again (never leave the TV on a dead pushed element).
     var rung = attach.rung;
     var c = ctx();
     var S = st;
@@ -171,7 +173,9 @@
       info('rung', rung, 'not supported by this browser: staying on HLS');
       S.tried[rung] = true;
       if (P.rememberFailure && storage()) { P.rememberFailure(storage(), rung, REMEMBER_S, Date.now()); }
-      return;
+      S.busy = false;
+      if (restoreHls) { toHls(); }
+      return false;
     }
     var need = S.env.need ? S.env.need() : { subtitles: false, audio: null };
     if (need.subtitles) { info('subtitles needed: staying on HLS'); return; }
@@ -465,7 +469,7 @@
     P.call(null, function (answer) {
       if (st !== S) { return; }
       var a = answer && answer.attach;
-      if (a && (a.rung === 'moq' || a.rung === 'webrtc') && (!S.lock || S.lock === a.rung)) { tryRung(a, answer.then || []); } else { toHls(); }
+      if (a && (a.rung === 'moq' || a.rung === 'webrtc') && (!S.lock || S.lock === a.rung)) { tryRung(a, answer.then || [], true); } else { toHls(); }
     });
   }
 
@@ -526,7 +530,7 @@
     P.call({ rung: rung, stage: stage, ms: ms }, function (answer) {
       if (!cur(s, my)) { return; }
       var a = answer && answer.attach;
-      if (a && (a.rung === 'webrtc' || a.rung === 'moq') && !st.tried[a.rung]) { st.busy = false; if (s.steps.length) { s.steps[s.steps.length - 1].to = a.rung; } tryRung(a, answer.then || []); return; }
+      if (a && (a.rung === 'webrtc' || a.rung === 'moq') && !st.tried[a.rung]) { st.busy = false; if (s.steps.length) { s.steps[s.steps.length - 1].to = a.rung; } tryRung(a, answer.then || [], true); return; }
       toHls();
     });
   }
@@ -645,8 +649,9 @@
       if (S.lock === rung && a && a.rung === rung) {
         pushStep(from, rung, 'manual');
         if (S.rung !== 'hls' || S.rungName) { closeRung(S); S.rung = 'hls'; S.swapped = false; S.firstFrame = false; }
-        tryRung(a, answer.then || []);
-        done(true);
+        var started = tryRung(a, answer.then || [], true) !== false;
+        if (!started) { S.lock = prior; }
+        done(started);
       } else { S.lock = prior; done(false); }
     }, function () { S.lock = prior; });
   };
