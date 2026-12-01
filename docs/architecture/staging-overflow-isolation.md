@@ -32,6 +32,43 @@ drop, never grow, never take down the engine). Overflow is a stall symptom, not 
    `PacketReference`, `WatchdogExpired`, config) stay fatal.
 4. Dynamic (live-routed) keys already fail alone; unchanged.
 
+## Follow-up: permanently stalled stage escalation (adversarial review of #668)
+Defects found in the first shed policy: a stage that sends NO events (wedged AAC encoder) never set
+`first_unproved`, so the stage watchdog never tripped and `shed()` fired forever, re-gating every healthy
+output to a RAP each time (a storm); `report_loss` hit every binding even with no lost data; the resume
+cursor was not bounded by the tick counter; `staging_sheds` raised no alarm; the gap-discard reused
+`dropped_pending`.
+
+1. **No-progress detach (independent of events).** At each shed the stages that had not proven the cursor
+   window are the blockers; each counts `blocked_sheds` and `blocked_since` (reset whenever a window
+   closes). A base AUDIO stage blocking `STAGE_SHED_LIMIT` (5) consecutive sheds or `STAGE_DEADLINE` (2 s)
+   is **detached**: marked finished/absent exactly like a retired key, its staging released, later packets
+   dropped and counted. The remaining stages close windows without it, so outputs lose only that audio
+   stream and video keeps flowing. `watchdog()` also runs the check, so it needs no event. A
+   `StageEvent::Detached` is queued (`take_stage_events`, drained by the pipeline consumer and logged) for
+   the supervisor to restart that encoder. A wedged base VIDEO stage keeps the existing fatal watchdog.
+2. **Targeted loss.** `report_loss` goes only to bindings whose video key(s)/audio tracks held staged
+   data or belonged to the overflowing event; siblings keep their admitted queues.
+3. **Resume clamp.** The resume window is capped at the tick-counter live edge + `RESUME_SLACK` (16), so a
+   far-future clock on one stage cannot black out the others.
+4. **Alarms.** Rate-limited `warn` on sheds and detaches; `tracing::error!` + `unexplained_sheds` for an
+   overflow with no stalled stage (suspected logic fault, still contained); `detached_stages` counter.
+5. **Separate counters:** `dropped_gap_windows`, `dropped_shed_packets`, `dropped_detached_packets`
+   (`dropped_pending` is now only the pending-FIFO overflow).
+
+Tests: `permanently_dead_audio_stage_is_detached_and_video_keeps_flowing` (Program ticks continue,
+sheds <= 5, RAP re-gates <= 5 per output, detach within the deadline, video flows to all outputs),
+`far_future_clock_stage_cannot_black_out_siblings`, `shed_preserves_data_of_bindings_that_lost_nothing`.
+
+Review-driven hardening (cross-vendor): blocking is re-judged against the CURRENT cursor window (a stage
+that has since proven it is cleared, so a healthy sibling track of a shared audio event is never
+detached with the wedged one); `put` drops a packet inside a shed span BEFORE the `last_dts` lateness
+test (a far-future clock that overflowed one stage cannot make its next live packet fatal); a late
+`FinishAudio`/event after a detach + EOF is ignored; a detach reports loss to the readers of that stage
+and drains at once; a stale base AUDIO stage is detached rather than failing the run (base video
+staleness stays fatal). Tests: `in_apply_far_future_overflow_then_live_dts_is_not_fatal`,
+`only_the_wedged_track_detaches_and_late_finish_audio_is_ignored`.
+
 ## Bounded teardown (19:39 overrun)
 `demand.stop_all()` joined the source-demand worker unboundedly and then waited up to
 `SHUTDOWN_DRAIN` (2 s) for in-flight transitions, then each rail's producers each used their own

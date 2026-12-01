@@ -9926,6 +9926,14 @@ fn consumer_main<D: WindowDelivery>(
                 kind: "dispatch",
                 reason: format!("{e:?}"),
             })?;
+        // A detached (wedged) base stage is surfaced for the supervisor; the
+        // dispatcher already warned (rate-limited) and counts it.
+        for event in dispatcher.take_stage_events() {
+            tracing::warn!(
+                ?event,
+                "encoder stage detached; restart it to restore the stream"
+            );
+        }
         // Output routing (ADR-0108): takes, live opens, moves and feeding of
         // live-opened encoders. Never waits; a no-take run does nothing here.
         let tick_pts =
