@@ -533,11 +533,19 @@
 .production-desk .bd-more{margin:0;padding:0;border:0;display:flex;align-items:center;gap:6px;flex-wrap:nowrap;min-width:0}
 .production-desk .bd-more label{padding:0;gap:6px;display:flex;align-items:center;flex:none}
 .production-desk .bd-more .bd-transition-menu{flex:1;min-width:0}
-/* #647-r6: the disclosure must never clip its label ("Transition parar…" —
-   defect #1). Instead of an ellipsis that cuts the text, the label wraps onto
-   a second line within the summary's own width; the disclosure's min-height
-   grows from 48px to fit two lines rather than truncating. */
-.production-desk .bd-more .bd-transition-menu>summary{min-width:0;height:auto;min-height:48px;white-space:normal;overflow:visible;text-overflow:clip;padding:4px 6px;line-height:1.25}
+/* #647-r8 (desk follow-up from #647): wrapping the label onto a forced second
+   line next to the AUTO frames field (#647-r6's fix for the clipping defect)
+   read as a mis-aligned stack rather than one control. The row already has
+   just enough room for the full one-line label once the summary's own
+   padding and ▸/▾ margin — not the AUTO frames field, which keeps its own
+   gap/padding untouched — are trimmed to 0: nowrap keeps it on one line at
+   every viewport this desk supports; overflow:visible (never a truncating
+   ellipsis) is the last-resort fallback that lets the label spill past the
+   summary's own box — still aligned beside the triangle, since it stays
+   inside the summary's flex row — on any future column too narrow for even
+   that trimmed width. */
+.production-desk .bd-more .bd-transition-menu>summary{min-width:0;height:auto;min-height:48px;white-space:nowrap;overflow:visible;text-overflow:clip;padding:4px 0;line-height:1.25}
+.production-desk .bd-more .bd-transition-menu>summary::before{margin-right:0}
 .bd-monitor-actions{float:right;min-width:44px;min-height:44px}
 @media(min-width:1280px) and (min-height:600px){
  .production-desk .bd-desk-status{grid-area:status}
