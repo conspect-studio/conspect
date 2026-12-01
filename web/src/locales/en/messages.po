@@ -863,7 +863,7 @@ msgstr "About managed devices"
 msgid "About output transports"
 msgstr "About output transports"
 
-#: src/pages/AudioPage.tsx:1169
+#: src/pages/AudioPage.tsx:1175
 msgid "About outputs and audio"
 msgstr "About outputs and audio"
 
@@ -1103,8 +1103,8 @@ msgstr "Add location"
 msgid "Add member"
 msgstr "Add member"
 
-#: src/pages/AudioPage.tsx:1324
-#: src/pages/AudioPage.tsx:1485
+#: src/pages/AudioPage.tsx:1330
+#: src/pages/AudioPage.tsx:1491
 msgid "Add route"
 msgstr "Add route"
 
@@ -1783,7 +1783,7 @@ msgstr "Audio program / tracks"
 msgid "audio route"
 msgstr "audio route"
 
-#: src/pages/AudioPage.tsx:1507
+#: src/pages/AudioPage.tsx:1513
 msgid "Audio routing changed on the server. Your draft is preserved; review the latest version before saving again."
 msgstr "Audio routing changed on the server. Your draft is preserved; review the latest version before saving again."
 
@@ -2219,7 +2219,7 @@ msgstr "Build feature compiled"
 msgid "Bus"
 msgstr "Bus"
 
-#: src/pages/AudioPage.tsx:1604
+#: src/pages/AudioPage.tsx:1610
 msgid "Bus setup"
 msgstr "Bus setup"
 
@@ -2696,11 +2696,11 @@ msgstr "Channel closed"
 msgid "Channel details"
 msgstr "Channel details"
 
-#: src/pages/AudioPage.tsx:1273
+#: src/pages/AudioPage.tsx:1279
 msgid "Channel picker — tap a channel to ride its strip"
 msgstr "Channel picker — tap a channel to ride its strip"
 
-#: src/pages/AudioPage.tsx:1374
+#: src/pages/AudioPage.tsx:1380
 msgid "Channel strip"
 msgstr "Channel strip"
 
@@ -3759,7 +3759,7 @@ msgstr "Could not load sync groups:"
 msgid "Could not load tally state:"
 msgstr "Could not load tally state:"
 
-#: src/pages/AudioPage.tsx:1176
+#: src/pages/AudioPage.tsx:1182
 msgid "Could not load the audio routing:"
 msgstr "Could not load the audio routing:"
 
@@ -3885,7 +3885,7 @@ msgstr "Could not save location"
 msgid "Could not save salvo"
 msgstr "Could not save salvo"
 
-#: src/pages/AudioPage.tsx:1551
+#: src/pages/AudioPage.tsx:1557
 msgid "Could not save the audio routing:"
 msgstr "Could not save the audio routing:"
 
@@ -4775,16 +4775,16 @@ msgid "draft {0} dB, saved {1} dB"
 msgstr "draft {0} dB, saved {1} dB"
 
 #. placeholder {0}: draftDiff.changedRouteCount
-#: src/pages/AudioPage.tsx:1451
+#: src/pages/AudioPage.tsx:1457
 msgid "Draft edits pending — channels changed: {0}; the sample rate changed too. Nothing reaches the bus until you save."
 msgstr "Draft edits pending — channels changed: {0}; the sample rate changed too. Nothing reaches the bus until you save."
 
 #. placeholder {0}: draftDiff.changedRouteCount
-#: src/pages/AudioPage.tsx:1462
+#: src/pages/AudioPage.tsx:1468
 msgid "Draft edits pending — channels changed: {0}. Nothing reaches the bus until you save."
 msgstr "Draft edits pending — channels changed: {0}. Nothing reaches the bus until you save."
 
-#: src/pages/AudioPage.tsx:1457
+#: src/pages/AudioPage.tsx:1463
 msgid "Draft edits pending — the sample rate changed. Nothing reaches the bus until you save."
 msgstr "Draft edits pending — the sample rate changed. Nothing reaches the bus until you save."
 
@@ -5131,7 +5131,7 @@ msgstr "edited"
 msgid "Edited locally"
 msgstr "Edited locally"
 
-#: src/pages/AudioPage.tsx:1503
+#: src/pages/AudioPage.tsx:1509
 msgid "Edits are drafts until saved"
 msgstr "Edits are drafts until saved"
 
@@ -5645,7 +5645,7 @@ msgstr "Fix the highlighted fields, then save again."
 msgid "Fix these before saving:"
 msgstr "Fix these before saving:"
 
-#: src/pages/AudioPage.tsx:1195
+#: src/pages/AudioPage.tsx:1201
 msgid "Fix these problems before saving:"
 msgstr "Fix these problems before saving:"
 
@@ -6297,7 +6297,7 @@ msgstr "Host memory: ours / used / total"
 msgid "Hosts, IPv4 vs IPv6"
 msgstr "Hosts, IPv4 vs IPv6"
 
-#: src/pages/AudioPage.tsx:1584
+#: src/pages/AudioPage.tsx:1590
 #: src/pages/OutputsPage.tsx:1472
 #: src/pages/OverlaysPage.tsx:234
 #: src/pages/ProbesPage.tsx:496
@@ -6603,7 +6603,7 @@ msgid "Inputs — still thumbnails (~1 fps)"
 msgstr "Inputs — still thumbnails (~1 fps)"
 
 #. placeholder {0}: form.routes.length
-#: src/pages/AudioPage.tsx:890
+#: src/pages/AudioPage.tsx:895
 msgid "inputs on the mix: {included} of {0} · muted: {muted}"
 msgstr "inputs on the mix: {included} of {0} · muted: {muted}"
 
@@ -7269,7 +7269,7 @@ msgstr "Live preview is busy. Another viewer has the session."
 msgid "Live preview of input {0}"
 msgstr "Live preview of input {0}"
 
-#: src/pages/AudioPage.tsx:896
+#: src/pages/AudioPage.tsx:902
 msgid "Live program meters are in the PROGRAM region below."
 msgstr "Live program meters are in the PROGRAM region below."
 
@@ -7370,7 +7370,7 @@ msgstr "Loading alarm summary"
 msgid "Loading alarms…"
 msgstr "Loading alarms…"
 
-#: src/pages/AudioPage.tsx:1181
+#: src/pages/AudioPage.tsx:1187
 msgid "Loading audio routing…"
 msgstr "Loading audio routing…"
 
@@ -8002,7 +8002,7 @@ msgstr "Mix"
 msgid "MIX"
 msgstr "MIX"
 
-#: src/pages/AudioPage.tsx:1306
+#: src/pages/AudioPage.tsx:1312
 msgid "Mix bank"
 msgstr "Mix bank"
 
@@ -8057,7 +8057,7 @@ msgstr "Momentary (400 ms)"
 msgid "Monitoring"
 msgstr "Monitoring"
 
-#: src/pages/AudioPage.tsx:1577
+#: src/pages/AudioPage.tsx:1583
 msgid "Monitoring and configuration notes"
 msgstr "Monitoring and configuration notes"
 
@@ -8754,7 +8754,7 @@ msgstr "No reliable timing readout."
 msgid "No results."
 msgstr "No results."
 
-#: src/pages/AudioPage.tsx:1311
+#: src/pages/AudioPage.tsx:1317
 msgid "No routes yet — without routes Conspect carries no managed audio."
 msgstr "No routes yet — without routes Conspect carries no managed audio."
 
@@ -10024,7 +10024,7 @@ msgstr "Position not reported"
 msgid "Pre-encode canvas approximation"
 msgstr "Pre-encode canvas approximation"
 
-#: src/pages/AudioPage.tsx:1629
+#: src/pages/AudioPage.tsx:1635
 msgid "Pre-fade listen (PFL / solo monitoring) is not available here. To check a source before it goes on air, listen on a separate external monitor connected to that source. The Program player on Monitoring can check the on-air mix, but it cannot solo an input."
 msgstr "Pre-fade listen (PFL / solo monitoring) is not available here. To check a source before it goes on air, listen on a separate external monitor connected to that source. The Program player on Monitoring can check the on-air mix, but it cannot solo an input."
 
@@ -10269,7 +10269,7 @@ msgstr "Program (on air)"
 msgid "Program / Preview switcher"
 msgstr "Program / Preview switcher"
 
-#: src/pages/AudioPage.tsx:1165
+#: src/pages/AudioPage.tsx:1171
 msgid "Program bus and discrete tracks — edits stage a draft; Save audio routing stores the whole document."
 msgstr "Program bus and discrete tracks — edits stage a draft; Save audio routing stores the whole document."
 
@@ -10304,13 +10304,13 @@ msgid "Program meters"
 msgstr "Program meters"
 
 #: src/pages/approved/PatchMatrix.tsx:525
-#: src/pages/AudioPage.tsx:1236
+#: src/pages/AudioPage.tsx:1242
 #: src/pages/OutputAudioRow.tsx:207
 #: src/pages/OutputAudioRow.tsx:297
 msgid "Program mix"
 msgstr "Program mix"
 
-#: src/pages/AudioPage.tsx:1586
+#: src/pages/AudioPage.tsx:1592
 msgid "Program mix gain, mute, and source membership apply on the next audio tick with a short fade. New, removed, or renamed discrete tracks can remain pending while the program mix applies live. A changed output sample rate or unknown mixed source requires a config export and restart. X-Multiview-Apply reports live, partial, or restart."
 msgstr "Program mix gain, mute, and source membership apply on the next audio tick with a short fade. New, removed, or renamed discrete tracks can remain pending while the program mix applies live. A changed output sample rate or unknown mixed source requires a config export and restart. X-Multiview-Apply reports live, partial, or restart."
 
@@ -10791,7 +10791,7 @@ msgstr "Relaying for us"
 msgid "Release this machine from its owner and return its lease. Program output is never interrupted by deactivation."
 msgstr "Release this machine from its owner and return its lease. Program output is never interrupted by deactivation."
 
-#: src/pages/AudioPage.tsx:1518
+#: src/pages/AudioPage.tsx:1524
 msgid "Reload latest routing (discard draft)"
 msgstr "Reload latest routing (discard draft)"
 
@@ -11205,11 +11205,11 @@ msgid "Rotation must be between 0 and 359 degrees."
 msgstr "Rotation must be between 0 and 359 degrees."
 
 #. placeholder {0}: index + 1
-#: src/pages/AudioPage.tsx:912
+#: src/pages/AudioPage.tsx:918
 msgid "Route {0}"
 msgstr "Route {0}"
 
-#: src/pages/AudioPage.tsx:1089
+#: src/pages/AudioPage.tsx:1095
 msgid "Route {row}"
 msgstr "Route {row}"
 
@@ -11217,7 +11217,7 @@ msgstr "Route {row}"
 msgid "Route / patch"
 msgstr "Route / patch"
 
-#: src/pages/AudioPage.tsx:1559
+#: src/pages/AudioPage.tsx:1565
 msgid "Route each input's audio: program-mix membership and discrete tracks."
 msgstr "Route each input's audio: program-mix membership and discrete tracks."
 
@@ -11409,11 +11409,11 @@ msgstr "Salvos"
 msgid "Same machine, multiple outputs"
 msgstr "Same machine, multiple outputs"
 
-#: src/pages/AudioPage.tsx:1216
+#: src/pages/AudioPage.tsx:1222
 msgid "Sample rate"
 msgstr "Sample rate"
 
-#: src/pages/AudioPage.tsx:1611
+#: src/pages/AudioPage.tsx:1617
 msgid "Sample rate (Hz)"
 msgstr "Sample rate (Hz)"
 
@@ -11446,7 +11446,7 @@ msgstr "Save as a device"
 msgid "Save as device"
 msgstr "Save as device"
 
-#: src/pages/AudioPage.tsx:1500
+#: src/pages/AudioPage.tsx:1506
 msgid "Save audio routing"
 msgstr "Save audio routing"
 
@@ -11494,7 +11494,7 @@ msgstr "Saved {0}"
 msgid "saved {0} dB"
 msgstr "saved {0} dB"
 
-#: src/pages/AudioPage.tsx:1525
+#: src/pages/AudioPage.tsx:1531
 msgid "Saved and applied live: the program mix is now following the new routing."
 msgstr "Saved and applied live: the program mix is now following the new routing."
 
@@ -11516,7 +11516,7 @@ msgstr "Saved asset {0}"
 msgid "Saved state with real input meters (pre-fader). Tap a channel to ride its strip."
 msgstr "Saved state with real input meters (pre-fader). Tap a channel to ride its strip."
 
-#: src/pages/AudioPage.tsx:1533
+#: src/pages/AudioPage.tsx:1539
 msgid "Saved: program mix gain, mute, and source routes apply live. New, removed, reordered, or renamed output tracks remain pending until output reconfiguration. The saved document is not fully live."
 msgstr "Saved: program mix gain, mute, and source routes apply live. New, removed, reordered, or renamed output tracks remain pending until output reconfiguration. The saved document is not fully live."
 
@@ -11524,7 +11524,7 @@ msgstr "Saved: program mix gain, mute, and source routes apply live. New, remove
 msgid "Saving an overlay through the API or this UI applies it to the running engine at the next frame where the build renders that kind — today an analog-face <0>clock</0> appears, moves, or disappears live. Kinds without a renderer are stored losslessly and take effect via config export + restart; every save response declares which happened in its X-Multiview-Apply header."
 msgstr "Saving an overlay through the API or this UI applies it to the running engine at the next frame where the build renders that kind — today an analog-face <0>clock</0> appears, moves, or disappears live. Kinds without a renderer are stored losslessly and take effect via config export + restart; every save response declares which happened in its X-Multiview-Apply header."
 
-#: src/pages/AudioPage.tsx:1522
+#: src/pages/AudioPage.tsx:1528
 msgid "Saving audio routing. Draft controls are locked until the save completes."
 msgstr "Saving audio routing. Draft controls are locked until the save completes."
 
@@ -11891,7 +11891,7 @@ msgstr "Show a test notification"
 msgid "Show all {0}"
 msgstr "Show all {0}"
 
-#: src/pages/AudioPage.tsx:1490
+#: src/pages/AudioPage.tsx:1496
 msgid "Show all channels"
 msgstr "Show all channels"
 
@@ -11907,7 +11907,7 @@ msgstr "Show Program, Preview, a layout or a source on a Chromecast or Google Ca
 msgid "Show rundown"
 msgstr "Show rundown"
 
-#: src/pages/AudioPage.tsx:1490
+#: src/pages/AudioPage.tsx:1496
 msgid "Show selected channel"
 msgstr "Show selected channel"
 
@@ -12485,7 +12485,7 @@ msgstr "Stored credential reference:"
 msgid "Stored sidecar (not decoded per source)"
 msgstr "Stored sidecar (not decoded per source)"
 
-#: src/pages/AudioPage.tsx:1542
+#: src/pages/AudioPage.tsx:1548
 msgid "Stored, not applied live: this change needs a restart (for example a changed sample rate, or an input with no audio on this run). The running program mix is unchanged until then."
 msgstr "Stored, not applied live: this change needs a restart (for example a changed sample rate, or an input with no audio on this run). The running program mix is unchanged until then."
 
@@ -13750,7 +13750,7 @@ msgstr "The Windy account used for Premium captures. Stored encrypted on the ser
 msgid "The working color space. <0>profile</0> names a preset (e.g. <1>sdr-bt709-limited</1>); <2>custom</2> lets you set primaries, transfer, matrix, and range explicitly."
 msgstr "The working color space. <0>profile</0> names a preset (e.g. <1>sdr-bt709-limited</1>); <2>custom</2> lets you set primaries, transfer, matrix, and range explicitly."
 
-#: src/pages/AudioPage.tsx:1618
+#: src/pages/AudioPage.tsx:1624
 msgid "The working rate every input is resampled to (48000 is the broadcast default)."
 msgstr "The working rate every input is resampled to (48000 is the broadcast default)."
 
@@ -15183,7 +15183,7 @@ msgstr "Whole minutes between −720 and 840 (e.g. 600 = UTC+10)."
 msgid "Whole mix"
 msgstr "Whole mix"
 
-#: src/pages/AudioPage.tsx:1428
+#: src/pages/AudioPage.tsx:1434
 msgid "Whole mix overview"
 msgstr "Whole mix overview"
 
