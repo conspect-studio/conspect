@@ -2253,7 +2253,7 @@ impl OutputRouter {
                 continue;
             }
             if let Err(e) = dispatcher.dispatch(event, Instant::now(), delivery) {
-                if !matches!(e, DispatchError::Admission { .. }) {
+                if !e.is_contained() {
                     return Err(e);
                 }
             }

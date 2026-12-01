@@ -6972,7 +6972,9 @@ impl Pipeline {
         // Then tear ingest down (signal + bounded join per producer). Producers
         // blocked in libav network reads use their full grace here; the exit
         // watchdog bounds the total.
-        demand.stop_all();
+        // #663: bounded by half of any armed exit deadline, so a wedged source
+        // worker / in-flight start cannot spend the whole bound (19:39Z, 1982 ms).
+        demand.stop_all_within(crate::exit_watchdog::remaining().map(|left| left / 2));
         stage("demand-stop-all");
         supervisor.shutdown();
         stage("ingest-supervisor");
@@ -9910,10 +9912,7 @@ fn consumer_main<D: WindowDelivery>(
         // continue (invariants #1/#10, no queue-size-only bandaid).
         while let Ok(event) = event_rx.try_recv() {
             if let Err(e) = dispatcher.dispatch(event, Instant::now(), &mut delivery) {
-                if !matches!(
-                    e,
-                    crate::rendition_dispatch::DispatchError::Admission { .. }
-                ) {
+                if !e.is_contained() {
                     return Err(PipelineError::Output {
                         kind: "dispatch",
                         reason: format!("{e:?}"),
@@ -10309,10 +10308,7 @@ fn consumer_main<D: WindowDelivery>(
         })?;
     while let Ok(event) = event_rx.recv() {
         if let Err(e) = dispatcher.dispatch(event, Instant::now(), &mut delivery) {
-            if !matches!(
-                e,
-                crate::rendition_dispatch::DispatchError::Admission { .. }
-            ) {
+            if !e.is_contained() {
                 return Err(PipelineError::Output {
                     kind: "dispatch",
                     reason: format!("{e:?}"),

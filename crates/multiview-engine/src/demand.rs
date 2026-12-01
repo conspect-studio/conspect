@@ -908,11 +908,35 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
     /// Stop the worker and join it. Leases stay booked and nothing is stopped:
     /// the caller tears rails down. Call off the output clock.
     pub fn shutdown(&self) {
+        self.shutdown_within(None);
+    }
+
+    /// [`Self::shutdown`], waiting for the worker at most `budget` when given.
+    /// A worker wedged in a blocking transition (a libav open on a dead peer)
+    /// is detached, never joined past the budget (#663 teardown bound).
+    fn shutdown_within(&self, budget: Option<Duration>) {
         self.inner.stopping.store(true, Ordering::Release);
         self.inner.wake();
         let handle = lock(&self.inner.worker_handle).take();
         if let Some(handle) = handle {
-            if handle.join().is_err() {
+            if let Some(budget) = budget {
+                let until = Instant::now() + budget;
+                while !handle.is_finished() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if !handle.is_finished() {
+                    tracing::warn!(
+                        "the source demand worker did not stop within the exit budget; detaching"
+                    );
+                    drop(handle);
+                    // The worker may still be inside a step: leave the lease
+                    // books to it (and to the Arc drop) rather than mutate
+                    // them under a live worker. The process is exiting.
+                    return;
+                } else if handle.join().is_err() {
+                    tracing::error!("the source demand worker panicked");
+                }
+            } else if handle.join().is_err() {
                 tracing::error!("the source demand worker panicked");
             }
         }
@@ -936,8 +960,20 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
     /// for up to [`SHUTDOWN_DRAIN`], and whenever it returns after the
     /// worker stopped it tears down whatever it started itself.
     pub fn stop_all(&self) {
-        self.shutdown();
-        let drain_until = Instant::now() + SHUTDOWN_DRAIN.min(self.inner.config.start_timeout);
+        self.stop_all_within(None);
+    }
+
+    /// [`Self::stop_all`] under a caller budget (#663): with `Some(budget)` the
+    /// worker join and the in-flight-transition drain together never wait
+    /// longer than `budget` (a wedged worker or start is detached; an
+    /// in-flight start tears itself down on return, DMD-08), so a stop that
+    /// runs under the process exit deadline cannot spend all of it here.
+    pub fn stop_all_within(&self, budget: Option<Duration>) {
+        let started = Instant::now();
+        self.shutdown_within(budget);
+        let drain = SHUTDOWN_DRAIN.min(self.inner.config.start_timeout);
+        let drain = budget.map_or(drain, |b| drain.min(b.saturating_sub(started.elapsed())));
+        let drain_until = Instant::now() + drain;
         while self.inner.pending.load(Ordering::Acquire) > 0 && Instant::now() < drain_until {
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -3000,6 +3036,27 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(lock(&fake.running).get("slow"), Some(&Rails::NONE));
         assert_eq!(manager.status("slow").running, Rails::NONE);
+        drop(lease);
+    }
+
+    /// #663: a budgeted stop returns within the budget even with a start
+    /// wedged, and the late start still tears itself down.
+    #[test]
+    fn stop_all_within_is_bounded_by_its_budget() {
+        let fake = Arc::new(Fake::default());
+        lock(&fake.wedged).insert("slow".to_owned());
+        let manager = manager(&fake, 10);
+        let lease = manager.acquire("slow", Rails::VIDEO, tag("x"), None);
+        wait("opening", || {
+            manager.status("slow").starting == Some(StartingPhase::Opening)
+        });
+        let started = Instant::now();
+        manager.stop_all_within(Some(Duration::from_millis(200)));
+        assert!(started.elapsed() < Duration::from_millis(1500), "bounded");
+        lock(&fake.wedged).clear();
+        wait("the late start is stopped", || {
+            lock(&fake.running).get("slow") == Some(&Rails::NONE)
+        });
         drop(lease);
     }
 
