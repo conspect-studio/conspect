@@ -19,6 +19,12 @@ const MAX_STAGED_WINDOWS: usize = 16;
 const MAX_STAGED_PACKETS: usize = 512;
 const MAX_STAGED_BYTES: usize = 16 * 1024 * 1024;
 const STAGE_DEADLINE: Duration = Duration::from_secs(2);
+/// Consecutive staging sheds one stage may block (never proving the window
+/// the cursor waits on) before it is detached (#663 follow-up).
+const STAGE_SHED_LIMIT: u32 = 5;
+/// A shed resumes at most this many windows past the tick-counter live edge,
+/// so one stage with a bad far-future clock cannot black out its siblings.
+const RESUME_SLACK: i128 = 16;
 /// Live (non-retired) dynamic video keys at once.
 const MAX_DYNAMIC_KEYS: usize = 8;
 /// Hard cap on dynamic slots. A retired slot no binding references any more
@@ -140,6 +146,33 @@ pub(crate) struct DispatchCounters {
     pub dynamic_failed: u64,
     /// Base-stage staging overflows shed and resynced (#663), never fatal.
     pub staging_sheds: u64,
+    /// Windows discarded whole because a stage had no packets for them in a
+    /// post-shed gap (kept apart from `dropped_pending`, the FIFO overflow).
+    pub dropped_gap_windows: u64,
+    /// Packets dropped on arrival because they belong to a shed span.
+    pub dropped_shed_packets: u64,
+    /// Packets of a detached stage dropped on arrival.
+    pub dropped_detached_packets: u64,
+    /// Base stages detached after never proving a watermark (their stream is
+    /// lost, siblings continue).
+    pub detached_stages: u64,
+    /// Overflows no stalled stage explains: a suspected logic fault.
+    pub unexplained_sheds: u64,
+}
+
+/// Which base stage a [`StageEvent`] concerns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageKind {
+    Audio,
+}
+
+/// Stage health event for the supervisor (restart that encoder).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageEvent {
+    /// The stage never proved a watermark through repeated sheds or the stage
+    /// deadline: it was detached (treated as finished/absent). Its stream is
+    /// lost to every output reading it; every other stage keeps flowing.
+    Detached { kind: StageKind, index: usize },
 }
 
 impl DispatchError {
@@ -252,6 +285,12 @@ struct StreamStage {
     staged_bytes: usize,
     last_dts: Option<i128>,
     first_unproved: Option<Instant>,
+    /// Detached after no-progress: finished and absent (#663 follow-up).
+    detached: bool,
+    /// Consecutive sheds this stage was a window blocker for.
+    blocked_sheds: u32,
+    /// When it first blocked (reset when a window closes).
+    blocked_since: Option<Instant>,
     /// Its staged windows were dropped (`clear`: a retired or failed key,
     /// review V1): its watermark no longer proves a window it holds.
     emptied: bool,
@@ -272,6 +311,9 @@ impl StreamStage {
             staged_bytes: 0,
             last_dts: None,
             first_unproved: None,
+            detached: false,
+            blocked_sheds: 0,
+            blocked_since: None,
             emptied: false,
             floor: i128::MIN,
             max_index: i128::MIN,
@@ -356,6 +398,9 @@ impl StreamStage {
         Ok(true)
     }
     fn advance(&mut self, watermark: Option<DtsWatermark>) -> Result<(), DispatchError> {
+        if self.detached {
+            return Ok(());
+        }
         if let Some(bound) = watermark.map(|w| w.complete_before_ns) {
             if self.watermark.is_some_and(|prior| bound < prior) {
                 return Err(DispatchError::WatermarkReversed);
@@ -395,6 +440,9 @@ impl StreamStage {
         dropped
     }
     fn stale(&self, now: Instant) -> bool {
+        if self.detached {
+            return false;
+        }
         self.windows.front().is_some_and(|w| {
             now.checked_duration_since(w.first_seen)
                 .is_none_or(|age| age > STAGE_DEADLINE)
@@ -512,6 +560,11 @@ fn drop_orphan_audio_move(b: &mut BindingState, outcomes: &mut VecDeque<MoveOutc
     );
 }
 
+/// Base stages one event touches (their data is at stake in a shed).
+struct EventStages {
+    video: Vec<usize>,
+    audio: Vec<usize>,
+}
 struct BindingState {
     output_index: usize,
     video_key: Option<usize>,
@@ -667,6 +720,11 @@ pub(crate) struct RenditionDispatcher {
     gap_below: i128,
     /// Rate limit for the shed log line (#663).
     last_shed_log: Option<Instant>,
+    /// Rate limit for the stage-detached log line.
+    last_detach_log: Option<Instant>,
+    /// Highest program tick any base event reported (the live edge).
+    live_tick: Option<i128>,
+    stage_events: VecDeque<StageEvent>,
 }
 impl RenditionDispatcher {
     fn tick_boundary(index: i128, cadence: Rational) -> Option<i128> {
@@ -759,6 +817,9 @@ impl RenditionDispatcher {
             finished: false,
             gap_below: i128::MIN,
             last_shed_log: None,
+            last_detach_log: None,
+            live_tick: None,
+            stage_events: VecDeque::new(),
         })
     }
     /// Receive one worker emission, then atomically commit every ready window.
@@ -772,6 +833,18 @@ impl RenditionDispatcher {
             return Err(DispatchError::InvalidEvent);
         }
         let event_max = self.event_max_index(&event);
+        let event_stages = self.event_stages(&event);
+        let tick = match &event {
+            DispatchEvent::Video {
+                key_index, tick, ..
+            } if *key_index < self.base_video => Some(*tick),
+            DispatchEvent::Audio { tick, .. } => Some(*tick),
+            _ => None,
+        };
+        if let Some(t) = tick {
+            let t = i128::from(t);
+            self.live_tick = Some(self.live_tick.map_or(t, |l| l.max(t)));
+        }
         let dynamic_event = matches!(
             &event,
             DispatchEvent::Video { key_index, .. } | DispatchEvent::FinishVideo { key_index, .. }
@@ -789,7 +862,7 @@ impl RenditionDispatcher {
             self.check_global_budget(&event)
         } {
             if error == DispatchError::StagingOverflow {
-                self.shed_and_resync(event_max, now, delivery);
+                self.shed_and_resync(event_max, &event_stages, now, delivery);
             } else {
                 self.fail();
                 delivery.abort();
@@ -821,7 +894,7 @@ impl RenditionDispatcher {
                 // #663 / invariant #10: a full staging buffer is a stall, not
                 // an invariant break. Shed it, make every output re-gate on a
                 // fresh RAP, resync the window cursor and carry on.
-                self.shed_and_resync(event_max, now, delivery);
+                self.shed_and_resync(event_max, &event_stages, now, delivery);
             } else {
                 self.fail();
                 delivery.abort();
@@ -832,6 +905,30 @@ impl RenditionDispatcher {
     }
     /// Highest window index among the packets of a base-stage event (used to
     /// resume past them after a shed). `None` for a dynamic or empty event.
+    fn event_stages(&self, event: &DispatchEvent) -> EventStages {
+        let mut stages = EventStages {
+            video: Vec::new(),
+            audio: Vec::new(),
+        };
+        match event {
+            DispatchEvent::Video { key_index, .. }
+            | DispatchEvent::FinishVideo { key_index, .. } => {
+                if *key_index < self.base_video {
+                    stages.video.push(*key_index);
+                }
+            }
+            DispatchEvent::Audio { packets, .. } | DispatchEvent::FinishAudio { packets } => {
+                for p in packets {
+                    match p.kind() {
+                        StreamKind::Audio => stages.audio.push(0),
+                        StreamKind::AudioTrack(n) => stages.audio.push(usize::from(n) + 1),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        stages
+    }
     fn event_max_index(&self, event: &DispatchEvent) -> Option<i128> {
         let (packets, video_key) = match event {
             DispatchEvent::Video {
@@ -919,7 +1016,9 @@ impl RenditionDispatcher {
                 now,
             )?
         {
-            // Dropped as part of a shed span (#663): never counted.
+            // Dropped as part of a shed span (#663).
+            self.counters.dropped_shed_packets =
+                self.counters.dropped_shed_packets.saturating_add(1);
             return Ok(());
         }
         self.global_staged_packets = count;
@@ -958,7 +1057,9 @@ impl RenditionDispatcher {
                 now,
             )?
         {
-            // Dropped as part of a shed span (#663): never counted.
+            // Dropped as part of a shed span (#663).
+            self.counters.dropped_shed_packets =
+                self.counters.dropped_shed_packets.saturating_add(1);
             return Ok(());
         }
         self.global_staged_packets = count;
@@ -991,6 +1092,10 @@ impl RenditionDispatcher {
                     .is_none_or(|tb| !tb.matches(timebase))
                 {
                     return Err(DispatchError::InvalidEvent);
+                }
+                if self.video.get(key_index).is_some_and(|s| s.detached) {
+                    self.drop_detached(packets.len());
+                    return Ok(());
                 }
                 if self.video.get(key_index).is_none_or(|s| s.finished) {
                     return Err(DispatchError::InvalidEvent);
@@ -1041,6 +1146,10 @@ impl RenditionDispatcher {
                         StreamKind::AudioTrack(n) => usize::from(n) + 1,
                         _ => return Err(DispatchError::InvalidEvent),
                     };
+                    if self.audio.get(index).is_some_and(|s| s.detached) {
+                        self.drop_detached(1);
+                        continue;
+                    }
                     if self.audio.get(index).is_none_or(|s| s.finished) {
                         return Err(DispatchError::InvalidEvent);
                     }
@@ -1049,7 +1158,7 @@ impl RenditionDispatcher {
                 // Shared audio event covers ALL tracks; absence of one track
                 // still requires its own proven watermark, not packet presence.
                 for (stage, watermark) in self.audio.iter_mut().zip(watermarks) {
-                    if watermark.is_none() {
+                    if watermark.is_none() && !stage.detached {
                         stage.first_unproved.get_or_insert(now);
                     }
                     stage.advance(watermark)?;
@@ -1058,6 +1167,10 @@ impl RenditionDispatcher {
             DispatchEvent::FinishVideo { key_index, packets } => {
                 if key_index >= self.base_video {
                     return self.apply_dynamic_video(key_index, None, packets, None, true, now);
+                }
+                if self.video.get(key_index).is_some_and(|s| s.detached) {
+                    self.drop_detached(packets.len());
+                    return Ok(());
                 }
                 if self.video.get(key_index).is_none_or(|s| s.finished) {
                     return Err(DispatchError::InvalidEvent);
@@ -1082,12 +1195,19 @@ impl RenditionDispatcher {
                         StreamKind::AudioTrack(n) => usize::from(n) + 1,
                         _ => return Err(DispatchError::InvalidEvent),
                     };
+                    if self.audio.get(index).is_some_and(|s| s.detached) {
+                        self.drop_detached(1);
+                        continue;
+                    }
                     if self.audio.get(index).is_none_or(|s| s.finished) {
                         return Err(DispatchError::InvalidEvent);
                     }
                     self.put_audio(index, p, now)?;
                 }
                 for stage in &mut self.audio {
+                    if stage.detached {
+                        continue;
+                    }
                     if stage.finished {
                         return Err(DispatchError::InvalidEvent);
                     }
@@ -1988,7 +2108,19 @@ impl RenditionDispatcher {
                 .collect();
             let audio: Vec<Vec<_>> = self.audio.iter_mut().map(|s| s.take(index)).collect();
             let gap = index < self.gap_below
-                && (video.iter().take(bv).any(Vec::is_empty) || audio.iter().any(Vec::is_empty));
+                && (video
+                    .iter()
+                    .zip(&self.video)
+                    .any(|(v, s)| v.is_empty() && !s.detached)
+                    || audio
+                        .iter()
+                        .zip(&self.audio)
+                        .any(|(a, s)| a.is_empty() && !s.detached));
+            // A window closed: every stage proved it, so none is blocking.
+            for stage in self.video.iter_mut().take(bv).chain(&mut self.audio) {
+                stage.blocked_sheds = 0;
+                stage.blocked_since = None;
+            }
             let removed_packets = video.iter().chain(&audio).map(Vec::len).sum::<usize>();
             let removed_bytes = video
                 .iter()
@@ -2006,7 +2138,8 @@ impl RenditionDispatcher {
                     .map_err(|_| DispatchError::InvalidEvent)?,
             );
             if gap {
-                self.counters.dropped_pending = self.counters.dropped_pending.saturating_add(1);
+                self.counters.dropped_gap_windows =
+                    self.counters.dropped_gap_windows.saturating_add(1);
                 continue;
             }
             for binding in &mut self.bindings {
@@ -2105,10 +2238,35 @@ impl RenditionDispatcher {
     fn shed_and_resync<D: WindowDelivery>(
         &mut self,
         event_max: Option<i128>,
+        event_stages: &EventStages,
         now: Instant,
         delivery: &mut D,
     ) {
         let bv = self.base_video;
+        // Which stages blocked the cursor window (had not proven it), judged
+        // BEFORE anything is cleared or the cursor moves.
+        let end = self
+            .next_window
+            .and_then(|n| n.checked_add(1))
+            .and_then(|i| Self::tick_boundary(i, self.cadence));
+        let blocking = |st: &StreamStage| !st.finished && end.is_some_and(|e| !st.complete(e));
+        let blocking_video: Vec<bool> = self.video.iter().take(bv).map(blocking).collect();
+        let blocking_audio: Vec<bool> = self.audio.iter().map(blocking).collect();
+        // Stages whose staged data this shed discards (the failing event's
+        // own stages included): only bindings reading them lost anything.
+        let lost_video: Vec<bool> = self
+            .video
+            .iter()
+            .take(bv)
+            .enumerate()
+            .map(|(i, s)| !s.windows.is_empty() || event_stages.video.contains(&i))
+            .collect();
+        let lost_audio: Vec<bool> = self
+            .audio
+            .iter()
+            .enumerate()
+            .map(|(i, s)| !s.windows.is_empty() || event_stages.audio.contains(&i))
+            .collect();
         let mut resume = event_max.unwrap_or(i128::MIN);
         for stage in self.video.iter_mut().take(bv).chain(&mut self.audio) {
             stage.windows.clear();
@@ -2119,10 +2277,14 @@ impl RenditionDispatcher {
         }
         if let Some(next) = self.next_window {
             // Resume after every window any stage has seen (or lost in the
-            // failing event): no partial window is ever produced, a stalled
-            // stage's backlog below the floor is dropped on arrival, and the
-            // cursor jumps in O(1) however long the stall was.
-            let resume = resume.saturating_add(1).max(next);
+            // failing event) but never beyond the tick-counter live edge plus
+            // a small slack: one stage with a bad far-future clock must not
+            // black out its siblings.
+            let mut resume = resume.saturating_add(1);
+            if let Some(live) = self.live_tick {
+                resume = resume.min(live.saturating_add(RESUME_SLACK));
+            }
+            let resume = resume.max(next);
             for stage in self.video.iter_mut().take(bv).chain(&mut self.audio) {
                 stage.floor = resume;
             }
@@ -2133,9 +2295,43 @@ impl RenditionDispatcher {
         self.global_staged_packets = 0;
         self.global_staged_bytes = 0;
         for binding in &self.bindings {
-            delivery.report_loss(binding.output_index, OfferError::ProducerLoss);
+            let reads_lost = binding
+                .video_key
+                .into_iter()
+                .chain(binding.mv.map(|m| m.key))
+                .chain(binding.fallback)
+                .any(|k| lost_video.get(k).copied().unwrap_or(false))
+                || binding
+                    .audio_tracks
+                    .iter()
+                    .any(|&a| lost_audio.get(a).copied().unwrap_or(false));
+            if reads_lost {
+                delivery.report_loss(binding.output_index, OfferError::ProducerLoss);
+            }
         }
         self.counters.staging_sheds = self.counters.staging_sheds.saturating_add(1);
+        // No-progress escalation: a stage that blocks shed after shed (or for
+        // the stage deadline) without proving a watermark is wedged.
+        for (i, st) in self.video.iter_mut().take(bv).enumerate() {
+            if blocking_video.get(i).copied().unwrap_or(false) {
+                st.blocked_sheds = st.blocked_sheds.saturating_add(1);
+                st.blocked_since.get_or_insert(now);
+            }
+        }
+        for (i, st) in self.audio.iter_mut().enumerate() {
+            if blocking_audio.get(i).copied().unwrap_or(false) {
+                st.blocked_sheds = st.blocked_sheds.saturating_add(1);
+                st.blocked_since.get_or_insert(now);
+            }
+        }
+        self.escalate_stalled(now);
+        if !blocking_video.iter().chain(&blocking_audio).any(|&b| b) {
+            self.counters.unexplained_sheds = self.counters.unexplained_sheds.saturating_add(1);
+            tracing::error!(
+                "encoded-output staging overflowed with no stalled stage: suspected \
+                 dispatcher logic fault (shed contained)"
+            );
+        }
         let quiet = self
             .last_shed_log
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1));
@@ -2143,10 +2339,71 @@ impl RenditionDispatcher {
             self.last_shed_log = Some(now);
             tracing::warn!(
                 sheds = self.counters.staging_sheds,
+                detached = self.counters.detached_stages,
                 "encoded-output staging overflowed (a stalled encoder/consumer); shed \
-                 staged windows, outputs re-gate on the next RAP, engine continues"
+                 staged windows, affected outputs re-gate on the next RAP, engine continues"
             );
         }
+    }
+    /// Detach audio stages that blocked [`STAGE_SHED_LIMIT`] sheds or
+    /// [`STAGE_DEADLINE`] without proving a watermark; a video stage that
+    /// does so is still only shed (the base video watchdog is unchanged). Also callable without any event (watchdog).
+    fn escalate_stalled(&mut self, now: Instant) {
+        let mut detach = Vec::new();
+        for (i, st) in self.audio.iter().enumerate() {
+            if !st.finished && st.blocked_since.is_some() && Self::no_progress(st, now) {
+                detach.push(i);
+            }
+        }
+        for i in detach {
+            let Some(st) = self.audio.get_mut(i) else {
+                continue;
+            };
+            self.global_staged_packets =
+                self.global_staged_packets.saturating_sub(st.staged_packets);
+            self.global_staged_bytes = self.global_staged_bytes.saturating_sub(st.staged_bytes);
+            st.clear();
+            st.detached = true;
+            st.finished = true;
+            st.first_unproved = None;
+            self.counters.detached_stages = self.counters.detached_stages.saturating_add(1);
+            self.stage_events.push_back(StageEvent::Detached {
+                kind: StageKind::Audio,
+                index: i,
+            });
+            if self.stage_events.len() > MAX_MOVE_OUTCOMES {
+                self.stage_events.pop_front();
+            }
+            let quiet = self
+                .last_detach_log
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1));
+            if !quiet {
+                self.last_detach_log = Some(now);
+                tracing::warn!(
+                    stage = i,
+                    "audio stage never proved a watermark (wedged encoder): detached; its \
+                     stream is lost to the outputs reading it, video and other audio continue \
+                     (supervisor should restart that encoder)"
+                );
+            }
+        }
+    }
+    fn no_progress(st: &StreamStage, now: Instant) -> bool {
+        st.blocked_sheds >= STAGE_SHED_LIMIT
+            || st
+                .blocked_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= STAGE_DEADLINE)
+    }
+    fn drop_detached(&mut self, n: usize) {
+        self.counters.dropped_detached_packets = self
+            .counters
+            .dropped_detached_packets
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+    }
+    /// Drain stage health events (a detached stage the supervisor should
+    /// restart); at most 64 are retained, oldest dropped.
+    pub(crate) fn take_stage_events(&mut self) -> Vec<StageEvent> {
+        self.stage_events.drain(..).collect()
     }
     fn fail(&mut self) {
         self.failed = true;
@@ -2163,6 +2420,7 @@ impl RenditionDispatcher {
         now: Instant,
         delivery: &mut D,
     ) -> Result<(), DispatchError> {
+        self.escalate_stalled(now);
         if self.base_stale(now) {
             self.fail();
             delivery.abort();
@@ -3099,6 +3357,170 @@ mod tests {
         assert!(!sink.aborted);
     }
 
+    /// #663 follow-up: an audio stage that is PERMANENTLY dead (never sends an
+    /// event, so it never proves a watermark) must be detached within the
+    /// stage deadline instead of shedding forever. Healthy outputs are re-gated
+    /// a bounded number of times and video keeps flowing.
+    #[test]
+    fn permanently_dead_audio_stage_is_detached_and_video_keeps_flowing() {
+        let t0 = Instant::now();
+        let mut d =
+            RenditionDispatcher::new(cfg(vec![binding(0, 0, 1), binding(1, 0, 0)], 1, 1)).unwrap();
+        let mut sink = FakeDelivery::new(2);
+        let mut detached_at = None;
+        let total = 200_i64;
+        for tick in 0..total {
+            // Wall time: 25 fps (40 ms/tick), independent of the DTS scale.
+            let now = t0 + Duration::from_millis(u64::try_from(tick).unwrap() * 40);
+            let r = d.dispatch(
+                ve(
+                    0,
+                    u64::try_from(tick).unwrap(),
+                    vec![video(tick, 4, tick % 5 == 0)],
+                    Some(mark(TICK * i128::from(tick + 1))),
+                ),
+                now,
+                &mut sink,
+            );
+            if let Err(e) = r {
+                assert!(e.is_contained(), "tick {tick}: {e:?}");
+            }
+            d.watchdog(now, &mut sink)
+                .expect("watchdog must not fail the run");
+            assert!(!sink.aborted && !d.failed, "tick {tick}");
+            if detached_at.is_none() && d.counters().detached_stages > 0 {
+                detached_at = Some(tick);
+            }
+            // Drain what the outputs would consume so queues never saturate.
+            for q in &mut sink.queues {
+                while let Ok(Some(w)) = q.pop_at(now) {
+                    drop(w);
+                }
+            }
+        }
+        let at = detached_at.expect("the dead audio stage must be detached");
+        // First shed at tick ~16; deadline 2 s = 50 ticks at 40 ms; slack.
+        assert!(at <= 16 + 50 + 20, "detached too late: tick {at}");
+        assert_eq!(
+            d.take_stage_events(),
+            vec![StageEvent::Detached {
+                kind: StageKind::Audio,
+                index: 0
+            }]
+        );
+        let c = d.counters();
+        assert!(
+            c.staging_sheds <= u64::from(STAGE_SHED_LIMIT),
+            "storm: {c:?}"
+        );
+        assert_eq!(c.detached_stages, 1);
+        // Bounded re-gating of the healthy outputs (no storm).
+        assert!(
+            sink.losses
+                .iter()
+                .all(|&n| n <= usize::try_from(STAGE_SHED_LIMIT).unwrap()),
+            "{:?}",
+            sink.losses
+        );
+        // Video flows to BOTH outputs after the detach (video-only windows).
+        let late: Vec<usize> = (0..2)
+            .map(|o| sink.windows.iter().filter(|w| w.0 == o).count())
+            .collect();
+        assert!(late.iter().all(|&n| n >= 100), "video must flow: {late:?}");
+        assert!(
+            d.next_window.is_some_and(|n| n >= i128::from(total) - 2),
+            "program ticks must continue"
+        );
+    }
+
+    /// A stage whose packets carry a bad far-future clock must not push the
+    /// window cursor beyond the tick-counter live edge (plus slack): the
+    /// healthy sibling is not blacked out.
+    #[test]
+    fn far_future_clock_stage_cannot_black_out_siblings() {
+        let now = Instant::now();
+        let mut d =
+            RenditionDispatcher::new(cfg(vec![binding(0, 0, 0), binding(1, 1, 0)], 2, 0)).unwrap();
+        let mut sink = FakeDelivery::new(2);
+        let feed = |d: &mut RenditionDispatcher, sink: &mut FakeDelivery, tick: i64| {
+            for k in 0..2 {
+                let _ = d.dispatch(
+                    ve(
+                        k,
+                        u64::try_from(tick).unwrap(),
+                        vec![video(tick, 4, tick % 5 == 0)],
+                        Some(mark(TICK * i128::from(tick + 1))),
+                    ),
+                    now,
+                    sink,
+                );
+            }
+        };
+        for tick in 0..4 {
+            feed(&mut d, &mut sink, tick);
+        }
+        let bad: Vec<EncodedPacket> = (0..600).map(|_| video(100_000, 4, false)).collect();
+        let r = d.dispatch(ve(1, 4, bad, None), now, &mut sink);
+        assert_eq!(r, Err(DispatchError::StagingOverflow));
+        assert!(
+            d.next_window.is_some_and(|n| n <= 4 + RESUME_SLACK),
+            "cursor must be clamped near the live edge: {:?}",
+            d.next_window
+        );
+        let before = sink.windows.iter().filter(|w| w.0 == 0).count();
+        for tick in 5..60 {
+            feed(&mut d, &mut sink, tick);
+            for q in &mut sink.queues {
+                while let Ok(Some(w)) = q.pop_at(now) {
+                    drop(w);
+                }
+            }
+        }
+        for o in 0..2 {
+            let n = sink.windows.iter().filter(|w| w.0 == o).count();
+            assert!(
+                n >= before + 20,
+                "output {o} blacked out: {n} (before {before})"
+            );
+        }
+        assert!(!sink.aborted && !d.failed);
+    }
+
+    /// A shed re-gates only bindings that actually lost staged data; a sibling
+    /// whose stages held nothing keeps its already-admitted queue.
+    #[test]
+    fn shed_preserves_data_of_bindings_that_lost_nothing() {
+        let now = Instant::now();
+        let mut d =
+            RenditionDispatcher::new(cfg(vec![binding(0, 0, 0), binding(1, 1, 0)], 2, 0)).unwrap();
+        let mut sink = FakeDelivery::new(2);
+        for tick in 0..6_i64 {
+            for k in 0..2 {
+                d.dispatch(
+                    ve(
+                        k,
+                        u64::try_from(tick).unwrap(),
+                        vec![video(tick, 4, tick % 5 == 0)],
+                        Some(mark(TICK * i128::from(tick + 1))),
+                    ),
+                    now,
+                    &mut sink,
+                )
+                .unwrap();
+            }
+        }
+        assert!(sink.windows.iter().filter(|w| w.0 == 1).count() >= 5);
+        let bad: Vec<EncodedPacket> = (0..600).map(|_| video(6, 4, false)).collect();
+        assert_eq!(
+            d.dispatch(ve(0, 6, bad, None), now, &mut sink),
+            Err(DispatchError::StagingOverflow)
+        );
+        assert_eq!(sink.losses, vec![1, 0], "only the binding that lost data");
+        assert!(
+            matches!(sink.queues[1].pop_at(now), Ok(Some(_))),
+            "the sibling's admitted queue must be preserved"
+        );
+    }
     fn packet(kind: StreamKind, dts: i64, len: usize, rap: bool) -> EncodedPacket {
         let mut raw = if rap {
             Packet::copy(&[0, 0, 0, 1, 0x65, 0x88])
@@ -3131,6 +3553,8 @@ mod tests {
         queues: Vec<BoundedBatchQueue>,
         windows: Vec<(usize, usize)>,
         aborted: bool,
+        /// `report_loss` calls (RAP re-gates) per output.
+        losses: Vec<usize>,
     }
     impl FakeDelivery {
         fn new(count: usize) -> Self {
@@ -3145,6 +3569,7 @@ mod tests {
                     .collect(),
                 windows: Vec::new(),
                 aborted: false,
+                losses: vec![0; count],
             }
         }
         /// Queues with no recovery gate: the production MPEG-2 (default
@@ -3154,6 +3579,7 @@ mod tests {
                 queues: (0..count).map(|_| BoundedBatchQueue::new()).collect(),
                 windows: Vec::new(),
                 aborted: false,
+                losses: vec![0; count],
             }
         }
     }
@@ -3175,6 +3601,7 @@ mod tests {
             output_index: usize,
             reason: multiview_output::batch::OfferError,
         ) {
+            self.losses[output_index] += 1;
             self.queues[output_index].report_loss(reason);
         }
         fn mark_discontinuity(
