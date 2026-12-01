@@ -45,16 +45,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use multiview_config::{DevicePin, MultiviewConfig, PinVendor};
+use multiview_config::{DevicePin, GpuBudgetPolicy, MultiviewConfig, PinVendor};
 use multiview_control::EngineStateSnapshot;
 use multiview_engine::{
     EnginePublisher, LoadSnapshot, OutputCrosspoint, PlacementController,
     PlacementControllerConfig, PlacementProposal, ShedReason as EngineShedReason, StopSignal,
 };
 use multiview_events::{Event, ShedLoad, ShedReason as WireShedReason, ShedScope};
+use multiview_hal::admission;
 use multiview_hal::load::{DeviceId, Vendor};
-use multiview_hal::select::{GpuCandidate, Pins, PipelineDemand, PlacementPolicy, StageCaps};
-use multiview_hal::{Capability, LoadSource, Resolution, Stage};
+use multiview_hal::select::{
+    GpuCandidate, Pins, PipelineDemand, PlacementPolicy, SelectOutcome, StageCaps,
+};
+use multiview_hal::{Capability, DeviceLoad, LoadSource, Resolution, Stage};
 use multiview_telemetry::metrics::MetricsRegistry;
 use multiview_telemetry::PlacementCounters;
 
@@ -266,17 +269,223 @@ pub fn build_controller(
     // least-contended viable device; otherwise the first visible candidate (the
     // controller never starts "nowhere").
     let loads = inputs.load_source.poll();
+    let legacy_outcome =
+        multiview_hal::select_device(&candidates, &demand, &loads, &pins, cfg.select_policy);
+
+    // Stage 2 (design doc "Delivery and safe rollback" step 2): SHADOW mode.
+    // When `gpu_budget_policy = shadow`, ALSO run the new per-engine admission
+    // evaluator over the SAME candidates/snapshots and log what it would have
+    // decided — including agreement with the legacy outcome above. This never
+    // changes `current`, never opens/closes/reserves anything, and under the
+    // default `legacy` policy it does not run at all (zero behaviour change).
+    if let Some(placement) = &config.placement {
+        if let Some(observation) = build_shadow_observation(
+            placement.gpu_budget_policy,
+            Stage::Decode,
+            &candidates,
+            &loads,
+            &legacy_outcome,
+            cfg.select_policy.headroom_ceiling,
+            cfg.select_policy.nvenc_system_ceiling,
+        ) {
+            log_shadow_observation(&observation);
+        }
+    }
+
     let current = pin
-        .or_else(|| {
-            multiview_hal::select_device(&candidates, &demand, &loads, &pins, cfg.select_policy)
-                .ok()
-                .map(|s| s.device)
-        })
+        .or_else(|| legacy_outcome.ok().map(|s| s.device))
         .or_else(|| candidates.first().map(|c| c.device_id.clone()))?;
 
     Some(PlacementController::new(
         cfg, demand, candidates, pins, current,
     ))
+}
+
+/// One device's shadow-vs-legacy comparison for one decision point (design doc
+/// "Evidence per decision": a per-term record on every rejection/degradation,
+/// here produced for every candidate so the shadow comparison is complete).
+#[derive(Debug, Clone)]
+struct ShadowDeviceRecord {
+    /// The candidate device this record evaluates.
+    device: DeviceId,
+    /// The new per-engine evaluator's full evidence record for this device.
+    admission: admission::AdmissionRecord,
+    /// Whether the legacy selector would have picked THIS device (i.e. the
+    /// legacy outcome was `Ok` and named this device).
+    legacy_would_admit: bool,
+}
+
+/// The complete shadow observation for one decision point: the stage checked,
+/// every candidate's shadow-vs-legacy record, and whether shadow's own overall
+/// pick agrees with the legacy pick.
+#[derive(Debug, Clone)]
+struct ShadowObservation {
+    stage: Stage,
+    records: Vec<ShadowDeviceRecord>,
+    /// The device the legacy selector actually chose, if it admitted one.
+    legacy_pick: Option<DeviceId>,
+    /// The device shadow would have chosen: the first candidate (in supplied
+    /// order) whose shadow evaluation admits — a bounded, allocation-free scan
+    /// mirroring the legacy pin/first-fit shape closely enough for a shadow
+    /// comparison (the full DRF scoring stays the legacy selector's job; stage
+    /// 2 compares admit/reject agreement, not re-implements scoring).
+    shadow_pick: Option<DeviceId>,
+    /// Whether `shadow_pick == legacy_pick` (both `None` counts as agreement).
+    agrees: bool,
+}
+
+/// Build one bounded [`EngineLoad`](admission::EngineLoad) from a live
+/// [`DeviceLoad`] snapshot — a pure, allocation-free field mapping (no loop
+/// over unbounded input; the design doc's "cheap and bounded" requirement for
+/// a shadow evaluation that runs on the decision path).
+#[must_use]
+fn engine_load_from(load: &DeviceLoad, nvenc_system_ceiling: Option<u32>) -> admission::EngineLoad {
+    let nvenc_sessions = match (load.nvenc_session_count, nvenc_system_ceiling) {
+        (Some(count), Some(ceiling)) if ceiling > 0 => {
+            let count_f = u16::try_from(count.min(ceiling)).map_or(1.0_f32, f32::from);
+            let ceiling_f = u16::try_from(ceiling).map_or(1.0_f32, f32::from);
+            Some((count_f / ceiling_f).clamp(0.0, 1.0))
+        }
+        _ => None,
+    };
+    admission::EngineLoad {
+        vram: load.vram_used_frac(),
+        enc_util: load.enc_util_frac,
+        dec_util: load.dec_util_frac,
+        nvenc_sessions,
+        compute: load.effective_compute_frac(),
+    }
+}
+
+/// Build the shadow observation for one decision point, or `None` when the
+/// policy is `legacy` (or `enforce`, which stage 2 never reaches live — the
+/// config validator already rejects it). Under `legacy` this function does
+/// not touch `candidates`/`loads` beyond the match itself: **zero shadow code
+/// path runs**, matching the design doc's "emit nothing new" requirement for
+/// the default.
+///
+/// This never panics (every field access is a bounded `Option` read) and
+/// never blocks (no I/O, no lock): it is a pure function over the same inputs
+/// the legacy selector already has in hand, bounded by `candidates.len()` (the
+/// existing, already-bounded candidate set — no new unbounded allocation
+/// loop).
+#[must_use]
+fn build_shadow_observation(
+    policy: GpuBudgetPolicy,
+    stage: Stage,
+    candidates: &[GpuCandidate],
+    loads: &[DeviceLoad],
+    legacy_outcome: &SelectOutcome,
+    headroom_ceiling: f32,
+    nvenc_system_ceiling: Option<u32>,
+) -> Option<ShadowObservation> {
+    if policy != GpuBudgetPolicy::Shadow {
+        // `legacy` (the default) and `enforce` (never reaches this live path
+        // in stage 2) both skip the shadow evaluation entirely.
+        return None;
+    }
+
+    let legacy_pick = legacy_outcome.as_ref().ok().map(|s| s.device.clone());
+
+    let mut records = Vec::with_capacity(candidates.len());
+    let mut shadow_pick: Option<DeviceId> = None;
+    for candidate in candidates {
+        let load = loads
+            .iter()
+            .find(|l| l.device_id == candidate.device_id)
+            .cloned()
+            .unwrap_or_else(|| DeviceLoad::unknown(candidate.device_id.clone()));
+        let engine_load = engine_load_from(&load, nvenc_system_ceiling);
+        let admission_record = admission::evaluate_admission(stage, engine_load, headroom_ceiling);
+        if shadow_pick.is_none() && admission_record.decision == admission::AdmissionDecision::Admit
+        {
+            shadow_pick = Some(candidate.device_id.clone());
+        }
+        let legacy_would_admit = legacy_pick
+            .as_ref()
+            .is_some_and(|picked| picked == &candidate.device_id);
+        records.push(ShadowDeviceRecord {
+            device: candidate.device_id.clone(),
+            admission: admission_record,
+            legacy_would_admit,
+        });
+    }
+
+    let agrees = shadow_pick == legacy_pick;
+
+    Some(ShadowObservation {
+        stage,
+        records,
+        legacy_pick,
+        shadow_pick,
+        agrees,
+    })
+}
+
+/// Emit one structured log record per shadow observation (design doc
+/// "Evidence per decision"): the stage, every candidate device's UUID, each
+/// term's value or explicit `None`+reason, required/ignored, pass/fail, and
+/// whether shadow agrees with the legacy decision. This is pure logging — it
+/// never opens, closes, reserves, or moves anything, and never panics (every
+/// field is already a plain value by the time it reaches here).
+fn log_shadow_observation(observation: &ShadowObservation) {
+    for record in &observation.records {
+        let terms_json = terms_to_log_fragment(&record.admission.terms);
+        tracing::info!(
+            stage = ?observation.stage,
+            device_uuid = record.device.stable_id(),
+            terms = %terms_json,
+            shadow_decision = ?record.admission.decision,
+            legacy_would_admit = record.legacy_would_admit,
+            shadow_agrees_with_legacy = observation.agrees,
+            "gpu_budget_policy=shadow: per-engine admission evaluation (stage 2, \
+             no enforcement — this NEVER changed placement, open, or routing)"
+        );
+    }
+    tracing::info!(
+        stage = ?observation.stage,
+        legacy_pick = observation.legacy_pick.as_ref().map(DeviceId::stable_id),
+        shadow_pick = observation.shadow_pick.as_ref().map(DeviceId::stable_id),
+        agrees = observation.agrees,
+        "gpu_budget_policy=shadow: overall decision comparison"
+    );
+}
+
+/// Render one candidate's per-term decisions as a compact, bounded log
+/// fragment: `unit=value_or_None(reason) req/ign pass/fail; ...`. Bounded by
+/// the fixed, small number of admission terms (never unbounded input).
+#[must_use]
+fn terms_to_log_fragment(terms: &[admission::TermDecision]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    for term in terms {
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        let value = term.value.map_or_else(
+            || {
+                let reason = match term.unknown_reason {
+                    Some(admission::UnknownReason::TelemetryUnknown) => "telemetry_unknown",
+                    None => "unspecified",
+                };
+                format!("None({reason})")
+            },
+            |v| format!("{v:.3}"),
+        );
+        let requirement = match term.requirement {
+            admission::Requirement::Required => "required",
+            admission::Requirement::Ignored => "ignored",
+        };
+        let status = match term.status {
+            admission::TermStatus::Pass => "pass",
+            admission::TermStatus::Fail => "fail",
+        };
+        // `write!` into a `String` is infallible; the result is intentionally
+        // discarded (clippy::format_push_string).
+        let _ = write!(out, "{:?}={value} {requirement} {status}", term.unit);
+    }
+    out
 }
 
 /// The first `gpu_pin` declared on any source in the config (the pipeline-level
@@ -406,7 +615,15 @@ mod tests {
     }
 
     fn config_with_placement() -> MultiviewConfig {
-        let toml = r##"
+        config_with_policy("legacy")
+    }
+
+    /// The same minimal multi-source config, with an explicit
+    /// `gpu_budget_policy` (`"legacy"` or `"shadow"` — `"enforce"` is rejected
+    /// at validation and covered in `multiview-config`).
+    fn config_with_policy(policy: &str) -> MultiviewConfig {
+        let toml = format!(
+            r##"
 schema_version = 1
 
 [canvas]
@@ -429,8 +646,10 @@ kind = "test"
 
 [placement]
 reserve_headroom = 0.15
-"##;
-        MultiviewConfig::load_from_toml(toml).expect("minimal config parses")
+gpu_budget_policy = "{policy}"
+"##
+        );
+        MultiviewConfig::load_from_toml(&toml).expect("minimal config parses")
     }
 
     #[test]
@@ -495,5 +714,192 @@ reserve_headroom = 0.15
             wire_shed_reason(EngineShedReason::AntiStorm),
             WireShedReason::AntiStorm
         );
+    }
+
+    /// Stage 2 (design doc "Delivery and safe rollback" step 2): the
+    /// per-engine shadow evaluation must NEVER change the device the legacy
+    /// selector would pick. Same candidate set, same loads, same config
+    /// shape: `gpu_budget_policy = "shadow"` and `"legacy"` must yield the
+    /// IDENTICAL [`multiview_hal::select::Selection`] (here observed through
+    /// the controller's `current_device`, which is derived from exactly that
+    /// legacy outcome).
+    #[test]
+    fn shadow_policy_never_changes_the_selected_device() {
+        let inputs_for = || PlacementInputs {
+            load_source: Box::new(FakeTwoGpu),
+            canvas: Resolution::HD1080,
+            cadence: multiview_core::time::Rational::new(30, 1),
+            tile_count: 4,
+            opens_encode_session: true,
+        };
+
+        let legacy_controller = build_controller(&config_with_policy("legacy"), &inputs_for())
+            .expect("two GPUs => a controller under legacy");
+        let shadow_controller = build_controller(&config_with_policy("shadow"), &inputs_for())
+            .expect("two GPUs => a controller under shadow");
+
+        assert_eq!(
+            legacy_controller.current_device(),
+            shadow_controller.current_device(),
+            "the shadow evaluation must never change the selected device"
+        );
+        assert_eq!(shadow_controller.current_device().stable_id(), "GPU-idle");
+    }
+
+    /// Stage 2: under the default `legacy` policy the shadow evaluator must
+    /// not run at all — `build_shadow_observation` (the sole producer of the
+    /// structured shadow log record) returns `None`, so the shadow log is
+    /// empty: nothing new is emitted and no shadow code path executes.
+    #[test]
+    fn legacy_policy_emits_no_shadow_record() {
+        let candidate = GpuCandidate {
+            device_id: DeviceId::new(Vendor::Nvidia, "GPU-only", 0),
+            stage_caps: StageCaps::new(
+                Capability::new(
+                    multiview_core::traits::BackendKind::Cuda,
+                    Stage::Decode,
+                    Resolution::HD1080,
+                    vec![multiview_core::pixel::PixelFormat::Nv12],
+                ),
+                Capability::new(
+                    multiview_core::traits::BackendKind::Cuda,
+                    Stage::Composite,
+                    Resolution::HD1080,
+                    vec![multiview_core::pixel::PixelFormat::Nv12],
+                ),
+                Capability::new(
+                    multiview_core::traits::BackendKind::Cuda,
+                    Stage::Encode,
+                    Resolution::HD1080,
+                    vec![multiview_core::pixel::PixelFormat::Nv12],
+                ),
+            ),
+            budget: multiview_hal::CostBudget::new(1000.0, 1000.0, 1000.0),
+        };
+        let mut load = DeviceLoad::unknown(candidate.device_id.clone());
+        load.dec_util_frac = Some(0.1);
+        load.enc_util_frac = Some(0.99);
+        load.nvenc_session_count = Some(0);
+
+        let legacy_outcome: SelectOutcome = Err(multiview_hal::select::RejectReason::NoCandidates);
+        let observation = build_shadow_observation(
+            GpuBudgetPolicy::Legacy,
+            Stage::Decode,
+            &[candidate],
+            &[load],
+            &legacy_outcome,
+            0.85,
+            Some(10),
+        );
+        assert!(
+            observation.is_none(),
+            "legacy policy must emit no shadow record at all"
+        );
+    }
+
+    /// Stage 2 acceptance case (design doc incident: "An encode-only spike
+    /// changes NOTHING for a pure decode"): a decode-relevant candidate with
+    /// its encode engine saturated and its decode engine free. The LEGACY
+    /// selector (pre-fix: it scores the dominant resource over every KNOWN
+    /// term, including engines the actual demand does not use) rejects this
+    /// candidate — `AllOverHeadroomCeiling` — on the saturated `enc_util`
+    /// alone. The new stage-aware shadow evaluator for `Stage::Decode`
+    /// correctly IGNORES `enc_util` and admits. The shadow record must mark
+    /// this as a disagreement.
+    #[test]
+    fn shadow_records_disagreement_for_encode_only_load() {
+        use multiview_core::pixel::PixelFormat;
+        use multiview_core::time::Rational;
+        use multiview_core::traits::BackendKind;
+
+        let device = DeviceId::new(Vendor::Nvidia, "GPU-encode-hot", 0);
+        let cap = |stage: Stage| {
+            Capability::new(
+                BackendKind::Cuda,
+                stage,
+                Resolution::HD1080,
+                vec![PixelFormat::Nv12],
+            )
+        };
+        let candidate = GpuCandidate {
+            device_id: device.clone(),
+            stage_caps: StageCaps::new(
+                cap(Stage::Decode),
+                cap(Stage::Composite),
+                cap(Stage::Encode),
+            ),
+            budget: multiview_hal::CostBudget::new(1000.0, 1000.0, 1000.0),
+        };
+        let mut load = DeviceLoad::unknown(device.clone());
+        load.vram_used_bytes = Some(100);
+        load.vram_total_bytes = Some(1_000_000); // ~0% VRAM, comfortably free.
+        load.dec_util_frac = Some(0.1); // decode free.
+        load.enc_util_frac = Some(0.99); // encode saturated.
+        load.nvenc_session_count = Some(0);
+
+        let headroom = 0.85_f32;
+        let demand = PipelineDemand::new(
+            Rational::new(30, 1),
+            vec![
+                multiview_hal::TileLoad::new(Stage::Decode, Resolution::HD1080),
+                multiview_hal::TileLoad::new(Stage::Composite, Resolution::HD1080),
+                multiview_hal::TileLoad::new(Stage::Encode, Resolution::HD1080),
+            ],
+            Resolution::HD1080,
+            PixelFormat::Nv12,
+            0,
+            false,
+        );
+        let policy = PlacementPolicy {
+            weights: multiview_hal::select::LoadWeights::new_default(),
+            headroom_ceiling: headroom,
+            nvenc_system_ceiling: Some(10),
+        };
+        let legacy_outcome = multiview_hal::select_device(
+            std::slice::from_ref(&candidate),
+            &demand,
+            &[load.clone()],
+            &Pins::none(),
+            policy,
+        );
+        assert_eq!(
+            legacy_outcome,
+            Err(multiview_hal::select::RejectReason::AllOverHeadroomCeiling),
+            "the legacy (pre-fix) selector rejects on enc_util alone"
+        );
+
+        let observation = build_shadow_observation(
+            GpuBudgetPolicy::Shadow,
+            Stage::Decode,
+            &[candidate],
+            &[load],
+            &legacy_outcome,
+            headroom,
+            Some(10),
+        )
+        .expect("shadow policy must produce an observation");
+
+        assert_eq!(observation.legacy_pick, None);
+        assert_eq!(observation.shadow_pick, Some(device.clone()));
+        assert!(
+            !observation.agrees,
+            "a decode-free/encode-saturated split must be recorded as a disagreement"
+        );
+        let record = &observation.records[0];
+        assert_eq!(
+            record.admission.decision,
+            admission::AdmissionDecision::Admit
+        );
+        assert!(!record.legacy_would_admit);
+
+        // The encode term is present in the evidence but recorded as IGNORED
+        // for a Decode stage — never the cause of a decode rejection.
+        let enc_term = record
+            .admission
+            .terms
+            .iter()
+            .find(|t| t.unit == admission::TermUnit::EncodeUtil)
+            .expect("enc term recorded");
+        assert_eq!(enc_term.requirement, admission::Requirement::Ignored);
     }
 }

@@ -147,6 +147,37 @@ impl Default for PlacementWeights {
     }
 }
 
+/// The GPU resource-budget enforcement policy (stage 2 of the design doc
+/// `docs/design/gpu-resource-budgeting.md` §"Delivery and safe rollback" step
+/// 2): the new per-engine [`multiview_hal::admission`] evaluator's live
+/// relationship to the legacy [`multiview_hal::select::select_device`]
+/// selector.
+///
+/// * `legacy` (default) — the new evaluator is never invoked; zero behaviour
+///   change versus today.
+/// * `shadow` — the new evaluator runs alongside the legacy selector for the
+///   same candidates/snapshots and logs what it would have decided, including
+///   agreement with the legacy decision. It never opens, closes, reserves, or
+///   moves anything; the legacy decision is still the one applied.
+/// * `enforce` — **not implemented in this stage.** Rejected at config
+///   validation with a clear error so an operator can never silently get
+///   `legacy` behaviour while believing enforcement is live (design doc:
+///   "Block enforcement if any precondition is absent").
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum GpuBudgetPolicy {
+    /// The legacy selector alone decides; the new evaluator does not run.
+    #[default]
+    Legacy,
+    /// The new evaluator runs alongside the legacy selector and logs its
+    /// would-be decision; it never changes placement, open, or routing.
+    Shadow,
+    /// Not implemented in stage 2. Always rejected by
+    /// [`PlacementConfig::validate`].
+    Enforce,
+}
+
 /// The migration anti-storm policy (ADR-0018 §4.6) — conservative defaults that
 /// bias the loop toward holding/shedding over churning a live pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -237,6 +268,10 @@ pub struct PlacementConfig {
     /// The migration anti-storm policy.
     #[serde(default)]
     pub migration: MigrationPolicy,
+    /// The GPU resource-budget shadow/enforce policy (design doc stage 2).
+    /// Defaults to `legacy` (zero new behaviour).
+    #[serde(default)]
+    pub gpu_budget_policy: GpuBudgetPolicy,
 }
 
 /// The default reserve-headroom (`0.15`) — the complement of the ADR-0018
@@ -253,6 +288,7 @@ impl PlacementConfig {
             reserve_headroom: default_reserve_headroom(),
             weights: PlacementWeights::new_default(),
             migration: MigrationPolicy::new_default(),
+            gpu_budget_policy: GpuBudgetPolicy::Legacy,
         }
     }
 
@@ -278,6 +314,14 @@ impl PlacementConfig {
         }
         self.weights.validate()?;
         self.migration.validate()?;
+        if self.gpu_budget_policy == GpuBudgetPolicy::Enforce {
+            return Err(ConfigError::Validation(
+                "placement.gpu_budget_policy = \"enforce\" is not implemented in this \
+                 release (stage 2 ships shadow-mode logging only, with no admission \
+                 enforcement); use \"legacy\" or \"shadow\" instead"
+                    .to_owned(),
+            ));
+        }
         Ok(())
     }
 }
@@ -308,6 +352,50 @@ mod tests {
         assert_eq!(p.weights.vram, 1.0);
         assert_eq!(p.migration.per_gpu_budget, 2);
         assert!(!p.migration.freeze);
+        assert_eq!(p.gpu_budget_policy, GpuBudgetPolicy::Legacy);
+    }
+
+    /// `gpu_budget_policy = "enforce"` must fail config validation with a
+    /// clear message (design doc stage 2: enforce is out of scope; "Block
+    /// enforcement if any precondition is absent" — stage 2 ships no
+    /// enforcement path at all, so it must never be silently treated as
+    /// `legacy`).
+    #[test]
+    fn enforce_policy_is_rejected_at_validation() {
+        let mut p = PlacementConfig::new_default();
+        p.gpu_budget_policy = GpuBudgetPolicy::Enforce;
+        let err = p.validate().expect_err("enforce must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("enforce") && message.contains("not implemented"),
+            "error message must clearly name the rejected policy: {message}"
+        );
+        // legacy and shadow both still validate.
+        p.gpu_budget_policy = GpuBudgetPolicy::Legacy;
+        p.validate().expect("legacy validates");
+        p.gpu_budget_policy = GpuBudgetPolicy::Shadow;
+        p.validate().expect("shadow validates");
+    }
+
+    #[test]
+    fn gpu_budget_policy_round_trips_through_toml() {
+        for (text, expected) in [
+            ("legacy", GpuBudgetPolicy::Legacy),
+            ("shadow", GpuBudgetPolicy::Shadow),
+            ("enforce", GpuBudgetPolicy::Enforce),
+        ] {
+            let toml = format!("gpu_budget_policy = \"{text}\"\n");
+            let parsed: PlacementConfig = toml::from_str(&toml).expect("parses");
+            assert_eq!(parsed.gpu_budget_policy, expected);
+        }
+    }
+
+    /// Absent `gpu_budget_policy` defaults to `legacy` (zero new behaviour for
+    /// an unchanged config document).
+    #[test]
+    fn gpu_budget_policy_absent_defaults_to_legacy() {
+        let parsed: PlacementConfig = toml::from_str("").expect("empty block parses");
+        assert_eq!(parsed.gpu_budget_policy, GpuBudgetPolicy::Legacy);
     }
 
     #[test]

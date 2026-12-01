@@ -133,7 +133,9 @@ pub use output_format::{
     MAX_CAST_AUDIO_RENDITIONS, MAX_OUTPUT_FPS, MAX_SLOT_BITRATE_KBPS, MAX_SUBTITLE_SLOTS,
     MIN_OUTPUT_FPS, SLOT_FORMAT_UNSUPPORTED, SLOT_MEDIUM_MISMATCH,
 };
-pub use placement::{DevicePin, MigrationPolicy, PinVendor, PlacementConfig, PlacementWeights};
+pub use placement::{
+    DevicePin, GpuBudgetPolicy, MigrationPolicy, PinVendor, PlacementConfig, PlacementWeights,
+};
 pub use playback::{
     hls_mount_segment, host_header_hostname, is_ip_literal, resolve_hls_mounts,
     resolve_public_scheme, HlsMountRoute, PlaybackContext, PlaybackUrl,
