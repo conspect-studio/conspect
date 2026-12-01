@@ -33,7 +33,7 @@ interface PlayerHost {
 }
 
 /**
- * One cast: ladder call, SRT attempt with its 2.0 s deadline, HLS as the floor, live step-down, reports.
+ * One cast: ladder call, SRT attempt with its 5 s deadline and automatic retries, HLS as the floor, live step-down, reports.
  * The token is held here in memory only. Threading: network on [io], player on the main thread.
  */
 @UnstableApi
@@ -66,6 +66,8 @@ class PlaybackSession(
     private var softResets = 0
     private var lastError: String? = null
     private var state = "loading"
+    private var srtRetries = 0
+    private var attempt = 0
 
     private val ticker = ReportTicker(
         post = { d, r -> main.postDelayed(r, d) },
@@ -96,6 +98,7 @@ class PlaybackSession(
         softResets = 0
         lastError = null
         losses = LossPolicy()
+        srtRetries = 0
         setState("loading")
         // stop() emptied the queue, so the newest negotiation is always admitted; if not, fail loudly to HLS.
         if (!net.run(gen) { negotiate(parsed, gen, it) }) playHls(parsed, gen)
@@ -215,10 +218,13 @@ class PlaybackSession(
     private fun playSrt(p: ParsedLoad, a: LadderAnswer.Srt, gen: Int) {
         val pass = CastSrt.passphrase(p.token, a.sid)
         if (pass == null) {
+            rung = "srt"
             srtFailed("connect", gen)
             return
         }
         rung = "srt"
+        attempt += 1
+        val att = attempt
         audioSlots = a.audio
         attemptStartMs = clock.nowMs()
         val cfg = SrtConfig(a.host, a.port, a.latencyMs, a.sid, pass)
@@ -232,7 +238,7 @@ class PlaybackSession(
             )
         }
         val source: MediaSource = ProgressiveMediaSource.Factory(
-            DataSource.Factory { SrtDataSource(cfg, srtEvents(gen)) },
+            DataSource.Factory { SrtDataSource(cfg, srtEvents(gen, att)) },
             extractors,
         ).setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(1)).createMediaSource(liveItem("srt://cast"))
         val pl = newPlayer()
@@ -240,10 +246,10 @@ class PlaybackSession(
         pl.setMediaSource(source)
         pl.playWhenReady = true
         pl.prepare()
-        // Deadline: 2.0 s from the start of the attempt to the first rendered frame.
-        main.postDelayed({ if (gen == generation && firstFrameMs == null && rung == "srt") srtFailed("first-frame", gen) },
+        // Deadline: 5 s from the start of the attempt to the first rendered frame.
+        main.postDelayed({ if (gen == generation && att == attempt && firstFrameMs == null && rung == "srt") srtFailed("first-frame", gen) },
             SRT_DEADLINE_MS)
-        scheduleWatchdog(gen)
+        scheduleWatchdog(gen, att)
         scheduleReport(gen)
     }
 
@@ -280,6 +286,12 @@ class PlaybackSession(
         frames.onFrame(now)
         if (firstFrameMs == null) {
             firstFrameMs = now - attemptStartMs
+            if (rung == "srt") {
+                load?.let { memory.forget(it.origin) }
+                val g = generation
+                val att = attempt
+                main.postDelayed({ if (g == generation && att == attempt && rung == "srt") srtRetries = 0 }, SRT_STABLE_MS)
+            }
             setState("playing")
             sendReport()
         }
@@ -287,18 +299,40 @@ class PlaybackSession(
 
     // ---- fallback ----
 
-    /** SRT connect failure / no first frame in 2.0 s: report to the ladder, remember 15 min, play HLS. */
+    /**
+     * Retries SRT with a fresh negotiation (the sid is one-time) after a backoff, up to [SRT_RETRIES] times in a
+     * row. Returns false when the retries are spent: the caller then falls back to HLS.
+     */
+    private fun retrySrt(p: ParsedLoad, gen: Int): Boolean {
+        if (srtRetries >= SRT_RETRIES) return false
+        val delay = SRT_BACKOFF_MS[srtRetries.coerceAtMost(SRT_BACKOFF_MS.size - 1)]
+        srtRetries += 1
+        releasePlayer()
+        rung = null
+        attempt += 1
+        firstFrameMs = null
+        frames.reset()
+        setState("loading")
+        main.postDelayed({
+            if (gen != generation || load == null) return@postDelayed
+            if (!net.run(gen) { negotiate(p, gen, it) }) playHls(p, gen)
+        }, delay)
+        return true
+    }
+
+    /** SRT connect failure / no first frame in 5 s: retry with backoff; spent: report, remember 60 s, play HLS. */
     private fun srtFailed(stage: String, gen: Int) {
         val p = load ?: return
         if (gen != generation || rung != "srt") return
         val ms = clock.nowMs() - attemptStartMs
+        if (retrySrt(p, gen)) return
         memory.remember(p.origin)
         releasePlayer()
         playHls(p, gen)
         net.run(gen) { ladder(p, null, LadderFailure(stage, ms), it) }
     }
 
-    /** Live step-down on the playing SRT rung: no frame 2 s, transport closed, more than 3 flushes in 60 s. */
+    /** Live step-down on the playing SRT rung: no frame 4.5 s, transport closed, more than 8 flushes in 60 s. */
     private fun stepDown(why: String) {
         val p = load ?: return
         if (rung != "srt") {
@@ -310,32 +344,33 @@ class PlaybackSession(
             srtFailed("connect", gen)
             return
         }
-        memory.remember(p.origin)
         val ms = clock.nowMs() - attemptStartMs
+        if (retrySrt(p, gen)) return
+        memory.remember(p.origin)
         releasePlayer()
         playHls(p, gen)
         net.run(gen) { ladder(p, null, LadderFailure("stall", ms), it) }
     }
 
-    private fun scheduleWatchdog(gen: Int) {
+    private fun scheduleWatchdog(gen: Int, att: Int) {
         main.postDelayed({
-            if (gen != generation || rung != "srt") return@postDelayed
+            if (gen != generation || att != attempt || rung != "srt") return@postDelayed
             if (firstFrameMs != null && frames.stalled(clock.nowMs())) {
-                stepDown("no frame for 2 s")
+                stepDown("no frame for 4.5 s")
             } else {
-                scheduleWatchdog(gen)
+                scheduleWatchdog(gen, att)
             }
         }, 500)
     }
 
     /** Callbacks of one SRT attempt; each is dropped when a newer attempt or LOAD has replaced it. */
-    private fun srtEvents(gen: Int) = object : SrtDataSource.Events {
+    private fun srtEvents(gen: Int, att: Int) = object : SrtDataSource.Events {
         override fun onConnectFailed() {
-            main.post { if (gate.isCurrent(gen)) srtFailed("connect", gen) }
+            main.post { if (gate.isCurrent(gen) && att == attempt) srtFailed("connect", gen) }
         }
 
         override fun onLoss() {
-            main.post { if (gate.isCurrent(gen)) handleLoss() }
+            main.post { if (gate.isCurrent(gen) && att == attempt) handleLoss() }
         }
     }
 
@@ -412,12 +447,15 @@ class PlaybackSession(
     }
 
     companion object {
-        const val SRT_DEADLINE_MS = 2000L
-        const val STALL_MS = 2000L
+        const val SRT_DEADLINE_MS = 5000L
+        const val STALL_MS = 4500L
+        const val SRT_RETRIES = 2
+        const val SRT_STABLE_MS = 30_000L
+        val SRT_BACKOFF_MS = longArrayOf(1000L, 3000L)
         const val REPORT_EVERY_MS = 5000L
-        const val LIVE_TARGET_OFFSET_MS = 100L
-        const val MIN_BUFFER_MS = 50
-        const val MAX_BUFFER_MS = 2000
-        const val PLAYBACK_START_MS = 50
+        const val LIVE_TARGET_OFFSET_MS = 1000L
+        const val MIN_BUFFER_MS = 750
+        const val MAX_BUFFER_MS = 4000
+        const val PLAYBACK_START_MS = 750
     }
 }

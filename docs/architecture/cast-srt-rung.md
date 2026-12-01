@@ -43,8 +43,10 @@ output's order (PIDs 0x101.. from libav's MPEG-TS muxer). The cap is
   used to discard a GOP.
 * **Subtitles.** Not carried: WebVTT has no MPEG-TS carriage libav writes, and
   in-band DVB/CEA-608 would need a caption encoder on the engine (not built). A
-  receiver that sends `need.subtitles = true` is not offered `srt` (HLS carries
-  WebVTT). The app's track menu lists text groups if a stream ever has them, but
+  receiver that sends `need.subtitles = true` is still offered `srt` when it is
+  the Android TV app (it renders no WebVTT over SRT either way, and falling to HLS for a
+  subtitle slot made every cast of a feed with one buffer on HLS); the ladder records
+  `srt: offered; need.subtitles=true, WebVTT not carried` in the transport's `offer_notes`. The app's track menu lists text groups if a stream ever has them, but
   the engine does not send any today, and the app does not yet request
   subtitles in its ladder call.
 * **Track identity (fix after #657).** A discrete track's identity component is

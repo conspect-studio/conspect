@@ -628,20 +628,20 @@ class LossCountingTest {
         assertEquals(1, f.recoveries)
     }
 
-    @Test fun threeRecoveriesDoNotStepDownTheFourthDoes() {
+    @Test fun eightRecoveriesDoNotStepDownTheNinthDoes() {
         var now = 0L
         val f = TsIdrFilter { now }
         val policy = LossPolicy()
         val actions = ArrayList<LossAction>()
         feed(f, unit(5, false) + unit(1, false))
-        repeat(4) {
+        repeat(9) {
             val before = f.recoveries
             feed(f, unit(1, true) + unit(1, false) + unit(5, false) + unit(1, false) + unit(1, false))
             if (f.recoveries != before) actions.add(policy.onLoss(now))
-            now += 5_000 // real, separate losses
+            now += 5_000 // real, separate losses (9 x 5 s stay inside 60 s)
         }
         assertEquals(
-            listOf(LossAction.CONTINUE_IN_CONNECTION, LossAction.CONTINUE_IN_CONNECTION, LossAction.CONTINUE_IN_CONNECTION, LossAction.STEP_DOWN),
+            List(8) { LossAction.CONTINUE_IN_CONNECTION } + LossAction.STEP_DOWN,
             actions,
         )
     }

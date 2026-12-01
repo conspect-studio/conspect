@@ -51,8 +51,8 @@ object Report {
     }
 }
 
-/** Counts flushes in a sliding 60 s window; more than 3 steps down to HLS. */
-class FlushBudget(private val limit: Int = 3, private val windowMs: Long = 60_000L) {
+/** Counts flushes in a sliding 60 s window; more than [limit] steps down to HLS. */
+class FlushBudget(private val limit: Int = 8, private val windowMs: Long = 60_000L) {
     private val times = ArrayDeque<Long>()
 
     /** Records a flush at [nowMs]; returns true when the budget is exceeded. */

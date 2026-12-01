@@ -114,7 +114,7 @@ class LossPolicy(private val budget: FlushBudget = FlushBudget()) {
 }
 
 object LiveEdge {
-    const val MAX_OFFSET_MS = 1000L
+    const val MAX_OFFSET_MS = 3000L
 
     /**
      * Position to seek to so the live offset returns to [targetMs], or null when no seek is needed or the target is
@@ -159,7 +159,7 @@ class ReportTicker(
  * Frame liveness for the no-frame-for-2-s rule. Frames are signalled per rendered frame (from the playback thread),
  * the watchdog reads it on the main thread. Thread-safe.
  */
-class FrameMonitor(private val stallMs: Long = 2000L) {
+class FrameMonitor(private val stallMs: Long = 4500L) {
     @Volatile
     private var lastMs = -1L
     private val count = java.util.concurrent.atomic.AtomicLong(0)

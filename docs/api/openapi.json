@@ -28770,7 +28770,8 @@
         "required": [
           "fallbacks",
           "resets",
-          "stalled"
+          "stalled",
+          "offer_notes"
         ],
         "properties": {
           "fallbacks": {
@@ -28810,6 +28811,13 @@
                 "type": "null"
               }
             ]
+          },
+          "offer_notes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why rungs ahead of `rung` were left out at the last ladder call\n(`srt: kind=chromecast (not android-tv/android)`, `srt: no probe`,\n`srt: skip (receiver memory)`, `srt: no capacity`, ...). Bounded."
           },
           "reported_unix_ms": {
             "type": [

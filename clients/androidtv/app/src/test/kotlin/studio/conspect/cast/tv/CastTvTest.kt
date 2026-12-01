@@ -161,7 +161,7 @@ class FailureMemoryTest {
         override fun remove(origin: String) { m.remove(origin) }
     }
 
-    @Test fun expiresAfterFifteenMinutes() {
+    @Test fun expiresAfterSixtySeconds() {
         var now = 1_000_000L
         val store = MemStore()
         val mem = FailureMemory(store) { now }
@@ -169,8 +169,8 @@ class FailureMemoryTest {
         mem.remember("https://a")
         assertTrue(mem.isActive("https://a"))
         assertFalse(mem.isActive("https://b"))
-        assertEquals(900, mem.secondsLeft("https://a"))
-        now += 899_000
+        assertEquals(60, mem.secondsLeft("https://a"))
+        now += 59_000
         assertEquals(1, mem.secondsLeft("https://a"))
         assertTrue(mem.anyActive())
         now += 1_000
@@ -179,10 +179,19 @@ class FailureMemoryTest {
         assertTrue(store.m.isEmpty())
     }
 
+    @Test fun aPlayingFrameForgetsTheFailureAtOnce() {
+        val mem = FailureMemory(MemStore()) { 1_000L }
+        mem.remember("https://a")
+        assertTrue(mem.isActive("https://a"))
+        mem.forget("https://a")
+        assertFalse(mem.isActive("https://a"))
+        assertFalse(mem.anyActive())
+    }
+
     @Test fun storeHoldsOriginAndExpiryOnly() {
         val store = MemStore()
         FailureMemory(store) { 5L }.remember("https://a")
-        assertEquals(mapOf("https://a" to 5L + 900_000L), store.m)
+        assertEquals(mapOf("https://a" to 5L + 60_000L), store.m)
     }
 }
 
@@ -263,8 +272,8 @@ class ReportTest {
 
     @Test fun flushBudget() {
         val b = FlushBudget()
-        assertFalse(b.record(0)); assertFalse(b.record(1000)); assertFalse(b.record(2000))
-        assertTrue(b.record(3000))
+        for (i in 0 until 8) assertFalse(b.record(i * 1000L))
+        assertTrue(b.record(8000))
         val c = FlushBudget()
         assertFalse(c.record(0)); assertFalse(c.record(30_000)); assertFalse(c.record(59_000))
         assertFalse(c.record(61_000)) // the first fell out of the window

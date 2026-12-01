@@ -393,11 +393,12 @@ async fn take_ladder(state: &AppState, headers: &HeaderMap, token: &str, body: B
     let (attach, then) = offered
         .as_ref()
         .map_or((None, Vec::new()), |o| (Some(o.rung), o.then.clone()));
+    let notes = offered.as_ref().map_or_else(Vec::new, |o| o.notes.clone());
     let full = request.full;
     let t0 = request.t0_us;
     if state
         .cast_streams
-        .record_ladder(&again.stream_id, request, attach)
+        .record_ladder(&again.stream_id, request, attach, notes)
         .is_err()
     {
         return not_found();
@@ -436,6 +437,8 @@ struct Offered {
     rung: &'static str,
     attach: serde_json::Value,
     then: Vec<&'static str>,
+    /// Why rungs were left out (logged at info, shown in the transport report).
+    notes: Vec<String>,
 }
 
 /// The rungs the running engine can serve now (decision 3, first rule):
@@ -472,43 +475,58 @@ fn attach_best(
     // is left out of this answer (the device's own memory keeps it out of
     // later ones through `skip`). HLS is the floor and is never left out.
     let mut served = served_now(state, &admitted.config_id);
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(failed) = failed.filter(|f| *f != "hls") {
+        notes.push(format!("{failed}: receiver reported it failed this call"));
+    }
     served.retain(|rung| *rung == "hls" || Some(*rung) != failed);
-    let (first, mut rest) =
-        crate::cast_streams::ladder::offer(&state.cast_streams.ladder(), &served, probe);
+    let (first, mut rest, why) =
+        crate::cast_streams::ladder::offer_explained(&state.cast_streams.ladder(), &served, probe);
+    notes.extend(why);
     let mut candidate = first;
     loop {
         if candidate == "hls" {
+            log_verdict(&admitted.stream_id, "hls", &rest, &notes);
             return Offered {
                 rung: "hls",
                 attach: serde_json::json!({ "rung": "hls" }),
                 then: rest,
+                notes,
             };
         }
         if candidate == "srt" {
             if let Some(attach) = attach_srt(state, token, admitted, headers) {
+                log_verdict(&admitted.stream_id, "srt", &rest, &notes);
                 return Offered {
                     rung: "srt",
                     attach,
                     then: rest,
+                    notes,
                 };
             }
+            notes.push("srt: not issued (no capacity, clearance or host)".to_owned());
         }
         if candidate == "moq" {
             if let Some(attach) = attach_moq(state, token, admitted) {
+                log_verdict(&admitted.stream_id, "moq", &rest, &notes);
                 return Offered {
                     rung: "moq",
                     attach,
                     then: rest,
+                    notes,
                 };
             }
+            notes.push("moq: not admitted".to_owned());
         }
         // WebRTC is admitted by its own `POST …/whep` (the offer is the
         // receiver's), so the answer only names it (decision 3).
         if candidate == "webrtc" {
+            log_verdict(&admitted.stream_id, "webrtc", &rest, &notes);
             return Offered {
                 rung: "webrtc",
                 attach: serde_json::json!({ "rung": "webrtc", "whep": "whep" }),
                 then: rest,
+                notes,
             };
         }
         candidate = if rest.is_empty() {
@@ -517,6 +535,12 @@ fn attach_best(
             rest.remove(0)
         };
     }
+}
+
+/// The ladder verdict of one call at info: the rung attached, what follows
+/// it and why rungs were left out. No token or URL is logged.
+fn log_verdict(stream_id: &str, attach: &str, then: &[&str], notes: &[String]) {
+    tracing::info!(stream = %stream_id, attach, ?then, ?notes, "cast ladder verdict");
 }
 
 /// The public host the Android app dials when `[cast.srt] host` is unset: the request's `Host` without its port (an IPv6 literal without brackets).

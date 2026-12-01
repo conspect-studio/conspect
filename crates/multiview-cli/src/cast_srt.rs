@@ -698,10 +698,10 @@ impl CliCastSrt {
         let spawned = std::thread::Builder::new()
             .name("cast-srt-writer".to_owned())
             .spawn(move || {
+                // The slot is released on every exit, a panic included.
+                let _slot = SlotGuard(live);
+                let _close = SessionCloseGuard(Arc::clone(&writer_session));
                 writer_main(&writer_session, socket, &spec);
-                writer_session.attachment.fence();
-                writer_session.close();
-                live.fetch_sub(1, Ordering::AcqRel);
             });
         if spawned.is_err() {
             session.close();
@@ -882,6 +882,25 @@ fn write_session(
         session.written.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
+}
+
+/// Releases one live-connection slot on drop (also while unwinding).
+struct SlotGuard(Arc<AtomicUsize>);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Fences and closes a session on drop (also while unwinding), so a writer panic leaves no orphan session.
+struct SessionCloseGuard(Arc<Session>);
+
+impl Drop for SessionCloseGuard {
+    fn drop(&mut self) {
+        self.0.attachment.fence();
+        self.0.close();
+    }
 }
 
 /// The off-clock thread of one cast output's SRT feed.

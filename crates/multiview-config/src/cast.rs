@@ -24,7 +24,7 @@
 //! [cast.srt]
 //! enabled = true
 //! port = 9010                  # UDP; dual-stack [::]; separate from any SRT output
-//! latency_ms = 250
+//! latency_ms = 600
 //! host = "cast.example.net"    # optional: the public name given to the app
 //! ```
 //!
@@ -48,7 +48,7 @@ pub const RESERVED_RUNGS: &[&str] = &[];
 /// The default UDP port of the cast SRT listener (ADR-0114 decision 4.2).
 pub const DEFAULT_SRT_PORT: u16 = 9010;
 /// The default SRT receive latency, milliseconds (ADR-0114 decision 4.5).
-pub const DEFAULT_SRT_LATENCY_MS: u32 = 250;
+pub const DEFAULT_SRT_LATENCY_MS: u32 = 600;
 /// Bounds of `[cast.srt] latency_ms` (the app accepts 20 to 8000).
 pub const SRT_LATENCY_RANGE: std::ops::RangeInclusive<u32> = 120..=2000;
 /// The cast segment durations (milliseconds) a config may choose: whole
@@ -92,7 +92,7 @@ pub struct CastSrtConfig {
     /// UDP port, bound dual-stack on `[::]`. Default 9010.
     #[serde(default = "default_srt_port")]
     pub port: u16,
-    /// SRT receive latency told to the app, milliseconds. Default 250.
+    /// SRT receive latency told to the app, milliseconds. Default 600 (headroom for retransmits on Wi-Fi TVs; 250 starved the player).
     #[serde(default = "default_srt_latency_ms")]
     pub latency_ms: u32,
     /// The public host name or address given to the app. Absent: the `Host`
