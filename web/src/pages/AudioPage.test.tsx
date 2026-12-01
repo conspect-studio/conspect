@@ -812,7 +812,7 @@ describe("AudioPage", () => {
     expect(screen.queryByRole("region", { name: /program loudness/i })).not.toBeInTheDocument();
     expect(
       screen.getByText(
-        "Master gain and mute unavailable. Program metering and loudness appear here once audio telemetry arrives.",
+        "Program metering and loudness appear here once audio telemetry arrives.",
       ),
     ).toBeInTheDocument();
     // With no realtime telemetry in the test environment the strips show an
