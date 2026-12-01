@@ -173,13 +173,49 @@ export function AudioPhoneMaster({
   );
 }
 
+/** The "Monitoring limitations" block — LISTEN/PFL's honest unavailable
+ * statement plus the pre-fader meter note — extracted so a caller (the Audio
+ * page, #661) can place it under its own disclosure instead of always
+ * beside the PROGRAM row. Exact wording is unchanged from the original
+ * AudioMasterRegion copy; only its placement in the DOM moves. */
+export function AudioMonitoringNotes(): JSX.Element {
+  return (
+    <div className="mix-note">
+      <h3 className="monitor-heading text-sm font-medium">
+        <Trans>Monitoring limitations</Trans>
+      </h3>
+      <p className="monitor-line" data-testid="audio-monitor-unavailable">
+        <Trans>
+          LISTEN (PFL) is unavailable: it cannot solo a source here. Use a separate external
+          monitor connected to the source before taking it on air. To hear the
+          current on-air mix instead, use the Program player on Monitoring;
+          it cannot isolate an input.
+        </Trans>
+      </p>
+      <p>
+        <Trans>
+          Input meters are pre-fader presence; they do not move with the
+          staged gain. PGM = include in the program bus.
+        </Trans>
+      </p>
+    </div>
+  );
+}
+
 /** Desktop master rail: the approved PROGRAM strip with NO invented master
  * gain/mute controls — the control plane has no master gain/mute — plus the
- * real program meters/loudness beneath (children). */
+ * real program meters/loudness beneath (children). The master-unavailable
+ * note always renders beside the PROGRAM row, its one copy (#661); the
+ * Monitoring limitations block renders here too UNLESS the caller carries it
+ * elsewhere (hideMonitoringNotes) — the Audio page collapses it into a
+ * single "Monitoring and configuration notes" disclosure, off the first
+ * screen, without changing its wording. */
 export function AudioMasterRegion({
   children,
+  hideMonitoringNotes = false,
 }: {
   readonly children?: ReactNode;
+  readonly hideMonitoringNotes?: boolean;
 }): JSX.Element {
   const { t } = useLingui();
   const reason = t`Master gain/mute unavailable: control plane exposes only per-input gain and mute in the saved audio document`;
@@ -201,25 +237,7 @@ export function AudioMasterRegion({
       <p className="audio-master-note text-sm text-left" data-testid="audio-master-unavailable">
         {reason}. <Trans>Adjust each included input strip to change the mix; this is not a single master control.</Trans>
       </p>
-      <div className="mix-note">
-        <h3 className="monitor-heading text-sm font-medium">
-          <Trans>Monitoring limitations</Trans>
-        </h3>
-        <p className="monitor-line" data-testid="audio-monitor-unavailable">
-          <Trans>
-            LISTEN (PFL) is unavailable: it cannot solo a source here. Use a separate external
-            monitor connected to the source before taking it on air. To hear the
-            current on-air mix instead, use the Program player on Monitoring;
-            it cannot isolate an input.
-          </Trans>
-        </p>
-        <p>
-          <Trans>
-            Input meters are pre-fader presence; they do not move with the
-            staged gain. PGM = include in the program bus.
-          </Trans>
-        </p>
-      </div>
+      {hideMonitoringNotes ? null : <AudioMonitoringNotes />}
     </>
   );
 }

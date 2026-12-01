@@ -83,6 +83,7 @@ import type { AudioMeterSample } from '../realtime/useAudioMeter';
 import {
   AudioMasterRegion,
   AudioMixerLayout,
+  AudioMonitoringNotes,
   AudioPhoneMaster,
   AudioSurface,
   AudioTelemetryStatus,
@@ -1066,6 +1067,10 @@ export function AudioPage(): JSX.Element {
   const focusedRoute = form === undefined ? undefined : form.routes[focused];
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [bankExpanded, setBankExpanded] = useState(true);
+  // Monitoring limitations + the apply-semantics callout: advisory caveats
+  // the operator can check, never must read first — collapsed under one
+  // disclosure, off the first screen, without changing their wording (#661).
+  const [monitoringNotesOpen, setMonitoringNotesOpen] = useState(false);
   const summaryRef = useRef<HTMLDivElement | null>(null);
   const summaryFocusPending = useRef(false);
   const [summaryNonce, setSummaryNonce] = useState(0);
@@ -1394,7 +1399,7 @@ export function AudioPage(): JSX.Element {
           ) : null
             }
             rail={
-          <AudioMasterRegion>
+          <AudioMasterRegion hideMonitoringNotes>
             {/* Live program-bus meters (AUD-8): conflated `audio.meter` /
                 `audio.loudness` telemetry; M/S/I/LRA/dBTP against the
                 compliance target. UI-only (invariant #10). Before either
@@ -1562,20 +1567,33 @@ export function AudioPage(): JSX.Element {
                 empty state inside the Mix bank (#661) — never repeated here. */}
             <div className="max-w-full min-w-0 [&_button]:min-h-12 [&_button]:max-w-full [&_button]:whitespace-normal [&_button]:break-words"><ExportConfigButton compact /></div>
           </div>
-          <ApplySemanticsCallout
-            helpTo="/help/features#outputs"
-            helpLabel={t`How configuration applies`}
-            message={
-              <Trans>
-                Program mix gain, mute, and source membership apply on the next
-                audio tick with a short fade. New, removed, or renamed discrete
-                tracks can remain pending while the program mix applies live.
-                A changed output sample rate or unknown mixed source requires a
-                config export and restart. X-Multiview-Apply reports live, partial,
-                or restart.
-              </Trans>
-            }
-          />
+          {/* Monitoring and configuration notes: the Monitoring limitations
+              block and the How-configuration-applies callout stay in the DOM
+              with their exact wording, but collapsed under one disclosure so
+              neither occupies the first screen (#661). The master-unavailable
+              sentence stays beside the PROGRAM row above, its one copy. */}
+          <DetailsDisclosure
+            testId="audio-monitoring-notes"
+            summary={t`Monitoring and configuration notes`}
+            open={monitoringNotesOpen}
+            onOpenChange={setMonitoringNotesOpen}
+          >
+            <AudioMonitoringNotes />
+            <ApplySemanticsCallout
+              helpTo="/help/features#outputs"
+              helpLabel={t`How configuration applies`}
+              message={
+                <Trans>
+                  Program mix gain, mute, and source membership apply on the next
+                  audio tick with a short fade. New, removed, or renamed discrete
+                  tracks can remain pending while the program mix applies live.
+                  A changed output sample rate or unknown mixed source requires a
+                  config export and restart. X-Multiview-Apply reports live, partial,
+                  or restart.
+                </Trans>
+              }
+            />
+          </DetailsDisclosure>
           <OutputsUpdatedNote entries={outputsUpdated} />
 
           {/* Bus setup: the document-level configuration out of the operating
