@@ -886,12 +886,18 @@ function MixOverview({
           <span className="text-xs text-muted-foreground">
             <Trans>the mixed program bus, always available</Trans>
           </span>
-          <span className="text-xs text-muted-foreground">
-            <Trans>
-              inputs on the mix: {included} of {form.routes.length} · muted:{' '}
-              {muted}
-            </Trans>
-          </span>
+          {/* With zero routes the mix counter is hidden: "0 of 0" / "muted: 0"
+              would just restate the page-level "No routes yet" empty state
+              (below) in different words. Once routes exist the counter shows
+              their real values (panel decision, issue #647). */}
+          {form.routes.length === 0 ? null : (
+            <span className="text-xs text-muted-foreground">
+              <Trans>
+                inputs on the mix: {included} of {form.routes.length} · muted:{' '}
+                {muted}
+              </Trans>
+            </span>
+          )}
           <span className="text-xs text-muted-foreground">
             <Trans>Live program meters are in the PROGRAM region below.</Trans>
           </span>
