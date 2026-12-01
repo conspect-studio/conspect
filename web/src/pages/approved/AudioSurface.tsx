@@ -205,11 +205,12 @@ export function AudioMonitoringNotes(): JSX.Element {
 /** Desktop master rail: the approved PROGRAM strip with NO invented master
  * gain/mute controls — the control plane has no master gain/mute — plus the
  * real program meters/loudness beneath (children). The master-unavailable
- * note always renders beside the PROGRAM row, its one copy (#661); the
- * Monitoring limitations block renders here too UNLESS the caller carries it
- * elsewhere (hideMonitoringNotes) — the Audio page collapses it into a
- * single "Monitoring and configuration notes" disclosure, off the first
- * screen, without changing its wording. */
+ * note now lives INSIDE this same framed PROGRAM region as the compact
+ * status line (round-2 presentation fix, #661-layout2) — one frame, not
+ * two; the Monitoring limitations block renders here too UNLESS the caller
+ * carries it elsewhere (hideMonitoringNotes) — the Audio page collapses it
+ * into a single "Monitoring and configuration notes" disclosure, off the
+ * first screen, without changing its wording. */
 export function AudioMasterRegion({
   children,
   hideMonitoringNotes = false,
@@ -221,6 +222,11 @@ export function AudioMasterRegion({
   const reason = t`Master gain/mute unavailable: control plane exposes only per-input gain and mute in the saved audio document`;
   return (
     <>
+      {/* One framed PROGRAM constraint: the compact status line (label +
+          telemetry copy adjacent, left-aligned, no wide gap) and the
+          master-unavailable copy live inside the SAME frame (round-2
+          presentation fix, #661-layout2) — never a second, unbordered block
+          floating below it. */}
       <section
         className="strip-master"
         data-testid="audio-master-region"
@@ -230,13 +236,13 @@ export function AudioMasterRegion({
           <Trans>PROGRAM</Trans>
         </h2>
         {children}
+        {/* Normal-size, left-aligned, inside the PROGRAM frame — never the
+            smallest text on the page and never nested inside the disabled
+            strip card (round-1 presentation fix). */}
+        <p className="audio-master-note text-sm text-left" data-testid="audio-master-unavailable">
+          {reason}. <Trans>Adjust each included input strip to change the mix; this is not a single master control.</Trans>
+        </p>
       </section>
-      {/* Normal-size, left-aligned, beside the PROGRAM strip — never the
-          smallest text on the page and never nested inside the disabled
-          strip card (round-1 presentation fix). */}
-      <p className="audio-master-note text-sm text-left" data-testid="audio-master-unavailable">
-        {reason}. <Trans>Adjust each included input strip to change the mix; this is not a single master control.</Trans>
-      </p>
       {hideMonitoringNotes ? null : <AudioMonitoringNotes />}
     </>
   );

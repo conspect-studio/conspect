@@ -103,6 +103,25 @@
 /* Outcome C (#661): the single compact status line that replaces the master
    fader/nudges/MUTE AND the two empty meter/loudness panes. */
 [data-approved-page="audio"] .audio-telemetry-status { margin: 0; text-align: left; }
+/* Round 2 (#661-layout2): one compact status line — the PROGRAM label and
+   the telemetry copy adjacent, left-aligned, no wide gap — instead of a
+   centered heading above a separately centered paragraph. Applies only
+   when the frame is carrying the empty-telemetry status line (the strip
+   stays centered once real meters/loudness children render). */
+[data-approved-page="audio"] .strip-master:has(> .audio-telemetry-status) {
+  align-items: flex-start;
+}
+[data-approved-page="audio"] .strip-master:has(> .audio-telemetry-status) > .strip-name {
+  text-align: left;
+}
+@media (min-width: 480px) {
+  [data-approved-page="audio"] .strip-master:has(> .audio-telemetry-status) {
+    flex-direction: row; align-items: baseline; flex-wrap: wrap; gap: 8px;
+  }
+  [data-approved-page="audio"] .strip-master:has(> .audio-telemetry-status) > .audio-master-note {
+    flex: 1 1 100%;
+  }
+}
 [data-approved-page="audio"] .monitor-line { font-size: 12px; color: var(--text-2); }
 [data-approved-page="audio"] .mix-note { display: block; font-size: 12px; color: var(--text-3); }
 [data-approved-page="audio"] .mix-note p { margin: 0 0 6px; }
@@ -477,11 +496,13 @@
    this rail. ---- */
 [data-approved-page="audio"] .strip-master{align-items:stretch}
 @media (min-width:1024px){
-  [data-approved-page="audio"] .mixer{grid-template-columns:minmax(0,1fr) 232px;grid-template-rows:auto auto auto;align-items:start}
+  [data-approved-page="audio"] .mixer{grid-template-columns:minmax(0,1fr) 232px;grid-template-rows:auto auto;align-items:start}
   [data-approved-page="audio"] .master-col{display:contents}
+  /* The master-unavailable copy now lives INSIDE the strip-master frame
+     (round-2 presentation fix, #661-layout2) — one framed PROGRAM
+     constraint, not two separate blocks. */
   [data-approved-page="audio"] .master-col>.strip-master{grid-column:1/-1;grid-row:2;width:auto;max-width:none}
-  [data-approved-page="audio"] .master-col>.audio-master-note{grid-column:1/-1;grid-row:3}
-  [data-approved-page="audio"] .master-col>.mix-note{grid-column:1/-1;grid-row:4}
+  [data-approved-page="audio"] .master-col>.mix-note{grid-column:1/-1;grid-row:3}
   [data-approved-page="audio"] .mixer-main{grid-row:1}
 }
 @media (min-width:768px){
@@ -501,8 +522,7 @@
   [data-approved-page="audio"] .mixer{grid-template-columns:minmax(0,1fr)}
   [data-approved-page="audio"] .mixer-main{grid-column:1;grid-row:1}
   [data-approved-page="audio"] .master-col>.strip-master{grid-row:2}
-  [data-approved-page="audio"] .master-col>.audio-master-note{grid-row:3}
-  [data-approved-page="audio"] .master-col>.mix-note{grid-row:4}
+  [data-approved-page="audio"] .master-col>.mix-note{grid-row:3}
   [data-approved-page="audio"] .strip-bank [data-testid="audio-strip"]{min-width:0}
   [data-approved-page="audio"] [data-testid="audio-mix-overview"] ul{grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
   [data-approved-page="audio"] .mo-row{flex-wrap:nowrap;min-height:44px}
