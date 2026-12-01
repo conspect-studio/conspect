@@ -70,9 +70,9 @@
   // and froze for 0.25 s in a 5 s network hiccup, where 6.5 kept 1.1 to 1.5 s and did not.
   // Fast preset, for the engine's `[cast] segment_ms = 1000` (video.m3u8 lists ~1.0 s EXTINFs). Measured on a real host:
   // segment publish interval p50 1.00 s, p99 1.75 s, max 3.5 s (9 gaps > 1.5 s per 5 min), so the old 3 s delay / 1.5 s
-  // goals rebuffered. Base margin: presentation delay 5 s, rebufferingGoal and autoResumeDuration 2.5 s, bufferingGoal
+  // goals rebuffered. Base margin: presentation delay 5.5 s, rebufferingGoal and autoResumeDuration 3 s, bufferingGoal
   // 10 s, bufferBehind 10 s. The margin is adaptive (see <margin-pure>): every stall adds a 0.5 s step to the delay and
-  // the goals (cap +3 s), given back one step per 5 minutes of stable playback. The engine keeps a 10-segment window
+  // the goals (cap +2.5 s), given back one step per 5 minutes of stable playback. The engine keeps a 10-segment window
   // = 10 s seekable: delay + rebufferingGoal must stay inside it (6 segments under CAF's 10 s goal loops).
   var PRESENTATION_DELAY_S = 6.5;
   var RETRY = { maxAttempts: 6, baseDelay: 500, backoffFactor: 1.5, fuzzFactor: 0.5, timeout: 8000 };
@@ -82,12 +82,12 @@
     },
     manifest: { retryParameters: RETRY, defaultPresentationDelay: PRESENTATION_DELAY_S }
   };
-  var FAST_PRESENTATION_DELAY_S = 5;
-  var FAST_REBUFFERING_GOAL_S = 2.5;          // also the autoResumeDuration
-  var FAST_AUTO_RESUME_S = 2.5;
+  var FAST_PRESENTATION_DELAY_S = 5.5;
+  var FAST_REBUFFERING_GOAL_S = 3;            // also the autoResumeDuration
+  var FAST_AUTO_RESUME_S = 3;
   var FAST_WINDOW_S = 10;                     // the engine's 10 x 1 s playlist window
   var MARGIN_STEP_S = 0.5;                    // one adaptive step per stall
-  var MARGIN_MAX_S = 3;                       // cap on the adaptive extra margin
+  var MARGIN_MAX_S = 2.5;                       // cap on the adaptive extra margin
   var MARGIN_DECAY_MS = 5 * 60 * 1000;        // stable playback this long gives one step back
   var FAST_SHAKA_CONFIG = {
     streaming: {

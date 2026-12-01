@@ -377,6 +377,10 @@ pub fn offer_explained(
                 why.push(format!("{rung}: skip (receiver memory)"));
                 continue;
             }
+            if let Some(reason) = caps_refusal(rung, probe) {
+                why.push(format!("{rung}: {reason}"));
+                continue;
+            }
             if rung == "srt" {
                 if let Some(reason) = srt_refusal(probe) {
                     why.push(format!("srt: {reason}"));
@@ -396,6 +400,22 @@ pub fn offer_explained(
     }
     let attach = rungs.remove(0);
     (attach, rungs, why)
+}
+
+/// Why a pushed web rung cannot run on this receiver, from what its probe
+/// said it lacks (`WebTransport` or MSE for `moq`, `RTCPeerConnection` for
+/// `webrtc`). Only an explicit `false` leaves a rung out: an absent field
+/// (an older receiver) never does. Without this a Chromecast whose Chrome has
+/// no `WebTransport` was offered `moq`, swapped its picture to it, stalled
+/// for the 3 s deadline and only then fell to the next rung.
+fn caps_refusal(rung: &str, probe: Option<&ReceiverProbe>) -> Option<&'static str> {
+    let caps = &probe?.caps;
+    match rung {
+        "moq" if caps.wt == Some(false) => Some("receiver has no WebTransport"),
+        "moq" if caps.mse == Some(false) => Some("receiver MSE does not take the stream codecs"),
+        "webrtc" if caps.rtc == Some(false) => Some("receiver has no RTCPeerConnection"),
+        _ => None,
+    }
 }
 
 /// Why `srt` is not offered to this receiver; `None` when it is.
@@ -1116,6 +1136,39 @@ mod tests {
         assert!(
             why.contains(&"srt: skip (receiver memory)".to_owned()),
             "{why:?}"
+        );
+    }
+
+    /// A receiver that says it lacks `WebTransport`, MSE or WebRTC is not
+    /// offered the rung that needs it; an absent claim leaves the rung in.
+    #[test]
+    fn caps_the_receiver_lacks_leave_the_rung_out() {
+        let all: Vec<String> = ["moq", "webrtc", "hls"].map(String::from).to_vec();
+        let mut probe = probe_with(Some(FrameCounter::Rvfc), &[]);
+        probe.caps.wt = Some(false);
+        let (a, rest, why) = offer_explained(&all, SERVED_RUNGS, Some(&probe));
+        assert_eq!((a, rest), ("webrtc", vec!["hls"]));
+        assert!(
+            why.contains(&"moq: receiver has no WebTransport".to_owned()),
+            "{why:?}"
+        );
+        probe.caps.wt = Some(true);
+        probe.caps.mse = Some(false);
+        assert_eq!(offer(&all, SERVED_RUNGS, Some(&probe)).0, "webrtc");
+        probe.caps.mse = Some(true);
+        probe.caps.rtc = Some(false);
+        assert_eq!(
+            offer(&all, SERVED_RUNGS, Some(&probe)),
+            ("moq", vec!["hls"])
+        );
+        probe.caps = ReceiverCaps {
+            frames: Some(FrameCounter::Rvfc),
+            ..ReceiverCaps::default()
+        };
+        assert_eq!(
+            offer(&all, SERVED_RUNGS, Some(&probe)).0,
+            "moq",
+            "absent = unknown"
         );
     }
 }

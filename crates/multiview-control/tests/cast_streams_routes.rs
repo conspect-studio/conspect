@@ -3372,7 +3372,7 @@ fn probe_body() -> serde_json::Value {
     serde_json::json!({
         "v": 1,
         "receiver": {"kind": "web", "build": "probe-1", "ua": "Mozilla/5.0 CrKey/1.56"},
-        "caps": {"wt": false, "mse": true, "vdec": "absent", "vdec_hw": false, "adec": "absent",
+        "caps": {"wt": true, "mse": true, "vdec": "absent", "vdec_hw": false, "adec": "absent",
                  "rtc": true, "rtc_h264": ["42e01f"], "rtc_opus": true, "rvfc": true,
                  "frames": "rvfc", "srt": null},
         "need": {"subtitles": false, "audio": null},
