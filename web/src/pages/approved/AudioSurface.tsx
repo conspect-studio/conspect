@@ -36,9 +36,10 @@ function useFreshSample(
 }
 
 /** The single compact status line that replaces the empty "Program meters"
- * and "Program loudness" panes AND states that master gain/mute is
- * unavailable (outcome C, #661) — one honest sentence instead of two empty
- * cards plus a disabled fader/MUTE/nudge set that invents no capability. */
+ * and "Program loudness" panes (outcome C, #661). The master-unavailable
+ * sentence lives once, in the explanatory note beneath (audio-master-note);
+ * this line is a neutral state sentence only, left-aligned on one line next
+ * to the PROGRAM label inside the existing row. */
 export function AudioTelemetryStatus(): JSX.Element {
   return (
     <p
@@ -47,8 +48,8 @@ export function AudioTelemetryStatus(): JSX.Element {
       aria-live="polite"
     >
       <Trans>
-        Master gain and mute unavailable. Program metering and loudness
-        appear here once audio telemetry arrives.
+        Program metering and loudness appear here once audio telemetry
+        arrives.
       </Trans>
     </p>
   );

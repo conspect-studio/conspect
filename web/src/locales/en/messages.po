@@ -1150,7 +1150,7 @@ msgstr "Added"
 msgid "Addresses are presented IPv6-first; IPv4 results are explicitly labelled legacy. Scans are single-flight and rate-limited — a scan requested while one runs attaches to the running scan."
 msgstr "Addresses are presented IPv6-first; IPv4 results are explicitly labelled legacy. Scans are single-flight and rate-limited — a scan requested while one runs attaches to the running scan."
 
-#: src/pages/approved/AudioSurface.tsx:201
+#: src/pages/approved/AudioSurface.tsx:202
 msgid "Adjust each included input strip to change the mix; this is not a single master control."
 msgstr "Adjust each included input strip to change the mix; this is not a single master control."
 
@@ -1767,7 +1767,7 @@ msgstr "Audio meters"
 msgid "Audio meters unavailable — no measured level telemetry"
 msgstr "Audio meters unavailable — no measured level telemetry"
 
-#: src/pages/approved/AudioSurface.tsx:114
+#: src/pages/approved/AudioSurface.tsx:115
 msgid "Audio mixer"
 msgstr "Audio mixer"
 
@@ -6590,7 +6590,7 @@ msgstr "Input elementary streams"
 msgid "Input id"
 msgstr "Input id"
 
-#: src/pages/approved/AudioSurface.tsx:216
+#: src/pages/approved/AudioSurface.tsx:217
 msgid "Input meters are pre-fader presence; they do not move with the staged gain. PGM = include in the program bus."
 msgstr "Input meters are pre-fader presence; they do not move with the staged gain. PGM = include in the program bus."
 
@@ -7203,7 +7203,7 @@ msgstr "List at least one track name (comma-separated)."
 msgid "LISTEN"
 msgstr "LISTEN"
 
-#: src/pages/approved/AudioSurface.tsx:208
+#: src/pages/approved/AudioSurface.tsx:209
 msgid "LISTEN (PFL) is unavailable: it cannot solo a source here. Use a separate external monitor connected to the source before taking it on air. To hear the current on-air mix instead, use the Program player on Monitoring; it cannot isolate an input."
 msgstr "LISTEN (PFL) is unavailable: it cannot solo a source here. Use a separate external monitor connected to the source before taking it on air. To hear the current on-air mix instead, use the Program player on Monitoring; it cannot isolate an input."
 
@@ -7800,17 +7800,16 @@ msgstr "Mask {0}"
 msgid "Mask x/y must be whole numbers of 0 or more and width/height at least 1"
 msgstr "Mask x/y must be whole numbers of 0 or more and width/height at least 1"
 
-#: src/pages/approved/AudioSurface.tsx:49
 #: src/pages/LoudnessMeter.tsx:105
 #: src/pages/ProgramMeters.tsx:69
 msgid "Master gain and mute unavailable. Program metering and loudness appear here once audio telemetry arrives."
 msgstr "Master gain and mute unavailable. Program metering and loudness appear here once audio telemetry arrives."
 
-#: src/pages/approved/AudioSurface.tsx:184
+#: src/pages/approved/AudioSurface.tsx:185
 msgid "Master gain/mute unavailable: control plane exposes only per-input gain and mute in the saved audio document"
 msgstr "Master gain/mute unavailable: control plane exposes only per-input gain and mute in the saved audio document"
 
-#: src/pages/approved/AudioSurface.tsx:169
+#: src/pages/approved/AudioSurface.tsx:170
 msgid "master mute unavailable"
 msgstr "master mute unavailable"
 
@@ -8045,7 +8044,7 @@ msgstr "Mode change accepted"
 msgid "Modern GPUs and SoCs contain dedicated video engines — separate silicon for decode and encode that runs at a fraction of the power of a CPU doing the same work. Conspect uses them through each platform's standard interface: NVDEC/NVENC on NVIDIA, VAAPI on Intel and AMD (including Quick Sync), and VideoToolbox on Apple Silicon. With acceleration, decoding a wall of sources and encoding the canvas leaves the CPU almost idle; without it, a handful of HD decodes can saturate a machine."
 msgstr "Modern GPUs and SoCs contain dedicated video engines — separate silicon for decode and encode that runs at a fraction of the power of a CPU doing the same work. Conspect uses them through each platform's standard interface: NVDEC/NVENC on NVIDIA, VAAPI on Intel and AMD (including Quick Sync), and VideoToolbox on Apple Silicon. With acceleration, decoding a wall of sources and encoding the canvas leaves the CPU almost idle; without it, a handful of HD decodes can saturate a machine."
 
-#: src/pages/approved/AudioSurface.tsx:88
+#: src/pages/approved/AudioSurface.tsx:89
 msgid "MOMENTARY"
 msgstr "MOMENTARY"
 
@@ -8062,7 +8061,7 @@ msgstr "Monitoring"
 msgid "Monitoring cameras where they are installed: RTSP."
 msgstr "Monitoring cameras where they are installed: RTSP."
 
-#: src/pages/approved/AudioSurface.tsx:205
+#: src/pages/approved/AudioSurface.tsx:206
 msgid "Monitoring limitations"
 msgstr "Monitoring limitations"
 
@@ -10255,8 +10254,8 @@ msgstr "PROG"
 msgid "Program"
 msgstr "Program"
 
-#: src/pages/approved/AudioSurface.tsx:163
-#: src/pages/approved/AudioSurface.tsx:193
+#: src/pages/approved/AudioSurface.tsx:164
+#: src/pages/approved/AudioSurface.tsx:194
 #: src/pages/AudioPage.tsx:883
 msgid "PROGRAM"
 msgstr "PROGRAM"
@@ -10296,9 +10295,13 @@ msgstr "Program HLS output"
 msgid "Program loudness"
 msgstr "Program loudness"
 
-#: src/pages/approved/AudioSurface.tsx:120
+#: src/pages/approved/AudioSurface.tsx:121
 msgid "PROGRAM LOUDNESS (short-term)"
 msgstr "PROGRAM LOUDNESS (short-term)"
+
+#: src/pages/approved/AudioSurface.tsx:50
+msgid "Program metering and loudness appear here once audio telemetry arrives."
+msgstr "Program metering and loudness appear here once audio telemetry arrives."
 
 #: src/pages/ProgramMeters.tsx:81
 msgid "Program meters"
@@ -14903,11 +14906,11 @@ msgstr "Waiting for first fetch"
 msgid "waiting for first media"
 msgstr "waiting for first media"
 
-#: src/pages/approved/AudioSurface.tsx:81
+#: src/pages/approved/AudioSurface.tsx:82
 msgid "Waiting for loudness telemetry (realtime offline)…"
 msgstr "Waiting for loudness telemetry (realtime offline)…"
 
-#: src/pages/approved/AudioSurface.tsx:79
+#: src/pages/approved/AudioSurface.tsx:80
 msgid "Waiting for loudness telemetry…"
 msgstr "Waiting for loudness telemetry…"
 

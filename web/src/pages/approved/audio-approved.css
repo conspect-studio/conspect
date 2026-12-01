@@ -102,7 +102,7 @@
 [data-approved-page="audio"] .strip-status { font-size: 11px; font-weight: 700; letter-spacing: .04em; color: var(--text-3); text-align: center; }
 /* Outcome C (#661): the single compact status line that replaces the master
    fader/nudges/MUTE AND the two empty meter/loudness panes. */
-[data-approved-page="audio"] .audio-telemetry-status { margin: 0; text-align: center; }
+[data-approved-page="audio"] .audio-telemetry-status { margin: 0; text-align: left; }
 [data-approved-page="audio"] .monitor-line { font-size: 12px; color: var(--text-2); }
 [data-approved-page="audio"] .mix-note { display: block; font-size: 12px; color: var(--text-3); }
 [data-approved-page="audio"] .mix-note p { margin: 0 0 6px; }
