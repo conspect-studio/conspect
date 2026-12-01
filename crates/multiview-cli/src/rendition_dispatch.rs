@@ -331,14 +331,20 @@ impl StreamStage {
             .dts()
             .and_then(|value| time_base.nanos(value))
             .ok_or(DispatchError::MissingDts)?;
+        let exact_index = time_base
+            .window_index(packet.dts().ok_or(DispatchError::MissingDts)?, cadence)
+            .ok_or(DispatchError::InvalidEvent)?;
+        // A packet inside a shed span is dropped BEFORE any lateness test: the
+        // shed discarded what its `last_dts` came from (#663 follow-up).
+        if exact_index >= 0 && exact_index < self.floor {
+            self.max_index = self.max_index.max(exact_index);
+            return Ok(false);
+        }
         if self.watermark.is_some_and(|bound| dts < bound)
             || self.last_dts.is_some_and(|last| dts < last)
         {
             return Err(DispatchError::LatePacket);
         }
-        let exact_index = time_base
-            .window_index(packet.dts().ok_or(DispatchError::MissingDts)?, cadence)
-            .ok_or(DispatchError::InvalidEvent)?;
         // An AAC encoder may emit ONE bounded negative priming frame before
         // sample zero. Preserve its signed DTS for muxing; only its atomic
         // admission window is zero. Never hide later negative or video DTS.
@@ -829,6 +835,10 @@ impl RenditionDispatcher {
         now: Instant,
         delivery: &mut D,
     ) -> Result<(), DispatchError> {
+        if self.finished && self.audio.iter().any(|s| s.detached) {
+            // A detached (wedged) stage may still flush at shutdown: ignore.
+            return Ok(());
+        }
         if self.failed || self.finished {
             return Err(DispatchError::InvalidEvent);
         }
@@ -1413,6 +1423,7 @@ impl RenditionDispatcher {
         now: Instant,
         delivery: &mut D,
     ) -> Result<(), DispatchError> {
+        self.escalate_stalled(now, delivery);
         if self.base_stale(now) {
             return Err(DispatchError::WatchdogExpired);
         }
@@ -2324,7 +2335,7 @@ impl RenditionDispatcher {
                 st.blocked_since.get_or_insert(now);
             }
         }
-        self.escalate_stalled(now);
+        self.escalate_stalled(now, delivery);
         if !blocking_video.iter().chain(&blocking_audio).any(|&b| b) {
             self.counters.unexplained_sheds = self.counters.unexplained_sheds.saturating_add(1);
             tracing::error!(
@@ -2348,14 +2359,46 @@ impl RenditionDispatcher {
     /// Detach audio stages that blocked [`STAGE_SHED_LIMIT`] sheds or
     /// [`STAGE_DEADLINE`] without proving a watermark; a video stage that
     /// does so is still only shed (the base video watchdog is unchanged). Also callable without any event (watchdog).
-    fn escalate_stalled(&mut self, now: Instant) {
+    fn escalate_stalled<D: WindowDelivery>(&mut self, now: Instant, delivery: &mut D) -> bool {
+        // Blocking is judged against the CURRENT cursor window: a stage that
+        // has since proven it is not stalled, whatever it blocked earlier.
+        let end = self
+            .next_window
+            .and_then(|n| n.checked_add(1))
+            .and_then(|i| Self::tick_boundary(i, self.cadence));
+        for st in self
+            .video
+            .iter_mut()
+            .take(self.base_video)
+            .chain(&mut self.audio)
+        {
+            if st.finished || end.is_none_or(|e| st.complete(e)) {
+                st.blocked_sheds = 0;
+                st.blocked_since = None;
+            }
+        }
         let mut detach = Vec::new();
         for (i, st) in self.audio.iter().enumerate() {
-            if !st.finished && st.blocked_since.is_some() && Self::no_progress(st, now) {
+            // A base audio stage that is stale (no proof within the deadline,
+            // whether it sent no events or only watermark-less ones) is
+            // detached, not fatal: only video staleness fails the run.
+            if !st.finished
+                && ((st.blocked_since.is_some() && Self::no_progress(st, now)) || st.stale(now))
+            {
                 detach.push(i);
             }
         }
+        let any = !detach.is_empty();
         for i in detach {
+            let readers: Vec<usize> = self
+                .bindings
+                .iter()
+                .filter(|b| b.audio_tracks.contains(&i))
+                .map(|b| b.output_index)
+                .collect();
+            for o in readers {
+                delivery.report_loss(o, OfferError::ProducerLoss);
+            }
             let Some(st) = self.audio.get_mut(i) else {
                 continue;
             };
@@ -2387,6 +2430,7 @@ impl RenditionDispatcher {
                 );
             }
         }
+        any
     }
     fn no_progress(st: &StreamStage, now: Instant) -> bool {
         st.blocked_sheds >= STAGE_SHED_LIMIT
@@ -2420,7 +2464,7 @@ impl RenditionDispatcher {
         now: Instant,
         delivery: &mut D,
     ) -> Result<(), DispatchError> {
-        self.escalate_stalled(now);
+        let detached = self.escalate_stalled(now, delivery);
         if self.base_stale(now) {
             self.fail();
             delivery.abort();
@@ -2431,6 +2475,16 @@ impl RenditionDispatcher {
         self.reconcile_audio();
         // Delivering post-fallback windows is not needed here; the next event
         // pumps them. Admission faults stay with the binding's own report.
+        if detached {
+            // The detached stage no longer gates the cursor: close windows now.
+            if let Err(e) = self.drain(now, delivery) {
+                if !e.is_contained() {
+                    self.fail();
+                    delivery.abort();
+                    return Err(e);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3521,6 +3575,124 @@ mod tests {
             "the sibling's admitted queue must be preserved"
         );
     }
+    /// Review finding: a per-stage (16-window) overflow inside `put` by a
+    /// far-future clock leaves `last_dts` high; the stage's next LIVE packet
+    /// must be dropped in the shed span, never a fatal `LatePacket`.
+    #[test]
+    fn in_apply_far_future_overflow_then_live_dts_is_not_fatal() {
+        let now = Instant::now();
+        let mut d =
+            RenditionDispatcher::new(cfg(vec![binding(0, 0, 0), binding(1, 1, 0)], 2, 0)).unwrap();
+        let mut sink = FakeDelivery::new(2);
+        for tick in 0..4_i64 {
+            for k in 0..2 {
+                d.dispatch(
+                    ve(
+                        k,
+                        u64::try_from(tick).unwrap(),
+                        vec![video(tick, 4, tick % 5 == 0)],
+                        Some(mark(TICK * i128::from(tick + 1))),
+                    ),
+                    now,
+                    &mut sink,
+                )
+                .unwrap();
+            }
+        }
+        let far: Vec<EncodedPacket> = (0..20).map(|i| video(1000 + i, 4, false)).collect();
+        assert_eq!(
+            d.dispatch(ve(1, 4, far, None), now, &mut sink),
+            Err(DispatchError::StagingOverflow)
+        );
+        let r = d.dispatch(
+            ve(1, 5, vec![video(5, 4, true)], Some(mark(TICK * 6))),
+            now,
+            &mut sink,
+        );
+        assert!(
+            r.as_ref().is_err_and(|e| e.is_contained()) || r.is_ok(),
+            "{r:?}"
+        );
+        assert!(!sink.aborted && !d.failed);
+    }
+
+    /// Review findings: only the wedged track of a shared audio event is
+    /// detached, and a late `FinishAudio` after detach + video EOF is ignored.
+    #[test]
+    fn only_the_wedged_track_detaches_and_late_finish_audio_is_ignored() {
+        let t0 = Instant::now();
+        let mut d = RenditionDispatcher::new(cfg(vec![binding(0, 0, 2)], 1, 2)).unwrap();
+        let mut sink = FakeDelivery::new(1);
+        let total = 200_i64;
+        for tick in 0..total {
+            let now = t0 + Duration::from_millis(u64::try_from(tick).unwrap() * 40);
+            let t = i128::from(tick);
+            let u = u64::try_from(tick).unwrap();
+            let _ = d.dispatch(
+                ve(
+                    0,
+                    u,
+                    vec![video(tick, 4, tick % 5 == 0)],
+                    Some(mark(TICK * (t + 1))),
+                ),
+                now,
+                &mut sink,
+            );
+            // Track 0 healthy; track 1 never proves anything.
+            let _ = d.dispatch(
+                ae(
+                    u,
+                    vec![audio(tick, 0)],
+                    vec![Some(mark(TICK * (t + 1))), None],
+                ),
+                now,
+                &mut sink,
+            );
+            d.watchdog(now, &mut sink).expect("no fatal watchdog");
+            for q in &mut sink.queues {
+                while let Ok(Some(w)) = q.pop_at(now) {
+                    drop(w);
+                }
+            }
+        }
+        assert_eq!(
+            d.take_stage_events(),
+            vec![StageEvent::Detached {
+                kind: StageKind::Audio,
+                index: 1
+            }]
+        );
+        assert!(!d.audio[0].detached && d.audio[1].detached);
+        let now = t0 + Duration::from_secs(30);
+        d.dispatch(
+            DispatchEvent::FinishVideo {
+                key_index: 0,
+                packets: vec![],
+            },
+            now,
+            &mut sink,
+        )
+        .unwrap();
+        d.dispatch(
+            DispatchEvent::FinishAudio { packets: vec![] },
+            now,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(d.is_finished());
+        assert_eq!(
+            d.dispatch(
+                DispatchEvent::FinishAudio {
+                    packets: vec![audio(9999, 1)]
+                },
+                now,
+                &mut sink
+            ),
+            Ok(())
+        );
+        assert!(!sink.aborted);
+    }
+
     fn packet(kind: StreamKind, dts: i64, len: usize, rap: bool) -> EncodedPacket {
         let mut raw = if rap {
             Packet::copy(&[0, 0, 0, 1, 0x65, 0x88])

@@ -60,6 +60,15 @@ Tests: `permanently_dead_audio_stage_is_detached_and_video_keeps_flowing` (Progr
 sheds <= 5, RAP re-gates <= 5 per output, detach within the deadline, video flows to all outputs),
 `far_future_clock_stage_cannot_black_out_siblings`, `shed_preserves_data_of_bindings_that_lost_nothing`.
 
+Review-driven hardening (cross-vendor): blocking is re-judged against the CURRENT cursor window (a stage
+that has since proven it is cleared, so a healthy sibling track of a shared audio event is never
+detached with the wedged one); `put` drops a packet inside a shed span BEFORE the `last_dts` lateness
+test (a far-future clock that overflowed one stage cannot make its next live packet fatal); a late
+`FinishAudio`/event after a detach + EOF is ignored; a detach reports loss to the readers of that stage
+and drains at once; a stale base AUDIO stage is detached rather than failing the run (base video
+staleness stays fatal). Tests: `in_apply_far_future_overflow_then_live_dts_is_not_fatal`,
+`only_the_wedged_track_detaches_and_late_finish_audio_is_ignored`.
+
 ## Bounded teardown (19:39 overrun)
 `demand.stop_all()` joined the source-demand worker unboundedly and then waited up to
 `SHUTDOWN_DRAIN` (2 s) for in-flight transitions, then each rail's producers each used their own
