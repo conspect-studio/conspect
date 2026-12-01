@@ -1394,23 +1394,6 @@ export function AudioPage(): JSX.Element {
           ) : null
             }
             rail={
-          <>
-          <div className="lg:hidden">
-            <Button type="button" variant="outline" className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words" aria-expanded={overviewOpen} onClick={(): void => { setOverviewOpen(!overviewOpen); }}>
-              <Trans>Whole mix overview</Trans>
-            </Button>
-          </div>
-          <div className={overviewOpen ? '' : 'hidden lg:block'}>
-          <MixOverview
-            form={form}
-            savedRows={form.routes.map((_, index) => savedRowFor(index))}
-            rowIds={rowIds}
-            diff={draftDiff}
-            sourceNames={sourceNames}
-            inputs={meter.inputs}
-            onRide={ride}
-          />
-          </div>
           <AudioMasterRegion>
             {/* Live program-bus meters (AUD-8): conflated `audio.meter` /
                 `audio.loudness` telemetry; M/S/I/LRA/dBTP against the
@@ -1427,9 +1410,30 @@ export function AudioPage(): JSX.Element {
               </>
             )}
           </AudioMasterRegion>
-          </>
             }
           />
+
+          {/* Whole mix: a titled block in the normal page flow, aligned to
+              the content column with symmetric padding — docked, not a
+              floating rail card, so it never overlaps the PROGRAM row
+              (#661). Collapsible below lg to keep the first fold short;
+              always open at lg+ where it has room beside nothing else. */}
+          <div className="lg:hidden">
+            <Button type="button" variant="outline" className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words" aria-expanded={overviewOpen} onClick={(): void => { setOverviewOpen(!overviewOpen); }}>
+              <Trans>Whole mix overview</Trans>
+            </Button>
+          </div>
+          <div className={overviewOpen ? '' : 'hidden lg:block'}>
+          <MixOverview
+            form={form}
+            savedRows={form.routes.map((_, index) => savedRowFor(index))}
+            rowIds={rowIds}
+            diff={draftDiff}
+            sourceNames={sourceNames}
+            inputs={meter.inputs}
+            onRide={ride}
+          />
+          </div>
 
           {/* The draft banner: what is pending, in the operator's words —
               never a claim that anything is applied. */}
