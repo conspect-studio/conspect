@@ -733,6 +733,7 @@ impl CastStreams {
         id: &str,
         request: super::ladder::LadderRequest,
         offered: Option<&str>,
+        notes: Vec<String>,
     ) -> Result<(), LadderError> {
         let now = self.now_ms();
         let mut inner = self.lock();
@@ -745,7 +746,7 @@ impl CastStreams {
             entry.ladder.probe = Some(probe);
         }
         if let Some(rung) = offered {
-            entry.ladder.offered(rung, request.failed, now);
+            entry.ladder.offered(rung, request.failed, notes, now);
         }
         Self::push_liveness(entry, now);
         Ok(())

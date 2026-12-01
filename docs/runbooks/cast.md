@@ -70,7 +70,7 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
 
    **SRT for the Android TV app** (ADR-0114 slice 6; [design note](../architecture/cast-srt-rung.md)). Config:
    `[cast] ladder = ["srt", "moq", "webrtc", "hls"]`, `android_tv = true`, and
-   `[cast.srt] enabled = true`, `port = 9010`, `latency_ms = 250`, `host = "<public name>"` (default: the
+   `[cast.srt] enabled = true`, `port = 9010`, `latency_ms = 600` (default; 120-2000), `host = "<public name>"` (default: the
    request's `Host`). Needs a build with `srt-libsrt` and a libsrt >= 1.5.7 at run time (below that the
    listener reports `srt-libsrt-too-old` as its error and `srt` is never offered). The listener is a
    dedicated dual-stack `[::]` UDP port, separate from any SRT output (mda001's `srt-multiview` is UDP 9000);

@@ -29,6 +29,9 @@ pub const MAX_H264_PROFILES: usize = 8;
 pub const MAX_SKIP: usize = 4;
 /// Fallbacks remembered per stream (oldest forgotten first).
 pub const MAX_FALLBACKS: usize = 8;
+
+/// `offer_notes` kept per transport.
+pub const MAX_OFFER_NOTES: usize = 8;
 /// `receiver.ua` characters.
 pub const MAX_UA: usize = 200;
 /// `receiver.build` characters.
@@ -223,6 +226,10 @@ pub struct Transport {
     pub resets: Resets,
     /// The receiver's frame watchdog says no frame was presented for 2 s.
     pub stalled: bool,
+    /// Why rungs ahead of `rung` were left out at the last ladder call
+    /// (`srt: kind=chromecast (not android-tv/android)`, `srt: no probe`,
+    /// `srt: skip (receiver memory)`, `srt: no capacity`, ...). Bounded.
+    pub offer_notes: Vec<String>,
     /// When the receiver last reported these figures (Unix ms).
     pub reported_unix_ms: Option<u64>,
 }
@@ -281,8 +288,19 @@ impl LadderState {
     }
 
     /// Record an answered ladder call that offered `rung`.
-    pub(super) fn offered(&mut self, rung: &str, failed: Option<Fallback>, now: u64) {
+    pub(super) fn offered(
+        &mut self,
+        rung: &str,
+        failed: Option<Fallback>,
+        notes: Vec<String>,
+        now: u64,
+    ) {
         let transport = self.transport.get_or_insert_with(Transport::default);
+        transport.offer_notes = notes
+            .into_iter()
+            .take(MAX_OFFER_NOTES)
+            .map(|n| n.chars().take(120).collect())
+            .collect();
         if transport.rung.as_deref() != Some(rung) {
             transport.rung = Some(rung.to_owned());
             transport.since_unix_ms = Some(now);
@@ -324,25 +342,81 @@ pub fn offer(
     served: &[&'static str],
     probe: Option<&ReceiverProbe>,
 ) -> (&'static str, Vec<&'static str>) {
+    let (attach, rest, _) = offer_explained(enabled, served, probe);
+    (attach, rest)
+}
+
+/// [`offer`] plus why each enabled rung was left out, as `rung: reason`
+/// strings (`srt: kind=chromecast-web (not android-tv)`, `srt: no probe`,
+/// `moq: skip`, ...), for the engine log and the transport report.
+///
+/// `need.subtitles` no longer leaves `srt` out: the rung is only ever offered
+/// to the Android TV app (`declares_android_srt`), which renders no `WebVTT`
+/// over SRT either way, and a receiver that stays on `srt` with no subtitle
+/// track beats one that falls to HLS for them (the P0 of constant HLS
+/// fallback). The loss is reported in the reasons as a note.
+#[must_use]
+pub fn offer_explained(
+    enabled: &[String],
+    served: &[&'static str],
+    probe: Option<&ReceiverProbe>,
+) -> (&'static str, Vec<&'static str>, Vec<String>) {
     let no_frames = probe.is_none_or(|p| p.caps.frames.is_none());
     let skipped = |rung: &str| probe.is_some_and(|p| p.skip.iter().any(|s| s.rung == rung));
-    let mut rungs: Vec<&'static str> = enabled
-        .iter()
-        .filter_map(|rung| served.iter().copied().find(|s| *s == rung))
-        .filter(|rung| *rung == "hls" || !(no_frames && NEED_FRAME_COUNTER.contains(rung)))
-        .filter(|rung| *rung == "hls" || !skipped(rung))
-        .filter(|rung| *rung != "srt" || declares_android_srt(probe))
-        // WebVTT subtitles are not carried over SRT (ADR-0114 decision 3,
-        // "MoQ and SRT carry ... no WebVTT subtitles"): a receiver that needs
-        // them is offered the next rung.
-        .filter(|rung| *rung != "srt" || probe.is_none_or(|p| p.need.subtitles != Some(true)))
-        .collect();
+    let mut why: Vec<String> = Vec::new();
+    let mut rungs: Vec<&'static str> = Vec::new();
+    for rung in enabled {
+        let Some(rung) = served.iter().copied().find(|s| *s == rung) else {
+            why.push(format!("{rung}: not served now"));
+            continue;
+        };
+        if rung != "hls" {
+            if no_frames && NEED_FRAME_COUNTER.contains(&rung) {
+                why.push(format!("{rung}: no presented-frame counter"));
+                continue;
+            }
+            if skipped(rung) {
+                why.push(format!("{rung}: skip (receiver memory)"));
+                continue;
+            }
+            if rung == "srt" {
+                if let Some(reason) = srt_refusal(probe) {
+                    why.push(format!("srt: {reason}"));
+                    continue;
+                }
+                if probe.is_some_and(|p| p.need.subtitles == Some(true)) {
+                    why.push("srt: offered; need.subtitles=true, WebVTT not carried".to_owned());
+                }
+            }
+        }
+        rungs.push(rung);
+    }
     rungs.dedup();
     if !rungs.contains(&"hls") {
         rungs.push("hls");
     }
     let attach = rungs.remove(0);
-    (attach, rungs)
+    (attach, rungs, why)
+}
+
+/// Why `srt` is not offered to this receiver; `None` when it is.
+fn srt_refusal(probe: Option<&ReceiverProbe>) -> Option<String> {
+    let Some(p) = probe else {
+        return Some("no probe".to_owned());
+    };
+    if !matches!(p.kind.as_deref(), Some("android-tv" | "android")) {
+        return Some(format!(
+            "kind={} (not android-tv/android)",
+            p.kind.as_deref().unwrap_or("none")
+        ));
+    }
+    if !declares_android_srt(probe) {
+        return Some(format!(
+            "caps.srt={} (need >= 1.5.7)",
+            p.caps.srt.as_deref().unwrap_or("none")
+        ));
+    }
+    None
 }
 
 /// Whether the receiver declares itself the Android TV app with a libsrt at
@@ -966,11 +1040,13 @@ mod tests {
                     ms: Some(i),
                     at_unix_ms: i,
                 }),
+                (0..20).map(|n| format!("srt: note {n}")).collect(),
                 100 + i,
             );
         }
         let t = state.transport_view().unwrap();
         assert_eq!(t.fallbacks.len(), MAX_FALLBACKS);
+        assert_eq!(t.offer_notes.len(), MAX_OFFER_NOTES, "notes are bounded");
         assert_eq!(t.fallbacks[0].ms, Some(12), "oldest forgotten first");
         assert_eq!(t.since_unix_ms, Some(100));
         assert_eq!(t.rung.as_deref(), Some("hls"));
@@ -1004,14 +1080,41 @@ mod tests {
         assert!(parse_transport_report(&serde_json::json!({"state": "playing"})).is_none());
     }
 
-    /// A receiver that must carry `WebVTT` subtitles is not offered `srt`
-    /// (the MPEG-TS program has no subtitle stream); HLS carries them.
+    /// A subtitle need does not push the Android TV app off `srt` (it has no
+    /// `WebVTT` over SRT either way); the note says so.
     #[test]
-    fn a_receiver_needing_subtitles_is_not_offered_srt() {
+    fn a_subtitle_need_does_not_block_srt_but_is_noted() {
         let all: Vec<String> = ["srt", "hls"].map(String::from).to_vec();
         let mut probe = android(probe_with(Some(FrameCounter::Rvfc), &[]));
-        assert_eq!(offer(&all, &["srt", "hls"], Some(&probe)).0, "srt");
         probe.need.subtitles = Some(true);
-        assert_eq!(offer(&all, &["srt", "hls"], Some(&probe)).0, "hls");
+        let (attach, _, why) = offer_explained(&all, &["srt", "hls"], Some(&probe));
+        assert_eq!(attach, "srt");
+        assert!(
+            why.iter().any(|w| w.contains("WebVTT not carried")),
+            "{why:?}"
+        );
+    }
+
+    #[test]
+    fn dropped_rungs_carry_a_reason() {
+        let all: Vec<String> = ["srt", "moq", "hls"].map(String::from).to_vec();
+        let served = ["srt", "hls"];
+        let (a, _, why) = offer_explained(&all, &served, None);
+        assert_eq!(a, "hls");
+        assert!(why.contains(&"srt: no probe".to_owned()), "{why:?}");
+        assert!(why.contains(&"moq: not served now".to_owned()), "{why:?}");
+        let mut web = probe_with(Some(FrameCounter::Rvfc), &[]);
+        web.kind = Some("chromecast".to_owned());
+        let (_, _, why) = offer_explained(&all, &served, Some(&web));
+        assert!(
+            why.iter().any(|w| w.starts_with("srt: kind=chromecast")),
+            "{why:?}"
+        );
+        let skip = android(probe_with(Some(FrameCounter::Rvfc), &["srt"]));
+        let (_, _, why) = offer_explained(&all, &served, Some(&skip));
+        assert!(
+            why.contains(&"srt: skip (receiver memory)".to_owned()),
+            "{why:?}"
+        );
     }
 }

@@ -572,7 +572,7 @@ mod attachments {
                 crate::cast_streams::ladder::parse_request(br#"{"v":1}"#, streams.now_ms())
                     .unwrap();
             streams
-                .record_ladder(&claim.id, request, Some("moq"))
+                .record_ladder(&claim.id, request, Some("moq"), Vec::new())
                 .unwrap();
         }
         assert!(streams.lookup(&claim.token).is_some());

@@ -5,9 +5,10 @@ decision 7. Two rungs: SRT (AES-256, MPEG-TS) and HLS. Not a Cargo workspace mem
 
 Opened by hand it shows "Cast from Conspect to this TV" and the app version. Launched by a cast, it validates
 the LOAD URL (https, `/cast/<token>/master.m3u8`, 43-char token, no credentials, query or fragment), asks
-`POST /cast/<token>/ladder`, tries SRT (2.0 s to the first frame), else plays HLS and remembers the SRT failure
-for that engine origin for 15 minutes, during which its launch checker declines Cast launches and the Web
-Receiver loads. The token is held in memory only. The SRT passphrase is derived from the token and the one-time
+`POST /cast/<token>/ladder`, tries SRT (5 s to the first frame, two automatic retries with 1 s / 3 s backoff on a fresh
+negotiation), else plays HLS and remembers the SRT failure for that engine origin for 60 seconds (cleared at
+once when SRT next renders a frame); the memory only feeds the ladder `skip` and never declines a Cast launch.
+A stock Chromecast (Web Receiver) can never do SRT: it has no libsrt and no raw sockets. The token is held in memory only. The SRT passphrase is derived from the token and the one-time
 `sid` (ADR decision 5.7) and set as a socket option, never in a URL.
 
 ## Build

@@ -128,17 +128,15 @@ class LossRecoveryTest {
         assertEquals(LossAction.CONTINUE_IN_CONNECTION, policy.onLoss(1000)) // no reopen, no step-down
     }
 
-    @Test fun morethanThreeLossesInAMinuteStepDown() {
+    @Test fun moreThanEightLossesInAMinuteStepDown() {
         val p = LossPolicy()
-        assertEquals(LossAction.CONTINUE_IN_CONNECTION, p.onLoss(0))
-        assertEquals(LossAction.CONTINUE_IN_CONNECTION, p.onLoss(1))
-        assertEquals(LossAction.CONTINUE_IN_CONNECTION, p.onLoss(2))
-        assertEquals(LossAction.STEP_DOWN, p.onLoss(3))
+        for (i in 0 until 8) assertEquals(LossAction.CONTINUE_IN_CONNECTION, p.onLoss(i.toLong()))
+        assertEquals(LossAction.STEP_DOWN, p.onLoss(8))
     }
 
     @Test fun liveEdgeSeekOnlyInsideTheBuffer() {
-        assertNull(LiveEdge.seekTargetMs(10_000, 10_500, 800, 100)) // offset ok
-        assertEquals(11_700L, LiveEdge.seekTargetMs(10_000, 12_000, 1_800, 100))
-        assertNull(LiveEdge.seekTargetMs(10_000, 10_200, 1_800, 100)) // not buffered: no seek, no reopen
+        assertNull(LiveEdge.seekTargetMs(10_000, 10_500, 2_800, 100)) // offset ok
+        assertEquals(13_700L, LiveEdge.seekTargetMs(10_000, 15_000, 3_800, 100))
+        assertNull(LiveEdge.seekTargetMs(10_000, 10_200, 3_800, 100)) // not buffered: no seek, no reopen
     }
 }

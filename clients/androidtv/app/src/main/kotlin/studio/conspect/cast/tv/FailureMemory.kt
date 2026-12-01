@@ -28,7 +28,8 @@ class PrefsFailureStore(context: Context) : FailureStore {
     }
 }
 
-/** The SRT failure memory of ADR-0114 decision 2 (Selection, 5): 15 minutes per engine origin. */
+/** The SRT failure memory of ADR-0114 decision 2 (Selection, 5): 60 seconds per engine origin,
+ * cleared the moment SRT plays a frame again (a hiccup must not disable SRT for long). */
 class FailureMemory(private val store: FailureStore, private val clock: Clock) {
     fun remember(origin: String) {
         store.put(origin, clock.nowMs() + TTL_MS)
@@ -45,12 +46,17 @@ class FailureMemory(private val store: FailureStore, private val clock: Clock) {
         return ((left + 999) / 1000).toInt()
     }
 
+    /** SRT played: forget the failure at once. */
+    fun forget(origin: String) {
+        store.remove(origin)
+    }
+
     fun isActive(origin: String): Boolean = secondsLeft(origin) > 0
 
     /** True when any origin is in memory: the launch checker cannot see the origin of a LAUNCH. */
     fun anyActive(): Boolean = store.all().keys.toList().any { isActive(it) }
 
     companion object {
-        const val TTL_MS: Long = 15L * 60L * 1000L
+        const val TTL_MS: Long = 60L * 1000L
     }
 }

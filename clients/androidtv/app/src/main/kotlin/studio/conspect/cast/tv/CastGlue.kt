@@ -18,18 +18,18 @@ class CastReceiverOptionsProvider : ReceiverOptionsProvider {
         val memory = FailureMemory(PrefsFailureStore(context.applicationContext), Clock { System.currentTimeMillis() })
         return CastReceiverOptions.Builder(context)
             .setCustomNamespaces(listOf(CAST_NAMESPACE))
-            .setLaunchRequestChecker(DeclineWhileSrtFailed(memory))
+            .setLaunchRequestChecker(AcceptEveryLaunch())
             .build()
     }
 }
 
 /**
- * Declines a Cast launch while the SRT failure memory is active; the platform then loads the Web Receiver
- * (MoQ, WebRTC, HLS). A launch request carries no engine origin, so any active origin declines.
+ * Accepts every Cast launch. A launch request carries no engine origin, so the old "decline while any origin failed"
+ * rule sent every origin to the Web Receiver (HLS) after one SRT hiccup. SRT failure memory is applied per origin at
+ * the ladder call (`skip`), never at launch.
  */
-class DeclineWhileSrtFailed(private val memory: FailureMemory) : CastReceiverOptions.LaunchRequestChecker {
-    override fun checkLaunchRequestSupported(request: CastLaunchRequest): Task<Boolean> =
-        Tasks.forResult(!memory.anyActive())
+class AcceptEveryLaunch : CastReceiverOptions.LaunchRequestChecker {
+    override fun checkLaunchRequestSupported(request: CastLaunchRequest): Task<Boolean> = Tasks.forResult(true)
 }
 
 /** The LOAD data check; a rejected load answers LOAD_FAILED without echoing the URL. */
