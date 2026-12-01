@@ -111,6 +111,13 @@ loads the Web Receiver, which has the MoQ and WebRTC rungs. Cited: "If a request
 is loaded instead of launching natively into the ATV app"
 ([Android TV receiver core features](https://developers.google.com/cast/docs/android_tv_receiver/core_features)).
 
+> **Amended (PR #672, P0 constant HLS fallback).** The launch checker no longer declines: a launch request carries no
+> engine origin, so one SRT hiccup sent every origin to the Web Receiver. The app now retries SRT twice (1 s, 3 s
+> backoff, fresh negotiation), the failure memory is 60 s and is cleared by the next SRT frame, and the memory only
+> feeds the ladder `skip` (HLS for the app's session). The Web Receiver rungs (MoQ, WebRTC) are therefore reached from
+> the app's session only when the operator casts to a device without the app, or the app declines for another reason
+> (not installed, build too old). Accepted cost: an Android TV with SRT blocked stays on HLS inside the app, not MoQ.
+
 #### Selection
 
 The sender does not choose a rung and does not change. Its LOAD stays `<origin>/cast/<token>/master.m3u8`.
