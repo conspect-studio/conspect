@@ -1121,6 +1121,25 @@ mod tests;
 #[cfg(test)]
 mod name_tests {
     #[test]
+    fn slot_guard_releases_the_slot_on_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let live = Arc::new(AtomicUsize::new(1));
+        let held = Arc::clone(&live);
+        let joined = std::thread::spawn(move || {
+            let _slot = super::SlotGuard(held);
+            std::panic::panic_any("writer unwind");
+        })
+        .join();
+        assert!(joined.is_err(), "the thread panicked");
+        assert_eq!(
+            live.load(Ordering::Acquire),
+            0,
+            "slot released while unwinding"
+        );
+    }
+
+    #[test]
     fn menu_names_are_bounded_and_printable() {
         assert_eq!(super::menu_name("a\u{7}\"b"), "ab");
         assert_eq!(super::menu_name(&"x".repeat(500)).len(), 64);

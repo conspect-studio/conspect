@@ -350,11 +350,9 @@ pub fn offer(
 /// strings (`srt: kind=chromecast-web (not android-tv)`, `srt: no probe`,
 /// `moq: skip`, ...), for the engine log and the transport report.
 ///
-/// `need.subtitles` no longer leaves `srt` out: the rung is only ever offered
-/// to the Android TV app (`declares_android_srt`), which renders no `WebVTT`
-/// over SRT either way, and a receiver that stays on `srt` with no subtitle
-/// track beats one that falls to HLS for them (the P0 of constant HLS
-/// fallback). The loss is reported in the reasons as a note.
+/// A receiver whose session needs `WebVTT` subtitles is not offered `srt`:
+/// the MPEG-TS program has no subtitle stream (ADR-0114 decision 3), so
+/// staying on `srt` would silently drop them. `hls` carries them.
 #[must_use]
 pub fn offer_explained(
     enabled: &[String],
@@ -385,7 +383,8 @@ pub fn offer_explained(
                     continue;
                 }
                 if probe.is_some_and(|p| p.need.subtitles == Some(true)) {
-                    why.push("srt: offered; need.subtitles=true, WebVTT not carried".to_owned());
+                    why.push("srt: need.subtitles=true (WebVTT not carried)".to_owned());
+                    continue;
                 }
             }
         }
@@ -1080,17 +1079,19 @@ mod tests {
         assert!(parse_transport_report(&serde_json::json!({"state": "playing"})).is_none());
     }
 
-    /// A subtitle need does not push the Android TV app off `srt` (it has no
-    /// `WebVTT` over SRT either way); the note says so.
+    /// A receiver that must carry `WebVTT` subtitles is not offered `srt`
+    /// (the MPEG-TS program has no subtitle stream); HLS carries them, and
+    /// the reason is noted.
     #[test]
-    fn a_subtitle_need_does_not_block_srt_but_is_noted() {
+    fn a_receiver_needing_subtitles_is_not_offered_srt() {
         let all: Vec<String> = ["srt", "hls"].map(String::from).to_vec();
         let mut probe = android(probe_with(Some(FrameCounter::Rvfc), &[]));
+        assert_eq!(offer(&all, &["srt", "hls"], Some(&probe)).0, "srt");
         probe.need.subtitles = Some(true);
         let (attach, _, why) = offer_explained(&all, &["srt", "hls"], Some(&probe));
-        assert_eq!(attach, "srt");
+        assert_eq!(attach, "hls");
         assert!(
-            why.iter().any(|w| w.contains("WebVTT not carried")),
+            why.contains(&"srt: need.subtitles=true (WebVTT not carried)".to_owned()),
             "{why:?}"
         );
     }
