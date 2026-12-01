@@ -899,7 +899,7 @@ function MixOverview({
             </span>
           )}
           <span className="text-xs text-muted-foreground">
-            <Trans>Live program meters are in the PROGRAM region below.</Trans>
+            <Trans>Live program meters are in the PROGRAM region above.</Trans>
           </span>
         </li>
         {/* With zero routes the card is reduced to its PROGRAM counters row

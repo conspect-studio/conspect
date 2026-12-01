@@ -7270,8 +7270,8 @@ msgid "Live preview of input {0}"
 msgstr "Live preview of input {0}"
 
 #: src/pages/AudioPage.tsx:902
-msgid "Live program meters are in the PROGRAM region below."
-msgstr "Live program meters are in the PROGRAM region below."
+msgid "Live program meters are in the PROGRAM region above."
+msgstr "Live program meters are in the PROGRAM region above."
 
 #: src/pages/MonitoringPage.tsx:219
 msgid "Live program output"
