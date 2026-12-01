@@ -23,7 +23,7 @@ const hardStop = setTimeout(() => { console.error('hard timeout'); process.exit(
 function receiverConfig(which) {
   const src = fs.readFileSync(path.join(RECEIVER_DIR, 'receiver.js'), 'utf8');
   const grab = (name) => { const s = src.indexOf(`var ${name} = {`); const e = src.indexOf('\n  };', s) + 5; return s < 0 ? null : src.slice(s, e); };
-  const consts = [/var PRESENTATION_DELAY_S = [0-9.]+;/, /var FAST_PRESENTATION_DELAY_S = [0-9.]+;/, /var RETRY = \{[^}]*\};/].map((r) => (r.exec(src) || [''])[0]).join('\n');
+  const consts = [/var PRESENTATION_DELAY_S = [0-9.]+;/, /var FAST_PRESENTATION_DELAY_S = [0-9.]+;/, /var FAST_REBUFFERING_GOAL_S = [0-9.]+;/, /var RETRY = \{[^}]*\};/].map((r) => (r.exec(src) || [''])[0]).join('\n');
   const body = `${consts}\n${grab('SHAKA_CONFIG')}\n${grab('FAST_SHAKA_CONFIG')}\nreturn { SHAKA_CONFIG, FAST_SHAKA_CONFIG };`;
   const c = new Function(body)();
   return which === 'fast' ? c.FAST_SHAKA_CONFIG : c.SHAKA_CONFIG;

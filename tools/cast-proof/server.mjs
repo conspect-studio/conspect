@@ -10,6 +10,9 @@
 //                 bodies are replaced by noise for `seconds`: a decode failure, fatal in the player; delay404:
 //                 master.m3u8 alone is held for `seconds` then answered 404, everything else serves normally)
 //   POST /_map {token, target}         add or replace a token mapping;  GET /_requests  request log per token
+//   jitter (API only, setJitter({everyMs, minMs, maxMs})): every `everyMs` the media playlists (not master) freeze at their
+//                 current content for a random minMs..maxMs, then jump to the live one: segments are published late and in a
+//                 burst, like a starved encoder on a loaded host (measured: p99 1.75 s, max 3.5 s per 1 s segment).
 //   --tls-port N --tls-key F --tls-cert F : the same routes over HTTPS as well (self-signed, see make-cert.sh).
 //   The engine serves the receiver over HTTPS; CAF loads Shaka from a protocol-relative URL
 //   (//ajax.googleapis.com/...), so only an https page satisfies the production CSP unchanged.
@@ -41,6 +44,7 @@ export async function startServer(opts = {}) {
   const requests = [];                                       // {at, token, file, status}
   const lastReportAt = new Map();
   let fault = { mode: 'none', until: 0, bps: 0, token: null };
+  let jitter = null;                                         // {everyMs, minMs, maxMs, nextAt, until, frozen: Map(file -> Buffer), gaps: []}
   const held = new Set();                                    // release callbacks of stalled responses
 
   const note = (token, file, status) => { requests.push({ at: Date.now(), token, file, status }); if (requests.length > 20000) requests.splice(0, 5000); };
@@ -82,6 +86,20 @@ export async function startServer(opts = {}) {
     } else write();
   }
 
+  // Frozen playlists during a gap; the gap list records when each one started and how long it lasted.
+  function jitterPlaylist(token, file, buf) {
+    const t = Date.now(); const j = jitter;
+    if (j.until && t >= j.until) { j.until = 0; j.frozen.clear(); }
+    if (!j.until && t >= j.nextAt) {
+      const ms = j.minMs + Math.random() * (j.maxMs - j.minMs);
+      j.until = t + ms; j.nextAt = t + j.everyMs; j.gaps.push({ at: t, ms: Math.round(ms) });
+    }
+    if (!j.until) return buf;
+    const key = token + '/' + file;
+    if (!j.frozen.has(key)) j.frozen.set(key, buf);
+    return j.frozen.get(key);
+  }
+
   function media(req, res, token, file, cors) {
     // A mapping may carry a format experiment: "<dir or base>#holdback=<seconds>" inserts
     // #EXT-X-SERVER-CONTROL:HOLD-BACK=<seconds> into every media playlist served under the token.
@@ -116,6 +134,7 @@ export async function startServer(opts = {}) {
     fs.readFile(path.join(target, file), (err, raw) => {
       if (err) { note(token, file, 404); res.writeHead(404, cors); return res.end(); }
       let buf = patch(raw);
+      if (jitter && ext === '.m3u8' && file !== 'master.m3u8') buf = jitterPlaylist(token, file, buf);
       if (f && f.mode === 'corrupt' && ext === '.m4s' && Date.now() < f.until) { buf = Buffer.from(buf); for (let i = 0; i < buf.length; i++) buf[i] = (i * 2654435761) >>> 24; }
       note(token, file, 200);
       if (req.method === 'HEAD') { res.writeHead(200, { ...headers, 'content-length': buf.length }); return res.end(); }
@@ -188,6 +207,8 @@ export async function startServer(opts = {}) {
       if (fault.mode !== 'stall') release();
       return fault;
     },
+    setJitter: (o) => { jitter = o ? { everyMs: 30000, minMs: 2500, maxMs: 3500, ...o, nextAt: Date.now() + (o.firstMs || 15000), until: 0, frozen: new Map(), gaps: [] } : null; return jitter; },
+    jitterGaps: () => (jitter ? jitter.gaps : []),
     requestsSince: (token, sinceMs) => requests.filter((r) => r.token === token && r.at >= sinceMs),
     close: async () => {
       release();
