@@ -929,6 +929,10 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
                         "the source demand worker did not stop within the exit budget; detaching"
                     );
                     drop(handle);
+                    // The worker may still be inside a step: leave the lease
+                    // books to it (and to the Arc drop) rather than mutate
+                    // them under a live worker. The process is exiting.
+                    return;
                 } else if handle.join().is_err() {
                     tracing::error!("the source demand worker panicked");
                 }
@@ -3032,6 +3036,27 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(lock(&fake.running).get("slow"), Some(&Rails::NONE));
         assert_eq!(manager.status("slow").running, Rails::NONE);
+        drop(lease);
+    }
+
+    /// #663: a budgeted stop returns within the budget even with a start
+    /// wedged, and the late start still tears itself down.
+    #[test]
+    fn stop_all_within_is_bounded_by_its_budget() {
+        let fake = Arc::new(Fake::default());
+        lock(&fake.wedged).insert("slow".to_owned());
+        let manager = manager(&fake, 10);
+        let lease = manager.acquire("slow", Rails::VIDEO, tag("x"), None);
+        wait("opening", || {
+            manager.status("slow").starting == Some(StartingPhase::Opening)
+        });
+        let started = Instant::now();
+        manager.stop_all_within(Some(Duration::from_millis(200)));
+        assert!(started.elapsed() < Duration::from_millis(1500), "bounded");
+        lock(&fake.wedged).clear();
+        wait("the late start is stopped", || {
+            lock(&fake.running).get("slow") == Some(&Rails::NONE)
+        });
         drop(lease);
     }
 

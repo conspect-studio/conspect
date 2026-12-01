@@ -53,9 +53,7 @@ use crate::binding_delivery::{
     BindingDelivery, BindingPolicy, BindingStatus, DeliveryLimits, WindowDelivery,
 };
 use crate::format_convert::{black_at, FormatConvert};
-use crate::rendition_dispatch::{
-    BindingConfig, DispatchConfig, DispatchError, DtsTimeBase, RenditionDispatcher,
-};
+use crate::rendition_dispatch::{BindingConfig, DispatchConfig, DtsTimeBase, RenditionDispatcher};
 use crate::rendition_workers::{BakedTick, DispatchEvent, RenditionWorker, VideoEncodeWorker};
 use crate::routing_aux::{AuxCanvas, AuxFormat};
 
@@ -1033,7 +1031,7 @@ fn lane_consumer(
                     video_tick = Some(video_tick.map_or(*tick, |t| t.max(*tick)));
                 }
                 if let Err(e) = dispatcher.dispatch(event, Instant::now(), &mut delivery) {
-                    if !matches!(e, DispatchError::Admission { .. }) {
+                    if !e.is_contained() {
                         failed = Some(e);
                         break;
                     }
@@ -1041,7 +1039,7 @@ fn lane_consumer(
             }
             for event in gate.release(video_tick, video_done) {
                 if let Err(e) = dispatcher.dispatch(event, Instant::now(), &mut delivery) {
-                    if !matches!(e, DispatchError::Admission { .. }) {
+                    if !e.is_contained() {
                         failed = Some(e);
                         break 'events;
                     }

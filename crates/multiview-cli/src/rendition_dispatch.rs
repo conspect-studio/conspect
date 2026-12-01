@@ -255,6 +255,12 @@ struct StreamStage {
     /// Its staged windows were dropped (`clear`: a retired or failed key,
     /// review V1): its watermark no longer proves a window it holds.
     emptied: bool,
+    /// #663: after a staging shed, packets of windows below this index belong
+    /// to the shed span and are dropped (counted by the caller), never staged
+    /// and never `LatePacket`.
+    floor: i128,
+    /// Highest window index of any packet this stage has been offered.
+    max_index: i128,
 }
 impl StreamStage {
     fn new() -> Self {
@@ -267,15 +273,18 @@ impl StreamStage {
             last_dts: None,
             first_unproved: None,
             emptied: false,
+            floor: i128::MIN,
+            max_index: i128::MIN,
         }
     }
+    /// Stage one packet. `Ok(false)`: dropped as part of a shed span.
     fn put(
         &mut self,
         packet: EncodedPacket,
         time_base: DtsTimeBase,
         cadence: Rational,
         now: Instant,
-    ) -> Result<(), DispatchError> {
+    ) -> Result<bool, DispatchError> {
         let dts = packet
             .dts()
             .and_then(|value| time_base.nanos(value))
@@ -303,6 +312,10 @@ impl StreamStage {
         } else {
             exact_index
         };
+        self.max_index = self.max_index.max(index);
+        if index < self.floor {
+            return Ok(false);
+        }
         if self.windows.back().is_some_and(|w| index < w.index) {
             return Err(DispatchError::LatePacket);
         }
@@ -340,7 +353,7 @@ impl StreamStage {
         self.last_dts = Some(dts);
         self.staged_packets = packets;
         self.staged_bytes = bytes;
-        Ok(())
+        Ok(true)
     }
     fn advance(&mut self, watermark: Option<DtsWatermark>) -> Result<(), DispatchError> {
         if let Some(bound) = watermark.map(|w| w.complete_before_ns) {
@@ -648,6 +661,10 @@ pub(crate) struct RenditionDispatcher {
     groups: Vec<GroupMove>,
     failed: bool,
     finished: bool,
+    /// #663: windows below this index were staged around a shed; one that is
+    /// missing a stage's packets is a gap, discarded whole (never offered as
+    /// video-only), so no output is shaped by a partial window.
+    gap_below: i128,
     /// Rate limit for the shed log line (#663).
     last_shed_log: Option<Instant>,
 }
@@ -740,6 +757,7 @@ impl RenditionDispatcher {
             groups: Vec::new(),
             failed: false,
             finished: false,
+            gap_below: i128::MIN,
             last_shed_log: None,
         })
     }
@@ -753,6 +771,7 @@ impl RenditionDispatcher {
         if self.failed || self.finished {
             return Err(DispatchError::InvalidEvent);
         }
+        let event_max = self.event_max_index(&event);
         let dynamic_event = matches!(
             &event,
             DispatchEvent::Video { key_index, .. } | DispatchEvent::FinishVideo { key_index, .. }
@@ -770,7 +789,7 @@ impl RenditionDispatcher {
             self.check_global_budget(&event)
         } {
             if error == DispatchError::StagingOverflow {
-                self.shed_and_resync(now, delivery);
+                self.shed_and_resync(event_max, now, delivery);
             } else {
                 self.fail();
                 delivery.abort();
@@ -802,7 +821,7 @@ impl RenditionDispatcher {
                 // #663 / invariant #10: a full staging buffer is a stall, not
                 // an invariant break. Shed it, make every output re-gate on a
                 // fresh RAP, resync the window cursor and carry on.
-                self.shed_and_resync(now, delivery);
+                self.shed_and_resync(event_max, now, delivery);
             } else {
                 self.fail();
                 delivery.abort();
@@ -810,6 +829,38 @@ impl RenditionDispatcher {
             return Err(error);
         }
         Ok(())
+    }
+    /// Highest window index among the packets of a base-stage event (used to
+    /// resume past them after a shed). `None` for a dynamic or empty event.
+    fn event_max_index(&self, event: &DispatchEvent) -> Option<i128> {
+        let (packets, video_key) = match event {
+            DispatchEvent::Video {
+                key_index, packets, ..
+            }
+            | DispatchEvent::FinishVideo { key_index, packets } => {
+                if *key_index >= self.base_video {
+                    return None;
+                }
+                (packets, Some(*key_index))
+            }
+            DispatchEvent::Audio { packets, .. } | DispatchEvent::FinishAudio { packets } => {
+                (packets, None)
+            }
+        };
+        packets
+            .iter()
+            .filter_map(|p| {
+                let tb = match (video_key, p.kind()) {
+                    (Some(k), _) => self.video_time_base.get(k)?,
+                    (None, StreamKind::Audio) => self.audio_time_base.first()?,
+                    (None, StreamKind::AudioTrack(n)) => {
+                        self.audio_time_base.get(usize::from(n) + 1)?
+                    }
+                    _ => return None,
+                };
+                tb.window_index(p.dts()?, self.cadence)
+            })
+            .max()
     }
     fn check_global_budget(&self, event: &DispatchEvent) -> Result<(), DispatchError> {
         let packets = match event {
@@ -854,7 +905,8 @@ impl RenditionDispatcher {
         if count > MAX_STAGED_PACKETS || total > MAX_STAGED_BYTES {
             return Err(DispatchError::StagingOverflow);
         }
-        self.video
+        if !self
+            .video
             .get_mut(index)
             .ok_or(DispatchError::InvalidEvent)?
             .put(
@@ -865,7 +917,11 @@ impl RenditionDispatcher {
                     .ok_or(DispatchError::InvalidEvent)?,
                 self.cadence,
                 now,
-            )?;
+            )?
+        {
+            // Dropped as part of a shed span (#663): never counted.
+            return Ok(());
+        }
         self.global_staged_packets = count;
         self.global_staged_bytes = total;
         Ok(())
@@ -888,7 +944,8 @@ impl RenditionDispatcher {
         if count > MAX_STAGED_PACKETS || total > MAX_STAGED_BYTES {
             return Err(DispatchError::StagingOverflow);
         }
-        self.audio
+        if !self
+            .audio
             .get_mut(index)
             .ok_or(DispatchError::InvalidEvent)?
             .put(
@@ -899,7 +956,11 @@ impl RenditionDispatcher {
                     .ok_or(DispatchError::InvalidEvent)?,
                 self.cadence,
                 now,
-            )?;
+            )?
+        {
+            // Dropped as part of a shed span (#663): never counted.
+            return Ok(());
+        }
         self.global_staged_packets = count;
         self.global_staged_bytes = total;
         Ok(())
@@ -1926,6 +1987,8 @@ impl RenditionDispatcher {
                 .map(|s| s.take(index))
                 .collect();
             let audio: Vec<Vec<_>> = self.audio.iter_mut().map(|s| s.take(index)).collect();
+            let gap = index < self.gap_below
+                && (video.iter().take(bv).any(Vec::is_empty) || audio.iter().any(Vec::is_empty));
             let removed_packets = video.iter().chain(&audio).map(Vec::len).sum::<usize>();
             let removed_bytes = video
                 .iter()
@@ -1942,6 +2005,10 @@ impl RenditionDispatcher {
                 u64::try_from(end.checked_sub(start).ok_or(DispatchError::InvalidEvent)?)
                     .map_err(|_| DispatchError::InvalidEvent)?,
             );
+            if gap {
+                self.counters.dropped_pending = self.counters.dropped_pending.saturating_add(1);
+                continue;
+            }
             for binding in &mut self.bindings {
                 let mut keys: Vec<usize> = Vec::new();
                 for k in [
@@ -2035,39 +2102,36 @@ impl RenditionDispatcher {
     /// window cursor to the earliest window the stages can still produce, so
     /// no packet that arrives later is `LatePacket`. Counted; logged at most
     /// once a second. The dispatcher stays usable: it never sets `failed`.
-    fn shed_and_resync<D: WindowDelivery>(&mut self, now: Instant, delivery: &mut D) {
+    fn shed_and_resync<D: WindowDelivery>(
+        &mut self,
+        event_max: Option<i128>,
+        now: Instant,
+        delivery: &mut D,
+    ) {
         let bv = self.base_video;
-        let mut cursor: Option<i128> = None;
-        let mut unproven = false;
+        let mut resume = event_max.unwrap_or(i128::MIN);
         for stage in self.video.iter_mut().take(bv).chain(&mut self.audio) {
             stage.windows.clear();
             stage.staged_packets = 0;
             stage.staged_bytes = 0;
-            stage.first_unproved = None;
-            if stage.finished {
-                continue;
+            // The stall clock is NOT reset: an unproven stage stays unproven.
+            resume = resume.max(stage.max_index);
+        }
+        if let Some(next) = self.next_window {
+            // Resume after every window any stage has seen (or lost in the
+            // failing event): no partial window is ever produced, a stalled
+            // stage's backlog below the floor is dropped on arrival, and the
+            // cursor jumps in O(1) however long the stall was.
+            let resume = resume.saturating_add(1).max(next);
+            for stage in self.video.iter_mut().take(bv).chain(&mut self.audio) {
+                stage.floor = resume;
             }
-            // Future DTS of this stage are >= its watermark (or its last DTS).
-            match stage.watermark {
-                Some(bound) => {
-                    let w = bound.max(stage.last_dts.unwrap_or(bound));
-                    let idx = w
-                        .checked_mul(i128::from(self.cadence.num))
-                        .map(|n| n.div_euclid(i128::from(self.cadence.den) * 1_000_000_000));
-                    cursor = match (cursor, idx) {
-                        (Some(c), Some(i)) => Some(c.min(i)),
-                        (None, Some(i)) => Some(i),
-                        (c, None) => c,
-                    };
-                }
-                None => unproven = true,
-            }
+            self.next_window = Some(resume);
+            self.gap_below =
+                resume.saturating_add(i128::try_from(MAX_STAGED_WINDOWS).unwrap_or(16));
         }
         self.global_staged_packets = 0;
         self.global_staged_bytes = 0;
-        if let (false, Some(c), Some(next)) = (unproven, cursor, self.next_window) {
-            self.next_window = Some(next.max(c));
-        }
         for binding in &self.bindings {
             delivery.report_loss(binding.output_index, OfferError::ProducerLoss);
         }
@@ -3020,6 +3084,17 @@ mod tests {
         assert!(
             sink.windows.len() > before,
             "output must receive windows again after the stall clears"
+        );
+        // No gap/video-only window may reach the output after the shed: every
+        // window offered post-recovery carries video AND audio (>= 2 packets).
+        assert!(
+            sink.windows[before..].iter().all(|&(_, n)| n >= 2),
+            "post-shed windows must be whole A/V windows: {:?}",
+            &sink.windows[before..]
+        );
+        assert!(
+            d.next_window.is_some_and(|n| n >= i128::from(total)),
+            "cursor must have resynced past the shed span in O(1)"
         );
         assert!(!sink.aborted);
     }
