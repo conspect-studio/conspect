@@ -1462,16 +1462,20 @@ export function AudioPage(): JSX.Element {
           <PendingTrackWarning impacts={pendingImpacts} />
 
           <div data-testid="audio-toolbar" className="order-first sticky top-0 z-10 flex flex-wrap items-center gap-2 border-b bg-background/95 py-2 lg:justify-end">
-            <Button
-              type="button"
-              variant="outline"
-              data-testid="audio-add-route"
-              className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words px-4"
-              onClick={addRoute}
-            >
-              <Plus aria-hidden="true" />
-              <Trans>Add route</Trans>
-            </Button>
+            {/* Zero routes: the empty-state primary button (above) is the
+                ONLY "Add route" action — no duplicate toolbar copy (#661). */}
+            {form.routes.length > 0 ? (
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="audio-add-route"
+                className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words px-4"
+                onClick={addRoute}
+              >
+                <Plus aria-hidden="true" />
+                <Trans>Add route</Trans>
+              </Button>
+            ) : null}
             {form.routes.length > 1 ? (
               <Button type="button" variant="outline" data-testid="audio-bank-toggle" className="hidden h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words px-3 md:inline-flex" aria-expanded={bankExpanded} onClick={(): void => { setBankExpanded(!bankExpanded); }}>
                 {bankExpanded ? <Trans>Show selected channel</Trans> : <Trans>Show all channels</Trans>}
