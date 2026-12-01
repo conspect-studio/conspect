@@ -164,6 +164,15 @@
     var c = ctx();
     var S = st;
     if (!S || !c || (rung !== 'moq' && rung !== 'webrtc') || S.tried[rung]) { return; }
+    // The device's own feature tests: never swap the picture to a rung this browser cannot run (the swap itself
+    // is what makes the TV buffer). The engine leaves such a rung out too; this guards an older answer.
+    var caps = c.caps || null;
+    if (caps && ((rung === 'moq' && (caps.wt === false || caps.mse === false)) || (rung === 'webrtc' && caps.rtc === false))) {
+      info('rung', rung, 'not supported by this browser: staying on HLS');
+      S.tried[rung] = true;
+      if (P.rememberFailure && storage()) { P.rememberFailure(storage(), rung, REMEMBER_S, Date.now()); }
+      return;
+    }
     var need = S.env.need ? S.env.need() : { subtitles: false, audio: null };
     if (need.subtitles) { info('subtitles needed: staying on HLS'); return; }
     var want = audioIndexFor(need.audio, S.rows);
