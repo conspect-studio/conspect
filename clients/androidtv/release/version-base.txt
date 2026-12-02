@@ -1,0 +1,5 @@
+# ADR-0115 release identity: versionCode = BASE + MAJOR*1_000_000 + MINOR*1_000 + PATCH.
+# Fixed forever once the first bundle is uploaded. Chosen 2026-12-01: no bundle of studio.conspect.cast.tv
+# has been uploaded to Play (only debug code 1 was sideloaded). Bootstrap step 2 must confirm in Console that
+# every existing code is below BASE; the publisher also refuses any code not above Play's highest bundle.
+100000000

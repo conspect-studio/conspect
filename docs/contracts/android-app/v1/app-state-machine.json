@@ -1,0 +1,38 @@
+{
+  "schema": "conspect.android-app.state-machine/v1",
+  "status": "proposed (ADR-0115 slice 0); no runtime route or grant is enabled by this file",
+  "states": ["unlinked", "pending", "linked", "offline", "ready", "active"],
+  "initial": "unlinked",
+  "transitions": [
+    {"from": "unlinked", "event": "device_authorization_ok", "to": "pending"},
+    {"from": "pending", "event": "token_authorization_pending", "to": "pending"},
+    {"from": "pending", "event": "token_slow_down", "to": "pending", "effect": "interval += 5s for all later polls"},
+    {"from": "pending", "event": "token_issued_and_local_accept", "to": "linked"},
+    {"from": "pending", "event": "token_expired_token", "to": "unlinked"},
+    {"from": "pending", "event": "token_access_denied", "to": "unlinked"},
+    {"from": "pending", "event": "local_cancel", "to": "unlinked"},
+    {"from": "linked", "event": "control_session_open", "to": "ready"},
+    {"from": "linked", "event": "control_unreachable", "to": "offline"},
+    {"from": "offline", "event": "control_session_open", "to": "ready"},
+    {"from": "ready", "event": "heartbeat_missed_45s", "to": "offline"},
+    {"from": "ready", "event": "route_admitted_and_local_start", "to": "active"},
+    {"from": "active", "event": "local_stop", "to": "ready"},
+    {"from": "active", "event": "attachment_expired_60s", "to": "ready"},
+    {"from": "active", "event": "heartbeat_missed_45s", "to": "offline"},
+    {"from": "linked", "event": "grant_revoked_all", "to": "unlinked", "effect": "wipe keys and cache"},
+    {"from": "offline", "event": "grant_revoked_all", "to": "unlinked", "effect": "wipe keys and cache"},
+    {"from": "ready", "event": "grant_revoked_all", "to": "unlinked", "effect": "wipe keys and cache"},
+    {"from": "active", "event": "grant_revoked_all", "to": "unlinked", "effect": "blank screen, stop capture, wipe keys"},
+    {"from": "linked", "event": "local_forget", "to": "unlinked", "effect": "wipe keys; defer server DELETE /app/me"},
+    {"from": "offline", "event": "local_forget", "to": "unlinked", "effect": "wipe keys; defer server DELETE /app/me"},
+    {"from": "ready", "event": "local_forget", "to": "unlinked", "effect": "wipe keys; defer server DELETE /app/me"},
+    {"from": "active", "event": "local_forget", "to": "unlinked", "effect": "stop media; wipe keys; defer server DELETE /app/me"}
+  ],
+  "forbidden": [
+    {"from": "unlinked", "event": "cast_load", "reason": "Cast LOAD never mints a grant"},
+    {"from": "pending", "event": "token_issued_without_local_accept", "reason": "no tenant binding without local acceptance"},
+    {"from": "ready", "event": "boot_completed", "reason": "boot never starts media or capture"},
+    {"from": "offline", "event": "route_admitted_and_local_start", "reason": "no new admission while control state is unknown"},
+    {"from": "linked", "event": "route_admitted_and_local_start", "reason": "media requires a ready control session first"}
+  ]
+}

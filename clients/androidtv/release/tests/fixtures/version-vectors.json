@@ -1,0 +1,15 @@
+{
+  "base": 100000000,
+  "valid": [
+    {"tag": "android/v0.1.0", "versionCode": 100001000, "versionName": "0.1.0"},
+    {"tag": "android/v0.1.1", "versionCode": 100001001, "versionName": "0.1.1"},
+    {"tag": "android/v1.0.0", "versionCode": 101000000, "versionName": "1.0.0"},
+    {"tag": "android/v1.2.3", "versionCode": 101002003, "versionName": "1.2.3"},
+    {"tag": "android/v3.999.999", "versionCode": 103999999, "versionName": "3.999.999"},
+    {"tag": "android/v2000.0.0", "versionCode": 2100000000, "versionName": "2000.0.0"}
+  ],
+  "invalid": [
+    "v1.2.3", "android/1.2.3", "android/v1.2", "android/v1.2.3-rc.1", "android/v1.1000.0",
+    "android/v1.0.1000", "android/v01.2.3", "android/v1.02.3", "android/v2000.0.1", " android/v1.2.3"
+  ]
+}

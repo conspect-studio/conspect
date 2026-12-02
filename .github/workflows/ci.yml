@@ -138,7 +138,7 @@ jobs:
             cast:
               - '{crates/multiview-output/src/hls/**,crates/multiview-output/examples/cast_*,crates/multiview-cli/src/cast_output*,crates/multiview-cli/src/cast_output/**,crates/multiview-control/src/cast*,crates/multiview-control/src/cast*/**,crates/multiview-control/src/routes/cast*,tools/cast-proof/**,web/src/cast/**,.github/workflows/ci.yml}'
             androidtv:
-              - '{clients/androidtv/**,.github/workflows/ci.yml}'
+              - '{clients/androidtv/**,docs/contracts/android-app/**,.github/workflows/ci.yml,.github/workflows/android-release.yml}'
 
   lint:
     name: fmt + clippy
@@ -2121,6 +2121,7 @@ jobs:
           restore-keys: gradle-androidtv-
       - name: assemble, unit tests, lint
         run: ./gradlew --no-daemon assembleDebug testDebugUnitTest lint
+      # Upload before the reproducibility check below, whose `clean` deletes the debug APK.
       - name: Upload the debug APK
         uses: actions/upload-artifact@v4
         with:
@@ -2128,3 +2129,14 @@ jobs:
           path: clients/androidtv/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+      # ADR-0115 slice 0: release identity, manifest allowlist and idempotent publisher against a fake Play.
+      - name: release tool tests
+        run: python3 -m unittest discover -s release/tests -v
+      # The release build must stay reproducible: two clean unsigned bundles with the same versionCode match.
+      - name: unsigned release bundle is reproducible
+        run: |
+          ./gradlew --no-daemon -q -PconspectVersionCode=100001001 -PconspectVersionName=0.1.1 bundleRelease
+          a="$(sha256sum app/build/outputs/bundle/release/app-release.aab | cut -d' ' -f1)"
+          ./gradlew --no-daemon -q --no-build-cache -PconspectVersionCode=100001001 -PconspectVersionName=0.1.1 clean bundleRelease
+          b="$(sha256sum app/build/outputs/bundle/release/app-release.aab | cut -d' ' -f1)"
+          echo "a=$a b=$b"; [ "$a" = "$b" ]

@@ -1,0 +1,243 @@
+{
+  "schema": "conspect.android-app.dpop-vectors/v1",
+  "status": "proposed (ADR-0115 slice 0); web repo owns the OpenAPI",
+  "warning": "PUBLIC TEST-ONLY. The private key was generated once and destroyed; only the public JWK is published.",
+  "verifierClock": {
+    "now": 1798761600,
+    "maxSkewSeconds": 60
+  },
+  "apiBase": "https://api.conspect.example/v1",
+  "publicJwk": {
+    "crv": "P-256",
+    "kty": "EC",
+    "x": "-J-R6OSxb-7fWz0Mp7AnM8I4aQp1rY_w39fEcdvZMMk",
+    "y": "o-5zuV8Gfq01MqBG650PPhFl9Q48i2L-W8qaNDMU5Hs"
+  },
+  "profiles": {
+    "android-keystore-p256": {
+      "state": "enabled",
+      "alg": "ES256",
+      "crv": "P-256"
+    },
+    "tizen-p256": {
+      "state": "reserved-disabled",
+      "alg": "ES256",
+      "crv": "P-256"
+    }
+  },
+  "accessTokenForAth": "test-access-token-not-a-secret",
+  "cases": [
+    {
+      "id": "android-device-authorization",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "POST",
+        "url": "https://api.conspect.example/v1/oauth/device_authorization"
+      },
+      "dpop": "dpop-ref:KABPMQE7JR",
+      "expect": "accept",
+      "reason": "valid proof; bind issuance to jkt"
+    },
+    {
+      "id": "android-resource-with-ath",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "GET",
+        "url": "https://api.conspect.example/v1/app/me/grants",
+        "accessToken": "test-access-token-not-a-secret",
+        "accessTokenCnfJkt": "public-jwk-thumbprint"
+      },
+      "dpop": "dpop-ref:FV07E0RM36",
+      "expect": "accept",
+      "reason": "resource access carries ath = b64url(sha256(access_token))"
+    },
+    {
+      "id": "android-htu-ignores-query",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "GET",
+        "url": "https://api.conspect.example/v1/app/me/grants?revision=7#x",
+        "accessToken": "test-access-token-not-a-secret",
+        "accessTokenCnfJkt": "public-jwk-thumbprint"
+      },
+      "dpop": "dpop-ref:H2Z99G24KV",
+      "expect": "accept",
+      "reason": "htu is compared without the request's query and fragment (RFC 9449 section 4.3)"
+    },
+    {
+      "id": "android-htu-wrong-path",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "GET",
+        "url": "https://api.conspect.example/v1/app/me/grants?x=1",
+        "accessToken": "test-access-token-not-a-secret",
+        "accessTokenCnfJkt": "public-jwk-thumbprint"
+      },
+      "dpop": "dpop-ref:SJZ5FPMNK9",
+      "expect": "reject",
+      "reason": "htu path differs from the request path"
+    },
+    {
+      "id": "android-stale-iat",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "POST",
+        "url": "https://api.conspect.example/v1/oauth/token"
+      },
+      "dpop": "dpop-ref:7AN58NPASD",
+      "expect": "reject",
+      "reason": "iat outside the accepted window"
+    },
+    {
+      "id": "android-wrong-key-for-token",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "GET",
+        "url": "https://api.conspect.example/v1/app/me/grants",
+        "accessToken": "test-access-token-not-a-secret",
+        "accessTokenCnfJkt": "public-jwk-thumbprint"
+      },
+      "dpop": "dpop-ref:5DPCCB5385",
+      "expect": "reject",
+      "reason": "validly signed by a different key: proof JWK thumbprint != token cnf.jkt"
+    },
+    {
+      "id": "android-encoded-separator",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "GET",
+        "url": "https://api.conspect.example/v1/app/me%2Fgrants",
+        "accessToken": "test-access-token-not-a-secret",
+        "accessTokenCnfJkt": "public-jwk-thumbprint"
+      },
+      "dpop": "dpop-ref:FXM0XY5W5D",
+      "expect": "reject",
+      "reason": "encoded %2F is a different path from a literal /"
+    },
+    {
+      "id": "android-resource-missing-ath",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "GET",
+        "url": "https://api.conspect.example/v1/app/me/grants",
+        "accessToken": "test-access-token-not-a-secret",
+        "accessTokenCnfJkt": "public-jwk-thumbprint"
+      },
+      "dpop": "dpop-ref:5KB3P6FMD9",
+      "expect": "reject",
+      "reason": "resource access without ath"
+    },
+    {
+      "id": "android-wrong-htm",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "POST",
+        "url": "https://api.conspect.example/v1/oauth/token"
+      },
+      "dpop": "dpop-ref:3F9J241V0X",
+      "expect": "reject",
+      "reason": "htm does not match request method"
+    },
+    {
+      "id": "android-wrong-htu",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "POST",
+        "url": "https://api.conspect.example/v1/oauth/token"
+      },
+      "dpop": "dpop-ref:6GTKN5BDMW",
+      "expect": "reject",
+      "reason": "htu does not match request URL"
+    },
+    {
+      "id": "android-bad-signature",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "POST",
+        "url": "https://api.conspect.example/v1/oauth/token"
+      },
+      "dpop": "dpop-ref:83KXGXRJEH",
+      "expect": "reject",
+      "reason": "signature does not verify"
+    },
+    {
+      "id": "android-alg-none",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "POST",
+        "url": "https://api.conspect.example/v1/oauth/token"
+      },
+      "dpop": "dpop-ref:ALG_NONE",
+      "expect": "reject",
+      "reason": "alg none is never accepted"
+    },
+    {
+      "id": "android-private-jwk",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "POST",
+        "url": "https://api.conspect.example/v1/oauth/token"
+      },
+      "dpop": "dpop-ref:PQKFW9TJD9",
+      "expect": "reject",
+      "reason": "header jwk must be public (no d member)"
+    },
+    {
+      "id": "android-wrong-typ",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "POST",
+        "url": "https://api.conspect.example/v1/oauth/token"
+      },
+      "dpop": "dpop-ref:ZJ95CZ88D5",
+      "expect": "reject",
+      "reason": "typ must be dpop+jwt"
+    },
+    {
+      "id": "android-replayed-jti",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "POST",
+        "url": "https://api.conspect.example/v1/oauth/device_authorization"
+      },
+      "dpop": "dpop-ref:K9YEGDKM83",
+      "expect": "reject",
+      "reason": "jti already seen (replay cache): replay of android-device-authorization"
+    },
+    {
+      "id": "tizen-reserved-disabled",
+      "proofProfile": "tizen-p256",
+      "request": {
+        "method": "POST",
+        "url": "https://api.conspect.example/v1/oauth/device_authorization"
+      },
+      "dpop": "dpop-ref:A57A85G8PJ",
+      "expect": "reject",
+      "reason": "tizen-p256 is registered but disabled until hardware storage/proof/replay/reinstall tests pass"
+    },
+    {
+      "id": "unknown-profile",
+      "proofProfile": "android-keystore-rsa",
+      "request": {
+        "method": "POST",
+        "url": "https://api.conspect.example/v1/oauth/device_authorization"
+      },
+      "dpop": "dpop-ref:REGTWW9J6P",
+      "expect": "reject",
+      "reason": "unknown proof profile; never downgrade to bearer"
+    },
+    {
+      "id": "bearer-downgrade",
+      "proofProfile": "android-keystore-p256",
+      "request": {
+        "method": "GET",
+        "url": "https://api.conspect.example/v1/app/me/grants",
+        "accessToken": "test-access-token-not-a-secret",
+        "authorizationScheme": "Bearer"
+      },
+      "dpop": null,
+      "expect": "reject",
+      "reason": "DPoP-bound token presented as Bearer without proof"
+    }
+  ]
+}

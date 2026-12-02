@@ -1,0 +1,288 @@
+name: android-release
+
+# ADR-0115 slice 0: Google Play internal-track release preparation for studio.conspect.cast.tv.
+#
+#   tag android/vX.Y.Z on main (or workflow_dispatch ON that tag ref)
+#     -> check-tag (format, on main, monotonic code, ledger read)        no secrets
+#     -> build-a + build-b (only if release/manifests/android-vX.Y.Z.json exists; clean runners)
+#     -> compare (byte-identical unsigned AAB + native libs)              no secrets
+#     -> dry-run/read-only checks only; signing and publication fail closed
+#
+# The current green workflow never signs, publishes to Play, or writes/pushes the release ledger. A dry run is
+# read-only. All Play and ledger writes remain disabled until an isolated, durable ledger credential is provisioned
+# and a further reviewed change explicitly enables them. Any future signing/publishing flow described elsewhere is
+# hypothetical, not active behavior.
+#
+# Secrets never reach pull_request jobs: the play-internal environment admits only android/v* tags.
+
+on:
+  push:
+    tags:
+      - "android/v[0-9]+.[0-9]+.[0-9]+"
+  # Re-run an existing tag: dispatch ON the tag ref (`--ref android/vX.Y.Z`). No free-form tag input, so the
+  # code that receives secrets is always the code of the ref the environment admitted.
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Read Play and the ledger, write nothing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Per-package lock: one release run at a time, never cancelled mid-edit.
+concurrency:
+  group: play-publish-studio.conspect.cast.tv
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.ref_name }}
+  PACKAGE: studio.conspect.cast.tv
+  TZ: UTC
+  LC_ALL: C.UTF-8
+  SOURCE_DATE_EPOCH: "0"
+
+jobs:
+  check-tag:
+    name: check release tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version_code: ${{ steps.v.outputs.version_code }}
+      version_name: ${{ steps.v.outputs.version_name }}
+      commit: ${{ steps.v.outputs.commit }}
+      has_manifest: ${{ steps.v.outputs.has_manifest }}
+      already_committed: ${{ steps.l.outputs.committed }}
+      ledger_unsigned: ${{ steps.l.outputs.unsigned }}
+    steps:
+      - name: refuse anything but a release tag ref
+        run: |
+          case "$GITHUB_REF" in refs/tags/android/v*) ;; *) echo "run only on an android/v* tag ref, got $GITHUB_REF"; exit 1 ;; esac
+      # The immutable event SHA, not the tag name: a moved tag cannot change what is checked and built.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: release tool tests
+        run: python3 -m unittest discover -s clients/androidtv/release/tests
+      - id: v
+        name: resolve identity
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          out="$(python3 clients/androidtv/release/play_release.py check-tag --tag "$TAG" --repo .)"
+          echo "$out"
+          [ "$(jq -r .commit <<<"$out")" = "$GITHUB_SHA" ] || { echo "tag $TAG no longer points at the event SHA $GITHUB_SHA"; exit 1; }
+          m="clients/androidtv/release/manifests/android-v$(jq -r .versionName <<<"$out").json"
+          has=false; [ -f "$m" ] && has=true
+          {
+            echo "version_code=$(jq -r .versionCode <<<"$out")"
+            echo "version_name=$(jq -r .versionName <<<"$out")"
+            echo "commit=$(jq -r .commit <<<"$out")"
+            echo "has_manifest=$has"
+          } >> "$GITHUB_OUTPUT"
+      - id: l
+        name: read the ledger (no secrets)
+        run: |
+          git fetch --depth=1 origin android-release-ledger:android-release-ledger
+          git worktree add "$RUNNER_TEMP/ledger" android-release-ledger
+          [ -d "$RUNNER_TEMP/ledger/ledger/$PACKAGE" ] || { echo "ledger branch has no $PACKAGE directory"; exit 1; }
+          row="$(python3 clients/androidtv/release/play_release.py ledger-status --ledger "$RUNNER_TEMP/ledger/ledger" --package "$PACKAGE" --tag "$TAG")"
+          echo "ledger row: $row"
+          if [ "$(jq -r '.state // empty' <<<"$row")" = committed ]; then
+            echo "committed=true" >> "$GITHUB_OUTPUT"
+            echo "unsigned=$(jq -r '.unsignedSha256 // empty' <<<"$row")" >> "$GITHUB_OUTPUT"
+          else
+            echo "committed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: unsigned AAB (${{ matrix.lane }})
+    needs: check-tag
+    # No release manifest -> no build, no signing, no secrets: the tag is a no-op (ADR-0115).
+    if: needs.check-tag.outputs.has_manifest == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        lane: [a, b]
+    defaults:
+      run:
+        working-directory: clients/androidtv
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.check-tag.outputs.commit }}
+      - uses: gradle/actions/wrapper-validation@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: SDK platform and build tools
+        run: |
+          sdkm="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$sdkm" ] || sdkm="$(find "$ANDROID_HOME"/cmdline-tools -path '*/bin/sdkmanager' | sort -V | tail -1)"
+          yes | "$sdkm" --licenses > /dev/null || true
+          "$sdkm" --install "platforms;android-37.0" "build-tools;36.0.0"
+      # No Gradle cache: each lane is a clean build, so the comparison means something.
+      - name: bundleRelease (unsigned)
+        run: |
+          ./gradlew --no-daemon --no-build-cache \
+            -PconspectVersionCode=${{ needs.check-tag.outputs.version_code }} \
+            -PconspectVersionName=${{ needs.check-tag.outputs.version_name }} \
+            bundleRelease
+          cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/unsigned.aab"
+          sha256sum "$RUNNER_TEMP/unsigned.aab"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-${{ matrix.lane }}
+          path: ${{ runner.temp }}/unsigned.aab
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    name: reproducibility (unsigned digest + native libs)
+    needs: [check-tag, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      unsigned_sha256: ${{ steps.cmp.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: unsigned-*
+      - id: cmp
+        run: |
+          a="$(sha256sum unsigned-a/unsigned.aab | cut -d' ' -f1)"
+          b="$(sha256sum unsigned-b/unsigned.aab | cut -d' ' -f1)"
+          echo "lane a $a"; echo "lane b $b"
+          for z in a b; do (cd "unsigned-$z" && unzip -q unsigned.aab 'base/lib/*' -d libs && find libs -type f -exec sha256sum {} + | sort -k2 > ../libs-$z.txt); done
+          diff libs-a.txt libs-b.txt
+          [ "$a" = "$b" ] || { echo "unsigned AAB is not reproducible"; exit 1; }
+          echo "sha=$a" >> "$GITHUB_OUTPUT"
+          {
+            echo "### ${TAG}"
+            echo "- commit \`${{ needs.check-tag.outputs.commit }}\`"
+            echo "- versionCode ${{ needs.check-tag.outputs.version_code }}"
+            echo "- unsigned AAB sha256 \`$a\` (two clean lanes identical)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sign:
+    name: sign with upload key
+    needs: [check-tag, compare]
+    # Sign once: a re-run of a tag whose release is already committed for this exact unsigned build does not
+    # touch the upload key; the publisher then only re-verifies Play read-only.
+    # A dry run never touches the upload key either.
+    if: >-
+      !inputs.dry_run &&
+      !(needs.check-tag.outputs.already_committed == 'true' &&
+        needs.check-tag.outputs.ledger_unsigned == needs.compare.outputs.unsigned_sha256)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: play-internal
+    steps:
+      # Publishing is disabled until the ledger has an independently scoped write credential.
+      - name: refuse signing without an isolated ledger
+        run: |
+          echo "::error::Release writes disabled: isolated ledger credential not configured"
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.check-tag.outputs.commit }}
+          sparse-checkout: clients/androidtv/release
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-a
+          path: ${{ runner.temp }}/in
+      - name: sign once
+        env:
+          UPLOAD_KEYSTORE_B64: ${{ secrets.PLAY_UPLOAD_KEYSTORE_B64 }}
+          UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.PLAY_UPLOAD_KEYSTORE_PASSWORD }}
+          UPLOAD_KEY_ALIAS: ${{ vars.PLAY_UPLOAD_KEY_ALIAS }}
+          UPLOAD_CERT_SHA256: ${{ vars.PLAY_UPLOAD_CERT_SHA256 }}
+        run: |
+          set +x
+          [ "$(sha256sum "$RUNNER_TEMP/in/unsigned.aab" | cut -d' ' -f1)" = "${{ needs.compare.outputs.unsigned_sha256 }}" ]
+          out="$RUNNER_TEMP/conspect-${TAG//\//-}-${{ needs.check-tag.outputs.version_code }}.aab"
+          clients/androidtv/release/sign-aab.sh "$RUNNER_TEMP/in/unsigned.aab" "$out"
+          sha="$(sha256sum "$out" | cut -d' ' -f1)"
+          jq -n --arg tag "$TAG" --arg commit "${{ needs.check-tag.outputs.commit }}" \
+            --argjson code ${{ needs.check-tag.outputs.version_code }} --arg unsigned "${{ needs.compare.outputs.unsigned_sha256 }}" \
+            --arg signed "$sha" --arg signer "$UPLOAD_CERT_SHA256" --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{tag:$tag,commit:$commit,versionCode:$code,unsignedSha256:$unsigned,signedSha256:$signed,uploadCertSha256:$signer,run:$run}' \
+            > "$RUNNER_TEMP/provenance.json"
+          mkdir -p "$RUNNER_TEMP/signed" && mv "$out" "$RUNNER_TEMP/provenance.json" "$RUNNER_TEMP/signed/"
+          echo "- signed AAB sha256 \`$sha\`, upload cert \`$UPLOAD_CERT_SHA256\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-aab
+          path: ${{ runner.temp }}/signed/
+          if-no-files-found: error
+          retention-days: 90
+
+  publish:
+    name: publish to Play internal tracks
+    needs: [check-tag, compare, sign]
+    if: >-
+      always() && needs.check-tag.outputs.has_manifest == 'true' && needs.compare.result == 'success' &&
+      (needs.sign.result == 'success' || needs.sign.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: play-internal
+    permissions:
+      contents: read
+    steps:
+      - name: refuse publication until ledger writes are isolated
+        if: ${{ !inputs.dry_run }}
+        run: |
+          echo "::error::Release writes disabled: isolated ledger credential not configured"
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.check-tag.outputs.commit }}
+          sparse-checkout: clients/androidtv/release
+      # A separate, full checkout: a linked worktree would inherit the sparse pattern above and hide ledger/.
+      - name: check out the ledger branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: android-release-ledger
+          path: .ledger
+      - name: ledger must hold the bootstrap row seen by check-tag
+        run: |
+          ls "$GITHUB_WORKSPACE/.ledger/ledger/$PACKAGE"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.sign.result == 'success'
+        with:
+          name: signed-aab
+          path: ${{ runner.temp }}/signed
+      - name: publish (idempotent)
+        id: pub
+        env:
+          PLAY_SA_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+        run: |
+          set +x
+          [ -n "$PLAY_SA_JSON" ] || { echo "PLAY_SERVICE_ACCOUNT_JSON is not set (bootstrap runbook step 6)"; exit 1; }
+          umask 077
+          export PLAY_SERVICE_ACCOUNT_FILE="$RUNNER_TEMP/sa.json"
+          printf '%s' "$PLAY_SA_JSON" > "$PLAY_SERVICE_ACCOUNT_FILE"
+          trap 'rm -f "$PLAY_SERVICE_ACCOUNT_FILE"' EXIT
+          extra=(); [ "$DRY_RUN" = true ] && extra=(--dry-run)
+          aab="$(find "$RUNNER_TEMP/signed" -name '*.aab' 2>/dev/null || true)"
+          [ -n "$aab" ] && extra+=(--aab "$aab")
+          sync="$PWD/clients/androidtv/release/ledger-sync.sh"
+          set +e
+          python3 clients/androidtv/release/play_release.py publish \
+            --manifest "clients/androidtv/release/manifests/android-v${{ needs.check-tag.outputs.version_name }}.json" \
+            --tag "$TAG" --package "$PACKAGE" --ledger "$GITHUB_WORKSPACE/.ledger/ledger" --ledger-sync "$sync" \
+            --unsigned-sha256 "${{ needs.compare.outputs.unsigned_sha256 }}" \
+            --evidence "$RUNNER_TEMP/evidence.json" "${extra[@]}"
+          rc=$?
+          set -e
+          [ -f "$RUNNER_TEMP/evidence.json" ] && { echo '```json'; cat "$RUNNER_TEMP/evidence.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ $rc -eq 3 ]; then echo "::warning::Play is pending (review or halted); nothing was written"; exit 0; fi
+          exit $rc

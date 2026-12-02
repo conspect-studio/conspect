@@ -8,7 +8,7 @@
 [extend]
 useDefault = true
 
-# Legacy path exceptions retain their original OR semantics as independent entries.
+# Preserve the independent legacy allowlists and their original semantics.
 [[allowlists]]
 description = "Curated test fixtures — verified non-secret (ADR-G006)."
 paths = ['''crates/.*/tests/.*\.rs''']

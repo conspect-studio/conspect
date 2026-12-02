@@ -6,3 +6,4 @@ local.properties
 .gradle-home/
 .build.log
 .install-platform.sh
+__pycache__/
