@@ -99,6 +99,6 @@ create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the o
    only to this package, testing-track release and read permissions; no production, admin or finance. Validate:
    `PLAY_SERVICE_ACCOUNT_FILE=<file> python3 clients/androidtv/release/play_release.py inventory --package studio.conspect.cast.tv`
    (read-only, disposable edit deleted).
-Tip for step 5: pushing tag `android/v0.1.0` on main runs the read-only workflow without a manifest, so it builds and compares unsigned artifacts but does not sign or publish; there is no signed artifact to upload automatically. A future enabling change may add that behavior only after the isolated durable ledger credential is provisioned and reviewed.
+Tip for step 5: tag `android/v0.1.0` has a bootstrap manifest, so the workflow performs an unsigned, read-only build and artifact comparison only; it does not sign or publish. A tag without a manifest runs the tag check and then no-ops without building or comparing artifacts. There is no signed artifact to upload automatically. A future enabling change may add that behavior only after the isolated durable ledger credential is provisioned and reviewed.
 
 7. After that credential and reviewed enabling change are in place, merge the `android-v0.1.1` manifest (already in the repo), tag `android/v0.1.1` on main, and validate the then-enabled workflow's publication and idempotent re-run behavior. Until the prerequisite is met, keep runs read-only and do not expect a Play install.
