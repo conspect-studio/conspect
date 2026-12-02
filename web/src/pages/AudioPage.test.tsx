@@ -804,9 +804,17 @@ describe("AudioPage", () => {
   it("shows the program meters and loudness as the real telemetry sections, and no strip fabricates a level", async () => {
     renderAudio();
     const { focused } = await console();
-    // The ACTUAL meters (engine telemetry), each exactly once.
-    expect(screen.getByRole("region", { name: /program meters/i })).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: /program loudness/i })).toBeInTheDocument();
+    // With no realtime telemetry in the test environment, the two empty
+    // meter/loudness panes collapse into one compact status line instead of
+    // fabricating "Program meters"/"Program loudness" regions (outcome C,
+    // #661) — and it states master gain/mute is unavailable too.
+    expect(screen.queryByRole("region", { name: /program meters/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /program loudness/i })).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Program metering and loudness appear here once audio telemetry arrives.",
+      ),
+    ).toBeInTheDocument();
     // With no realtime telemetry in the test environment the strips show an
     // absent reading — never a number derived from gain, mute or the draft.
     expect(within(focused).getByTestId("audio-in-peak").textContent).toBe("—");

@@ -111,18 +111,16 @@ describe('AudioSurface', () => {
     expect(screen.getByTestId('audio-monitor-unavailable')).toHaveTextContent(/external monitor/i);
     expect(screen.getByTestId('audio-monitor-unavailable')).toHaveTextContent(/cannot isolate an input/i);
     expect(screen.getByTestId('audio-master-unavailable')).toHaveTextContent(/adjust each included input strip/i);
-    // The master strip is shown but every control is disabled (no invented function).
-    const buttons = screen.getAllByRole('button');
-    expect(buttons.length).toBeGreaterThan(0);
-    for (const b of buttons) expect(b).toBeDisabled();
     expect(screen.getByTestId('audio-master-unavailable')).toHaveTextContent(
       'Master gain/mute unavailable: control plane exposes only per-input gain and mute in the saved audio document',
     );
-    const master = screen.getByTestId('audio-master-fader');
-    expect(master).toHaveAttribute('aria-disabled', 'true');
-    expect(master).toHaveAttribute('tabindex', '-1');
-    for (const a of ['aria-valuenow', 'aria-valuemin', 'aria-valuemax']) expect(master).not.toHaveAttribute(a);
-    expect(master).toHaveAttribute('role', 'group');
+    // Outcome C: no invented master gain/mute controls are rendered at all —
+    // the reason text is the only thing shown, not a disabled fader/buttons.
+    expect(screen.queryByTestId('audio-master-fader')).toBeNull();
+    expect(screen.queryByRole('button', { name: /MUTE/i })).toBeNull();
+    for (const label of ['+6', '+1', '−1', '−6']) {
+      expect(screen.queryByRole('button', { name: label })).toBeNull();
+    }
   });
 
   it('phone master offers no invented mute control', () => {

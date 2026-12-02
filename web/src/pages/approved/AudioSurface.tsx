@@ -8,8 +8,6 @@ import { useEffect, useState } from 'react';
 import type { JSX, ReactNode } from 'react';
 import { Trans, useLingui } from '@lingui/react/macro';
 
-import { Button } from '../../components/ui/button';
-
 import type { AudioLoudnessState } from '../../realtime/useAudioLoudness';
 import './audio-approved.css';
 
@@ -37,6 +35,26 @@ function useFreshSample(
     : state.current;
 }
 
+/** The single compact status line that replaces the empty "Program meters"
+ * and "Program loudness" panes (outcome C, #661). The master-unavailable
+ * sentence lives once, in the explanatory note beneath (audio-master-note);
+ * this line is a neutral state sentence only, left-aligned on one line next
+ * to the PROGRAM label inside the existing row. */
+export function AudioTelemetryStatus(): JSX.Element {
+  return (
+    <p
+      className="audio-telemetry-status text-sm text-muted-foreground"
+      data-testid="audio-telemetry-status"
+      aria-live="polite"
+    >
+      <Trans>
+        Program metering and loudness appear here once audio telemetry
+        arrives.
+      </Trans>
+    </p>
+  );
+}
+
 /** The PROGRAM LOUDNESS readout: live telemetry or an honest Unknown. */
 export function AudioLoudnessReadout({
   loudness,
@@ -56,7 +74,13 @@ export function AudioLoudnessReadout({
       </span>
       {value === undefined ? (
         <span className="sr-only">
-          <Trans>Unknown: no current loudness telemetry</Trans>
+          {/* Same "no measured level" wording as the Program loudness panel
+              (LoudnessMeterView) — one reading reported once, in one voice. */}
+          {loudness.status === 'open' ? (
+            <Trans>Waiting for loudness telemetry…</Trans>
+          ) : (
+            <Trans>Waiting for loudness telemetry (realtime offline)…</Trans>
+          )}
         </span>
       ) : null}
       {momentary === undefined ? null : (
@@ -149,18 +173,60 @@ export function AudioPhoneMaster({
   );
 }
 
-/** Desktop master rail: the approved VERTICAL PROGRAM strip (fader track,
- * nudges, MUTE, status) rendered DISABLED — the control plane has no master
- * gain/mute — with the real program meters/loudness beneath (children). */
+/** The "Monitoring limitations" block — LISTEN/PFL's honest unavailable
+ * statement plus the pre-fader meter note — extracted so a caller (the Audio
+ * page, #661) can place it under its own disclosure instead of always
+ * beside the PROGRAM row. Exact wording is unchanged from the original
+ * AudioMasterRegion copy; only its placement in the DOM moves. */
+export function AudioMonitoringNotes(): JSX.Element {
+  return (
+    <div className="mix-note">
+      <h3 className="monitor-heading text-sm font-medium">
+        <Trans>Monitoring limitations</Trans>
+      </h3>
+      <p className="monitor-line" data-testid="audio-monitor-unavailable">
+        <Trans>
+          LISTEN (PFL) is unavailable: it cannot solo a source here. Use a separate external
+          monitor connected to the source before taking it on air. To hear the
+          current on-air mix instead, use the Program player on Monitoring;
+          it cannot isolate an input.
+        </Trans>
+      </p>
+      <p>
+        <Trans>
+          Input meters are pre-fader presence; they do not move with the
+          staged gain. PGM = include in the program bus.
+        </Trans>
+      </p>
+    </div>
+  );
+}
+
+/** Desktop master rail: the approved PROGRAM strip with NO invented master
+ * gain/mute controls — the control plane has no master gain/mute — plus the
+ * real program meters/loudness beneath (children). The master-unavailable
+ * note now lives INSIDE this same framed PROGRAM region as the compact
+ * status line (round-2 presentation fix, #661-layout2) — one frame, not
+ * two; the Monitoring limitations block renders here too UNLESS the caller
+ * carries it elsewhere (hideMonitoringNotes) — the Audio page collapses it
+ * into a single "Monitoring and configuration notes" disclosure, off the
+ * first screen, without changing its wording. */
 export function AudioMasterRegion({
   children,
+  hideMonitoringNotes = false,
 }: {
   readonly children?: ReactNode;
+  readonly hideMonitoringNotes?: boolean;
 }): JSX.Element {
   const { t } = useLingui();
   const reason = t`Master gain/mute unavailable: control plane exposes only per-input gain and mute in the saved audio document`;
   return (
     <>
+      {/* One framed PROGRAM constraint: the compact status line (label +
+          telemetry copy adjacent, left-aligned, no wide gap) and the
+          master-unavailable copy live inside the SAME frame (round-2
+          presentation fix, #661-layout2) — never a second, unbordered block
+          floating below it. */}
       <section
         className="strip-master"
         data-testid="audio-master-region"
@@ -169,42 +235,15 @@ export function AudioMasterRegion({
         <h2 id="audio-master-heading" className="strip-name">
           <Trans>PROGRAM</Trans>
         </h2>
-        <div className="master-fader-row" title={reason}>
-          <div className="audio-fader-box fader-track master-track" data-testid="audio-master-fader" role="group" tabIndex={-1} aria-disabled="true" aria-label={t`PROGRAM master gain — unavailable`} title={reason} />
-          <div className="audio-nudge-col">
-            {(['+6', '+1', '−1', '−6'] as const).map((label) => (
-              <Button key={label} type="button" variant="outline" disabled className="audio-nudge-btn h-12 min-w-12 p-0 font-mono" aria-label={t`PROGRAM gain ${label} dB — unavailable`}>
-                {label}
-              </Button>
-            ))}
-          </div>
-        </div>
-        <div className="master-keys">
-          <Button type="button" variant="outline" disabled title={reason} aria-label={t`PROGRAM MUTE — unavailable`} className="h-12 min-w-12 px-3">
-            <Trans>MUTE</Trans>
-          </Button>
-        </div>
-        <p className="strip-status" data-testid="audio-master-unavailable">
+        {children}
+        {/* Normal-size, left-aligned, inside the PROGRAM frame — never the
+            smallest text on the page and never nested inside the disabled
+            strip card (round-1 presentation fix). */}
+        <p className="audio-master-note text-sm text-left" data-testid="audio-master-unavailable">
           {reason}. <Trans>Adjust each included input strip to change the mix; this is not a single master control.</Trans>
         </p>
-        {children}
       </section>
-      <div className="mix-note">
-        <p className="monitor-line" data-testid="audio-monitor-unavailable">
-          <Trans>
-            LISTEN (PFL) is unavailable: it cannot solo a source here. Use a separate external
-            monitor connected to the source before taking it on air. To hear the
-            current on-air mix instead, use the Program player on Monitoring;
-            it cannot isolate an input.
-          </Trans>
-        </p>
-        <p>
-          <Trans>
-            Input meters are pre-fader presence; they do not move with the
-            staged gain. PGM = include in the program bus.
-          </Trans>
-        </p>
-      </div>
+      {hideMonitoringNotes ? null : <AudioMonitoringNotes />}
     </>
   );
 }

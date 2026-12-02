@@ -634,14 +634,24 @@ export function ApplySemanticsCallout({
  * "Export configuration" — downloads `GET /api/v1/config/export` as
  * multiview.toml. Degrades to an explanatory toast when the backend does not
  * serve the route yet (404/501).
+ *
+ * `disabledReason` disables the button (the `disabled` attribute plus
+ * `aria-disabled`) and renders the reason as a one-line note beside it — a
+ * caller uses this when its own document has nothing to export yet
+ * (audio with zero routes, #661-layout2). Omit it for the unchanged,
+ * always-enabled button.
  */
 export function ExportConfigButton({
   compact = false,
+  disabledReason,
 }: {
   /** Outline/secondary styling for page headers. */
   readonly compact?: boolean;
+  /** When set, the button is disabled and this one-line reason renders beside it. */
+  readonly disabledReason?: ReactNode;
 }): JSX.Element {
   const { t } = useLingui();
+  const disabled = disabledReason !== undefined;
   const exportNow = (): void => {
     fetchConfigExport()
       .then((result): void => {
@@ -668,13 +678,20 @@ export function ExportConfigButton({
       });
   };
   return (
-    <Button
-      variant={compact ? 'outline' : 'default'}
-      className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal"
-      onClick={exportNow}
-    >
-      <Download aria-hidden="true" />
-      <Trans>Export configuration</Trans>
-    </Button>
+    <span className="inline-flex flex-wrap items-center gap-2">
+      <Button
+        variant={compact ? 'outline' : 'default'}
+        className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal"
+        disabled={disabled}
+        aria-disabled={disabled}
+        onClick={exportNow}
+      >
+        <Download aria-hidden="true" />
+        <Trans>Export configuration</Trans>
+      </Button>
+      {disabled ? (
+        <span className="text-xs text-muted-foreground">{disabledReason}</span>
+      ) : null}
+    </span>
   );
 }

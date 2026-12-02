@@ -29,6 +29,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { JSX, ReactNode } from 'react';
 import { Trans, useLingui } from '@lingui/react/macro';
 import { ChevronRight, Plus, Trash2, Undo2 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 
 import { useSources } from '../resources/queries';
 import {
@@ -83,8 +84,10 @@ import type { AudioMeterSample } from '../realtime/useAudioMeter';
 import {
   AudioMasterRegion,
   AudioMixerLayout,
+  AudioMonitoringNotes,
   AudioPhoneMaster,
   AudioSurface,
+  AudioTelemetryStatus,
 } from './approved/AudioSurface';
 import { useAudioLoudness } from '../realtime/useAudioLoudness';
 import { Fader } from './approved/Fader';
@@ -646,42 +649,59 @@ function ChannelStrip({
   );
 }
 
-/** The selectable-tracks summary: "prog" + every declared discrete track. */
-function SelectableTracks({ form }: { readonly form: AudioFormState }): JSX.Element {
+/** The selectable-tracks summary: "prog" + every declared discrete track.
+ * A collapsed disclosure by default (#661-layout2): the summary row states
+ * the count, the list stays in the DOM with unchanged wording. */
+function SelectableTracks({
+  form,
+  open,
+  onOpenChange,
+}: {
+  readonly form: AudioFormState;
+  readonly open: boolean;
+  readonly onOpenChange: (next: boolean) => void;
+}): JSX.Element {
   const { t } = useLingui();
+  const tracks = declaredTracks(form);
   return (
-    <section aria-labelledby="audio-tracks-heading" className="rounded-md border p-4">
-      <h2 id="audio-tracks-heading" className="text-sm font-medium">
-        <Trans>Selectable tracks</Trans>{' '}
-        <HelpLink
-          to="/help/concepts/glossary"
-          label={t`Glossary: program bus and tracks`}
-          compact
-        />
-      </h2>
-      <ul data-testid="audio-tracks-list" className="mt-2 flex flex-wrap gap-2">
-        {declaredTracks(form).map((track) => (
-          <li key={track}>
-            <Badge variant={track === PROGRAM_TRACK ? 'default' : 'secondary'}>
-              {track}
-              {track === PROGRAM_TRACK ? (
-                <span className="font-normal">
-                  {' '}
-                  — <Trans>the mixed program bus, always available</Trans>
-                </span>
-              ) : null}
-            </Badge>
-          </li>
-        ))}
-      </ul>
-      <p className="mt-2 text-xs text-muted-foreground">
-        <Trans>
-          Each output picks its audio from this set: “program” mode carries the
-          prog mix; “tracks” mode selects any of the names above. Manage that
-          per-output choice on the Outputs page.
-        </Trans>
-      </p>
-    </section>
+    <DetailsDisclosure
+      testId="audio-tracks-disclosure"
+      summary={t`Selectable tracks (${tracks.length})`}
+      open={open}
+      onOpenChange={onOpenChange}
+    >
+      <section aria-labelledby="audio-tracks-heading" className="rounded-md border p-4">
+        <h2 id="audio-tracks-heading" className="text-sm font-medium">
+          <Trans>Selectable tracks</Trans>{' '}
+          <HelpLink
+            to="/help/concepts/glossary"
+            label={t`Glossary: program bus and tracks`}
+          />
+        </h2>
+        <ul data-testid="audio-tracks-list" className="mt-2 flex flex-wrap gap-2">
+          {tracks.map((track) => (
+            <li key={track}>
+              <Badge variant={track === PROGRAM_TRACK ? 'default' : 'secondary'}>
+                {track}
+                {track === PROGRAM_TRACK ? (
+                  <span className="font-normal">
+                    {' '}
+                    — <Trans>the mixed program bus, always available</Trans>
+                  </span>
+                ) : null}
+              </Badge>
+            </li>
+          ))}
+        </ul>
+        <p className="mt-2 text-xs text-muted-foreground">
+          <Trans>
+            Each output picks its audio from this set: “program” mode carries the
+            prog mix; “tracks” mode selects any of the names above. Manage that
+            per-output choice on the Outputs page.
+          </Trans>
+        </p>
+      </section>
+    </DetailsDisclosure>
   );
 }
 
@@ -885,25 +905,28 @@ function MixOverview({
           <span className="text-xs text-muted-foreground">
             <Trans>the mixed program bus, always available</Trans>
           </span>
+          {/* With zero routes the mix counter is hidden: "0 of 0" / "muted: 0"
+              would just restate the page-level "No routes yet" empty state
+              (below) in different words. Once routes exist the counter shows
+              their real values (panel decision, issue #647). */}
+          {form.routes.length === 0 ? null : (
+            <span className="text-xs text-muted-foreground">
+              <Trans>
+                inputs on the mix: {included} of {form.routes.length} · muted:{' '}
+                {muted}
+              </Trans>
+            </span>
+          )}
           <span className="text-xs text-muted-foreground">
-            <Trans>
-              inputs on the mix: {included} of {form.routes.length} · muted:{' '}
-              {muted}
-            </Trans>
-          </span>
-          <span className="text-xs text-muted-foreground">
-            <Trans>Live program meters are in the PROGRAM region below.</Trans>
+            <Trans>Live program meters are in the PROGRAM region above.</Trans>
           </span>
         </li>
-        {form.routes.length === 0 ? (
-          <li className="p-2 text-sm text-muted-foreground">
-            <Trans>
-              No routes yet — without routes Conspect carries no managed
-              audio.
-            </Trans>
-          </li>
-        ) : (
-          form.routes.map((route, index) => (
+        {/* With zero routes the card is reduced to its PROGRAM counters row
+            only — the page-level "No routes yet" empty state (below) already
+            states the condition once; this card never repeats it (#661). */}
+        {form.routes.length === 0
+          ? null
+          : form.routes.map((route, index) => (
             <OverviewRow
               key={rowIds[index]}
               draft={route}
@@ -919,8 +942,7 @@ function MixOverview({
                 onRide(index);
               }}
             />
-          ))
-        )}
+          ))}
       </ul>
     </section>
   );
@@ -1035,6 +1057,13 @@ export function AudioPage(): JSX.Element {
     }
   };
 
+  /** Stage one new, empty route — the single code path both the toolbar
+   * "Add route" button and the page empty-state's primary action use. */
+  const addRoute = (): void => {
+    if (form === undefined) return;
+    update({ ...form, routes: [...form.routes, emptyAudioRoute()] }, [...rowIds, Math.max(nextRowId.current++, ...rowIds.map((id) => id + 1))]);
+  };
+
   const setStripDetailsOpen = (index: number, next: boolean): void => {
     setOpenStrips((prev): ReadonlySet<number> => {
       const updated = new Set(prev);
@@ -1063,6 +1092,14 @@ export function AudioPage(): JSX.Element {
   const focusedRoute = form === undefined ? undefined : form.routes[focused];
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [bankExpanded, setBankExpanded] = useState(true);
+  // Monitoring limitations + the apply-semantics callout: advisory caveats
+  // the operator can check, never must read first — collapsed under one
+  // disclosure, off the first screen, without changing their wording (#661).
+  const [monitoringNotesOpen, setMonitoringNotesOpen] = useState(false);
+  // Selectable tracks: collapsed by default, like Monitoring notes and Bus
+  // setup — the summary row states the count, the list stays in the DOM
+  // with unchanged wording (#661-layout2).
+  const [tracksOpen, setTracksOpen] = useState(false);
   const summaryRef = useRef<HTMLDivElement | null>(null);
   const summaryFocusPending = useRef(false);
   const [summaryNonce, setSummaryNonce] = useState(0);
@@ -1298,12 +1335,41 @@ export function AudioPage(): JSX.Element {
               <Trans>Mix bank</Trans>
             </h3>
             {form.routes.length === 0 ? (
-              <p className="text-sm text-muted-foreground">
-                <Trans>
-                  No routes yet — without routes Conspect carries no
-                  managed audio.
-                </Trans>
-              </p>
+              <div className="flex flex-col gap-3">
+                {/* The mix-bank block, in order: the routing sentence, the
+                    "No routes yet" line, "Add route", then "Add input"
+                    (only on an empty install with zero sources) — #661-layout2. */}
+                <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+                  <Trans>
+                    Route each input's audio: program-mix membership and discrete tracks.
+                  </Trans>
+                </p>
+                <p className="text-sm text-muted-foreground">
+                  <Trans>
+                    No routes yet — without routes Conspect carries no
+                    managed audio.
+                  </Trans>
+                </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  data-testid="audio-empty-add-route"
+                  className="h-auto min-h-12 min-w-12 max-w-full self-start whitespace-normal break-words px-4"
+                  onClick={addRoute}
+                >
+                  <Plus aria-hidden="true" />
+                  <Trans>Add route</Trans>
+                </Button>
+                {sourceIds.length === 0 ? (
+                  <Link
+                    to="/sources"
+                    data-testid="audio-empty-add-input"
+                    className="inline-flex min-h-11 min-w-12 max-w-full self-start items-center text-sm text-[#2f81f7] underline underline-offset-2 transition-colors hover:text-[#6ea8ff] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <Trans>Add input</Trans>
+                  </Link>
+                ) : null}
+              </div>
             ) : (
               <div className="strip-bank">
                 {form.routes.map((route, index) => (
@@ -1379,33 +1445,53 @@ export function AudioPage(): JSX.Element {
           ) : null
             }
             rail={
-          <>
-          <div className="lg:hidden">
-            <Button type="button" variant="outline" className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words" aria-expanded={overviewOpen} onClick={(): void => { setOverviewOpen(!overviewOpen); }}>
-              <Trans>Whole mix overview</Trans>
-            </Button>
-          </div>
-          <div className={overviewOpen ? '' : 'hidden lg:block'}>
-          <MixOverview
-            form={form}
-            savedRows={form.routes.map((_, index) => savedRowFor(index))}
-            rowIds={rowIds}
-            diff={draftDiff}
-            sourceNames={sourceNames}
-            inputs={meter.inputs}
-            onRide={ride}
-          />
-          </div>
-          <AudioMasterRegion>
+          <AudioMasterRegion hideMonitoringNotes>
             {/* Live program-bus meters (AUD-8): conflated `audio.meter` /
                 `audio.loudness` telemetry; M/S/I/LRA/dBTP against the
-                compliance target. UI-only (invariant #10). */}
-            <ProgramMeters />
-            <LoudnessMeter />
+                compliance target. UI-only (invariant #10). Before either
+                arrives, ONE compact status line replaces both empty panes
+                and states master gain/mute is unavailable too (outcome C,
+                #661) — never two duplicate empty cards. */}
+            {meter.current === undefined && loudness.current === undefined ? (
+              <AudioTelemetryStatus />
+            ) : (
+              <>
+                <ProgramMeters />
+                <LoudnessMeter />
+              </>
+            )}
           </AudioMasterRegion>
-          </>
             }
           />
+
+          {/* Whole mix: a titled block in the normal page flow, aligned to
+              the content column with symmetric padding — docked, not a
+              floating rail card, so it never overlaps the PROGRAM row
+              (#661). Collapsible below lg to keep the first fold short;
+              always open at lg+ where it has room beside nothing else.
+              With zero routes the pointer-only "Whole mix" card is removed
+              entirely (not just its counters) — the Mix bank's empty state
+              above already states the condition once (#661-layout2). */}
+          {form.routes.length > 0 ? (
+            <>
+              <div className="lg:hidden">
+                <Button type="button" variant="outline" className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words" aria-expanded={overviewOpen} onClick={(): void => { setOverviewOpen(!overviewOpen); }}>
+                  <Trans>Whole mix overview</Trans>
+                </Button>
+              </div>
+              <div className={overviewOpen ? '' : 'hidden lg:block'}>
+                <MixOverview
+                  form={form}
+                  savedRows={form.routes.map((_, index) => savedRowFor(index))}
+                  rowIds={rowIds}
+                  diff={draftDiff}
+                  sourceNames={sourceNames}
+                  inputs={meter.inputs}
+                  onRide={ride}
+                />
+              </div>
+            </>
+          ) : null}
 
           {/* The draft banner: what is pending, in the operator's words —
               never a claim that anything is applied. */}
@@ -1438,18 +1524,20 @@ export function AudioPage(): JSX.Element {
           <PendingTrackWarning impacts={pendingImpacts} />
 
           <div data-testid="audio-toolbar" className="order-first sticky top-0 z-10 flex flex-wrap items-center gap-2 border-b bg-background/95 py-2 lg:justify-end">
-            <Button
-              type="button"
-              variant="outline"
-              data-testid="audio-add-route"
-              className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words px-4"
-              onClick={(): void => {
-                update({ ...form, routes: [...form.routes, emptyAudioRoute()] }, [...rowIds, Math.max(nextRowId.current++, ...rowIds.map((id) => id + 1))]);
-              }}
-            >
-              <Plus aria-hidden="true" />
-              <Trans>Add route</Trans>
-            </Button>
+            {/* Zero routes: the empty-state primary button (above) is the
+                ONLY "Add route" action — no duplicate toolbar copy (#661). */}
+            {form.routes.length > 0 ? (
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="audio-add-route"
+                className="h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words px-4"
+                onClick={addRoute}
+              >
+                <Plus aria-hidden="true" />
+                <Trans>Add route</Trans>
+              </Button>
+            ) : null}
             {form.routes.length > 1 ? (
               <Button type="button" variant="outline" data-testid="audio-bank-toggle" className="hidden h-auto min-h-12 min-w-12 max-w-full whitespace-normal break-words px-3 md:inline-flex" aria-expanded={bankExpanded} onClick={(): void => { setBankExpanded(!bankExpanded); }}>
                 {bankExpanded ? <Trans>Show selected channel</Trans> : <Trans>Show all channels</Trans>}
@@ -1524,32 +1612,66 @@ export function AudioPage(): JSX.Element {
               <Trans>
                 Route each input's audio: program-mix membership and discrete tracks.
               </Trans>
-              <HelpLink to="/help/features#outputs" label={t`About outputs and audio`} />
+              {/* The "About outputs and audio" link already appears once, in
+                  the page header beside the title (AudioSurface's sub) — kept
+                  there only, per the round-1 presentation fix. */}
             </p>
-            <div className="max-w-full min-w-0 [&_button]:min-h-12 [&_button]:max-w-full [&_button]:whitespace-normal [&_button]:break-words"><ExportConfigButton compact /></div>
+            {/* The zero-routes condition is stated once, in the page-level
+                empty state inside the Mix bank (#661) — never repeated here
+                in full; Export configuration disables with a one-line
+                reason instead (#661-layout2) since there is nothing to
+                export yet. */}
+            <div className="max-w-full min-w-0 [&_button]:min-h-12 [&_button]:max-w-full [&_button]:whitespace-normal [&_button]:break-words">
+              <ExportConfigButton
+                compact
+                disabledReason={form.routes.length === 0 ? <Trans>No routes to export yet</Trans> : undefined}
+              />
+            </div>
           </div>
-          <ApplySemanticsCallout
-            helpTo="/help/features#outputs"
-            helpLabel={t`How configuration applies`}
-            message={
-              <Trans>
-                Program mix gain, mute, and source membership apply on the next
-                audio tick with a short fade. New, removed, or renamed discrete
-                tracks can remain pending while the program mix applies live.
-                A changed output sample rate or unknown mixed source requires a
-                config export and restart. X-Multiview-Apply reports live, partial,
-                or restart.
-              </Trans>
-            }
-          />
+          {/* Monitoring and configuration notes: the Monitoring limitations
+              block and the How-configuration-applies callout stay in the DOM
+              with their exact wording, but collapsed under one disclosure so
+              neither occupies the first screen (#661). The master-unavailable
+              sentence stays beside the PROGRAM row above, its one copy. The
+              summary states the note count (#661-layout2): the two
+              Monitoring-limitations paragraphs plus the apply-semantics
+              callout — 3 notes, unchanged wording inside. */}
+          <DetailsDisclosure
+            testId="audio-monitoring-notes"
+            summary={t`Monitoring and configuration notes (3 notes)`}
+            open={monitoringNotesOpen}
+            onOpenChange={setMonitoringNotesOpen}
+          >
+            <AudioMonitoringNotes />
+            <ApplySemanticsCallout
+              helpTo="/help/features#outputs"
+              helpLabel={t`How configuration applies`}
+              message={
+                <Trans>
+                  Program mix gain, mute, and source membership apply on the next
+                  audio tick with a short fade. New, removed, or renamed discrete
+                  tracks can remain pending while the program mix applies live.
+                  A changed output sample rate or unknown mixed source requires a
+                  config export and restart. X-Multiview-Apply reports live, partial,
+                  or restart.
+                </Trans>
+              }
+            />
+          </DetailsDisclosure>
           <OutputsUpdatedNote entries={outputsUpdated} />
 
           {/* Bus setup: the document-level configuration out of the operating
               fold (sample rate), plus the honest monitoring note — no fake
-              PFL/listen key exists anywhere on the console. */}
+              PFL/listen key exists anywhere on the console. The summary
+              states the bus setup state (#661-layout2): the configured
+              sample rate, or that it needs attention. */}
           <DetailsDisclosure
             testId="audio-bus-setup"
-            summary={t`Bus setup`}
+            summary={
+              form.sampleRateHz.trim() === ''
+                ? t`Bus setup (sample rate not set)`
+                : t`Bus setup (${form.sampleRateHz} Hz)`
+            }
             open={busSetupOpen}
             onOpenChange={setBusSetupOpen}
           >
@@ -1583,7 +1705,7 @@ export function AudioPage(): JSX.Element {
             </p>
           </DetailsDisclosure>
 
-          <SelectableTracks form={form} />
+          <SelectableTracks form={form} open={tracksOpen} onOpenChange={setTracksOpen} />
         </fieldset>
       )}
     </AudioSurface>

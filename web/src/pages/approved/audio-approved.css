@@ -100,6 +100,28 @@
 }
 [data-approved-page="audio"] .strip-name { margin: 0; font-size: 12px; font-weight: 800; letter-spacing: .04em; text-align: center; }
 [data-approved-page="audio"] .strip-status { font-size: 11px; font-weight: 700; letter-spacing: .04em; color: var(--text-3); text-align: center; }
+/* Outcome C (#661): the single compact status line that replaces the master
+   fader/nudges/MUTE AND the two empty meter/loudness panes. */
+[data-approved-page="audio"] .audio-telemetry-status { margin: 0; text-align: left; }
+/* Round 2 (#661-layout2): one compact status line — the PROGRAM label and
+   the telemetry copy adjacent, left-aligned, no wide gap — instead of a
+   centered heading above a separately centered paragraph. Applies only
+   when the frame is carrying the empty-telemetry status line (the strip
+   stays centered once real meters/loudness children render). */
+[data-approved-page="audio"] .strip-master:has(> .audio-telemetry-status) {
+  align-items: flex-start;
+}
+[data-approved-page="audio"] .strip-master:has(> .audio-telemetry-status) > .strip-name {
+  text-align: left;
+}
+@media (min-width: 480px) {
+  [data-approved-page="audio"] .strip-master:has(> .audio-telemetry-status) {
+    flex-direction: row; align-items: baseline; flex-wrap: wrap; gap: 8px;
+  }
+  [data-approved-page="audio"] .strip-master:has(> .audio-telemetry-status) > .audio-master-note {
+    flex: 1 1 100%;
+  }
+}
 [data-approved-page="audio"] .monitor-line { font-size: 12px; color: var(--text-2); }
 [data-approved-page="audio"] .mix-note { display: block; font-size: 12px; color: var(--text-3); }
 [data-approved-page="audio"] .mix-note p { margin: 0 0 6px; }
@@ -319,11 +341,11 @@
     grid-auto-columns: minmax(124px, 1fr);
   }
   [data-approved-page="audio"] .strip-bank > div { scroll-snap-align: start; }
-  /* Rail (approved shape): Whole mix, then the vertical PROGRAM strip, then the MONITOR OUT note. */
+  /* Rail (approved shape): the vertical PROGRAM strip + MONITOR OUT note.
+     Whole mix now docks in the normal page flow below (#661), not here. */
   [data-approved-page="audio"] .mixer { grid-template-columns: minmax(0, 1fr) 232px; grid-template-rows: auto; column-gap: 12px; align-items: start; }
   [data-approved-page="audio"] .mixer-main { grid-column: 1; grid-row: 1; }
   [data-approved-page="audio"] .master-col { display: grid; width: 232px; max-width: 232px; grid-column: 2; grid-row: 1; gap: 10px; overflow: visible; }
-  [data-approved-page="audio"] .master-col > .hidden.lg\:block { display: block; }
   [data-approved-page="audio"] .strip-master > section .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 /* Compact PROGRAM row in the whole-mix list. */
@@ -344,7 +366,9 @@
 }
 [data-approved-page="audio"] [data-testid="audio-toolbar"] [role="status"]:empty { display: none; }
 [data-approved-page="audio"] [data-testid="audio-toolbar"] [role="status"] { flex: 1 1 100%; }
-[data-approved-page="audio"] .audio-draft-note { font-size: 12px; color: var(--text-3); order: -1; margin-right: auto; }
+/* Round 1 (gate): the draft note sits immediately beside Save (its DOM
+   neighbour), never floated away from it to the toolbar's far edge. */
+[data-approved-page="audio"] .audio-draft-note { font-size: 12px; color: var(--text-3); }
 [data-approved-page="audio"] [data-testid="audio-toolbar"] > button { padding-top: 0; padding-bottom: 0; }
 
 /* Strip header: name only; dB line + peak chip under the fader. */
@@ -362,12 +386,6 @@
 [data-approved-page="audio"] .audio-listen-key:disabled { opacity: 1; background: var(--bg-1); color: var(--text-3); border-style: dashed; font-size: 12px; font-weight: 900; }
 [data-approved-page="audio"] .audio-undo-slot:empty { display: none; }
 [data-approved-page="audio"] .audio-details-compact > summary { border: 0; min-height: var(--tap); justify-content: center; }
-
-/* Master rail strip (vertical, disabled) */
-[data-approved-page="audio"] .master-fader-row { display: flex; align-items: flex-end; justify-content: center; gap: 8px; }
-[data-approved-page="audio"] .master-track { width: 56px; flex: none; opacity: .55; border-style: dashed; position: relative; }
-[data-approved-page="audio"] .master-keys { display: flex; justify-content: center; gap: 6px; }
-[data-approved-page="audio"] .strip-master > .master-keys button:disabled { opacity: 1; background: var(--bg-1); color: var(--text-3); border-style: dashed; font-weight: 900; }
 
 @media (min-width: 1024px) {
   [data-approved-page="audio"] .audio-fader-box { height: 208px; }
@@ -432,7 +450,6 @@
   [data-approved-page="audio"] .master-col { gap: 8px; }
   [data-approved-page="audio"] [data-testid="audio-mix-overview"] { padding: 8px 10px; }
   [data-approved-page="audio"] [data-testid="audio-mix-overview"] ul { gap: 2px; margin-top: 6px; }
-  [data-approved-page="audio"] .master-fader-row .audio-fader-box { height: 186px; }
   [data-approved-page="audio"] .strip-master { gap: 6px; padding: 6px; }
 }
 /* Phone toolbar: one or two clean rows (Add route + Save on one row; note beneath). */
@@ -453,7 +470,6 @@
   [data-approved-page="audio"] [data-testid="audio-overview-program"] { padding: 4px 10px; font-size: 12px; }
   [data-approved-page="audio"] [data-testid="audio-mix-overview"] > p { display: none; }
   [data-approved-page="audio"] .master-col .strip-master { gap: 4px; padding: 6px; }
-  [data-approved-page="audio"] .master-fader-row .audio-fader-box { height: 150px; }
   [data-approved-page="audio"] .strip-master > section { padding: 6px; }
   [data-approved-page="audio"] .strip-master > section .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
   [data-approved-page="audio"] .strip-master > section .text-2xl { font-size: 16px; line-height: 1.2; }
@@ -472,44 +488,47 @@
   [data-approved-page="audio"] .master-col .strip-master > .strip-status { font-size: 10px; line-height: 1.25; }
 }
 @media (min-width: 1024px) {
-  [data-approved-page="audio"] .master-col .master-fader-row .audio-nudge-col { grid-template-columns: repeat(2, 48px); width: 100px; gap: 4px; }
-  [data-approved-page="audio"] .master-col .master-fader-row .audio-fader-box { height: 104px; }
-  [data-approved-page="audio"] .master-col .strip-master > .master-keys { margin: 0; }
 }
 
-/* ---- Final: rail no longer leaves an empty column. >=1280: Whole mix beside the bank (right),
-   PROGRAM strip + meters + loudness as one horizontal row UNDER the bank. <1280: compact 2-column block. ---- */
+/* ---- Final: rail no longer leaves an empty column. >=1024: the bank sits
+   beside the vertical PROGRAM strip rail (right); Whole mix is a docked
+   block in the normal page flow below the whole mixer (#661), not part of
+   this rail. ---- */
 [data-approved-page="audio"] .strip-master{align-items:stretch}
 @media (min-width:1024px){
-  [data-approved-page="audio"] .mixer{grid-template-columns:minmax(0,1fr) 232px;grid-template-rows:auto auto auto;align-items:start}
+  [data-approved-page="audio"] .mixer{grid-template-columns:minmax(0,1fr) 232px;grid-template-rows:auto auto;align-items:start}
   [data-approved-page="audio"] .master-col{display:contents}
-  [data-approved-page="audio"] .master-col>.hidden.lg\:block{grid-column:2;grid-row:1;display:block;min-width:0}
-  [data-approved-page="audio"] .master-col>.lg\:hidden{display:none}
+  /* The master-unavailable copy now lives INSIDE the strip-master frame
+     (round-2 presentation fix, #661-layout2) — one framed PROGRAM
+     constraint, not two separate blocks. */
   [data-approved-page="audio"] .master-col>.strip-master{grid-column:1/-1;grid-row:2;width:auto;max-width:none}
   [data-approved-page="audio"] .master-col>.mix-note{grid-column:1/-1;grid-row:3}
   [data-approved-page="audio"] .mixer-main{grid-row:1}
 }
 @media (min-width:768px){
-  [data-approved-page="audio"] .master-col .strip-master{display:grid;grid-template-columns:minmax(200px,auto) minmax(0,1fr) minmax(0,1fr);grid-auto-flow:row;column-gap:14px;row-gap:4px;align-items:start;justify-items:center}
-  [data-approved-page="audio"] .master-col .strip-master>.strip-name{grid-column:1;grid-row:1}
-  [data-approved-page="audio"] .master-col .strip-master>.master-fader-row{grid-column:1;grid-row:2}
-  [data-approved-page="audio"] .master-col .strip-master>.master-keys{grid-column:1;grid-row:3}
-  [data-approved-page="audio"] .master-col .strip-master>.strip-status{grid-column:1;grid-row:4;max-width:220px}
-  [data-approved-page="audio"] .master-col .strip-master>section{grid-row:1/5;align-self:stretch;justify-self:stretch}
-  [data-approved-page="audio"] .master-col .strip-master>section:nth-of-type(1){grid-column:2}
-  [data-approved-page="audio"] .master-col .strip-master>section:nth-of-type(2){grid-column:3}
-  [data-approved-page="audio"] .master-col .master-fader-row .audio-fader-box{height:120px}
+  /* This 3-column grid is for the REAL-telemetry layout (label | meters |
+     loudness side by side). The empty-telemetry state (one compact status
+     line + the master-unavailable copy, no meter/loudness sections) stays
+     the compact row layout from the rule above — never this wide grid,
+     which would reintroduce the gap between the label and the copy
+     (#661-layout2). */
+  [data-approved-page="audio"] .master-col .strip-master:not(:has(> .audio-telemetry-status)){display:grid;grid-template-columns:minmax(200px,auto) minmax(0,1fr) minmax(0,1fr);grid-auto-flow:row;column-gap:14px;row-gap:4px;align-items:start;justify-items:center}
+  [data-approved-page="audio"] .master-col .strip-master:not(:has(> .audio-telemetry-status))>.strip-name{grid-column:1;grid-row:1}
+  [data-approved-page="audio"] .master-col .strip-master:not(:has(> .audio-telemetry-status))>.strip-status{grid-column:1;grid-row:4;max-width:220px}
+  [data-approved-page="audio"] .master-col .strip-master:not(:has(> .audio-telemetry-status))>section{grid-row:1/5;align-self:stretch;justify-self:stretch}
+  [data-approved-page="audio"] .master-col .strip-master:not(:has(> .audio-telemetry-status))>section:nth-of-type(1){grid-column:2}
+  [data-approved-page="audio"] .master-col .strip-master:not(:has(> .audio-telemetry-status))>section:nth-of-type(2){grid-column:3}
 }
 @media (min-width:768px) and (max-width:1023px){
   [data-approved-page="audio"] .master-col{grid-template-columns:minmax(0,1fr);gap:8px}
 }
-/* 1024–1279: bank takes the full row; Whole mix, then PROGRAM/meters/loudness, sit under it. */
+/* 1024–1279: bank takes the full row; PROGRAM/meters/loudness sit under it
+   (Whole mix docks separately, below the whole mixer, per #661). */
 @media (min-width:1024px) and (max-width:1279px){
   [data-approved-page="audio"] .mixer{grid-template-columns:minmax(0,1fr)}
   [data-approved-page="audio"] .mixer-main{grid-column:1;grid-row:1}
-  [data-approved-page="audio"] .master-col>.hidden.lg\:block{grid-column:1;grid-row:2}
-  [data-approved-page="audio"] .master-col>.strip-master{grid-row:3}
-  [data-approved-page="audio"] .master-col>.mix-note{grid-row:4}
+  [data-approved-page="audio"] .master-col>.strip-master{grid-row:2}
+  [data-approved-page="audio"] .master-col>.mix-note{grid-row:3}
   [data-approved-page="audio"] .strip-bank [data-testid="audio-strip"]{min-width:0}
   [data-approved-page="audio"] [data-testid="audio-mix-overview"] ul{grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
   [data-approved-page="audio"] .mo-row{flex-wrap:nowrap;min-height:44px}
@@ -538,3 +557,9 @@
   }
   [data-approved-page="audio"] .strip-bank [data-testid="audio-strip-name"] { overflow-wrap: anywhere; }
 }
+
+/* ---- Round 1 (gate): the master gain/mute note is normal body-size text,
+   left-aligned, beside the PROGRAM strip — not the smallest text on the page
+   and not nested inside the disabled strip card. ---- */
+[data-approved-page="audio"] .audio-master-note { margin: 0; color: var(--text-1); text-align: left; }
+[data-approved-page="audio"] .monitor-heading { margin: 0 0 4px; color: var(--text-1); }
