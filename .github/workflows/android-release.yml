@@ -6,14 +6,13 @@ name: android-release
 #     -> check-tag (format, on main, monotonic code, ledger read)        no secrets
 #     -> build-a + build-b (only if release/manifests/android-vX.Y.Z.json exists; clean runners)
 #     -> compare (byte-identical unsigned AAB + native libs)              no secrets
-#     -> dry-run/read-only checks only; signing and publication fail closed
+#     -> unsigned read-only preparation only
 #
-# The current green workflow never signs, publishes to Play, or writes/pushes the release ledger. A dry run is
-# read-only. All Play and ledger writes remain disabled until an isolated, durable ledger credential is provisioned
-# and a further reviewed change explicitly enables them. Any future signing/publishing flow described elsewhere is
-# hypothetical, not active behavior.
+# CI currently performs unsigned read-only preparation only. The sign and publish jobs are unconditionally disabled
+# at job level: they cannot enter the play-internal environment or access its secrets. Ledger writes are likewise
+# unavailable; no job has a credential to write the ledger. Any future signing/publishing behavior is hypothetical.
 #
-# Secrets never reach pull_request jobs: the play-internal environment admits only android/v* tags.
+# Secrets never reach pull_request jobs.
 
 on:
   push:
@@ -24,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Read Play and the ledger, write nothing"
+        description: "Reserved; release signing and publishing jobs are disabled"
         type: boolean
         default: true
 
@@ -99,7 +98,7 @@ jobs:
   build:
     name: unsigned AAB (${{ matrix.lane }})
     needs: check-tag
-    # No release manifest -> no build, no signing, no secrets: the tag is a no-op (ADR-0115).
+    # No release manifest -> no build or compare; the tag is a no-op (ADR-0115).
     if: needs.check-tag.outputs.has_manifest == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -170,13 +169,9 @@ jobs:
   sign:
     name: sign with upload key
     needs: [check-tag, compare]
-    # Sign once: a re-run of a tag whose release is already committed for this exact unsigned build does not
-    # touch the upload key; the publisher then only re-verifies Play read-only.
-    # A dry run never touches the upload key either.
-    if: >-
-      !inputs.dry_run &&
-      !(needs.check-tag.outputs.already_committed == 'true' &&
-        needs.check-tag.outputs.ledger_unsigned == needs.compare.outputs.unsigned_sha256)
+    # Disabled at job level until a safe isolated ledger-write credential exists. This prevents environment
+    # admission and secret access for tag pushes and workflow dispatch alike.
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: play-internal
@@ -227,9 +222,8 @@ jobs:
   publish:
     name: publish to Play internal tracks
     needs: [check-tag, compare, sign]
-    if: >-
-      always() && needs.check-tag.outputs.has_manifest == 'true' && needs.compare.result == 'success' &&
-      (needs.sign.result == 'success' || needs.sign.result == 'skipped')
+    # Disabled at job level: cannot enter play-internal or access Play service-account/ledger write credentials.
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: play-internal

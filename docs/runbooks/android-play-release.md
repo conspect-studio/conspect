@@ -1,8 +1,8 @@
 # Android Play release (ADR-0115 slice 0)
 
 The CI path that prepares `studio.conspect.cast.tv` for a future Google Play **internal**-track release (`qa`,
-`tv:qa`), and the one-time Console bootstrap it depends on. The current workflow is read-only preparation: it does
-not sign, publish, or write the release ledger. Decision: [ADR-0115](../decisions/ADR-0115-conspect-android-app.md),
+`tv:qa`), and the one-time Console bootstrap it depends on. CI currently performs unsigned read-only preparation only. The `sign` and `publish` jobs are unconditionally disabled
+at job level, so they cannot enter `play-internal` or access Play secrets; no CI job has a credential to write the release ledger. Decision: [ADR-0115](../decisions/ADR-0115-conspect-android-app.md),
 "Release decision" and "Browser bootstrap runbook".
 
 ## Resources
@@ -14,7 +14,7 @@ not sign, publish, or write the release ledger. Decision: [ADR-0115](../decision
 | GitHub environment `play-internal` | `conspect-studio/conspect` | Deployment policy: tags `android/v*` only, so pull-request jobs never see it. Secrets `PLAY_UPLOAD_KEYSTORE_B64`, `PLAY_UPLOAD_KEYSTORE_PASSWORD`, `PLAY_SERVICE_ACCOUNT_JSON` (**not yet set**, step 6). Variables `PLAY_UPLOAD_KEY_ALIAS`, `PLAY_UPLOAD_CERT_SHA256`. |
 | Release ledger | branch `android-release-ledger`, `ledger/<package>/<versionCode>.json` | Existing rows are read by CI; current workflow writes nothing. Future reviewed tooling may write only after an isolated durable ledger credential is verified. |
 | `BASE` | `clients/androidtv/release/version-base.txt` = `100000000` | Fixed forever after the first upload. |
-| Workflow | `.github/workflows/android-release.yml` | Tag `android/vX.Y.Z` on main, or `gh workflow run android-release.yml --ref android/vX.Y.Z -f tag=android/vX.Y.Z` (defaults to dry run; the environment admits only tag refs). |
+| Workflow | `.github/workflows/android-release.yml` | Tag `android/vX.Y.Z` on main, or `gh workflow run android-release.yml --ref android/vMAJOR.MINOR.PATCH` (dispatch on the tag ref; there is no tag input). |
 | Publisher | `clients/androidtv/release/play_release.py` | Play Developer API v3, standard library only. Tests: `python3 -m unittest discover -s clients/androidtv/release/tests`. |
 
 ## Release identity
@@ -29,19 +29,18 @@ python3 clients/androidtv/release/play_release.py version --tag android/v0.1.1  
 
 ## How a release runs
 
-**Release writes are disabled.** The workflow has only a read-only GitHub token and refuses signing and
-non-dry-run publication. Before enabling writes, move the ledger to an isolated store or provision and verify
-an independently scoped credential that cannot write arbitrary repository branches. The `play-internal`
-environment and a branch name in a push command do not constrain a GitHub token. A missing or unverified
-credential must fail closed before any Play write.
+**Release writes are disabled.** CI currently performs unsigned read-only preparation only. The `sign` and `publish`
+jobs have literal `if: false` job-level guards, so neither can enter `play-internal` or access Play secrets. No CI job
+has a credential to write the ledger. Before enabling signing or publishing, move the ledger to an isolated store or
+provision and verify an independently scoped credential that cannot write arbitrary repository branches.
 
 1. Add `clients/androidtv/release/manifests/android-vX.Y.Z.json` (tracks `qa` and/or `tv:qa` only, status
-   `completed`) on main. A tag without a manifest still only builds and compares unsigned artifacts.
+   `completed`) on main. A tag without a manifest is a no-op: build and compare are conditional on the manifest.
 2. Push a protected tag `android/vX.Y.Z` on that main commit.
-3. The workflow builds the unsigned AAB on two clean runners and fails unless both SHA-256 digests and native
-   libraries match. Signing is currently refused (fail-closed), even for non-dry runs.
-4. The publisher is currently read-only dry-run preparation. It may read both tracks and emit evidence, but it does
-   not upload, edit, commit, or write the ledger. Non-dry publication is refused (fail-closed).
+3. With a manifest, the workflow builds the unsigned AAB on two clean runners and checks that both SHA-256 digests
+   and native libraries match. It performs unsigned read-only preparation only.
+4. The `sign` and `publish` jobs are job-level disabled (`if: false`), so neither can enter `play-internal` or access
+   its secrets. CI cannot sign, publish, or write the ledger.
 5. Re-running the same tag remains read-only: zero signing operations, uploads, edits, or ledger commits. Any future
    signing/publishing and ledger synchronization described in ADR-0115 is hypothetical until an isolated durable
    ledger credential and a further reviewed enabling change exist.
