@@ -8,14 +8,11 @@
 [extend]
 useDefault = true
 
-[allowlist]
-description = "Curated false positives — verified non-secret 2026-06-16 (ADR-G006)."
-paths = [
-  # Test fixtures: synthetic signing/API keys for the auth/licence/OpenAPI tests.
-  # Real secrets are forbidden in code (rule 34) — test fixtures are not secrets.
-  '''crates/.*/tests/.*\.rs''',
-  # Container build args that LOOK like keys but are PUBLIC pins, not secrets:
-  # FFMPEG_GPG_KEY (a public GPG signing key/fingerprint), FFMPEG_SHA256 (a
-  # source checksum), and ghcr image references / digests.
-  '''deploy/Dockerfile.*''',
-]
+# Legacy path exceptions retain their original OR semantics as independent entries.
+[[allowlists]]
+description = "Curated test fixtures — verified non-secret (ADR-G006)."
+paths = ['''crates/.*/tests/.*\.rs''']
+
+[[allowlists]]
+description = "Public pins in container build arguments (ADR-G006)."
+paths = ['''deploy/Dockerfile.*''']

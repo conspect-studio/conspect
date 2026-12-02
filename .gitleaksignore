@@ -1,3 +1,54 @@
 # Verified synthetic no-network test boundary token, not a credential (2026-11-10).
 # Exact historical finding only; retain all other generic-api-key checks.
 d79f3d9b1fc71a6c4af8e8043a900df4f177f7fc:crates/multiview-webengine/tests/fetch_host.cjs:generic-api-key:11
+
+# PR #678: RFC 9449 public DPoP proof vectors, verified by ContractFixturesTest.kt.
+# Only jwt findings are ignored; generic-api-key findings stay visible and require separate review.
+# The README documents these public test-only vectors and their generated/destroyed private key.
+# Original fixture commits: 5408bd190, e48e977b5, 69591731a.
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:38
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:50
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:62
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:73
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:84
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:95
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:106
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:117
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:128
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:139
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:150
+5408bd190032010f602c1b51fb901a55a6796744:docs/contracts/android-app/v1/dpop-proofs.json:jwt:161
+
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:38
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:50
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:62
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:74
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:85
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:97
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:108
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:119
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:130
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:141
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:152
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:163
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:174
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:185
+e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proofs.json:jwt:196
+
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:38
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:51
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:64
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:77
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:88
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:101
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:114
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:127
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:138
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:149
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:160
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:171
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:182
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:193
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:204
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:215
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:226
