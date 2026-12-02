@@ -1364,7 +1364,7 @@ export function AudioPage(): JSX.Element {
                   <Link
                     to="/sources"
                     data-testid="audio-empty-add-input"
-                    className="h-auto min-h-12 min-w-12 max-w-full self-start whitespace-normal break-words px-4 text-sm underline"
+                    className="inline-flex h-9 min-w-12 max-w-full self-start items-center gap-1 rounded-sm border border-primary px-4 text-sm font-medium text-primary underline underline-offset-2 transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <Trans>Add input</Trans>
                   </Link>
