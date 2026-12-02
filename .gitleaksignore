@@ -52,3 +52,12 @@ e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proo
 69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:204
 69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:215
 69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:jwt:226
+# These exact generic-api-key findings are accessTokenCnfJkt values in the RFC7638
+# DPoP vector request cases. All six were verified to equal SHA-256 thumbprints
+# of the fixture's public JWK (which has no private d), not bearer credentials.
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:generic-api-key:49
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:generic-api-key:62
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:generic-api-key:75
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:generic-api-key:99
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:generic-api-key:112
+69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:generic-api-key:125
