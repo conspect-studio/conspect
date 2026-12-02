@@ -1,0 +1,12 @@
+{
+  "schema": "conspect.android-release-manifest/v1",
+  "package": "studio.conspect.cast.tv",
+  "tag": "android/v0.1.1",
+  "releaseName": "0.1.1",
+  "tracks": ["qa", "tv:qa"],
+  "formFactors": ["default", "tv"],
+  "status": "completed",
+  "releaseNotes": {
+    "en-AU": "First CI-published internal build of the Conspect Cast TV receiver. Output only; no pairing yet."
+  }
+}

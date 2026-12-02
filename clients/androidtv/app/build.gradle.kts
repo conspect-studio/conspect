@@ -2,6 +2,13 @@ plugins {
     alias(libs.plugins.android.application)
 }
 
+// Release identity (ADR-0115): versionCode and versionName come ONLY from the release tag
+// android/vMAJOR.MINOR.PATCH via release/play_release.py, passed as -PconspectVersionCode / -PconspectVersionName.
+// No wall clock, commit count or CI run number. Untagged builds keep code 1 / 0.1.0 and can never reach Play
+// (Play already refuses a code that does not exceed the bootstrap code).
+val releaseVersionCode = providers.gradleProperty("conspectVersionCode").map(String::toInt).orElse(1)
+val releaseVersionName = providers.gradleProperty("conspectVersionName").orElse("0.1.0")
+
 android {
     namespace = "studio.conspect.cast.tv"
     compileSdk = 37
@@ -10,14 +17,19 @@ android {
         applicationId = "studio.conspect.cast.tv"
         minSdk = 23
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = releaseVersionCode.get()
+        versionName = releaseVersionName.get()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            // The unsigned AAB is the reproducible artifact; signing happens once, afterwards, with the
+            // upload key from 1Password (release/sign-aab.sh). No signing config, no key path in Gradle.
+            signingConfig = null
+            // Keep volatile VCS metadata out of the bundle so two clean builds are byte-identical.
+            vcsInfo.include = false
         }
     }
 

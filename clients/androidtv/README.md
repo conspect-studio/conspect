@@ -22,8 +22,10 @@ export JAVA_HOME=$PWD/.jdk ANDROID_HOME=$PWD/.sdk GRADLE_USER_HOME=$PWD/.gradle-
 # APK: app/build/outputs/apk/debug/app-debug.apk (debug-signed)
 ```
 
-CI job `android-tv` runs the same command and uploads `conspect-cast-tv-debug.apk` (14 days). There is no
-release signing here: the release key is operator step 8.
+CI job `android-tv` runs the same command, the release-tool tests and a two-build reproducibility check, and
+uploads `conspect-cast-tv-debug.apk` (14 days). Release builds, upload signing and the Google Play internal-track
+publisher (ADR-0115 slice 0) live in `release/` and `.github/workflows/android-release.yml`; see
+[the runbook](../../docs/runbooks/android-play-release.md).
 
 ## Install
 
@@ -40,7 +42,7 @@ adb install -r app-debug.apk
 3. On the device: enable developer options and debugging; install the APK with `adb install`.
 4. Firewall: confirm UDP 9010 reaches the engine from the TV's network.
 6. Device tests: SRT photograph on the Android TV device, "app not installed" and "SRT port blocked".
-8. Release signing key: create it, store it in 1Password, add it as a CI secret.
+8. Release signing key: done (Play upload key, 1Password and GitHub environment `play-internal`; see the runbook).
 10. Licence notices (libsrt MPL-2.0 source offer, Apache-2.0 notices) before the APK goes beyond test devices.
     Legal text is not written as engineering work.
 
