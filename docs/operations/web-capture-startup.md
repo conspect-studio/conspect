@@ -16,6 +16,14 @@ CONSPECT_WEB_BROWSER=/opt/chromium/chrome-headless-shell
 CONSPECT_WEB_FFMPEG=/opt/multiview-ffmpeg/bin/ffmpeg
 ```
 
+### Temporary artifact quota headroom
+
+`CONSPECT_WEB_CAPTURE_STORE_BYTES` is an optional deployment-only byte quota. The default is 2 GiB (`2147483648`); startup accepts decimal bytes from 2 to 4 GiB inclusive. The 256-file cap and per-capture reservation are unchanged. An invalid value fails startup when capture is enabled.
+
+For a store close to the 2 GiB cap, first measure accounted bytes and files and check free space on the capture filesystem. Leave space for the full quota increase, temporary captures and other services. If there is adequate free space and room for three additional files, `CONSPECT_WEB_CAPTURE_STORE_BYTES=3221225472` gives 3 GiB with the same capture root, journal and account vault. This does not remove or migrate artifacts and does not prevent future exhaustion. Monitor both caps and verify consecutive scheduled capture-and-load successes after the controlled restart. Reinstall runtime-only schedules after a restart if needed.
+
+Before rollback or removal of the override, confirm that the store fits the old quota. An older binary ignores the override and a store over its built-in cap refuses startup. Do not delete live or unknown artifacts to force rollback.
+
 ### Values deployed on mda001
 
 These are the values the live host runs with (issue #474). Each path is a real executable, not a wrapper or symlink; startup refuses symlinks.
