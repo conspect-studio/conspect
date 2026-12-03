@@ -678,14 +678,13 @@ impl Durable {
         }
     }
     fn store(&self) -> ArtifactStore {
-        ArtifactStore::open(
-            &self.dir.path().join("s"),
-            Limits {
-                bytes: 100_000_000,
-                count: 60,
-            },
-        )
-        .unwrap()
+        self.store_with_limits(Limits {
+            bytes: 100_000_000,
+            count: 60,
+        })
+    }
+    fn store_with_limits(&self, limits: Limits) -> ArtifactStore {
+        ArtifactStore::open(&self.dir.path().join("s"), limits).unwrap()
     }
     fn journal(&self) -> PathBuf {
         self.dir.path().join("journal")
@@ -1640,4 +1639,172 @@ fn forged_duplicate_or_malformed_correlation_fails_closed_at_boot() {
         doc["jobs"][0]["correlation"] = serde_json::json!("NOT-HEX");
     });
     assert!(d.start().is_err());
+}
+
+fn capture_artifact(service: &Service, id: JobId) -> multiview_webengine::artifact::ArtifactId {
+    let state = wait(service, id, terminal).state;
+    let State::Succeeded { artifact } = state else {
+        panic!("{state:?}")
+    };
+    artifact
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // Preserve one ordered fixture across shutdown and reopen.
+fn scheduled_retention_reclaims_only_under_pressure_and_survives_restart() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let limits = Limits {
+        bytes: 100_000,
+        count: 9,
+    };
+    let start = || {
+        let service = Service::start_durable(
+            d.tools(),
+            d.store_with_limits(limits),
+            config(2, 16),
+            &d.journal(),
+        )
+        .unwrap();
+        service
+            .install_reclaim_protection(|| {
+                Ok(multiview_webengine::service::ReclaimProtection::default())
+            })
+            .unwrap();
+        service
+    };
+    let service = start();
+    let submit = |fill| accepted(service.submit(request(fill)).unwrap());
+    let scheduled = |c: &str| {
+        accepted(
+            service
+                .submit_scheduled_correlated(request("f"), &c.repeat(64))
+                .unwrap(),
+        )
+    };
+    let legacy = capture_artifact(&service, submit("f"));
+    let old = scheduled("1");
+    let oldest = capture_artifact(&service, old);
+    let pinned_id = scheduled("2");
+    let pinned = capture_artifact(&service, pinned_id);
+    let lease = service.pin(&pinned, "o").unwrap();
+    let latest_artifact = capture_artifact(&service, submit("f"));
+
+    // Manual jobs cannot collect anything. Scheduling protects old readers,
+    // other fills, and the previous latest-good even when capture itself fails.
+    let pin_oldest = service.pin(&oldest, "o").unwrap();
+    let manual = submit("f");
+    assert!(matches!(
+        wait(&service, manual, terminal).state,
+        State::Failed {
+            kind: ErrorKind::StorageFull
+        }
+    ));
+    let blocked = accepted(
+        service
+            .submit_scheduled_correlated(request("f"), TOKEN)
+            .unwrap(),
+    );
+    assert!(matches!(
+        wait(&service, blocked, terminal).state,
+        State::Failed {
+            kind: ErrorKind::StorageFull
+        }
+    ));
+    drop(pin_oldest);
+    d.set_fail(true);
+    let failed_token = "b".repeat(64);
+    let failed = accepted(
+        service
+            .submit_scheduled_correlated(request("f"), &failed_token)
+            .unwrap(),
+    );
+    assert!(matches!(
+        wait(&service, failed, terminal).state,
+        State::Failed {
+            kind: ErrorKind::Other
+        }
+    ));
+    assert_eq!(
+        service.latest_good("o", "f").unwrap().artifact,
+        latest_artifact
+    );
+    assert!(service.status("o", old).is_none());
+    assert!(service.pin(&pinned, "o").is_ok());
+    assert!(service.pin(&legacy, "o").is_ok());
+    d.set_fail(false);
+    let new_token = "c".repeat(64);
+    let next = accepted(
+        service
+            .submit_scheduled_correlated(request("f"), &new_token)
+            .unwrap(),
+    );
+    let newer = capture_artifact(&service, next);
+    drop(lease);
+    service.shutdown();
+    drop(service);
+    let service = start();
+    assert!(service.status("o", old).is_none());
+    assert!(service.pin(&oldest, "o").is_err());
+    assert!(service.pin(&pinned, "o").is_ok());
+    assert!(service.pin(&latest_artifact, "o").is_ok());
+    assert!(service.pin(&legacy, "o").is_ok());
+    assert_eq!(service.latest_good("o", "f").unwrap().artifact, newer);
+    let later = accepted(
+        service
+            .submit_scheduled_correlated(request("f"), &"d".repeat(64))
+            .unwrap(),
+    );
+    capture_artifact(&service, later);
+    assert!(later.raw() > next.raw());
+}
+
+#[test]
+fn scheduled_retention_fences_durable_references_and_lease_released_mid_scan() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let service = Service::start_durable(
+        d.tools(),
+        d.store_with_limits(Limits {
+            bytes: 100_000,
+            count: 9,
+        }),
+        config(2, 16),
+        &d.journal(),
+    )
+    .unwrap();
+    let job = |fill, token: &str| {
+        accepted(
+            service
+                .submit_scheduled_correlated(request(fill), &token.repeat(64))
+                .unwrap(),
+        )
+    };
+    let old = capture_artifact(&service, job("f", "1"));
+    let protected = capture_artifact(&service, job("f", "2"));
+    let latest = capture_artifact(&service, job("f", "3"));
+    let foreign = capture_artifact(&service, job("g", "4"));
+    let lease = Mutex::new(Some(service.pin(&old, "o").unwrap()));
+    let durable = protected.clone();
+    service
+        .install_reclaim_protection(move || {
+            // A writer can publish after this scan observed the old journal, then
+            // drop its lease. Its original lease must still fence the removal.
+            drop(lease.lock().unwrap().take());
+            Ok(multiview_webengine::service::ReclaimProtection {
+                artifacts: [durable.clone()].into_iter().collect(),
+                pending: std::collections::BTreeMap::new(),
+            })
+        })
+        .unwrap();
+    let denied = job("f", "5");
+    assert!(matches!(
+        wait(&service, denied, terminal).state,
+        State::Failed {
+            kind: ErrorKind::StorageFull
+        }
+    ));
+    for id in [&old, &protected, &latest, &foreign] {
+        assert!(service.pin(id, "o").is_ok());
+    }
 }

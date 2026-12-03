@@ -185,6 +185,12 @@ pub enum Reserve {
     Replay(u64),
 }
 
+pub(crate) enum ExistingReceipt {
+    Pending,
+    Accepted(u64),
+    Divergent,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Rec {
     actor: String,
@@ -395,6 +401,50 @@ impl Ledger {
             None => Ok(()),
         }
     }
+    /// Snapshot opaque correlations without exposing keys or request bodies.
+    pub(crate) fn pending_scheduled_correlations(
+        &self,
+    ) -> io::Result<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
+        let state = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("ledger poisoned"))?;
+        let mut out = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+        for r in state
+            .map
+            .values()
+            .filter(|r| r.op == "scheduled-submit" && r.value.is_none())
+        {
+            let doc = serde_json::json!([r.actor, r.op, r.key, r.digest]);
+            let token = digest_hex(&serde_json::to_vec(&doc).map_err(io::Error::other)?);
+            out.entry(r.actor.clone()).or_default().insert(token);
+        }
+        Ok(out)
+    }
+
+    /// Inspect an existing reservation without creating a new legacy entry.
+    pub(crate) fn existing(
+        &self,
+        actor: &str,
+        op: &str,
+        key: &str,
+        digest: &str,
+    ) -> io::Result<Option<ExistingReceipt>> {
+        let state = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::other("ledger poisoned"))?;
+        let id = Self::id(actor, op, key);
+        Ok(state.map.get(&id).map(|r| {
+            if r.digest == digest {
+                r.value
+                    .map_or(ExistingReceipt::Pending, ExistingReceipt::Accepted)
+            } else {
+                ExistingReceipt::Divergent
+            }
+        }))
+    }
+
     /// Reserve `(actor, op, key)` for `digest`.
     /// # Errors
     /// `Err(true)` divergent body for a used key; `Err(false)` same key in flight,

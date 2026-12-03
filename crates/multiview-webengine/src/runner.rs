@@ -686,13 +686,43 @@ pub fn run_capture_observed(
     capture: &Capture,
     control: Control<'_>,
     allow: impl FnOnce(&Provenance) -> bool,
+    reserved: impl FnMut(&ArtifactId) -> io::Result<()>,
+    observer: &mut dyn FnMut(ResourceSample),
+) -> io::Result<Artifact> {
+    run_capture_with_origin(
+        store,
+        provenance,
+        maximum_bytes,
+        tools,
+        capture,
+        control,
+        allow,
+        reserved,
+        observer,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_capture_with_origin(
+    store: &mut ArtifactStore,
+    provenance: Provenance,
+    maximum_bytes: u64,
+    tools: &Tools,
+    capture: &Capture,
+    control: Control<'_>,
+    allow: impl FnOnce(&Provenance) -> bool,
     mut reserved: impl FnMut(&ArtifactId) -> io::Result<()>,
     observer: &mut dyn FnMut(ResourceSample),
+    scheduled: bool,
 ) -> io::Result<Artifact> {
     capture.validate()?;
     tools.validate()?;
     control.check()?;
     let mut pending = store.begin(provenance, maximum_bytes, allow)?;
+    if scheduled {
+        pending.mark_scheduled();
+    }
     reserved(pending.id())?;
     let (private, run) = run_host(tools, capture, false, &mut pending, control, observer)?;
     drop(private);

@@ -143,6 +143,15 @@ impl Provider {
         Err(ControlError::EngineBusy)
     }
 
+    pub(crate) fn submit_scheduled(
+        &self,
+        p: &Principal,
+        key: &str,
+        body: &CaptureBody,
+    ) -> ControlResult<Admission> {
+        self.submit(p, key, body)
+    }
+
     /// No jobs exist.
     /// # Errors
     /// Missing role, or [`ControlError::EngineBusy`] (no service).

@@ -48,6 +48,34 @@ fn disk_restart_refresh_and_pin() {
     assert_eq!(lease.artifact().provenance.generation, 2);
 }
 #[test]
+fn interrupted_delete_hides_artifact_and_charges_residue_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        bytes: 100_000,
+        count: 3,
+    };
+    let mut store = ArtifactStore::open(dir.path(), limits).unwrap();
+    let old = commit(&mut store, 1);
+    store.set_boundary_hook(|b| {
+        if b == Boundary::RemoveData {
+            return Err(std::io::Error::other("injected cut before data unlink"));
+        }
+        Ok(())
+    });
+    assert!(store.remove(&old.id, "owner", |_| true).is_err());
+    assert!(store.pin(&old.id, "owner", |_| true).is_err());
+    drop(store);
+    assert!(dir
+        .path()
+        .join(format!("{}.data", old.id.as_str()))
+        .exists());
+    let mut store = ArtifactStore::open(dir.path(), limits).unwrap();
+    assert!(store.snapshot(|_| true).is_empty());
+    let denied = store.begin(provenance(2), 100, |_| true);
+    assert!(matches!(denied, Err(ref e) if e.kind() == std::io::ErrorKind::StorageFull));
+}
+
+#[test]
 fn missing_partial_mutable_acl_and_paths_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = ArtifactStore::open(dir.path(), limits()).unwrap();
@@ -163,6 +191,7 @@ fn every_sync_edge_recovers_only_complete_bytes() {
                 }
             },
             MetadataPublish => fail_at,
+            RemoveData => |_| Err(std::io::Error::other("not a publication boundary")),
             CommitDirectorySync => |b| {
                 if b == CommitDirectorySync {
                     Err(std::io::Error::other("commit"))

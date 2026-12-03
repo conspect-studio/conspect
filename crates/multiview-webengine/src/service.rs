@@ -52,7 +52,7 @@
 //! (found by its trusted provenance, owner-scoped and re-pinned) is recovered
 //! as `Succeeded`, otherwise an unverifiable one is `Uncertain`. Counters only
 //! ever grow, so they exceed every historic id and generation even when its
-//! artifact was removed or its job failed. No artifact is ever deleted here.
+//! artifact was removed or its job failed. Only a scheduled capture under quota pressure can expire older scheduled captures.
 use crate::service_journal::{
     kind_from, kind_name, load, valid_correlation, Doc, GoodRec, JobRec, Journal, JournalHook, Rec,
 };
@@ -61,10 +61,10 @@ use crate::{
     capture::{Capture, Tools},
     fetch::{run_fetch_observed, Fetch, FetchMeta, FetchProgress, FetchTools},
     resource::ResourceSample,
-    runner::{is_commit_uncertain, run_capture_observed, Control},
+    runner::{is_commit_uncertain, run_capture_with_origin, Control},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     path::Path,
     sync::{
@@ -136,31 +136,31 @@ pub struct FetchRequest {
 
 /// Queued work: a capture or a fetch, same worker, queue, cancel and recovery.
 enum Payload {
-    Capture(Request),
+    Capture(Request, bool),
     Fetch(FetchRequest),
 }
 impl Payload {
     fn owner(&self) -> &str {
         match self {
-            Self::Capture(r) => &r.owner,
+            Self::Capture(r, _) => &r.owner,
             Self::Fetch(r) => &r.owner,
         }
     }
     fn fill(&self) -> &str {
         match self {
-            Self::Capture(r) => &r.fill,
+            Self::Capture(r, _) => &r.fill,
             Self::Fetch(r) => &r.fill,
         }
     }
     fn maximum_bytes(&self) -> u64 {
         match self {
-            Self::Capture(r) => r.maximum_bytes,
+            Self::Capture(r, _) => r.maximum_bytes,
             Self::Fetch(r) => r.maximum_bytes,
         }
     }
     fn timeout(&self) -> Duration {
         match self {
-            Self::Capture(r) => r.timeout,
+            Self::Capture(r, _) => r.timeout,
             Self::Fetch(r) => r.timeout,
         }
     }
@@ -386,6 +386,18 @@ struct Shared {
     pins: Vec<PinCommand>,
     shutdown: bool,
 }
+/// Snapshot of durable artifact references and pending receipt correlations.
+/// A failure to prove coverage must return an error, not an empty snapshot.
+#[derive(Default)]
+pub struct ReclaimProtection {
+    /// Artifact IDs referenced outside the capture journal.
+    pub artifacts: BTreeSet<ArtifactId>,
+    /// Correlation tokens for admissions not yet acknowledged, indexed by owner.
+    pub pending: BTreeMap<String, BTreeSet<String>>,
+}
+
+type ProtectionReader = dyn Fn() -> io::Result<ReclaimProtection> + Send + Sync;
+
 struct Inner {
     /// Serialises submitters so check-then-reserve is atomic without holding
     /// the state mutex across journal I/O. Lock order: gate, journal, state.
@@ -395,6 +407,7 @@ struct Inner {
     wake: Condvar,
     config: Config,
     fetch_enabled: bool,
+    reclaim_protection: std::sync::OnceLock<Box<ProtectionReader>>,
 }
 fn lock(inner: &Inner) -> MutexGuard<'_, Shared> {
     inner.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -457,8 +470,8 @@ fn bad_name(s: &str) -> bool {
 /// MODE `require_premium` stays in). `None` never matches anything.
 fn request_digest(request: &Payload) -> Option<String> {
     let mut value = match request {
-        Payload::Capture(r) => {
-            serde_json::json!({"capture": serde_json::to_value(&r.capture).ok()?})
+        Payload::Capture(r, scheduled) => {
+            serde_json::json!({"capture": serde_json::to_value(&r.capture).ok()?, "scheduled": scheduled})
         }
         Payload::Fetch(r) => serde_json::json!({"fetch": serde_json::to_value(&r.fetch).ok()?}),
     };
@@ -614,6 +627,7 @@ impl Service {
             wake: Condvar::new(),
             config,
             fetch_enabled: fetch.is_some(),
+            reclaim_protection: std::sync::OnceLock::new(),
         });
         let worker_inner = inner.clone();
         let handle = std::thread::Builder::new()
@@ -713,7 +727,7 @@ impl Service {
         if request.capture.validate().is_err() {
             return Err(SubmitError::Invalid);
         }
-        self.enqueue(Payload::Capture(request), None)
+        self.enqueue(Payload::Capture(request, false), None)
     }
 
     /// Queue a URL fetch (same queue, fill coalescing, quota, cancellation and
@@ -741,6 +755,22 @@ impl Service {
             .and_then(|e| e.meta.clone())
     }
 
+    /// Allow reclamation only with a trusted reference snapshot supplied by the
+    /// deployment. Install once before accepting scheduled captures. The
+    /// caller must hold a live store lease while adding a durable artifact
+    /// reference, so a reference cannot race behind the worker's snapshot.
+    /// # Errors
+    /// Refuses replacement of an installed snapshot provider.
+    pub fn install_reclaim_protection(
+        &self,
+        reader: impl Fn() -> io::Result<ReclaimProtection> + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        self.inner
+            .reclaim_protection
+            .set(Box::new(reader))
+            .map_err(|_| io::Error::other("capture protection already configured"))
+    }
+
     /// Like [`Service::submit`], but journals the opaque `correlation` (64
     /// lowercase hex, e.g. a SHA-256 of caller identity + request digest) with
     /// the queued intent BEFORE the id or producer is exposed. A repeat with the
@@ -754,10 +784,34 @@ impl Service {
         request: Request,
         correlation: &str,
     ) -> Result<Submitted, SubmitError> {
+        self.submit_capture_correlated(request, correlation, false)
+    }
+
+    /// Scheduler-only capture admission. Callers must bind `correlation` to
+    /// their trusted scheduler path, not infer origin from the user key.
+    /// # Errors
+    /// As [`Service::submit_correlated`].
+    pub fn submit_scheduled_correlated(
+        &self,
+        request: Request,
+        correlation: &str,
+    ) -> Result<Submitted, SubmitError> {
+        self.submit_capture_correlated(request, correlation, true)
+    }
+
+    fn submit_capture_correlated(
+        &self,
+        request: Request,
+        correlation: &str,
+        scheduled: bool,
+    ) -> Result<Submitted, SubmitError> {
         if !valid_correlation(correlation) || request.capture.validate().is_err() {
             return Err(SubmitError::Invalid);
         }
-        self.enqueue(Payload::Capture(request), Some(correlation.to_owned()))
+        self.enqueue(
+            Payload::Capture(request, scheduled),
+            Some(correlation.to_owned()),
+        )
     }
 
     /// Read-only lookup of a retained job by correlation. `owner` and `fill`
@@ -1222,17 +1276,24 @@ fn worker(inner: &Inner, mut store: ArtifactStore, tools: &Tools, fetch: Option<
                 };
                 let result = match (launched, &*request) {
                     (Err(e), _) => Err(e),
-                    (Ok(()), Payload::Capture(r)) => run_capture_observed(
-                        &mut store,
-                        provenance.clone(),
-                        r.maximum_bytes,
-                        tools,
-                        &r.capture,
-                        control,
-                        |_| true,
-                        reserved,
-                        &mut observe,
-                    ),
+                    (Ok(()), Payload::Capture(r, scheduled)) => (|| {
+                        control.check()?;
+                        if *scheduled && inner.journal.is_some() {
+                            reclaim_for_schedule(inner, &mut store, &provenance, r.maximum_bytes)?;
+                        }
+                        run_capture_with_origin(
+                            &mut store,
+                            provenance.clone(),
+                            r.maximum_bytes,
+                            tools,
+                            &r.capture,
+                            control,
+                            |_| true,
+                            reserved,
+                            &mut observe,
+                            *scheduled,
+                        )
+                    })(),
                     (Ok(()), Payload::Fetch(r)) => match fetch {
                         None => Err(io::Error::other("fetch tools not configured")),
                         Some(ft) => run_fetch_observed(
@@ -1267,8 +1328,6 @@ fn worker(inner: &Inner, mut store: ArtifactStore, tools: &Tools, fetch: Option<
                     Ok(a) => Done::Committed(a),
                     Err(e) => reconcile(&store, &provenance, e),
                 };
-                // Only the library's explicit durable-reference release may
-                // remove an old generation. A refresh never deletes it.
                 settle(inner, id, &flag, result);
             }
         }
@@ -1310,7 +1369,104 @@ fn reconcile(store: &ArtifactStore, provenance: &Provenance, error: io::Error) -
     }
 }
 
-/// Persist then record the runner outcome without deleting any artifact.
+/// Retire the oldest unpinned, superseded scheduled captures of this exact
+/// owner/fill, only if that makes the reservation fit. Keep unresolved job
+/// records and all latest-good records. Use normal history expiry, and make
+/// that expiry durable before removing bytes, so it is safe at every crash
+/// point. The worker owns both store access and settlement.
+fn reclaim_for_schedule(
+    inner: &Inner,
+    store: &mut ArtifactStore,
+    provenance: &Provenance,
+    maximum: u64,
+) -> io::Result<()> {
+    if store.reclaim_plan(maximum, |_| false).is_ok() {
+        return Ok(());
+    }
+    let Some(reader) = inner.reclaim_protection.get() else {
+        return Err(io::ErrorKind::StorageFull.into());
+    };
+    // A lease can drop, but no new pin can be acquired while this worker
+    // reclaims. Snapshot current leases before the external scan so a reader
+    // cannot publish after its journal was scanned, then drop its last pin.
+    let leased = store.leased_ids();
+    let protection = reader()?;
+
+    let Some(journal) = &inner.journal else {
+        return Err(io::ErrorKind::StorageFull.into());
+    };
+    let mut journal = journal.lock().unwrap_or_else(PoisonError::into_inner);
+    let pending = protection.pending.get(&provenance.owner);
+    let current = parse_job(&provenance.job)
+        .and_then(|id| journal.doc.jobs.iter().find(|j| j.id == id))
+        .and_then(|j| j.correlation.as_ref());
+    let unbound_pending =
+        pending.is_some_and(|tokens| {
+            tokens.iter().any(|token| {
+                Some(token) != current
+                    && !journal.doc.jobs.iter().any(|j| {
+                        j.correlation.as_ref() == Some(token) && j.owner == provenance.owner
+                    })
+            })
+        });
+    let latest = journal
+        .doc
+        .good
+        .iter()
+        .find(|g| g.owner == provenance.owner && g.fill == provenance.fill);
+    let mut victims = BTreeSet::new();
+    let ids = store.reclaim_plan(maximum, |artifact| {
+        let source = &artifact.provenance;
+        if protection.artifacts.contains(&artifact.id)
+            || leased.contains(&artifact.id)
+            || source.owner != provenance.owner
+            || source.fill != provenance.fill
+            || latest.is_none_or(|g| source.generation >= g.generation)
+            || journal.doc.good.iter().any(|g| g.artifact == artifact.id)
+        {
+            return false;
+        }
+        parse_job(&source.job).is_some_and(|job| {
+            journal
+                .doc
+                .jobs
+                .iter()
+                .find(|j| j.id == job)
+                .map_or(!unbound_pending, |j| {
+                    j.correlation
+                        .as_ref()
+                        .is_none_or(|token| pending.is_none_or(|tokens| !tokens.contains(token)))
+                        && j.owner == source.owner
+                        && j.fill == source.fill
+                        && j.generation == source.generation
+                        && matches!(&j.state, Rec::Succeeded { artifact: id } if id == &artifact.id)
+                })
+        })
+    })?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    for a in store.snapshot(|o| o == provenance.owner) {
+        if ids.contains(&a.id) {
+            if let Some(job) = parse_job(&a.provenance.job) {
+                victims.insert(job);
+            }
+        }
+    }
+    journal.update(|doc| doc.jobs.retain(|j| !victims.contains(&j.id)))?;
+    drop(journal);
+    {
+        let mut state = lock(inner);
+        state.finished.retain(|id| !victims.contains(&id.raw()));
+        state.jobs.retain(|id, _| !victims.contains(&id.raw()));
+    }
+    for id in ids {
+        store.remove(&id, &provenance.owner, |_| true)?;
+    }
+    Ok(())
+}
+
+/// Persist then record the runner outcome.
 fn settle(inner: &Inner, id: JobId, flag: &AtomicBool, result: Done) {
     // A committed artifact wins over a racing cancel (see module docs).
     let history = inner.config.history;
@@ -1668,34 +1824,37 @@ mod digest_tests {
     use crate::capture::{Background, Capture, CaptureOptions, WindyCredentials, WindyView};
     use std::time::Duration;
     fn windy(premium: bool, password: Option<&str>) -> Payload {
-        Payload::Capture(Request {
-            owner: "o".into(),
-            fill: "f".into(),
-            capture: Capture {
-                width: 1280,
-                height: 720,
-                fps: 2,
-                frames: 2,
-                document: String::new(),
-                background: Background::Opaque,
-                windy: Some(WindyView {
-                    lat: 1.0,
-                    lon: 2.0,
-                    zoom: 5,
-                    overlay: "wind".into(),
-                    terms_accepted: true,
-                    require_premium: premium,
-                    credentials: password.map(|p| WindyCredentials {
-                        username: "u@example.com".into(),
-                        password: p.into(),
+        Payload::Capture(
+            Request {
+                owner: "o".into(),
+                fill: "f".into(),
+                capture: Capture {
+                    width: 1280,
+                    height: 720,
+                    fps: 2,
+                    frames: 2,
+                    document: String::new(),
+                    background: Background::Opaque,
+                    windy: Some(WindyView {
+                        lat: 1.0,
+                        lon: 2.0,
+                        zoom: 5,
+                        overlay: "wind".into(),
+                        terms_accepted: true,
+                        require_premium: premium,
+                        credentials: password.map(|p| WindyCredentials {
+                            username: "u@example.com".into(),
+                            password: p.into(),
+                        }),
                     }),
-                }),
-                capture: CaptureOptions::default(),
-                output_cadence: None,
+                    capture: CaptureOptions::default(),
+                    output_cadence: None,
+                },
+                maximum_bytes: 1,
+                timeout: Duration::from_secs(1),
             },
-            maximum_bytes: 1,
-            timeout: Duration::from_secs(1),
-        })
+            false,
+        )
     }
     #[test]
     fn digest_keeps_the_auth_mode_and_drops_the_credential() {

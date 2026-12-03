@@ -94,6 +94,10 @@ pub struct Artifact {
     pub bytes: u64,
     /// SHA-256 of completed bytes.
     pub sha256: String,
+    /// True only for artifacts from the trusted runtime scheduler. Old manifests
+    /// and captures from the ordinary submission path are never reclaimable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) scheduled: bool,
 }
 struct Entry {
     record: Artifact,
@@ -114,6 +118,8 @@ pub enum Boundary {
     MetadataPublish,
     /// Before durable commit directory fsync.
     CommitDirectorySync,
+    /// After removal of the manifest is durable, before removing the data.
+    RemoveData,
 }
 /// No output-clock caller may own or invoke this store. One process owns a root.
 pub struct ArtifactStore {
@@ -265,16 +271,10 @@ impl ArtifactStore {
         }) {
             return Err(invalid());
         }
-        let reserved = max_bytes.checked_add(4096).ok_or_else(invalid)?;
-        if max_bytes == 0
-            || self
-                .used
-                .checked_add(reserved)
-                .is_none_or(|n| n > self.limits.bytes)
-            || self.count + 3 > self.limits.count
-        {
+        if !self.can_reserve(max_bytes, self.used, self.count) {
             return Err(io::ErrorKind::StorageFull.into());
         }
+        let reserved = max_bytes + 4096;
         let id = ArtifactId(format!("a{:016x}", self.next));
         self.next = self.next.checked_add(1).ok_or_else(invalid)?;
         // Reserve identity durably before exposing it, even if all objects are
@@ -300,7 +300,65 @@ impl ArtifactStore {
             written: 0,
             reserved,
             published: false,
+            scheduled: false,
         })
+    }
+
+    /// Preserve objects already leased before the durable-reference snapshot.
+    pub(crate) fn leased_ids(&self) -> std::collections::BTreeSet<ArtifactId> {
+        self.entries
+            .iter()
+            .filter(|(_, e)| e.pins.load(Ordering::SeqCst) != 0)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn can_reserve(&self, maximum: u64, used: u64, count: usize) -> bool {
+        maximum != 0
+            && used
+                .checked_add(maximum)
+                .and_then(|n| n.checked_add(4096))
+                .is_some_and(|n| n <= self.limits.bytes)
+            && count.checked_add(3).is_some_and(|n| n <= self.limits.count)
+    }
+
+    /// Preflight a complete reclaim plan without deleting anything. The worker
+    /// owns acquisition of new pins, so eligible IDs cannot gain a reader
+    /// between this check and removal. Existing readers may only drop pins.
+    pub(crate) fn reclaim_plan(
+        &self,
+        maximum: u64,
+        eligible: impl Fn(&Artifact) -> bool,
+    ) -> Result<Vec<ArtifactId>> {
+        let (mut used, mut count) = (self.used, self.count);
+        if self.can_reserve(maximum, used, count) {
+            return Ok(Vec::new());
+        }
+        let mut ids = Vec::new();
+        // IDs are monotonically allocated and the store is bounded by count.
+        for (id, entry) in &self.entries {
+            if !entry.record.scheduled
+                || !eligible(&entry.record)
+                || entry.pins.load(Ordering::SeqCst) != 0
+            {
+                continue;
+            }
+            let manifest = format!("{}.json", id.0);
+            let metadata_bytes = read_regular(&self.root, &manifest)?.metadata()?.len();
+            let data = format!("{}.data", id.0);
+            let data_bytes = read_regular(&self.root, &data)?.metadata()?.len();
+            if data_bytes != entry.record.bytes {
+                return Err(invalid());
+            }
+            let charged = data_bytes.checked_add(metadata_bytes).ok_or_else(invalid)?;
+            used = used.checked_sub(charged).ok_or_else(invalid)?;
+            count = count.checked_sub(2).ok_or_else(invalid)?;
+            ids.push(id.clone());
+            if self.can_reserve(maximum, used, count) {
+                return Ok(ids);
+            }
+        }
+        Err(io::ErrorKind::StorageFull.into())
     }
     /// Authorize before existence lookup or filesystem access. Hash validation
     /// rejects partial, missing, or modified content. No network API exists.
@@ -349,7 +407,7 @@ impl ArtifactStore {
             .map(|e| e.record.clone())
             .collect()
     }
-    /// Explicit cleanup only. Refresh never deletes an old generation.
+    /// Explicit cleanup. Scheduled reclamation must retire durable references first.
     /// # Errors
     /// Returns denied, unavailable, pinned, or I/O errors.
     pub fn remove(
@@ -373,8 +431,11 @@ impl ArtifactStore {
         let metadata_bytes = read_regular(&self.root, &manifest)?.metadata()?.len();
         let content_bytes = entry.record.bytes;
         fs::unlinkat(&self.root, manifest, AtFlags::empty())?;
-        self.root.sync_all()?;
+        // Stop offering this ID as soon as its manifest disappears, even if a
+        // later fsync fails. Until both unlinks are durable leave quota charged.
         self.entries.remove(id);
+        self.root.sync_all()?;
+        (self.hook)(Boundary::RemoveData)?;
         fs::unlinkat(&self.root, format!("{}.data", id.0), AtFlags::empty())?;
         self.root.sync_all()?;
         // Recount on restart handles uncertain deletion failures conservatively.
@@ -403,6 +464,7 @@ pub struct Pending<'a> {
     written: u64,
     reserved: u64,
     published: bool,
+    scheduled: bool,
 }
 impl Write for Pending<'_> {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
@@ -423,6 +485,11 @@ impl Pending<'_> {
     pub fn id(&self) -> &ArtifactId {
         &self.id
     }
+    /// Brand the output of an internally scheduled job before publication.
+    pub(crate) fn mark_scheduled(&mut self) {
+        self.scheduled = true;
+    }
+
     /// Commit only after successful producer completion. An error after
     /// publication is uncertain: reopen and reconcile the reserved ID.
     /// # Errors
@@ -450,6 +517,7 @@ impl Pending<'_> {
             provenance: self.provenance.clone(),
             bytes: self.written,
             sha256: hex_lower(&hash.finalize()),
+            scheduled: self.scheduled,
         };
         let json = serde_json::to_vec(&record).map_err(|_| invalid())?;
         if json.len() > 4096 {

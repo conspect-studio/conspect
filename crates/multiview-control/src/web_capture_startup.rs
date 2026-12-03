@@ -4,11 +4,13 @@ use crate::{
     web_capture::Provider,
     web_capture_store::{DurableTerms, Ledger},
 };
+use multiview_webengine::artifact::ArtifactId;
 use multiview_webengine::{
     artifact::{ArtifactStore, Limits},
     capture::{BrowserGl, Tools},
     service::{Config, Service},
 };
+use std::collections::BTreeSet;
 use std::{io, path::PathBuf, sync::Arc};
 /// Deployment GL mode: unset/empty is the browser default; anything other than
 /// `default`, `swiftshader` or `egl` aborts configured startup (fail closed).
@@ -22,6 +24,18 @@ fn browser_gl(value: Option<&str>) -> io::Result<BrowserGl> {
 /// # Errors
 /// Missing tools, unsafe paths or failed durable recovery abort configured startup.
 pub fn from_environment() -> io::Result<Provider> {
+    from_environment_with_protection(|| {
+        Err(io::Error::other("capture reference coverage unavailable"))
+    })
+}
+
+/// Start capture with a trusted snapshot of all external durable references.
+/// Callers must hold live leases while publishing new references.
+/// # Errors
+/// As [`from_environment`].
+pub fn from_environment_with_protection(
+    references: impl Fn() -> io::Result<BTreeSet<ArtifactId>> + Send + Sync + 'static,
+) -> io::Result<Provider> {
     if std::env::var("CONSPECT_WEB_CAPTURE").as_deref() != Ok("1") {
         return Ok(Provider::default());
     }
@@ -70,6 +84,13 @@ pub fn from_environment() -> io::Result<Provider> {
         },
         &journal,
     )?;
+    let receipts = Arc::clone(&ledger);
+    service.install_reclaim_protection(move || {
+        Ok(multiview_webengine::service::ReclaimProtection {
+            artifacts: references()?,
+            pending: receipts.pending_scheduled_correlations()?,
+        })
+    })?;
     let provider = Provider::configured(Arc::new(service), terms, ledger);
     Ok(match windy_account(&root, verify_tools)? {
         Some(account) => provider.with_windy_account(Arc::new(account)),
