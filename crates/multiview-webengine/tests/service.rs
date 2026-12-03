@@ -1760,6 +1760,110 @@ fn scheduled_retention_reclaims_only_under_pressure_and_survives_restart() {
 }
 
 #[test]
+fn scheduled_retention_does_not_reclaim_uncertain_after_history_expiry() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let limits = Limits {
+        bytes: 100_000,
+        count: 5,
+    };
+    let start = || {
+        let service = Service::start_durable_with_hook(
+            d.tools(),
+            d.store_with_limits(limits),
+            config(2, 1),
+            &d.journal(),
+            flaky,
+        )
+        .unwrap();
+        service
+            .install_reclaim_protection(|| {
+                Ok(multiview_webengine::service::ReclaimProtection::default())
+            })
+            .unwrap();
+        service
+    };
+    SYNCS.store(0, AtomicOrdering::SeqCst);
+    FAIL_AT.store(4, AtomicOrdering::SeqCst);
+    let service = start();
+    let old = accepted(
+        service
+            .submit_scheduled_correlated(request("f"), &"1".repeat(64))
+            .unwrap(),
+    );
+    let outcome = wait(&service, old, terminal).state;
+    FAIL_AT.store(usize::MAX, AtomicOrdering::SeqCst);
+    assert_eq!(outcome, State::Uncertain);
+    let manual = accepted(service.submit(request("f")).unwrap());
+    let good = capture_artifact(&service, manual);
+    assert!(service.status("o", old).is_none());
+    service.shutdown();
+    drop(service);
+    let service = start();
+    let refresh = accepted(
+        service
+            .submit_scheduled_correlated(request("f"), &"2".repeat(64))
+            .unwrap(),
+    );
+    assert!(matches!(
+        wait(&service, refresh, terminal).state,
+        State::Failed {
+            kind: ErrorKind::StorageFull
+        }
+    ));
+    let uncertain = multiview_webengine::artifact::ArtifactId::parse("a0000000000000001").unwrap();
+    assert!(service.pin(&uncertain, "o").is_ok());
+    assert_eq!(service.latest_good("o", "f").unwrap().artifact, good);
+}
+
+#[test]
+fn scheduled_retention_reclaims_affirmative_success_after_history_expiry() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let limits = Limits {
+        bytes: 100_000,
+        count: 5,
+    };
+    let start = || {
+        let service = Service::start_durable(
+            d.tools(),
+            d.store_with_limits(limits),
+            config(2, 1),
+            &d.journal(),
+        )
+        .unwrap();
+        service
+            .install_reclaim_protection(|| {
+                Ok(multiview_webengine::service::ReclaimProtection::default())
+            })
+            .unwrap();
+        service
+    };
+    let service = start();
+    let old = accepted(
+        service
+            .submit_scheduled_correlated(request("f"), &"1".repeat(64))
+            .unwrap(),
+    );
+    let old_artifact = capture_artifact(&service, old);
+    let new = accepted(service.submit(request("f")).unwrap());
+    let manual = capture_artifact(&service, new);
+    assert!(service.status("o", old).is_none());
+    service.shutdown();
+    drop(service);
+    let service = start();
+    let refresh = accepted(
+        service
+            .submit_scheduled_correlated(request("f"), &"2".repeat(64))
+            .unwrap(),
+    );
+    let output = capture_artifact(&service, refresh);
+    assert_ne!(output, old_artifact);
+    assert!(service.pin(&old_artifact, "o").is_err());
+    assert!(service.pin(&manual, "o").is_ok());
+}
+
+#[test]
 fn scheduled_retention_fences_durable_references_and_lease_released_mid_scan() {
     let _g = SERIAL.lock().unwrap();
     let d = Durable::new();

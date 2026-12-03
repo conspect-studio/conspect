@@ -1421,6 +1421,7 @@ fn reclaim_for_schedule(
             || leased.contains(&artifact.id)
             || source.owner != provenance.owner
             || source.fill != provenance.fill
+            || !journal.doc.settled_scheduled.contains(&artifact.id)
             || latest.is_none_or(|g| source.generation >= g.generation)
             || journal.doc.good.iter().any(|g| g.artifact == artifact.id)
         {
@@ -1453,7 +1454,10 @@ fn reclaim_for_schedule(
             }
         }
     }
-    journal.update(|doc| doc.jobs.retain(|j| !victims.contains(&j.id)))?;
+    journal.update(|doc| {
+        doc.jobs.retain(|j| !victims.contains(&j.id));
+        doc.settled_scheduled.retain(|id| !ids.contains(id));
+    })?;
     drop(journal);
     {
         let mut state = lock(inner);
@@ -1500,6 +1504,14 @@ fn settle(inner: &Inner, id: JobId, flag: &AtomicBool, result: Done) {
                 // committed artifact is kept for explicit reconciliation.
                 uncertain(inner, id, history);
                 return;
+            }
+            if artifact.scheduled {
+                // Only a confirmed durable outcome may earn reclamation
+                // evidence. If this separate write fails, absence of evidence
+                // preserves the artifact rather than claiming free capacity.
+                let _ = persist(inner, |d| {
+                    d.settled_scheduled.insert(artifact.id.clone());
+                });
             }
             let mut shared = lock(inner);
             shared.running = None;
@@ -1600,6 +1612,16 @@ fn recover(
         if job >= doc.job_high || a.provenance.generation >= doc.generation_high {
             return Err(bad_journal());
         }
+    }
+    // Evidence is bounded by verified manifest identities in this store,
+    // not by the number of times a capture job has run.
+    if doc.settled_scheduled.len() > arts.len()
+        || doc
+            .settled_scheduled
+            .iter()
+            .any(|id| !arts.iter().any(|a| a.scheduled && &a.id == id))
+    {
+        return Err(bad_journal());
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut tokens = std::collections::BTreeSet::new();

@@ -176,6 +176,16 @@ pub fn digest_hex(bytes: &[u8]) -> String {
         })
 }
 
+/// Compute the capture correlation from the same key hash stored in the ledger.
+pub(crate) fn correlation_token(actor: &str, op: &str, key: &str, body_digest: &str) -> String {
+    correlation_from_key_hash(actor, op, &digest_hex(key.as_bytes()), body_digest)
+}
+
+fn correlation_from_key_hash(actor: &str, op: &str, key_hash: &str, body_digest: &str) -> String {
+    let doc = serde_json::json!([actor, op, key_hash, body_digest]);
+    digest_hex(&serde_json::to_vec(&doc).unwrap_or_default())
+}
+
 /// Outcome of reserving an idempotency key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reserve {
@@ -415,8 +425,7 @@ impl Ledger {
             .values()
             .filter(|r| r.op == "scheduled-submit" && r.value.is_none())
         {
-            let doc = serde_json::json!([r.actor, r.op, r.key, r.digest]);
-            let token = digest_hex(&serde_json::to_vec(&doc).map_err(io::Error::other)?);
+            let token = correlation_from_key_hash(&r.actor, &r.op, &r.key, &r.digest);
             out.entry(r.actor.clone()).or_default().insert(token);
         }
         Ok(out)

@@ -141,7 +141,7 @@ A control-plane tokio task (`multiview_control::fill_refresh`, spawned beside th
 
 A scheduled capture that cannot reserve space may expire the oldest superseded scheduled clips for the same owner and fill, but only if the eligible clips cover both byte and file quotas. The service keeps manual and legacy captures, every fill's latest good clip, any leased or durably referenced clip, and unresolved capture records. The service refuses capture if it cannot prove reference coverage or make room. An expired job follows the existing history-expiry behavior; there is no new HTTP status value.
 
-The service records history expiry before it removes files. If a crash interrupts removal after the manifest is gone, the remaining data stays charged against quota and cannot be opened as a capture. Investigate such residue offline; do not remove files based only on age. The retention rule does not migrate legacy artifacts or override store quotas.
+The service requires affirmative, durable success evidence for each candidate, even after its job history expires. A missing job record is not proof of success. The service retires the evidence and any remaining job record before it removes files. If a crash interrupts removal after the manifest is gone, the remaining data stays charged against quota and cannot be opened as a capture. Investigate such residue offline; do not remove files based only on age. The retention rule does not migrate legacy artifacts or override store quotas.
 
 ## Required verification before deployment
 
