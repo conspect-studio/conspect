@@ -194,7 +194,9 @@ fn load_poll(state: &str) -> LoadPoll {
 }
 impl RefreshBackend for LiveBackend {
     fn submit(&self, p: &Principal, key: &str, body: &CaptureBody) -> ControlResult<u64> {
-        self.capture.submit(p, key, body).map(|a| a.job_id)
+        self.capture
+            .submit_scheduled(p, key, body)
+            .map(|a| a.job_id)
     }
     fn job(&self, p: &Principal, job: u64) -> ControlResult<JobPoll> {
         let view = self.capture.status(p, job)?;

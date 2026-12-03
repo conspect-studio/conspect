@@ -5,7 +5,10 @@ use super::{
     Admission, CancelResult, CaptureBody, JobView, WindyAccountView, WindyVerifyResult,
     ARTIFACT_STREAMS, WINDY_TERMS_VERSION,
 };
-use crate::web_capture_store::{digest_hex, Ledger, Reserve, TermsAcceptance, TermsRepository};
+use crate::web_capture_store::{
+    correlation_token, digest_hex, ExistingReceipt, Ledger, Reserve, TermsAcceptance,
+    TermsRepository,
+};
 use crate::{
     auth::{authorize_object, Action, Principal},
     error::{ControlError, ControlResult},
@@ -167,6 +170,20 @@ impl Provider {
     /// Rejects unauthorized objects, stale terms, unsupported Premium, divergent
     /// idempotent replays, or full service.
     pub fn submit(&self, p: &Principal, key: &str, body: &CaptureBody) -> ControlResult<Admission> {
+        self.submit_with_origin(p, key, body, "submit")
+    }
+
+    /// Internal scheduler admission with an independent idempotency namespace.
+    pub(crate) fn submit_scheduled(
+        &self,
+        p: &Principal,
+        key: &str,
+        body: &CaptureBody,
+    ) -> ControlResult<Admission> {
+        self.submit_with_origin(p, key, body, "scheduled-submit")
+    }
+
+    fn authorized_capture(&self, p: &Principal, body: &CaptureBody) -> ControlResult<Capture> {
         p.role.require(Action::Write)?;
         authorize_object(p, &body.fill_id)?;
         if let Some(player) = &body.target_player {
@@ -208,14 +225,38 @@ impl Provider {
         capture
             .validate()
             .map_err(|_| ControlError::Validation("invalid capture view".into()))?;
+        Ok(capture)
+    }
+
+    fn submit_with_origin(
+        &self,
+        p: &Principal,
+        key: &str,
+        body: &CaptureBody,
+        op: &str,
+    ) -> ControlResult<Admission> {
+        let capture = self.authorized_capture(p, body)?;
         let service = self.service.as_ref().ok_or(ControlError::EngineBusy)?;
         let terms = self.terms.as_ref().ok_or(ControlError::EngineBusy)?;
         let digest = digest_hex(
             &serde_json::to_vec(&body)
                 .map_err(|_| ControlError::Validation("capture body not serializable".into()))?,
         );
-        let token = correlation_token(&p.key_id, "submit", key, &digest);
-        match self.ledger.reserve(&p.key_id, "submit", key, &digest) {
+        if op == "scheduled-submit"
+            && self
+                .ledger
+                .existing(&p.key_id, op, key, &digest)
+                .map_err(|_| ControlError::CaptureOutcomeUncertain)?
+                .is_none()
+        {
+            if let Some(admission) =
+                self.legacy_scheduled_receipt(service, p, key, &body.fill_id, &digest)?
+            {
+                return Ok(admission);
+            }
+        }
+        let token = correlation_token(&p.key_id, op, key, &digest);
+        match self.ledger.reserve(&p.key_id, op, key, &digest) {
             Ok(Reserve::Replay(id)) => {
                 return Ok(Admission {
                     job_id: id,
@@ -234,19 +275,15 @@ impl Provider {
                 // the id; the capture is never re-run. Unknown is NOT proof
                 // that nothing started, so it stays pending (fail closed).
                 if let Some(id) = correlated_job(service, &p.key_id, &body.fill_id, &token) {
-                    self.ledger
-                        .complete(&p.key_id, "submit", key, id)
-                        .map_err(|_| {
-                            ControlError::Repository(
-                                "idempotency record could not be persisted".into(),
-                            )
-                        })?;
+                    self.ledger.complete(&p.key_id, op, key, id).map_err(|_| {
+                        ControlError::Repository("idempotency record could not be persisted".into())
+                    })?;
                     return Ok(Admission {
                         job_id: id,
                         fresh: false,
                     });
                 }
-                if self.ledger.outcome_uncertain(&p.key_id, "submit", key) {
+                if self.ledger.outcome_uncertain(&p.key_id, op, key) {
                     return Err(ControlError::CaptureOutcomeUncertain);
                 }
                 return Err(ControlError::Conflict(
@@ -258,21 +295,56 @@ impl Provider {
         // service may already have accepted a job even if the final receipt
         // fsync failed. A retry must not allocate a second browser job. Only a
         // definite pre-acceptance failure durably abandons the reservation.
-        match self.admit(p, key, service, terms.as_ref(), (body, &token), capture) {
+        match self.admit(
+            p,
+            (op, key),
+            service,
+            terms.as_ref(),
+            (body, &token),
+            capture,
+        ) {
             Ok(admission) => Ok(admission),
             Err(AdmitError::Uncertain(e)) => Err(e),
             Err(AdmitError::Definite(e)) => {
-                self.ledger.abandon(&p.key_id, "submit", key).map_err(|_| {
+                self.ledger.abandon(&p.key_id, op, key).map_err(|_| {
                     ControlError::Repository("idempotency reservation could not be released".into())
                 })?;
                 Err(e)
             }
         }
     }
+    fn legacy_scheduled_receipt(
+        &self,
+        service: &Service,
+        p: &Principal,
+        key: &str,
+        fill: &str,
+        digest: &str,
+    ) -> ControlResult<Option<Admission>> {
+        let prior = self
+            .ledger
+            .existing(&p.key_id, "submit", key, digest)
+            .map_err(|_| ControlError::CaptureOutcomeUncertain)?;
+        let id = match prior {
+            None => return Ok(None),
+            Some(ExistingReceipt::Accepted(id)) => id,
+            Some(ExistingReceipt::Pending) => {
+                let legacy_token = correlation_token(&p.key_id, "submit", key, digest);
+                correlated_job(service, &p.key_id, fill, &legacy_token)
+                    .ok_or(ControlError::CaptureOutcomeUncertain)?
+            }
+            Some(ExistingReceipt::Divergent) => return Err(ControlError::CaptureOutcomeUncertain),
+        };
+        Ok(Some(Admission {
+            job_id: id,
+            fresh: false,
+        }))
+    }
+
     fn admit(
         &self,
         p: &Principal,
-        key: &str,
+        (op, key): (&str, &str),
         service: &Service,
         terms: &dyn TermsRepository,
         (body, token): (&CaptureBody, &str),
@@ -300,7 +372,12 @@ impl Provider {
             maximum_bytes: 64 * 1024 * 1024,
             timeout: Duration::from_secs(120),
         };
-        let id = match service.submit_correlated(request, token) {
+        let submitted = if op == "scheduled-submit" {
+            service.submit_scheduled_correlated(request, token)
+        } else {
+            service.submit_correlated(request, token)
+        };
+        let id = match submitted {
             Ok(Submitted::Accepted(id) | Submitted::Coalesced(id)) => id.raw(),
             Err(e @ SubmitError::Persistence) => {
                 // The journal may already hold the correlated intent: bind it.
@@ -311,13 +388,11 @@ impl Provider {
             }
             Err(e) => return Err(AdmitError::Definite(submit_error(e))),
         };
-        self.ledger
-            .complete(&p.key_id, "submit", key, id)
-            .map_err(|_| {
-                AdmitError::Uncertain(ControlError::Repository(
-                    "idempotency record could not be persisted".into(),
-                ))
-            })?;
+        self.ledger.complete(&p.key_id, op, key, id).map_err(|_| {
+            AdmitError::Uncertain(ControlError::Repository(
+                "idempotency record could not be persisted".into(),
+            ))
+        })?;
         Ok(Admission {
             job_id: id,
             fresh: true,
@@ -470,12 +545,6 @@ enum AdmitError {
     Definite(ControlError),
     Uncertain(ControlError),
 }
-/// Unambiguous correlation: SHA-256 over a JSON array of actor, operation,
-/// key hash and body digest (no delimiter ambiguity; no key or payload bytes).
-fn correlation_token(actor: &str, op: &str, key: &str, body_digest: &str) -> String {
-    let doc = serde_json::json!([actor, op, digest_hex(key.as_bytes()), body_digest]);
-    digest_hex(&serde_json::to_vec(&doc).unwrap_or_default())
-}
 /// Existing job for a trusted, already-authorized owner+fill and token.
 fn correlated_job(service: &Service, owner: &str, fill: &str, token: &str) -> Option<u64> {
     service
@@ -581,6 +650,234 @@ mod cadence_tests {
             "terms": {"accepted": true, "version": super::WINDY_TERMS_VERSION}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn scheduled_admission_reopens_legacy_receipts_without_running_again() {
+        use super::{digest_hex, Ledger, Reserve, Service};
+        use multiview_webengine::{
+            artifact::{ArtifactStore, Limits},
+            capture::{BrowserGl, Tools},
+            service::Config,
+        };
+        use std::sync::Arc;
+
+        let d = tempfile::tempdir().unwrap();
+        let store = d.path().join("store");
+        std::fs::create_dir(&store).unwrap();
+        let tool = std::fs::canonicalize("/bin/sh").unwrap();
+        let tools = Tools {
+            node: tool.clone(),
+            browser: tool.clone(),
+            ffmpeg: tool,
+            gl: BrowserGl::Default,
+        };
+        let journal = d.path().join("capture.journal");
+        let start = || {
+            Service::start_durable(
+                tools.clone(),
+                ArtifactStore::open(
+                    &store,
+                    Limits {
+                        bytes: 100_000,
+                        count: 20,
+                    },
+                )
+                .unwrap(),
+                Config {
+                    queue_capacity: 4,
+                    history: 8,
+                    max_fills: 8,
+                },
+                &journal,
+            )
+            .unwrap()
+        };
+        let actor = operator();
+        let body = body(None);
+        let digest = digest_hex(&serde_json::to_vec(&&body).unwrap());
+        let receipt = d.path().join("receipts");
+        drop(start());
+        {
+            let ledger = Ledger::durable(&receipt).unwrap();
+            let done = "fill-refresh:legacy-slot-complete";
+            assert_eq!(
+                ledger.reserve(&actor.key_id, "submit", done, &digest),
+                Ok(Reserve::Fresh)
+            );
+            ledger.complete(&actor.key_id, "submit", done, 42).unwrap();
+            assert_eq!(
+                ledger.reserve(
+                    &actor.key_id,
+                    "submit",
+                    "fill-refresh:legacy-slot-pending",
+                    &digest
+                ),
+                Ok(Reserve::Fresh)
+            );
+        }
+        let service = Arc::new(start());
+        let provider = Provider::configured(
+            service.clone(),
+            Arc::new(
+                crate::web_capture_store::DurableTerms::open(&d.path().join("terms")).unwrap(),
+            ),
+            Arc::new(Ledger::durable(&receipt).unwrap()),
+        );
+        let replay = provider
+            .submit_scheduled(&actor, "fill-refresh:legacy-slot-complete", &body)
+            .unwrap();
+        assert_eq!(replay.job_id, 42);
+        assert!(!replay.fresh);
+        assert!(matches!(
+            provider.submit_scheduled(&actor, "fill-refresh:legacy-slot-pending", &body),
+            Err(ControlError::CaptureOutcomeUncertain)
+        ));
+        assert_eq!(service.checkpoint().next_job, 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // One ordered fixture proves reboot and quota pressure.
+    fn recovered_pending_receipt_protects_its_succeeded_scheduled_artifact() {
+        use super::{correlation_token, digest_hex, Ledger, Reserve, Service};
+        use multiview_webengine::{
+            artifact::{ArtifactStore, Limits},
+            capture::{Background, BrowserGl, Capture, CaptureOptions, Tools},
+            service::{Config, JobId, ReclaimProtection, Request, State, Submitted},
+        };
+        use std::{
+            io::ErrorKind,
+            os::unix::fs::PermissionsExt,
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        fn wait(service: &Service, owner: &str, id: JobId) -> State {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let status = service.status(owner, id).unwrap();
+                if !matches!(status.state, State::Queued | State::Running) {
+                    return status.state;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("store");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let node = d.path().join("capture-producer");
+        std::fs::write(&node, b"#!/bin/sh\ncat >/dev/null\nprintf 'media'\nprintf '{\"event\":\"capture_complete\",\"frames\":2}\\n' >&2\n").unwrap();
+        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sh = std::fs::canonicalize("/bin/sh").unwrap();
+        let tools = Tools {
+            node,
+            browser: sh.clone(),
+            ffmpeg: sh,
+            gl: BrowserGl::Default,
+        };
+        let journal = d.path().join("capture.journal");
+        let start = || {
+            Service::start_durable(
+                tools.clone(),
+                ArtifactStore::open(
+                    &root,
+                    Limits {
+                        bytes: 100_000,
+                        count: 5,
+                    },
+                )
+                .unwrap(),
+                Config {
+                    queue_capacity: 4,
+                    history: 8,
+                    max_fills: 8,
+                },
+                &journal,
+            )
+            .unwrap()
+        };
+        let request = || Request {
+            owner: "owner".into(),
+            fill: "radar".into(),
+            capture: Capture {
+                width: 320,
+                height: 180,
+                fps: 5,
+                frames: 2,
+                document: "test".into(),
+                background: Background::Opaque,
+                windy: None,
+                capture: CaptureOptions::default(),
+                output_cadence: None,
+            },
+            maximum_bytes: 100,
+            timeout: Duration::from_secs(10),
+        };
+        let op = "scheduled-submit";
+        let path = d.path().join("receipts");
+        let ledger = Ledger::durable(&path).unwrap();
+        let digest = digest_hex(b"capture body");
+        let old_token = correlation_token("owner", op, "first slot", &digest);
+        assert_eq!(
+            ledger.reserve("owner", op, "first slot", &digest),
+            Ok(Reserve::Fresh)
+        );
+        let service = start();
+        let Submitted::Accepted(old) = service
+            .submit_scheduled_correlated(request(), &old_token)
+            .unwrap()
+        else {
+            panic!("new capture")
+        };
+        let State::Succeeded { artifact } = wait(&service, "owner", old) else {
+            panic!("first capture did not succeed")
+        };
+        let Submitted::Accepted(newer) = service.submit(request()).unwrap() else {
+            panic!("manual capture must be new")
+        };
+        assert!(matches!(
+            wait(&service, "owner", newer),
+            State::Succeeded { .. }
+        ));
+        service.shutdown();
+        drop(service);
+        drop(ledger);
+
+        let service = start();
+        let ledger = Arc::new(Ledger::durable(&path).unwrap());
+        let pending = ledger.pending_scheduled_correlations().unwrap();
+        let token = pending
+            .get("owner")
+            .and_then(|tokens| tokens.first())
+            .unwrap();
+        assert!(
+            matches!(service.lookup_correlated("owner", "radar", token), Some((id, State::Succeeded { artifact: found })) if id == old && found == artifact)
+        );
+        service
+            .install_reclaim_protection(move || {
+                Ok(ReclaimProtection {
+                    artifacts: std::collections::BTreeSet::new(),
+                    pending: ledger.pending_scheduled_correlations()?,
+                })
+            })
+            .unwrap();
+        let new_token = correlation_token("owner", op, "next slot", &digest);
+        let Submitted::Accepted(pressure) = service
+            .submit_scheduled_correlated(request(), &new_token)
+            .unwrap()
+        else {
+            panic!("new pressure capture")
+        };
+        assert!(matches!(
+            wait(&service, "owner", pressure),
+            State::Failed {
+                kind: ErrorKind::StorageFull
+            }
+        ));
+        assert!(service.pin(&artifact, "owner").is_ok());
     }
 
     #[test]

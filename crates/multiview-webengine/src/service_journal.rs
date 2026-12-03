@@ -101,6 +101,10 @@ pub(crate) struct Doc {
     /// Oldest first.
     pub(crate) jobs: Vec<JobRec>,
     pub(crate) good: Vec<GoodRec>,
+    /// Affirmative settlement evidence for extant scheduled store artifacts.
+    /// Independent of diagnostic job history; retired before any unlink.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) settled_scheduled: std::collections::BTreeSet<ArtifactId>,
 }
 impl Doc {
     pub(crate) fn new() -> Self {
@@ -110,6 +114,7 @@ impl Doc {
             generation_high: 1,
             jobs: Vec::new(),
             good: Vec::new(),
+            settled_scheduled: std::collections::BTreeSet::new(),
         }
     }
     /// Drop the oldest resolved jobs beyond `history`. Counters are untouched,

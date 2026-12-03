@@ -90,6 +90,62 @@ impl BindingJournal {
             precommit_hook: None,
         }
     }
+    /// Read committed and prepared capture IDs from every existing player
+    /// record, including retired player identities. An incomplete scan fails
+    /// closed. The capture worker excludes new pins; concurrent publication
+    /// of any ID not in this snapshot must hold an existing live lease.
+    #[cfg(unix)]
+    pub(crate) fn capture_references(
+        root: &Path,
+    ) -> io::Result<std::collections::BTreeSet<multiview_webengine::artifact::ArtifactId>> {
+        use multiview_webengine::artifact::ArtifactId;
+        use std::io::Read as _;
+        let directory = root.join("player-bindings");
+        multiview_control::web_capture_startup::reject_symlink(&directory)?;
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(std::collections::BTreeSet::new())
+            }
+            Err(e) => return Err(e),
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in entries.take(1025).enumerate() {
+            let (index, entry) = entry;
+            if index == 1024 {
+                return Err(io::Error::other("too many player binding files"));
+            }
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            if !entry.file_type()?.is_file() {
+                return Err(io::Error::other("invalid player binding file"));
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(&path)?
+                .take(4097)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 4096 {
+                return Err(io::Error::other("player binding file too large"));
+            }
+            let record: Record = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            if record.version != 1 || Self::new(root, &record.player).path != path {
+                return Err(io::Error::other("invalid player binding journal identity"));
+            }
+            for reference in [record.reference, record.prepared.and_then(|p| p.reference)]
+                .into_iter()
+                .flatten()
+            {
+                if let Reference::Artifact { id, .. } = reference {
+                    ids.insert(ArtifactId::parse(&id)?);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     /// Absence alone permits the configured default. Every other error fails closed.
     ///
     /// # Errors
@@ -274,6 +330,35 @@ impl From<SlotReference> for Reference {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn reference_scan_keeps_both_slots_and_refuses_a_corrupt_retired_player() {
+        let dir = tempfile::tempdir().unwrap();
+        let player = BindingJournal::new(dir.path(), "retired-vt");
+        let clip = |generation, id: &str| SlotSnapshot {
+            generation: Generation(generation),
+            reference: Some(SlotReference::Artifact {
+                id: id.into(),
+                generation,
+            }),
+        };
+        let committed = "a0000000000000001";
+        let prepared = "a0000000000000002";
+        player.store(&clip(1, committed), None).unwrap();
+        assert!(player
+            .store_if_current(&clip(2, prepared), None, || true)
+            .unwrap());
+        let ids = BindingJournal::capture_references(dir.path()).unwrap();
+        assert_eq!(
+            ids.iter()
+                .map(multiview_webengine::artifact::ArtifactId::as_str)
+                .collect::<Vec<_>>(),
+            [committed, prepared]
+        );
+        std::fs::write(&player.path, b"corrupt").unwrap();
+        assert!(BindingJournal::capture_references(dir.path()).is_err());
+    }
+
     #[test]
     fn precommit_failure_keeps_existing_record_and_checks_identity() {
         let dir = tempfile::tempdir().unwrap();

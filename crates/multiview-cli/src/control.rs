@@ -367,10 +367,19 @@ where
         // Every capture is conformed to the canvas cadence (exact rational) so
         // the artifact loads into a media player, which accepts only that rate.
         let cadence = config.canvas.fps.rational();
-        state = state.with_web_capture(
-            multiview_control::web_capture_startup::from_environment()?
-                .with_canvas_cadence(cadence.num, cadence.den),
-        );
+        #[cfg(feature = "ffmpeg")]
+        let capture = {
+            let root = boot_model.as_ref().map(|model| model.state_dir());
+            multiview_control::web_capture_startup::from_environment_with_protection(move || {
+                let root = root
+                    .as_deref()
+                    .ok_or_else(|| std::io::Error::other("player binding coverage unavailable"))?;
+                crate::player::BindingJournal::capture_references(root)
+            })?
+        };
+        #[cfg(not(feature = "ffmpeg"))]
+        let capture = multiview_control::web_capture_startup::from_environment()?;
+        state = state.with_web_capture(capture.with_canvas_cadence(cadence.num, cadence.den));
     }
     #[cfg(feature = "moq-output")]
     if let Some(moq) = moq {

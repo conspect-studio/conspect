@@ -4,12 +4,14 @@ use crate::{
     web_capture::Provider,
     web_capture_store::{DurableTerms, Ledger},
 };
+use multiview_webengine::artifact::ArtifactId;
 use multiview_webengine::{
     artifact::{ArtifactStore, Limits},
     capture::{BrowserGl, Tools},
     service::{Config, Service},
 };
 use std::{
+    collections::BTreeSet,
     ffi::{OsStr, OsString},
     io,
     path::PathBuf,
@@ -43,10 +45,25 @@ fn browser_gl(value: Option<&str>) -> io::Result<BrowserGl> {
 /// # Errors
 /// Missing tools, unsafe paths or failed durable recovery abort configured startup.
 pub fn from_environment() -> io::Result<Provider> {
-    from_lookup(|key| std::env::var_os(key))
+    from_environment_with_protection(|| {
+        Err(io::Error::other("capture reference coverage unavailable"))
+    })
 }
 
-fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> io::Result<Provider> {
+/// Start capture with a trusted snapshot of all external durable references.
+/// Callers must hold live leases while publishing new references.
+/// # Errors
+/// As [`from_environment`].
+pub fn from_environment_with_protection(
+    references: impl Fn() -> io::Result<BTreeSet<ArtifactId>> + Send + Sync + 'static,
+) -> io::Result<Provider> {
+    from_lookup(|key| std::env::var_os(key), references)
+}
+
+fn from_lookup(
+    lookup: impl Fn(&str) -> Option<OsString>,
+    references: impl Fn() -> io::Result<BTreeSet<ArtifactId>> + Send + Sync + 'static,
+) -> io::Result<Provider> {
     if lookup("CONSPECT_WEB_CAPTURE").as_deref() != Some(OsStr::new("1")) {
         return Ok(Provider::default());
     }
@@ -93,11 +110,24 @@ fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> io::Result<Provider
         },
         &journal,
     )?;
+    let receipts = Arc::clone(&ledger);
+    service.install_reclaim_protection(move || {
+        Ok(multiview_webengine::service::ReclaimProtection {
+            artifacts: references()?,
+            pending: receipts.pending_scheduled_correlations()?,
+        })
+    })?;
     let provider = Provider::configured(Arc::new(service), terms, ledger);
-    Ok(match windy_account(&root, verify_tools)? {
-        Some(account) => provider.with_windy_account(Arc::new(account)),
-        None => provider,
-    })
+    Ok(
+        match windy_account(
+            &root,
+            verify_tools,
+            lookup("CONSPECT_WINDY_MASTER_KEY_FILE"),
+        )? {
+            Some(account) => provider.with_windy_account(Arc::new(account)),
+            None => provider,
+        },
+    )
 }
 /// Opt-in Windy Premium account store (issue #470). Enabled by
 /// `CONSPECT_WINDY_MASTER_KEY_FILE` (an owner-private file of exactly 32 bytes,
@@ -106,8 +136,9 @@ fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> io::Result<Provider
 fn windy_account(
     root: &std::path::Path,
     tools: multiview_webengine::capture::Tools,
+    key_path: Option<OsString>,
 ) -> io::Result<Option<crate::web_capture::windy_account::WindyAccount>> {
-    let Some(key_path) = std::env::var_os("CONSPECT_WINDY_MASTER_KEY_FILE") else {
+    let Some(key_path) = key_path else {
         return Ok(None);
     };
     let key_path = PathBuf::from(key_path);
@@ -214,20 +245,78 @@ mod tests {
         let root = parent.path().join("not-provisioned");
         let tool = parent.path().join("tool");
         std::fs::write(&tool, b"untouched").unwrap();
-        let result = from_lookup(|key| match key {
-            "CONSPECT_WEB_CAPTURE" => Some("1".into()),
-            "CONSPECT_WEB_CAPTURE_STORE_BYTES" => Some("4294967297".into()),
-            "CONSPECT_WEB_CAPTURE_ROOT" => Some(root.as_os_str().into()),
-            "CONSPECT_WEB_NODE" | "CONSPECT_WEB_BROWSER" | "CONSPECT_WEB_FFMPEG" => {
-                Some(tool.as_os_str().into())
-            }
-            _ => None,
-        });
+        let result = from_lookup(
+            |key| match key {
+                "CONSPECT_WEB_CAPTURE" => Some("1".into()),
+                "CONSPECT_WEB_CAPTURE_STORE_BYTES" => Some("4294967297".into()),
+                "CONSPECT_WEB_CAPTURE_ROOT" => Some(root.as_os_str().into()),
+                "CONSPECT_WEB_NODE" | "CONSPECT_WEB_BROWSER" | "CONSPECT_WEB_FFMPEG" => {
+                    Some(tool.as_os_str().into())
+                }
+                _ => None,
+            },
+            || Ok(std::collections::BTreeSet::new()),
+        );
         assert_eq!(
             result.err().unwrap().kind(),
             std::io::ErrorKind::InvalidInput
         );
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn quota_override_and_reference_reader_work_together_at_pressure() {
+        use crate::{
+            auth::{Principal, Role},
+            web_capture::CaptureBody,
+        };
+        use std::{os::unix::fs::OpenOptionsExt, sync::mpsc, time::Duration};
+
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap().join("capture");
+        let artifacts = root.join("artifacts");
+        private_dir(&artifacts).unwrap();
+        for n in 1..=254 {
+            std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(artifacts.join(format!("a{n:016x}.data")))
+                .unwrap();
+        }
+        let sh = std::fs::canonicalize("/bin/sh").unwrap();
+        let (observed, observation) = mpsc::sync_channel(1);
+        let provider = from_lookup(
+            |key| match key {
+                "CONSPECT_WEB_CAPTURE" => Some("1".into()),
+                "CONSPECT_WEB_CAPTURE_STORE_BYTES" => Some("3221225472".into()),
+                "CONSPECT_WEB_CAPTURE_ROOT" => Some(root.as_os_str().into()),
+                "CONSPECT_WEB_NODE" | "CONSPECT_WEB_BROWSER" | "CONSPECT_WEB_FFMPEG" => {
+                    Some(sh.as_os_str().into())
+                }
+                _ => None,
+            },
+            move || {
+                let _ = observed.try_send(());
+                Ok(std::collections::BTreeSet::new())
+            },
+        )
+        .unwrap();
+        let actor = Principal {
+            key_id: "operator".into(),
+            role: Role::Operator,
+            scoped_object_ids: None,
+            scoped_output_ids: None,
+            scoped_discovery_domains: None,
+        };
+        let body: CaptureBody = serde_json::from_value(serde_json::json!({
+            "fill_id": "radar", "view": {"lat": -33.9, "lon": 150.3, "zoom": 10, "overlay": "radar", "width": 1280, "height": 720, "fps": 5, "frames": 5, "public": true, "capture": "realtime"},
+            "terms": {"accepted": true, "version": crate::web_capture::WINDY_TERMS_VERSION}
+        })).unwrap();
+        provider
+            .submit_scheduled(&actor, "test-slot", &body)
+            .unwrap();
+        observation.recv_timeout(Duration::from_secs(10)).unwrap();
     }
 
     #[test]
