@@ -1817,6 +1817,66 @@ fn scheduled_retention_does_not_reclaim_uncertain_after_history_expiry() {
 }
 
 #[test]
+fn scheduled_retention_does_not_reclaim_after_ambiguous_outcome_rename() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let limits = Limits {
+        bytes: 100_000,
+        count: 5,
+    };
+    let start = || {
+        let service = Service::start_durable_with_hook(
+            d.tools(),
+            d.store_with_limits(limits),
+            config(2, 1),
+            &d.journal(),
+            dir_flaky,
+        )
+        .unwrap();
+        service
+            .install_reclaim_protection(|| {
+                Ok(multiview_webengine::service::ReclaimProtection::default())
+            })
+            .unwrap();
+        service
+    };
+    DIR_SYNCS.store(0, AtomicOrdering::SeqCst);
+    DIR_FAIL.store(4, AtomicOrdering::SeqCst);
+    let service = start();
+    let original = accepted(
+        service
+            .submit_scheduled_correlated(request("f"), &"1".repeat(64))
+            .unwrap(),
+    );
+    let outcome = wait(&service, original, terminal).state;
+    DIR_FAIL.store(usize::MAX, AtomicOrdering::SeqCst);
+    assert_eq!(outcome, State::Uncertain);
+    service.shutdown();
+    drop(service);
+
+    // The renamed success record survived the fault and recovery can verify
+    // the bytes. That is not an affirmative pre-fault settlement.
+    let service = start();
+    let original_artifact = capture_artifact(&service, original);
+    let next = accepted(service.submit(request("f")).unwrap());
+    let latest = capture_artifact(&service, next);
+    assert!(service.status("o", original).is_none());
+    let pressure = accepted(
+        service
+            .submit_scheduled_correlated(request("f"), &"2".repeat(64))
+            .unwrap(),
+    );
+    assert!(matches!(
+        wait(&service, pressure, terminal).state,
+        State::Failed {
+            kind: ErrorKind::StorageFull
+        }
+    ));
+    assert!(service.pin(&original_artifact, "o").is_ok());
+    assert_eq!(service.latest_good("o", "f").unwrap().artifact, latest);
+}
+
+#[test]
 fn scheduled_retention_reclaims_affirmative_success_after_history_expiry() {
     let _g = SERIAL.lock().unwrap();
     let d = Durable::new();
