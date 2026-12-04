@@ -1150,7 +1150,7 @@ mod tests {
             m.add_answer(Record::from_rdata(
                 Name::from_ascii("_acme-challenge.a.example.org.").unwrap(),
                 60,
-                RData::TXT(TXT::new(parts)),
+                RData::TXT(TXT::try_new(parts.iter().map(String::as_bytes)).unwrap()),
             ));
             m.to_vec().unwrap()
         };
@@ -1229,7 +1229,7 @@ mod tests {
             m.add_answer(Record::from_rdata(
                 Name::from_ascii(owner).unwrap(),
                 60,
-                RData::TXT(TXT::new(vec!["the-value".into()])),
+                RData::TXT(TXT::try_new([b"the-value".as_slice()].into_iter()).unwrap()),
             ));
             m.to_vec().unwrap()
         };
