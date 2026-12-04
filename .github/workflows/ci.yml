@@ -930,7 +930,7 @@ jobs:
           fi
       - name: Upload the proof output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cast-proof-out
           path: |
@@ -1456,7 +1456,7 @@ jobs:
         run: echo "v=$(brew list --versions opus srt gnutls | tr ' \n' '-_')" >> "$GITHUB_OUTPUT"
       - name: Cache pinned FFmpeg prefix
         id: ffcache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.FF_PREFIX }}
           key: ffmpeg-apple-${{ runner.arch }}-${{ steps.brewdeps.outputs.v }}-${{ hashFiles('deploy/ffmpeg-build.sh', 'deploy/ffmpeg-fetch-source.sh', 'deploy/ffmpeg-signing-key.asc', 'deploy/ffmpeg-patches/**', 'deploy/Dockerfile.ffmpeg', '.github/workflows/ci.yml') }}
@@ -1576,7 +1576,7 @@ jobs:
         run: '"FF_PREFIX_WIN=$env:RUNNER_WORKSPACE\multiview-ffmpeg" | Out-File -Append $env:GITHUB_ENV'
       - name: Cache pinned FFmpeg prefix
         id: ffcache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ env.FF_PREFIX_WIN }}
           key: ffmpeg-windows-${{ hashFiles('deploy/ffmpeg-build.sh', 'deploy/ffmpeg-fetch-source.sh', 'deploy/ffmpeg-patches/**', 'deploy/Dockerfile.ffmpeg', '.github/workflows/ci.yml') }}
@@ -2101,8 +2101,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # The wrapper jar is executable code in the repo: check it against Gradle's published checksums before use.
-      - uses: gradle/actions/wrapper-validation@v4
-      - uses: actions/setup-java@v4
+      - uses: gradle/actions/wrapper-validation@v6
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
@@ -2112,7 +2112,7 @@ jobs:
           [ -x "$sdkm" ] || sdkm="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
           yes | "$sdkm" --licenses > /dev/null || true
           "$sdkm" --install "platforms;android-37.0" "build-tools;36.0.0"
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.gradle/caches
@@ -2123,7 +2123,7 @@ jobs:
         run: ./gradlew --no-daemon assembleDebug testDebugUnitTest lint
       # Upload before the reproducibility check below, whose `clean` deletes the debug APK.
       - name: Upload the debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: conspect-cast-tv-debug.apk
           path: clients/androidtv/app/build/outputs/apk/debug/app-debug.apk
