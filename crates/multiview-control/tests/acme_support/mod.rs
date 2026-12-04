@@ -405,7 +405,7 @@ fn txt_response(query: &[u8], values: &[String]) -> Option<Vec<u8>> {
         response.add_answer(Record::from_rdata(
             question.name().clone(),
             60,
-            RData::TXT(TXT::new(vec![value.clone()])),
+            RData::TXT(TXT::try_new([value.as_bytes()].into_iter()).ok()?),
         ));
     }
     response.to_vec().ok()
