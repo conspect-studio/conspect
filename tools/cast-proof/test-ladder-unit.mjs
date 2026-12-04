@@ -97,6 +97,7 @@ function ctx(extra = {}) {
   check('onAnswer(moq) opens the MoQ player', !!sb.moqOpts);
   // Step down on a connect failure: reported with the stage, remembered, next rung from the engine's answer.
   probe.next.push({ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: ['hls'] });
+  check('MoQ swapped the original HLS item', loads.length === 1 && loads[0].media.contentUrl === 'blob:x');
   sb.moqOpts.onFail('connect', 'boom');
   check('failure is reported to the engine with rung and stage', calls[0] && calls[0].rung === 'moq' && calls[0].stage === 'connect', JSON.stringify(calls));
   check('failure is remembered for the device (15 minutes)', stored['r:moq'] === '1');
@@ -105,8 +106,17 @@ function ctx(extra = {}) {
   probe.next.push({ v: 1, attach: { rung: 'hls' }, then: [] });
   sb.rtcOpts.onFail('hook', 'element took no stream');
   check('a hook failure is reported with stage hook', calls[1] && calls[1].rung === 'webrtc' && calls[1].stage === 'hook', JSON.stringify(calls[1]));
-  check('with no rung left the original HLS item is loaded again', hlsReloads === 1 && L.rung() === 'hls');
+  check('failed WebRTC hook restores HLS after the MoQ swap', hlsReloads === 1 && L.rung() === 'hls');
   check('a rung is never tried twice in one load (no step up)', (() => { L.onAnswer({ v: 1, attach: lease, then: [] }); return sb.moqClosed === 1; })());
+  L.stop();
+  // A rejected WebRTC offer never replaced the healthy HLS item.
+  const reloadsBeforeRtc = hlsReloads;
+  const loadsBeforeRtc = loads.length;
+  begin();
+  L.onAnswer({ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: ['hls'] });
+  probe.next.push({ v: 1, attach: { rung: 'hls' }, then: [] });
+  sb.rtcOpts.onFail('connect', 'answer refused');
+  check('connect failure before a swap does not restart HLS', hlsReloads === reloadsBeforeRtc && loads.length === loadsBeforeRtc && L.rung() === 'hls');
   L.stop();
   // Subtitles needed: stays on HLS from the start.
   begin(); L.stop();

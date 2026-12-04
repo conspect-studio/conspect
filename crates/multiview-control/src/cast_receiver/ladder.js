@@ -130,7 +130,7 @@
 
   function fresh(opts) {
     return {
-      id: ++loadSeq, env: opts, rung: 'hls', quietUntil: 0, swapped: false, rungName: null, player: null, attempt: 0, tried: {}, closes: [], slow: 0,
+      id: ++loadSeq, env: opts, rung: 'hls', quietUntil: 0, swapped: false, hlsReplaced: false, rungName: null, player: null, attempt: 0, tried: {}, closes: [], slow: 0,
       timer: null, renewTimer: null, deadline: null, attemptAt: 0, firstFrame: false, audio: 0, busy: false,
       rows: L.audioRows(opts.master), texts: L.textRows(opts.master), hlsAfter: false, history: [], placeholder: null, steps: [], lock: null
     };
@@ -165,7 +165,7 @@
     var rung = attach.rung;
     var c = ctx();
     var S = st;
-    if (!S || !c || (rung !== 'moq' && rung !== 'webrtc') || S.tried[rung]) { return; }
+    if (!S || !c || (rung !== 'moq' && rung !== 'webrtc') || S.tried[rung]) { return false; }
     // The device's own feature tests: never swap the picture to a rung this browser cannot run (the swap itself
     // is what makes the TV buffer). The engine leaves such a rung out too; this guards an older answer.
     var caps = c.caps || null;
@@ -178,9 +178,9 @@
       return false;
     }
     var need = S.env.need ? S.env.need() : { subtitles: false, audio: null };
-    if (need.subtitles) { info('subtitles needed: staying on HLS'); return; }
+    if (need.subtitles) { info('subtitles needed: staying on HLS'); if (restoreHls) { toHls(); } return false; }
     var want = audioIndexFor(need.audio, S.rows);
-    if (rung === 'webrtc' && want !== 0) { info('audio track', want, 'needed: WebRTC carries one track'); return; }
+    if (rung === 'webrtc' && want !== 0) { info('audio track', want, 'needed: WebRTC carries one track'); if (restoreHls) { toHls(); } return false; }
     S.busy = true;
     S.tried[rung] = true;
     S.audio = want;
@@ -252,6 +252,7 @@
     var c = ctx();
     P.rearm();            // the HLS element's frames never count for the rung
     st.swapped = true;
+    st.hlsReplaced = true;             // sticky across attempts until the floor is restored
     st.quietUntil = nowMs() + 2500;
     if (st.rungName) { armDeadline(st.rungName, st.attempt); }      // the rung's 3 s start at the swap, not at the offer
     if (st.rungName === 'webrtc' && st.player) {
@@ -523,7 +524,7 @@
     s.swapped = false;
     s.busy = true;
     s.slow = 0;
-    s.quietUntil = nowMs() + 4000;      // the torn-down rung's errors and endings are not HLS failures
+    if (s.hlsReplaced) { s.quietUntil = nowMs() + 4000; }  // ignore torn-down player events, not errors of untouched HLS
     var my = ++s.attempt;
     pushStep(rung, 'hls', stage);
     if (s.lock) { s.lock = 'hls'; s.busy = false; toHls(); return; }     // a failed locked rung: HLS, still locked, no further climb
@@ -553,13 +554,14 @@
     s.attempt += 1;                     // every pending module load, CAF load or ladder answer of the left rung is stale
     closeRung(s);
     P.onWindow = null; P.onStall = null;
-    s.quietUntil = nowMs() + 4000;
-    P.rearm();
+    var reload = s.hlsReplaced;
+    s.hlsReplaced = false;
+    if (reload) { s.quietUntil = nowMs() + 4000; P.rearm(); }
     P.setMapper(null);
     P.setRung('hls');
     if (P.setResets) { P.setResets(null); }
     s.ownUrl = null;
-    if (s.env.reloadHls) { s.env.reloadHls('ladder: hls'); }
+    if (reload && s.env.reloadHls) { s.env.reloadHls('ladder: hls'); }
   }
 
   // ---------------------------------------------------------------- tracks (receiver.js tells us)
