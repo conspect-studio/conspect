@@ -351,8 +351,11 @@
    * about 2 s (decoder checks are promises where they exist).
    */
   P.detectCaps = function (env, codecs, video, cb) {
+    var wt = env.WebTransport;
     var caps = {
-      wt: typeof env.WebTransport === 'function',
+      // This rung needs application protocol negotiation (moqt-16), not just a CONNECT.
+      // Older Cast firmware has WebTransport but silently ignores the protocols option.
+      wt: typeof wt === 'function' && !!wt.prototype && 'protocol' in wt.prototype,
       mse: false,
       vdec: 'absent', vdec_hw: false, adec: 'absent',
       rtc: typeof env.RTCPeerConnection === 'function',

@@ -235,6 +235,14 @@ check('an unavailable method never measures', new P.Latency('unavailable').locke
   check('failure memory survives a broken store', JSON.stringify(P.readSkip({ getItem() { throw new Error('denied'); } }, 0)) === '{}');
 }
 
+// ---- older Chromecast Chromium exposes WebTransport but cannot offer moqt-16
+{
+  const env = { WebTransport: function () {} };
+  P.detectCaps(env, P.codecsFromMaster(''), null, (caps) => {
+    check('base WebTransport without the protocol API cannot offer MoQ', caps.wt === false, JSON.stringify(caps));
+  });
+}
+
 // ---- decoder checks when the APIs exist
 await new Promise((resolve) => {
   const env = {
@@ -244,6 +252,8 @@ await new Promise((resolve) => {
     AudioDecoder: { isConfigSupported: () => Promise.reject(new Error('no')) },
     RTCRtpReceiver: { getCapabilities: (k) => (k === 'audio' ? { codecs: [{ mimeType: 'audio/opus' }] } : { codecs: [] }) }
   };
+  // A native getter needs a real WebTransport instance; the probe must only check presence.
+  Object.defineProperty(env.WebTransport.prototype, 'protocol', { get() { throw new TypeError('illegal invocation'); } });
   const video = { requestVideoFrameCallback() {} };
   P.detectCaps(env, P.codecsFromMaster('CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1280x720'), video, (caps) => {
     check('caps with every API present', caps.wt === true && caps.mse === true && caps.vdec === 'supported' && caps.vdec_hw === false && caps.adec === 'unsupported' && caps.rtc === true && caps.rtc_opus === true && caps.rvfc === true && caps.frames === 'rvfc', JSON.stringify(caps));
