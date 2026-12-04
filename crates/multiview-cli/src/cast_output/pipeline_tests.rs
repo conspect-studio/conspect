@@ -1938,13 +1938,24 @@ fn l_a_ladder_flood_costs_the_clock_zero_ticks_and_the_hls_output_zero_packets()
                 let path = create_stream(addr, "op.op-secret");
                 let token = path.split('/').nth(2).unwrap().to_owned();
                 let stop = Arc::new(AtomicBool::new(false));
-                // The sampler's role, at 50 Hz instead of ~1 Hz (a step every
-                // 10th publish): the cell the cast packager reads and the
-                // ladder's clock pair reads is written throughout the flood.
+                // Establish a valid epoch before any ladder request can be
+                // answered. Otherwise a successful request may legitimately
+                // observe the initially empty SharedEpoch and return clock:null
+                // before the sampler thread's first scheduled turn.
+                let epoch = ctl.cast.epoch.clone();
+                let initial = multiview_core::wallclock::WallClockRef::new(
+                    1_794_705_000_000_000_000,
+                    0,
+                    multiview_core::time::Rational::new(1_000_000_000, 1),
+                );
+                epoch.set(initial);
+                // Continue the sampler's role at 50 Hz instead of ~1 Hz (a
+                // step every 10th publish): the packager and ladder read the
+                // same epoch cell throughout the flood.
                 let writer = {
-                    let (stop, epoch) = (Arc::clone(&stop), ctl.cast.epoch.clone());
+                    let (stop, epoch) = (Arc::clone(&stop), epoch);
                     std::thread::spawn(move || {
-                        let mut writes = 0_u64;
+                        let mut writes = 1_u64;
                         while !stop.load(Ordering::Acquire) {
                             let map = multiview_core::wallclock::WallClockRef::new(
                                 1_794_705_000_000_000_000 + i64::try_from(writes).unwrap(),
