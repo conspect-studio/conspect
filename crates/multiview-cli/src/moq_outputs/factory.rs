@@ -1335,6 +1335,8 @@ impl WorkerStats {
             held = self.held,
             gate_passed = passed,
             gate_refused = refused,
+            need_tick = gate.last_need,
+            labelled_through = gate.attachment.labels().labelled_through(),
             "cast moq delivery"
         );
     }
@@ -1351,6 +1353,8 @@ pub(crate) struct CastWindowGate {
     cadence: Rational,
     scratch: Vec<(usize, u64)>,
     components: Vec<Component>,
+    /// The highest tick the last judged window needed labelled (diagnostics).
+    last_need: u64,
 }
 
 /// What the gate decided for one window.
@@ -1395,6 +1399,7 @@ impl CastWindowGate {
             cadence: binding.video.cadence,
             scratch: Vec::with_capacity(512),
             components,
+            last_need: 0,
         }
     }
 
@@ -1454,6 +1459,7 @@ impl CastWindowGate {
                 self.scratch.push((component, tick));
             }
         }
+        self.last_need = self.scratch.iter().map(|(_, t)| *t).max().unwrap_or(0);
         let components = &self.components;
         let refs = self
             .scratch
