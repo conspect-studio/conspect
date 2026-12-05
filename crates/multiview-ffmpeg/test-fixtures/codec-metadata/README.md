@@ -19,3 +19,24 @@ Length: 658 bytes. SHA-256:
 The feature-gated native integration test separately opens the repository's actual `VideoEncoder`, encodes a frame, and verifies the emitted SPS/PPS metadata. This fixture does not replace that native coverage.
 
 The native test passed locally when this fixture was introduced. CI execution is required separately: the explicit `AVC metadata native GPL encoder` job uses the published `8.1.1-gpl` image and rejects a zero-test result. The default parser tests do not require that image or a native executable. A local pass is not a CI pass.
+
+# Actual HEVC metadata fixture
+
+`libx265-64x64-idr.h265` is a real Annex-B libx265 emission with the options the
+engine's HEVC rendition encoders use (`tune=zerolatency`, `bf=0`, closed GOP):
+VPS, SPS, PPS and one `IDR_N_LP` slice.
+
+Generated with FFmpeg `7.1.5-0+deb13u1`:
+
+```sh
+ffmpeg -v error -f lavfi -i color=size=64x64:rate=25 -frames:v 1 \
+  -c:v libx265 -preset ultrafast -tune zerolatency -bf 0 \
+  -x265-params open-gop=0:info=0:log-level=error -pix_fmt yuv420p \
+  -f hevc libx265-64x64-idr.h265
+```
+
+Length: 98 bytes. SHA-256:
+
+```text
+4528f4d37a5ab9abf6b8b75aea570de50ab5d6769ae1267bcd0fad8092c8388c
+```

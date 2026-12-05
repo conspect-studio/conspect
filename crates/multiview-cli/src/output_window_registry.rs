@@ -95,29 +95,42 @@ impl VideoDescriptor {
             _ => None,
         };
         let identity = format!("{:?}", params.codec_id());
-        let avc = (params.codec_id() == ffmpeg::codec::Id::H264)
-            .then(|| params.codec_config_bytes())
-            .flatten()
-            .and_then(|bytes| {
-                multiview_ffmpeg::codec_metadata::AvcDecoderConfig::from_extradata(&bytes)
-            });
-        Some(Self {
-            codec: avc.as_ref().map_or_else(
-                || {
-                    if params.codec_id() == ffmpeg::codec::Id::H264 {
-                        "H264".to_owned() // internal pending marker, never published
-                    } else {
-                        params
-                            .hls_codec()
-                            .map_or_else(|| identity.clone(), str::to_owned)
-                    }
-                },
-                |config| config.codec.clone(),
+        let extradata = params.codec_config_bytes();
+        let record = match params.codec_id() {
+            ffmpeg::codec::Id::H264 => extradata
+                .as_deref()
+                .and_then(multiview_ffmpeg::codec_metadata::AvcDecoderConfig::from_extradata)
+                .map(|config| (config.codec, config.description)),
+            ffmpeg::codec::Id::HEVC => extradata
+                .as_deref()
+                .and_then(multiview_ffmpeg::codec_metadata::HevcDecoderConfig::from_extradata)
+                .map(|config| (config.codec, config.description)),
+            _ => None,
+        };
+        let (codec, config) = match record {
+            Some((codec, description)) => (codec, Some(description)),
+            // Internal pending markers ("H264"/"HEVC"): never published; the
+            // tap fills the record from the first emitted random-access point.
+            None if matches!(
+                params.codec_id(),
+                ffmpeg::codec::Id::H264 | ffmpeg::codec::Id::HEVC
+            ) =>
+            {
+                (identity.clone(), None)
+            }
+            None => (
+                params
+                    .hls_codec()
+                    .map_or_else(|| identity.clone(), str::to_owned),
+                None,
             ),
+        };
+        Some(Self {
+            codec,
             codec_id: identity,
             coded_width,
             coded_height,
-            config: avc.map(|config| config.description),
+            config,
             time_base,
             cadence,
             bitrate_bps: params.opened_bit_rate(),
@@ -1184,6 +1197,18 @@ impl OpenedRenditions<'_> {
     }
 }
 
+/// The decoder record of a pending binding from one emitted Annex-B
+/// random-access point: codec string, configuration record and codec kind.
+fn initial_record(codec_id: &str, payload: &[u8]) -> Option<(String, Vec<u8>, CodecKind)> {
+    match codec_id {
+        "H264" => multiview_ffmpeg::codec_metadata::AvcDecoderConfig::from_initial_rap(payload)
+            .map(|c| (c.codec, c.description, CodecKind::H264)),
+        "HEVC" => multiview_ffmpeg::codec_metadata::HevcDecoderConfig::from_initial_rap(payload)
+            .map(|c| (c.codec, c.description, CodecKind::Hevc)),
+        _ => None,
+    }
+}
+
 /// Thin [`WindowDelivery`] decorator: forward every complete window to the real
 /// per-binding delivery and mirror the SAME assembled window into the off-clock
 /// subscription registry. It adds no queue, thread, encoder or packet copy on
@@ -1209,11 +1234,11 @@ impl<D: WindowDelivery> OutputWindowTap<D> {
         let mut ids = std::collections::HashSet::new();
         let effective: Vec<EffectiveBinding> = effective
             .into_iter()
-            .filter(|binding| binding.video.codec_id != "HEVC")
             .filter(|binding| admissible(binding, config_generation, &mut ids))
             .collect();
         let (pending, effective): (Vec<_>, Vec<_>) = effective.into_iter().partition(|binding| {
-            binding.video.codec_id == "H264" && binding.video.config.is_none()
+            matches!(binding.video.codec_id.as_str(), "H264" | "HEVC")
+                && binding.video.config.is_none()
         });
         let (registry, factory) = OutputWindowRegistry::bare(effective, config_generation);
         (
@@ -1259,14 +1284,14 @@ impl<D: WindowDelivery> WindowDelivery for OutputWindowTap<D> {
                 if inspected_bytes > 4 * 1024 * 1024 {
                     break;
                 }
-                if let Some(config) =
-                    multiview_ffmpeg::codec_metadata::AvcDecoderConfig::from_initial_rap(payload)
+                if let Some((codec, config, kind)) =
+                    initial_record(&binding.video.codec_id, payload)
                 {
-                    binding.video.codec = config.codec;
-                    binding.video.config = Some(config.description);
+                    binding.video.codec = codec;
+                    binding.video.config = Some(config);
                     binding.video.framing = NalFraming::AnnexB;
                     binding.video.recovery = Some(RecoveryGate::StrictRap {
-                        codec: CodecKind::H264,
+                        codec: kind,
                         framing: NalFraming::AnnexB,
                     });
                     admitted.push(binding.clone());
@@ -2099,6 +2124,65 @@ pub(crate) mod tests {
             .unwrap();
         let received = subscribed.try_recv_window().unwrap().unwrap();
         assert_eq!(pointer(&received.permit.packets()[0]), pointer(&source));
+    }
+
+    /// An HEVC production rendition (opened without global headers) becomes
+    /// subscribable once its first emitted IDR yields VPS/SPS/PPS: `hvc1` codec
+    /// string, `hvcC` record, strict HEVC recovery. Before that it is not
+    /// resolvable, never mis-described.
+    #[test]
+    fn hevc_binding_is_published_from_its_first_emitted_idr() {
+        let mut pending = binding("hevc", 0);
+        pending.video.codec = "HEVC".into();
+        pending.video.codec_id = "HEVC".into();
+        pending.video.config = None;
+        pending.video.recovery = Some(RecoveryGate::StrictRap {
+            codec: CodecKind::Hevc,
+            framing: NalFraming::AnnexB,
+        });
+        let (mut tap, live) = OutputWindowTap::new(
+            Spy {
+                offers: Vec::new(),
+                finished: false,
+                pumps: 0,
+            },
+            vec![pending],
+            GENERATION,
+        );
+        let scope = WhepScope::Output("hevc".into());
+        assert!(matches!(
+            live.resolve(&scope),
+            Err(SubscribeError::Unavailable)
+        ));
+        let mut raw = Packet::copy(include_bytes!(
+            "../../multiview-ffmpeg/test-fixtures/codec-metadata/libx265-64x64-idr.h265"
+        ));
+        raw.set_flags(Flags::KEY);
+        raw.set_pts(Some(0));
+        raw.set_dts(Some(0));
+        tap.offer_window(
+            0,
+            1,
+            vec![EncodedPacket::from_packet(raw)],
+            Duration::from_millis(40),
+            Instant::now(),
+        )
+        .unwrap();
+        let published = live.resolve(&scope).expect("HEVC metadata ready");
+        assert_eq!(published.video.codec, "hvc1.1.6.L30.90");
+        assert!(
+            multiview_ffmpeg::codec_metadata::HevcDecoderConfig::from_extradata(
+                published.video.config.as_ref().unwrap()
+            )
+            .is_some()
+        );
+        assert_eq!(
+            published.video.recovery,
+            Some(RecoveryGate::StrictRap {
+                codec: CodecKind::Hevc,
+                framing: NalFraming::AnnexB,
+            })
+        );
     }
 
     #[test]
