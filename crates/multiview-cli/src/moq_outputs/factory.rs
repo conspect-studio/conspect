@@ -1015,10 +1015,16 @@ fn run_group(sink: &Fence, stop: &AtomicBool, generation: u64, rungs: &mut [Grou
                         discontinuities |= 1 << index;
                         continue;
                     }
-                    if super::frame_avcc(&mut converted, rung.recovery).is_err() {
+                    match super::frame_avcc(&mut converted, rung.recovery) {
+                        Ok(()) => {}
+                        // An exhausted copy budget loses only this window.
+                        Err(super::ConversionError::Budget) => {
+                            discontinuities |= 1 << index;
+                            continue;
+                        }
                         // Framing refusal cannot leave a decodable dependency chain.
                         // ExitFence revokes this admission before another delta.
-                        return;
+                        Err(_) => return,
                     }
                     rung.pending = Some(converted);
                 }
@@ -1542,8 +1548,13 @@ fn publish_gated(
         // Timestamp or budget rejection: drop the window, keep the peer.
         Err(_) => return Outcome::Dropped(DroppedCause::UnencodableWindow),
     };
-    if super::frame_avcc(&mut converted, recovery).is_err() {
-        return Outcome::Terminal(TerminalCause::UnrepresentableStreams);
+    match super::frame_avcc(&mut converted, recovery) {
+        Ok(()) => {}
+        // A momentarily exhausted copy budget loses this window, not the peer.
+        Err(super::ConversionError::Budget) => {
+            return Outcome::Dropped(DroppedCause::UnencodableWindow);
+        }
+        Err(_) => return Outcome::Terminal(TerminalCause::UnrepresentableStreams),
     }
     // Re-check after conversion: a loss during conversion invalidated the lease,
     // so the converted window must not be published.

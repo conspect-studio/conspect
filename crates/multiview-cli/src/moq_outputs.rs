@@ -112,9 +112,14 @@ impl Drop for AvcCopyCharge {
     }
 }
 
+/// A transport-owned copy. It deliberately does NOT retain its source bytes or
+/// the `BatchLease`: the transport's own group cache keeps published frames for
+/// its full `max_age`, and an output carrying several discrete audio tracks
+/// (~47 AAC packets/s each) would otherwise pin more packets than the peer
+/// admission queue may reserve, turning every cached second into `Occupied`
+/// whole-GOP loss. Memory stays bounded by the global copy budget instead.
 struct Framed {
     data: Vec<u8>,
-    _source: Bytes,
     _charge: AvcCopyCharge,
 }
 impl AsRef<[u8]> for Framed {
@@ -194,26 +199,61 @@ fn avcc_access_unit_with_budget(
         );
         data.extend_from_slice(source.get(begin..end).ok_or(ConversionError::Stream)?);
     }
+    drop(source);
     Ok(Bytes::from_owner(Framed {
         data,
-        _source: source,
         _charge: charge,
     }))
 }
 
+/// Copy one payload verbatim into a transport-owned, budget-charged buffer.
+fn owned_copy(source: Bytes, budget: &'static AvcCopyBudget) -> Result<Bytes, ConversionError> {
+    if source.is_empty() || source.len() > 4 * 1024 * 1024 {
+        return Err(ConversionError::Budget);
+    }
+    let charge = budget.reserve(source.len())?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(source.len())
+        .map_err(|_| ConversionError::Budget)?;
+    data.extend_from_slice(&source);
+    drop(source);
+    Ok(Bytes::from_owner(Framed {
+        data,
+        _charge: charge,
+    }))
+}
+
+/// Hand the transport its own copy of every payload: Annex-B H.264 is reframed
+/// to avcC (a copy it needs anyway), everything else is copied verbatim. The
+/// window then retains no `BatchLease`, so the peer queue's reservation is
+/// released as soon as the window is published, however long the transport's
+/// group cache keeps the frames.
+///
+/// # Errors
+/// Malformed Annex-B framing is [`ConversionError::Stream`]; an exhausted copy
+/// budget is [`ConversionError::Budget`].
 pub(crate) fn frame_avcc(
     window: &mut AvWindow,
     recovery: multiview_output::batch::RecoveryGate,
 ) -> Result<(), ConversionError> {
-    if matches!(
+    let annex_b_h264 = matches!(
         recovery,
         multiview_output::batch::RecoveryGate::StrictRap {
             codec: multiview_ffmpeg::CodecKind::H264,
             framing: multiview_ffmpeg::NalFraming::AnnexB
         }
-    ) {
-        for packet in &mut window.video.packets {
-            packet.payload = avcc_access_unit(std::mem::take(&mut packet.payload))?;
+    );
+    for packet in &mut window.video.packets {
+        let source = std::mem::take(&mut packet.payload);
+        packet.payload = if annex_b_h264 {
+            avcc_access_unit(source)?
+        } else {
+            owned_copy(source, &AVC_COPY_BUDGET)?
+        };
+    }
+    for packets in window.audio.values_mut() {
+        for packet in packets {
+            packet.payload = owned_copy(std::mem::take(&mut packet.payload), &AVC_COPY_BUDGET)?;
         }
     }
     Ok(())
@@ -459,6 +499,37 @@ mod tests {
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
         drop(retained);
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+    /// The transport's group cache keeps published frames for its whole max age;
+    /// framed payloads must not hold the admission lease for that long, or a
+    /// multi-audio output exhausts the peer queue's packet reservation.
+    #[test]
+    fn framed_window_releases_the_lease_while_transport_keeps_payloads() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut window = convert_window(
+            vec![packet(StreamKind::Video, 0), packet(StreamKind::Audio, 0)],
+            Arc::new(Permit(dropped.clone())),
+            1,
+            1,
+            Duration::ZERO,
+            &mapping(),
+            |_| true,
+        )
+        .expect("window");
+        frame_avcc(
+            &mut window,
+            multiview_output::batch::RecoveryGate::StrictRap {
+                codec: multiview_ffmpeg::CodecKind::H264,
+                framing: multiview_ffmpeg::NalFraming::AnnexB,
+            },
+        )
+        .expect("framed");
+        let video = window.video.packets[0].payload.clone();
+        let audio = window.audio["audio"][0].payload.clone();
+        drop(window);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "lease released");
+        assert_eq!(&video[..], &[0, 0, 0, 2, 0x65, 0x88]);
+        assert_eq!(&audio[..], &[0, 0, 0, 1, 0x65, 0x88]);
     }
     #[test]
     fn wire_timestamp_boundary_and_overflow_release_whole_permit() {
