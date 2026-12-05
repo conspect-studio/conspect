@@ -1325,7 +1325,7 @@ impl WorkerStats {
         }
         self.last = Some(now);
         let (passed, refused) = gate.attachment.counters();
-        tracing::info!(
+        tracing::debug!(
             stream = %gate.attachment.stream_id,
             rung = %gate.attachment.rung,
             delivered = self.delivered,
