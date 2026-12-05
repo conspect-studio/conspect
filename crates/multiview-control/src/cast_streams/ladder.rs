@@ -423,16 +423,18 @@ fn caps_refusal(rung: &str, probe: Option<&ReceiverProbe>) -> Option<&'static st
         "moq" if caps.wt == Some(false) => Some("receiver has no WebTransport"),
         "moq" if caps.mse == Some(false) => Some("receiver MSE does not take the stream codecs"),
         "webrtc" if caps.rtc == Some(false) => Some("receiver has no RTCPeerConnection"),
-        // A probe that reports its receive codecs (`rtc_video`, this build's
-        // receivers) and lists none the WebRTC rung sends (H.264) cannot
-        // decode it: offering it only stalls the TV for the first-frame
-        // deadline. An older probe without the field is still offered.
+        // A probe that lists WebRTC receive codecs (`rtc_video`) and none the
+        // WebRTC rung sends (H.264) cannot decode it. An EMPTY list is not
+        // that: the Chromecast's Chrome answers `getCapabilities` with no
+        // codecs at all, so it says nothing either way. Then (and for an
+        // older probe without the field) the rung is tried; its own 3 s
+        // first-frame deadline is the evidence.
         "webrtc"
             if caps.rtc == Some(true)
                 && caps
                     .rtc_video
                     .as_ref()
-                    .is_some_and(|v| !v.iter().any(|c| c == "h264")) =>
+                    .is_some_and(|v| !v.is_empty() && !v.iter().any(|c| c == "h264")) =>
         {
             Some("receiver WebRTC has no H.264 receive codec")
         }
