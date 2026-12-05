@@ -325,10 +325,12 @@ async fn moq_over_h3_with_single_use_tickets() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    // #382: the admitted ticket offered without a protocol, or with only
-    // protocols the runtime does not speak, is refused with 400 before the
-    // ticket is claimed (the real client below still uses it).
-    for offer in [None, Some("\"moq-transport-16\", \"moq-00\"")] {
+    // #382: the admitted ticket offered with only protocols the runtime does
+    // not speak is refused with 400 before the ticket is claimed (the real
+    // client below still uses it). No offer at all is admitted: the version
+    // is then negotiated in the MoQ SETUP (#690, see
+    // `moq_without_a_protocol_offer_negotiates_in_the_setup`).
+    for offer in [Some("\"moq-transport-16\", \"moq-00\"")] {
         let (resp, _) = c
             .open(
                 client::connect_request(&auth, &format!("/moq/?{query}"), offer).unwrap(),
