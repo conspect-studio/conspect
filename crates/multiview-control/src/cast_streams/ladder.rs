@@ -1029,7 +1029,7 @@ mod tests {
         );
     }
 
-    /// #690: the measured mda001 Chromecast (Chrome 138, CrKey 1.56): it has
+    /// #690: the measured mda001 Chromecast (Chrome 138, `CrKey` 1.56): it has
     /// WebTransport without protocol negotiation, MSE that takes the stream,
     /// and an `RTCPeerConnection` that lists no H.264 receive codec. It is
     /// offered `moq` first (negotiated in the SETUP), never `webrtc` (it
