@@ -933,16 +933,9 @@ impl OutputWindowRegistry {
                 self.rejected_windows = self.rejected_windows.saturating_add(1);
                 continue;
             }
-            if let Err(error) = peer.queue.offer_emitted(owned, media_span, now) {
+            if peer.queue.offer_emitted(owned, media_span, now).is_err() {
                 peer.rejected = peer.rejected.saturating_add(1);
                 self.rejected_windows = self.rejected_windows.saturating_add(1);
-                tracing::info!(
-                    output = %peer.binding.output_id,
-                    ?error,
-                    queued = peer.queue.queued_windows(),
-                    pending = peer.pending.is_some(),
-                    "moq peer window rejected"
-                );
             }
         }
         // Hand every already-admitted window to its transport. This is repeated
@@ -994,11 +987,7 @@ impl OutputWindowRegistry {
                     Err(TrySendError::Disconnected(_)) => continue,
                 }
             }
-            let popped = peer.queue.pop_at(now);
-            if let Err(error) = &popped {
-                tracing::info!(output = %peer.binding.output_id, ?error, "moq peer queue expired");
-            }
-            if let Ok(Some(lease)) = popped {
+            if let Ok(Some(lease)) = peer.queue.pop_at(now) {
                 let generation = peer.generation;
                 let window = SubscriptionWindow {
                     media_span: lease.batch().media_span(),
@@ -1016,7 +1005,6 @@ impl OutputWindowRegistry {
     pub(crate) fn report_loss(&mut self, output_index: usize, reason: OfferError) {
         for peer in &mut self.peers {
             if peer.output_index == output_index {
-                tracing::info!(output = %peer.binding.output_id, ?reason, "moq peer loss reported");
                 peer.queue.report_loss(reason);
                 peer.rejected = peer.rejected.saturating_add(1);
                 self.rejected_windows = self.rejected_windows.saturating_add(1);
@@ -1028,7 +1016,6 @@ impl OutputWindowRegistry {
     pub(crate) fn mark_discontinuity(&mut self, output_index: usize, reason: OfferError) {
         for peer in &mut self.peers {
             if peer.output_index == output_index {
-                tracing::info!(output = %peer.binding.output_id, ?reason, "moq peer discontinuity");
                 peer.queue.mark_discontinuity(reason);
             }
         }
