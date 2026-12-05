@@ -53,6 +53,50 @@
     return out;
   }
 
+  /**
+   * An HEVC init segment from the writer's AVC one: the VisualSampleEntry layout of `hvc1` is the `avc1` one, and the
+   * configuration box carries the engine's record verbatim, so only two box types change. The box tree is walked
+   * (moov/trak/mdia/minf/stbl/stsd): the `avc1` sample entry becomes `hvc1` and its `avcC` child `hvcC`; no other byte
+   * is touched, so a record that happens to contain those letters is never altered. Any other codec is unchanged.
+   */
+  function sampleEntry(init, codec) {
+    if (!/^hvc1\./.test(codec || '')) { return init; }
+    var out = new Uint8Array(init);
+    var CONTAINERS = { moov: 1, trak: 1, mdia: 1, minf: 1, stbl: 1 };
+    function type(at) { return String.fromCharCode(out[at + 4], out[at + 5], out[at + 6], out[at + 7]); }
+    function size(at) { return ((out[at] << 24) >>> 0) + (out[at + 1] << 16) + (out[at + 2] << 8) + out[at + 3]; }
+    function setType(at, t) { for (var k = 0; k < 4; k++) { out[at + 4 + k] = t.charCodeAt(k); } }
+    var done = 0;
+    function walk(from, to) {
+      var at = from;
+      while (at + 8 <= to) {
+        var n = size(at);
+        if (n < 8 || at + n > to) { throw new Error('hevc init segment: bad box at ' + at); }
+        var t = type(at);
+        if (CONTAINERS[t]) { walk(at + 8, at + n); }
+        else if (t === 'stsd') {
+          // FullBox (4) + entry_count (4), then the sample entries.
+          var entry = at + 16;
+          if (entry + 8 > at + n || type(entry) !== 'avc1') { throw new Error('hevc init segment: no avc1 entry'); }
+          setType(entry, 'hvc1'); done++;
+          // VisualSampleEntry fields: 8 (SampleEntry) + 70 (visual) bytes after the entry header, then child boxes.
+          var child = entry + 8 + 78;
+          var end = entry + size(entry);
+          while (child + 8 <= end) {
+            if (type(child) === 'avcC') { setType(child, 'hvcC'); done++; break; }
+            var cn = size(child);
+            if (cn < 8) { break; }
+            child += cn;
+          }
+        }
+        at += n;
+      }
+    }
+    walk(0, out.length);
+    if (done !== 2) { throw new Error('hevc init segment: unexpected layout'); }
+    return out;
+  }
+
   function concat(list, total) {
     var out = new Uint8Array(total);
     var o = 0;
@@ -283,8 +327,8 @@
     this.sessions = []; this.active = null; this.successor = null; this.seq = 0; this.sid = 0;
     this.needKey = true; this.audioFloor = null; this.aTs = null;
     var vd = b64hex(lease.video && lease.video.description);
-    this.vInit = V.createVideoInitSegment({ codec: lease.video.codec, codedWidth: lease.video.coded_width,
-      codedHeight: lease.video.coded_height, description: vd });
+    this.vInit = sampleEntry(V.createVideoInitSegment({ codec: lease.video.codec, codedWidth: lease.video.coded_width,
+      codedHeight: lease.video.coded_height, description: vd }), lease.video.codec);
     this.vMime = 'video/mp4; codecs="' + lease.video.codec + '"';
     this.aInits = [];
     for (var i = 0; i < (lease.audio || []).length; i++) {
@@ -623,6 +667,7 @@
 
   root.ConspectMoq = {
     open: function (lease, opts) { var p = new Player(lease, opts); p.start(); return p; },
-    Player: Player
+    Player: Player,
+    sampleEntry: sampleEntry
   };
 }(this));

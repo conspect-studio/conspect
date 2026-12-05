@@ -457,6 +457,11 @@ pub struct CastAttachment {
     pub config_id: String,
     /// `moq`, `webrtc` or `srt`.
     pub rung: &'static str,
+    /// Video codec families the receiver reported it decodes on this rung,
+    /// most preferred first (`hevc`, `h264`; the ladder's own parse of the
+    /// probe). Empty: the receiver reported none, so only the output's own
+    /// rendition is offered. The engine picks the first family it serves.
+    video_families: Vec<&'static str>,
     fenced: AtomicBool,
     clearance: SwapCell<Arc<Clearance>>,
     labels: Arc<OutputLabels>,
@@ -498,6 +503,7 @@ impl CastAttachment {
             stream_id: stream_id.to_owned(),
             config_id: config_id.to_owned(),
             rung,
+            video_families: Vec::new(),
             fenced: AtomicBool::new(false),
             clearance: SwapCell::from_pointee(clearance),
             labels,
@@ -507,6 +513,20 @@ impl CastAttachment {
             passed_through: AtomicU64::new(0),
             passed_from: AtomicU64::new(0),
         }
+    }
+
+    /// The receiver's decodable video families on this rung, most preferred
+    /// first (set once, before the attachment is admitted).
+    #[must_use]
+    pub fn with_video_families(mut self, families: Vec<&'static str>) -> Self {
+        self.video_families = families;
+        self
+    }
+
+    /// See [`Self::with_video_families`].
+    #[must_use]
+    pub fn video_families(&self) -> &[&'static str] {
+        &self.video_families
     }
 
     /// Register the transport's closer. Already fenced: it runs at once.

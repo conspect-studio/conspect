@@ -153,8 +153,20 @@ impl AsRef<[u8]> for Framed {
 pub(crate) fn avcc_access_unit(source: Bytes) -> Result<Bytes, ConversionError> {
     avcc_access_unit_with_budget(source, &AVC_COPY_BUDGET, None)
 }
+#[cfg(test)]
 fn avcc_access_unit_with_budget(
     source: Bytes,
+    budget: &'static AvcCopyBudget,
+    window: Option<&Arc<QuotaCharge>>,
+) -> Result<Bytes, ConversionError> {
+    length_prefixed_access_unit(source, multiview_ffmpeg::CodecKind::H264, budget, window)
+}
+
+/// Annex-B → four-byte NAL lengths for H.264 (`avcC`) or HEVC (`hvcC`): the
+/// sample framing both `WebCodecs` descriptions require.
+fn length_prefixed_access_unit(
+    source: Bytes,
+    codec: multiview_ffmpeg::CodecKind,
     budget: &'static AvcCopyBudget,
     window: Option<&Arc<QuotaCharge>>,
 ) -> Result<Bytes, ConversionError> {
@@ -184,12 +196,20 @@ fn avcc_access_unit_with_budget(
             nal_end -= 1;
         }
         let header = *source.get(begin).ok_or(ConversionError::Stream)?;
-        let nal_type = header & 0x1f;
-        if nal_end == begin
-            || units.len() >= 512
-            || header & 0x80 != 0
-            || !(1..=23).contains(&nal_type)
-        {
+        let valid = match codec {
+            multiview_ffmpeg::CodecKind::H264 => (1..=23).contains(&(header & 0x1f)),
+            // Two-byte header: type 0..=40 (VCL, parameter sets, SEI, AUD),
+            // single layer, temporal id present.
+            multiview_ffmpeg::CodecKind::Hevc => {
+                let second = *source.get(begin + 1).ok_or(ConversionError::Stream)?;
+                (header >> 1) & 0x3f <= 40
+                    && (header & 1) == 0
+                    && second & 0xf8 == 0
+                    && second & 7 != 0
+            }
+            _ => false,
+        };
+        if nal_end == begin || units.len() >= 512 || header & 0x80 != 0 || !valid {
             return Err(ConversionError::Stream);
         }
         units.push((begin, nal_end));
@@ -373,21 +393,21 @@ pub(crate) fn frame_avcc(
     recovery: multiview_output::batch::RecoveryGate,
     quota: &CopyQuota,
 ) -> Result<(), ConversionError> {
-    let annex_b_h264 = matches!(
-        recovery,
+    let annex_b = match recovery {
         multiview_output::batch::RecoveryGate::StrictRap {
-            codec: multiview_ffmpeg::CodecKind::H264,
-            framing: multiview_ffmpeg::NalFraming::AnnexB
-        }
-    );
+            codec: codec @ (multiview_ffmpeg::CodecKind::H264 | multiview_ffmpeg::CodecKind::Hevc),
+            framing: multiview_ffmpeg::NalFraming::AnnexB,
+        } => Some(codec),
+        _ => None,
+    };
     // One reservation for the whole window, before any copy: the window is
     // published whole or not at all, so its charge is too.
     let bound = window_bound(window)?;
     let charge = Arc::new(quota.reserve(bound)?);
     for packet in &mut window.video.packets {
         let source = std::mem::take(&mut packet.payload);
-        packet.payload = if annex_b_h264 {
-            avcc_access_unit_with_budget(source, &AVC_COPY_BUDGET, Some(&charge))?
+        packet.payload = if let Some(codec) = annex_b {
+            length_prefixed_access_unit(source, codec, &AVC_COPY_BUDGET, Some(&charge))?
         } else {
             owned_copy(source, &AVC_COPY_BUDGET, Some(&charge))?
         };
@@ -727,9 +747,6 @@ mod tests {
             .expect("window");
             frame_avcc(&mut window, gate, quota).map(|()| window)
         };
-        let shared_before = AVC_COPY_BUDGET
-            .used
-            .load(std::sync::atomic::Ordering::Acquire);
         let busy: Vec<OutputCopies> = (0..4).map(|_| OutputCopies::new()).collect();
         let viewers: Vec<CopyQuota> = busy
             .iter()
@@ -761,12 +778,37 @@ mod tests {
         drop((kept, published));
         assert!(busy.iter().all(|o| o.retained_bytes() == 0));
         assert_eq!(desk.retained(), (0, 0));
+        assert_eq!(SHARED.used.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+    /// HEVC Annex-B (two-byte NAL headers) is reframed to the four-byte
+    /// lengths an `hvcC` description requires; AVC rules never accept it.
+    #[test]
+    fn hevc_annex_b_is_length_prefixed() {
+        static BUDGET: AvcCopyBudget = AvcCopyBudget::new(1024);
+        // VPS (32), IDR_N_LP (20), with three- and four-byte start codes.
+        let source = Bytes::from_static(&[0, 0, 0, 1, 0x40, 0x01, 0x0c, 0, 0, 1, 0x28, 0x01, 0xaf]);
+        let framed = length_prefixed_access_unit(
+            source.clone(),
+            multiview_ffmpeg::CodecKind::Hevc,
+            &BUDGET,
+            None,
+        )
+        .expect("HEVC NAL units");
         assert_eq!(
-            AVC_COPY_BUDGET
-                .used
-                .load(std::sync::atomic::Ordering::Acquire),
-            shared_before
+            &framed[..],
+            &[0, 0, 0, 3, 0x40, 0x01, 0x0c, 0, 0, 0, 3, 0x28, 0x01, 0xaf]
         );
+        drop(framed);
+        // A layer id or a missing temporal id is not a single-layer HEVC NAL.
+        for bad in [&[0, 0, 1, 0x40, 0x09][..], &[0, 0, 1, 0x40, 0x00][..]] {
+            assert!(length_prefixed_access_unit(
+                Bytes::from_static(bad),
+                multiview_ffmpeg::CodecKind::Hevc,
+                &BUDGET,
+                None
+            )
+            .is_err());
+        }
     }
     #[test]
     fn wire_timestamp_boundary_and_overflow_release_whole_permit() {

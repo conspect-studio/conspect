@@ -446,6 +446,232 @@ fn vui(b: &mut Bits<'_>) -> Option<()> {
     Some(())
 }
 
+/// Validated HEVC decoder configuration and RFC 6381 / ISO 14496-15 codec token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HevcDecoderConfig {
+    /// `hvc1.<space><profile>.<compat>.<tier><level>.<constraints>` from the SPS.
+    pub codec: String,
+    /// `HEVCDecoderConfigurationRecord` (`hvcC`): VPS, SPS and PPS arrays.
+    /// Samples require four-byte NAL lengths.
+    pub description: Vec<u8>,
+}
+
+/// The `profile_tier_level` general fields and the SPS fields `hvcC` repeats.
+struct HevcSps {
+    /// `general_profile_space`, `general_tier_flag`, `general_profile_idc`.
+    profile_byte: u8,
+    compatibility: u32,
+    /// 48 bits of general constraint indicator flags.
+    constraints: [u8; 6],
+    level: u8,
+    max_sub_layers: u8,
+    temporal_id_nested: bool,
+    chroma_format: u8,
+    luma_depth: u8,
+    chroma_depth: u8,
+}
+
+impl HevcDecoderConfig {
+    /// Read a complete `hvcC` record or Annex-B VPS/SPS/PPS from an opened encoder.
+    #[must_use]
+    pub fn from_extradata(bytes: &[u8]) -> Option<Self> {
+        if bytes.first() != Some(&1) {
+            return Self::from_annex_b(bytes, false);
+        }
+        if bytes.len() > MAX_CONFIG || bytes.len() < 23 {
+            return None;
+        }
+        let mut offset = 23;
+        let mut sets: [Option<&[u8]>; 3] = [None, None, None];
+        for _ in 0..*bytes.get(22)? {
+            let kind = bytes.get(offset)? & 0x3f;
+            let count = u16::from_be_bytes(bytes.get(offset + 1..offset + 3)?.try_into().ok()?);
+            offset += 3;
+            let slot = sets.get_mut(usize::from(kind.checked_sub(32)?))?;
+            if count != 1 || slot.is_some() {
+                return None;
+            }
+            *slot = Some(record_nal(bytes, &mut offset)?);
+        }
+        let [Some(vps), Some(sps), Some(pps)] = sets else {
+            return None;
+        };
+        let config = Self::from_sets(vps, sps, pps)?;
+        (offset == bytes.len() && config.description == bytes).then_some(config)
+    }
+
+    /// Inspect one complete, bounded actual access unit. Require IDR slices
+    /// (a closed-GOP random-access point) with one VPS, SPS and PPS.
+    #[must_use]
+    pub fn from_initial_rap(bytes: &[u8]) -> Option<Self> {
+        Self::from_annex_b(bytes, true)
+    }
+
+    fn from_annex_b(bytes: &[u8], require_idr: bool) -> Option<Self> {
+        let nals = annex_b_nals(bytes)?;
+        let (mut vps, mut sps, mut pps) = (None, None, None);
+        let mut idr = false;
+        for nal in nals {
+            let header = u16::from_be_bytes(nal.get(..2)?.try_into().ok()?);
+            // forbidden_zero_bit, nuh_layer_id (single layer), nuh_temporal_id_plus1 >= 1.
+            if header & 0x8000 != 0 || header & 0x01f8 != 0 || header.trailing_zeros() >= 3 {
+                return None;
+            }
+            match (header >> 9) & 0x3f {
+                32 if vps.is_none() => vps = Some(nal),
+                33 if sps.is_none() => sps = Some(nal),
+                34 if pps.is_none() => pps = Some(nal),
+                // IDR_W_RADL, IDR_N_LP: a closed-GOP random-access point.
+                19 | 20 => idr = true,
+                // AUD, prefix/suffix SEI.
+                35 | 39 | 40 => {}
+                // Other VCL (a CRA, a delta), duplicate sets: fail closed.
+                _ => return None,
+            }
+        }
+        if require_idr && !idr {
+            return None;
+        }
+        Self::from_sets(vps?, sps?, pps?)
+    }
+
+    fn from_sets(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Self> {
+        if [vps, sps, pps]
+            .iter()
+            .any(|nal| nal.len() < 3 || nal.len() > MAX_CONFIG)
+        {
+            return None;
+        }
+        let info = parse_hevc_sps(sps)?;
+        let mut description = Vec::with_capacity(23 + 15 + vps.len() + sps.len() + pps.len());
+        description.push(1);
+        description.push(info.profile_byte);
+        description.extend_from_slice(&info.compatibility.to_be_bytes());
+        description.extend_from_slice(&info.constraints);
+        description.push(info.level);
+        description.extend_from_slice(&[0xf0, 0x00]); // min_spatial_segmentation_idc = 0
+        description.push(0xfc); // parallelismType = 0 (unknown)
+        description.push(0xfc | info.chroma_format);
+        description.push(0xf8 | info.luma_depth);
+        description.push(0xf8 | info.chroma_depth);
+        description.extend_from_slice(&[0, 0]); // avgFrameRate unknown
+                                                // constantFrameRate 0, numTemporalLayers, temporalIdNested, lengthSizeMinusOne 3.
+        description
+            .push(((info.max_sub_layers & 7) << 3) | (u8::from(info.temporal_id_nested) << 2) | 3);
+        description.push(3);
+        for (kind, nal) in [(32_u8, vps), (33, sps), (34, pps)] {
+            description.push(0x80 | kind); // array_completeness
+            description.extend_from_slice(&1_u16.to_be_bytes());
+            description.extend_from_slice(&u16::try_from(nal.len()).ok()?.to_be_bytes());
+            description.extend_from_slice(nal);
+        }
+        Some(Self {
+            codec: hevc_codec_string(&info),
+            description,
+        })
+    }
+}
+
+/// `hvc1.` codec string (ISO/IEC 14496-15 Annex E): profile space letter and
+/// profile, the compatibility flags bit-reversed in hex, tier and level, and
+/// the constraint bytes without trailing zero bytes.
+fn hevc_codec_string(info: &HevcSps) -> String {
+    use std::fmt::Write as _;
+    let space = match info.profile_byte >> 6 {
+        1 => "A",
+        2 => "B",
+        3 => "C",
+        _ => "",
+    };
+    let mut codec = format!(
+        "hvc1.{space}{}.{:X}.{}{}",
+        info.profile_byte & 0x1f,
+        info.compatibility.reverse_bits(),
+        if info.profile_byte & 0x20 == 0 {
+            'L'
+        } else {
+            'H'
+        },
+        info.level
+    );
+    let used = info
+        .constraints
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |last| last + 1);
+    for byte in info.constraints.iter().take(used) {
+        let _ = write!(codec, ".{byte:X}");
+    }
+    codec
+}
+
+fn parse_hevc_sps(sps: &[u8]) -> Option<HevcSps> {
+    let rbsp = rbsp(sps.get(2..)?)?;
+    let mut b = Bits::new(&rbsp);
+    b.read(4)?; // sps_video_parameter_set_id
+    let max_sub_layers = u8::try_from(b.read(3)?).ok()? + 1;
+    let temporal_id_nested = b.read(1)? == 1;
+    let profile_byte = u8::try_from(b.read(8)?).ok()?;
+    let compatibility = b.read(32)?;
+    let mut constraints = [0_u8; 6];
+    for byte in &mut constraints {
+        *byte = u8::try_from(b.read(8)?).ok()?;
+    }
+    let level = u8::try_from(b.read(8)?).ok()?;
+    // Sub-layer profile/level presence flags, then their bounded payloads.
+    let mut present = Vec::new();
+    for _ in 1..max_sub_layers {
+        present.push((b.read(1)? == 1, b.read(1)? == 1));
+    }
+    if max_sub_layers > 1 {
+        for _ in max_sub_layers..9 {
+            b.read(2)?; // reserved_zero_2bits
+        }
+    }
+    for (profile, level) in present {
+        if profile {
+            b.read(32)?;
+            b.read(32)?;
+            b.read(24)?;
+        }
+        if level {
+            b.read(8)?;
+        }
+    }
+    if b.ue()? > 15 {
+        return None; // sps_seq_parameter_set_id
+    }
+    let chroma_format = u8::try_from(b.ue()?).ok().filter(|c| *c <= 3)?;
+    if chroma_format == 3 {
+        b.read(1)?; // separate_colour_plane_flag
+    }
+    let (width, height) = (b.ue()?, b.ue()?);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if b.read(1)? == 1 {
+        for _ in 0..4 {
+            b.ue()?; // conformance window offsets
+        }
+    }
+    let luma_depth = u8::try_from(b.ue()?).ok().filter(|d| *d <= 8)?;
+    let chroma_depth = u8::try_from(b.ue()?).ok().filter(|d| *d <= 8)?;
+    if profile_byte.trailing_zeros() >= 5 || level == 0 {
+        return None;
+    }
+    Some(HevcSps {
+        profile_byte,
+        compatibility,
+        constraints,
+        level,
+        max_sub_layers,
+        temporal_id_nested,
+        chroma_format,
+        luma_depth,
+        chroma_depth,
+    })
+}
+
 /// Actual description sample framing, not the framing of an encoder packet.
 #[must_use]
 pub fn avc_description_framing() -> NalFraming {
@@ -497,6 +723,96 @@ mod tests {
             }
         }
         assert!(found, "actual encoder must emit complete SPS/PPS and IDR");
+    }
+    fn real_hevc_rap() -> Vec<u8> {
+        include_bytes!("../test-fixtures/codec-metadata/libx265-64x64-idr.h265").to_vec()
+    }
+    #[test]
+    fn real_libx265_annex_b_to_hvcc_roundtrip() {
+        let bytes = real_hevc_rap();
+        let config =
+            HevcDecoderConfig::from_initial_rap(&bytes).expect("actual VPS/SPS/PPS and IDR");
+        // Main profile, Main compatible (flags 1 and 2 → reversed 0x6), Main tier,
+        // level 1 (30 = 1.0 * 30) as libx265 signals a 64x64 picture.
+        assert_eq!(config.codec, "hvc1.1.6.L30.90");
+        // Byte-identical to FFmpeg's own `hvcC` for these bytes (its mp4
+        // muxer, `-tag:v hvc1`), parameter-set arrays included.
+        let ffmpeg = "0101600000009000000000001ef000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003000003001eba0240a10001002842010101600000030090000003000003001ea020810596e92930bc05a02000000300200000030321a2000100064401c0718112";
+        let ours = config.description.iter().fold(String::new(), |mut hex, b| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
+        assert_eq!(ours, ffmpeg);
+        assert_eq!(config.description[0], 1);
+        assert_eq!(config.description[1], 0x01);
+        assert_eq!(
+            config.description[21], 0x0f,
+            "lengthSizeMinusOne = 3, one layer, nested"
+        );
+        assert_eq!(config.description[22], 3);
+        assert_eq!(
+            HevcDecoderConfig::from_extradata(&config.description),
+            Some(config.clone())
+        );
+        for length in 0..config.description.len() {
+            assert!(HevcDecoderConfig::from_extradata(&config.description[..length]).is_none());
+        }
+        // Samples are always framed with four-byte lengths: a record declaring
+        // 1-, 2- or 3-byte lengths is not the canonical one and is refused.
+        for size_minus_one in 0..3_u8 {
+            let mut other = config.description.clone();
+            other[21] = (other[21] & !3) | size_minus_one;
+            assert!(HevcDecoderConfig::from_extradata(&other).is_none());
+        }
+    }
+    #[test]
+    fn hevc_without_an_idr_or_with_mixed_syntax_fails_closed() {
+        let bytes = real_hevc_rap();
+        let nals = annex_b_nals(&bytes).expect("NAL units");
+        let mut sets = Vec::new();
+        for nal in nals
+            .iter()
+            .filter(|nal| (32..=34).contains(&((nal[0] >> 1) & 63)))
+        {
+            sets.extend_from_slice(&[0, 0, 0, 1]);
+            sets.extend_from_slice(nal);
+        }
+        assert!(HevcDecoderConfig::from_initial_rap(&sets).is_none());
+        assert!(HevcDecoderConfig::from_extradata(&sets).is_some());
+        // A CRA (type 21) is not a closed-GOP random-access point.
+        let mut cra = bytes.clone();
+        cra.extend_from_slice(&[0, 0, 1, 21 << 1, 1, 0xaf]);
+        assert!(HevcDecoderConfig::from_initial_rap(&cra).is_none());
+        let mut duplicate = bytes.clone();
+        duplicate.extend_from_slice(&sets);
+        assert!(HevcDecoderConfig::from_initial_rap(&duplicate).is_none());
+        // AVC bytes are never read as HEVC.
+        assert!(HevcDecoderConfig::from_initial_rap(&real_rap()).is_none());
+        assert!(AvcDecoderConfig::from_initial_rap(&bytes).is_none());
+    }
+    #[test]
+    fn hevc_codec_strings_follow_iso_14496_15() {
+        let main10 = HevcSps {
+            profile_byte: 0x22, // Main tier? no: tier bit 0x20 = High, profile 2
+            compatibility: 0x2000_0000,
+            constraints: [0xb0, 0, 0, 0, 0, 0],
+            level: 153,
+            max_sub_layers: 1,
+            temporal_id_nested: true,
+            chroma_format: 1,
+            luma_depth: 2,
+            chroma_depth: 2,
+        };
+        assert_eq!(hevc_codec_string(&main10), "hvc1.2.4.H153.B0");
+        let main = HevcSps {
+            profile_byte: 0x01,
+            compatibility: 0x6000_0000,
+            constraints: [0x90, 0, 0, 0, 0, 0],
+            level: 123,
+            ..main10
+        };
+        assert_eq!(hevc_codec_string(&main), "hvc1.1.6.L123.90");
     }
     #[test]
     fn real_libx264_annex_b_to_avcc_roundtrip() {
