@@ -376,6 +376,12 @@
       if (s === this.successor) { this.holdFrame(s, kind, ts, data, key); }
       return;
     }
+    // Right after a handover the new session still delivers frames the old one already appended (the same track,
+    // read in lockstep): those are duplicates, not a reordered stream.
+    if (kind === 'video' && s.dupThrough !== undefined) {
+      if (ts <= s.dupThrough) { return; }
+      s.dupThrough = undefined;
+    }
     this.accept(kind, ts, data, key);
     this.checkSwitch(kind, ts);
   };
@@ -491,11 +497,15 @@
   Player.prototype.holdFrame = function (s, kind, ts, data, key) {
     // A successor's frames wait until the old session has played past its own cutover keyframe (one that starts
     // after everything already appended): older ones are of no use.
-    if (this.lastVTs !== null && ts <= this.lastVTs && kind === 'video') { return; }
+    // Both sessions read the same published track, so they run in lockstep: the successor's keyframe usually arrives
+    // after the old session already appended that very frame. Its chain from that keyframe is byte-identical to what
+    // was appended, so it can take over right after lastVTs; waiting for a keyframe strictly above lastVTs never ends
+    // while the old session keeps winning the race, and the old lease then expires under the player.
+    if (kind === 'video' && key && s.cutover === undefined) { s.cutover = this.lastVTs !== null && ts <= this.lastVTs ? this.lastVTs : ts; s.firstKeyTs = ts; }
+    if (this.lastVTs !== null && ts <= this.lastVTs && kind === 'video') { if (s.cutover !== undefined) { this.checkSwitch(null, null); } return; }
     if (s.firstKeyTs === null) {
       if (kind !== 'video' || !key) { return; }
     }
-    if (kind === 'video' && key && (this.lastVTs === null || ts > this.lastVTs) && s.cutover === undefined) { s.cutover = ts; s.firstKeyTs = ts; }
     if (s.cutover === undefined) { return; }
     s.held.push({ kind: kind, ts: ts, data: data, key: key });
     s.heldBytes += data.length;
@@ -513,6 +523,7 @@
     var held = s.held; s.held = []; s.heldBytes = 0;
     // The old session appended up to lastVTs; the successor continues from its first keyframe above it.
     var floor = this.lastVTs;
+    s.dupThrough = floor;
     for (var i = 0; i < held.length; i++) {
       if (held[i].kind === 'video' && held[i].ts <= floor) { continue; }
       if (held[i].kind === 'audio' && held[i].ts <= (this.aTs || 0)) { continue; }
