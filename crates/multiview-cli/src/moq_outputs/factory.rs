@@ -668,6 +668,10 @@ impl AuthorizedFeedFactory for RegistryFeedFactory {
                 binding.program_id == selected.program_id
                     && binding.bus_id == selected.bus_id
                     && binding.config_generation == selected.config_generation
+                    // An adaptive ladder switches rungs inside one decoder:
+                    // never mix codec families (an HEVC rendition of the same
+                    // bus is an alternative codec, not a rung).
+                    && binding.video.codec_id == selected.video.codec_id
                     && self.prepared.contains_key(&binding.output_id)
             })
             .cloned()
@@ -2868,6 +2872,13 @@ mod tests {
             other
         };
         bindings.push(unrelated);
+        // The same bus in another codec family (an HEVC rendition) is an
+        // alternative codec, never a rung one decoder switches between.
+        let mut hevc = binding("rung-hevc", 4, GENERATION, 640, 360);
+        hevc.audio.clear();
+        hevc.video.codec_id = "HEVC".into();
+        hevc.video.bitrate_bps = Some(900_000);
+        bindings.push(hevc);
         let mut registry = FeedRegistry::new(&bindings).unwrap();
         let factory = registry.factory();
         let (sink, mut windows) = Fence::ladder_channel(4);
