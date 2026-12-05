@@ -366,11 +366,16 @@ impl multiview_h3::WtHandler for MoqWt {
         &self.protocols
     }
 
-    /// The external runtime speaks exactly one `moqt-*` version, which is
-    /// negotiated only through `wt-protocol`: a session without it would be
-    /// closed at once, so it is refused before the ticket is claimed.
+    /// No: a client whose browser cannot send `wt-available-protocols`
+    /// (WebTransport without application protocol negotiation, e.g. Chromecast
+    /// firmware on Chrome 138) negotiates the `MoQ` version inside the SETUP
+    /// instead ([`Runtime::session_versions`]). An offer that names none of
+    /// [`protocols`](Self::protocols) is still refused before the ticket is
+    /// claimed.
+    ///
+    /// [`Runtime::session_versions`]: multiview_moq::provider::Runtime::session_versions
     fn requires_protocol(&self) -> bool {
-        true
+        false
     }
 }
 

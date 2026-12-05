@@ -870,6 +870,11 @@ pub const MAX_SESSIONS: usize = 16;
 /// accepted to the `MoQ` SETUP exchange completing.
 pub const EXTERNAL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The version an external session runs when its CONNECT carried no
+/// `wt-available-protocols` (see [`Runtime::session_versions`]): the IETF
+/// draft that negotiates in the SETUP's version list instead of the ALPN.
+pub const IN_BAND_SETUP_VERSION: &str = "moq-transport-14";
+
 /// Why [`Runtime::claim_ticket`] refused a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimReject {
@@ -1372,14 +1377,31 @@ impl Runtime {
         self.protocol.parse().map_err(anyhow::Error::msg)
     }
 
-    /// The WebTransport subprotocol (`wt-protocol`) of the configured version,
-    /// the only one an external session may negotiate (`moqt-16`/`moqt-18`).
+    /// The WebTransport subprotocol (`wt-protocol`) of the configured version
+    /// (`moqt-16`/`moqt-18`), negotiated in the CONNECT.
     ///
     /// # Errors
     ///
     /// As [`version`](Self::version).
     pub fn wt_protocol(&self) -> anyhow::Result<&'static str> {
         Ok(self.version()?.alpn())
+    }
+
+    /// The `MoQ` versions an external session may run, most preferred first:
+    /// the configured version, selected through `wt-protocol`, then
+    /// moq-transport draft 14, the version a client negotiates inside the
+    /// `MoQ` SETUP when its browser cannot send `wt-available-protocols`
+    /// (WebTransport without application protocol negotiation, Chrome < 143;
+    /// Chromecast firmware). The SETUP carries the client's version list, so
+    /// the session still runs exactly one agreed version, never a guess.
+    ///
+    /// # Errors
+    ///
+    /// As [`version`](Self::version).
+    pub fn session_versions(&self) -> anyhow::Result<moq_net::Versions> {
+        let in_band: moq_net::Version =
+            IN_BAND_SETUP_VERSION.parse().map_err(anyhow::Error::msg)?;
+        Ok(vec![self.version()?, in_band].into())
     }
 
     /// Claims the single-use `ticket` in `query` for an external session,
@@ -1457,7 +1479,7 @@ impl Runtime {
         S::SendStream: moq_net::web_transport_trait::MaybeSync,
         S::RecvStream: moq_net::web_transport_trait::MaybeSync,
     {
-        let Ok(version) = self.version() else {
+        let Ok(versions) = self.session_versions() else {
             return;
         };
         let mut shutdown = self.state.shutdown.subscribe();
@@ -1471,7 +1493,10 @@ impl Runtime {
         let _peer = PeerGuard(peer);
         let fence = Arc::clone(&claim.fence);
         let mut cancel = fence.cancel.subscribe();
-        let server = moq_net::Server::new().with_versions(moq_net::Versions::from(version));
+        // The CONNECT's `wt-protocol` selects the configured version; with
+        // no offer the client's SETUP lists its versions and draft 14 is the
+        // one both speak (see `session_versions`).
+        let server = moq_net::Server::new().with_versions(versions);
         let handshake = async {
             let request = server
                 .accept_request(tokio::time::Instant::now().into_std(), session)

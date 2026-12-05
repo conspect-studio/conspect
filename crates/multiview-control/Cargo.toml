@@ -300,6 +300,8 @@ hang = "=0.21.22"
 url = "2"
 moq-net = "=0.3.21"
 moq-tokio = { version = "=0.19.34", default-features = false, features = ["noq", "ring"] }
+# `tests/h3_site.rs`: a WebTransport CONNECT with no protocol offer (#690).
+web-transport-moq = { version = "=1.3.5", default-features = false, features = ["ring"] }
 # Short-lived certificate for the Chrome MoQ test (`tests/h3_chrome_moq.rs`).
 time = "0.3"
 multiview-cloudflare = { path = "../multiview-cloudflare", features = ["testing"] }

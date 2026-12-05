@@ -101,6 +101,15 @@ pub enum LatencyMethod {
 pub struct ReceiverCaps {
     /// `WebTransport` exists.
     pub wt: Option<bool>,
+    /// `WebTransport` negotiates application protocols (`wt-available-protocols`,
+    /// Chrome 143+). Without it the `MoQ` version is negotiated in the SETUP.
+    pub wt_protocols: Option<bool>,
+    /// Video codec families MSE decodes, best first (`hevc`, `h264`): the
+    /// HLS and `MoQ` rungs. `None`: the probe did not report it.
+    pub mse_video: Option<Vec<String>>,
+    /// Video codec families `RTCRtpReceiver` takes, best first: the WebRTC
+    /// rung. `None`: the probe did not report it.
+    pub rtc_video: Option<Vec<String>>,
     /// Media Source Extensions accept the stream's codec strings.
     pub mse: Option<bool>,
     /// `VideoDecoder.isConfigSupported` for the stream.
@@ -414,6 +423,19 @@ fn caps_refusal(rung: &str, probe: Option<&ReceiverProbe>) -> Option<&'static st
         "moq" if caps.wt == Some(false) => Some("receiver has no WebTransport"),
         "moq" if caps.mse == Some(false) => Some("receiver MSE does not take the stream codecs"),
         "webrtc" if caps.rtc == Some(false) => Some("receiver has no RTCPeerConnection"),
+        // A probe that reports its receive codecs (`rtc_video`, this build's
+        // receivers) and lists none the WebRTC rung sends (H.264) cannot
+        // decode it: offering it only stalls the TV for the first-frame
+        // deadline. An older probe without the field is still offered.
+        "webrtc"
+            if caps.rtc == Some(true)
+                && caps
+                    .rtc_video
+                    .as_ref()
+                    .is_some_and(|v| !v.iter().any(|c| c == "h264")) =>
+        {
+            Some("receiver WebRTC has no H.264 receive codec")
+        }
         _ => None,
     }
 }
@@ -557,6 +579,30 @@ fn rung_name(s: &str, what: &'static str) -> Checked<String> {
         .ok_or(Invalid(what))
 }
 
+/// Video codec families the engine can encode for a cast, best first.
+pub const VIDEO_CODEC_FAMILIES: &[&str] = &["hevc", "h264"];
+
+/// A receiver's codec family list: known names only, each once, at most the
+/// number of known families (anything else is refused, never guessed).
+fn codec_families(obj: &Map<String, Value>, key: &'static str) -> Checked<Option<Vec<String>>> {
+    let Some(v) = field(obj, key) else {
+        return Ok(None);
+    };
+    let list = v.as_array().ok_or(Invalid(key))?;
+    if list.len() > VIDEO_CODEC_FAMILIES.len() {
+        return Err(Invalid(key));
+    }
+    let mut out: Vec<String> = Vec::with_capacity(list.len());
+    for item in list {
+        let s = item.as_str().ok_or(Invalid(key))?;
+        if !VIDEO_CODEC_FAMILIES.contains(&s) || out.iter().any(|o| o == s) {
+            return Err(Invalid(key));
+        }
+        out.push(s.to_owned());
+    }
+    Ok(Some(out))
+}
+
 fn caps(value: &Value) -> Checked<ReceiverCaps> {
     let obj = object(value, "caps")?;
     let rtc_h264 = match field(obj, "rtc_h264") {
@@ -586,6 +632,9 @@ fn caps(value: &Value) -> Checked<ReceiverCaps> {
         .transpose()?;
     Ok(ReceiverCaps {
         wt: opt_bool(obj, "wt")?,
+        wt_protocols: opt_bool(obj, "wt_protocols")?,
+        mse_video: codec_families(obj, "mse_video")?,
+        rtc_video: codec_families(obj, "rtc_video")?,
         mse: opt_bool(obj, "mse")?,
         vdec: opt_support(obj, "vdec")?,
         vdec_hw: opt_bool(obj, "vdec_hw")?,
@@ -808,6 +857,30 @@ mod tests {
     }
 
     #[test]
+    fn codec_families_are_parsed_in_receiver_order_and_bounded() {
+        let req = parse(&serde_json::json!({
+            "v": 1,
+            "caps": {"wt": true, "wt_protocols": false,
+                     "mse_video": ["hevc", "h264"], "rtc_video": ["h264"]}
+        }))
+        .unwrap();
+        let caps = req.probe.unwrap().caps;
+        assert_eq!(caps.wt_protocols, Some(false));
+        assert_eq!(caps.mse_video.unwrap(), ["hevc", "h264"]);
+        assert_eq!(caps.rtc_video.unwrap(), ["h264"]);
+        for bad in [
+            serde_json::json!(["av1"]),
+            serde_json::json!(["h264", "h264"]),
+            serde_json::json!(["hevc", "h264", "hevc"]),
+            serde_json::json!("hevc"),
+            serde_json::json!([1]),
+        ] {
+            let err = parse(&serde_json::json!({"v": 1, "caps": {"mse_video": bad}}));
+            assert!(err.is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
     fn clock_only_call() {
         let req = parse(&serde_json::json!({"v": 1, "clock": {"t0": 5}})).unwrap();
         assert!(!req.full);
@@ -953,6 +1026,38 @@ mod tests {
             offer(&[], SERVED_RUNGS, None),
             ("hls", vec![]),
             "hls is the floor"
+        );
+    }
+
+    /// #690: the measured mda001 Chromecast (Chrome 138, `CrKey` 1.56): it has
+    /// WebTransport without protocol negotiation, MSE that takes the stream,
+    /// and an `RTCPeerConnection` that lists no H.264 receive codec. It is
+    /// offered `moq` first (negotiated in the SETUP), never `webrtc` (it
+    /// would only stall the TV), and `hls` stays the floor.
+    #[test]
+    fn the_measured_chromecast_gets_moq_and_never_an_undecodable_webrtc() {
+        let all: Vec<String> = ["srt", "moq", "webrtc", "hls"].map(String::from).to_vec();
+        let req = parse(&serde_json::json!({
+            "v": 1, "receiver": {"kind": "web"},
+            "caps": {"wt": true, "wt_protocols": false, "mse": true, "rtc": true,
+                     "rtc_h264": [], "rtc_opus": true, "rtc_video": [],
+                     "mse_video": ["h264"], "rvfc": true, "frames": "rvfc"}
+        }))
+        .unwrap();
+        assert_eq!(
+            offer(&all, SERVED_RUNGS, req.probe.as_ref()),
+            ("moq", vec!["hls"])
+        );
+        // The same receiver with an H.264 WebRTC receive codec keeps webrtc.
+        let req = parse(&serde_json::json!({
+            "v": 1, "receiver": {"kind": "web"},
+            "caps": {"wt": true, "mse": true, "rtc": true, "rtc_video": ["h264"],
+                     "rvfc": true, "frames": "rvfc"}
+        }))
+        .unwrap();
+        assert_eq!(
+            offer(&all, SERVED_RUNGS, req.probe.as_ref()),
+            ("moq", vec!["webrtc", "hls"])
         );
     }
 

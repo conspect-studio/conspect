@@ -1147,10 +1147,15 @@ then at 10.07 s the session ends ("MoQ session ended" => `session-failed` => Web
   ignored as a whole (treated as no offer), parameters are ignored structurally; the legacy
   `sec-webtransport-protocol` is read only without the standard field. The client's most
   preferred offered protocol the handler supports is selected. An offer with none of them is refused `400`, and a CONNECT without any
-  offer is refused `400` when the handler `requires_protocol()` (`MoqWt` does: the external
-  runtime speaks one `moqt-*` version, negotiated only through `wt-protocol`; a `200` without it
-  was closed by the handler at once, which raced the browser's `ready`). Both are decided **before
+  offer is refused `400` when the handler `requires_protocol()`. Both are decided **before
   `admit`**, so a refused CONNECT never claims the single-use ticket.
+* **No offer at all (Chromecast, issue #690).** Chrome before 143 (the Chromecast with Google TV
+  runs CrKey 1.56 / Chrome 138) has WebTransport but no `protocols` option, so its CONNECT carries
+  no `wt-available-protocols`. `MoqWt` no longer requires one: the external runtime accepts the
+  configured `moqt-*` version through `wt-protocol` **and** `moq-transport-14` negotiated in the
+  in-band `CLIENT_SETUP`/`SERVER_SETUP` (`Runtime::session_versions`), which is what `@moq/net`
+  falls back to without a negotiated protocol. An offer naming only unsupported protocols is
+  still refused `400` before `admit`; the ticket check is unchanged.
 * **Every refused CONNECT is logged** (`WebTransport CONNECT refused`, `info`) with peer, path
   (no query: the ticket is never logged), status, reason, the offer and the supported list, at
   most 20 lines per second endpoint-wide (the window only moves forward; a caller that sampled an

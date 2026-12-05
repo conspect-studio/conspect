@@ -325,10 +325,12 @@ async fn moq_over_h3_with_single_use_tickets() {
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    // #382: the admitted ticket offered without a protocol, or with only
-    // protocols the runtime does not speak, is refused with 400 before the
-    // ticket is claimed (the real client below still uses it).
-    for offer in [None, Some("\"moq-transport-16\", \"moq-00\"")] {
+    // #382: the admitted ticket offered with only protocols the runtime does
+    // not speak is refused with 400 before the ticket is claimed (the real
+    // client below still uses it). No offer at all is admitted: the version
+    // is then negotiated in the MoQ SETUP (#690, see
+    // `moq_without_a_protocol_offer_negotiates_in_the_setup`).
+    for offer in [Some("\"moq-transport-16\", \"moq-00\"")] {
         let (resp, _) = c
             .open(
                 client::connect_request(&auth, &format!("/moq/?{query}"), offer).unwrap(),
@@ -412,5 +414,92 @@ async fn moq_over_h3_with_single_use_tickets() {
         "the live session keeps its fence"
     );
     drop((c, c2));
+    endpoint.shutdown().await;
+}
+
+/// #690: a browser with WebTransport but without application protocol
+/// negotiation (Chromecast firmware, Chrome < 143) sends its CONNECT with no
+/// `wt-available-protocols`. The runtime admits it and negotiates the `MoQ`
+/// version inside the SETUP (draft 14), exactly as the receiver's vendored
+/// client does when `WebTransport.protocol` is empty; the admitted catalog
+/// then arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moq_without_a_protocol_offer_negotiates_in_the_setup() {
+    let runtime = Runtime::external("https://localhost/moq".into(), "moq-transport-16").unwrap();
+    let wt: Arc<dyn WtHandler> = Arc::new(MoqWt::new(Arc::clone(&runtime), None).unwrap());
+    assert!(!wt.requires_protocol());
+    let (_signal, watch) = tokio::sync::watch::channel(false);
+    let (endpoint, addr) = endpoint(Arc::new(H3Site::new(router(), watch)), Some(wt)).await;
+    let (url, fence, _keep) = admit_lease(&runtime);
+    let query = url.split_once('?').unwrap().1.to_owned();
+
+    let quic_endpoint = noq::Endpoint::client("[::1]:0".parse().unwrap()).unwrap();
+    quic_endpoint
+        .set_default_client_config(client::insecure_client_config(provider(), b"h3").unwrap());
+    let connection =
+        tokio::time::timeout(TIMEOUT, quic_endpoint.connect(addr, "localhost").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    let target: url::Url = format!("https://localhost:{}/moq/?{query}", addr.port())
+        .parse()
+        .unwrap();
+    // No `with_protocol`: the CONNECT carries no wt-available-protocols.
+    let session = tokio::time::timeout(
+        TIMEOUT,
+        web_transport_moq::Session::connect(connection, target),
+    )
+    .await
+    .unwrap()
+    .expect("a CONNECT without an offer is admitted");
+    assert_eq!(
+        moq_net::web_transport_trait::Session::protocol(&session),
+        None,
+        "no subprotocol was selected"
+    );
+
+    let sub_origin = moq_tokio::origin::spawn();
+    let consumer = sub_origin.consume();
+    let mut announcements = consumer.announced();
+    let (_moq, driver) = tokio::time::timeout(
+        TIMEOUT,
+        moq_net::Client::new()
+            .with_versions(vec!["moq-transport-14".parse().unwrap()].into())
+            .with_subscriber(sub_origin)
+            .connect(
+                tokio::time::Instant::now().into_std(),
+                moq_tokio::transport::Session::new(session),
+            ),
+    )
+    .await
+    .unwrap()
+    .expect("the MoQ SETUP negotiated draft 14 in band");
+    tokio::spawn(moq_net::time::run(driver));
+    tokio::time::timeout(TIMEOUT, announcements.next())
+        .await
+        .expect("announce timed out")
+        .expect("origin closed");
+    let remote = tokio::time::timeout(TIMEOUT, consumer.request_broadcast("media"))
+        .await
+        .expect("broadcast timed out")
+        .expect("broadcast resolves");
+    let mut sub = remote
+        .track("catalog.json")
+        .unwrap()
+        .subscribe(None)
+        .await
+        .unwrap();
+    let mut group = tokio::time::timeout(TIMEOUT, sub.recv_group())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let frame = tokio::time::timeout(TIMEOUT, group.read_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(frame.payload.windows(5).any(|w| w == b"video"));
+    assert!(!fence.revocation().is_revoked());
     endpoint.shutdown().await;
 }

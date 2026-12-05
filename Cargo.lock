@@ -4100,6 +4100,7 @@ dependencies = [
  "utoipa-axum",
  "utoipa-scalar",
  "uuid",
+ "web-transport-moq",
  "x509-parser",
  "zeroize",
 ]

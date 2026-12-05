@@ -114,6 +114,10 @@ pub struct CastStreamDoc {
     /// Video segments published (Google's Default Media Receiver starts
     /// slowly on a young playlist: wait for 8).
     pub segments: u64,
+    /// Coded packets the cast output's sink did not receive since the run
+    /// started (each loss publishes an `EXT-X-DISCONTINUITY`). A rising
+    /// figure while a receiver plays explains its rebuffering.
+    pub dropped_packets: u64,
     /// When the token expires unless a playlist is fetched (Unix ms).
     pub expires_unix_ms: u64,
     /// Media fetch counters (no token, no IP).
@@ -167,6 +171,7 @@ pub(crate) fn stream_doc(state: &AppState, view: StreamView, token: Option<&str>
         hls_video_segment_format: "fmp4".to_owned(),
         ready: status.as_ref().is_some_and(|s| s.active && s.ready),
         segments: status.as_ref().map_or(0, |s| s.video_segments),
+        dropped_packets: status.as_ref().map_or(0, |s| s.dropped_packets),
         expires_unix_ms: view.expires_unix_ms,
         fetches: view.fetches,
         last_report: view.last_report,

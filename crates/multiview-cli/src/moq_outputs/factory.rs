@@ -723,16 +723,16 @@ impl AuthorizedFeedFactory for RegistryFeedFactory {
                     sink.revocation().flag(),
                 )
                 .map_err(refusal)?;
+            let prepared = self
+                .prepared
+                .get(&binding.output_id)
+                .ok_or(MoqReject::Unavailable)?;
             rungs.push(GroupRung {
                 subscription,
-                mapping: self
-                    .prepared
-                    .get(&binding.output_id)
-                    .ok_or(MoqReject::Unavailable)?
-                    .mapping
-                    .clone(),
+                mapping: prepared.mapping.clone(),
                 recovery: binding.video.recovery.ok_or(MoqReject::Codec)?,
                 pending: None,
+                copies: super::CopyQuota::for_output(&prepared.copies),
             });
         }
         let generation = selected.config_generation;
@@ -894,6 +894,10 @@ impl RegistryFeedFactory {
                 handle: handle.clone(),
                 gate,
                 held: None,
+                needs_rap: false,
+                // A Program projection still charges its output's budget.
+                copies: super::CopyQuota::for_output(&prepared.copies),
+                stats: WorkerStats::default(),
             },
         )
         .map_err(|_| MoqReject::Unavailable)?;
@@ -951,6 +955,7 @@ struct GroupRung {
     mapping: TrackMapping,
     recovery: RecoveryGate,
     pending: Option<multiview_moq::av::AvWindow>,
+    copies: super::CopyQuota,
 }
 struct GroupDemand {
     stop: Arc<AtomicBool>,
@@ -990,11 +995,10 @@ fn run_group(sink: &Fence, stop: &AtomicBool, generation: u64, rungs: &mut [Grou
                         sink.revoke();
                         return;
                     }
-                    if !window.permit.is_current() {
-                        discontinuities |= 1 << index;
-                        continue;
-                    }
-                    let Ok(packets) = window.clone_window() else {
+                    let packets = window.clone_window();
+                    let Ok(packets) = packets.map_err(drop).and_then(|packets| {
+                        window.permit.is_current().then_some(packets).ok_or(())
+                    }) else {
                         discontinuities |= 1 << index;
                         continue;
                     };
@@ -1014,12 +1018,13 @@ fn run_group(sink: &Fence, stop: &AtomicBool, generation: u64, rungs: &mut [Grou
                         discontinuities |= 1 << index;
                         continue;
                     }
-                    if super::frame_avcc(&mut converted, rung.recovery).is_err() {
-                        // Framing refusal cannot leave a decodable dependency chain.
-                        // ExitFence revokes this admission before another delta.
-                        return;
+                    // Framing refusal cannot leave a decodable dependency chain:
+                    // ExitFence revokes this admission before another delta.
+                    match super::frame_avcc(&mut converted, rung.recovery, &rung.copies) {
+                        Ok(()) => rung.pending = Some(converted),
+                        Err(super::ConversionError::Budget) => discontinuities |= 1 << index,
+                        Err(_) => return,
                     }
-                    rung.pending = Some(converted);
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -1204,6 +1209,29 @@ fn factory_audio(descriptor: &AudioDescriptor) -> Result<FactoryAudio, MoqReject
 
 /// Verified random-access proof from the opened encoder's codec and framing,
 /// never a KEY flag or a desired-configuration guess.
+/// Whether a dropped window must be followed by a local RAP wait. A
+/// superseded lease is already gated by the queue generation (the next lease
+/// begins at a RAP); a window dropped here is not, so the next delta would
+/// reference a frame the transport never carried.
+fn needs_local_recovery(cause: DroppedCause) -> bool {
+    cause != DroppedCause::SupersededLease
+}
+
+/// Whether the next window may be published after any local drop.
+const fn local_recovery_admits(needs_rap: bool, begins_with_rap: bool) -> bool {
+    !needs_rap || begins_with_rap
+}
+
+/// Whether a window's first video packet is a verified random-access point.
+fn begins_with_rap(recovery: RecoveryGate, window: &SubscriptionWindow) -> bool {
+    window
+        .permit
+        .packets()
+        .iter()
+        .find(|packet| matches!(packet.kind(), StreamKind::Video))
+        .is_some_and(|packet| rap_verified(recovery, packet))
+}
+
 fn rap_verified(recovery: RecoveryGate, packet: &EncodedPacket) -> bool {
     match recovery {
         RecoveryGate::StrictRap { codec, framing } => {
@@ -1228,6 +1256,8 @@ enum DroppedCause {
     PacketReference,
     /// The window's own timestamps/budget could not be converted.
     UnencodableWindow,
+    /// A delta after a local drop, skipped until the next verified RAP.
+    AwaitingRecoveryPoint,
 }
 
 /// Why the peer's subscription ended. Each cause is a different authority:
@@ -1283,6 +1313,72 @@ struct WorkerState {
     /// A window whose ticks are not labelled yet (at most one; it is the
     /// oldest, so nothing later is offered before it).
     held: Option<SubscriptionWindow>,
+    /// A window was dropped here (not by the queue, whose own generation
+    /// already gates recovery): nothing is published until a window that
+    /// begins with a verified random-access point, so the transport never
+    /// carries a delta whose reference was lost.
+    needs_rap: bool,
+    /// This subscription's share of the transport copy budget.
+    copies: super::CopyQuota,
+    /// Delivery counters, logged at most every [`WORKER_STATS_EVERY`] for a
+    /// cast attachment (a viewer that stalls needs to know where windows
+    /// went: delivered, dropped as superseded, or held behind labels).
+    stats: WorkerStats,
+}
+
+/// How often a cast attachment's worker logs its delivery counters.
+const WORKER_STATS_EVERY: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct WorkerStats {
+    delivered: u64,
+    superseded: u64,
+    packet_ref: u64,
+    awaiting_rap: u64,
+    unencodable: u64,
+    held: u64,
+    last: Option<std::time::Instant>,
+}
+
+impl WorkerStats {
+    fn dropped(&mut self, cause: DroppedCause) {
+        match cause {
+            DroppedCause::SupersededLease => self.superseded += 1,
+            DroppedCause::PacketReference => self.packet_ref += 1,
+            DroppedCause::UnencodableWindow => self.unencodable += 1,
+            DroppedCause::AwaitingRecoveryPoint => self.awaiting_rap += 1,
+        }
+    }
+
+    fn report(&mut self, gate: Option<&CastWindowGate>) {
+        let Some(gate) = gate else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self
+            .last
+            .is_some_and(|at| now.duration_since(at) < WORKER_STATS_EVERY)
+        {
+            return;
+        }
+        self.last = Some(now);
+        let (passed, refused) = gate.attachment.counters();
+        tracing::debug!(
+            stream = %gate.attachment.stream_id,
+            rung = %gate.attachment.rung,
+            delivered = self.delivered,
+            superseded = self.superseded,
+            packet_ref = self.packet_ref,
+            unencodable = self.unencodable,
+            awaiting_rap = self.awaiting_rap,
+            held = self.held,
+            gate_passed = passed,
+            gate_refused = refused,
+            need_tick = gate.last_need,
+            labelled_through = gate.attachment.labels().labelled_through(),
+            "cast moq delivery"
+        );
+    }
 }
 
 /// Maps a window's packets to `(component, tick)` and asks the cast
@@ -1296,6 +1392,8 @@ pub(crate) struct CastWindowGate {
     cadence: Rational,
     scratch: Vec<(usize, u64)>,
     components: Vec<Component>,
+    /// The highest tick the last judged window needed labelled (diagnostics).
+    last_need: u64,
 }
 
 /// What the gate decided for one window.
@@ -1340,6 +1438,7 @@ impl CastWindowGate {
             cadence: binding.video.cadence,
             scratch: Vec::with_capacity(512),
             components,
+            last_need: 0,
         }
     }
 
@@ -1399,6 +1498,7 @@ impl CastWindowGate {
                 self.scratch.push((component, tick));
             }
         }
+        self.last_need = self.scratch.iter().map(|(_, t)| *t).max().unwrap_or(0);
         let components = &self.components;
         let refs = self
             .scratch
@@ -1412,6 +1512,12 @@ impl CastWindowGate {
     }
 }
 
+/// One peer's own publication state: its cast gate (if any) and its copy quota.
+struct PeerPublish<'a> {
+    gate: Option<&'a mut CastWindowGate>,
+    copies: &'a super::CopyQuota,
+}
+
 /// Convert one whole admitted lease and offer it once. The returned outcome
 /// decides whether this peer keeps its subscription.
 fn publish(
@@ -1422,7 +1528,18 @@ fn publish(
     handle: &SubscriptionRevokeHandle,
     window: &SubscriptionWindow,
 ) -> Outcome {
-    publish_gated(sink, mapping, recovery, generation, handle, window, None)
+    publish_gated(
+        sink,
+        mapping,
+        recovery,
+        generation,
+        handle,
+        window,
+        PeerPublish {
+            gate: None,
+            copies: &super::CopyQuota::for_output(&super::OutputCopies::new()),
+        },
+    )
 }
 
 /// [`publish`] with a cast attachment's identity gate: judged after the
@@ -1436,8 +1553,9 @@ fn publish_gated(
     generation: u64,
     handle: &SubscriptionRevokeHandle,
     window: &SubscriptionWindow,
-    gate: Option<&mut CastWindowGate>,
+    peer: PeerPublish<'_>,
 ) -> Outcome {
+    let PeerPublish { gate, copies } = peer;
     // A changed effective generation is terminal (the control plane re-resolves)
     // and so is a revoked cancellation identity; the two authorities stay typed
     // and separate from the lease's loss generation below.
@@ -1481,8 +1599,13 @@ fn publish_gated(
         // Timestamp or budget rejection: drop the window, keep the peer.
         Err(_) => return Outcome::Dropped(DroppedCause::UnencodableWindow),
     };
-    if super::frame_avcc(&mut converted, recovery).is_err() {
-        return Outcome::Terminal(TerminalCause::UnrepresentableStreams);
+    match super::frame_avcc(&mut converted, recovery, copies) {
+        Ok(()) => {}
+        // A momentarily exhausted copy budget loses this window, not the peer.
+        Err(super::ConversionError::Budget) => {
+            return Outcome::Dropped(DroppedCause::UnencodableWindow);
+        }
+        Err(_) => return Outcome::Terminal(TerminalCause::UnrepresentableStreams),
     }
     // Re-check after conversion: a loss during conversion invalidated the lease,
     // so the converted window must not be published.
@@ -1580,6 +1703,17 @@ impl WorkerState {
                 Some(window) => Ok(Some(window)),
                 None => self.subscription.try_recv_window(),
             };
+            if let Ok(Some(window)) = &next {
+                // Terminal authorities first: a changed configuration or a
+                // revoked identity ends the peer even while it awaits a RAP.
+                if window.config_generation != self.generation || self.handle.is_revoked() {
+                    break;
+                }
+                if !local_recovery_admits(self.needs_rap, begins_with_rap(self.recovery, window)) {
+                    self.stats.dropped(DroppedCause::AwaitingRecoveryPoint);
+                    continue;
+                }
+            }
             match next {
                 Ok(Some(window)) => match publish_gated(
                     &self.sink,
@@ -1588,10 +1722,23 @@ impl WorkerState {
                     self.generation,
                     &self.handle,
                     &window,
-                    self.gate.as_mut(),
+                    PeerPublish {
+                        gate: self.gate.as_mut(),
+                        copies: &self.copies,
+                    },
                 ) {
-                    Outcome::Delivered | Outcome::Dropped(_) => {}
+                    Outcome::Delivered => {
+                        self.needs_rap = false;
+                        self.stats.delivered += 1;
+                        self.stats.report(self.gate.as_ref());
+                    }
+                    Outcome::Dropped(cause) => {
+                        self.needs_rap |= needs_local_recovery(cause);
+                        self.stats.dropped(cause);
+                        self.stats.report(self.gate.as_ref());
+                    }
                     Outcome::Held => {
+                        self.stats.held += 1;
                         self.held = Some(window);
                         thread::park_timeout(WORKER_PARK);
                     }
@@ -2165,7 +2312,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn whole_window_reaches_the_transport_shared_and_retained_until_drop() {
+    async fn whole_window_reaches_the_transport_as_an_owned_copy_releasing_the_lease() {
         let mut registry =
             FeedRegistry::new(&[binding("out-hd", 0, GENERATION, 1280, 720)]).unwrap();
         let factory = registry.factory();
@@ -2190,12 +2337,17 @@ mod tests {
         assert_eq!(window.video.packets[0].pts_us, 0);
         assert!(window.video.packets[0].verified_rap);
         assert!(window.audio["program"].is_empty());
-        assert_ne!(registry.retained(), (0, 0));
-        drop(window);
+        // The transport owns a copy: its cache lifetime must not pin the
+        // peer's admission reservation (or every cached second is `Occupied`).
         assert!(wait_until(
             || registry.retained() == (0, 0),
             Duration::from_secs(1)
         ));
+        assert_eq!(
+            &window.video.packets[0].payload[4..],
+            &[0x65, 0x88, 0x11, 0x22]
+        );
+        drop(window);
         assert_eq!(registry.rejected_windows(), 0);
         drop(feed);
     }
@@ -2311,6 +2463,41 @@ mod tests {
     /// Rejection classification: a superseded lease or an unencodable timestamp
     /// drops that window and keeps the peer; a changed generation or a revoked
     /// identity is terminal.
+    /// A window dropped by this worker (copy budget, timestamps, packet
+    /// reference) leaves the next delta without its reference: nothing is
+    /// published until a verified RAP. A superseded lease is gated by the
+    /// queue's own generation instead.
+    #[test]
+    fn a_local_drop_waits_for_the_next_random_access_point() {
+        for cause in [
+            DroppedCause::UnencodableWindow,
+            DroppedCause::PacketReference,
+            DroppedCause::AwaitingRecoveryPoint,
+        ] {
+            assert!(needs_local_recovery(cause), "{cause:?}");
+        }
+        assert!(!needs_local_recovery(DroppedCause::SupersededLease));
+        assert!(!local_recovery_admits(true, false), "a delta after a drop");
+        assert!(local_recovery_admits(true, true), "the recovery key");
+        assert!(local_recovery_admits(false, false), "steady state");
+        let recovery = RecoveryGate::StrictRap {
+            codec: CodecKind::H264,
+            framing: NalFraming::AnnexB,
+        };
+        let window = |packet| {
+            let batch = Arc::new(PacketBatch::try_new(vec![packet], SPAN).expect("batch"));
+            let mut queue = BoundedBatchQueue::new();
+            queue.try_offer(batch, Instant::now()).expect("offer");
+            SubscriptionWindow {
+                media_span: SPAN,
+                permit: Arc::new(queue.pop().expect("lease")),
+                config_generation: GENERATION,
+            }
+        };
+        assert!(begins_with_rap(recovery, &window(idr(0))));
+        assert!(!begins_with_rap(recovery, &window(inter_with_key_flag(1))));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn superseded_lease_is_dropped_while_terminal_causes_end_the_peer() {
         let registry = FeedRegistry::new(&[binding("out-hd", 0, GENERATION, 1280, 720)]).unwrap();

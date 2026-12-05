@@ -235,12 +235,26 @@ check('an unavailable method never measures', new P.Latency('unavailable').locke
   check('failure memory survives a broken store', JSON.stringify(P.readSkip({ getItem() { throw new Error('denied'); } }, 0)) === '{}');
 }
 
-// ---- older Chromecast Chromium exposes WebTransport but cannot offer moqt-16
+// ---- older Chromecast Chromium exposes WebTransport without protocol negotiation: MoQ still runs (in-band SETUP)
 {
   const env = { WebTransport: function () {} };
   P.detectCaps(env, P.codecsFromMaster(''), null, (caps) => {
-    check('base WebTransport without the protocol API cannot offer MoQ', caps.wt === false, JSON.stringify(caps));
+    check('base WebTransport without the protocol API still offers MoQ', caps.wt === true && caps.wt_protocols === false, JSON.stringify(caps));
   });
+}
+
+// ---- codec families come from the receiver's own answers, best first, never assumed
+{
+  const both = { MediaSource: { isTypeSupported: (t) => /hvc1\.1\.6\.L123|avc1\.640028/.test(t) },
+    RTCRtpReceiver: { getCapabilities: () => ({ codecs: [{ mimeType: 'video/H264' }, { mimeType: 'video/H265' }] }) } };
+  check('MSE: HEVC is listed before H.264 when both decode', JSON.stringify(P.mseVideo(both)) === '["hevc","h264"]', JSON.stringify(P.mseVideo(both)));
+  check('WebRTC: H265 is listed before H264 when both are receivable', JSON.stringify(P.rtcVideo(both)) === '["hevc","h264"]', JSON.stringify(P.rtcVideo(both)));
+  const avcOnly = { MediaSource: { isTypeSupported: (t) => /avc1/.test(t) },
+    RTCRtpReceiver: { getCapabilities: () => ({ codecs: [{ mimeType: 'video/VP8' }] }) } };
+  check('MSE: H.264 only when HEVC is refused', JSON.stringify(P.mseVideo(avcOnly)) === '["h264"]');
+  check('WebRTC: no H.264/H.265 receive codec means no WebRTC video family', JSON.stringify(P.rtcVideo(avcOnly)) === '[]');
+  const throws = { MediaSource: { isTypeSupported: () => { throw new Error('x'); } } };
+  check('MSE: a throwing isTypeSupported is not support', JSON.stringify(P.mseVideo(throws)) === '[]');
 }
 
 // ---- decoder checks when the APIs exist

@@ -1460,7 +1460,10 @@ declared to CAF; the 3 s deadline starts at the swap, the first frame must come 
 or the hooked stream); the push-rung `PlaybackConfig` is applied in `playbackInfo` (the per-load `LoadRequestData` field
 was ignored by CAF); a rung swap holds the last picture (no opaque loading screen); hidden/paused over 2 s ends the pushed
 rung and re-attaches by a new ladder call; the successor session of a renewal hands over at one cutover keyframe and a
-successor that never delivers is dropped without failing the active one; `remove()` has the append deadline; retired
+successor that never delivers is dropped without failing the active one (both sessions read the same track in lockstep,
+so the successor's keyframe usually arrives after the active session appended that frame: the cutover is then the last
+appended frame and the successor's duplicates are skipped — before issue #690 the handover never ran and every MoQ cast
+stalled when the first 30 s lease expired); a playhead stranded in a hole of the video buffer jumps to the data; `remove()` has the append deadline; retired
 `SourceBuffer` events cannot reset their replacement; `need.audio` and `resets.last` are cut to the engine's 32
 characters; the WebRTC element is re-attached once or twice if it stays at `readyState` 0 (seen in about half the
 harness loads before, 6 of 6 after); the web sender follows the new media session after a swap

@@ -88,6 +88,8 @@ pub struct PreparedMetadata {
     pub catalog: Vec<u8>,
     /// Packet stream/timebase mapping for the zero-copy converter.
     pub mapping: TrackMapping,
+    /// Transport copies every subscription of this output keeps alive.
+    pub copies: super::OutputCopies,
 }
 fn valid_timebase(base: Timebase) -> bool {
     base.numerator > 0 && base.denominator > 0
@@ -387,6 +389,7 @@ pub fn prepare(
         audio: wire_audio,
         catalog,
         mapping,
+        copies: super::OutputCopies::new(),
     })
 }
 

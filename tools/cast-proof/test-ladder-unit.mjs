@@ -195,5 +195,50 @@ function ctx(extra = {}) {
   L.stop();
 }
 
+// ---- MoQ lease renewal: two sessions read the same track in lockstep, so the successor's keyframe usually arrives
+// after the old session appended that very frame. The handover must still happen (else the old lease expires under
+// the player) and the new session's duplicates must not count as reordered video.
+{
+  const sb = ctx(); load('moq.js', sb);
+  const P = sb.ConspectMoq.Player.prototype;
+  const accepted = []; let softs = 0;
+  const p = Object.create(P);
+  Object.assign(p, { closed: false, failed: false, lastVTs: null, aTs: null, sessions: [], successor: null });
+  p.accept = (kind, ts) => { if (kind === 'video') { if (p.lastVTs !== null && ts <= p.lastVTs) { softs += 1; return; } p.lastVTs = ts; } accepted.push([kind, ts]); };
+  p.soft = () => { softs += 1; };
+  const closed = [];
+  const session = (name) => ({ name, held: [], heldBytes: 0, firstKeyTs: null, close() { closed.push(name); } });
+  const a = session('old'); const b = session('new');
+  p.active = a; p.successor = b; p.sessions = [a, b];
+  const F = 33366; const data = new Uint8Array(10);
+  for (let i = 0; i < 30; i += 1) {
+    // In lockstep the old session wins every frame by a hair; the successor sees each one just after it.
+    p.onFrame(a, 'video', i * F, data, i % 15 === 0);
+    if (p.active === a && p.successor === b) { p.onFrame(b, 'video', i * F, data, i % 15 === 0); }
+    else { p.onFrame(p.active, 'video', i * F, data, i % 15 === 0); }
+  }
+  check('a lockstep successor takes over at its first keyframe', p.active === b && p.successor === null && closed.includes('old'), `active=${p.active && p.active.name} closed=${closed}`);
+  check('the handover appends every frame exactly once, in order', accepted.length === 30 && accepted.every(([, ts], i) => ts === i * F), JSON.stringify(accepted.slice(0, 5)));
+  check('duplicates after the handover are not soft resets', softs === 0, `softs=${softs}`);
+}
+
+// ---- a renewal before the old session appended any video: the successor's keyframe starts playback at once
+{
+  const sb = ctx(); load('moq.js', sb);
+  const p = Object.create(sb.ConspectMoq.Player.prototype);
+  Object.assign(p, { closed: false, failed: false, lastVTs: null, aTs: null, sessions: [], successor: null });
+  const accepted = [];
+  p.accept = (kind, ts, data, key) => { if (kind === 'video') { if (p.lastVTs === null && !key) { return; } p.lastVTs = ts; } accepted.push([kind, ts]); };
+  const closed = [];
+  const session = (name) => ({ name, held: [], heldBytes: 0, firstKeyTs: null, close() { closed.push(name); } });
+  const a = session('old'); const b = session('new');
+  p.active = a; p.successor = b; p.sessions = [a, b];
+  const data = new Uint8Array(4);
+  p.onFrame(b, 'video', 1000, data, true);
+  p.onFrame(p.active, 'video', 34366, data, false);
+  check('a successor replaces an old session that never appended video', p.active === b && closed.includes('old'), `active=${p.active && p.active.name}`);
+  check('its keyframe and the frame after it are appended', JSON.stringify(accepted) === JSON.stringify([['video', 1000], ['video', 34366]]), JSON.stringify(accepted));
+}
+
 console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
 process.exit(failed);
