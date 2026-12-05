@@ -235,11 +235,11 @@ check('an unavailable method never measures', new P.Latency('unavailable').locke
   check('failure memory survives a broken store', JSON.stringify(P.readSkip({ getItem() { throw new Error('denied'); } }, 0)) === '{}');
 }
 
-// ---- older Chromecast Chromium exposes WebTransport but cannot offer moqt-16
+// ---- older Chromecast Chromium exposes WebTransport without protocol negotiation: MoQ still runs (in-band SETUP)
 {
   const env = { WebTransport: function () {} };
   P.detectCaps(env, P.codecsFromMaster(''), null, (caps) => {
-    check('base WebTransport without the protocol API cannot offer MoQ', caps.wt === false, JSON.stringify(caps));
+    check('base WebTransport without the protocol API still offers MoQ', caps.wt === true && caps.wt_protocols === false, JSON.stringify(caps));
   });
 }
 
