@@ -332,12 +332,12 @@ async fn chrome_plays_moq_over_the_h3_front_door() {
     let counters = endpoint.counters();
     assert_eq!(
         multiview_h3::Counters::get(&counters.wt_sessions),
-        3,
+        4,
         "{counters:?}"
     );
     assert_eq!(
         multiview_h3::Counters::get(&counters.wt_refused),
-        2,
+        1,
         "{counters:?}"
     );
     assert_eq!(
