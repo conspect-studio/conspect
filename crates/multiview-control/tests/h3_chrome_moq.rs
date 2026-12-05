@@ -295,8 +295,9 @@ async fn chrome_plays_moq_over_the_h3_front_door() {
     // 2. Raw WebTransport, one fresh single-use ticket per attempt.
     // `None` expected: refused (400, before the ticket is used).
     let offers: [(Option<&[&str]>, Option<&str>); 4] = [
-        // No offer: the moqt-16 runtime cannot run without wt-protocol.
-        (None, None),
+        // No offer (Chrome before 143, the Chromecast): admitted without a
+        // `wt-protocol`; the MoQ version is negotiated in the SETUP.
+        (None, Some("")),
         (Some(&["moqt-16"]), Some("moqt-16")),
         (
             Some(&[
