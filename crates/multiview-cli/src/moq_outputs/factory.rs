@@ -723,17 +723,16 @@ impl AuthorizedFeedFactory for RegistryFeedFactory {
                     sink.revocation().flag(),
                 )
                 .map_err(refusal)?;
+            let prepared = self
+                .prepared
+                .get(&binding.output_id)
+                .ok_or(MoqReject::Unavailable)?;
             rungs.push(GroupRung {
                 subscription,
-                mapping: self
-                    .prepared
-                    .get(&binding.output_id)
-                    .ok_or(MoqReject::Unavailable)?
-                    .mapping
-                    .clone(),
+                mapping: prepared.mapping.clone(),
                 recovery: binding.video.recovery.ok_or(MoqReject::Codec)?,
                 pending: None,
-                copies: super::peer_copy_budget(),
+                copies: super::CopyQuota::for_output(&prepared.copies),
             });
         }
         let generation = selected.config_generation;
@@ -896,7 +895,8 @@ impl RegistryFeedFactory {
                 gate,
                 held: None,
                 needs_rap: false,
-                copies: super::peer_copy_budget(),
+                // A Program projection still charges its output's budget.
+                copies: super::CopyQuota::for_output(&prepared.copies),
                 stats: WorkerStats::default(),
             },
         )
@@ -955,7 +955,7 @@ struct GroupRung {
     mapping: TrackMapping,
     recovery: RecoveryGate,
     pending: Option<multiview_moq::av::AvWindow>,
-    copies: multiview_moq::allocation::AllocationBudget,
+    copies: super::CopyQuota,
 }
 struct GroupDemand {
     stop: Arc<AtomicBool>,
@@ -1319,7 +1319,7 @@ struct WorkerState {
     /// carries a delta whose reference was lost.
     needs_rap: bool,
     /// This subscription's share of the transport copy budget.
-    copies: multiview_moq::allocation::AllocationBudget,
+    copies: super::CopyQuota,
     /// Delivery counters, logged at most every [`WORKER_STATS_EVERY`] for a
     /// cast attachment (a viewer that stalls needs to know where windows
     /// went: delivered, dropped as superseded, or held behind labels).
@@ -1515,7 +1515,7 @@ impl CastWindowGate {
 /// One peer's own publication state: its cast gate (if any) and its copy quota.
 struct PeerPublish<'a> {
     gate: Option<&'a mut CastWindowGate>,
-    copies: &'a multiview_moq::allocation::AllocationBudget,
+    copies: &'a super::CopyQuota,
 }
 
 /// Convert one whole admitted lease and offer it once. The returned outcome
@@ -1537,7 +1537,7 @@ fn publish(
         window,
         PeerPublish {
             gate: None,
-            copies: &super::peer_copy_budget(),
+            copies: &super::CopyQuota::for_output(&super::CopyQuota::output_budget()),
         },
     )
 }
@@ -1704,6 +1704,11 @@ impl WorkerState {
                 None => self.subscription.try_recv_window(),
             };
             if let Ok(Some(window)) = &next {
+                // Terminal authorities first: a changed configuration or a
+                // revoked identity ends the peer even while it awaits a RAP.
+                if window.config_generation != self.generation || self.handle.is_revoked() {
+                    break;
+                }
                 if !local_recovery_admits(self.needs_rap, begins_with_rap(self.recovery, window)) {
                     self.stats.dropped(DroppedCause::AwaitingRecoveryPoint);
                     continue;
