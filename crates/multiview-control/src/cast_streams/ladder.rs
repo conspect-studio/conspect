@@ -1054,11 +1054,27 @@ mod tests {
     #[test]
     fn the_measured_chromecast_gets_moq_and_never_an_undecodable_webrtc() {
         let all: Vec<String> = ["srt", "moq", "webrtc", "hls"].map(String::from).to_vec();
+        // The measured Chromecast (CrKey 1.56): its WebRTC lists NO receive
+        // codecs at all, which says nothing either way. The operator's ladder
+        // is MoQ, then WebRTC, then HLS: WebRTC is tried, and its own 3 s
+        // first-frame deadline decides.
         let req = parse(&serde_json::json!({
             "v": 1, "receiver": {"kind": "web"},
             "caps": {"wt": true, "wt_protocols": false, "mse": true, "rtc": true,
                      "rtc_h264": [], "rtc_opus": true, "rtc_video": [],
                      "mse_video": ["h264"], "rvfc": true, "frames": "rvfc"}
+        }))
+        .unwrap();
+        assert_eq!(
+            offer(&all, SERVED_RUNGS, req.probe.as_ref()),
+            ("moq", vec!["webrtc", "hls"])
+        );
+        // A receiver that lists receive codecs without H.264 cannot decode the
+        // WebRTC rung: it is left out.
+        let req = parse(&serde_json::json!({
+            "v": 1, "receiver": {"kind": "web"},
+            "caps": {"wt": true, "mse": true, "rtc": true, "rtc_video": ["hevc"],
+                     "rvfc": true, "frames": "rvfc"}
         }))
         .unwrap();
         assert_eq!(
