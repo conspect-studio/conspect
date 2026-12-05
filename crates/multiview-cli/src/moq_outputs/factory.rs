@@ -894,6 +894,7 @@ impl RegistryFeedFactory {
                 handle: handle.clone(),
                 gate,
                 held: None,
+                stats: WorkerStats::default(),
             },
         )
         .map_err(|_| MoqReject::Unavailable)?;
@@ -1283,6 +1284,60 @@ struct WorkerState {
     /// A window whose ticks are not labelled yet (at most one; it is the
     /// oldest, so nothing later is offered before it).
     held: Option<SubscriptionWindow>,
+    /// Delivery counters, logged at most every [`WORKER_STATS_EVERY`] for a
+    /// cast attachment (a viewer that stalls needs to know where windows
+    /// went: delivered, dropped as superseded, or held behind labels).
+    stats: WorkerStats,
+}
+
+/// How often a cast attachment's worker logs its delivery counters.
+const WORKER_STATS_EVERY: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct WorkerStats {
+    delivered: u64,
+    superseded: u64,
+    packet_ref: u64,
+    unencodable: u64,
+    held: u64,
+    last: Option<std::time::Instant>,
+}
+
+impl WorkerStats {
+    fn dropped(&mut self, cause: DroppedCause) {
+        match cause {
+            DroppedCause::SupersededLease => self.superseded += 1,
+            DroppedCause::PacketReference => self.packet_ref += 1,
+            DroppedCause::UnencodableWindow => self.unencodable += 1,
+        }
+    }
+
+    fn report(&mut self, gate: Option<&CastWindowGate>) {
+        let Some(gate) = gate else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if self
+            .last
+            .is_some_and(|at| now.duration_since(at) < WORKER_STATS_EVERY)
+        {
+            return;
+        }
+        self.last = Some(now);
+        let (passed, refused) = gate.attachment.counters();
+        tracing::info!(
+            stream = %gate.attachment.stream_id,
+            rung = %gate.attachment.rung,
+            delivered = self.delivered,
+            superseded = self.superseded,
+            packet_ref = self.packet_ref,
+            unencodable = self.unencodable,
+            held = self.held,
+            gate_passed = passed,
+            gate_refused = refused,
+            "cast moq delivery"
+        );
+    }
 }
 
 /// Maps a window's packets to `(component, tick)` and asks the cast
@@ -1590,8 +1645,16 @@ impl WorkerState {
                     &window,
                     self.gate.as_mut(),
                 ) {
-                    Outcome::Delivered | Outcome::Dropped(_) => {}
+                    Outcome::Delivered => {
+                        self.stats.delivered += 1;
+                        self.stats.report(self.gate.as_ref());
+                    }
+                    Outcome::Dropped(cause) => {
+                        self.stats.dropped(cause);
+                        self.stats.report(self.gate.as_ref());
+                    }
                     Outcome::Held => {
+                        self.stats.held += 1;
                         self.held = Some(window);
                         thread::park_timeout(WORKER_PARK);
                     }
