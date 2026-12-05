@@ -222,6 +222,22 @@ function ctx(extra = {}) {
   check('duplicates after the handover are not soft resets', softs === 0, `softs=${softs}`);
 }
 
+// ---- HEVC init segment: the writer's AVC layout with hvc1/hvcC four-character codes, record verbatim
+{
+  const sb = ctx(); load('moq.js', sb);
+  const fourcc = (s) => Array.from(s).map((c) => c.charCodeAt(0));
+  const box = (type, body) => { const size = 8 + body.length; return [0, 0, size >> 8, size & 255, ...fourcc(type), ...body]; };
+  const record = [1, 1, 0x60, 0, 0, 0];
+  const init = new Uint8Array(box('stsd', box('avc1', [0, 0, 0, 0, ...box('avcC', record)])));
+  const hevc = sb.ConspectMoq.sampleEntry(init, 'hvc1.1.6.L123.90');
+  const text = String.fromCharCode.apply(null, hevc);
+  check('an hvc1 lease gets hvc1/hvcC boxes and the record unchanged', text.includes('hvc1') && text.includes('hvcC') && !text.includes('avc1') && !text.includes('avcC') && hevc.slice(-record.length).every((b, i) => b === record[i]), text);
+  check('an avc1 lease is untouched', sb.ConspectMoq.sampleEntry(init, 'avc1.640028') === init);
+  let threw = false;
+  try { sb.ConspectMoq.sampleEntry(new Uint8Array(box('stsd', [1, 2, 3])), 'hvc1.1.6.L123.90'); } catch (e) { threw = true; }
+  check('an unexpected writer layout fails loudly instead of mislabelling', threw);
+}
+
 // ---- a renewal before the old session appended any video: the successor's keyframe starts playback at once
 {
   const sb = ctx(); load('moq.js', sb);

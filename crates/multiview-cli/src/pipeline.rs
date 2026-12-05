@@ -630,6 +630,69 @@ fn resolve_encoder(codec_token: &str) -> Result<ResolvedEncoder, PipelineError> 
 }
 
 #[cfg(test)]
+mod codec_alternative_tests {
+    #![allow(clippy::indexing_slicing)]
+    use super::{codec_alternatives, CodecAlternative, EncodeConfig};
+    use crate::routing_aux::AuxFormat;
+
+    fn config(codec: &str, width: u32, height: u32, kbps: usize) -> EncodeConfig {
+        let mut config = EncodeConfig::mpeg2(width, height);
+        config.codec_name = codec.to_owned();
+        config.bit_rate = kbps * 1000;
+        config
+    }
+
+    /// Cast gets the run's HEVC encode of the SAME picture as a registry-only
+    /// alternative; nothing is opened, a different picture or cadence is
+    /// never offered, and a non-cast output gets none.
+    #[test]
+    fn cast_reuses_an_hevc_rendition_of_the_same_picture() {
+        let h264 = config("libx264", 1920, 1080, 4000);
+        let hevc_low = config("libx265", 1920, 1080, 3000);
+        let hevc_high = config("hevc_nvenc", 1920, 1080, 6000);
+        let hevc_small = config("libx265", 1280, 720, 9000);
+        let mut hevc_other_rate = config("libx265", 1920, 1080, 9000);
+        hevc_other_rate.cadence = multiview_core::time::Rational::new(25, 1);
+        let candidates: Vec<(usize, &EncodeConfig, Option<AuxFormat>)> = vec![
+            (0, &h264, None),
+            (1, &hevc_low, None),
+            (2, &hevc_high, None),
+            (3, &hevc_small, None),
+            (4, &hevc_other_rate, None),
+        ];
+        let ids = vec![
+            None,
+            Some("restream".to_owned()),
+            Some("cast-1".to_owned()),
+            Some("srt".to_owned()),
+        ];
+        let keys = [0, 0, 0, 2];
+        let tracks = vec![vec![0], vec![0], vec![0, 1, 2], vec![0, 1]];
+        let cast: std::collections::HashSet<&str> = ["cast-1"].into_iter().collect();
+        let alternatives = codec_alternatives(&ids, &keys, &tracks, &cast, &candidates);
+        assert_eq!(
+            alternatives,
+            vec![CodecAlternative {
+                id: "cast-1@hevc".into(),
+                parent: 2,
+                video_key: 2,
+                audio_tracks: vec![0, 1, 2],
+            }]
+        );
+        // No HEVC encode of that picture in the run: nothing is offered.
+        let only_h264: Vec<_> = candidates
+            .iter()
+            .filter(|(key, _, _)| *key == 0 || *key == 3)
+            .copied()
+            .collect();
+        assert_eq!(
+            codec_alternatives(&ids, &keys, &tracks, &cast, &only_h264),
+            Vec::new()
+        );
+    }
+}
+
+#[cfg(test)]
 mod codec_table_tests {
     use super::logical_codec;
     use multiview_config::CodecFamily;
@@ -664,6 +727,74 @@ mod codec_table_tests {
             );
         }
     }
+}
+
+/// A registry-only binding: an existing video key offered to one output's
+/// subscribers in another codec, with that output's audio (design note
+/// `cast-hevc-rendition-design.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodecAlternative {
+    /// Published binding id, `<output>@<codec>`.
+    pub(crate) id: String,
+    /// The output this alternative belongs to (final runner index).
+    pub(crate) parent: usize,
+    /// The video key it reads.
+    pub(crate) video_key: usize,
+    /// The parent's audio streams.
+    pub(crate) audio_tracks: Vec<usize>,
+}
+
+/// For every cast output, the HEVC key encoding the SAME picture (same
+/// geometry and fit) at the highest bit rate, if the run has one. Pure:
+/// decided once per run from the opened rendition configuration.
+fn codec_alternatives(
+    binding_ids: &[Option<String>],
+    output_keys: &[usize],
+    audio_tracks: &[Vec<usize>],
+    cast_ids: &std::collections::HashSet<&str>,
+    candidates: &[(usize, &EncodeConfig, Option<crate::routing_aux::AuxFormat>)],
+) -> Vec<CodecAlternative> {
+    let mut alternatives = Vec::new();
+    for (parent, id) in binding_ids.iter().enumerate() {
+        let Some(id) = id.as_deref().filter(|id| cast_ids.contains(id)) else {
+            continue;
+        };
+        let Some(&key) = output_keys.get(parent) else {
+            continue;
+        };
+        let Some((_, own, own_format)) = candidates.iter().find(|(k, _, _)| *k == key) else {
+            continue;
+        };
+        if matches!(
+            logical_codec(&own.codec_name),
+            Ok(multiview_ffmpeg::VideoCodec::H265)
+        ) {
+            continue;
+        }
+        let best = candidates
+            .iter()
+            .filter(|(k, config, format)| {
+                *k != key
+                    && matches!(
+                        logical_codec(&config.codec_name),
+                        Ok(multiview_ffmpeg::VideoCodec::H265)
+                    )
+                    && config.width == own.width
+                    && config.height == own.height
+                    && config.cadence == own.cadence
+                    && format == own_format
+            })
+            .max_by_key(|(_, config, _)| config.bit_rate);
+        if let Some((video_key, _, _)) = best {
+            alternatives.push(CodecAlternative {
+                id: format!("{id}@hevc"),
+                parent,
+                video_key: *video_key,
+                audio_tracks: audio_tracks.get(parent).cloned().unwrap_or_default(),
+            });
+        }
+    }
+    alternatives
 }
 
 fn codec_for_encoder(name: &str) -> multiview_ffmpeg::VideoCodec {
@@ -5628,6 +5759,35 @@ impl Pipeline {
             .collect()
     }
 
+    /// Registry-only codec alternatives of this run's cast outputs (design
+    /// note `cast-hevc-rendition-design.md`, slice 2): for each cast output,
+    /// an already-encoded HEVC rendition of the same picture is offered to
+    /// cast subscribers with the cast output's own audio. No encoder is
+    /// opened. Indices are the FINAL runner indices of `binding_ids`.
+    fn cast_codec_alternatives(
+        &self,
+        binding_ids: &[Option<String>],
+        audio_tracks: &[Vec<usize>],
+    ) -> Vec<CodecAlternative> {
+        let cast = self.cast_outputs.load();
+        let cast_ids: std::collections::HashSet<&str> =
+            cast.iter().map(|entry| entry.id.as_str()).collect();
+        let candidates: Vec<(usize, &EncodeConfig, Option<crate::routing_aux::AuxFormat>)> = self
+            .rendition_configs
+            .iter()
+            .zip(&self.rendition_formats)
+            .enumerate()
+            .map(|(key, (config, format))| (key, config, *format))
+            .collect();
+        codec_alternatives(
+            binding_ids,
+            &self.output_video_keys,
+            audio_tracks,
+            &cast_ids,
+            &candidates,
+        )
+    }
+
     /// The discrete tracks output `index` carries, with their route inputs
     /// (ADR-0114 decision 5.4 components).
     fn cast_tracks(&self, index: usize) -> Vec<(String, String)> {
@@ -6418,10 +6578,12 @@ impl Pipeline {
             bake_ctx.aux_signals = Some(aux_signals);
         }
         demand.start();
+        let codec_alternatives = self.cast_codec_alternatives(&binding_ids, &enforced_audio_tracks);
         let (egress, hot_tx) = StreamEgress::spawn(
             bake_ctx,
             runners,
             binding_ids,
+            codec_alternatives,
             Arc::clone(&self.window_dependencies),
             Arc::clone(&self.window_subscriptions),
             self.optional_preview.clone(),
@@ -7840,6 +8002,7 @@ impl StreamEgress {
         ctx: BakeContext,
         runners: Vec<(SinkRunner, SinkSendPolicy)>,
         binding_ids: Vec<Option<String>>,
+        codec_alternatives: Vec<CodecAlternative>,
         dependency_axes: Arc<Vec<crate::output_window_registry::Dependency>>,
         window_subscriptions: crate::output_window_registry::WindowSubscriptionSlot,
         optional_preview: Option<crate::preview_vertical::PreviewStartup>,
@@ -7929,6 +8092,24 @@ impl StreamEgress {
             .collect();
         let (delivery, receivers) =
             BindingDelivery::new(policies, DeliveryLimits::default(), binding_gates);
+        // Registry-only codec alternatives (cast's shared HEVC rendition)
+        // follow every physical binding: same assembly, no sink.
+        let physical = binding_ids.len();
+        let mut binding_ids = binding_ids;
+        let mut output_video_keys = output_video_keys;
+        let mut output_audio_tracks = output_audio_tracks;
+        let mut output_audio_meta = output_audio_meta;
+        for alternative in &codec_alternatives {
+            binding_ids.push(Some(alternative.id.clone()));
+            output_video_keys.push(alternative.video_key);
+            output_audio_tracks.push(alternative.audio_tracks.clone());
+            output_audio_meta.push(
+                output_audio_meta
+                    .get(alternative.parent)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
         // Wrap the physical delivery exactly once: every complete window the
         // dispatcher admits is mirrored into the effective-output registry
         // BEFORE (and independently of) the physical binding's own admission, so
@@ -7950,7 +8131,24 @@ impl StreamEgress {
             dependencies: dependency_axes.as_ref(),
             generation: window_generation,
         };
-        let opened_bindings = opened.bindings();
+        let mut opened_bindings = opened.bindings();
+        // An alternative is authorized as its parent output: the parent's id
+        // is one of its dependencies.
+        for binding in &mut opened_bindings {
+            if let Some(alternative) = codec_alternatives
+                .iter()
+                .find(|alternative| alternative.id == binding.output_id)
+            {
+                if let Some(Some(parent)) = binding_ids.get(alternative.parent) {
+                    binding
+                        .dependencies
+                        .push(crate::output_window_registry::Dependency {
+                            kind: crate::output_window_registry::DependencyKind::Output,
+                            id: parent.clone(),
+                        });
+                }
+            }
+        }
         let optional_preview = optional_preview.map(|mut request| {
             request.opened_parent = opened_bindings
                 .iter()
@@ -7963,34 +8161,39 @@ impl StreamEgress {
             opened_bindings,
             window_generation,
         );
+        let delivery = delivery.with_physical_bindings(physical);
         // Check reservations against ALL opened production encoders, including
         // outputs that cannot enter the subscriber catalog (for example FFV1).
         let optional_preview = optional_preview.filter(|request| {
-            request.production.len() == binding_ids.iter().flatten().count()
-                && binding_ids.iter().enumerate().all(|(index, id)| {
-                    let Some(id) = id else {
-                        return true;
-                    };
-                    let Some((params, _)) = output_video_keys
-                        .get(index)
-                        .and_then(|key| video_params.get(*key))
-                    else {
-                        return false;
-                    };
-                    request.production.iter().any(|reservation| {
-                        reservation.output_id == *id
-                            && params.video_dimensions()
-                                == Some((reservation.key.width, reservation.key.height))
-                            && reservation.key.cadence == cadence
-                            && reservation
-                                .key
-                                .codec
-                                .eq_ignore_ascii_case(&format!("{:?}", params.codec_id()))
-                            && params
-                                .opened_bit_rate()
-                                .is_some_and(|rate| rate > 0 && rate == reservation.key.bitrate_bps)
+            request.production.len() == binding_ids.iter().take(physical).flatten().count()
+                && binding_ids
+                    .iter()
+                    .take(physical)
+                    .enumerate()
+                    .all(|(index, id)| {
+                        let Some(id) = id else {
+                            return true;
+                        };
+                        let Some((params, _)) = output_video_keys
+                            .get(index)
+                            .and_then(|key| video_params.get(*key))
+                        else {
+                            return false;
+                        };
+                        request.production.iter().any(|reservation| {
+                            reservation.output_id == *id
+                                && params.video_dimensions()
+                                    == Some((reservation.key.width, reservation.key.height))
+                                && reservation.key.cadence == cadence
+                                && reservation
+                                    .key
+                                    .codec
+                                    .eq_ignore_ascii_case(&format!("{:?}", params.codec_id()))
+                                && params.opened_bit_rate().is_some_and(|rate| {
+                                    rate > 0 && rate == reservation.key.bitrate_bps
+                                })
+                        })
                     })
-                })
         });
         let factory = Arc::new(factory);
         window_subscriptions.store(Some(factory.clone()));

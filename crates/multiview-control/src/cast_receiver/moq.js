@@ -53,6 +53,25 @@
     return out;
   }
 
+  /**
+   * An HEVC init segment from the writer's AVC one: the VisualSampleEntry layout of `hvc1` is the `avc1` one, and the
+   * configuration box carries the engine's record verbatim, so only the two four-character codes change (`avc1` ->
+   * `hvc1`, `avcC` -> `hvcC`). Any other codec is returned unchanged.
+   */
+  function sampleEntry(init, codec) {
+    if (!/^hvc1\./.test(codec || '')) { return init; }
+    var out = new Uint8Array(init);
+    var swapped = 0;
+    for (var i = 4; i + 4 <= out.length; i++) {
+      if (out[i] === 0x61 && out[i + 1] === 0x76 && out[i + 2] === 0x63) {          // 'avc'
+        if (out[i + 3] === 0x31) { out[i] = 0x68; out[i + 1] = 0x76; out[i + 2] = 0x63; out[i + 3] = 0x31; swapped++; }      // avc1 -> hvc1
+        else if (out[i + 3] === 0x43) { out[i] = 0x68; out[i + 1] = 0x76; out[i + 2] = 0x63; out[i + 3] = 0x43; swapped++; } // avcC -> hvcC
+      }
+    }
+    if (swapped !== 2) { throw new Error('hevc init segment: unexpected layout'); }
+    return out;
+  }
+
   function concat(list, total) {
     var out = new Uint8Array(total);
     var o = 0;
@@ -283,8 +302,8 @@
     this.sessions = []; this.active = null; this.successor = null; this.seq = 0; this.sid = 0;
     this.needKey = true; this.audioFloor = null; this.aTs = null;
     var vd = b64hex(lease.video && lease.video.description);
-    this.vInit = V.createVideoInitSegment({ codec: lease.video.codec, codedWidth: lease.video.coded_width,
-      codedHeight: lease.video.coded_height, description: vd });
+    this.vInit = sampleEntry(V.createVideoInitSegment({ codec: lease.video.codec, codedWidth: lease.video.coded_width,
+      codedHeight: lease.video.coded_height, description: vd }), lease.video.codec);
     this.vMime = 'video/mp4; codecs="' + lease.video.codec + '"';
     this.aInits = [];
     for (var i = 0; i < (lease.audio || []).length; i++) {
@@ -623,6 +642,7 @@
 
   root.ConspectMoq = {
     open: function (lease, opts) { var p = new Player(lease, opts); p.start(); return p; },
-    Player: Player
+    Player: Player,
+    sampleEntry: sampleEntry
   };
 }(this));

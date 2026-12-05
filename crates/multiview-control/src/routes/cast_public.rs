@@ -507,7 +507,7 @@ fn attach_best(
             notes.push("srt: not issued (no capacity, clearance or host)".to_owned());
         }
         if candidate == "moq" {
-            if let Some(attach) = attach_moq(state, token, admitted) {
+            if let Some(attach) = attach_moq(state, token, admitted, probe) {
                 log_verdict(&admitted.stream_id, "moq", &rest, &notes);
                 return Offered {
                     rung: "moq",
@@ -659,17 +659,27 @@ fn attach_moq(
     state: &AppState,
     token: &str,
     admitted: &crate::cast_streams::Admitted,
+    probe: Option<&crate::cast_streams::ladder::ReceiverProbe>,
 ) -> Option<serde_json::Value> {
     let owner = crate::cast_streams::reauth::owner_of(state, &admitted.stream_id)?;
     let (labels, clearance) =
         crate::cast_streams::reauth::clearance_now(state, &admitted.config_id)?;
-    let attachment = std::sync::Arc::new(crate::cast_streams::identity::CastAttachment::new(
-        &admitted.stream_id,
-        &admitted.config_id,
-        "moq",
-        labels,
-        clearance,
-    ));
+    // MoQ renders through MSE: the families the receiver's MSE decodes, in
+    // its own order. The engine attaches the first one it serves.
+    let families = probe
+        .and_then(|probe| probe.caps.mse_video.as_ref())
+        .map(|families| crate::cast_streams::ladder::known_families(families))
+        .unwrap_or_default();
+    let attachment = std::sync::Arc::new(
+        crate::cast_streams::identity::CastAttachment::new(
+            &admitted.stream_id,
+            &admitted.config_id,
+            "moq",
+            labels,
+            clearance,
+        )
+        .with_video_families(families),
+    );
     let scope = crate::preview::WhepScope::Output(admitted.config_id.clone());
     let lease = state.moq.open_cast(&owner, &scope, &attachment).ok()?;
     if !state.cast_streams.attach(&attachment, admitted.generation) {

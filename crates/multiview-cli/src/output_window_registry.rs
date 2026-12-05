@@ -1219,6 +1219,10 @@ pub(crate) struct OutputWindowTap<D: WindowDelivery> {
     registry: OutputWindowRegistry,
     config_generation: u64,
     pending_metadata: Vec<(EffectiveBinding, usize)>,
+    /// Binding indices at or above this have no physical sink: codec
+    /// alternatives assembled only for registry subscribers (cast's shared
+    /// HEVC rendition). `usize::MAX`: every binding is physical.
+    physical: usize,
 }
 impl<D: WindowDelivery> OutputWindowTap<D> {
     /// Wrap the physical delivery exactly once. Every binding that is not
@@ -1247,9 +1251,20 @@ impl<D: WindowDelivery> OutputWindowTap<D> {
                 registry,
                 config_generation,
                 pending_metadata: pending.into_iter().map(|b| (b, 0)).collect(),
+                physical: usize::MAX,
             },
             factory,
         )
+    }
+    /// Bindings from `physical` up are registry-only: their windows, losses
+    /// and discontinuities reach subscribers, never a physical delivery.
+    #[must_use]
+    pub(crate) fn with_physical_bindings(mut self, physical: usize) -> Self {
+        self.physical = physical;
+        self
+    }
+    fn is_virtual(&self, output_index: usize) -> bool {
+        output_index >= self.physical
     }
     pub(crate) fn registry(&self) -> &OutputWindowRegistry {
         &self.registry
@@ -1320,16 +1335,23 @@ impl<D: WindowDelivery> WindowDelivery for OutputWindowTap<D> {
             media_span,
             now,
         );
+        if self.is_virtual(output_index) {
+            return Ok(());
+        }
         self.delivery
             .offer_window(output_index, generation, packets, media_span, now)
     }
     fn report_loss(&mut self, output_index: usize, reason: OfferError) {
         self.registry.report_loss(output_index, reason);
-        self.delivery.report_loss(output_index, reason);
+        if !self.is_virtual(output_index) {
+            self.delivery.report_loss(output_index, reason);
+        }
     }
     fn mark_discontinuity(&mut self, output_index: usize, reason: OfferError) {
         self.registry.mark_discontinuity(output_index, reason);
-        self.delivery.mark_discontinuity(output_index, reason);
+        if !self.is_virtual(output_index) {
+            self.delivery.mark_discontinuity(output_index, reason);
+        }
     }
     fn mark_config_change(
         &mut self,
@@ -1338,15 +1360,23 @@ impl<D: WindowDelivery> WindowDelivery for OutputWindowTap<D> {
     ) {
         self.registry
             .mark_discontinuity(output_index, OfferError::DecoderConfigChanged);
-        self.delivery.mark_config_change(output_index, params);
+        if !self.is_virtual(output_index) {
+            self.delivery.mark_config_change(output_index, params);
+        }
     }
     fn take_discontinuity(
         &mut self,
         output_index: usize,
     ) -> Option<multiview_output::batch::Discontinuity> {
+        if self.is_virtual(output_index) {
+            return None;
+        }
         self.delivery.take_discontinuity(output_index)
     }
     fn generation(&self, output_index: usize) -> u64 {
+        if self.is_virtual(output_index) {
+            return 0;
+        }
         self.delivery.generation(output_index)
     }
     fn statuses(&self) -> Vec<crate::binding_delivery::BindingStatus> {
@@ -2182,6 +2212,54 @@ pub(crate) mod tests {
                 codec: CodecKind::Hevc,
                 framing: NalFraming::AnnexB,
             })
+        );
+    }
+
+    /// A registry-only binding (a codec alternative) reaches its subscribers
+    /// and never the physical delivery: no sink, no physical admission, no
+    /// physical loss accounting.
+    #[test]
+    fn registry_only_bindings_never_reach_the_physical_delivery() {
+        let (tap, live) = OutputWindowTap::new(
+            Spy {
+                offers: Vec::new(),
+                finished: false,
+                pumps: 0,
+            },
+            vec![binding("cast", 0), binding("cast@hevc", 1)],
+            GENERATION,
+        );
+        let mut tap = tap.with_physical_bindings(1);
+        let subscribed = live
+            .subscribe(&WhepScope::Output("cast@hevc".into()), GENERATION)
+            .unwrap();
+        let window = encoded(0, true);
+        tap.offer_window(
+            1,
+            1,
+            vec![window.clone_shared_ref().unwrap()],
+            Duration::from_millis(40),
+            Instant::now(),
+        )
+        .unwrap();
+        tap.report_loss(1, OfferError::ProducerLoss);
+        assert!(tap.delivery.offers.is_empty(), "never physical");
+        assert_eq!(tap.generation(1), 0);
+        assert!(tap.take_discontinuity(1).is_none());
+        let received = subscribed.try_recv_window().unwrap().unwrap();
+        assert_eq!(pointer(&received.permit.packets()[0]), pointer(&window));
+        tap.offer_window(
+            0,
+            1,
+            vec![window.clone_shared_ref().unwrap()],
+            Duration::from_millis(40),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            tap.delivery.offers.len(),
+            1,
+            "the physical binding still is"
         );
     }
 

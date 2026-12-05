@@ -582,6 +582,21 @@ fn rung_name(s: &str, what: &'static str) -> Checked<String> {
 /// Video codec families the engine can encode for a cast, best first.
 pub const VIDEO_CODEC_FAMILIES: &[&str] = &["hevc", "h264"];
 
+/// A parsed family list as the engine's static names, in the receiver's
+/// order (the parser already refused unknown names and duplicates).
+#[must_use]
+pub fn known_families(families: &[String]) -> Vec<&'static str> {
+    families
+        .iter()
+        .filter_map(|family| {
+            VIDEO_CODEC_FAMILIES
+                .iter()
+                .copied()
+                .find(|known| *known == family.as_str())
+        })
+        .collect()
+}
+
 /// A receiver's codec family list: known names only, each once, at most the
 /// number of known families (anything else is refused, never guessed).
 fn codec_families(obj: &Map<String, Value>, key: &'static str) -> Checked<Option<Vec<String>>> {

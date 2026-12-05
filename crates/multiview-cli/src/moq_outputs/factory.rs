@@ -796,6 +796,45 @@ impl AuthorizedFeedFactory for RegistryFeedFactory {
 }
 
 impl RegistryFeedFactory {
+    /// The binding a cast receiver attaches to: the first family in the
+    /// receiver's order (`hevc`, `h264`) that this output serves now. An
+    /// alternative must be prepared, in the same generation and bus, and
+    /// carry exactly the output's audio (so the cast gate's components and
+    /// labels are unchanged). Anything else keeps the output's own rendition.
+    fn cast_rendition(
+        &self,
+        scope: WhepScope,
+        own: EffectiveBinding,
+        families: &[&str],
+    ) -> (WhepScope, EffectiveBinding) {
+        for family in families {
+            let codec_id = match *family {
+                "hevc" => "HEVC",
+                "h264" => "H264",
+                _ => continue,
+            };
+            if own.video.codec_id.eq_ignore_ascii_case(codec_id) {
+                break;
+            }
+            let id = format!("{}@{family}", own.output_id);
+            let alternative = WhepScope::Output(id.clone());
+            let Ok(candidate) = self.subscriptions.resolve(&alternative) else {
+                continue;
+            };
+            if candidate.video.codec_id.eq_ignore_ascii_case(codec_id)
+                && candidate.program_id == own.program_id
+                && candidate.bus_id == own.bus_id
+                && candidate.config_generation == own.config_generation
+                && candidate.audio == own.audio
+                && candidate.video.cadence == own.video.cadence
+                && self.prepared.contains_key(&id)
+            {
+                return (alternative, candidate);
+            }
+        }
+        (scope, own)
+    }
+
     #[allow(clippy::too_many_lines)] // One attach boundary, kept atomic.
     fn attach_gated(
         &self,
@@ -811,6 +850,15 @@ impl RegistryFeedFactory {
         //    slot, acquires no source demand and opens no codec.
         let output_scope = self.output_scope(scope)?;
         let binding = self.subscriptions.resolve(&output_scope).map_err(refusal)?;
+        // A cast takes the best video family the receiver decodes that this
+        // run serves for the output: its own rendition, or a registry-only
+        // codec alternative of the same bus (design note
+        // `cast-hevc-rendition-design.md`). The choice is the engine's,
+        // never a client-named binding.
+        let (output_scope, binding) = match gate.as_ref() {
+            Some(gate) => self.cast_rendition(output_scope, binding, gate.video_families()),
+            None => (output_scope, binding),
+        };
         let prepared = self
             .prepared
             .get(&binding.output_id)
@@ -3312,6 +3360,69 @@ mod tests {
                     ticks.extend(w.video.packets.iter().map(|p| p.pts_us / 40_000));
                 }
                 ticks
+            }
+        }
+
+        /// A receiver that decodes HEVC attaches to the output's shared HEVC
+        /// alternative (no encoder of its own); one that reports only H.264,
+        /// or nothing, keeps the output's own rendition. The gate judges the
+        /// alternative's windows exactly as the output's.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_hevc_receiver_attaches_to_the_shared_hevc_alternative() {
+            let own = binding("out-cast", 0, GENERATION, 1280, 720);
+            let mut hevc = binding("out-cast@hevc", 1, GENERATION, 1280, 720);
+            let record = multiview_ffmpeg::codec_metadata::HevcDecoderConfig::from_initial_rap(
+                include_bytes!(
+                    "../../../multiview-ffmpeg/test-fixtures/codec-metadata/libx265-64x64-idr.h265"
+                ),
+            )
+            .unwrap();
+            hevc.video.codec = record.codec;
+            hevc.video.config = Some(record.description);
+            hevc.video.codec_id = "HEVC".into();
+            hevc.video.recovery = Some(RecoveryGate::StrictRap {
+                codec: CodecKind::Hevc,
+                framing: NalFraming::AnnexB,
+            });
+            let registry = FeedRegistry::new(&[own, hevc]).unwrap();
+            let labels = Arc::new(OutputLabels::new());
+            labels.record(&Component::Video, 0, video_id("program"));
+            labels.record(&Component::Audio, 0, audio_id("program"));
+            labels.set_labelled_through(100);
+            let clearance = || {
+                Clearance::of(&[
+                    (Component::Video, video_id("program")),
+                    (Component::Audio, audio_id("program")),
+                ])
+            };
+            for (families, codec) in [
+                (vec!["hevc", "h264"], "hvc1.1.6.L30.90"),
+                (vec!["h264"], "avc1.42c01e"),
+                (vec![], "avc1.42c01e"),
+            ] {
+                let attachment = Arc::new(
+                    CastAttachment::new(
+                        "stream",
+                        "out-cast",
+                        "moq",
+                        Arc::clone(&labels),
+                        clearance(),
+                    )
+                    .with_video_families(families.clone()),
+                );
+                let (sink, _windows) = Fence::channel(4);
+                let feed = registry
+                    .factory
+                    .attach_cast(
+                        &global(),
+                        &WhepScope::Output("out-cast".into()),
+                        Arc::clone(&sink),
+                        attachment,
+                    )
+                    .unwrap();
+                assert_eq!(feed.video.codec, codec, "{families:?}");
+                drop(feed);
+                sink.revoke();
             }
         }
 
