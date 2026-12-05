@@ -309,8 +309,17 @@ fn io_error(what: &str, path: &Path, error: &std::io::Error) -> Error {
     Error::Output(format!("cast packager: {what} {}: {error}", path.display()))
 }
 
-/// Write `bytes` as `<path>.tmp`, then rename it into place (no fsync: a
-/// media segment is immutable and only referenced after this returns).
+/// Write `bytes` as `<path>.tmp`, then rename it into place. No fsync, for
+/// segments and playlists alike: a reader only ever sees a complete file
+/// (the rename is atomic, same directory). Durability is not needed: after a
+/// crash or power loss the un-synced residue stays on disk only until the
+/// next run, whose `prepare_cast_dir` purges the owned directory before any
+/// stream can become active or be served (and every stream start and stop
+/// purges it again). An fsync per
+/// playlist (one video, one per audio rendition, the master, every
+/// segment) blocked the sink thread for tens of milliseconds each under
+/// disk contention, so its packet handoff backed up and whole windows were
+/// dropped (#691).
 fn write_renamed(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut name = path.as_os_str().to_owned();
     name.push(".tmp");
@@ -1526,7 +1535,7 @@ impl CastPackager {
             .playlist
             .set_target_duration(self.target_duration);
         self.write_track_playlists()?;
-        super::live::atomic_write(
+        write_renamed(
             &self.dir.join(VIDEO_PLAYLIST),
             self.video.playlist.render().as_bytes(),
         )?;
@@ -1551,7 +1560,7 @@ impl CastPackager {
     fn write_track_playlists(&mut self) -> Result<()> {
         for audio in &mut self.audio {
             audio.playlist.set_target_duration(self.target_duration);
-            super::live::atomic_write(
+            write_renamed(
                 &self.dir.join(audio_playlist_name(audio.index)),
                 audio.playlist.render().as_bytes(),
             )?;
@@ -1561,7 +1570,7 @@ impl CastPackager {
         }
         for (index, subtitle) in self.subtitles.iter_mut().enumerate() {
             subtitle.playlist.set_target_duration(self.target_duration);
-            super::live::atomic_write(
+            write_renamed(
                 &self.dir.join(format!("subs{index}.m3u8")),
                 subtitle.playlist.render().as_bytes(),
             )?;
@@ -1784,7 +1793,7 @@ impl CastPackager {
                 language: subtitle.language.clone(),
             });
         }
-        super::live::atomic_write(&self.dir.join(MASTER_PLAYLIST), master.render().as_bytes())?;
+        write_renamed(&self.dir.join(MASTER_PLAYLIST), master.render().as_bytes())?;
         self.master_state = Some((codecs, peak));
         self.progress.master = true;
         Ok(())
