@@ -2453,7 +2453,13 @@ mod tests {
         lock(&fake.failing).insert("bad".to_owned());
         let manager = manager(&fake, 10);
         let lease = manager.acquire("bad", Rails::VIDEO, tag("a"), None);
-        wait("retries", || fake.attempts.load(Ordering::SeqCst) >= 3);
+        // Wait on the state the test asserts, not on the attempt counter: the
+        // counter is bumped on entry to `transition`, before the failure is
+        // recorded, so reading the phase after `attempts >= 3` alone can race.
+        wait("retries and reads failed", || {
+            fake.attempts.load(Ordering::SeqCst) >= 3
+                && manager.status("bad").phase == DemandPhase::Failed
+        });
         let status = manager.status("bad");
         assert_eq!(status.phase, DemandPhase::Failed);
         assert_eq!(status.detail.as_deref(), Some("connection refused"));
@@ -2489,7 +2495,23 @@ mod tests {
             hold: Some(Duration::from_millis(2)),
             ..Fake::default()
         });
-        let manager = manager(&fake, 5);
+        // This test asserts the start bound, not timeout behaviour. Under CPU
+        // starvation a 100 ms start deadline can fire: a timed-out start frees
+        // its slot while its thread still runs (by design), so the observed
+        // peak could legitimately exceed the bound and fail spuriously. Use
+        // deadlines long enough that no start times out here; the bound of 4
+        // is unchanged and still asserted exactly.
+        let driver: Arc<dyn RailDriver<u8>> = Arc::<Fake>::clone(&fake);
+        let manager = DemandManager::new(
+            SourceRegistry::new(),
+            driver,
+            DemandConfig {
+                start_timeout: Duration::from_secs(30),
+                stall_after: Duration::from_secs(30),
+                ..config(5)
+            },
+        );
+        manager.start();
         let leases: Vec<_> = (0..500)
             .map(|i| manager.acquire(&format!("s{i}"), Rails::VIDEO, tag("x"), None))
             .collect();
