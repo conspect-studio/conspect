@@ -747,9 +747,6 @@ mod tests {
             .expect("window");
             frame_avcc(&mut window, gate, quota).map(|()| window)
         };
-        let shared_before = AVC_COPY_BUDGET
-            .used
-            .load(std::sync::atomic::Ordering::Acquire);
         let busy: Vec<OutputCopies> = (0..4).map(|_| OutputCopies::new()).collect();
         let viewers: Vec<CopyQuota> = busy
             .iter()
@@ -781,12 +778,7 @@ mod tests {
         drop((kept, published));
         assert!(busy.iter().all(|o| o.retained_bytes() == 0));
         assert_eq!(desk.retained(), (0, 0));
-        assert_eq!(
-            AVC_COPY_BUDGET
-                .used
-                .load(std::sync::atomic::Ordering::Acquire),
-            shared_before
-        );
+        assert_eq!(SHARED.used.load(std::sync::atomic::Ordering::Acquire), 0);
     }
     /// HEVC Annex-B (two-byte NAL headers) is reframed to the four-byte
     /// lengths an `hvcC` description requires; AVC rules never accept it.
