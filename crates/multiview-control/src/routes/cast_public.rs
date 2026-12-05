@@ -759,11 +759,13 @@ async fn take_whep(
     };
     let enabled = state.cast_streams.ladder().iter().any(|r| r == "webrtc");
     if !enabled || !state.cast_webrtc.available(&admitted.config_id) {
+        tracing::info!(stream = %admitted.stream_id, enabled, "cast whep refused: webrtc rung not served");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let Some((labels, clearance)) =
         crate::cast_streams::reauth::clearance_now(state, &admitted.config_id)
     else {
+        tracing::info!(stream = %admitted.stream_id, "cast whep refused: no clearance for the output now");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let attachment = std::sync::Arc::new(crate::cast_streams::identity::CastAttachment::new(
@@ -783,7 +785,8 @@ async fn take_whep(
             return StatusCode::BAD_REQUEST.into_response()
         }
         Err(crate::cast_webrtc::CastWhepReject::Unavailable) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response()
+            tracing::info!(stream = %admitted.stream_id, "cast whep refused: the engine could not negotiate");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
     if !state.cast_streams.attach(&attachment, admitted.generation) {
@@ -795,6 +798,12 @@ async fn take_whep(
     let same_labels = crate::cast_streams::reauth::clearance_now(state, &admitted.config_id)
         .is_some_and(|(_, now)| now == *attachment.clearance());
     if !(same_generation && same_labels) {
+        tracing::info!(
+            stream = %admitted.stream_id,
+            same_generation,
+            same_labels,
+            "cast whep refused: the output changed while negotiating"
+        );
         attachment.fence();
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
