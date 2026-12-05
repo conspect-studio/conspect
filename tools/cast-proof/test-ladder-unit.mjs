@@ -222,5 +222,23 @@ function ctx(extra = {}) {
   check('duplicates after the handover are not soft resets', softs === 0, `softs=${softs}`);
 }
 
+// ---- a renewal before the old session appended any video: the successor's keyframe starts playback at once
+{
+  const sb = ctx(); load('moq.js', sb);
+  const p = Object.create(sb.ConspectMoq.Player.prototype);
+  Object.assign(p, { closed: false, failed: false, lastVTs: null, aTs: null, sessions: [], successor: null });
+  const accepted = [];
+  p.accept = (kind, ts, data, key) => { if (kind === 'video') { if (p.lastVTs === null && !key) { return; } p.lastVTs = ts; } accepted.push([kind, ts]); };
+  const closed = [];
+  const session = (name) => ({ name, held: [], heldBytes: 0, firstKeyTs: null, close() { closed.push(name); } });
+  const a = session('old'); const b = session('new');
+  p.active = a; p.successor = b; p.sessions = [a, b];
+  const data = new Uint8Array(4);
+  p.onFrame(b, 'video', 1000, data, true);
+  p.onFrame(p.active, 'video', 34366, data, false);
+  check('a successor replaces an old session that never appended video', p.active === b && closed.includes('old'), `active=${p.active && p.active.name}`);
+  check('its keyframe and the frame after it are appended', JSON.stringify(accepted) === JSON.stringify([['video', 1000], ['video', 34366]]), JSON.stringify(accepted));
+}
+
 console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
 process.exit(failed);

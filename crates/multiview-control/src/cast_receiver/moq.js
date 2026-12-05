@@ -517,15 +517,16 @@
   Player.prototype.checkSwitch = function () {
     var s = this.successor;
     if (!s || s.cutover === undefined) { return; }
-    if (this.lastVTs === null || this.lastVTs < s.cutover - 100000) { return; }
+    // An old session that never appended video has nothing to finish: the successor takes over at its keyframe.
+    if (this.lastVTs !== null && this.lastVTs < s.cutover - 100000) { return; }
     var old = this.active;
     this.active = s; this.successor = null; s.activated = true;
     var held = s.held; s.held = []; s.heldBytes = 0;
     // The old session appended up to lastVTs; the successor continues from its first keyframe above it.
     var floor = this.lastVTs;
-    s.dupThrough = floor;
+    if (floor !== null) { s.dupThrough = floor; }
     for (var i = 0; i < held.length; i++) {
-      if (held[i].kind === 'video' && held[i].ts <= floor) { continue; }
+      if (held[i].kind === 'video' && floor !== null && held[i].ts <= floor) { continue; }
       if (held[i].kind === 'audio' && held[i].ts <= (this.aTs || 0)) { continue; }
       this.accept(held[i].kind, held[i].ts, held[i].data, held[i].key);
     }

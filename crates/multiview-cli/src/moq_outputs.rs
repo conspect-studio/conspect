@@ -121,6 +121,7 @@ impl Drop for AvcCopyCharge {
 struct Framed {
     data: Vec<u8>,
     _charge: AvcCopyCharge,
+    _peer: Option<multiview_moq::allocation::Reservation>,
 }
 impl AsRef<[u8]> for Framed {
     fn as_ref(&self) -> &[u8] {
@@ -130,13 +131,15 @@ impl AsRef<[u8]> for Framed {
 
 /// Convert an Annex-B H.264 access unit to the four-byte NAL lengths required
 /// by an avcC `WebCodecs` description. This copies framing, never encodes media.
-/// The resulting owner retains its source bytes and therefore the `BatchLease`.
+/// The copy owns its bytes: it retains neither its source nor the `BatchLease`.
+#[cfg(test)]
 pub(crate) fn avcc_access_unit(source: Bytes) -> Result<Bytes, ConversionError> {
-    avcc_access_unit_with_budget(source, &AVC_COPY_BUDGET)
+    avcc_access_unit_with_budget(source, &AVC_COPY_BUDGET, None)
 }
 fn avcc_access_unit_with_budget(
     source: Bytes,
     budget: &'static AvcCopyBudget,
+    peer: Option<&multiview_moq::allocation::AllocationBudget>,
 ) -> Result<Bytes, ConversionError> {
     fn start(bytes: &[u8], at: usize) -> Option<usize> {
         if bytes.get(at..at + 4) == Some(&[0, 0, 0, 1]) {
@@ -187,6 +190,10 @@ fn avcc_access_unit_with_budget(
     if size > 4 * 1024 * 1024 {
         return Err(ConversionError::Budget);
     }
+    let peer = peer
+        .map(|peer| peer.reserve(size))
+        .transpose()
+        .map_err(|_| ConversionError::Budget)?;
     let charge = budget.reserve(size)?;
     let mut data = Vec::new();
     data.try_reserve_exact(size)
@@ -203,14 +210,23 @@ fn avcc_access_unit_with_budget(
     Ok(Bytes::from_owner(Framed {
         data,
         _charge: charge,
+        _peer: peer,
     }))
 }
 
 /// Copy one payload verbatim into a transport-owned, budget-charged buffer.
-fn owned_copy(source: Bytes, budget: &'static AvcCopyBudget) -> Result<Bytes, ConversionError> {
+fn owned_copy(
+    source: Bytes,
+    budget: &'static AvcCopyBudget,
+    peer: Option<&multiview_moq::allocation::AllocationBudget>,
+) -> Result<Bytes, ConversionError> {
     if source.is_empty() || source.len() > 4 * 1024 * 1024 {
         return Err(ConversionError::Budget);
     }
+    let peer = peer
+        .map(|peer| peer.reserve(source.len()))
+        .transpose()
+        .map_err(|_| ConversionError::Budget)?;
     let charge = budget.reserve(source.len())?;
     let mut data = Vec::new();
     data.try_reserve_exact(source.len())
@@ -220,7 +236,20 @@ fn owned_copy(source: Bytes, budget: &'static AvcCopyBudget) -> Result<Bytes, Co
     Ok(Bytes::from_owner(Framed {
         data,
         _charge: charge,
+        _peer: peer,
     }))
+}
+
+/// Copies one subscription may keep alive at once (in the transport's group
+/// cache, up to its max age), matching the transport's own per-subscription
+/// retention. The process-wide budget caps the total; this
+/// quota keeps one high-rate output from exhausting it for every other.
+pub(crate) const PEER_COPY_BYTES: usize = 8 * 1024 * 1024;
+
+/// A fresh per-subscription copy quota of [`PEER_COPY_BYTES`].
+pub(crate) fn peer_copy_budget() -> multiview_moq::allocation::AllocationBudget {
+    #[allow(clippy::expect_used)] // A nonzero constant limit cannot be refused.
+    multiview_moq::allocation::AllocationBudget::new(PEER_COPY_BYTES).expect("nonzero quota")
 }
 
 /// Hand the transport its own copy of every payload: Annex-B H.264 is reframed
@@ -235,6 +264,7 @@ fn owned_copy(source: Bytes, budget: &'static AvcCopyBudget) -> Result<Bytes, Co
 pub(crate) fn frame_avcc(
     window: &mut AvWindow,
     recovery: multiview_output::batch::RecoveryGate,
+    peer: &multiview_moq::allocation::AllocationBudget,
 ) -> Result<(), ConversionError> {
     let annex_b_h264 = matches!(
         recovery,
@@ -246,14 +276,18 @@ pub(crate) fn frame_avcc(
     for packet in &mut window.video.packets {
         let source = std::mem::take(&mut packet.payload);
         packet.payload = if annex_b_h264 {
-            avcc_access_unit(source)?
+            avcc_access_unit_with_budget(source, &AVC_COPY_BUDGET, Some(peer))?
         } else {
-            owned_copy(source, &AVC_COPY_BUDGET)?
+            owned_copy(source, &AVC_COPY_BUDGET, Some(peer))?
         };
     }
     for packets in window.audio.values_mut() {
         for packet in packets {
-            packet.payload = owned_copy(std::mem::take(&mut packet.payload), &AVC_COPY_BUDGET)?;
+            packet.payload = owned_copy(
+                std::mem::take(&mut packet.payload),
+                &AVC_COPY_BUDGET,
+                Some(peer),
+            )?;
         }
     }
     Ok(())
@@ -408,7 +442,7 @@ mod tests {
     fn empty_view_does_not_pin_copy_allocation_or_budget() {
         static BUDGET: AvcCopyBudget = AvcCopyBudget::new(6);
         let framed =
-            avcc_access_unit_with_budget(Bytes::from_static(&[0, 0, 1, 0x65, 0x88]), &BUDGET)
+            avcc_access_unit_with_budget(Bytes::from_static(&[0, 0, 1, 0x65, 0x88]), &BUDGET, None)
                 .unwrap();
         let empty = framed.slice(0..0);
         assert_eq!(BUDGET.used.load(std::sync::atomic::Ordering::Acquire), 6);
@@ -423,10 +457,10 @@ mod tests {
     fn copied_framing_budget_refunds_only_after_final_clone_and_rejects_before_allocation() {
         static BUDGET: AvcCopyBudget = AvcCopyBudget::new(6);
         let source = Bytes::from_static(&[0, 0, 1, 0x65, 0x88]);
-        let framed = avcc_access_unit_with_budget(source.clone(), &BUDGET).unwrap();
+        let framed = avcc_access_unit_with_budget(source.clone(), &BUDGET, None).unwrap();
         assert_eq!(BUDGET.used.load(std::sync::atomic::Ordering::Acquire), 6);
         assert!(matches!(
-            avcc_access_unit_with_budget(source.clone(), &BUDGET),
+            avcc_access_unit_with_budget(source.clone(), &BUDGET, None),
             Err(ConversionError::Budget)
         ));
         let slice = framed.slice(4..6);
@@ -436,7 +470,7 @@ mod tests {
         assert_eq!(BUDGET.used.load(std::sync::atomic::Ordering::Acquire), 6);
         drop(slice);
         assert_eq!(BUDGET.used.load(std::sync::atomic::Ordering::Acquire), 0);
-        drop(avcc_access_unit_with_budget(source, &BUDGET).unwrap());
+        drop(avcc_access_unit_with_budget(source, &BUDGET, None).unwrap());
         assert_eq!(BUDGET.used.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 
@@ -522,6 +556,7 @@ mod tests {
                 codec: multiview_ffmpeg::CodecKind::H264,
                 framing: multiview_ffmpeg::NalFraming::AnnexB,
             },
+            &peer_copy_budget(),
         )
         .expect("framed");
         let video = window.video.packets[0].payload.clone();
@@ -530,6 +565,69 @@ mod tests {
         assert_eq!(dropped.load(Ordering::SeqCst), 1, "lease released");
         assert_eq!(&video[..], &[0, 0, 0, 2, 0x65, 0x88]);
         assert_eq!(&audio[..], &[0, 0, 0, 1, 0x65, 0x88]);
+    }
+    /// One subscription filling its copy quota (a high-rate output whose group
+    /// cache holds two seconds of copies) refuses only its own next copy: every
+    /// other subscription keeps its own share of the process budget.
+    #[test]
+    fn a_full_peer_quota_does_not_starve_another_subscription() {
+        let gate = multiview_output::batch::RecoveryGate::StrictRap {
+            codec: multiview_ffmpeg::CodecKind::H264,
+            framing: multiview_ffmpeg::NalFraming::AnnexB,
+        };
+        let big = |pts| {
+            let mut data = vec![0, 0, 0, 1, 0x65];
+            data.resize(3 * 1024 * 1024, 0x88);
+            let mut raw = ffmpeg_next::Packet::copy(&data);
+            raw.set_pts(Some(pts));
+            raw.set_dts(Some(pts));
+            EncodedPacket::with_kind(raw, StreamKind::Video)
+        };
+        let hungry = peer_copy_budget();
+        let mut kept = Vec::new();
+        let refused = (0..8).find_map(|pts| {
+            let mut window = convert_window(
+                vec![big(pts)],
+                Arc::new(()),
+                1,
+                1,
+                Duration::ZERO,
+                &mapping(),
+                |_| true,
+            )
+            .expect("window");
+            match frame_avcc(&mut window, gate, &hungry) {
+                Ok(()) => {
+                    kept.push(window);
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        });
+        assert_eq!(
+            refused,
+            Some(ConversionError::Budget),
+            "the quota bounds one peer"
+        );
+        assert!(hungry.retained_bytes() <= PEER_COPY_BYTES);
+        let other = peer_copy_budget();
+        let mut window = convert_window(
+            vec![big(99)],
+            Arc::new(()),
+            1,
+            1,
+            Duration::ZERO,
+            &mapping(),
+            |_| true,
+        )
+        .expect("window");
+        assert!(
+            frame_avcc(&mut window, gate, &other).is_ok(),
+            "another peer still copies"
+        );
+        drop((kept, window));
+        assert_eq!(hungry.retained_bytes(), 0);
+        assert_eq!(other.retained_bytes(), 0);
     }
     #[test]
     fn wire_timestamp_boundary_and_overflow_release_whole_permit() {
