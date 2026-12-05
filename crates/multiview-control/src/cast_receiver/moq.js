@@ -580,8 +580,11 @@
     if (retained > MAX_RETAINED_BYTES) { this.hard('retained bytes ' + retained); return; }
     var sb = this.vt.sb;
     if (!sb) { return; }
-    var end = null;
-    try { for (var i = 0; i < sb.buffered.length; i++) { if (ct >= sb.buffered.start(i) - 0.5 && ct <= sb.buffered.end(i) + 0.01) { end = sb.buffered.end(i); } } } catch (e) { end = null; }
+    var end = null; var start = null;
+    try { for (var i = 0; i < sb.buffered.length; i++) { if (ct >= sb.buffered.start(i) - 0.5 && ct <= sb.buffered.end(i) + 0.01) { start = sb.buffered.start(i); end = sb.buffered.end(i); } } } catch (e) { end = null; }
+    // The playhead inside a hole of the video buffer (a skipped group's tail): the audio clock carries it across
+    // while the video renderer starves and does not recover. Jump to the data.
+    if (end !== null && ct < start - 0.001 && this.joined) { try { v.currentTime = start; } catch (e8) { /* ignore */ } return; }
     if (end === null) {
       try { for (var h = 0; h < sb.buffered.length; h++) { if (sb.buffered.start(h) > ct) { v.currentTime = sb.buffered.start(h); break; } } } catch (e6) { /* ignore */ }
       return;
