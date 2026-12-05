@@ -991,11 +991,10 @@ fn run_group(sink: &Fence, stop: &AtomicBool, generation: u64, rungs: &mut [Grou
                         sink.revoke();
                         return;
                     }
-                    if !window.permit.is_current() {
-                        discontinuities |= 1 << index;
-                        continue;
-                    }
-                    let Ok(packets) = window.clone_window() else {
+                    let packets = window.clone_window();
+                    let Ok(packets) = packets.map_err(drop).and_then(|packets| {
+                        window.permit.is_current().then_some(packets).ok_or(())
+                    }) else {
                         discontinuities |= 1 << index;
                         continue;
                     };
@@ -1015,18 +1014,13 @@ fn run_group(sink: &Fence, stop: &AtomicBool, generation: u64, rungs: &mut [Grou
                         discontinuities |= 1 << index;
                         continue;
                     }
+                    // Framing refusal cannot leave a decodable dependency chain:
+                    // ExitFence revokes this admission before another delta.
                     match super::frame_avcc(&mut converted, rung.recovery) {
-                        Ok(()) => {}
-                        // An exhausted copy budget loses only this window.
-                        Err(super::ConversionError::Budget) => {
-                            discontinuities |= 1 << index;
-                            continue;
-                        }
-                        // Framing refusal cannot leave a decodable dependency chain.
-                        // ExitFence revokes this admission before another delta.
+                        Ok(()) => rung.pending = Some(converted),
+                        Err(super::ConversionError::Budget) => discontinuities |= 1 << index,
                         Err(_) => return,
                     }
-                    rung.pending = Some(converted);
                 }
                 Ok(None) => {}
                 Err(_) => {
