@@ -321,6 +321,47 @@
     setTimeout(function () { once('unsupported'); }, 2000);
   }
 
+  /**
+   * The video codecs this receiver decodes through MSE (the HLS and MoQ rungs), tested with the exact codec strings
+   * the engine can encode, best first: HEVC Main (hvc1/hev1, level 4.1 then 5.1) and H.264 High/Main. Returns the
+   * family names it accepts, in preference order ('hevc', 'h264'); never guessed from the user agent.
+   */
+  var MSE_PROBES = [
+    { family: 'hevc', codecs: ['hvc1.1.6.L123.B0', 'hev1.1.6.L123.B0', 'hvc1.1.6.L153.B0'] },
+    { family: 'h264', codecs: ['avc1.640028', 'avc1.4d4028', 'avc1.42e01f'] }
+  ];
+  P.mseVideo = function (env) {
+    var out = [];
+    var MS = env.MediaSource;
+    if (!MS || typeof MS.isTypeSupported !== 'function') { return out; }
+    for (var i = 0; i < MSE_PROBES.length; i++) {
+      for (var j = 0; j < MSE_PROBES[i].codecs.length; j++) {
+        var ok = false;
+        try { ok = MS.isTypeSupported('video/mp4; codecs="' + MSE_PROBES[i].codecs[j] + '"') === true; } catch (e) { ok = false; }
+        if (ok) { out.push(MSE_PROBES[i].family); break; }
+      }
+    }
+    return out;
+  };
+
+  /** The video codecs RTCRtpReceiver can take, best first ('hevc' as H265, 'h264'). */
+  P.rtcVideo = function (env) {
+    var out = [];
+    try {
+      var caps = env.RTCRtpReceiver && env.RTCRtpReceiver.getCapabilities && env.RTCRtpReceiver.getCapabilities('video');
+      var codecs = caps && caps.codecs ? caps.codecs : [];
+      var hevc = false; var h264 = false;
+      for (var i = 0; i < codecs.length; i++) {
+        var m = String(codecs[i].mimeType || '').toLowerCase();
+        if (m === 'video/h265') { hevc = true; }
+        if (m === 'video/h264') { h264 = true; }
+      }
+      if (hevc) { out.push('hevc'); }
+      if (h264) { out.push('h264'); }
+    } catch (e) { /* none */ }
+    return out;
+  };
+
   /** H.264 profile-level-ids RTCRtpReceiver can take (at most 8, lower case, unique). */
   P.h264Profiles = function (env) {
     var out = [];
@@ -351,15 +392,17 @@
    * about 2 s (decoder checks are promises where they exist).
    */
   P.detectCaps = function (env, codecs, video, cb) {
-    var wt = env.WebTransport;
     var caps = {
-      // This rung needs application protocol negotiation (moqt-16), not just a CONNECT.
-      // Older Cast firmware has WebTransport but silently ignores the protocols option.
-      wt: typeof wt === 'function' && !!wt.prototype && 'protocol' in wt.prototype,
+      // WebTransport is enough for the MoQ rung: a browser without application protocol negotiation (Chrome < 143,
+      // Chromecast firmware) negotiates the MoQ version inside the SETUP instead (#690). wt_protocols reports which.
+      wt: typeof env.WebTransport === 'function',
+      wt_protocols: typeof env.WebTransport === 'function' && !!env.WebTransport.prototype &&
+        'protocol' in env.WebTransport.prototype,
       mse: false,
       vdec: 'absent', vdec_hw: false, adec: 'absent',
       rtc: typeof env.RTCPeerConnection === 'function',
       rtc_h264: [], rtc_opus: false,
+      mse_video: P.mseVideo(env), rtc_video: [],
       rvfc: !!(video && typeof video.requestVideoFrameCallback === 'function'),
       frames: video && typeof video.requestVideoFrameCallback === 'function' ? 'rvfc' :
         (video && typeof video.getVideoPlaybackQuality === 'function' ? 'quality' : null),
@@ -371,7 +414,7 @@
         caps.mse = MS.isTypeSupported('video/mp4; codecs="' + codecs.all.join(',') + '"');
       }
     } catch (e) { caps.mse = false; }
-    if (caps.rtc) { caps.rtc_h264 = P.h264Profiles(env); caps.rtc_opus = opusReceive(env); }
+    if (caps.rtc) { caps.rtc_h264 = P.h264Profiles(env); caps.rtc_opus = opusReceive(env); caps.rtc_video = P.rtcVideo(env); }
     var pending = 0;
     var finished = false;
     function done() { if (!finished && pending === 0) { finished = true; cb(caps); } }

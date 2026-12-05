@@ -243,6 +243,20 @@ check('an unavailable method never measures', new P.Latency('unavailable').locke
   });
 }
 
+// ---- codec families come from the receiver's own answers, best first, never assumed
+{
+  const both = { MediaSource: { isTypeSupported: (t) => /hvc1\.1\.6\.L123|avc1\.640028/.test(t) },
+    RTCRtpReceiver: { getCapabilities: () => ({ codecs: [{ mimeType: 'video/H264' }, { mimeType: 'video/H265' }] }) } };
+  check('MSE: HEVC is listed before H.264 when both decode', JSON.stringify(P.mseVideo(both)) === '["hevc","h264"]', JSON.stringify(P.mseVideo(both)));
+  check('WebRTC: H265 is listed before H264 when both are receivable', JSON.stringify(P.rtcVideo(both)) === '["hevc","h264"]', JSON.stringify(P.rtcVideo(both)));
+  const avcOnly = { MediaSource: { isTypeSupported: (t) => /avc1/.test(t) },
+    RTCRtpReceiver: { getCapabilities: () => ({ codecs: [{ mimeType: 'video/VP8' }] }) } };
+  check('MSE: H.264 only when HEVC is refused', JSON.stringify(P.mseVideo(avcOnly)) === '["h264"]');
+  check('WebRTC: no H.264/H.265 receive codec means no WebRTC video family', JSON.stringify(P.rtcVideo(avcOnly)) === '[]');
+  const throws = { MediaSource: { isTypeSupported: () => { throw new Error('x'); } } };
+  check('MSE: a throwing isTypeSupported is not support', JSON.stringify(P.mseVideo(throws)) === '[]');
+}
+
 // ---- decoder checks when the APIs exist
 await new Promise((resolve) => {
   const env = {
