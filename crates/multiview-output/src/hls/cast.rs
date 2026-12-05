@@ -311,8 +311,11 @@ fn io_error(what: &str, path: &Path, error: &std::io::Error) -> Error {
 
 /// Write `bytes` as `<path>.tmp`, then rename it into place. No fsync, for
 /// segments and playlists alike: a reader only ever sees a complete file
-/// (the rename is atomic), and cast files never outlive a crash (the
-/// directory is purged when a stream starts or stops). An fsync per
+/// (the rename is atomic, same directory). Durability is not needed: after a
+/// crash or power loss the un-synced residue stays on disk only until the
+/// next run, whose `prepare_cast_dir` purges the owned directory before any
+/// stream can become active or be served (and every stream start and stop
+/// purges it again). An fsync per
 /// playlist (one video, one per audio rendition, the master, every
 /// segment) blocked the sink thread for tens of milliseconds each under
 /// disk contention, so its packet handoff backed up and whole windows were
