@@ -16768,6 +16768,7 @@
           "hls_video_segment_format",
           "ready",
           "segments",
+          "dropped_packets",
           "expires_unix_ms",
           "fetches"
         ],
@@ -16775,6 +16776,12 @@
           "content_type": {
             "type": "string",
             "description": "`application/vnd.apple.mpegurl`."
+          },
+          "dropped_packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Coded packets the cast output's sink did not receive since the run\nstarted (each loss publishes an `EXT-X-DISCONTINUITY`). A rising\nfigure while a receiver plays explains its rebuffering.",
+            "minimum": 0
           },
           "expires_unix_ms": {
             "type": "integer",
@@ -24083,6 +24090,16 @@
             ],
             "description": "Media Source Extensions accept the stream's codec strings."
           },
+          "mse_video": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Video codec families MSE decodes, best first (`hevc`, `h264`): the\nHLS and `MoQ` rungs. `None`: the probe did not report it."
+          },
           "rtc": {
             "type": [
               "boolean",
@@ -24103,6 +24120,16 @@
               "null"
             ],
             "description": "Opus receive."
+          },
+          "rtc_video": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Video codec families `RTCRtpReceiver` takes, best first: the WebRTC\nrung. `None`: the probe did not report it."
           },
           "rvfc": {
             "type": [
@@ -24142,6 +24169,13 @@
               "null"
             ],
             "description": "`WebTransport` exists."
+          },
+          "wt_protocols": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`WebTransport` negotiates application protocols (`wt-available-protocols`,\nChrome 143+). Without it the `MoQ` version is negotiated in the SETUP."
           }
         }
       },
