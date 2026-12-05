@@ -827,6 +827,9 @@ impl RegistryFeedFactory {
                 && candidate.config_generation == own.config_generation
                 && candidate.audio == own.audio
                 && candidate.video.cadence == own.video.cadence
+                // The opened encoder's actual picture, not the requested one.
+                && candidate.video.coded_width == own.video.coded_width
+                && candidate.video.coded_height == own.video.coded_height
                 && self.prepared.contains_key(&id)
             {
                 return (alternative, candidate);
@@ -3384,7 +3387,12 @@ mod tests {
                 codec: CodecKind::Hevc,
                 framing: NalFraming::AnnexB,
             });
-            let registry = FeedRegistry::new(&[own, hevc]).unwrap();
+            let mut padded = hevc.clone();
+            padded.video.coded_height = 736;
+            let registry = FeedRegistry::new(&[own.clone(), hevc]).unwrap();
+            // An alternative whose opened picture differs (encoder padding) is
+            // never substituted for the output's own.
+            let mismatched = FeedRegistry::new(&[own, padded]).unwrap();
             let labels = Arc::new(OutputLabels::new());
             labels.record(&Component::Video, 0, video_id("program"));
             labels.record(&Component::Audio, 0, audio_id("program"));
@@ -3424,6 +3432,29 @@ mod tests {
                 drop(feed);
                 sink.revoke();
             }
+            let attachment = Arc::new(
+                CastAttachment::new(
+                    "stream",
+                    "out-cast",
+                    "moq",
+                    Arc::clone(&labels),
+                    clearance(),
+                )
+                .with_video_families(vec!["hevc", "h264"]),
+            );
+            let (sink, _windows) = Fence::channel(4);
+            let feed = mismatched
+                .factory
+                .attach_cast(
+                    &global(),
+                    &WhepScope::Output("out-cast".into()),
+                    Arc::clone(&sink),
+                    attachment,
+                )
+                .unwrap();
+            assert_eq!(feed.video.codec, "avc1.42c01e");
+            drop(feed);
+            sink.revoke();
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -758,6 +758,13 @@ mod tests {
         for length in 0..config.description.len() {
             assert!(HevcDecoderConfig::from_extradata(&config.description[..length]).is_none());
         }
+        // Samples are always framed with four-byte lengths: a record declaring
+        // 1-, 2- or 3-byte lengths is not the canonical one and is refused.
+        for size_minus_one in 0..3_u8 {
+            let mut other = config.description.clone();
+            other[21] = (other[21] & !3) | size_minus_one;
+            assert!(HevcDecoderConfig::from_extradata(&other).is_none());
+        }
     }
     #[test]
     fn hevc_without_an_idr_or_with_mixed_syntax_fails_closed() {
