@@ -3135,6 +3135,14 @@ mod tests {
                 .is_some_and(|d| d.contains("stuck")),
             "{refused:?}"
         );
+        // The status flips under the book lock, but the transition event is
+        // delivered by the worker pass after that lock is released, so it can
+        // trail the status read above under load. Wait for it, then assert.
+        wait("refusal event", || {
+            lock(&events).iter().any(|e| {
+                e.source_id == "fresh" && e.to == DemandPhase::Failed && e.reason.contains("stuck")
+            })
+        });
         assert!(lock(&events).iter().any(|e| e.source_id == "fresh"
             && e.to == DemandPhase::Failed
             && e.reason.contains("stuck")));
