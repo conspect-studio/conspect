@@ -313,7 +313,11 @@
     if (!l || typeof l.url !== 'string' || !/^https:\/\/[^\s\/]+\//.test(l.url)) { return false; }
     if (typeof l.broadcast !== 'string' || !/^[A-Za-z0-9._\/-]{1,128}$/.test(l.broadcast)) { return false; }
     var v = l.video;
-    if (!v || !/^avc1\.[0-9A-Fa-f]{6}$/.test(v.codec || '') || !(v.coded_width > 0 && v.coded_width <= 8192) || !(v.coded_height > 0 && v.coded_height <= 8192)) { return false; }
+    // avc1.PPCCLL, or hvc1.[ABC]P.C.(L|H)L[.constraint bytes] (ISO/IEC 14496-15 Annex E): the two the player builds
+    // init segments for.
+    var codecOk = /^avc1\.[0-9A-Fa-f]{6}$/.test(v && v.codec || '') ||
+      /^hvc1\.[ABC]?[0-9]{1,2}\.[0-9A-Fa-f]{1,8}\.[LH][0-9]{1,3}(\.[0-9A-Fa-f]{1,2}){0,6}$/.test(v && v.codec || '');
+    if (!v || !codecOk || !(v.coded_width > 0 && v.coded_width <= 8192) || !(v.coded_height > 0 && v.coded_height <= 8192)) { return false; }
     if (v.description !== undefined && v.description !== null && (typeof v.description !== 'string' || v.description.length > 4096 || !/^[A-Za-z0-9+\/=]*$/.test(v.description))) { return false; }
     var a = l.audio || [];
     if (a.length > 16) { return false; }

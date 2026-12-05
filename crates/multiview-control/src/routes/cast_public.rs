@@ -508,6 +508,10 @@ fn attach_best(
         }
         if candidate == "moq" {
             if let Some(attach) = attach_moq(state, token, admitted, probe) {
+                // Which codec the engine chose for this receiver (no token).
+                if let Some(codec) = attach.pointer("/video/codec").and_then(|c| c.as_str()) {
+                    notes.push(format!("moq: video {codec}"));
+                }
                 log_verdict(&admitted.stream_id, "moq", &rest, &notes);
                 return Offered {
                     rung: "moq",

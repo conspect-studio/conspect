@@ -689,6 +689,6 @@
   /** Restart the warm-up of the latency windows from now (after the first frame of a new rung). */
   P.latencyFrom = function (us) { if (run) { run.latency.reset(us); } };
 
-  P.BUILD = 'probe-4';
+  P.BUILD = 'probe-5';
   root.ConspectProbe = P;
 }(this));

@@ -126,6 +126,20 @@ function ctx(extra = {}) {
   check('subtitles needed: the MoQ rung is not started', sb.moqOpts === null); sb.moqOpts = before;
   L.stop();
   check('stop closes everything and clears the state', L.rung() === null);
+  // An HEVC lease (the engine chose hvc1 for a receiver that decodes it) is accepted and played, never refused.
+  sb.moqOpts = null;
+  begin();
+  L.onAnswer({ v: 1, attach: { ...lease, video: { codec: 'hvc1.1.6.L120.90', coded_width: 1920, coded_height: 1080 } }, then: ['webrtc', 'hls'] });
+  check('an hvc1 lease opens the MoQ player', !!sb.moqOpts);
+  L.stop();
+  for (const codec of ['hvc1.1.6', 'hev1.1.6.L120.90', 'vp09.00.10.08', 'hvc1.1.6.L120.90;x']) {
+    sb.moqOpts = null;
+    probe.next.push({ v: 1, attach: { rung: 'hls' }, then: [] });
+    begin();
+    L.onAnswer({ v: 1, attach: { ...lease, video: { codec, coded_width: 640, coded_height: 360 } }, then: ['hls'] });
+    check(`a lease with codec ${codec} is refused`, sb.moqOpts === null);
+    L.stop();
+  }
 }
 
 // ---- review findings: a sender STOP is never consumed; a stale attempt cannot act; need.audio bounds; WebRTC only slot 0
