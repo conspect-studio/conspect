@@ -2245,7 +2245,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn whole_window_reaches_the_transport_shared_and_retained_until_drop() {
+    async fn whole_window_reaches_the_transport_as_an_owned_copy_releasing_the_lease() {
         let mut registry =
             FeedRegistry::new(&[binding("out-hd", 0, GENERATION, 1280, 720)]).unwrap();
         let factory = registry.factory();
@@ -2270,12 +2270,17 @@ mod tests {
         assert_eq!(window.video.packets[0].pts_us, 0);
         assert!(window.video.packets[0].verified_rap);
         assert!(window.audio["program"].is_empty());
-        assert_ne!(registry.retained(), (0, 0));
-        drop(window);
+        // The transport owns a copy: its cache lifetime must not pin the
+        // peer's admission reservation (or every cached second is `Occupied`).
         assert!(wait_until(
             || registry.retained() == (0, 0),
             Duration::from_secs(1)
         ));
+        assert_eq!(
+            &window.video.packets[0].payload[4..],
+            &[0x65, 0x88, 0x11, 0x22]
+        );
+        drop(window);
         assert_eq!(registry.rejected_windows(), 0);
         drop(feed);
     }
