@@ -183,9 +183,15 @@ pub struct Fallback {
     pub stage: String,
     /// The receiver's figure for it (ms), if any.
     pub ms: Option<u64>,
+    /// What the receiver saw (`no frame for 2 s`, a player error), at most
+    /// [`MAX_DETAIL`] printable ASCII characters; `None` from older receivers.
+    pub detail: Option<String>,
     /// When it was reported (Unix ms).
     pub at_unix_ms: u64,
 }
+
+/// Longest `failed.detail` kept.
+pub const MAX_DETAIL: usize = 80;
 
 /// Steady-state tick-to-present latency over the receiver's last window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -690,10 +696,21 @@ fn failed(value: &Value, now: u64) -> Checked<Fallback> {
     if !STAGES.contains(&stage.as_str()) {
         return Err(Invalid("failed.stage"));
     }
+    // A free-text observation: bounded and printable only, so it can be
+    // logged and shown as is. Anything else is dropped, never an error (the
+    // failure itself must still step the ladder down).
+    let detail = obj
+        .get("detail")
+        .and_then(Value::as_str)
+        .filter(|d| {
+            !d.is_empty() && d.len() <= MAX_DETAIL && d.bytes().all(|b| (0x20..0x7f).contains(&b))
+        })
+        .map(str::to_owned);
     Ok(Fallback {
         rung,
         stage,
         ms: opt_u64(obj, "ms", MAX_REPORTED_MS)?,
+        detail,
         at_unix_ms: now,
     })
 }
@@ -1168,9 +1185,25 @@ mod tests {
                 rung: "moq".into(),
                 stage: "first-frame".into(),
                 ms: Some(3000),
+                detail: None,
                 at_unix_ms: 7
             })
         );
+        // The receiver's observation is kept when printable and bounded,
+        // dropped (never an error) otherwise.
+        for (detail, kept) in [
+            (
+                serde_json::json!("player error 905"),
+                Some("player error 905"),
+            ),
+            (serde_json::json!("x".repeat(MAX_DETAIL + 1)), None),
+            (serde_json::json!("line\nbreak"), None),
+            (serde_json::json!(42), None),
+        ] {
+            let req = parse(&serde_json::json!({"v": 1, "failed": {"rung": "moq", "stage": "stall", "detail": detail}}))
+                .unwrap();
+            assert_eq!(req.failed.unwrap().detail.as_deref(), kept);
+        }
     }
 
     #[test]
@@ -1195,6 +1228,7 @@ mod tests {
                     rung: "moq".into(),
                     stage: "stall".into(),
                     ms: Some(i),
+                    detail: None,
                     at_unix_ms: i,
                 }),
                 (0..20).map(|n| format!("srt: note {n}")).collect(),

@@ -18292,6 +18292,13 @@
             "description": "When it was reported (Unix ms).",
             "minimum": 0
           },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the receiver saw (`no frame for 2 s`, a player error), at most\n[`MAX_DETAIL`] printable ASCII characters; `None` from older receivers."
+          },
           "ms": {
             "type": [
               "integer",

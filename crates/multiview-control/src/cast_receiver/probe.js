@@ -344,6 +344,57 @@
     return out;
   };
 
+  /**
+   * A confirmer for the MSE families: `fn(families, cb)` calls cb with the families the device decodes `supported`
+   * AND `smooth` per navigator.mediaCapabilities.decodingInfo (media-source, this stream's size, 30 fps), in the
+   * same order. H.264 is never dropped (the floor; Chromecast firmware answers it reliably). null when there is
+   * nothing to confirm (no HEVC listed). Without the API, HEVC is dropped: an unconfirmed HEVC is not offered.
+   */
+  P.confirmMseVideo = function (env, size) {
+    return function (families, cb) {
+      var MC = env.navigator && env.navigator.mediaCapabilities;
+      var out = [];
+      var left = 0;
+      var answered = false;
+      var keep = {};
+      function finish() { if (!answered) { answered = true; for (var i = 0; i < families.length; i++) { if (keep[families[i]]) { out.push(families[i]); } } cb(out); } }
+      for (var i = 0; i < families.length; i++) {
+        var family = families[i];
+        if (family !== 'hevc') { keep[family] = true; continue; }
+        if (!MC || typeof MC.decodingInfo !== 'function') { continue; }
+        left += 1;
+        (function (fam) {
+          var config = { type: 'media-source', video: { contentType: 'video/mp4; codecs="' + MSE_PROBES[0].codecs[0] + '"',
+            width: size.codedWidth, height: size.codedHeight, bitrate: 6000000, framerate: 30 } };
+          var settled = false;
+          var once = function (ok) { if (!settled) { settled = true; keep[fam] = ok; left -= 1; if (left === 0) { finish(); } } };
+          try {
+            MC.decodingInfo(config).then(function (r) { once(!!(r && r.supported === true && r.smooth === true)); },
+              function () { once(false); });
+          } catch (e) { once(false); }
+          setTimeout(function () { once(false); }, 2000);
+        }(family));
+      }
+      if (left === 0) { finish(); }
+    };
+  };
+
+  var NO_HEVC_KEY = 'conspect.cast.nohevc';
+  /** Whether HEVC failed on this device in the last `seconds` (an HEVC MoQ attempt that presented no frame). */
+  P.hevcFailed = function (storage, nowMs) {
+    try { var until = Number(storage && storage.getItem(NO_HEVC_KEY)); return until > nowMs; } catch (e) { return false; }
+  };
+  /** Remember that HEVC failed on this device: it is not offered again for `seconds`. */
+  P.rememberHevcFailure = function (storage, seconds, nowMs) {
+    try { storage.setItem(NO_HEVC_KEY, String(nowMs + seconds * 1000)); } catch (e) { /* no storage */ }
+  };
+  /** Drop HEVC from the reported MSE families (after it failed here). */
+  P.withoutHevc = function (r) {
+    if (r && r.caps && r.caps.mse_video) {
+      r.caps.mse_video = r.caps.mse_video.filter(function (f) { return f !== 'hevc'; });
+    }
+  };
+
   /** The video codecs RTCRtpReceiver can take, best first ('hevc' as H265, 'h264'). */
   P.rtcVideo = function (env) {
     var out = [];
@@ -425,6 +476,15 @@
         function (r) { caps.vdec = r; pending -= 1; done(); });
       settle(env.VideoDecoder.isConfigSupported({ codec: codecs.video, codedWidth: size.codedWidth, codedHeight: size.codedHeight,
         hardwareAcceleration: 'prefer-hardware' }), function (r) { caps.vdec_hw = r === 'supported'; pending -= 1; done(); });
+    }
+    // `isTypeSupported` only says the MSE parser knows the codec string: the Chromecast says yes to HEVC and then
+    // never presents an HEVC frame (measured, CrKey 1.56). Keep a family only when the device also says it decodes
+    // it smoothly at this stream's size and rate (MediaCapabilities). No answer, or no API: the family is dropped
+    // (H.264 stays the floor the engine always serves).
+    var confirm = P.confirmMseVideo(env, size);
+    if (confirm) {
+      pending += 1;
+      confirm(caps.mse_video, function (kept) { caps.mse_video = kept; pending -= 1; done(); });
     }
     if (env.AudioDecoder && typeof env.AudioDecoder.isConfigSupported === 'function' && codecs.audio) {
       pending += 1;
@@ -590,6 +650,7 @@
     P.detectCaps(env, codecs, video, function (caps) {
       if (r.stopped) { return; }
       r.caps = caps;
+      if (P.hevcFailed(storage, Date.now())) { P.withoutHevc(r); }
       var body = {
         v: 1,
         receiver: { kind: 'web', build: P.BUILD, ua: String(env.navigator ? env.navigator.userAgent : '').slice(0, 200) },
@@ -689,6 +750,6 @@
   /** Restart the warm-up of the latency windows from now (after the first frame of a new rung). */
   P.latencyFrom = function (us) { if (run) { run.latency.reset(us); } };
 
-  P.BUILD = 'probe-5';
+  P.BUILD = 'probe-6';
   root.ConspectProbe = P;
 }(this));

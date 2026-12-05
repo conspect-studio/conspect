@@ -379,6 +379,16 @@ async fn take_ladder(state: &AppState, headers: &HeaderMap, token: &str, body: B
         .and_then(|engine| engine.clock(&again.config_id, t1.saturating_mul(1000)));
     let offered = if request.full {
         let failed = request.failed.as_ref().map(|f| f.rung.clone());
+        if let Some(f) = request.failed.as_ref() {
+            tracing::info!(
+                stream = %again.stream_id,
+                rung = %f.rung,
+                stage = %f.stage,
+                ms = ?f.ms,
+                detail = f.detail.as_deref().unwrap_or(""),
+                "cast rung failed on the receiver"
+            );
+        }
         Some(attach_best(
             state,
             token,

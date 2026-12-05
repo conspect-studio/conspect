@@ -126,6 +126,33 @@ function ctx(extra = {}) {
   check('subtitles needed: the MoQ rung is not started', sb.moqOpts === null); sb.moqOpts = before;
   L.stop();
   check('stop closes everything and clears the state', L.rung() === null);
+  // A failed HEVC MoQ attempt is the codec's failure: HEVC is remembered as unusable and dropped from the caps, MoQ
+  // is tried once more (with the H.264 lease the engine now offers), and only a second failure steps down.
+  {
+    const ctxCaps = { mse_video: ['hevc', 'h264'] };
+    const savedCtx = probe.ctx;
+    probe.ctx = () => ({ firstFrameMs: null, caps: ctxCaps });
+    probe.withoutHevc = (r) => { r.caps.mse_video = r.caps.mse_video.filter((f) => f !== 'hevc'); };
+    let hevcRemembered = 0;
+    probe.rememberHevcFailure = () => { hevcRemembered += 1; };
+    const before = calls.length;
+    sb.moqOpts = null;
+    begin();
+    const hevcLease = { ...lease, video: { codec: 'hvc1.1.6.L120.90', coded_width: 1920, coded_height: 1080 } };
+    L.onAnswer({ v: 1, attach: hevcLease, then: ['webrtc', 'hls'] });
+    const firstOpts = sb.moqOpts;
+    probe.next.push({ v: 1, attach: lease, then: ['webrtc', 'hls'] });
+    firstOpts.onFail('stall', 'no frame for 2 s');
+    check('an HEVC MoQ failure retries MoQ with the H.264 lease', sb.moqOpts !== firstOpts && !!sb.moqOpts, '');
+    check('the HEVC failure is remembered and HEVC is dropped from the caps', hevcRemembered === 1 && JSON.stringify(ctxCaps.mse_video) === '["h264"]', JSON.stringify(ctxCaps));
+    check('the HEVC retry is not reported as a MoQ failure', calls.length === before + 1 && calls[calls.length - 1] === null, JSON.stringify(calls.slice(before)));
+    probe.next.push({ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: ['hls'] });
+    sb.rtcOpts = null;
+    sb.moqOpts.onFail('stall', 'no frame for 2 s');
+    check('a second MoQ failure (H.264) steps down to WebRTC', !!sb.rtcOpts && calls[calls.length - 1] && calls[calls.length - 1].rung === 'moq', JSON.stringify(calls.slice(before)));
+    L.stop();
+    probe.ctx = savedCtx;
+  }
   // An HEVC lease (the engine chose hvc1 for a receiver that decodes it) is accepted and played, never refused.
   sb.moqOpts = null;
   begin();

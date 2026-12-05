@@ -518,6 +518,31 @@
     if (!s || s.rungName !== rung) { return; }
     var ms = Math.max(0, Math.round(nowMs() - s.attemptAt));
     info('rung', rung, 'failed:', stage, clean(detail));
+    // An HEVC MoQ lease that failed is the codec's failure first, not the transport's: remember HEVC as unusable on
+    // this device, report it, and try MoQ once more with what the engine offers now (H.264). A second failure of
+    // the rung is the transport's.
+    var c = ctx();
+    if (rung === 'moq' && !s.hevcRetried && s.lease && s.lease.video && /^hvc1\./.test(s.lease.video.codec || '') && c) {
+      s.hevcRetried = true;
+      if (P.rememberHevcFailure && storage()) { P.rememberHevcFailure(storage(), REMEMBER_S, Date.now()); }
+      if (P.withoutHevc) { P.withoutHevc(c); }
+      pushStep('moq', 'moq', stage);
+      P.onWindow = null; P.onStall = null;
+      if (s.deadline) { clearTimeout(s.deadline); s.deadline = null; }
+      if (s.renewTimer) { clearTimeout(s.renewTimer); s.renewTimer = null; }
+      closeRung(s);
+      s.tried.moq = false;
+      s.firstFrame = false; s.swapped = false; s.busy = true;
+      if (s.hlsReplaced) { s.quietUntil = nowMs() + 4000; }
+      var mine = ++s.attempt;
+      P.call(null, function (answer) {
+        if (!cur(s, mine)) { return; }
+        var a = answer && answer.attach;
+        if (a && (a.rung === 'moq' || a.rung === 'webrtc')) { s.busy = false; tryRung(a, answer.then || [], true); return; }
+        toHls();
+      });
+      return;
+    }
     if (P.rememberFailure && storage()) { P.rememberFailure(storage(), rung, REMEMBER_S, Date.now()); }
     P.onWindow = null; P.onStall = null;
     if (s.deadline) { clearTimeout(s.deadline); s.deadline = null; }
@@ -532,7 +557,9 @@
     var my = ++s.attempt;
     pushStep(rung, 'hls', stage);
     if (s.lock) { s.lock = 'hls'; s.busy = false; toHls(); return; }     // a failed locked rung: HLS, still locked, no further climb
-    P.call({ rung: rung, stage: stage, ms: ms }, function (answer) {
+    // What the receiver saw, printable ASCII and bounded (the engine drops anything else).
+    var why = String(clean(detail) || '').replace(/[^\x20-\x7e]/g, '?').slice(0, 80);
+    P.call({ rung: rung, stage: stage, ms: ms, detail: why || undefined }, function (answer) {
       if (!cur(s, my)) { return; }
       var a = answer && answer.attach;
       if (a && (a.rung === 'webrtc' || a.rung === 'moq') && !st.tried[a.rung]) { st.busy = false; if (s.steps.length) { s.steps[s.steps.length - 1].to = a.rung; } tryRung(a, answer.then || [], true); return; }
