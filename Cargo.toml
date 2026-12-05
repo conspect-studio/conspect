@@ -14,7 +14,7 @@ members = ["crates/*", "xtask"]
 exclude = ["vendor/moq-net", "vendor/web-transport-moq", "vendor/web-transport-trait", "vendor/moq-tokio", "crates/multiview-h3/fuzz", "vendor/h3"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # MSRV raised 1.82 → 1.85 by the ed25519-dalek 2→3 migration (ADR-I010): the
 # Conspect signature crates ed25519-dalek 3.0 + curve25519-dalek 5.0 are
