@@ -89,7 +89,7 @@ pub struct PreparedMetadata {
     /// Packet stream/timebase mapping for the zero-copy converter.
     pub mapping: TrackMapping,
     /// Transport copies every subscription of this output keeps alive.
-    pub copies: multiview_moq::allocation::AllocationBudget,
+    pub copies: super::OutputCopies,
 }
 fn valid_timebase(base: Timebase) -> bool {
     base.numerator > 0 && base.denominator > 0
@@ -389,7 +389,7 @@ pub fn prepare(
         audio: wire_audio,
         catalog,
         mapping,
-        copies: super::CopyQuota::output_budget(),
+        copies: super::OutputCopies::new(),
     })
 }
 

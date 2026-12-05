@@ -120,8 +120,26 @@ impl Drop for AvcCopyCharge {
 /// whole-GOP loss. Memory stays bounded by the global copy budget instead.
 struct Framed {
     data: Vec<u8>,
-    _charge: AvcCopyCharge,
-    _quota: Option<[multiview_moq::allocation::Reservation; 2]>,
+    _charge: Charge,
+}
+/// What a copy is charged to: the shared process budget directly, or a
+/// subscription quota (which charges the shared budget only beyond its
+/// output's guaranteed floor).
+// The charges are held for their Drop refunds only.
+#[allow(dead_code)]
+enum Charge {
+    Shared(AvcCopyCharge),
+    Quota(QuotaCharge),
+}
+fn charge(
+    bytes: usize,
+    budget: &'static AvcCopyBudget,
+    quota: Option<&CopyQuota>,
+) -> Result<Charge, ConversionError> {
+    match quota {
+        Some(quota) => quota.reserve(bytes, budget).map(Charge::Quota),
+        None => budget.reserve(bytes).map(Charge::Shared),
+    }
 }
 impl AsRef<[u8]> for Framed {
     fn as_ref(&self) -> &[u8] {
@@ -190,8 +208,7 @@ fn avcc_access_unit_with_budget(
     if size > 4 * 1024 * 1024 {
         return Err(ConversionError::Budget);
     }
-    let quota = quota.map(|quota| quota.reserve(size)).transpose()?;
-    let charge = budget.reserve(size)?;
+    let charge = charge(size, budget, quota)?;
     let mut data = Vec::new();
     data.try_reserve_exact(size)
         .map_err(|_| ConversionError::Budget)?;
@@ -207,7 +224,6 @@ fn avcc_access_unit_with_budget(
     Ok(Bytes::from_owner(Framed {
         data,
         _charge: charge,
-        _quota: quota,
     }))
 }
 
@@ -220,8 +236,7 @@ fn owned_copy(
     if source.is_empty() || source.len() > 4 * 1024 * 1024 {
         return Err(ConversionError::Budget);
     }
-    let quota = quota.map(|quota| quota.reserve(source.len())).transpose()?;
-    let charge = budget.reserve(source.len())?;
+    let charge = charge(source.len(), budget, quota)?;
     let mut data = Vec::new();
     data.try_reserve_exact(source.len())
         .map_err(|_| ConversionError::Budget)?;
@@ -230,7 +245,6 @@ fn owned_copy(
     Ok(Bytes::from_owner(Framed {
         data,
         _charge: charge,
-        _quota: quota,
     }))
 }
 
@@ -238,25 +252,62 @@ fn owned_copy(
 /// cache, up to its max age), matching the transport's own per-subscription
 /// retention.
 pub(crate) const PEER_COPY_BYTES: usize = 8 * 1024 * 1024;
-/// Copies all subscriptions of one output may keep alive together: half the
-/// process budget, so no output's viewers can exhaust it for every other
-/// output (the desk preview included).
+/// Copies all subscriptions of one output may keep alive together.
 pub(crate) const OUTPUT_COPY_BYTES: usize = 32 * 1024 * 1024;
+/// Copies every output may always keep alive, whatever the others hold: the
+/// first bytes of each output are never charged to the shared process budget,
+/// so busy outputs can fill that budget without starving any other output
+/// (the desk preview included). About two seconds of an 8 Mb/s rendition.
+pub(crate) const OUTPUT_FLOOR_BYTES: usize = 4 * 1024 * 1024;
 
-/// One subscription's copy quota: its own share and its output's shared one.
+/// The bytes one output's subscriptions keep alive. Its first
+/// [`OUTPUT_FLOOR_BYTES`] are guaranteed; the rest compete for the shared
+/// process budget. Process memory stays bounded: the shared budget plus one
+/// floor per configured output.
+#[derive(Clone, Default)]
+pub struct OutputCopies(Arc<std::sync::atomic::AtomicUsize>);
+impl OutputCopies {
+    /// An output with nothing retained yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// One output reservation; refunds exactly what it charged when dropped.
+struct OutputCharge {
+    output: OutputCopies,
+    bytes: usize,
+    shared: Option<AvcCopyCharge>,
+}
+impl Drop for OutputCharge {
+    fn drop(&mut self) {
+        self.output
+            .0
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// One subscription's copy quota: its own share and its output's.
 #[derive(Clone)]
 pub(crate) struct CopyQuota {
     peer: multiview_moq::allocation::AllocationBudget,
-    output: multiview_moq::allocation::AllocationBudget,
+    output: OutputCopies,
 }
+
+/// Everything one copy holds: its subscription share and its output share.
+struct QuotaCharge {
+    _peer: multiview_moq::allocation::Reservation,
+    _output: OutputCharge,
+}
+
 impl CopyQuota {
-    /// A fresh output-wide budget of [`OUTPUT_COPY_BYTES`].
-    pub(crate) fn output_budget() -> multiview_moq::allocation::AllocationBudget {
-        #[allow(clippy::expect_used)] // A nonzero constant limit cannot be refused.
-        multiview_moq::allocation::AllocationBudget::new(OUTPUT_COPY_BYTES).expect("nonzero quota")
-    }
     /// A subscription of the output owning `output`.
-    pub(crate) fn for_output(output: &multiview_moq::allocation::AllocationBudget) -> Self {
+    pub(crate) fn for_output(output: &OutputCopies) -> Self {
         #[allow(clippy::expect_used)] // A nonzero constant limit cannot be refused.
         Self {
             peer: multiview_moq::allocation::AllocationBudget::new(PEER_COPY_BYTES)
@@ -267,16 +318,39 @@ impl CopyQuota {
     fn reserve(
         &self,
         bytes: usize,
-    ) -> Result<[multiview_moq::allocation::Reservation; 2], ConversionError> {
+        shared: &'static AvcCopyBudget,
+    ) -> Result<QuotaCharge, ConversionError> {
+        use std::sync::atomic::Ordering;
         let peer = self
             .peer
             .reserve(bytes)
             .map_err(|_| ConversionError::Budget)?;
-        let output = self
-            .output
-            .reserve(bytes)
-            .map_err(|_| ConversionError::Budget)?;
-        Ok([peer, output])
+        let counter = &self.output.0;
+        let mut before = counter.load(Ordering::Acquire);
+        loop {
+            let next = before
+                .checked_add(bytes)
+                .filter(|sum| *sum <= OUTPUT_COPY_BYTES)
+                .ok_or(ConversionError::Budget)?;
+            match counter.compare_exchange_weak(before, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(current) => before = current,
+            }
+        }
+        // Charged first: a refused shared charge refunds the output by drop.
+        let mut output = OutputCharge {
+            output: self.output.clone(),
+            bytes,
+            shared: None,
+        };
+        let beyond_floor = bytes.saturating_sub(OUTPUT_FLOOR_BYTES.saturating_sub(before));
+        if beyond_floor > 0 {
+            output.shared = Some(shared.reserve(beyond_floor)?);
+        }
+        Ok(QuotaCharge {
+            _peer: peer,
+            _output: output,
+        })
     }
     #[cfg(test)]
     fn retained(&self) -> (usize, usize) {
@@ -588,7 +662,7 @@ mod tests {
                 codec: multiview_ffmpeg::CodecKind::H264,
                 framing: multiview_ffmpeg::NalFraming::AnnexB,
             },
-            &CopyQuota::for_output(&CopyQuota::output_budget()),
+            &CopyQuota::for_output(&OutputCopies::new()),
         )
         .expect("framed");
         let video = window.video.packets[0].payload.clone();
@@ -598,57 +672,42 @@ mod tests {
         assert_eq!(&video[..], &[0, 0, 0, 2, 0x65, 0x88]);
         assert_eq!(&audio[..], &[0, 0, 0, 1, 0x65, 0x88]);
     }
-    /// Neither one subscription nor every subscription of one output can take
-    /// the whole copy budget: a high-rate output with many viewers refuses its
-    /// own next copy while another output keeps its share.
+    /// Busy outputs together can fill the shared copy budget, yet every other
+    /// output still copies its guaranteed floor; no single subscription or
+    /// output exceeds its own cap.
     #[test]
-    fn a_busy_output_does_not_starve_another_output() {
-        let gate = multiview_output::batch::RecoveryGate::StrictRap {
-            codec: multiview_ffmpeg::CodecKind::H264,
-            framing: multiview_ffmpeg::NalFraming::AnnexB,
-        };
-        let big = |pts| {
-            let mut data = vec![0, 0, 0, 1, 0x65];
-            data.resize(1024 * 1024, 0x88);
-            let mut raw = ffmpeg_next::Packet::copy(&data);
-            raw.set_pts(Some(pts));
-            raw.set_dts(Some(pts));
-            EncodedPacket::with_kind(raw, StreamKind::Video)
-        };
-        let frame = |pts, quota: &CopyQuota| {
-            let mut window = convert_window(
-                vec![big(pts)],
-                Arc::new(()),
-                1,
-                1,
-                Duration::ZERO,
-                &mapping(),
-                |_| true,
-            )
-            .expect("window");
-            frame_avcc(&mut window, gate, quota).map(|()| window)
-        };
-        let busy = CopyQuota::output_budget();
-        let viewers: Vec<CopyQuota> = (0..8).map(|_| CopyQuota::for_output(&busy)).collect();
+    fn busy_outputs_cannot_starve_another_output() {
+        static SHARED: AvcCopyBudget = AvcCopyBudget::new(16 * 1024 * 1024);
+        let mib = |n: usize, quota: &CopyQuota| charge(n * 1024 * 1024, &SHARED, Some(quota));
+        let busy: Vec<OutputCopies> = (0..3).map(|_| OutputCopies::new()).collect();
+        let viewers: Vec<CopyQuota> = busy
+            .iter()
+            .flat_map(|output| (0..4).map(move |_| CopyQuota::for_output(output)))
+            .collect();
         let mut kept = Vec::new();
         let mut refused = 0;
-        for (pts, viewer) in (0..).zip(viewers.iter().cycle().take(40)) {
-            match frame(pts, viewer) {
-                Ok(window) => kept.push(window),
+        for viewer in viewers.iter().cycle().take(96) {
+            match mib(1, viewer) {
+                Ok(held) => kept.push(held),
                 Err(error) => {
                     assert_eq!(error, ConversionError::Budget);
                     refused += 1;
                 }
             }
         }
-        assert!(refused > 0, "the output quota bounds its viewers together");
-        assert!(busy.retained_bytes() <= OUTPUT_COPY_BYTES);
+        assert!(refused > 0, "busy outputs exhausted the shared budget");
+        assert!(SHARED.reserve(1).is_err(), "the shared budget is full");
+        assert!(busy.iter().all(|o| o.retained_bytes() <= OUTPUT_COPY_BYTES));
         assert!(viewers.iter().all(|v| v.retained().0 <= PEER_COPY_BYTES));
-        let other = CopyQuota::for_output(&CopyQuota::output_budget());
-        let window = frame(99, &other).expect("another output still copies");
-        drop((kept, window));
-        assert_eq!(busy.retained_bytes(), 0);
-        assert_eq!(other.retained(), (0, 0));
+        let desk = CopyQuota::for_output(&OutputCopies::new());
+        let floor: Vec<_> = (0..4)
+            .map(|_| mib(1, &desk).expect("the floor is guaranteed"))
+            .collect();
+        assert!(mib(1, &desk).is_err(), "beyond the floor it competes again");
+        drop((kept, floor));
+        assert!(busy.iter().all(|o| o.retained_bytes() == 0));
+        assert_eq!(desk.retained(), (0, 0));
+        assert_eq!(SHARED.used.load(std::sync::atomic::Ordering::Acquire), 0);
     }
     #[test]
     fn wire_timestamp_boundary_and_overflow_release_whole_permit() {

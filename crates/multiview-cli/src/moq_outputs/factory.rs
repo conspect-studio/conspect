@@ -1537,7 +1537,7 @@ fn publish(
         window,
         PeerPublish {
             gate: None,
-            copies: &super::CopyQuota::for_output(&super::CopyQuota::output_budget()),
+            copies: &super::CopyQuota::for_output(&super::OutputCopies::new()),
         },
     )
 }
