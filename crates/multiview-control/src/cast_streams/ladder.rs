@@ -57,11 +57,6 @@ pub const STAGES: &[&str] = &[
     "codec",
 ];
 
-/// The stage of a failure that was the rung's CODEC, not the rung: the
-/// receiver dropped that codec from its caps and asks for the same rung again
-/// (an HEVC `MoQ` lease that presented no frame retries `MoQ` with H.264). It is
-/// recorded and logged like every failure but does not leave the rung out.
-pub const CODEC_STAGE: &str = "codec";
 /// Rungs that need the receiver's presented-frame counter (`caps.frames`)
 /// for their stall watchdog: left out when it is absent ("Cast media
 /// status", rule 1).
@@ -120,6 +115,10 @@ pub struct ReceiverCaps {
     /// Video codec families MSE decodes, best first (`hevc`, `h264`): the
     /// HLS and `MoQ` rungs. `None`: the probe did not report it.
     pub mse_video: Option<Vec<String>>,
+    /// Why the receiver kept or dropped HEVC (its decoder's own answer, at
+    /// most 48 printable characters): `supported=1 smooth=0 efficient=0`,
+    /// `no-api`, `timeout`, ... `None`: not reported.
+    pub hevc_check: Option<String>,
     /// Video codec families `RTCRtpReceiver` takes, best first: the WebRTC
     /// rung. `None`: the probe did not report it.
     pub rtc_video: Option<Vec<String>>,
@@ -191,9 +190,8 @@ pub struct ReceiverProbe {
 pub struct Fallback {
     /// The rung that failed.
     pub rung: String,
-    /// `connect`, `first-frame`, `stall`, `latency`, `hook` (the WebRTC
-    /// media-element hook did not take) or `codec` (the `MoQ` rung's codec,
-    /// HEVC, presented no frame; the rung is retried without it).
+    /// `connect`, `first-frame`, `stall`, `latency` or `hook` (the WebRTC
+    /// media-element hook did not take).
     pub stage: String,
     /// The receiver's figure for it (ms), if any.
     pub ms: Option<u64>,
@@ -205,7 +203,7 @@ pub struct Fallback {
 }
 
 /// Longest `failed.detail` kept.
-pub const MAX_DETAIL: usize = 80;
+pub const MAX_DETAIL: usize = 240;
 
 /// Steady-state tick-to-present latency over the receiver's last window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -671,6 +669,13 @@ fn caps(value: &Value) -> Checked<ReceiverCaps> {
         wt: opt_bool(obj, "wt")?,
         wt_protocols: opt_bool(obj, "wt_protocols")?,
         mse_video: codec_families(obj, "mse_video")?,
+        hevc_check: obj
+            .get("hevc_check")
+            .and_then(Value::as_str)
+            .filter(|c| {
+                !c.is_empty() && c.len() <= 48 && c.bytes().all(|b| (0x20..0x7f).contains(&b))
+            })
+            .map(str::to_owned),
         rtc_video: codec_families(obj, "rtc_video")?,
         mse: opt_bool(obj, "mse")?,
         vdec: opt_support(obj, "vdec")?,
@@ -915,6 +920,15 @@ mod tests {
         let caps = req.probe.unwrap().caps;
         assert_eq!(caps.wt_protocols, Some(false));
         assert_eq!(caps.mse_video.unwrap(), ["hevc", "h264"]);
+        assert_eq!(caps.hevc_check, None);
+        let req = parse(&serde_json::json!({"v": 1, "caps": {"hevc_check": "supported=1 smooth=0 efficient=0"}})).unwrap();
+        assert_eq!(
+            req.probe.unwrap().caps.hevc_check.as_deref(),
+            Some("supported=1 smooth=0 efficient=0")
+        );
+        let req =
+            parse(&serde_json::json!({"v": 1, "caps": {"hevc_check": "x".repeat(49)}})).unwrap();
+        assert_eq!(req.probe.unwrap().caps.hevc_check, None);
         assert_eq!(caps.rtc_video.unwrap(), ["h264"]);
         for bad in [
             serde_json::json!(["av1"]),
@@ -1219,6 +1233,10 @@ mod tests {
                 Some("player error 905"),
             ),
             (serde_json::json!("x".repeat(MAX_DETAIL + 1)), None),
+            (
+                serde_json::json!("x".repeat(MAX_DETAIL)),
+                Some(&*"x".repeat(MAX_DETAIL)),
+            ),
             (serde_json::json!("line\nbreak"), None),
             (serde_json::json!(42), None),
         ] {

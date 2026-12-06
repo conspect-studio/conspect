@@ -363,7 +363,7 @@
   P.confirmMseVideo = function (env, size) {
     // Without the stream's own figures there is nothing honest to ask: no HEVC.
     if (!(size.bitrate > 0) || !(size.framerate > 0) || !(size.codedWidth > 0) || !(size.codedHeight > 0)) {
-      return function (families, cb) { cb(families.filter(function (f) { return f !== 'hevc'; })); };
+      return function (families, cb) { cb(families.filter(function (f) { return f !== 'hevc'; }), families.indexOf('hevc') >= 0 ? 'no-stream-figures' : null); };
     }
     return function (families, cb) {
       var MC = env.navigator && env.navigator.mediaCapabilities;
@@ -371,42 +371,30 @@
       var left = 0;
       var answered = false;
       var keep = {};
-      function finish() { if (!answered) { answered = true; for (var i = 0; i < families.length; i++) { if (keep[families[i]]) { out.push(families[i]); } } cb(out); } }
+      var why = null;
+      function finish() { if (!answered) { answered = true; for (var i = 0; i < families.length; i++) { if (keep[families[i]]) { out.push(families[i]); } } cb(out, why); } }
       for (var i = 0; i < families.length; i++) {
         var family = families[i];
         if (family !== 'hevc') { keep[family] = true; continue; }
-        if (!MC || typeof MC.decodingInfo !== 'function') { continue; }
+        if (!MC || typeof MC.decodingInfo !== 'function') { why = 'no-api'; continue; }
         left += 1;
         (function (fam) {
           var config = { type: 'media-source', video: { contentType: 'video/mp4; codecs="' + HEVC_CONFIRM_CODEC + '"',
             width: size.codedWidth, height: size.codedHeight, bitrate: size.bitrate, framerate: size.framerate } };
           var settled = false;
-          var once = function (ok) { if (!settled) { settled = true; keep[fam] = ok; left -= 1; if (left === 0) { finish(); } } };
+          var once = function (ok, reason) { if (!settled) { settled = true; keep[fam] = ok; why = reason; left -= 1; if (left === 0) { finish(); } } };
           try {
-            MC.decodingInfo(config).then(function (r) { once(!!(r && r.supported === true && r.smooth === true)); },
-              function () { once(false); });
-          } catch (e) { once(false); }
-          setTimeout(function () { once(false); }, 2000);
+            MC.decodingInfo(config).then(function (r) {
+              var sup = !!(r && r.supported === true); var smooth = !!(r && r.smooth === true);
+              once(sup && smooth, 'supported=' + (sup ? 1 : 0) + ' smooth=' + (smooth ? 1 : 0) +
+                ' efficient=' + (r && r.powerEfficient === true ? 1 : 0));
+            }, function () { once(false, 'rejected'); });
+          } catch (e) { once(false, 'threw'); }
+          setTimeout(function () { once(false, 'timeout'); }, 2000);
         }(family));
       }
       if (left === 0) { finish(); }
     };
-  };
-
-  var NO_HEVC_KEY = 'conspect.cast.nohevc';
-  /** Whether HEVC failed on this device in the last `seconds` (an HEVC MoQ attempt that presented no frame). */
-  P.hevcFailed = function (storage, nowMs) {
-    try { var until = Number(storage && storage.getItem(NO_HEVC_KEY)); return until > nowMs; } catch (e) { return false; }
-  };
-  /** Remember that HEVC failed on this device: it is not offered again for `seconds`. */
-  P.rememberHevcFailure = function (storage, seconds, nowMs) {
-    try { storage.setItem(NO_HEVC_KEY, String(nowMs + seconds * 1000)); } catch (e) { /* no storage */ }
-  };
-  /** Drop HEVC from the reported MSE families (after it failed here). */
-  P.withoutHevc = function (r) {
-    if (r && r.caps && r.caps.mse_video) {
-      r.caps.mse_video = r.caps.mse_video.filter(function (f) { return f !== 'hevc'; });
-    }
   };
 
   /** The video codecs RTCRtpReceiver can take, best first ('hevc' as H265, 'h264'). */
@@ -503,7 +491,14 @@
     pending += 1;          // this function's own turn
     if (confirm) { pending += 1; }
     if (audio) { pending += 1; }
-    if (confirm) { confirm(caps.mse_video, function (kept) { caps.mse_video = kept; pending -= 1; done(); }); }
+    if (confirm) {
+      confirm(caps.mse_video, function (kept, why) {
+        caps.mse_video = kept;
+        // Why HEVC was kept or dropped (the device's own answer), at most 48 printable characters.
+        if (why) { caps.hevc_check = String(why).replace(/[^\x20-\x7e]/g, '?').slice(0, 48); }
+        pending -= 1; done();
+      });
+    }
     if (audio) {
       settle(env.AudioDecoder.isConfigSupported({ codec: codecs.audio, sampleRate: 48000, numberOfChannels: 2 }),
         function (r) { caps.adec = r; pending -= 1; done(); });
@@ -668,7 +663,6 @@
     P.detectCaps(env, codecs, video, function (caps) {
       if (r.stopped) { return; }
       r.caps = caps;
-      if (P.hevcFailed(storage, Date.now())) { P.withoutHevc(r); }
       var body = {
         v: 1,
         receiver: { kind: 'web', build: P.BUILD, ua: String(env.navigator ? env.navigator.userAgent : '').slice(0, 200) },
@@ -768,6 +762,6 @@
   /** Restart the warm-up of the latency windows from now (after the first frame of a new rung). */
   P.latencyFrom = function (us) { if (run) { run.latency.reset(us); } };
 
-  P.BUILD = 'probe-6';
+  P.BUILD = 'probe-7';
   root.ConspectProbe = P;
 }(this));

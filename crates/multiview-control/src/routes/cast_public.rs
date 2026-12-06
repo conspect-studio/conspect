@@ -378,15 +378,7 @@ async fn take_ladder(state: &AppState, headers: &HeaderMap, token: &str, body: B
         .as_ref()
         .and_then(|engine| engine.clock(&again.config_id, t1.saturating_mul(1000)));
     let offered = if request.full {
-        // A codec failure keeps its rung in this answer (the receiver retries
-        // it without that codec); any other failure leaves the rung out.
-        let failed = request
-            .failed
-            .as_ref()
-            // Only `MoQ` retries without a codec (HEVC, then H.264): a codec
-            // stage claimed for any other rung steps it down like any failure.
-            .filter(|f| !(f.rung == "moq" && f.stage == crate::cast_streams::ladder::CODEC_STAGE))
-            .map(|f| f.rung.clone());
+        let failed = request.failed.as_ref().map(|f| f.rung.clone());
         if let Some(f) = request.failed.as_ref() {
             tracing::info!(
                 stream = %again.stream_id,
@@ -529,6 +521,10 @@ fn attach_best(
                 // Which codec the engine chose for this receiver (no token).
                 if let Some(codec) = attach.pointer("/video/codec").and_then(|c| c.as_str()) {
                     notes.push(format!("moq: video {codec}"));
+                }
+                // The receiver's own answer about HEVC, so the codec choice is explained.
+                if let Some(check) = probe.and_then(|p| p.caps.hevc_check.as_deref()) {
+                    notes.push(format!("hevc check: {check}"));
                 }
                 log_verdict(&admitted.stream_id, "moq", &rest, &notes);
                 return Offered {

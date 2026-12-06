@@ -517,36 +517,14 @@
     var s = st;
     if (!s || s.rungName !== rung) { return; }
     var ms = Math.max(0, Math.round(nowMs() - s.attemptAt));
-    info('rung', rung, 'failed:', stage, clean(detail));
-    // An HEVC MoQ lease that failed is the codec's failure first, not the transport's: remember HEVC as unusable on
-    // this device, report it, and try MoQ once more with what the engine offers now (H.264). A second failure of
-    // the rung is the transport's.
-    var c = ctx();
-    if (rung === 'moq' && !s.hevcRetried && s.lease && s.lease.video && /^hvc1\./.test(s.lease.video.codec || '') && c) {
-      s.hevcRetried = true;
-      if (P.rememberHevcFailure && storage()) { P.rememberHevcFailure(storage(), REMEMBER_S, Date.now()); }
-      if (P.withoutHevc) { P.withoutHevc(c); }
-      pushStep('moq', 'moq', stage);
-      P.onWindow = null; P.onStall = null;
-      if (s.deadline) { clearTimeout(s.deadline); s.deadline = null; }
-      if (s.renewTimer) { clearTimeout(s.renewTimer); s.renewTimer = null; }
-      closeRung(s);
-      s.tried.moq = false;
-      s.firstFrame = false; s.swapped = false; s.busy = true;
-      if (s.hlsReplaced) { s.quietUntil = nowMs() + 4000; }
-      var mine = ++s.attempt;
-      // Reported (stage `codec`): the engine records and logs it, and keeps MoQ in its answer.
-      var codecWhy = String(clean(detail) || '').replace(/[^\x20-\x7e]/g, '?').slice(0, 80);
-      P.call({ rung: 'moq', stage: 'codec', ms: ms, detail: ('hevc: ' + codecWhy).slice(0, 80) }, function (answer) {
-        if (!cur(s, mine)) { return; }
-        var a = answer && answer.attach;
-        // MoQ again only once; any other answer means MoQ is done for this load (the ladder only steps down).
-        if (!(a && a.rung === 'moq')) { s.tried.moq = true; }
-        if (a && (a.rung === 'moq' || a.rung === 'webrtc') && !s.tried[a.rung]) { s.busy = false; tryRung(a, answer.then || [], true); return; }
-        toHls();
-      });
-      return;
-    }
+    // Taken before the player is closed. What the receiver saw, printable ASCII and bounded (the engine drops anything else): the cause, the lease's
+    // codec, and the player's own figures at the moment of failure (frames in/appended/decoded, playhead, buffered).
+    var snap = '';
+    try { snap = s.player && typeof s.player.snapshot === 'function' ? JSON.stringify(s.player.snapshot()) : ''; } catch (e) { snap = ''; }
+    var codec = s.lease && s.lease.video ? s.lease.video.codec : '';
+    var why = (String(clean(detail) || '') + (codec ? ' codec=' + codec : '') + (snap ? ' ' + snap : ''))
+      .replace(/[^\x20-\x7e]/g, '?').slice(0, 240);
+    info('rung', rung, 'failed:', stage, why);
     if (P.rememberFailure && storage()) { P.rememberFailure(storage(), rung, REMEMBER_S, Date.now()); }
     P.onWindow = null; P.onStall = null;
     if (s.deadline) { clearTimeout(s.deadline); s.deadline = null; }
@@ -561,8 +539,6 @@
     var my = ++s.attempt;
     pushStep(rung, 'hls', stage);
     if (s.lock) { s.lock = 'hls'; s.busy = false; toHls(); return; }     // a failed locked rung: HLS, still locked, no further climb
-    // What the receiver saw, printable ASCII and bounded (the engine drops anything else).
-    var why = String(clean(detail) || '').replace(/[^\x20-\x7e]/g, '?').slice(0, 80);
     P.call({ rung: rung, stage: stage, ms: ms, detail: why || undefined }, function (answer) {
       if (!cur(s, my)) { return; }
       var a = answer && answer.attach;

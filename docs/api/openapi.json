@@ -18314,7 +18314,7 @@
           },
           "stage": {
             "type": "string",
-            "description": "`connect`, `first-frame`, `stall`, `latency`, `hook` (the WebRTC\nmedia-element hook did not take) or `codec` (the `MoQ` rung's codec,\nHEVC, presented no frame; the rung is retried without it)."
+            "description": "`connect`, `first-frame`, `stall`, `latency` or `hook` (the WebRTC\nmedia-element hook did not take)."
           }
         }
       },
@@ -24089,6 +24089,13 @@
                 "type": "null"
               }
             ]
+          },
+          "hevc_check": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the receiver kept or dropped HEVC (its decoder's own answer, at\nmost 48 printable characters): `supported=1 smooth=0 efficient=0`,\n`no-api`, `timeout`, ... `None`: not reported."
           },
           "mse": {
             "type": [

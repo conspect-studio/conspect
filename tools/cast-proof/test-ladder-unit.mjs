@@ -126,47 +126,23 @@ function ctx(extra = {}) {
   check('subtitles needed: the MoQ rung is not started', sb.moqOpts === null); sb.moqOpts = before;
   L.stop();
   check('stop closes everything and clears the state', L.rung() === null);
-  // A failed HEVC MoQ attempt is the codec's failure: HEVC is remembered as unusable and dropped from the caps, MoQ
-  // is tried once more (with the H.264 lease the engine now offers), and only a second failure steps down.
+  // A MoQ failure is reported with what the player saw (cause, lease codec, its own figures), taken before the
+  // player is closed, and steps down to the next rung: the codec is not blamed without evidence.
   {
-    const ctxCaps = { mse_video: ['hevc', 'h264'] };
-    const savedCtx = probe.ctx;
-    probe.ctx = () => ({ firstFrameMs: null, caps: ctxCaps });
-    probe.withoutHevc = (r) => { r.caps.mse_video = r.caps.mse_video.filter((f) => f !== 'hevc'); };
-    let hevcRemembered = 0;
-    probe.rememberHevcFailure = () => { hevcRemembered += 1; };
     const before = calls.length;
-    sb.moqOpts = null;
+    sb.moqOpts = null; sb.rtcOpts = null;
     begin();
     const hevcLease = { ...lease, video: { codec: 'hvc1.1.6.L120.90', coded_width: 1920, coded_height: 1080 } };
+    const savedOpen = sb.ConspectMoq.open;
+    sb.ConspectMoq.open = (l, opts) => { const p = savedOpen(l, opts); p.snapshot = () => ({ vin: 31, vapp: 30, ct: 1.2, rs: 2, vb: '0.4-1.25' }); return p; };
     L.onAnswer({ v: 1, attach: hevcLease, then: ['webrtc', 'hls'] });
-    const firstOpts = sb.moqOpts;
-    probe.next.push({ v: 1, attach: lease, then: ['webrtc', 'hls'] });
-    firstOpts.onFail('stall', 'no frame for 2 s');
-    check('an HEVC MoQ failure retries MoQ with the H.264 lease', sb.moqOpts !== firstOpts && !!sb.moqOpts, '');
-    check('the HEVC failure is remembered and HEVC is dropped from the caps', hevcRemembered === 1 && JSON.stringify(ctxCaps.mse_video) === '["h264"]', JSON.stringify(ctxCaps));
-    check('the HEVC failure is reported as a codec failure (MoQ kept)', calls.length === before + 1 && calls[calls.length - 1] && calls[calls.length - 1].rung === 'moq' && calls[calls.length - 1].stage === 'codec' && /^hevc: /.test(calls[calls.length - 1].detail), JSON.stringify(calls.slice(before)));
     probe.next.push({ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: ['hls'] });
-    sb.rtcOpts = null;
     sb.moqOpts.onFail('stall', 'no frame for 2 s');
-    check('a second MoQ failure (H.264) steps down to WebRTC', !!sb.rtcOpts && calls[calls.length - 1] && calls[calls.length - 1].rung === 'moq', JSON.stringify(calls.slice(before)));
+    const report = calls[calls.length - 1];
+    check('a MoQ stall is reported as MoQ with the codec and the player snapshot', calls.length === before + 1 && report.rung === 'moq' && report.stage === 'stall' && /no frame for 2 s codec=hvc1\.1\.6\.L120\.90 \{"vin":31,"vapp":30,"ct":1\.2,"rs":2,"vb":"0\.4-1\.25"\}/.test(report.detail) && report.detail.length <= 240, JSON.stringify(report));
+    check('it steps down to WebRTC', !!sb.rtcOpts);
     L.stop();
-    // The engine answers the codec failure with WebRTC (MoQ not served now): when WebRTC then fails, the ladder
-    // steps down to HLS, never back up to MoQ.
-    sb.moqOpts = null; sb.rtcOpts = null;
-    ctxCaps.mse_video = ['hevc', 'h264'];
-    begin();
-    L.onAnswer({ v: 1, attach: hevcLease, then: ['webrtc', 'hls'] });
-    probe.next.push({ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: ['hls'] });
-    const hevcOpts = sb.moqOpts;
-    hevcOpts.onFail('stall', 'no frame for 2 s');
-    check('a codec failure answered with WebRTC starts WebRTC', !!sb.rtcOpts, '');
-    probe.next.push({ v: 1, attach: lease, then: ['hls'] });
-    sb.moqOpts = null;
-    sb.rtcOpts.onFail('stall', 'peer connection closed');
-    check('WebRTC failing after the codec failure never climbs back to MoQ', sb.moqOpts === null && L.rung() === 'hls', `moq=${!!sb.moqOpts} rung=${L.rung()}`);
-    L.stop();
-    probe.ctx = savedCtx;
+    sb.ConspectMoq.open = savedOpen;
   }
   // An HEVC lease (the engine chose hvc1 for a receiver that decodes it) is accepted and played, never refused.
   sb.moqOpts = null;
