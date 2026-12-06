@@ -420,5 +420,49 @@ function ctx(extra = {}) {
   check('the successor keeps its held video and drops its held old audio', JSON.stringify(succ.held.map((h) => h.kind + h.ts)) === '["video1","video3"]' && succ.heldBytes === 9 && JSON.stringify(switched) === '[1]', JSON.stringify(succ));
 }
 
+// ---- review: rapid switches while a codec change drains; held media is bounded like any pending queue
+{
+  const sb = ctx(); load('moq.js', sb);
+  const T = sb.ConspectMoq.Track;
+  const mk = () => {
+    const ops = []; let hard = null;
+    const p = { ms: { readyState: 'open' }, hard: (c) => { hard = c; }, soft() {}, currentTime: () => 0 };
+    const t = new T('audio', 'A', new Uint8Array(1), p);
+    t.sb = { updating: false, buffered: { length: 0 }, appendBuffer: (b) => ops.push(['append', b.length]), changeType: (m) => ops.push(['ct', m]), addEventListener() {}, remove() {} };
+    return { t, ops, hard: () => hard };
+  };
+  // A -> B (codec change behind queued A audio) -> C (same mime as B): C's init must not append before changeType(B).
+  {
+    const { t, ops } = mk();
+    t.inflight = new Uint8Array(1); t.queue = [new Uint8Array(6)]; t.bytes = 6;
+    t.reinit(new Uint8Array(12), 'B');
+    t.push(new Uint8Array(21), 1);                    // B media, superseded by the next switch
+    t.reinit(new Uint8Array(13), 'B');                // C: same codec string as B
+    t.push(new Uint8Array(31), 2);                    // C media
+    for (let i = 0; i < 3; i++) { t.inflight = null; t.pump(); }
+    check('A->B->C: old audio, then one changeType, then C init + C media only', JSON.stringify(ops) === JSON.stringify([['append', 6], ['ct', 'B'], ['append', 13 + 31]]), JSON.stringify(ops));
+  }
+  // A -> B -> A (back to the old codec while it drains): the transition retargets to A's init (changeType to A is harmless).
+  {
+    const { t, ops } = mk();
+    t.inflight = new Uint8Array(1); t.queue = [new Uint8Array(6)]; t.bytes = 6;
+    t.reinit(new Uint8Array(12), 'B');
+    t.reinit(new Uint8Array(14), 'A');
+    t.push(new Uint8Array(41), 3);
+    for (let i = 0; i < 3; i++) { t.inflight = null; t.pump(); }
+    check('A->B->A: old audio, then the latest init and media, never B', JSON.stringify(ops) === JSON.stringify([['append', 6], ['ct', 'A'], ['append', 14 + 41]]), JSON.stringify(ops));
+  }
+  // Held media is bounded by bytes, not only by count.
+  {
+    const { t, hard } = mk();
+    t.inflight = new Uint8Array(1); t.queue = [new Uint8Array(6)]; t.bytes = 6;
+    t.reinit(new Uint8Array(12), 'B');
+    t.push(new Uint8Array(3 * 1024 * 1024), 1);
+    const early = hard();
+    t.push(new Uint8Array(2 * 1024 * 1024), 2);
+    check('held media over the pending byte bound resets, not grows', early === null && /did not drain/.test(String(hard())), String(hard()));
+  }
+}
+
 console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
 process.exit(failed);

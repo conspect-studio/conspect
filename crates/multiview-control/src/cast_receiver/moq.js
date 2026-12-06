@@ -134,9 +134,11 @@
   Track.prototype.clearTimer = function () { if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; } };
   Track.prototype.push = function (frag, ts) {
     if (this.typeAfter) {
-      // A codec change waits for the old codec's audio to drain: the new track's media waits behind it.
-      this.typeAfter.held.push(frag);
-      if (this.typeAfter.held.length > MAX_PENDING_FRAGMENTS) { this.player.hard('audio switch: codec change did not drain'); }
+      // A codec change waits for the old codec's audio to drain: the new track's media waits behind it, under the
+      // same bounds as any pending queue.
+      var ta = this.typeAfter;
+      ta.held.push(frag); ta.heldBytes += frag.length;
+      if (ta.held.length > MAX_PENDING_FRAGMENTS || ta.heldBytes > MAX_PENDING_BYTES) { this.player.hard('audio switch: codec change did not drain'); }
       return;
     }
     this.queue.push(frag); this.bytes += frag.length;
@@ -163,11 +165,18 @@
    */
   Track.prototype.reinit = function (init, mime) {
     var sb = this.sb;
+    if (this.typeAfter) {
+      // A transition is already waiting for the old codec to drain: retarget it (whatever the codecs), and forget the
+      // media held for the superseded selection. Only the old codec's drain stays queued.
+      this.typeAfter.mime = mime; this.typeAfter.init = init; this.typeAfter.held = []; this.typeAfter.heldBytes = 0;
+      this.mime = mime; this.init = init;
+      return true;
+    }
     if (mime !== this.mime && !(sb && typeof sb.changeType === 'function')) { return false; }
     // What is queued is the old track's audio, laid down before the switch: it is appended first, then the new
     // init (a queued codec change applies at that boundary), then the new track's media.
     if (mime !== this.mime) {
-      if (this.queue.length || this.inflight || this.retry) { this.typeAfter = { mime: mime, init: init, held: [] }; this.mime = mime; this.init = init; return true; }
+      if (this.queue.length || this.inflight || this.retry) { this.typeAfter = { mime: mime, init: init, held: [], heldBytes: 0 }; this.mime = mime; this.init = init; return true; }
       this.pendingType = mime; this.mime = mime;
     }
     this.init = init;
@@ -177,7 +186,7 @@
   };
   Track.prototype.dropPending = function () {
     this.queue = []; this.bytes = 0; this.firstTs = null; this.lastTs = null;
-    if (this.typeAfter) { this.typeAfter.held = []; }
+    if (this.typeAfter) { this.typeAfter.held = []; this.typeAfter.heldBytes = 0; }
   };
   Track.prototype.pump = function () {
     var sb = this.sb;
