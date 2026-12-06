@@ -398,6 +398,13 @@ impl BackOff {
         self.tick_ns / 2
     }
 
+    /// Start a fresh window (Program's histogram was replaced: counts from
+    /// two histograms never form a window). The halved state holds until
+    /// the new window decides.
+    pub fn rebase(&mut self) {
+        self.window = None;
+    }
+
     /// Whether the cadence is halved now.
     #[must_use]
     pub const fn halved(&self) -> bool {
@@ -506,15 +513,20 @@ fn lower_priority() {
 fn run(inputs: &AuxInputs, failed: &AtomicBool, halved: &AtomicBool) {
     let mut state = AuxState::default();
     let mut backoff = BackOff::new(inputs.tick_ns);
+    let mut watched: Option<Arc<multiview_engine::lateness::TickLateness>> = None;
     while let Ok(tick) = inputs.rx.recv() {
         if let Some(metrics) = inputs
             .program_lateness
             .as_ref()
             .and_then(|slot| slot.load())
         {
-            // Idempotent; re-applied every tick so a replaced Program
-            // histogram is watched too.
-            metrics.watch_over_ns(backoff.threshold_ns());
+            if !watched.as_ref().is_some_and(|w| Arc::ptr_eq(w, &metrics)) {
+                // A new Program histogram (first run or a replacement):
+                // watch it and start a fresh window on it.
+                metrics.watch_over_ns(backoff.threshold_ns());
+                backoff.rebase();
+                watched = Some(Arc::clone(&metrics));
+            }
             let now = backoff.observe(std::time::Instant::now(), metrics.snapshot());
             halved.store(now, Ordering::Relaxed);
         }
@@ -1999,6 +2011,36 @@ codec = "h264"
             lateness.record(16_700_000, 0);
         }
         assert!(backoff.observe(t0 + Duration::from_secs(20), lateness.snapshot()));
+    }
+
+    /// A replaced Program histogram (fewer over ticks than the old one) is
+    /// rebased: a genuinely late new Program halves within one window.
+    #[test]
+    fn the_back_off_rebases_on_a_replaced_program_histogram() {
+        let tick_ns = 33_366_667;
+        let half = tick_ns / 2;
+        let old = multiview_engine::lateness::TickLateness::shared();
+        let mut backoff = BackOff::new(tick_ns);
+        old.watch_over_ns(half);
+        let t0 = Instant::now();
+        backoff.observe(t0, old.snapshot());
+        for _ in 0..300 {
+            old.record(20_000_000, 0);
+        }
+        assert!(backoff.observe(t0 + Duration::from_secs(10), old.snapshot()));
+        for _ in 0..300 {
+            old.record(1_000_000, 0);
+        }
+        assert!(!backoff.observe(t0 + Duration::from_secs(20), old.snapshot()));
+        // Program replaced; the new one is late from its first tick.
+        let new = multiview_engine::lateness::TickLateness::shared();
+        new.watch_over_ns(half);
+        backoff.rebase();
+        backoff.observe(t0 + Duration::from_secs(21), new.snapshot());
+        for _ in 0..30 {
+            new.record(20_000_000, 0);
+        }
+        assert!(backoff.observe(t0 + Duration::from_secs(31), new.snapshot()));
     }
 
     /// Chaos (overlay builds): a routed layout with overlays on whose source

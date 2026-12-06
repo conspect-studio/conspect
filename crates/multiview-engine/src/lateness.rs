@@ -49,9 +49,10 @@ pub struct TickLateness {
     sum_ns: AtomicU64,
     max_ns: AtomicU64,
     /// Ticks later than `over_ns` (exact, not bucketed); see
-    /// [`TickLateness::watch_over_ns`].
+    /// [`TickLateness::watch_over_ns`]. Never reset.
     over: AtomicU64,
-    /// The exact threshold `over` counts against; 0 = not watched.
+    /// The exact threshold `over` counts against; 0 = not watched yet. Set
+    /// once.
     over_ns: AtomicU64,
 }
 
@@ -104,12 +105,23 @@ impl TickLateness {
 
     /// Count, exactly, the ticks later than `threshold_ns` from now on (the
     /// buckets only resolve a quantile to a bucket edge: at 29.97 fps half a
-    /// tick is 16.683 ms, inside the bucket whose edge is 16.7 ms). A
-    /// different threshold restarts the count. `0` stops counting. Wait-free.
-    pub fn watch_over_ns(&self, threshold_ns: u64) {
-        if self.over_ns.load(Ordering::Relaxed) != threshold_ns {
-            self.over_ns.store(threshold_ns, Ordering::Relaxed);
-            self.over.store(0, Ordering::Relaxed);
+    /// tick is 16.683 ms, inside the bucket whose edge is 16.7 ms).
+    ///
+    /// Set once: the first non-zero threshold wins and the count is never
+    /// reset, so no increment counted under it can be lost to a concurrent
+    /// re-watch. Returns whether `threshold_ns` is the watched threshold.
+    /// A window spanning the start of the watch is undecided
+    /// ([`LatenessSnapshot::quantile_exceeds`]). Wait-free.
+    pub fn watch_over_ns(&self, threshold_ns: u64) -> bool {
+        if threshold_ns == 0 {
+            return false;
+        }
+        match self
+            .over_ns
+            .compare_exchange(0, threshold_ns, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => true,
+            Err(current) => current == threshold_ns,
         }
     }
 
@@ -273,12 +285,10 @@ impl LatenessSnapshot {
             count: self.count.saturating_sub(earlier.count),
             sum_ns: self.sum_ns.saturating_sub(earlier.sum_ns),
             max_ns: self.max_ns,
-            over: if self.over_ns == earlier.over_ns {
-                self.over.saturating_sub(earlier.over)
-            } else {
-                self.over
-            },
-            over_ns: self.over_ns,
+            over: self.over.saturating_sub(earlier.over),
+            // Both ends must be under the watch for the count to cover the
+            // window; otherwise the window is undecided.
+            over_ns: self.over_ns.filter(|_| earlier.over_ns == self.over_ns),
         }
     }
 
@@ -426,12 +436,65 @@ mod tests {
         // Another threshold, or an empty window, is undecided.
         assert_eq!(w.quantile_exceeds(990, half + 1), None);
         assert_eq!(start.since(&start).quantile_exceeds(990, half), None);
-        // Re-watching another threshold restarts the count.
-        h.watch_over_ns(1);
-        assert_eq!(h.snapshot().over, 0);
-        h.watch_over_ns(0);
+        // The threshold is set once: a different one is refused and the
+        // count is never reset.
+        assert!(h.watch_over_ns(half));
+        assert!(!h.watch_over_ns(1));
+        assert!(!h.watch_over_ns(0));
+        assert_eq!(h.snapshot().over, 3);
+        assert_eq!(h.snapshot().over_ns, Some(half));
+    }
+
+    /// A window that starts before the watch is undecided: its count would
+    /// cover only part of it.
+    #[test]
+    fn a_window_spanning_the_start_of_the_watch_is_undecided() {
+        let half = 16_683_333;
+        let h = TickLateness::default();
+        let before = h.snapshot();
+        for _ in 0..100 {
+            h.record(4_000_000, 0);
+        }
+        assert!(h.watch_over_ns(half));
         h.record(20_000_000, 0);
-        assert_eq!(h.snapshot().over, 0, "unwatched counts nothing");
+        assert_eq!(
+            h.snapshot().since(&before).quantile_exceeds(990, half),
+            None
+        );
+        let watched = h.snapshot();
+        for _ in 0..10 {
+            h.record(20_000_000, 0);
+        }
+        assert_eq!(
+            h.snapshot().since(&watched).quantile_exceeds(990, half),
+            Some(true)
+        );
+    }
+
+    /// Concurrent watchers and a recorder: every over tick recorded after a
+    /// watch returned is counted (no reset can erase one).
+    #[test]
+    fn concurrent_watches_never_lose_a_counted_tick() {
+        let half = 16_683_333;
+        let h = Arc::new(TickLateness::default());
+        assert!(h.watch_over_ns(half));
+        let watchers: Vec<_> = (0..4)
+            .map(|_| {
+                let h = Arc::clone(&h);
+                std::thread::spawn(move || {
+                    for i in 0..10_000u64 {
+                        let _ = h.watch_over_ns(half + i % 3);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..10_000 {
+            h.record(20_000_000, 0);
+        }
+        for w in watchers {
+            assert!(w.join().is_ok());
+        }
+        assert_eq!(h.snapshot().over, 10_000);
     }
 
     #[test]
