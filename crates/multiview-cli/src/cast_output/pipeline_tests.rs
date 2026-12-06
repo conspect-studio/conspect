@@ -528,12 +528,15 @@ fn files(dir: &Path) -> Vec<String> {
 /// the counter check alone does not prove a consistent snapshot. Such a
 /// torn read settles within one pair, so retry until the lists agree.
 fn validated(ctl: &Ctl) -> CastCheckReport {
-    for _ in 0..400 {
+    let mut last = None;
+    for _ in 0..40 {
         let before = ctl.cast.gate.status().video_segments;
         let report = check_cast_dir(ctl.dir());
         std::thread::sleep(Duration::from_millis(30));
         let stood_still = ctl.cast.gate.status().video_segments == before;
-        let consistent = !report.has_audio || report.audio_segments == report.video_segments;
+        let counts = (report.audio_segments, report.video_segments);
+        last = Some(counts);
+        let consistent = !report.has_audio || counts.0 == counts.1;
         if stood_still && consistent {
             assert_eq!(
                 report.errors,
@@ -544,7 +547,9 @@ fn validated(ctl: &Ctl) -> CastCheckReport {
             return report;
         }
     }
-    panic!("the cast directory never stood still between two publishes");
+    panic!(
+        "the cast directory never stood still or agreed (audio, video) between two publishes; last counts: {last:?}"
+    );
 }
 
 /// The generation in the first segment name `video.m3u8` lists.
