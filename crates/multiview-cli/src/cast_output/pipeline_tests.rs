@@ -518,13 +518,23 @@ fn files(dir: &Path) -> Vec<String> {
 
 /// Validate the directory between two publishes of the running packager: a
 /// report is accepted only when no segment was published while (or just
-/// after) it was read.
+/// after) it was read, and the audio and video playlists list the same
+/// number of segments.
+///
+/// The packager writes the audio playlist before the video playlist of one
+/// segment pair, and the gate's counter moves only after the whole pair is
+/// written. A read that lands inside that window sees audio one segment
+/// ahead of video while the counter still shows the old count (#720), so
+/// the counter check alone does not prove a consistent snapshot. Such a
+/// torn read settles within one pair, so retry until the lists agree.
 fn validated(ctl: &Ctl) -> CastCheckReport {
-    for _ in 0..40 {
+    for _ in 0..400 {
         let before = ctl.cast.gate.status().video_segments;
         let report = check_cast_dir(ctl.dir());
         std::thread::sleep(Duration::from_millis(30));
-        if ctl.cast.gate.status().video_segments == before {
+        let stood_still = ctl.cast.gate.status().video_segments == before;
+        let consistent = !report.has_audio || report.audio_segments == report.video_segments;
+        if stood_still && consistent {
             assert_eq!(
                 report.errors,
                 Vec::<String>::new(),
