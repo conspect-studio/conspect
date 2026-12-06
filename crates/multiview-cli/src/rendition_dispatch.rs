@@ -140,6 +140,9 @@ pub(crate) enum MoveOutcome {
 /// Observable drop/failure counters (monotonic, saturating).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct DispatchCounters {
+    /// Follower windows withheld because the follower's picture was not the
+    /// parent's at that window, or the parent's audio was not composed.
+    pub follower_withheld: u64,
     pub dropped_late_dynamic: u64,
     pub dropped_unbound: u64,
     pub dropped_pending: u64,
@@ -236,6 +239,12 @@ pub(crate) struct BindingConfig {
     /// (fMP4/CMAF, FLV, WebRTC/WHIP, MP4/MKV files) refuses such a move and
     /// signals a forced switch (a fallback) as a loss instead.
     pub inband_parameter_changes_ok: bool,
+    /// A registry-only follower of another binding (design note
+    /// `cast-hevc-rendition-design.md`, F2/F3): `Some(parent)` = this
+    /// binding's audio is its parent's composed audio of the same window
+    /// (shared refs, never a second encode), and its windows are offered
+    /// only while its video key carries the same content as the parent's.
+    pub follows: Option<usize>,
 }
 
 /// Immutable encoder and output topology for one configuration generation.
@@ -482,6 +491,9 @@ struct VideoMeta {
     /// names `(key, generation)`, so a reused slot never satisfies a move
     /// requested against the key that used to live there.
     generation: u64,
+    /// The picture this key encodes (the router's content tag: equal tags
+    /// carry the same picture). 0 = untagged, never equal to anything.
+    content: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -595,6 +607,27 @@ struct BindingState {
     audio_mv: Option<AudioMove>,
     /// See [`BindingConfig::inband_parameter_changes_ok`].
     inband_ok: bool,
+    /// See [`BindingConfig::follows`]: the parent's output index.
+    follows: Option<usize>,
+    /// A parent's composed windows not yet taken by its followers, oldest
+    /// first (bounded by [`MAX_PENDING_WINDOWS`] * 2): the window index,
+    /// the content tag of the picture the parent offered in it, and its
+    /// program-audio packets (shared refs). A follower takes the entry of
+    /// the same index.
+    composed: VecDeque<Composed>,
+    /// A follower whose last window was withheld: the next offered one
+    /// must open at a RAP (a loss was reported).
+    withheld: bool,
+    /// A follower that has offered a window (its first opens at a RAP).
+    started: bool,
+}
+
+/// One parent window, as its followers see it.
+struct Composed {
+    index: i128,
+    /// The content tag of the parent's picture in this window (0: none).
+    content: u64,
+    audio: Vec<EncodedPacket>,
 }
 
 /// The dispatcher window of program-audio DTS `at` (the program stage's
@@ -783,7 +816,25 @@ impl RenditionDispatcher {
                 audio_key: None,
                 audio_mv: None,
                 inband_ok: binding.inband_parameter_changes_ok,
+                follows: binding.follows,
+                withheld: false,
+                started: false,
+                composed: VecDeque::new(),
             });
+        }
+        // A follower names an existing non-follower binding by output index
+        // and carries no audio of its own (its parent's is composed in).
+        for b in &bindings {
+            if let Some(parent) = b.follows {
+                let ok = parent != b.output_index
+                    && b.audio_tracks.is_empty()
+                    && bindings
+                        .iter()
+                        .any(|p| p.output_index == parent && p.follows.is_none());
+                if !ok {
+                    return Err(DispatchError::InvalidConfig);
+                }
+            }
         }
         let mut gates = config.video_move_gates.into_iter();
         let video_meta = (0..config.video_count)
@@ -796,6 +847,7 @@ impl RenditionDispatcher {
                 last_rap: None,
                 stream: None,
                 generation: 0,
+                content: 0,
             })
             .collect();
         Ok(Self {
@@ -1679,8 +1731,50 @@ impl RenditionDispatcher {
         delivery: &mut D,
     ) -> Result<Option<DispatchError>, DispatchError> {
         let mut first_err = None;
+        // Followers (F2/F3): a parent stashes each composed window for them;
+        // a follower borrows its parent's stash for this pump (restored at
+        // the end; a fault return loses it, which only withholds windows).
+        let (follows, own_output) = match self.bindings.get(bi) {
+            Some(b) => (b.follows, b.output_index),
+            None => return Ok(None),
+        };
+        let feeds_followers = self.bindings.iter().any(|f| f.follows == Some(own_output));
+        let parent_at = follows.and_then(|p| {
+            self.bindings
+                .iter()
+                .position(|x| x.output_index == p && x.follows.is_none())
+        });
+        let mut parent_stash: VecDeque<Composed> = parent_at
+            .and_then(|i| self.bindings.get_mut(i))
+            .map(|x| std::mem::take(&mut x.composed))
+            .unwrap_or_default();
+        let result = self.pump_binding_inner(
+            bi,
+            now,
+            delivery,
+            feeds_followers,
+            &mut parent_stash,
+            &mut first_err,
+        );
+        if let Some(x) = parent_at.and_then(|i| self.bindings.get_mut(i)) {
+            x.composed = parent_stash;
+        }
+        result?;
+        Ok(first_err)
+    }
+
+    #[allow(clippy::too_many_lines)] // One in-order per-binding delivery state machine.
+    fn pump_binding_inner<D: WindowDelivery>(
+        &mut self,
+        bi: usize,
+        now: Instant,
+        delivery: &mut D,
+        feeds_followers: bool,
+        parent_stash: &mut VecDeque<Composed>,
+        first_err: &mut Option<DispatchError>,
+    ) -> Result<(), DispatchError> {
         let Some(b) = self.bindings.get_mut(bi) else {
-            return Ok(None);
+            return Ok(());
         };
         while let Some(head) = b.pending.front() {
             let end = head.end;
@@ -2028,6 +2122,74 @@ impl RenditionDispatcher {
                 }
             }
             drop_orphan_audio_move(b, &mut self.outcomes);
+            if b.follows.is_some() {
+                // F2/F3: the follower's own video plus its parent's composed
+                // audio of the same window, offered only while the follower's
+                // picture is the parent's. Otherwise withheld: one loss on the
+                // transition (subscribers resume at a RAP), never a window
+                // whose picture differs from the parent's at that tick.
+                while parent_stash.front().is_some_and(|c| c.index < index) {
+                    parent_stash.pop_front();
+                }
+                let mine = cur
+                    .and_then(|k| self.video_meta.get(k))
+                    .filter(|m| !m.failed && !m.retired)
+                    .map_or(0, |m| m.content);
+                let parent = parent_stash
+                    .front()
+                    .filter(|c| c.index == index && c.content != 0 && c.content == mine);
+                // Resuming after a withheld run (or at the start) opens at the
+                // key's own RAP (its move gate, else a keyframe); the leading
+                // pictures are dropped and the window stays withheld until one.
+                let resume_at = if b.withheld || !b.started {
+                    let gate = cur
+                        .and_then(|k| self.video_meta.get(k))
+                        .and_then(|m| m.gate.as_ref());
+                    packets
+                        .iter()
+                        .position(|p| gate.map_or_else(|| p.is_keyframe(), |g| g(p)))
+                } else {
+                    Some(0)
+                };
+                match parent.zip(resume_at) {
+                    Some((c, at)) => {
+                        packets.drain(..at.min(packets.len()));
+                        b.started = true;
+                        let mut audio = Vec::with_capacity(c.audio.len());
+                        for p in &c.audio {
+                            audio.push(
+                                p.clone_shared_ref()
+                                    .map_err(|_| DispatchError::PacketReference)?,
+                            );
+                        }
+                        b.withheld = false;
+                        packets.append(&mut audio);
+                        if delivery
+                            .offer_window(
+                                b.output_index,
+                                delivery.generation(b.output_index),
+                                packets,
+                                entry.span,
+                                now,
+                            )
+                            .is_err()
+                        {
+                            first_err.get_or_insert(DispatchError::Admission {
+                                output_index: b.output_index,
+                            });
+                        }
+                    }
+                    None => {
+                        if !b.withheld {
+                            b.withheld = true;
+                            delivery.report_loss(b.output_index, OfferError::ProducerLoss);
+                        }
+                        self.counters.follower_withheld =
+                            self.counters.follower_withheld.saturating_add(1);
+                    }
+                }
+                continue;
+            }
             let mut audio = compose_audio(
                 b,
                 &self.dyn_audio,
@@ -2036,6 +2198,27 @@ impl RenditionDispatcher {
                 mv_index,
                 std::mem::take(&mut entry.audio),
             )?;
+            if feeds_followers {
+                let mut copy = Vec::with_capacity(audio.len());
+                for p in &audio {
+                    copy.push(
+                        p.clone_shared_ref()
+                            .map_err(|_| DispatchError::PacketReference)?,
+                    );
+                }
+                while b.composed.len() >= MAX_PENDING_WINDOWS * 2 {
+                    b.composed.pop_front();
+                }
+                let content = cur
+                    .and_then(|k| self.video_meta.get(k))
+                    .filter(|m| !m.failed && !m.retired)
+                    .map_or(0, |m| m.content);
+                b.composed.push_back(Composed {
+                    index,
+                    content,
+                    audio: copy,
+                });
+            }
             packets.append(&mut audio);
             if delivery
                 .offer_window(
@@ -2052,7 +2235,7 @@ impl RenditionDispatcher {
                 });
             }
         }
-        Ok(first_err)
+        Ok(())
     }
     #[allow(clippy::too_many_lines)] // Atomic whole-window closure and fanout are reviewed as one state transition.
     fn drain_base<D: WindowDelivery>(
@@ -2539,6 +2722,7 @@ impl RenditionDispatcher {
                 last_rap: None,
                 stream: None,
                 generation,
+                content: 0,
             };
             return Ok(index);
         }
@@ -2554,6 +2738,7 @@ impl RenditionDispatcher {
             last_rap: None,
             stream: None,
             generation,
+            content: 0,
         });
         Ok(index)
     }
@@ -2571,6 +2756,46 @@ impl RenditionDispatcher {
                 })
         })
     }
+    /// Tag `key` with the picture it encodes (the router's content id; 0 =
+    /// untagged). A follower's window is offered only while its key's tag
+    /// equals its parent's key's tag at that window.
+    pub(crate) fn set_key_content(&mut self, key: usize, content: u64) {
+        if let Some(meta) = self.video_meta.get_mut(key) {
+            meta.content = content;
+        }
+    }
+
+    /// Whether follower `output_index` is offered windows now (its key's
+    /// picture is its parent's).
+    pub(crate) fn follower_aligned(&self, output_index: usize) -> bool {
+        let Some(b) = self
+            .bindings
+            .iter()
+            .find(|b| b.output_index == output_index)
+        else {
+            return false;
+        };
+        let Some(parent) = b.follows else {
+            return false;
+        };
+        let parent_key = self
+            .bindings
+            .iter()
+            .find(|p| p.output_index == parent)
+            .and_then(|p| p.video_key);
+        self.same_content(b.video_key, parent_key)
+    }
+
+    fn same_content(&self, a: Option<usize>, b: Option<usize>) -> bool {
+        let tag = |k: Option<usize>| {
+            k.and_then(|k| self.video_meta.get(k))
+                .filter(|m| !m.failed && !m.retired)
+                .map_or(0, |m| m.content)
+        };
+        let (a, b) = (tag(a), tag(b));
+        a != 0 && a == b
+    }
+
     /// Retire a dynamic key; its staged windows are dropped and later events
     /// for it are counted, never an error.
     ///
@@ -3822,6 +4047,7 @@ mod tests {
             video_key: Some(v),
             audio_tracks: (0..a).collect(),
             inband_parameter_changes_ok: true,
+            follows: None,
         }
     }
     fn mark(ns: i128) -> DtsWatermark {
@@ -4211,6 +4437,121 @@ mod tests {
             out.push((l.packets()[0].len(), l.packets().len()));
         }
         out
+    }
+
+    fn follower(i: usize, v: usize, parent: usize) -> BindingConfig {
+        BindingConfig {
+            output_index: i,
+            video_key: Some(v),
+            audio_tracks: Vec::new(),
+            inband_parameter_changes_ok: false,
+            follows: Some(parent),
+        }
+    }
+
+    /// Cast HEVC follower (F2): while its key carries the parent's picture,
+    /// every follower window is its own video plus the parent's composed
+    /// audio of the SAME window (the same packet allocations, never a second
+    /// encode); a follower whose picture differs is withheld with exactly one
+    /// loss, and resumes when the pictures agree again.
+    #[test]
+    fn a_follower_carries_the_parents_audio_only_while_its_picture_is_the_parents() {
+        let now = Instant::now();
+        let mut d =
+            RenditionDispatcher::new(cfg(vec![binding(0, 0, 1), follower(1, 1, 0)], 2, 1)).unwrap();
+        let mut sink = FakeDelivery::new(2);
+        // Untagged keys never agree: withheld from the first window.
+        feed_base(&mut d, &mut sink, 2, 0, now, plain(0)).unwrap();
+        assert_eq!(sink.windows, vec![(0, 2)]);
+        assert_eq!(sink.losses[1], 1);
+        assert!(!d.follower_aligned(1));
+        // Same picture: delivered, audio shared with the parent's window.
+        d.set_key_content(0, 7);
+        d.set_key_content(1, 7);
+        assert!(d.follower_aligned(1));
+        // Aligned, but window 1 opens mid-GOP on the follower's key: still
+        // withheld until its own RAP (window 2).
+        feed_base(&mut d, &mut sink, 2, 1, now, plain(1)).unwrap();
+        for i in 2..5 {
+            feed_base(&mut d, &mut sink, 2, i, now, |k| {
+                video(i, 8, k == 1 && i == 2)
+            })
+            .unwrap();
+        }
+        let parent: Vec<_> =
+            std::iter::from_fn(|| sink.queues[0].pop_at(now).ok().flatten()).collect();
+        let child: Vec<_> =
+            std::iter::from_fn(|| sink.queues[1].pop_at(now).ok().flatten()).collect();
+        assert_eq!(child.len(), 3, "windows 2..=4 delivered to the follower");
+        assert!(child[0].packets()[0].is_keyframe(), "resumes at a RAP");
+        for (p, c) in parent.iter().skip(2).zip(&child) {
+            let pa: Vec<_> = p
+                .packets()
+                .iter()
+                .filter(|x| x.kind() == StreamKind::Audio)
+                .collect();
+            let ca: Vec<_> = c
+                .packets()
+                .iter()
+                .filter(|x| x.kind() == StreamKind::Audio)
+                .collect();
+            assert_eq!(pa.len(), 1);
+            assert_eq!(ca.len(), 1);
+            assert_eq!(pa[0].dts(), ca[0].dts(), "the same window's audio");
+            assert_eq!(
+                pa[0].payload().map(<[u8]>::as_ptr),
+                ca[0].payload().map(<[u8]>::as_ptr),
+                "shared packet, never re-encoded"
+            );
+            assert_eq!(
+                c.packets()
+                    .iter()
+                    .filter(|x| x.kind() == StreamKind::Video)
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(sink.losses[1], 1, "no loss while aligned");
+        // The parent changes picture (a take): the follower is withheld at
+        // once, with one loss, and counted.
+        d.set_key_content(0, 9);
+        for i in 5..8 {
+            feed_base(&mut d, &mut sink, 2, i, now, plain(i)).unwrap();
+        }
+        assert_eq!(sink.losses[1], 2, "one loss for the withheld run");
+        assert_eq!(d.counters().follower_withheld, 5);
+        assert_eq!(sink.windows.iter().filter(|(o, _)| *o == 1).count(), 3);
+        // Aligned again: delivered again from the follower's next RAP.
+        d.set_key_content(1, 9);
+        feed_base(&mut d, &mut sink, 2, 8, now, |k| video(8, 8, k == 1)).unwrap();
+        assert_eq!(sink.windows.iter().filter(|(o, _)| *o == 1).count(), 4);
+        // The parent's own windows were never touched.
+        assert_eq!(sink.windows.iter().filter(|(o, _)| *o == 0).count(), 9);
+        assert_eq!(sink.losses[0], 0);
+    }
+
+    /// A follower must name an existing non-follower binding and carry no
+    /// audio of its own.
+    #[test]
+    fn a_follower_topology_is_validated() {
+        let bad = [
+            vec![binding(0, 0, 1), follower(1, 1, 5)],
+            vec![binding(0, 0, 1), follower(1, 1, 1)],
+            vec![binding(0, 0, 1), follower(1, 1, 0), follower(2, 1, 1)],
+            vec![
+                binding(0, 0, 1),
+                BindingConfig {
+                    audio_tracks: vec![0],
+                    ..follower(1, 1, 0)
+                },
+            ],
+        ];
+        for bindings in bad {
+            assert!(matches!(
+                RenditionDispatcher::new(cfg(bindings, 2, 1)),
+                Err(DispatchError::InvalidConfig)
+            ));
+        }
     }
 
     #[test]

@@ -9959,6 +9959,7 @@ fn consumer_main<D: WindowDelivery>(
             // Unknown (no runnable output recorded at this index): refuse a
             // changed-format splice rather than risk a corrupt stream.
             inband_parameter_changes_ok: inband_sets.get(index).copied().unwrap_or(false),
+            follows: None,
         })
         .collect();
     let mut dispatcher = RenditionDispatcher::new(DispatchConfig {

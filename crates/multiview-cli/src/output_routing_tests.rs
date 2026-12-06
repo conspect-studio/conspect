@@ -142,6 +142,7 @@ fn dispatcher(outputs: usize) -> RenditionDispatcher {
                 video_key: Some(0),
                 audio_tracks: Vec::new(),
                 inband_parameter_changes_ok: true,
+                follows: None,
             })
             .collect(),
         first_tick: 0,
@@ -2580,6 +2581,7 @@ fn audio_harness(outputs: usize, cadence: Rational, open: OpenFn) -> AudioHarnes
                 video_key: Some(0),
                 audio_tracks: vec![0],
                 inband_parameter_changes_ok: true,
+                follows: None,
             })
             .collect(),
         first_tick: 0,
@@ -5324,6 +5326,7 @@ fn reformat_refusals_restart_required_and_capacity() {
             video_key: Some(0),
             audio_tracks: Vec::new(),
             inband_parameter_changes_ok: false,
+            follows: None,
         }],
         first_tick: 0,
         cadence: CADENCE,
@@ -8058,6 +8061,7 @@ fn a_format_mismatch_is_found_before_the_set_is_proposed() {
                 video_key: Some(0),
                 audio_tracks: Vec::new(),
                 inband_parameter_changes_ok: i != 2,
+                follows: None,
             })
             .collect(),
         first_tick: 0,

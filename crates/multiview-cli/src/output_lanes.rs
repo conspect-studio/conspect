@@ -830,6 +830,7 @@ fn start_output(
             video_key: Some(0),
             audio_tracks,
             inband_parameter_changes_ok: inband,
+            follows: None,
         }],
         first_tick: 0,
         cadence: rate,
