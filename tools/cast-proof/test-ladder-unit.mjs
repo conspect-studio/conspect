@@ -160,6 +160,29 @@ function ctx(extra = {}) {
   L.onAnswer({ v: 1, attach: { ...lease, video: { codec: 'hvc1.1.6.L120.90', coded_width: 1920, coded_height: 1080 } }, then: ['webrtc', 'hls'] });
   check('an hvc1 lease opens the MoQ player', !!sb.moqOpts);
   L.stop();
+  // The engine ends an HEVC session (its rendition stopped following the output's bus) and re-attaches with
+  // H.264: the player is rebuilt with a new MediaSource on the same rung, not adopted, and nothing is reported failed.
+  {
+    sb.moqOpts = null;
+    const closedBefore = sb.moqClosed || 0;
+    const callsBefore = calls.length;
+    const opened = [];
+    const savedOpen = sb.ConspectMoq.open;
+    sb.ConspectMoq.open = (l, opts) => { opened.push(l.video.codec); const p = savedOpen(l, opts); p.adopt = () => { sb.adopted = true; }; return p; };
+    begin();
+    L.onAnswer({ v: 1, attach: { ...lease, video: { codec: 'hvc1.1.6.L120.90', coded_width: 1920, coded_height: 1080 } }, then: ['webrtc', 'hls'] });
+    probe.next.push({ v: 1, attach: lease, then: ['webrtc', 'hls'] });
+    sb.adopted = false;
+    sb.moqOpts.onClosed();
+    check('a codec change on re-attach rebuilds the player on MoQ', opened.join(',') === 'hvc1.1.6.L120.90,avc1.64001F' && (sb.moqClosed || 0) === closedBefore + 1 && !sb.adopted, opened.join(',') + ' closed=' + ((sb.moqClosed || 0) - closedBefore) + ' adopted=' + sb.adopted);
+    check('a codec change is not reported as a failure', calls.length === callsBefore + 1 && !calls[calls.length - 1], JSON.stringify(calls.slice(callsBefore)));
+    // The same codec again: the session is adopted, the player kept.
+    probe.next.push({ v: 1, attach: lease, then: ['webrtc', 'hls'] });
+    sb.moqOpts.onClosed();
+    check('the same codec on re-attach adopts the lease', sb.adopted === true && opened.length === 2);
+    L.stop();
+    sb.ConspectMoq.open = savedOpen;
+  }
   for (const codec of ['hvc1.1.6', 'hev1.1.6.L120.90', 'vp09.00.10.08', 'hvc1.1.6.L120.90;x']) {
     sb.moqOpts = null;
     probe.next.push({ v: 1, attach: { rung: 'hls' }, then: [] });
