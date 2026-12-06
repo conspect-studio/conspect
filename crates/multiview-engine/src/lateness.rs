@@ -89,6 +89,8 @@ pub struct Tally(pub u64);
 impl Tally {
     /// One watched tick (high half).
     const TICK: u64 = 1 << 32;
+    /// Window tick counts at or above this are not exact in the tally.
+    pub const EXACT_BELOW: u64 = 1 << 32;
 
     /// The window `self - earlier`.
     #[must_use]
@@ -342,7 +344,10 @@ impl LatenessSnapshot {
     #[must_use]
     pub fn quantile_exceeds(&self, permille: u64, threshold_ns: u64) -> Option<bool> {
         let n = self.tally.watched();
-        if n == 0 || self.over_ns != Some(threshold_ns) {
+        // The tally is exact only below 2^32 ticks per window; the window's
+        // full-width tick count says when that bound is reached (e.g. a very
+        // short tick over a long window), and such a window is undecided.
+        if n == 0 || self.over_ns != Some(threshold_ns) || self.count >= Tally::EXACT_BELOW {
             return None;
         }
         let rank = n.saturating_mul(permille.min(1000)).div_ceil(1000).max(1);
@@ -570,6 +575,37 @@ mod tests {
         assert!(matches!(result, Ok(Ok(_))), "{result:?}");
         assert_eq!(h.snapshot().tally.watched(), 200_000);
         assert_eq!(h.snapshot().over(), 200_000);
+    }
+
+    /// Review F6: a window of 2^32 ticks or more (a 1 ns tick over 10 s
+    /// holds 10^10) wraps the tally's tick half; the window's full-width
+    /// count makes it undecided instead of misjudged.
+    #[test]
+    fn a_window_beyond_the_tally_bound_is_undecided() {
+        let earlier = LatenessSnapshot {
+            over_ns: Some(1),
+            ..LatenessSnapshot::default()
+        };
+        // 10^10 ticks, all over: the tally's halves wrapped to garbage.
+        let ticks: u64 = 10_000_000_000;
+        let now = LatenessSnapshot {
+            count: ticks,
+            tally: Tally(ticks.wrapping_mul(Tally::TICK + 1)),
+            over_ns: Some(1),
+            ..LatenessSnapshot::default()
+        };
+        assert_eq!(now.since(&earlier).quantile_exceeds(990, 1), None);
+        // Just under the bound decides.
+        let n = Tally::EXACT_BELOW - 1;
+        let now = LatenessSnapshot {
+            count: n,
+            tally: Tally(n.wrapping_mul(Tally::TICK).wrapping_add(n)),
+            over_ns: Some(1),
+            ..LatenessSnapshot::default()
+        };
+        let w = now.since(&earlier);
+        assert_eq!((w.tally.watched(), w.over()), (n, n));
+        assert_eq!(w.quantile_exceeds(990, 1), Some(true));
     }
 
     /// The packed tally's window difference is exact across the 2^32 wrap
