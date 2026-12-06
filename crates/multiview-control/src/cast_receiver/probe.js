@@ -299,6 +299,9 @@
     try {
       var raw = storage && storage.getItem(SKIP_KEY);
       var map = raw ? JSON.parse(raw) : {};
+      // A failure another receiver build remembered is not this build's evidence (a watchdog fix must not wait
+      // out a memory its predecessor wrote).
+      if (map.build !== P.BUILD) { return out; }
       for (var k in map) {
         if (Object.prototype.hasOwnProperty.call(map, k) && /^(srt|moq|webrtc)$/.test(k) && typeof map[k] === 'number') {
           var left = Math.round((map[k] - nowMs) / 1000);
@@ -325,6 +328,7 @@
     try {
       var raw = storage.getItem(SKIP_KEY);
       var map = raw ? JSON.parse(raw) : {};
+      if (map.build !== P.BUILD) { map = { build: P.BUILD }; }
       map[rung] = nowMs + seconds * 1000;
       storage.setItem(SKIP_KEY, JSON.stringify(map));
     } catch (e) { /* no storage */ }

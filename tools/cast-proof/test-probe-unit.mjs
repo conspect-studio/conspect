@@ -252,6 +252,10 @@ check('an unavailable method never measures', new P.Latency('unavailable').locke
   check('failure memory: seconds left, HLS never remembered', JSON.stringify(P.readSkip(store, 1_060_000)) === '{"moq":540}');
   check('failure memory expires', JSON.stringify(P.readSkip(store, 1_700_000)) === '{}');
   check('failure memory survives a broken store', JSON.stringify(P.readSkip({ getItem() { throw new Error('denied'); } }, 0)) === '{}');
+  const old = { getItem: () => JSON.stringify({ moq: 2_000_000 }), setItem() {} };
+  check('failure memory written by another receiver build is ignored', JSON.stringify(P.readSkip(old, 1_000_000)) === '{}');
+  const other = { getItem: () => JSON.stringify({ build: 'probe-0', webrtc: 2_000_000 }), setItem() {} };
+  check('a memory tagged with another build is ignored', JSON.stringify(P.readSkip(other, 1_000_000)) === '{}');
 }
 
 // ---- older Chromecast Chromium exposes WebTransport without protocol negotiation: MoQ still runs (in-band SETUP)
