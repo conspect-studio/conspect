@@ -464,5 +464,28 @@ function ctx(extra = {}) {
   }
 }
 
+// ---- review: the old track's reorder window is laid at the OLD rate; held media is bounded by span too
+{
+  const sb = ctx(); sb.MoqVendor = { encodeDataSegment: (o) => ({ length: 1, dur: o.duration }) }; load('moq.js', sb);
+  const p = Object.create(sb.ConspectMoq.Player.prototype);
+  const durs = [];
+  Object.assign(p, { closed: false, failed: false, audioIndex: 0, sessions: [], lastVTs: 2000000, B: 0, seq: 0, aTs: null, aNext: null,
+    aq: [{ ts: 1000000, data: new Uint8Array(2) }, { ts: 1023220, data: new Uint8Array(2) }],
+    lease: { audio: [{ track: 'a44', codec: 'mp4a.40.2', sample_rate: 44100 }, { track: 'a48', codec: 'mp4a.40.2', sample_rate: 48000 }] },
+    aInits: [{ mime: 'm', init: new Uint8Array(1) }, { mime: 'm', init: new Uint8Array(1) }] });
+  p.at = { push: (seg) => durs.push(seg.dur), sb: null, dropPending() {}, init: null, mime: 'm' };
+  p.setAudio(1);
+  check('the old reorder window is laid at the old track\'s rate (44.1 kHz: 23219 us frames)', JSON.stringify(durs) === '[23219,23220]' && p.audioIndex === 1, JSON.stringify(durs));
+  const T = sb.ConspectMoq.Track; let hard = null;
+  const t = new T('audio', 'A', new Uint8Array(1), { ms: { readyState: 'open' }, hard: (c) => { hard = c; }, soft() {}, currentTime: () => 0 });
+  t.sb = { updating: false, buffered: { length: 0 }, appendBuffer() {}, changeType() {}, addEventListener() {}, remove() {} };
+  t.inflight = new Uint8Array(1); t.queue = [new Uint8Array(6)]; t.bytes = 6;
+  t.reinit(new Uint8Array(12), 'B');
+  t.push(new Uint8Array(10), 0); t.push(new Uint8Array(10), 900000);
+  const early = hard;
+  t.push(new Uint8Array(10), 1200000);
+  check('held media spanning more than 1 s resets, not grows', early === null && /did not drain/.test(String(hard)), String(hard));
+}
+
 console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
 process.exit(failed);

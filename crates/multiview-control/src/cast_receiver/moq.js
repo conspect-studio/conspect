@@ -138,7 +138,10 @@
       // same bounds as any pending queue.
       var ta = this.typeAfter;
       ta.held.push(frag); ta.heldBytes += frag.length;
-      if (ta.held.length > MAX_PENDING_FRAGMENTS || ta.heldBytes > MAX_PENDING_BYTES) { this.player.hard('audio switch: codec change did not drain'); }
+      if (ta.heldFirst === null) { ta.heldFirst = ts; }
+      if (ta.held.length > MAX_PENDING_FRAGMENTS || ta.heldBytes > MAX_PENDING_BYTES || ts - ta.heldFirst > MAX_PENDING_SPAN_US) {
+        this.player.hard('audio switch: codec change did not drain');
+      }
       return;
     }
     this.queue.push(frag); this.bytes += frag.length;
@@ -168,7 +171,7 @@
     if (this.typeAfter) {
       // A transition is already waiting for the old codec to drain: retarget it (whatever the codecs), and forget the
       // media held for the superseded selection. Only the old codec's drain stays queued.
-      this.typeAfter.mime = mime; this.typeAfter.init = init; this.typeAfter.held = []; this.typeAfter.heldBytes = 0;
+      this.typeAfter.mime = mime; this.typeAfter.init = init; this.typeAfter.held = []; this.typeAfter.heldBytes = 0; this.typeAfter.heldFirst = null;
       this.mime = mime; this.init = init;
       return true;
     }
@@ -176,7 +179,7 @@
     // What is queued is the old track's audio, laid down before the switch: it is appended first, then the new
     // init (a queued codec change applies at that boundary), then the new track's media.
     if (mime !== this.mime) {
-      if (this.queue.length || this.inflight || this.retry) { this.typeAfter = { mime: mime, init: init, held: [], heldBytes: 0 }; this.mime = mime; this.init = init; return true; }
+      if (this.queue.length || this.inflight || this.retry) { this.typeAfter = { mime: mime, init: init, held: [], heldBytes: 0, heldFirst: null }; this.mime = mime; this.init = init; return true; }
       this.pendingType = mime; this.mime = mime;
     }
     this.init = init;
@@ -186,7 +189,7 @@
   };
   Track.prototype.dropPending = function () {
     this.queue = []; this.bytes = 0; this.firstTs = null; this.lastTs = null;
-    if (this.typeAfter) { this.typeAfter.held = []; this.typeAfter.heldBytes = 0; }
+    if (this.typeAfter) { this.typeAfter.held = []; this.typeAfter.heldBytes = 0; this.typeAfter.heldFirst = null; }
   };
   Track.prototype.pump = function () {
     var sb = this.sb;
@@ -674,13 +677,14 @@
 
   Player.prototype.setAudio = function (idx) {
     if (!this.lease.audio || idx < 0 || idx >= this.lease.audio.length || idx === this.audioIndex) { return false; }
-    this.audioIndex = idx;
     var ai = this.aInits[idx];
     var at = this.at;
-    // The old track's frames still in the reorder window are laid down first: its audio stays contiguous up to the
-    // switch. aTs and aNext are kept, so the new track continues the same gapless timeline right after them (its
-    // frames at or before aTs are already covered and dropped; a later start is laid back to back, see layAudio).
+    // The old track's frames still in the reorder window are laid down first, at the OLD track's sample rate: its
+    // audio stays contiguous up to the switch. aTs and aNext are kept, so the new track continues the same gapless
+    // timeline right after them (its frames at or before aTs are already covered and dropped; a later start is laid
+    // back to back, see layAudio).
     while (at && this.aq.length) { this.layAudio(this.aq.shift()); }
+    this.audioIndex = idx;
     if (at && at.sb) {
       // Same MediaSource, same SourceBuffer: the new track's init segment after the queued old audio, then its
       // media. A SourceBuffer is never removed or added while playing: a cut, never a reload.
