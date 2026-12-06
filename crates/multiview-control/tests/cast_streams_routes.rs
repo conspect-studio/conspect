@@ -790,6 +790,53 @@ async fn lifecycle_share_take_linger_and_take_back() {
     );
 }
 
+/// The cast API's own take back to Program, made when the last stream's
+/// linger ends (the slot is already gone), is a requested change: its
+/// identities are registered with the engine's labeller, so the engine
+/// labels the move back as requested, not engine-minted. Before, it was
+/// labelled engine-minted and every later cast on the output was refused
+/// MoQ/WebRTC clearance ("no clearance for the output now") and fell to
+/// HLS until some other take was registered (mda001, Dec 2026).
+#[tokio::test]
+async fn the_take_back_after_the_linger_is_registered_as_requested() {
+    use multiview_control::cast_streams::identity::{
+        engine_minted, identity, video_content, Component, Consumed,
+    };
+    let rig = rig();
+    let (status, doc) = create(
+        &rig,
+        OPERATOR_TOKEN,
+        serde_json::json!({"feed": {"source": "a"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    let id = doc["id"].as_str().unwrap();
+    let r = send(
+        &rig.router,
+        delete(&format!("/api/v1/cast/streams/{id}"), OPERATOR_TOKEN),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    rig.advance(Duration::from_secs(10));
+    let _ = send(
+        &rig.router,
+        support::get("/api/v1/cast/streams", OPERATOR_TOKEN),
+    )
+    .await;
+    let back = rig.routing.takes().last().cloned().unwrap();
+    assert_eq!(back.video, Some(RoutedFeed::Program), "taken back");
+    // What the engine's labeller does with the move back to Program.
+    let labels = rig.cast.labels["cast-1"].clone();
+    let program = identity(&Component::Video, &video_content("program", None));
+    let mut consumed = Consumed::default();
+    assert_eq!(
+        labels.label(program, &mut consumed),
+        program,
+        "requested: labelled with its own identity, not {:#x}",
+        engine_minted(program)
+    );
+}
+
 #[tokio::test]
 async fn refusals_pass_through_and_release_the_stream() {
     let rig = rig();
