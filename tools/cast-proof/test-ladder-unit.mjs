@@ -361,8 +361,18 @@ function ctx(extra = {}) {
     p.at.inflight = null; p.at.pump();
     p.at.inflight = null; p.at.pump();
     check('... old audio, then changeType, then the new init', JSON.stringify(ops) === JSON.stringify([['audio', 'append', 4], ['audio', 'changeType', 'audio/mp4; codecs="opus"'], ['audio', 'append', 13]]), JSON.stringify(ops));
-    ops.length = 0; p.at.inflight = null; delete audioSb.changeType;
-    p.setAudio(0);
+    // Review CR1: new-codec media arriving while the old codec drains (including a quota retry) waits behind it.
+    ops.length = 0; p.at.inflight = null; p.at.queue = []; p.at.bytes = 0; p.at.mime = 'audio/mp4; codecs="opus"';
+    p.at.inflight = new Uint8Array(1); p.at.queue = [new Uint8Array(6)]; p.at.bytes = 6;
+    p.audioIndex = 2; p.setAudio(1);                 // opus -> aac behind queued opus audio
+    p.at.push(new Uint8Array(21), 1); p.at.push(new Uint8Array(22), 2);   // new aac media arrives early
+    p.at.retry = new Uint8Array(7);                  // and a quota retry of old audio is pending
+    p.at.inflight = null; p.at.pump();               // the retry goes first
+    p.at.inflight = null; p.at.pump();               // then the queued old audio
+    p.at.inflight = null; p.at.pump();               // then changeType + new init + the waiting media
+    check('new-codec media never appends before changeType (queue, retry and early frames)', JSON.stringify(ops) === JSON.stringify([['audio', 'append', 7], ['audio', 'append', 6], ['audio', 'changeType', 'audio/mp4; codecs="mp4a.40.2"'], ['audio', 'append', 12 + 21 + 22]]), JSON.stringify(ops));
+    ops.length = 0; p.at.inflight = null; p.at.queue = []; p.at.bytes = 0; delete audioSb.changeType;
+    p.setAudio(2);                                   // aac -> opus with no changeType
     check('a codec change without changeType resets (the only case that reloads)', /changeType/.test(String(hard)), String(hard));
   }
 }
@@ -396,6 +406,18 @@ function ctx(extra = {}) {
     check('no frame of the old track is delivered after the switch', delivered.every((ts) => ts >= 9000), JSON.stringify(delivered));
     check('the new track is delivered', delivered.filter((ts) => ts >= 9000).length === 4, JSON.stringify(delivered));
   }
+}
+
+// ---- review CR2: a switch during a lease renewal drops the successor's held frames of the old audio track
+{
+  const sb = ctx(); load('moq.js', sb);
+  const p = Object.create(sb.ConspectMoq.Player.prototype);
+  const switched = [];
+  const succ = { closed: false, lease: {}, held: [{ kind: 'video', ts: 1, data: new Uint8Array(5) }, { kind: 'audio', ts: 2, data: new Uint8Array(3) }, { kind: 'video', ts: 3, data: new Uint8Array(4) }], heldBytes: 12, setAudio(i) { switched.push(i); } };
+  Object.assign(p, { closed: false, failed: false, audioIndex: 0, aq: [], lastVTs: 1, sessions: [succ], at: null,
+    lease: { audio: [{ track: 'a0' }, { track: 'a1' }] }, aInits: [{ mime: 'm', init: new Uint8Array(1) }, { mime: 'm', init: new Uint8Array(1) }] });
+  p.setAudio(1);
+  check('the successor keeps its held video and drops its held old audio', JSON.stringify(succ.held.map((h) => h.kind + h.ts)) === '["video1","video3"]' && succ.heldBytes === 9 && JSON.stringify(switched) === '[1]', JSON.stringify(succ));
 }
 
 console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
