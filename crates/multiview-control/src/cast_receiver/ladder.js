@@ -39,10 +39,11 @@
   function cur(S, my) { return st === S && S !== null && S.attempt === my; }
 
   /** Log text without a lease ticket or a cast token (WebTransport errors carry the URL they failed on). */
-  function clean(v) {
+  function redact(v) {
     return String(v === undefined || v === null ? '' : v)
-      .replace(/ticket=[^&\s"']*/g, 'ticket=…').replace(/\/cast\/[A-Za-z0-9_-]{6}[A-Za-z0-9_-]*/g, '/cast/…').slice(0, 120);
+      .replace(/ticket=[^&\s"']*/g, 'ticket=…').replace(/\/cast\/[A-Za-z0-9_-]{6}[A-Za-z0-9_-]*/g, '/cast/…');
   }
+  function clean(v) { return redact(v).slice(0, 120); }
   L.clean = clean;
 
   function info() {
@@ -517,7 +518,15 @@
     var s = st;
     if (!s || s.rungName !== rung) { return; }
     var ms = Math.max(0, Math.round(nowMs() - s.attemptAt));
-    info('rung', rung, 'failed:', stage, clean(detail));
+    // Taken before the player is closed. What the receiver saw, printable ASCII and bounded (the engine drops anything else): the cause, the lease's
+    // codec, and the player's own figures at the moment of failure (frames in/appended/decoded, playhead, buffered).
+    var snap = '';
+    try { snap = s.player && typeof s.player.snapshot === 'function' ? JSON.stringify(s.player.snapshot()) : ''; } catch (e) { snap = ''; }
+    var codec = s.lease && s.lease.video ? s.lease.video.codec : '';
+    // The whole line goes through the redaction (never a ticket, never a /cast/<token> path), then is bounded.
+    var why = redact(String(detail || '') + (codec ? ' codec=' + codec : '') + (snap ? ' ' + snap : ''))
+      .replace(/[^\x20-\x7e]/g, '?').slice(0, 240);
+    info('rung', rung, 'failed:', stage, why);
     if (P.rememberFailure && storage()) { P.rememberFailure(storage(), rung, REMEMBER_S, Date.now()); }
     P.onWindow = null; P.onStall = null;
     if (s.deadline) { clearTimeout(s.deadline); s.deadline = null; }
@@ -532,7 +541,7 @@
     var my = ++s.attempt;
     pushStep(rung, 'hls', stage);
     if (s.lock) { s.lock = 'hls'; s.busy = false; toHls(); return; }     // a failed locked rung: HLS, still locked, no further climb
-    P.call({ rung: rung, stage: stage, ms: ms }, function (answer) {
+    P.call({ rung: rung, stage: stage, ms: ms, detail: why || undefined }, function (answer) {
       if (!cur(s, my)) { return; }
       var a = answer && answer.attach;
       if (a && (a.rung === 'webrtc' || a.rung === 'moq') && !st.tried[a.rung]) { st.busy = false; if (s.steps.length) { s.steps[s.steps.length - 1].to = a.rung; } tryRung(a, answer.then || [], true); return; }

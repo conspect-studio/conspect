@@ -379,6 +379,16 @@ async fn take_ladder(state: &AppState, headers: &HeaderMap, token: &str, body: B
         .and_then(|engine| engine.clock(&again.config_id, t1.saturating_mul(1000)));
     let offered = if request.full {
         let failed = request.failed.as_ref().map(|f| f.rung.clone());
+        if let Some(f) = request.failed.as_ref() {
+            tracing::info!(
+                stream = %again.stream_id,
+                rung = %f.rung,
+                stage = %f.stage,
+                ms = ?f.ms,
+                detail = f.detail.as_deref().unwrap_or(""),
+                "cast rung failed on the receiver"
+            );
+        }
         Some(attach_best(
             state,
             token,
@@ -511,6 +521,10 @@ fn attach_best(
                 // Which codec the engine chose for this receiver (no token).
                 if let Some(codec) = attach.pointer("/video/codec").and_then(|c| c.as_str()) {
                     notes.push(format!("moq: video {codec}"));
+                }
+                // The receiver's own answer about HEVC, so the codec choice is explained.
+                if let Some(check) = probe.and_then(|p| p.caps.hevc_check.as_deref()) {
+                    notes.push(format!("hevc check: {check}"));
                 }
                 log_verdict(&admitted.stream_id, "moq", &rest, &notes);
                 return Offered {
@@ -749,11 +763,13 @@ async fn take_whep(
     };
     let enabled = state.cast_streams.ladder().iter().any(|r| r == "webrtc");
     if !enabled || !state.cast_webrtc.available(&admitted.config_id) {
+        tracing::info!(stream = %admitted.stream_id, enabled, "cast whep refused: webrtc rung not served");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let Some((labels, clearance)) =
         crate::cast_streams::reauth::clearance_now(state, &admitted.config_id)
     else {
+        tracing::info!(stream = %admitted.stream_id, "cast whep refused: no clearance for the output now");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let attachment = std::sync::Arc::new(crate::cast_streams::identity::CastAttachment::new(
@@ -773,7 +789,8 @@ async fn take_whep(
             return StatusCode::BAD_REQUEST.into_response()
         }
         Err(crate::cast_webrtc::CastWhepReject::Unavailable) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response()
+            tracing::info!(stream = %admitted.stream_id, "cast whep refused: the engine could not negotiate");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
     if !state.cast_streams.attach(&attachment, admitted.generation) {
@@ -785,6 +802,12 @@ async fn take_whep(
     let same_labels = crate::cast_streams::reauth::clearance_now(state, &admitted.config_id)
         .is_some_and(|(_, now)| now == *attachment.clearance());
     if !(same_generation && same_labels) {
+        tracing::info!(
+            stream = %admitted.stream_id,
+            same_generation,
+            same_labels,
+            "cast whep refused: the output changed while negotiating"
+        );
         attachment.fence();
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }

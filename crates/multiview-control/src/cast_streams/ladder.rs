@@ -48,7 +48,15 @@ pub const MAX_LATENCY_MS: u64 = 60_000;
 /// Largest `t0` accepted (microseconds since the Unix epoch, year 2286).
 pub const MAX_T0_US: f64 = 1.0e16;
 /// Every `failed.stage` the protocol knows (decision 3).
-pub const STAGES: &[&str] = &["connect", "first-frame", "stall", "latency", "hook"];
+pub const STAGES: &[&str] = &[
+    "connect",
+    "first-frame",
+    "stall",
+    "latency",
+    "hook",
+    "codec",
+];
+
 /// Rungs that need the receiver's presented-frame counter (`caps.frames`)
 /// for their stall watchdog: left out when it is absent ("Cast media
 /// status", rule 1).
@@ -107,6 +115,10 @@ pub struct ReceiverCaps {
     /// Video codec families MSE decodes, best first (`hevc`, `h264`): the
     /// HLS and `MoQ` rungs. `None`: the probe did not report it.
     pub mse_video: Option<Vec<String>>,
+    /// Why the receiver kept or dropped HEVC (its decoder's own answer, at
+    /// most 48 printable characters): `supported=1 smooth=0 efficient=0`,
+    /// `no-api`, `timeout`, ... `None`: not reported.
+    pub hevc_check: Option<String>,
     /// Video codec families `RTCRtpReceiver` takes, best first: the WebRTC
     /// rung. `None`: the probe did not report it.
     pub rtc_video: Option<Vec<String>>,
@@ -183,9 +195,15 @@ pub struct Fallback {
     pub stage: String,
     /// The receiver's figure for it (ms), if any.
     pub ms: Option<u64>,
+    /// What the receiver saw (`no frame for 2 s`, a player error), at most
+    /// [`MAX_DETAIL`] printable ASCII characters; `None` from older receivers.
+    pub detail: Option<String>,
     /// When it was reported (Unix ms).
     pub at_unix_ms: u64,
 }
+
+/// Longest `failed.detail` kept.
+pub const MAX_DETAIL: usize = 240;
 
 /// Steady-state tick-to-present latency over the receiver's last window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -423,16 +441,18 @@ fn caps_refusal(rung: &str, probe: Option<&ReceiverProbe>) -> Option<&'static st
         "moq" if caps.wt == Some(false) => Some("receiver has no WebTransport"),
         "moq" if caps.mse == Some(false) => Some("receiver MSE does not take the stream codecs"),
         "webrtc" if caps.rtc == Some(false) => Some("receiver has no RTCPeerConnection"),
-        // A probe that reports its receive codecs (`rtc_video`, this build's
-        // receivers) and lists none the WebRTC rung sends (H.264) cannot
-        // decode it: offering it only stalls the TV for the first-frame
-        // deadline. An older probe without the field is still offered.
+        // A probe that lists WebRTC receive codecs (`rtc_video`) and none the
+        // WebRTC rung sends (H.264) cannot decode it. An EMPTY list is not
+        // that: the Chromecast's Chrome answers `getCapabilities` with no
+        // codecs at all, so it says nothing either way. Then (and for an
+        // older probe without the field) the rung is tried; its own 3 s
+        // first-frame deadline is the evidence.
         "webrtc"
             if caps.rtc == Some(true)
                 && caps
                     .rtc_video
                     .as_ref()
-                    .is_some_and(|v| !v.iter().any(|c| c == "h264")) =>
+                    .is_some_and(|v| !v.is_empty() && !v.iter().any(|c| c == "h264")) =>
         {
             Some("receiver WebRTC has no H.264 receive codec")
         }
@@ -649,6 +669,13 @@ fn caps(value: &Value) -> Checked<ReceiverCaps> {
         wt: opt_bool(obj, "wt")?,
         wt_protocols: opt_bool(obj, "wt_protocols")?,
         mse_video: codec_families(obj, "mse_video")?,
+        hevc_check: obj
+            .get("hevc_check")
+            .and_then(Value::as_str)
+            .filter(|c| {
+                !c.is_empty() && c.len() <= 48 && c.bytes().all(|b| (0x20..0x7f).contains(&b))
+            })
+            .map(str::to_owned),
         rtc_video: codec_families(obj, "rtc_video")?,
         mse: opt_bool(obj, "mse")?,
         vdec: opt_support(obj, "vdec")?,
@@ -688,10 +715,21 @@ fn failed(value: &Value, now: u64) -> Checked<Fallback> {
     if !STAGES.contains(&stage.as_str()) {
         return Err(Invalid("failed.stage"));
     }
+    // A free-text observation: bounded and printable only, so it can be
+    // logged and shown as is. Anything else is dropped, never an error (the
+    // failure itself must still step the ladder down).
+    let detail = obj
+        .get("detail")
+        .and_then(Value::as_str)
+        .filter(|d| {
+            !d.is_empty() && d.len() <= MAX_DETAIL && d.bytes().all(|b| (0x20..0x7f).contains(&b))
+        })
+        .map(str::to_owned);
     Ok(Fallback {
         rung,
         stage,
         ms: opt_u64(obj, "ms", MAX_REPORTED_MS)?,
+        detail,
         at_unix_ms: now,
     })
 }
@@ -882,6 +920,15 @@ mod tests {
         let caps = req.probe.unwrap().caps;
         assert_eq!(caps.wt_protocols, Some(false));
         assert_eq!(caps.mse_video.unwrap(), ["hevc", "h264"]);
+        assert_eq!(caps.hevc_check, None);
+        let req = parse(&serde_json::json!({"v": 1, "caps": {"hevc_check": "supported=1 smooth=0 efficient=0"}})).unwrap();
+        assert_eq!(
+            req.probe.unwrap().caps.hevc_check.as_deref(),
+            Some("supported=1 smooth=0 efficient=0")
+        );
+        let req =
+            parse(&serde_json::json!({"v": 1, "caps": {"hevc_check": "x".repeat(49)}})).unwrap();
+        assert_eq!(req.probe.unwrap().caps.hevc_check, None);
         assert_eq!(caps.rtc_video.unwrap(), ["h264"]);
         for bad in [
             serde_json::json!(["av1"]),
@@ -993,7 +1040,14 @@ mod tests {
         }
         assert_eq!(
             STAGES,
-            ["connect", "first-frame", "stall", "latency", "hook"]
+            [
+                "connect",
+                "first-frame",
+                "stall",
+                "latency",
+                "hook",
+                "codec"
+            ]
         );
     }
 
@@ -1046,17 +1100,34 @@ mod tests {
 
     /// #690: the measured mda001 Chromecast (Chrome 138, `CrKey` 1.56): it has
     /// WebTransport without protocol negotiation, MSE that takes the stream,
-    /// and an `RTCPeerConnection` that lists no H.264 receive codec. It is
-    /// offered `moq` first (negotiated in the SETUP), never `webrtc` (it
-    /// would only stall the TV), and `hls` stays the floor.
+    /// and an `RTCPeerConnection` whose `getCapabilities` lists no video codec
+    /// at all (which says nothing). It is offered `moq` first (negotiated in
+    /// the SETUP), then `webrtc`, then `hls`, the operator's ladder. Only a
+    /// receiver that lists receive codecs without H.264 loses `webrtc`.
     #[test]
-    fn the_measured_chromecast_gets_moq_and_never_an_undecodable_webrtc() {
+    fn the_measured_chromecast_gets_moq_then_webrtc_unless_webrtc_lists_no_h264() {
         let all: Vec<String> = ["srt", "moq", "webrtc", "hls"].map(String::from).to_vec();
+        // The measured Chromecast (CrKey 1.56): its WebRTC lists NO receive
+        // codecs at all, which says nothing either way. The operator's ladder
+        // is MoQ, then WebRTC, then HLS: WebRTC is tried, and its own 3 s
+        // first-frame deadline decides.
         let req = parse(&serde_json::json!({
             "v": 1, "receiver": {"kind": "web"},
             "caps": {"wt": true, "wt_protocols": false, "mse": true, "rtc": true,
                      "rtc_h264": [], "rtc_opus": true, "rtc_video": [],
                      "mse_video": ["h264"], "rvfc": true, "frames": "rvfc"}
+        }))
+        .unwrap();
+        assert_eq!(
+            offer(&all, SERVED_RUNGS, req.probe.as_ref()),
+            ("moq", vec!["webrtc", "hls"])
+        );
+        // A receiver that lists receive codecs without H.264 cannot decode the
+        // WebRTC rung: it is left out.
+        let req = parse(&serde_json::json!({
+            "v": 1, "receiver": {"kind": "web"},
+            "caps": {"wt": true, "mse": true, "rtc": true, "rtc_video": ["hevc"],
+                     "rvfc": true, "frames": "rvfc"}
         }))
         .unwrap();
         assert_eq!(
@@ -1150,9 +1221,29 @@ mod tests {
                 rung: "moq".into(),
                 stage: "first-frame".into(),
                 ms: Some(3000),
+                detail: None,
                 at_unix_ms: 7
             })
         );
+        // The receiver's observation is kept when printable and bounded,
+        // dropped (never an error) otherwise.
+        for (detail, kept) in [
+            (
+                serde_json::json!("player error 905"),
+                Some("player error 905"),
+            ),
+            (serde_json::json!("x".repeat(MAX_DETAIL + 1)), None),
+            (
+                serde_json::json!("x".repeat(MAX_DETAIL)),
+                Some(&*"x".repeat(MAX_DETAIL)),
+            ),
+            (serde_json::json!("line\nbreak"), None),
+            (serde_json::json!(42), None),
+        ] {
+            let req = parse(&serde_json::json!({"v": 1, "failed": {"rung": "moq", "stage": "stall", "detail": detail}}))
+                .unwrap();
+            assert_eq!(req.failed.unwrap().detail.as_deref(), kept);
+        }
     }
 
     #[test]
@@ -1177,6 +1268,7 @@ mod tests {
                     rung: "moq".into(),
                     stage: "stall".into(),
                     ms: Some(i),
+                    detail: None,
                     at_unix_ms: i,
                 }),
                 (0..20).map(|n| format!("srt: note {n}")).collect(),

@@ -257,6 +257,51 @@ check('an unavailable method never measures', new P.Latency('unavailable').locke
   check('MSE: a throwing isTypeSupported is not support', JSON.stringify(P.mseVideo(throws)) === '[]');
 }
 
+const MASTER = '#EXT-X-STREAM-INF:BANDWIDTH=4128000,AVERAGE-BANDWIDTH=4128000,CODECS="avc1.640028,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=29.970';
+// ---- the master's own figures reach the decoder question: size, bit rate, frame rate (never assumed)
+{
+  let asked = null;
+  const env = { MediaSource: { isTypeSupported: (t) => /hvc1\.1\.6\.L123|avc1\.640028/.test(t) },
+    navigator: { mediaCapabilities: { decodingInfo: (c) => { asked = c; return Promise.resolve({ supported: true, smooth: true }); } } } };
+  await new Promise((resolve) => P.detectCaps(env, P.codecsFromMaster(MASTER), null, () => resolve()));
+  check('decodingInfo asks with the stream size, BANDWIDTH and FRAME-RATE', asked && asked.video.width === 1920 && asked.video.height === 1080 && asked.video.bitrate === 4128000 && Math.abs(asked.video.framerate - 29.97) < 1e-6 && asked.type === 'media-source' && /hvc1\.1\.6\.L153/.test(asked.video.contentType), JSON.stringify(asked));
+  // A master without those figures: nothing honest to ask, so HEVC is not offered.
+  let calls = 0;
+  const env2 = { MediaSource: env.MediaSource, navigator: { mediaCapabilities: { decodingInfo: () => { calls += 1; return Promise.resolve({ supported: true, smooth: true }); } } } };
+  await new Promise((resolve) => P.detectCaps(env2, P.codecsFromMaster('CODECS="avc1.640028"'), null, (caps) => {
+    check('no BANDWIDTH/FRAME-RATE/RESOLUTION: HEVC dropped without asking', calls === 0 && JSON.stringify(caps.mse_video) === '["h264"]', JSON.stringify(caps.mse_video));
+    resolve();
+  }));
+}
+// ---- the probe answers exactly once, with every check in, even when the HEVC confirmation answers synchronously
+{
+  let answers = 0; let adecSeen = null;
+  const env = { MediaSource: { isTypeSupported: (t) => /avc1\.640028/.test(t) },
+    AudioDecoder: { isConfigSupported: () => new Promise((r) => setTimeout(() => r({ supported: true }), 20)) } };
+  await new Promise((resolve) => {
+    P.detectCaps(env, P.codecsFromMaster(MASTER), null, (caps) => { answers += 1; adecSeen = caps.adec; });
+    setTimeout(resolve, 200);
+  });
+  check('caps are reported once, after the audio check', answers === 1 && adecSeen === 'supported', `answers=${answers} adec=${adecSeen}`);
+}
+// ---- HEVC is offered only when the device says it decodes it smoothly (the Chromecast's isTypeSupported says yes
+// to HEVC and never presents an HEVC frame); H.264 is never dropped
+for (const [name, mc, want] of [
+  ['MediaCapabilities supported and smooth keeps HEVC', { decodingInfo: () => Promise.resolve({ supported: true, smooth: true }) }, '["hevc","h264"]'],
+  ['supported but not smooth drops HEVC', { decodingInfo: () => Promise.resolve({ supported: true, smooth: false }) }, '["h264"]'],
+  ['unsupported drops HEVC', { decodingInfo: () => Promise.resolve({ supported: false, smooth: false }) }, '["h264"]'],
+  ['a rejected decodingInfo drops HEVC', { decodingInfo: () => Promise.reject(new Error('x')) }, '["h264"]'],
+  ['no MediaCapabilities drops HEVC', null, '["h264"]']
+]) {
+  await new Promise((resolve) => {
+    const env = { MediaSource: { isTypeSupported: (t) => /hvc1\.1\.6\.L123|avc1\.640028/.test(t) }, navigator: mc ? { mediaCapabilities: mc } : {} };
+    P.detectCaps(env, P.codecsFromMaster(MASTER), null, (caps) => {
+      check(`MSE families: ${name}`, JSON.stringify(caps.mse_video) === want, JSON.stringify(caps.mse_video));
+      resolve();
+    });
+  });
+}
+
 // ---- decoder checks when the APIs exist
 await new Promise((resolve) => {
   const env = {

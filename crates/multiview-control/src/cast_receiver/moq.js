@@ -376,6 +376,37 @@
 
   Player.prototype.counts = function () { return { soft: this.softTotal, hard: this.hardTotal, last: this.lastCause }; };
 
+  /**
+   * What the player sees right now, for a failure report: video frames received from the transport and appended,
+   * the element's playhead, ready state, buffered ranges ahead of it, the pending queues, the resets and the last
+   * cause. Short keys, numbers only (bounded: at most 3 ranges).
+   */
+  Player.prototype.snapshot = function () {
+    var v = this.video();
+    var out = { vin: this.vIn || 0, vapp: this.vApp || 0, ain: this.aIn || 0, soft: this.softTotal, hard: this.hardTotal };
+    try {
+      if (v) {
+        out.ct = Math.round(v.currentTime * 100) / 100;
+        out.rs = v.readyState;
+        out.pz = v.paused ? 1 : 0;
+        if (v.error) { out.err = v.error.code; }
+        var q = typeof v.getVideoPlaybackQuality === 'function' ? v.getVideoPlaybackQuality() : null;
+        if (q) { out.dec = q.totalVideoFrames; out.drop = q.droppedVideoFrames; }
+      }
+      var sb = this.vt && this.vt.sb;
+      if (sb) {
+        var r = [];
+        for (var i = 0; i < sb.buffered.length && r.length < 3; i++) {
+          r.push(Math.round(sb.buffered.start(i) * 100) / 100 + '-' + Math.round(sb.buffered.end(i) * 100) / 100);
+        }
+        out.vb = r.join(',');
+      }
+      out.vq = this.vt ? this.vt.queue.length : 0;
+      out.ms = this.ms ? this.ms.readyState : '';
+    } catch (e) { out.x = 1; }
+    return out;
+  };
+
   function budget(list, limit, ms) {
     var t = now();
     list.push(t);
@@ -416,6 +447,7 @@
 
   Player.prototype.onFrame = function (s, kind, ts, data, key) {
     if (this.closed || this.failed) { return; }
+    if (kind === 'video') { this.vIn = (this.vIn || 0) + 1; } else { this.aIn = (this.aIn || 0) + 1; }
     if (s !== this.active) {
       if (s === this.successor) { this.holdFrame(s, kind, ts, data, key); }
       return;
@@ -447,6 +479,7 @@
       var dur = this.lastVTs !== null ? Math.min(200000, Math.max(1000, ts - this.lastVTs - 2)) : this.vt.lastDur;
       this.vt.lastDur = dur;
       this.lastVTs = ts;
+      this.vApp = (this.vApp || 0) + 1;
       var frag = V.encodeDataSegment({ kind: 'video', data: data, timestamp: ts - this.B, duration: dur, keyframe: !!key, sequence: ++this.seq });
       this.vt.push(frag, ts);
       if (!this.ready && this.vt.sb === null) { this.markReady(); }
