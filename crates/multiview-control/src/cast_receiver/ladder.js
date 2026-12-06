@@ -39,10 +39,11 @@
   function cur(S, my) { return st === S && S !== null && S.attempt === my; }
 
   /** Log text without a lease ticket or a cast token (WebTransport errors carry the URL they failed on). */
-  function clean(v) {
+  function redact(v) {
     return String(v === undefined || v === null ? '' : v)
-      .replace(/ticket=[^&\s"']*/g, 'ticket=…').replace(/\/cast\/[A-Za-z0-9_-]{6}[A-Za-z0-9_-]*/g, '/cast/…').slice(0, 120);
+      .replace(/ticket=[^&\s"']*/g, 'ticket=…').replace(/\/cast\/[A-Za-z0-9_-]{6}[A-Za-z0-9_-]*/g, '/cast/…');
   }
+  function clean(v) { return redact(v).slice(0, 120); }
   L.clean = clean;
 
   function info() {
@@ -522,7 +523,8 @@
     var snap = '';
     try { snap = s.player && typeof s.player.snapshot === 'function' ? JSON.stringify(s.player.snapshot()) : ''; } catch (e) { snap = ''; }
     var codec = s.lease && s.lease.video ? s.lease.video.codec : '';
-    var why = (String(clean(detail) || '') + (codec ? ' codec=' + codec : '') + (snap ? ' ' + snap : ''))
+    // The whole line goes through the redaction (never a ticket, never a /cast/<token> path), then is bounded.
+    var why = redact(String(detail || '') + (codec ? ' codec=' + codec : '') + (snap ? ' ' + snap : ''))
       .replace(/[^\x20-\x7e]/g, '?').slice(0, 240);
     info('rung', rung, 'failed:', stage, why);
     if (P.rememberFailure && storage()) { P.rememberFailure(storage(), rung, REMEMBER_S, Date.now()); }

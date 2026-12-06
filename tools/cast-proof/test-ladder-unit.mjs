@@ -142,6 +142,16 @@ function ctx(extra = {}) {
     check('a MoQ stall is reported as MoQ with the codec and the player snapshot', calls.length === before + 1 && report.rung === 'moq' && report.stage === 'stall' && /no frame for 2 s codec=hvc1\.1\.6\.L120\.90 \{"vin":31,"vapp":30,"ct":1\.2,"rs":2,"vb":"0\.4-1\.25"\}/.test(report.detail) && report.detail.length <= 240, JSON.stringify(report));
     check('it steps down to WebRTC', !!sb.rtcOpts);
     L.stop();
+    // A failure cause that carries a lease URL never leaks its ticket or the cast token into the report.
+    begin();
+    sb.ConspectMoq.open = (l, opts) => { const p = savedOpen(l, opts); p.snapshot = () => ({ vin: 1, u: 'https://h/cast/abcdefSECRET/x?ticket=topsecret' }); return p; };
+    sb.rtcOpts = null;
+    L.onAnswer({ v: 1, attach: hevcLease, then: ['webrtc', 'hls'] });
+    probe.next.push({ v: 1, attach: { rung: 'hls' }, then: [] });
+    sb.moqOpts.onFail('connect', 'refused https://h/moq/?ticket=abc123&x=1 /cast/zzzzzzTOKEN/ladder');
+    const leaked = calls[calls.length - 1].detail;
+    check('no ticket or cast token reaches failed.detail', !/topsecret|abc123|SECRET|zzzzzzTOKEN/.test(leaked) && /ticket=/.test(leaked), leaked);
+    L.stop();
     sb.ConspectMoq.open = savedOpen;
   }
   // An HEVC lease (the engine chose hvc1 for a receiver that decodes it) is accepted and played, never refused.

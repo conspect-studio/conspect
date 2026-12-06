@@ -404,7 +404,6 @@
       out.vq = this.vt ? this.vt.queue.length : 0;
       out.ms = this.ms ? this.ms.readyState : '';
     } catch (e) { out.x = 1; }
-    if (this.lastCause) { out.last = String(this.lastCause).slice(0, 40); }
     return out;
   };
 
