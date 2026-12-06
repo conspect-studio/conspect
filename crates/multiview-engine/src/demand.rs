@@ -2456,11 +2456,20 @@ mod tests {
         // Wait on the state the test asserts, not on the attempt counter: the
         // counter is bumped on entry to `transition`, before the failure is
         // recorded, so reading the phase after `attempts >= 3` alone can race.
+        // The status is captured in the same predicate, so the asserts below
+        // read the snapshot that satisfied the wait, not a later re-read that a
+        // retry could overtake.
+        let mut status = None;
         wait("retries and reads failed", || {
-            fake.attempts.load(Ordering::SeqCst) >= 3
-                && manager.status("bad").phase == DemandPhase::Failed
+            let snapshot = manager.status("bad");
+            let done =
+                fake.attempts.load(Ordering::SeqCst) >= 3 && snapshot.phase == DemandPhase::Failed;
+            if done {
+                status = Some(snapshot);
+            }
+            done
         });
-        let status = manager.status("bad");
+        let status = status.expect("captured with the failed phase");
         assert_eq!(status.phase, DemandPhase::Failed);
         assert_eq!(status.detail.as_deref(), Some("connection refused"));
         std::thread::sleep(Duration::from_millis(200));
