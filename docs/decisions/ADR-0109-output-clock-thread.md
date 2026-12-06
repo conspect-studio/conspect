@@ -585,7 +585,7 @@ construction.
   runs at `idle.repeats == 0` (line 405), `on.repeats <= off.repeats + 1` (line 409)
   and the p99 bound (line 415). It passed unloaded. Each tick still emits a fresh or
   last-good frame, except a resync past `MAX_REPEATS_PER_TICK`, which is clamped to the
-  cut and skips ticks (section 5). So the failure is a lateness and repeat-count
+  cut and skips ticks (section 4). So the failure is a lateness and repeat-count
   overrun, not a proven cadence loss on the normal path. The assertions are not
   loosened; the claim is what is open.
 - **No unloaded CI runner exists.** The chaos test runs inside the workspace-wide
