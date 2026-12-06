@@ -2303,6 +2303,63 @@ pub(crate) mod tests {
     /// and never the physical delivery: no sink, no physical admission, no
     /// physical loss accounting.
     #[test]
+    fn an_unaligned_follower_is_marked_and_its_subscribers_end_others_untouched() {
+        let (tap, live) = OutputWindowTap::new(
+            Spy {
+                offers: Vec::new(),
+                finished: false,
+                pumps: 0,
+            },
+            vec![binding("cast", 0), binding("cast@hevc", 1)],
+            GENERATION,
+        );
+        let mut tap = tap.with_physical_bindings(1);
+        let parent = live
+            .subscribe(&WhepScope::Output("cast".into()), GENERATION)
+            .unwrap();
+        let follower = live
+            .subscribe(&WhepScope::Output("cast@hevc".into()), GENERATION)
+            .unwrap();
+        // Attach both (the registry drains its commands at a window).
+        tap.offer_window(
+            0,
+            1,
+            vec![encoded(0, true).clone_shared_ref().unwrap()],
+            Duration::from_millis(40),
+            Instant::now(),
+        )
+        .unwrap();
+        // Unaligned, inside the grace: marked, subscribers kept.
+        tap.follower_alignment(1, false, false);
+        assert!(!live.is_aligned(1) && live.is_aligned(0));
+        assert!(follower.try_recv_window().is_ok(), "kept inside the grace");
+        // Past the grace: the follower's subscribers end; the parent's stay.
+        tap.follower_alignment(1, false, true);
+        tap.offer_window(
+            0,
+            1,
+            vec![encoded(1, true).clone_shared_ref().unwrap()],
+            Duration::from_millis(40),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                follower.try_recv_window(),
+                Err(SubscribeError::ProducerEnded)
+            ),
+            "the follower subscription ended definitely"
+        );
+        assert!(
+            parent.try_recv_window().is_ok(),
+            "the parent's subscriber is untouched"
+        );
+        // Aligned again: offered again to new attachments.
+        tap.follower_alignment(1, true, false);
+        assert!(live.is_aligned(1));
+    }
+
+    #[test]
     fn registry_only_bindings_never_reach_the_physical_delivery() {
         let (tap, live) = OutputWindowTap::new(
             Spy {

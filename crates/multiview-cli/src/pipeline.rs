@@ -9804,9 +9804,29 @@ mod switcher_shed_audio_tests {
 const FOLLOWER_GRACE_TICKS: u64 = 60;
 
 /// One follower's published alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FollowerState {
     aligned: bool,
     unaligned_since: Option<u64>,
+}
+
+impl FollowerState {
+    /// Observe the follower's alignment at `tick`. `Some(end)` when the
+    /// registry must hear of it: the alignment changed, or (`end = true`,
+    /// exactly once per unaligned run) it has been unaligned for
+    /// [`FOLLOWER_GRACE_TICKS`] and its subscribers are ended.
+    fn observe(&mut self, aligned: bool, tick: u64) -> Option<bool> {
+        let since = if aligned {
+            None
+        } else {
+            Some(self.unaligned_since.unwrap_or(tick))
+        };
+        let end = since.is_some_and(|t| tick.saturating_sub(t) == FOLLOWER_GRACE_TICKS);
+        let changed = aligned != self.aligned;
+        self.aligned = aligned;
+        self.unaligned_since = since;
+        (changed || end).then_some(end)
+    }
 }
 
 /// The single bake-consumer thread body (encode-once-mux-many, invariant #7):
@@ -10239,18 +10259,9 @@ fn consumer_main<D: WindowDelivery>(
         // subscribers (they attach again, to the parent's own rendition).
         for (follower, state) in &mut follower_state {
             let aligned = dispatcher.follower_aligned(*follower);
-            let since = match (aligned, state.unaligned_since) {
-                (true, _) => None,
-                (false, None) => Some(item.tick_index),
-                (false, s) => s,
-            };
-            let end =
-                since.is_some_and(|t| item.tick_index.saturating_sub(t) == FOLLOWER_GRACE_TICKS);
-            if aligned != state.aligned || end {
+            if let Some(end) = state.observe(aligned, item.tick_index) {
                 delivery.follower_alignment(*follower, aligned, end);
             }
-            state.aligned = aligned;
-            state.unaligned_since = since;
         }
         // ADR-0114 decision 5.4: label what every cast output carries now,
         // after this tick's takes and every move outcome of the windows
@@ -34306,5 +34317,51 @@ segment_ms = 1000
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn displayed_64kib_captions_keep_the_cadence() {
         Box::pin(run_with_cue_bytes(64 * 1024)).await;
+    }
+}
+
+#[cfg(test)]
+mod follower_state_tests {
+    use super::{FollowerState, FOLLOWER_GRACE_TICKS};
+
+    /// Design F4: an unaligned follower is reported once when it becomes
+    /// unaligned, its subscribers are ended exactly once after the grace,
+    /// and realignment is reported (a new unaligned run starts a new grace).
+    #[test]
+    fn a_follower_is_ended_exactly_once_per_unaligned_run_after_the_grace() {
+        let mut f = FollowerState {
+            aligned: true,
+            unaligned_since: None,
+        };
+        assert_eq!(f.observe(true, 0), None, "unchanged: nothing published");
+        assert_eq!(f.observe(false, 10), Some(false), "unaligned: marked");
+        let mut ends = 0;
+        for t in 11..10 + FOLLOWER_GRACE_TICKS * 3 {
+            match f.observe(false, t) {
+                Some(true) => {
+                    ends += 1;
+                    assert_eq!(t, 10 + FOLLOWER_GRACE_TICKS, "at the end of the grace");
+                }
+                Some(false) => panic!("no change to report at {t}"),
+                None => {}
+            }
+        }
+        assert_eq!(ends, 1, "ended exactly once");
+        assert_eq!(
+            f.observe(true, 500),
+            Some(false),
+            "aligned again: published"
+        );
+        assert_eq!(f.observe(false, 600), Some(false));
+        assert_eq!(
+            f.observe(false, 600 + FOLLOWER_GRACE_TICKS),
+            Some(true),
+            "a new run, a new grace"
+        );
+        // Realigned inside the grace: never ended.
+        assert_eq!(f.observe(true, 700), Some(false));
+        assert_eq!(f.observe(false, 701), Some(false));
+        assert_eq!(f.observe(true, 702), Some(false));
+        assert_eq!(f.observe(true, 701 + FOLLOWER_GRACE_TICKS), None);
     }
 }
