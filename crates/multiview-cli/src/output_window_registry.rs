@@ -504,15 +504,18 @@ pub struct SubscriptionFactory {
     next_id: Arc<AtomicU64>,
     slots: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
-    /// Output indices (< 64) whose windows are withheld now: a cast HEVC
-    /// follower whose picture is not its parent's. Bit set = unaligned.
-    unaligned: Arc<AtomicU64>,
+    /// Output indices whose windows are withheld now: a cast HEVC follower
+    /// whose picture is not its parent's (sorted; any index).
+    unaligned: Unaligned,
 }
+/// The withheld follower outputs, published by the consumer on change only
+/// (wait-free load for readers).
+pub(crate) type Unaligned = Arc<multiview_framestore::SwapCell<Arc<Vec<usize>>>>;
 impl SubscriptionFactory {
     /// Whether output `index` is offered windows now (a follower aligned to
     /// its parent's picture; every other output always is).
     pub(crate) fn is_aligned(&self, index: usize) -> bool {
-        index >= 64 || self.unaligned.load(Ordering::Acquire) & (1_u64 << index) == 0
+        self.unaligned.load().binary_search(&index).is_err()
     }
     /// Claim once per factory lifecycle, including all cloned handles. Never
     /// reset: a replacement owner would lose the retired-index watermark.
@@ -780,21 +783,29 @@ pub(crate) struct OutputWindowRegistry {
     rejected_windows: u64,
     closed: Arc<AtomicBool>,
     /// See [`SubscriptionFactory::is_aligned`].
-    unaligned: Arc<AtomicU64>,
+    unaligned: Unaligned,
 }
 impl OutputWindowRegistry {
     /// Publish whether output `index` is aligned (see
-    /// [`SubscriptionFactory::is_aligned`]). Indices >= 64 are never marked.
+    /// [`SubscriptionFactory::is_aligned`]). Called on a change only; one
+    /// small copy and a wait-free swap (off the output clock).
     pub(crate) fn set_aligned(&self, index: usize, aligned: bool) {
-        if index >= 64 {
-            return;
-        }
-        let bit = 1_u64 << index;
-        if aligned {
-            self.unaligned.fetch_and(!bit, Ordering::AcqRel);
-        } else {
-            self.unaligned.fetch_or(bit, Ordering::AcqRel);
-        }
+        let current = self.unaligned.load();
+        let found = current.binary_search(&index);
+        let next = match (found, aligned) {
+            (Ok(at), true) => {
+                let mut next = current.as_ref().clone();
+                next.remove(at);
+                next
+            }
+            (Err(at), false) => {
+                let mut next = current.as_ref().clone();
+                next.insert(at, index);
+                next
+            }
+            _ => return,
+        };
+        self.unaligned.store(Arc::new(next));
     }
     /// # Errors
     /// [`SubscribeError::Unavailable`] for an empty or self-inconsistent
@@ -836,7 +847,8 @@ impl OutputWindowRegistry {
         // neither side keeps a private copy of the admitted set.
         let snapshot = effective_snapshot(effective, generation);
         let closed = Arc::new(AtomicBool::new(false));
-        let unaligned = Arc::new(AtomicU64::new(0));
+        let unaligned: Unaligned =
+            Arc::new(multiview_framestore::SwapCell::new(Arc::new(Vec::new())));
         (
             Self {
                 effective: Arc::clone(&snapshot),
@@ -1540,6 +1552,23 @@ pub(crate) mod tests {
         assert_eq!(descriptor.cadence, Rational::new(30_000, 1_001));
         assert_eq!(descriptor.bitrate_bps, params.opened_bit_rate());
         assert_eq!(descriptor.bitrate_bps, Some(500_000));
+    }
+
+    /// Review F1: alignment is published for any output index (a run with
+    /// more than 64 outputs never offers an unaligned follower).
+    #[test]
+    fn alignment_is_published_for_any_output_index() {
+        let (registry, factory) = OutputWindowRegistry::bare(Vec::new(), 1);
+        for index in [0, 63, 64, 65, 1_000] {
+            assert!(factory.is_aligned(index));
+            registry.set_aligned(index, false);
+            assert!(!factory.is_aligned(index), "{index}");
+        }
+        registry.set_aligned(64, true);
+        assert!(factory.is_aligned(64));
+        assert!(!factory.is_aligned(65) && !factory.is_aligned(1_000) && !factory.is_aligned(0));
+        registry.set_aligned(65, false);
+        assert_eq!(factory.unaligned.load().as_ref(), &vec![0, 63, 65, 1_000]);
     }
 
     pub(crate) fn binding(id: &str, index: usize) -> EffectiveBinding {

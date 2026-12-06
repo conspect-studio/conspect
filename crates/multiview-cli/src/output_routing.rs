@@ -2125,6 +2125,15 @@ impl OutputRouter {
         for d in &self.dynamic {
             dispatcher.set_key_content(d.key, Self::content_tag(&d.bus));
         }
+        // A passthrough key carries its source's own picture: the same bus
+        // (and identity content) as an encoded key on that source.
+        for (index, o) in self.outputs.iter().enumerate() {
+            if self.pass.on_key(index, o.key) {
+                if let Some(bus) = self.pass.bus_of_key(o.key) {
+                    dispatcher.set_key_content(o.key, Self::content_tag(&bus));
+                }
+            }
+        }
     }
 
     fn format_of(&self, index: usize) -> Option<AuxFormat> {

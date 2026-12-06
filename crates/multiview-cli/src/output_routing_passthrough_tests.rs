@@ -315,6 +315,50 @@ impl P0 {
 /// run-start IDR only after the key's meter matched (>= 10 s of history),
 /// and the encoded key lingers out: 0 encoder keys for that output. One
 /// packet per tick throughout on the output (its stamps never go back).
+/// Review F2 (cast HEVC follower): a parent on a passthrough key carries
+/// its source's own picture, so a follower encoding that same source stays
+/// aligned (its key tags equal), never withheld for it.
+#[test]
+fn a_follower_stays_aligned_while_its_parent_is_on_passthrough() {
+    let src = FakeSource::new(Script::default());
+    let mut eligibility = vec![eligible(); 2];
+    eligibility[1] = PassEligibility::NotSupported;
+    let x = harness_inner(
+        2,
+        6,
+        None,
+        false,
+        Some(src.hooks(true)),
+        eligibility,
+        None,
+        &[(1, 0)],
+    );
+    let mut p = P0 { x, src, t: 0 };
+    p.x.d = dispatcher_following(2, &[(1, 0)]);
+    for _ in 0..5 {
+        p.step();
+    }
+    p.take_cam(0);
+    p.run_until(200, |p| p.on_p0(0))
+        .expect("the parent moved onto P0");
+    let mut aligned = false;
+    for _ in 0..OPEN_DEADLINE_TICKS {
+        p.step();
+        aligned = p.x.d.follower_aligned(1);
+        if aligned {
+            break;
+        }
+    }
+    assert!(
+        aligned,
+        "the follower is aligned with a parent on P0 of the same source"
+    );
+    assert!(
+        p.on_p0(0) && !p.on_p0(1),
+        "the follower encodes; the parent passes through"
+    );
+}
+
 #[test]
 fn a_matching_source_moves_onto_p0_after_metering_and_the_encoder_lingers_out() {
     let mut p = P0::new(2, 6, Script::default(), true);
