@@ -148,12 +148,34 @@
     }
     this.pump();
   };
+  /**
+   * Switch this track to another stream of the same kind in place (an audio track change): the same SourceBuffer,
+   * a new initialization segment queued ahead of the new stream's media, `changeType` first when the codec string
+   * differs. A SourceBuffer is never removed or added while playing: Cast firmware refuses addSourceBuffer on a
+   * MediaSource that already started, which turned every audio change into a full reload. False when the codec
+   * differs and the browser has no `changeType` (the caller resets instead).
+   */
+  Track.prototype.reinit = function (init, mime) {
+    var sb = this.sb;
+    if (mime !== this.mime && !(sb && typeof sb.changeType === 'function')) { return false; }
+    this.dropPending();
+    this.retry = null;
+    if (mime !== this.mime) { this.pendingType = mime; this.mime = mime; }
+    this.init = init;
+    this.queue.push(init); this.bytes += init.length;
+    this.pump();
+    return true;
+  };
   Track.prototype.dropPending = function () { this.queue = []; this.bytes = 0; this.firstTs = null; this.lastTs = null; };
   Track.prototype.pump = function () {
     var sb = this.sb;
     if (!sb || sb.updating || this.inflight || this.player.ms.readyState !== 'open') { return; }
     var buf;
     var ts = this.lastTs;
+    if (this.pendingType) {
+      try { sb.changeType(this.pendingType); } catch (e0) { this.player.hard('changeType failed'); return; }
+      this.pendingType = null;
+    }
     if (this.retry) { buf = this.retry; this.retry = null; } else {
       if (!this.queue.length) { return; }
       buf = concat(this.queue, this.bytes);
@@ -621,15 +643,17 @@
   Player.prototype.setAudio = function (idx) {
     if (!this.lease.audio || idx < 0 || idx >= this.lease.audio.length || idx === this.audioIndex) { return false; }
     this.audioIndex = idx;
-    // Same MediaSource: replace the audio SourceBuffer content ahead of the playhead with the new track.
     var ai = this.aInits[idx];
-    var old = this.at;
-    if (old && old.sb) {
-      old.clearTimer();
-      try { this.ms.removeSourceBuffer(old.sb); } catch (e) { /* hard reset below */ this.hard('audio switch'); return true; }
+    var at = this.at;
+    if (at && at.sb) {
+      // Same MediaSource, same SourceBuffer: the new track's init segment, then its media from the newest video
+      // frame on. Its samples overwrite the old track's buffered audio where they overlap, so the old audio plays
+      // until the new one takes over: a cut, never a reload.
+      if (!at.reinit(ai.init, ai.mime)) { this.hard('audio switch: codec change without changeType'); return true; }
+    } else if (at) {
+      // Not attached yet (before sourceopen): the attach will use the new init.
+      at.dropPending(); at.init = ai.init; at.mime = ai.mime;
     }
-    this.at = new Track('audio', ai.mime, ai.init, this);
-    try { this.at.attach(this.ms); } catch (e2) { this.hard('audio switch attach'); return true; }
     this.aTs = null; this.aNext = null; this.aq = []; this.audioFloor = this.lastVTs !== null ? this.lastVTs - 21334 : null;
     var sessions = this.sessions;
     for (var i = 0; i < sessions.length; i++) { if (!sessions[i].closed) { sessions[i].lease.audio = this.lease.audio; sessions[i].setAudio(idx); } }
@@ -701,6 +725,7 @@
   root.ConspectMoq = {
     open: function (lease, opts) { var p = new Player(lease, opts); p.start(); return p; },
     Player: Player,
+    Track: Track,
     sampleEntry: sampleEntry
   };
 }(this));

@@ -326,5 +326,38 @@ function ctx(extra = {}) {
   check('its keyframe and the frame after it are appended', JSON.stringify(accepted) === JSON.stringify([['video', 1000], ['video', 34366]]), JSON.stringify(accepted));
 }
 
+// ---- an audio track change on MoQ keeps the MediaSource and its SourceBuffers (Cast firmware refuses
+// addSourceBuffer on a playing MediaSource: every change was a full reload, "audio switch attach").
+{
+  const sb = ctx(); load('moq.js', sb);
+  const ops = [];
+  const fakeSb = (kind) => ({ kind, updating: false, buffered: { length: 0 }, mode: 'segments',
+    appendBuffer(b) { ops.push([kind, 'append', b.length]); },
+    changeType(t) { ops.push([kind, 'changeType', t]); }, addEventListener() {}, remove() {} });
+  const audioSb = fakeSb('audio');
+  const ms = { readyState: 'open', removeSourceBuffer() { ops.push(['ms', 'remove']); }, addSourceBuffer() { ops.push(['ms', 'add']); return fakeSb('x'); } };
+  const p = Object.create(sb.ConspectMoq.Player.prototype);
+  let hard = null;
+  Object.assign(p, { closed: false, failed: false, ms, sessions: [], lastVTs: 5000000, audioIndex: 0,
+    lease: { audio: [{ track: 'main', codec: 'mp4a.40.2', sample_rate: 48000 }, { track: 'au-abc', codec: 'mp4a.40.2', sample_rate: 48000 }, { track: 'opus', codec: 'opus', sample_rate: 48000 }] },
+    aInits: [{ mime: 'audio/mp4; codecs="mp4a.40.2"', init: new Uint8Array(11) }, { mime: 'audio/mp4; codecs="mp4a.40.2"', init: new Uint8Array(12) }, { mime: 'audio/mp4; codecs="opus"', init: new Uint8Array(13) }] });
+  p.hard = (cause) => { hard = cause; };
+  const T = sb.ConspectMoq.Track || null;
+  check('moq.js exposes Track for the test', T !== null);
+  if (T) {
+    p.at = new T('audio', 'audio/mp4; codecs="mp4a.40.2"', new Uint8Array(11), p);
+    p.at.sb = audioSb; p.at.queue = [new Uint8Array(3)]; p.at.bytes = 3;
+    check('setAudio answers handled', p.setAudio(1) === true);
+    check('same codec: no SourceBuffer is removed or added, nothing reset', !ops.some(([k]) => k === 'ms') && hard === null, JSON.stringify(ops) + ' ' + hard);
+    check('the new track init is appended on the same SourceBuffer, the old queued audio is dropped', ops.length === 1 && ops[0][0] === 'audio' && ops[0][1] === 'append' && ops[0][2] === 12, JSON.stringify(ops));
+    check('the new audio starts one AAC frame before the newest video frame', p.audioFloor === 5000000 - 21334 && p.aNext === null && p.aTs === null, String(p.audioFloor));
+    ops.length = 0; p.at.inflight = null;
+    check('a codec change switches type in place', p.setAudio(2) === true && JSON.stringify(ops[0]) === JSON.stringify(['audio', 'changeType', 'audio/mp4; codecs="opus"']) && ops[1][1] === 'append' && ops[1][2] === 13 && hard === null, JSON.stringify(ops) + ' ' + hard);
+    ops.length = 0; p.at.inflight = null; delete audioSb.changeType;
+    p.setAudio(0);
+    check('a codec change without changeType resets (the only case that reloads)', /changeType/.test(String(hard)), String(hard));
+  }
+}
+
 console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
 process.exit(failed);
