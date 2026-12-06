@@ -441,8 +441,8 @@ impl BackOff {
             if late != self.halved {
                 if late {
                     tracing::warn!(
-                        over_half_tick = window.over,
-                        ticks = window.count,
+                        over_half_tick = window.over(),
+                        ticks = window.tally.watched(),
                         p99_bucket_ns = window.fine_quantile_upper_ns(990),
                         "routing-aux: Program is late; routed pictures compose every second tick"
                     );
