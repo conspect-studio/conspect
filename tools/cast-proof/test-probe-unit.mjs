@@ -210,6 +210,25 @@ check('an unavailable method never measures', new P.Latency('unavailable').locke
   for (let i = 0; i < 20; i++) { nowMs += 250; t2[0](); }
   check('no stall before the first frame of the load', !w2.stalled() && c2.length === 0);
   w2.stop();
+  // The Chromecast: rVFC fires for the first frames only (hardware video plane), then never again, while the
+  // element plays (playhead advancing, readyState 4). That is not a stall; a playhead that stops is.
+  let cb = null;
+  const v3 = { paused: false, readyState: 4, currentTime: 0, requestVideoFrameCallback(f) { cb = f; return 1; } };
+  const t3 = []; const c3 = [];
+  const w3 = new W.FrameWatchdog(() => v3, (x) => c3.push(x), null, { setInterval: (fn) => { t3.push(fn); return 3; } });
+  check('a video with rVFC uses it', w3.counter === 'rvfc');
+  const first = cb; first(0, {});            // one presented frame, then the callbacks stop
+  for (let i = 0; i < 24; i++) { nowMs += 250; v3.currentTime += 0.25; t3[0](); }
+  check('rVFC silent but the playhead advancing at readyState 4: not a stall', !w3.stalled() && c3.length === 0, JSON.stringify(c3));
+  for (let i = 0; i < 9; i++) { nowMs += 250; t3[0](); }
+  check('the playhead stopping is a stall', w3.stalled() && c3[0] === true, JSON.stringify(c3));
+  v3.readyState = 2;
+  for (let i = 0; i < 4; i++) { nowMs += 250; v3.currentTime += 0.25; t3[0](); }
+  check('an advancing playhead below readyState 3 does not clear it', w3.stalled());
+  v3.readyState = 4;
+  for (let i = 0; i < 2; i++) { nowMs += 250; v3.currentTime += 0.25; t3[0](); }
+  check('playing again (readyState 4, playhead moving) clears it', !w3.stalled() && c3[c3.length - 1] === false, JSON.stringify(c3));
+  w3.stop();
 }
 
 // ---- one receiver clock, also without performance.timeOrigin (old Chrome)

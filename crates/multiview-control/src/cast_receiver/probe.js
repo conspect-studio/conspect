@@ -194,6 +194,7 @@
     this.isStalled = false;
     this.lastFrameAt = monoMs();
     this.lastCount = -1;
+    this.lastTime = -1;
     this.stopped = false;
     var handle = null;
     this.seenFrame = false;
@@ -227,6 +228,20 @@
         }
       }
       if (self.counter === 'rvfc' && v && (!handle || handle.v !== v)) { arm(); }   // CAF replaced the element
+      // A playhead that advances with the element ready (HAVE_FUTURE_DATA or more) is playing: progress, whatever
+      // the frame callbacks say. Cast firmware renders video on a hardware plane that does not run
+      // requestVideoFrameCallback: measured on CrKey 1.56, a MoQ attachment played (playhead 5.3 s, 85 decoded,
+      // 0 dropped, 3.4 s buffered, readyState 4) while rVFC had fired only for the first frames, and the
+      // watchdog stepped a healthy rung down. Starvation still stalls: its readyState falls below 3 or its
+      // playhead stops.
+      if (v && v.readyState >= 3) {
+        var t = typeof v.currentTime === 'number' ? v.currentTime : -1;
+        if (t > self.lastTime + 0.01 && self.lastTime >= 0) {
+          self.seenFrame = true; self.lastFrameAt = monoMs();
+          if (self.isStalled) { self.isStalled = false; onChange(false); }
+        }
+        self.lastTime = t;
+      } else if (v) { self.lastTime = typeof v.currentTime === 'number' ? v.currentTime : -1; }
       // Paused or ended is not a stall (and clears one); an element that wants to play and presents nothing for
       // 2 s is, whatever its readyState: buffer starvation is exactly what the watchdog is for. Before the first
       // frame of the load the attempt's first-frame deadline applies, not this.
@@ -762,6 +777,6 @@
   /** Restart the warm-up of the latency windows from now (after the first frame of a new rung). */
   P.latencyFrom = function (us) { if (run) { run.latency.reset(us); } };
 
-  P.BUILD = 'probe-7';
+  P.BUILD = 'probe-8';
   root.ConspectProbe = P;
 }(this));
