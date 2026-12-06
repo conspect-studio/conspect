@@ -195,6 +195,9 @@
     this.lastFrameAt = monoMs();
     this.lastCount = -1;
     this.lastTime = -1;
+    this.lastTimeAt = 0;
+    this.lastPresented = -1;
+    this.sampleEl = null;
     this.stopped = false;
     var handle = null;
     this.seenFrame = false;
@@ -228,20 +231,36 @@
         }
       }
       if (self.counter === 'rvfc' && v && (!handle || handle.v !== v)) { arm(); }   // CAF replaced the element
-      // A playhead that advances with the element ready (HAVE_FUTURE_DATA or more) is playing: progress, whatever
-      // the frame callbacks say. Cast firmware renders video on a hardware plane that does not run
-      // requestVideoFrameCallback: measured on CrKey 1.56, a MoQ attachment played (playhead 5.3 s, 85 decoded,
-      // 0 dropped, 3.4 s buffered, readyState 4) while rVFC had fired only for the first frames, and the
-      // watchdog stepped a healthy rung down. Starvation still stalls: its readyState falls below 3 or its
-      // playhead stops.
-      if (v && v.readyState >= 3) {
-        var t = typeof v.currentTime === 'number' ? v.currentTime : -1;
-        if (t > self.lastTime + 0.01 && self.lastTime >= 0) {
-          self.seenFrame = true; self.lastFrameAt = monoMs();
+      // Cast firmware renders video on a hardware plane and stops requestVideoFrameCallback after the first frames
+      // (measured, CrKey 1.56: a healthy MoQ attachment — playhead 5.3 s and moving, readyState 4, 85 decoded,
+      // 0 dropped, 3.4 s buffered — was stepped down for "no frame for 2 s"). With rVFC the decoder's own
+      // presented count is evidence too: it rising is progress. Only without that counter does a playhead moving
+      // at about real time with the element ready count (a jump, or an audio clock carrying a frozen picture,
+      // does not). Samples belong to one element: CAF replacing it starts a new baseline, never progress.
+      if (self.counter === 'rvfc' && v) {
+        if (self.sampleEl !== v) {
+          self.sampleEl = v; self.lastPresented = -1; self.lastTime = -1; self.lastTimeAt = monoMs();
+        }
+        var pq = null;
+        try { pq = typeof v.getVideoPlaybackQuality === 'function' ? v.getVideoPlaybackQuality() : null; } catch (e) { pq = null; }
+        var presented = P.presentedFrames(pq);
+        var nowT = monoMs();
+        var progressed = false;
+        if (presented !== null) {
+          if (presented > self.lastPresented && self.lastPresented >= 0) { progressed = true; }
+          self.lastPresented = presented;
+        } else if (v.readyState >= 3 && typeof v.currentTime === 'number') {
+          var dt = (nowT - self.lastTimeAt) / 1000;
+          var adv = v.currentTime - self.lastTime;
+          // About real time (0.5x to 2x of the wall time since the last sample): playing, not a seek or a halt.
+          if (self.lastTime >= 0 && dt > 0 && adv >= dt * 0.5 && adv <= dt * 2) { progressed = true; }
+        }
+        if (typeof v.currentTime === 'number') { self.lastTime = v.currentTime; self.lastTimeAt = nowT; }
+        if (progressed) {
+          self.seenFrame = true; self.lastFrameAt = nowT;
           if (self.isStalled) { self.isStalled = false; onChange(false); }
         }
-        self.lastTime = t;
-      } else if (v) { self.lastTime = typeof v.currentTime === 'number' ? v.currentTime : -1; }
+      }
       // Paused or ended is not a stall (and clears one); an element that wants to play and presents nothing for
       // 2 s is, whatever its readyState: buffer starvation is exactly what the watchdog is for. Before the first
       // frame of the load the attempt's first-frame deadline applies, not this.
