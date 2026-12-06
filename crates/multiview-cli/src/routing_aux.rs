@@ -392,10 +392,18 @@ impl BackOff {
         }
     }
 
-    /// The exact lateness threshold: half the tick (0 when disabled).
+    /// The exact lateness threshold: half the tick, at least 1 ns while
+    /// enabled (a 1 ns tick halves to 0, which would read as "not watched");
+    /// 0 only when disabled.
     #[must_use]
     pub const fn threshold_ns(&self) -> u64 {
-        self.tick_ns / 2
+        if self.tick_ns == 0 {
+            0
+        } else if self.tick_ns / 2 == 0 {
+            1
+        } else {
+            self.tick_ns / 2
+        }
     }
 
     /// Start a fresh window (Program's histogram was replaced: counts from
@@ -2011,6 +2019,22 @@ codec = "h264"
             lateness.record(16_700_000, 0);
         }
         assert!(backoff.observe(t0 + Duration::from_secs(20), lateness.snapshot()));
+    }
+
+    /// A 1 ns tick still backs off: its threshold is never the "disabled" 0.
+    #[test]
+    fn a_one_nanosecond_tick_still_backs_off() {
+        let lateness = multiview_engine::lateness::TickLateness::shared();
+        let mut backoff = BackOff::new(1);
+        assert_eq!(backoff.threshold_ns(), 1);
+        assert!(lateness.watch_over_ns(backoff.threshold_ns()));
+        let t0 = Instant::now();
+        backoff.observe(t0, lateness.snapshot());
+        for _ in 0..10 {
+            lateness.record(1_000, 0);
+        }
+        assert!(backoff.observe(t0 + Duration::from_secs(10), lateness.snapshot()));
+        assert_eq!(BackOff::new(0).threshold_ns(), 0);
     }
 
     /// A replaced Program histogram (fewer over ticks than the old one) is
