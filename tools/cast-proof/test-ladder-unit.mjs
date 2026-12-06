@@ -347,15 +347,54 @@ function ctx(extra = {}) {
   if (T) {
     p.at = new T('audio', 'audio/mp4; codecs="mp4a.40.2"', new Uint8Array(11), p);
     p.at.sb = audioSb; p.at.queue = [new Uint8Array(3)]; p.at.bytes = 3;
+    p.aTs = 4990000; p.aNext = 5011333; p.aq = [{ ts: 5000000, data: new Uint8Array(5) }];
+    const laid = [];
+    p.layAudio = (f) => { laid.push(f.ts); p.aTs = f.ts; };
     check('setAudio answers handled', p.setAudio(1) === true);
     check('same codec: no SourceBuffer is removed or added, nothing reset', !ops.some(([k]) => k === 'ms') && hard === null, JSON.stringify(ops) + ' ' + hard);
-    check('the new track init is appended on the same SourceBuffer, the old queued audio is dropped', ops.length === 1 && ops[0][0] === 'audio' && ops[0][1] === 'append' && ops[0][2] === 12, JSON.stringify(ops));
-    check('the new audio starts one AAC frame before the newest video frame', p.audioFloor === 5000000 - 21334 && p.aNext === null && p.aTs === null, String(p.audioFloor));
-    ops.length = 0; p.at.inflight = null;
-    check('a codec change switches type in place', p.setAudio(2) === true && JSON.stringify(ops[0]) === JSON.stringify(['audio', 'changeType', 'audio/mp4; codecs="opus"']) && ops[1][1] === 'append' && ops[1][2] === 13 && hard === null, JSON.stringify(ops) + ' ' + hard);
+    check('the old track\'s reorder window is laid down before the switch', JSON.stringify(laid) === '[5000000]' && p.aq.length === 0, JSON.stringify(laid));
+    check('queued old audio is appended first, then the new init, on the same SourceBuffer', ops.length === 1 && ops[0][1] === 'append' && ops[0][2] === 3 + 12, JSON.stringify(ops));
+    check('the audio timeline continues (aTs/aNext kept: no gap, no overlap)', p.aTs === 5000000 && p.aNext === 5011333, `${p.aTs} ${p.aNext}`);
+    // A codec change behind queued audio: the old-codec bytes go first, then changeType, then the new init.
+    ops.length = 0; p.at.inflight = new Uint8Array(1); p.at.queue = [new Uint8Array(4)]; p.at.bytes = 4;
+    check('a codec change switches type in place, after the queued old-codec audio', p.setAudio(2) === true && ops.length === 0 && hard === null, JSON.stringify(ops));
+    p.at.inflight = null; p.at.pump();
+    p.at.inflight = null; p.at.pump();
+    check('... old audio, then changeType, then the new init', JSON.stringify(ops) === JSON.stringify([['audio', 'append', 4], ['audio', 'changeType', 'audio/mp4; codecs="opus"'], ['audio', 'append', 13]]), JSON.stringify(ops));
     ops.length = 0; p.at.inflight = null; delete audioSb.changeType;
     p.setAudio(0);
     check('a codec change without changeType resets (the only case that reloads)', /changeType/.test(String(hard)), String(hard));
+  }
+}
+
+// ---- after an audio track change, reads of the old subscription that already resolved never deliver
+{
+  const sb = ctx();
+  // Timestamps encode the track: a0 frames are 1000.., a1 frames are 9000..
+  sb.MoqVendor = { Varint: { decode: (b) => [Number(b[0]) * 1000, b.slice(1)] } };
+  load('moq.js', sb);
+  const delivered = [];
+  const player = { onFrame: (s, kind, ts) => delivered.push(ts), hard() {}, sessionClosed() {} };
+  check('moq.js exposes Session for the test', !!sb.ConspectMoq.Session);
+  if (sb.ConspectMoq.Session) {
+    const s = Object.create(sb.ConspectMoq.Session.prototype);
+    Object.assign(s, { player, closed: false, lease: { audio: [{ track: 'a0' }, { track: 'a1' }] } });
+    let release; const gate = new Promise((r) => { release = r; });
+    const base = { a0: 1, a1: 9 };
+    const track = (name) => ({ subscribe: () => {
+      let groups = 0;
+      const sub = { name, close() { sub.closed = true; },
+        recvGroup: () => Promise.resolve(groups++ < 2 ? (() => { let i = 0; return { readFrame: () => gate.then(() => (i < 2 ? { payload: new Uint8Array([base[name] + i++, 7]) } : null)) }; })() : null) };
+      return sub;
+    } });
+    s.readTrack('audio', track('a0'));
+    s.req = { active: { peek: () => ({ track: (n) => track(n) }) } };
+    await new Promise((r) => setTimeout(r, 0));   // a0's first group is resolved, its frame read is pending
+    s.setAudio(1);
+    release();
+    await new Promise((r) => setTimeout(r, 20));
+    check('no frame of the old track is delivered after the switch', delivered.every((ts) => ts >= 9000), JSON.stringify(delivered));
+    check('the new track is delivered', delivered.filter((ts) => ts >= 9000).length === 4, JSON.stringify(delivered));
   }
 }
 

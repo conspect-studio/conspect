@@ -158,9 +158,12 @@
   Track.prototype.reinit = function (init, mime) {
     var sb = this.sb;
     if (mime !== this.mime && !(sb && typeof sb.changeType === 'function')) { return false; }
-    this.dropPending();
-    this.retry = null;
-    if (mime !== this.mime) { this.pendingType = mime; this.mime = mime; }
+    // What is queued is the old track's audio, laid down before the switch: it is appended first, then the new
+    // init (a queued codec change applies at that boundary), then the new track's media.
+    if (mime !== this.mime) {
+      if (this.queue.length || this.inflight || this.retry) { this.typeAfter = { mime: mime, init: init }; this.mime = mime; this.init = init; return true; }
+      this.pendingType = mime; this.mime = mime;
+    }
     this.init = init;
     this.queue.push(init); this.bytes += init.length;
     this.pump();
@@ -177,6 +180,11 @@
       this.pendingType = null;
     }
     if (this.retry) { buf = this.retry; this.retry = null; } else {
+      if (!this.queue.length && this.typeAfter) {
+        var after = this.typeAfter; this.typeAfter = null;
+        try { sb.changeType(after.mime); } catch (e1) { this.player.hard('changeType failed'); return; }
+        this.queue.push(after.init); this.bytes += after.init.length;
+      }
       if (!this.queue.length) { return; }
       buf = concat(this.queue, this.bytes);
       this.dropPending();
@@ -299,21 +307,24 @@
       // arrival order (recvGroup) loses none; ordered() would skip every group that arrives late. The player puts
       // the frames back in timestamp order (a small reorder window) before appending.
       this.audioSub = sub;
+      // After an audio track change this subscription is closed, but reads already resolved still call back: only
+      // the current subscription may deliver (an old track's frame after the new init would play the wrong audio).
+      var current = function () { return !self.closed && self.audioSub === sub; };
       (function nextGroup() {
-        if (self.closed) { return; }
+        if (!current()) { return; }
         sub.recvGroup().then(function (g) {
-          if (self.closed) { return; }
+          if (!current()) { return; }
           if (!g) { return; }
           (function nextFrame() {
-            if (self.closed) { return; }
+            if (!current()) { return; }
             g.readFrame().then(function (f) {
-              if (self.closed) { return; }
+              if (!current()) { return; }
               if (!f) { nextGroup(); return; }
               try { deliver(f, false); } catch (e) { self.player.hard('frame decode: ' + (e && e.message)); }
               nextFrame();
             }, function () { nextGroup(); });
           }());
-        }, function (e) { if (!self.closed) { self.player.sessionClosed(self, e); } });
+        }, function (e) { if (current()) { self.player.sessionClosed(self, e); } });
       }());
       return;
     }
@@ -645,16 +656,20 @@
     this.audioIndex = idx;
     var ai = this.aInits[idx];
     var at = this.at;
+    // The old track's frames still in the reorder window are laid down first: its audio stays contiguous up to the
+    // switch. aTs and aNext are kept, so the new track continues the same gapless timeline right after them (its
+    // frames at or before aTs are already covered and dropped; a later start is laid back to back, see layAudio).
+    while (at && this.aq.length) { this.layAudio(this.aq.shift()); }
     if (at && at.sb) {
-      // Same MediaSource, same SourceBuffer: the new track's init segment, then its media from the newest video
-      // frame on. Its samples overwrite the old track's buffered audio where they overlap, so the old audio plays
-      // until the new one takes over: a cut, never a reload.
+      // Same MediaSource, same SourceBuffer: the new track's init segment after the queued old audio, then its
+      // media. A SourceBuffer is never removed or added while playing: a cut, never a reload.
       if (!at.reinit(ai.init, ai.mime)) { this.hard('audio switch: codec change without changeType'); return true; }
     } else if (at) {
-      // Not attached yet (before sourceopen): the attach will use the new init.
+      // Not attached yet (before sourceopen): nothing was appended; the attach uses the new init.
       at.dropPending(); at.init = ai.init; at.mime = ai.mime;
+      this.aTs = null; this.aNext = null;
     }
-    this.aTs = null; this.aNext = null; this.aq = []; this.audioFloor = this.lastVTs !== null ? this.lastVTs - 21334 : null;
+    this.aq = [];
     var sessions = this.sessions;
     for (var i = 0; i < sessions.length; i++) { if (!sessions[i].closed) { sessions[i].lease.audio = this.lease.audio; sessions[i].setAudio(idx); } }
     return true;
@@ -726,6 +741,7 @@
     open: function (lease, opts) { var p = new Player(lease, opts); p.start(); return p; },
     Player: Player,
     Track: Track,
+    Session: Session,
     sampleEntry: sampleEntry
   };
 }(this));
