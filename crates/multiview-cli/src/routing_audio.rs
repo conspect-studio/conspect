@@ -389,6 +389,8 @@ struct OutputAudio {
     /// passthrough key, the key's published delay `d` (clamped to
     /// [`MAX_SOURCE_DELAY_TICKS`]) and the source's recent PCM.
     delay: SourceDelay,
+    /// A cast HEVC follower: carries its parent's audio, never its own.
+    inert: bool,
 }
 
 /// Longest source-time delay applied to a passthrough output's audio, in
@@ -612,6 +614,7 @@ impl RoutedAudio {
                     staged: None,
                     watch: None,
                     delay: SourceDelay::default(),
+                    inert: false,
                 })
                 .collect(),
             events_tx,
@@ -629,6 +632,14 @@ impl RoutedAudio {
     /// Set output `output`'s source-time delay for the coming feed (#344
     /// D2b): `Some(d)` while it is on a passthrough key (clamped to
     /// [`MAX_SOURCE_DELAY_TICKS`]), `None` otherwise (the ring is dropped).
+    /// Mark `output` inert: it carries another output's audio (a cast HEVC
+    /// follower), so no change, admission or private bus ever applies to it.
+    pub(crate) fn set_inert(&mut self, output: usize) {
+        if let Some(o) = self.outputs.get_mut(output) {
+            o.inert = true;
+        }
+    }
+
     pub(crate) fn set_source_delay(&mut self, output: usize, delay: Option<u32>) {
         let (rate, fps) = (self.config.sample_rate, self.cadence);
         if let Some(o) = self.outputs.get_mut(output) {
@@ -732,7 +743,7 @@ impl RoutedAudio {
         tick: u64,
         dispatcher: &mut RenditionDispatcher,
     ) {
-        let Some(o) = self.outputs.get(output) else {
+        let Some(o) = self.outputs.get(output).filter(|o| !o.inert) else {
             return;
         };
         let to = choice.unwrap_or(&o.choice).resolve(target);
@@ -866,7 +877,11 @@ impl RoutedAudio {
     /// `total_at(tick)`, carrying the program mix (what the output carries
     /// without one). Returns whether it opened.
     fn open(&mut self, output: usize, tick: u64, dispatcher: &mut RenditionDispatcher) -> bool {
-        if self.outputs.get(output).is_none_or(|o| o.bus.is_some()) {
+        if self
+            .outputs
+            .get(output)
+            .is_none_or(|o| o.bus.is_some() || o.inert)
+        {
             return false;
         }
         let Some(bus) = self.spawn_bus(tick, AudioSource::Program, dispatcher) else {
@@ -1219,6 +1234,9 @@ impl RoutedAudio {
         mode: Mode,
         dispatcher: &mut RenditionDispatcher,
     ) -> Change {
+        if self.outputs.get(output).is_some_and(|o| o.inert) {
+            return Change::Unchanged;
+        }
         // A staged change (review A-4) already heading to `to` stands; any
         // other change supersedes it (at most one staged bus per output).
         let staged_to = self

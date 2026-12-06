@@ -131,23 +131,33 @@ fn force_at_requests_one_keyframe_at_or_after_the_tick() {
 }
 
 fn dispatcher(outputs: usize) -> RenditionDispatcher {
+    dispatcher_following(outputs, &[])
+}
+
+/// [`dispatcher`] whose outputs `follows[i].0` follow `follows[i].1`.
+fn dispatcher_following(outputs: usize, follows: &[(usize, usize)]) -> RenditionDispatcher {
+    // Followers read their own settings' base key (1: the HEVC rendition of
+    // Program), never their parent's.
+    let keys = if follows.is_empty() { 1 } else { 2 };
     RenditionDispatcher::new(DispatchConfig {
-        video_count: 1,
+        video_count: keys,
         audio_count: 0,
-        video_time_base: vec![DtsTimeBase { num: 1, den: 5 }],
+        video_time_base: vec![DtsTimeBase { num: 1, den: 5 }; keys],
         audio_time_base: Vec::new(),
         bindings: (0..outputs)
             .map(|i| BindingConfig {
                 output_index: i,
-                video_key: Some(0),
+                video_key: Some(usize::from(follows.iter().any(|(f, _)| *f == i))),
                 audio_tracks: Vec::new(),
                 inband_parameter_changes_ok: true,
-                follows: None,
+                follows: follows.iter().find(|(f, _)| *f == i).map(|(_, p)| *p),
             })
             .collect(),
         first_tick: 0,
         cadence: CADENCE,
-        video_move_gates: vec![Some(Box::new(|p: &EncodedPacket| p.is_keyframe()))],
+        video_move_gates: (0..keys)
+            .map(|_| -> Option<MoveGate> { Some(Box::new(|p: &EncodedPacket| p.is_keyframe())) })
+            .collect(),
     })
     .unwrap()
 }
@@ -196,6 +206,7 @@ fn router(
             boot_retry: BootRetryPolicy::default(),
             live_reset: Vec::new(),
             passthrough: Vec::new(),
+            follows: Vec::new(),
         },
         aux,
         open,
@@ -601,6 +612,8 @@ struct Harness {
     aux_sent: Arc<AtomicU64>,
     /// Per-tick wall-clock bound of [`settle_workers`].
     settle: std::time::Duration,
+    /// Base video keys the harness feeds each tick.
+    base_keys: usize,
 }
 
 fn harness(outputs: usize, max: usize, open: Option<OpenFn>) -> Harness {
@@ -609,6 +622,14 @@ fn harness(outputs: usize, max: usize, open: Option<OpenFn>) -> Harness {
 
 fn harness_with(outputs: usize, max: usize, open: Option<OpenFn>, has_preview: bool) -> Harness {
     harness_full(outputs, max, open, has_preview, None, Vec::new(), None)
+}
+
+/// A harness whose outputs `follows[i].0` are cast HEVC followers of
+/// `follows[i].1` (design F1/F3).
+fn harness_following(outputs: usize, max: usize, follows: &[(usize, usize)]) -> Harness {
+    let mut x = harness_inner(outputs, max, None, false, None, Vec::new(), None, follows);
+    x.d = dispatcher_following(outputs, follows);
+    x
 }
 
 /// [`harness_with`] plus the passthrough wiring (#344 D2b).
@@ -620,6 +641,29 @@ fn harness_full(
     pass: Option<PassHooks>,
     eligibility: Vec<PassEligibility>,
     reformat: Option<ReformatOpenFn>,
+) -> Harness {
+    harness_inner(
+        outputs,
+        max,
+        open,
+        has_preview,
+        pass,
+        eligibility,
+        reformat,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // One test-harness constructor.
+fn harness_inner(
+    outputs: usize,
+    max: usize,
+    open: Option<OpenFn>,
+    has_preview: bool,
+    pass: Option<PassHooks>,
+    eligibility: Vec<PassEligibility>,
+    reformat: Option<ReformatOpenFn>,
+    follows: &[(usize, usize)],
 ) -> Harness {
     let live_reset = vec![reformat.is_some(); outputs];
     let store = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
@@ -646,8 +690,16 @@ fn harness_full(
         RouterConfig {
             cadence: CADENCE,
             gop: 5,
-            base_keys: vec![0; outputs],
-            base_force: vec![Arc::clone(&base_force)],
+            base_keys: (0..outputs)
+                .map(|i| usize::from(follows.iter().any(|(f, _)| *f == i)))
+                .collect(),
+            // One cell per base key (a longer list would shadow a dynamic
+            // key's own force cell in `request_idr`).
+            base_force: if follows.is_empty() {
+                vec![Arc::clone(&base_force)]
+            } else {
+                vec![Arc::clone(&base_force), Arc::clone(&base_force)]
+            },
             max_encoders: max,
             max_per_principal: DEFAULT_MAX_PER_PRINCIPAL,
             has_preview,
@@ -656,6 +708,9 @@ fn harness_full(
             boot_retry: BootRetryPolicy::default(),
             live_reset,
             passthrough: eligibility,
+            follows: (0..outputs)
+                .map(|i| follows.iter().find(|(f, _)| *f == i).map(|(_, p)| *p))
+                .collect(),
         },
         AuxWiring {
             feeds: Arc::new(SwapCell::from_pointee(Vec::new())),
@@ -698,6 +753,7 @@ fn harness_full(
         aux_active,
         aux_sent,
         settle: SETTLE_BOUND,
+        base_keys: if follows.is_empty() { 1 } else { 2 },
     }
 }
 
@@ -712,21 +768,23 @@ impl Harness {
         if let Some(prev) = t.checked_sub(1) {
             let ns = i128::from(prev + 1) * TICK_NS;
             let forced = take_force(&self.base_force, prev);
-            self.d
-                .dispatch(
-                    DispatchEvent::Video {
-                        key_index: 0,
-                        tick: prev,
-                        timebase: Rational::new(1, 5),
-                        packets: vec![pkt(prev, forced || prev % 5 == 0)],
-                        watermark: Some(crate::rendition_workers::DtsWatermark {
-                            complete_before_ns: ns,
-                        }),
-                    },
-                    Instant::now(),
-                    &mut self.rec,
-                )
-                .unwrap();
+            for key_index in 0..self.base_keys {
+                self.d
+                    .dispatch(
+                        DispatchEvent::Video {
+                            key_index,
+                            tick: prev,
+                            timebase: Rational::new(1, 5),
+                            packets: vec![pkt(prev, forced || prev % 5 == 0)],
+                            watermark: Some(crate::rendition_workers::DtsWatermark {
+                                complete_before_ns: ns,
+                            }),
+                        },
+                        Instant::now(),
+                        &mut self.rec,
+                    )
+                    .unwrap();
+            }
         }
         let frame = Nv12Image::solid(16, 16, 16, 128, 128, CanvasColor::default().output_tag());
         for store in [&self.store, &self.store2] {
@@ -814,6 +872,177 @@ impl Harness {
 
 fn src() -> PictureBus {
     PictureBus::Source("cam".to_owned())
+}
+
+/// Cast HEVC followers (design F3): a take on a parent moves its follower
+/// to the same bus at the follower's own settings (one shared key for two
+/// followers on one bus), both cut together when both are warm, a follower
+/// is offered windows only while its picture is its parent's, and it is
+/// never addressable from outside.
+#[test]
+fn a_follower_tracks_its_parents_bus_at_its_own_settings() {
+    // Outputs 0 and 1 are configured; 2 follows 0, 3 follows 1.
+    let mut x = harness_following(4, 6, &[(2, 0), (3, 1)]);
+    for t in 0..5 {
+        x.tick(t);
+    }
+    assert!(
+        x.d.follower_aligned(2) && x.d.follower_aligned(3),
+        "both on Program"
+    );
+    // An outside take on a follower is refused.
+    x.h.try_take(take("outside", 2, src())).unwrap();
+    x.tick(5);
+    assert!(x.outcomes.try_iter().any(|o| o.operation_id == "outside"
+        && o.outcome == TakeResult::Refused(RefuseReason::Unroutable)));
+    // Both parents to the same source.
+    x.h.try_take(take("a", 0, src())).unwrap();
+    x.h.try_take(take("b", 1, src())).unwrap();
+    let mut applied = Vec::new();
+    let mut t = 6;
+    while t < 6 + OPEN_DEADLINE_TICKS {
+        x.tick(t);
+        t += 1;
+        applied.extend(
+            x.outcomes
+                .try_iter()
+                .inspect(|o| {
+                    assert!(
+                        !o.operation_id.starts_with("follower:"),
+                        "internal outcome leaked"
+                    );
+                })
+                .filter(|o| o.outcome == TakeResult::Applied)
+                .map(|o| o.operation_id),
+        );
+        if applied.len() == 2 && x.d.binding_video_key(2) != Some(1) {
+            break;
+        }
+    }
+    assert_eq!(applied.len(), 2, "both parent takes applied: {applied:?}");
+    assert!(
+        x.d.follower_aligned(2) && x.d.follower_aligned(3),
+        "followers on the source"
+    );
+    let parent_key = x.d.binding_video_key(0);
+    let follower_key = x.d.binding_video_key(2);
+    assert_eq!(
+        x.d.binding_video_key(1),
+        parent_key,
+        "parents share one key"
+    );
+    assert_eq!(
+        x.d.binding_video_key(3),
+        follower_key,
+        "followers share one key"
+    );
+    assert_ne!(
+        parent_key, follower_key,
+        "the follower encodes at its own settings"
+    );
+    assert_eq!(
+        x.h.snapshot().dynamic_encoders_live,
+        2,
+        "one encoder per (bus, settings)"
+    );
+    // Back to Program on parent 0: its follower follows; 1/3 untouched.
+    x.h.try_take(take("c", 0, PictureBus::Program)).unwrap();
+    let start = t;
+    let mut back = false;
+    for t in start..start + 40 {
+        x.tick(t);
+        if x.d.binding_video_key(0) == Some(0) && x.d.binding_video_key(2) == Some(1) {
+            back = true;
+            break;
+        }
+    }
+    assert!(
+        back,
+        "the follower returned to its Program rendition with its parent"
+    );
+    assert!(x.d.follower_aligned(2));
+    assert!(x.d.follower_aligned(3), "the other pair is untouched");
+    assert_eq!(x.d.binding_video_key(3), follower_key);
+}
+
+/// Chaos (design F4): the follower cannot get an encoder (its opens fail):
+/// the parent's take applies untouched, the follower is withheld (never a
+/// window of another picture), its outcomes stay internal, it retries only
+/// every `ALIGN_RETRY_TICKS`, and it aligns once an encoder is available.
+#[test]
+fn a_follower_without_an_encoder_never_touches_its_parent() {
+    let refuse_follower = Arc::new(AtomicBool::new(true));
+    let refusing = Arc::clone(&refuse_follower);
+    let opens = Arc::new(AtomicUsize::new(0));
+    let counting = Arc::clone(&opens);
+    let enc = Arc::new(AtomicUsize::new(0));
+    let open: OpenFn = Box::new(move |settings| {
+        if settings == 1 {
+            counting.fetch_add(1, Ordering::Relaxed);
+            if refusing.load(Ordering::Relaxed) {
+                return Err("no encoder".to_owned());
+            }
+        }
+        let e: Box<dyn LiveEncoder> = Box::new(FakeEnc {
+            forced: false,
+            encoded: Arc::clone(&enc),
+        });
+        Ok(e)
+    });
+    let mut x = harness_inner(2, 6, Some(open), false, None, Vec::new(), None, &[(1, 0)]);
+    x.d = dispatcher_following(2, &[(1, 0)]);
+    for t in 0..5 {
+        x.tick(t);
+    }
+    let follower_windows_before = x.windows_of(1).len();
+    x.h.try_take(take("a", 0, src())).unwrap();
+    let mut applied = false;
+    let mut t = 5;
+    let end = 5 + ALIGN_RETRY_TICKS - 10;
+    while t < end {
+        x.tick(t);
+        t += 1;
+        applied |= x
+            .outcomes
+            .try_iter()
+            .inspect(|o| assert!(!o.operation_id.starts_with("follower:")))
+            .any(|o| o.operation_id == "a" && o.outcome == TakeResult::Applied);
+    }
+    assert!(applied, "the parent's take applied without its follower");
+    assert!(!x.d.follower_aligned(1), "the follower is unaligned");
+    assert_eq!(
+        opens.load(Ordering::Relaxed),
+        1,
+        "one attempt per retry period"
+    );
+    let withheld_from = x.windows_of(1).len();
+    // Withheld: no follower window while unaligned (only the ones before
+    // the parent's cut, on Program).
+    for _ in 0..5 {
+        x.tick(t);
+        t += 1;
+    }
+    assert_eq!(
+        x.windows_of(1).len(),
+        withheld_from,
+        "no window of another picture"
+    );
+    assert!(withheld_from >= follower_windows_before);
+    // An encoder becomes available: the next retry aligns it.
+    refuse_follower.store(false, Ordering::Relaxed);
+    let deadline = t + ALIGN_RETRY_TICKS + OPEN_DEADLINE_TICKS;
+    while t < deadline && !x.d.follower_aligned(1) {
+        x.tick(t);
+        t += 1;
+    }
+    assert!(x.d.follower_aligned(1), "aligned after the retry");
+    assert_eq!(opens.load(Ordering::Relaxed), 2);
+    x.tick(t);
+    x.tick(t + 1);
+    assert!(
+        x.windows_of(1).len() > withheld_from,
+        "offered again once aligned"
+    );
 }
 
 #[test]
@@ -2535,6 +2764,7 @@ fn audio_harness(outputs: usize, cadence: Rational, open: OpenFn) -> AudioHarnes
             boot_retry: BootRetryPolicy::default(),
             live_reset: Vec::new(),
             passthrough: Vec::new(),
+            follows: Vec::new(),
         },
         AuxWiring {
             feeds: Arc::new(SwapCell::from_pointee(Vec::new())),
@@ -4936,6 +5166,7 @@ fn reformat_harness(outputs: usize, max: usize, mode: OpenMode) -> ReformatHarne
             live_reset: vec![true; outputs],
             passthrough: Vec::new(),
             max_aux_canvases: crate::output_routing::DEFAULT_MAX_AUX_CANVASES,
+            follows: Vec::new(),
         },
         AuxWiring {
             feeds: Arc::new(SwapCell::from_pointee(Vec::new())),

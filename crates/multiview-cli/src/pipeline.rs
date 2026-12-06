@@ -4610,20 +4610,43 @@ impl Pipeline {
                     .and_then(|t| t.stream().map(|s| s.traits.clone()))
             }),
         };
+        // Cast HEVC followers (design F1): one router output per cast
+        // output that has an HEVC rendition setting of its geometry, after
+        // every configured output, with the parent's feed format. Its base
+        // key is that HEVC rendition (Program's picture); takes on the
+        // parent move it to the same bus at its own settings.
+        // Router and egress indices agree only while every runner is a
+        // configured output in the same order (the follower index is
+        // `outputs + i` on both sides); otherwise no follower is built.
+        let followers = if binding_ids.len() == self.output_video_keys.len() {
+            self.cast_codec_alternatives(binding_ids, audio_tracks)
+        } else {
+            Vec::new()
+        };
+        let mut base_keys = self.output_video_keys.clone();
+        let mut formats = self.output_formats.clone();
+        formats.resize(base_keys.len(), None);
+        let mut follows: Vec<Option<usize>> = vec![None; base_keys.len()];
+        for f in &followers {
+            base_keys.push(f.video_key);
+            formats.push(self.output_formats.get(f.parent).copied().flatten());
+            follows.push(Some(f.parent));
+        }
         let (mut router, handle) = crate::output_routing::OutputRouter::new_with_passthrough(
             crate::output_routing::RouterConfig {
                 cadence: self.encode_cfg.cadence,
                 gop: self.encode_cfg.gop.max(1),
-                base_keys: self.output_video_keys.clone(),
+                base_keys,
                 base_force: base_force.clone(),
                 max_encoders: crate::output_routing::DEFAULT_MAX_ENCODERS,
                 max_per_principal: crate::output_routing::DEFAULT_MAX_PER_PRINCIPAL,
                 has_preview,
                 max_aux_canvases: self.max_aux_canvases,
-                formats: self.output_formats.clone(),
+                formats,
                 live_reset: self.output_live_reset.clone(),
                 passthrough: self.output_passthrough.clone(),
                 boot_retry: self.boot_retry,
+                follows: follows.clone(),
             },
             crate::output_routing::AuxWiring {
                 feeds,
@@ -4690,6 +4713,7 @@ impl Pipeline {
             subtitle_end,
             consumer: ConsumerRouting {
                 router: Box::new(router),
+                follows,
                 cast_labels: crate::cast_output::CastLabeller::new(
                     &self.cast_outputs.load(),
                     &self.discrete_track_names,
@@ -6578,7 +6602,11 @@ impl Pipeline {
             bake_ctx.aux_signals = Some(aux_signals);
         }
         demand.start();
-        let codec_alternatives = self.cast_codec_alternatives(&binding_ids, &enforced_audio_tracks);
+        let codec_alternatives = if binding_ids.len() == self.output_video_keys.len() {
+            self.cast_codec_alternatives(&binding_ids, &enforced_audio_tracks)
+        } else {
+            Vec::new()
+        };
         let (egress, hot_tx) = StreamEgress::spawn(
             bake_ctx,
             runners,
@@ -8986,6 +9014,9 @@ struct ConsumerRouting {
     /// Boxed: this value lives across the run's awaits, and inline it grew
     /// the run future past `clippy::large_futures`.
     router: Box<crate::output_routing::OutputRouter>,
+    /// Per binding: the binding it follows (cast HEVC follower; `None` for
+    /// every configured output). Followers sit after the physical bindings.
+    follows: Vec<Option<usize>>,
     /// The cast outputs' content labeller (ADR-0114 decision 5.4).
     cast_labels: crate::cast_output::CastLabeller,
 
@@ -9766,6 +9797,18 @@ mod switcher_shed_audio_tests {
     }
 }
 
+/// Ticks a cast HEVC follower may stay unaligned (its subscribers see
+/// withheld windows, a frozen picture) before they are ended and attach
+/// again to the parent's own rendition (about 2 s at 30 fps: a take's
+/// follower open and warm-up normally lands well within it).
+const FOLLOWER_GRACE_TICKS: u64 = 60;
+
+/// One follower's published alignment.
+struct FollowerState {
+    aligned: bool,
+    unaligned_since: Option<u64>,
+}
+
 /// The single bake-consumer thread body (encode-once-mux-many, invariant #7):
 /// build the [`StreamBaker`] from the owned [`BakeContext`] and own the single
 /// [`ProgramEncoder`], then loop receiving [`StreamItem`]s — bake each into an
@@ -9787,7 +9830,8 @@ mod switcher_shed_audio_tests {
 /// encode fails.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 // reason: the consumer owns each pipeline tail input distinctly (encode, audio bus + loudnorm + loudness meter + publisher, display feed, in-flight counter); bundling them would only obscure the data flow.
-#[allow(clippy::needless_pass_by_value)] // reason: `loudness_publisher` is owned BY VALUE so it lives in the consumer thread's frame for the whole run (it cannot borrow from `drive_streaming`, which returns before this thread joins); the body only needs `&` access but the ownership is load-bearing.
+#[allow(clippy::needless_pass_by_value)]
+// reason: `loudness_publisher` is owned BY VALUE so it lives in the consumer thread's frame for the whole run (it cannot borrow from `drive_streaming`, which returns before this thread joins); the body only needs `&` access but the ownership is load-bearing.
 fn consumer_main<D: WindowDelivery>(
     ctx: BakeContext,
     hot_rx: &Receiver<StreamItem>,
@@ -9814,6 +9858,7 @@ fn consumer_main<D: WindowDelivery>(
 ) -> Result<Vec<crate::binding_delivery::BindingStatus>, PipelineError> {
     let ConsumerRouting {
         mut router,
+        follows,
         mut cast_labels,
         base_force,
         inband_sets,
@@ -9823,6 +9868,20 @@ fn consumer_main<D: WindowDelivery>(
         mut subtitles,
         subtitle_exit,
     } = routing;
+    let mut follower_state: Vec<(usize, FollowerState)> = follows
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_some())
+        .map(|(i, _)| {
+            (
+                i,
+                FollowerState {
+                    aligned: true,
+                    unaligned_since: None,
+                },
+            )
+        })
+        .collect();
     // #343 review M1: the rate lanes learn the run's last Program frame the
     // moment this consumer stops publishing — at the end of the tick loop
     // below, or on any early return (this guard) — never only after
@@ -9955,11 +10014,17 @@ fn consumer_main<D: WindowDelivery>(
         .map(|(index, &key)| BindingConfig {
             output_index: index,
             video_key: Some(key),
-            audio_tracks: output_audio_tracks.get(index).cloned().unwrap_or_default(),
+            // A follower carries its parent's composed audio (F2), never
+            // its own tracks.
+            audio_tracks: if follows.get(index).copied().flatten().is_some() {
+                Vec::new()
+            } else {
+                output_audio_tracks.get(index).cloned().unwrap_or_default()
+            },
             // Unknown (no runnable output recorded at this index): refuse a
             // changed-format splice rather than risk a corrupt stream.
             inband_parameter_changes_ok: inband_sets.get(index).copied().unwrap_or(false),
-            follows: None,
+            follows: follows.get(index).copied().flatten(),
         })
         .collect();
     let mut dispatcher = RenditionDispatcher::new(DispatchConfig {
@@ -10169,6 +10234,24 @@ fn consumer_main<D: WindowDelivery>(
                 kind: "dispatch",
                 reason: format!("{e:?}"),
             })?;
+        // Cast HEVC followers (design F3/F4): publish each follower's
+        // alignment on change; a follower unaligned past its grace ends its
+        // subscribers (they attach again, to the parent's own rendition).
+        for (follower, state) in &mut follower_state {
+            let aligned = dispatcher.follower_aligned(*follower);
+            let since = match (aligned, state.unaligned_since) {
+                (true, _) => None,
+                (false, None) => Some(item.tick_index),
+                (false, s) => s,
+            };
+            let end =
+                since.is_some_and(|t| item.tick_index.saturating_sub(t) == FOLLOWER_GRACE_TICKS);
+            if aligned != state.aligned || end {
+                delivery.follower_alignment(*follower, aligned, end);
+            }
+            state.aligned = aligned;
+            state.unaligned_since = since;
+        }
         // ADR-0114 decision 5.4: label what every cast output carries now,
         // after this tick's takes and every move outcome of the windows
         // offered so far (two fingerprint hashes per cast output; no

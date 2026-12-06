@@ -291,6 +291,12 @@ pub(crate) trait WindowDelivery {
     /// producer. Never waits on a peer; the default does no periodic work.
     fn pump(&mut self, _now: Instant) {}
 
+    /// A registry-only follower's alignment changed (cast HEVC, design F3/F4):
+    /// `aligned` = its picture is its parent's. `end` = it has been unaligned
+    /// past its grace: end its subscribers so they attach again. Followers
+    /// have no physical sink; the default does nothing.
+    fn follower_alignment(&mut self, _output_index: usize, _aligned: bool, _end: bool) {}
+
     /// Stop after serving every admitted window.
     fn finish(&mut self);
 

@@ -615,11 +615,20 @@ struct BindingState {
     /// program-audio packets (shared refs). A follower takes the entry of
     /// the same index.
     composed: VecDeque<Composed>,
-    /// A follower whose last window was withheld: the next offered one
-    /// must open at a RAP (a loss was reported).
-    withheld: bool,
-    /// A follower that has offered a window (its first opens at a RAP).
-    started: bool,
+    /// A follower's delivery state (its first window, and the first after
+    /// a withheld run, opens at a RAP).
+    follow: FollowState,
+}
+
+/// A follower binding's delivery state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FollowState {
+    /// Nothing offered yet: the first window opens at a RAP.
+    Idle,
+    /// Offering windows.
+    Offering,
+    /// Withheld (one loss reported): the next window opens at a RAP.
+    Withheld,
 }
 
 /// One parent window, as its followers see it.
@@ -773,6 +782,7 @@ impl RenditionDispatcher {
             .checked_div(i128::from(cadence.num))
     }
     /// Validate all topology and install strict codec-specific recovery gates.
+    #[allow(clippy::too_many_lines)] // One topology validation, reviewed as a unit.
     pub(crate) fn new(config: DispatchConfig) -> Result<Self, DispatchError> {
         if config.cadence.num <= 0
             || config.cadence.den <= 0
@@ -817,8 +827,7 @@ impl RenditionDispatcher {
                 audio_mv: None,
                 inband_ok: binding.inband_parameter_changes_ok,
                 follows: binding.follows,
-                withheld: false,
-                started: false,
+                follow: FollowState::Idle,
                 composed: VecDeque::new(),
             });
         }
@@ -1830,6 +1839,13 @@ impl RenditionDispatcher {
             }) {
                 break;
             }
+            // A follower waits for its parent to compose this window (the
+            // parent's audio is part of it); a parent that skipped it (gap,
+            // loss) has a later window stashed, and this one is withheld.
+            // Bounded: the follower's FIFO overflows with a loss.
+            if b.follows.is_some() && parent_stash.back().is_none_or(|c| c.index < head_index) {
+                break;
+            }
             let Some(mut entry) = b.pending.pop_front() else {
                 break;
             };
@@ -2141,52 +2157,48 @@ impl RenditionDispatcher {
                 // Resuming after a withheld run (or at the start) opens at the
                 // key's own RAP (its move gate, else a keyframe); the leading
                 // pictures are dropped and the window stays withheld until one.
-                let resume_at = if b.withheld || !b.started {
+                let resume_at = if b.follow == FollowState::Offering {
+                    Some(0)
+                } else {
                     let gate = cur
                         .and_then(|k| self.video_meta.get(k))
                         .and_then(|m| m.gate.as_ref());
                     packets
                         .iter()
                         .position(|p| gate.map_or_else(|| p.is_keyframe(), |g| g(p)))
-                } else {
-                    Some(0)
                 };
-                match parent.zip(resume_at) {
-                    Some((c, at)) => {
-                        packets.drain(..at.min(packets.len()));
-                        b.started = true;
-                        let mut audio = Vec::with_capacity(c.audio.len());
-                        for p in &c.audio {
-                            audio.push(
-                                p.clone_shared_ref()
-                                    .map_err(|_| DispatchError::PacketReference)?,
-                            );
-                        }
-                        b.withheld = false;
-                        packets.append(&mut audio);
-                        if delivery
-                            .offer_window(
-                                b.output_index,
-                                delivery.generation(b.output_index),
-                                packets,
-                                entry.span,
-                                now,
-                            )
-                            .is_err()
-                        {
-                            first_err.get_or_insert(DispatchError::Admission {
-                                output_index: b.output_index,
-                            });
-                        }
+                if let Some((c, at)) = parent.zip(resume_at) {
+                    packets.drain(..at.min(packets.len()));
+                    let mut audio = Vec::with_capacity(c.audio.len());
+                    for p in &c.audio {
+                        audio.push(
+                            p.clone_shared_ref()
+                                .map_err(|_| DispatchError::PacketReference)?,
+                        );
                     }
-                    None => {
-                        if !b.withheld {
-                            b.withheld = true;
-                            delivery.report_loss(b.output_index, OfferError::ProducerLoss);
-                        }
-                        self.counters.follower_withheld =
-                            self.counters.follower_withheld.saturating_add(1);
+                    b.follow = FollowState::Offering;
+                    packets.append(&mut audio);
+                    if delivery
+                        .offer_window(
+                            b.output_index,
+                            delivery.generation(b.output_index),
+                            packets,
+                            entry.span,
+                            now,
+                        )
+                        .is_err()
+                    {
+                        first_err.get_or_insert(DispatchError::Admission {
+                            output_index: b.output_index,
+                        });
                     }
+                } else {
+                    if b.follow != FollowState::Withheld {
+                        b.follow = FollowState::Withheld;
+                        delivery.report_loss(b.output_index, OfferError::ProducerLoss);
+                    }
+                    self.counters.follower_withheld =
+                        self.counters.follower_withheld.saturating_add(1);
                 }
                 continue;
             }

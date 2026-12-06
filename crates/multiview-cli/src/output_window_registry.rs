@@ -504,8 +504,16 @@ pub struct SubscriptionFactory {
     next_id: Arc<AtomicU64>,
     slots: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
+    /// Output indices (< 64) whose windows are withheld now: a cast HEVC
+    /// follower whose picture is not its parent's. Bit set = unaligned.
+    unaligned: Arc<AtomicU64>,
 }
 impl SubscriptionFactory {
+    /// Whether output `index` is offered windows now (a follower aligned to
+    /// its parent's picture; every other output always is).
+    pub(crate) fn is_aligned(&self, index: usize) -> bool {
+        index >= 64 || self.unaligned.load(Ordering::Acquire) & (1_u64 << index) == 0
+    }
     /// Claim once per factory lifecycle, including all cloned handles. Never
     /// reset: a replacement owner would lose the retired-index watermark.
     pub(crate) fn claim_optional_publisher(&self) -> bool {
@@ -771,8 +779,23 @@ pub(crate) struct OutputWindowRegistry {
     peers: Vec<Peer>,
     rejected_windows: u64,
     closed: Arc<AtomicBool>,
+    /// See [`SubscriptionFactory::is_aligned`].
+    unaligned: Arc<AtomicU64>,
 }
 impl OutputWindowRegistry {
+    /// Publish whether output `index` is aligned (see
+    /// [`SubscriptionFactory::is_aligned`]). Indices >= 64 are never marked.
+    pub(crate) fn set_aligned(&self, index: usize, aligned: bool) {
+        if index >= 64 {
+            return;
+        }
+        let bit = 1_u64 << index;
+        if aligned {
+            self.unaligned.fetch_and(!bit, Ordering::AcqRel);
+        } else {
+            self.unaligned.fetch_or(bit, Ordering::AcqRel);
+        }
+    }
     /// # Errors
     /// [`SubscribeError::Unavailable`] for an empty or self-inconsistent
     /// effective snapshot (duplicate output id, zero geometry, empty codec).
@@ -813,6 +836,7 @@ impl OutputWindowRegistry {
         // neither side keeps a private copy of the admitted set.
         let snapshot = effective_snapshot(effective, generation);
         let closed = Arc::new(AtomicBool::new(false));
+        let unaligned = Arc::new(AtomicU64::new(0));
         (
             Self {
                 effective: Arc::clone(&snapshot),
@@ -821,6 +845,7 @@ impl OutputWindowRegistry {
                 peers: Vec::new(),
                 rejected_windows: 0,
                 closed: closed.clone(),
+                unaligned: Arc::clone(&unaligned),
             },
             SubscriptionFactory {
                 effective: snapshot,
@@ -830,6 +855,7 @@ impl OutputWindowRegistry {
                 slots: Arc::new(AtomicUsize::new(0)),
                 closed,
                 optional_publisher_claimed: Arc::new(AtomicBool::new(false)),
+                unaligned,
             },
         )
     }
@@ -1032,6 +1058,21 @@ impl OutputWindowRegistry {
                 peer.queue.mark_discontinuity(reason);
             }
         }
+    }
+    /// End every subscription of one output (a cast HEVC follower that can
+    /// no longer carry its parent's picture): each transport sees a definite
+    /// end and its receiver attaches again (to the parent's own rendition).
+    pub(crate) fn end_output(&mut self, output_index: usize) {
+        self.reconcile();
+        self.peers.retain_mut(|peer| {
+            if peer.output_index == output_index {
+                peer.own_revoked.store(true, Ordering::Release);
+                peer.queue.close();
+                false
+            } else {
+                true
+            }
+        });
     }
     /// Every subscription ended by the registry itself (run finished/aborted).
     pub(crate) fn close(&mut self) {
@@ -1269,6 +1310,14 @@ impl<D: WindowDelivery> OutputWindowTap<D> {
     pub(crate) fn registry(&self) -> &OutputWindowRegistry {
         &self.registry
     }
+    /// See [`OutputWindowRegistry::set_aligned`].
+    pub(crate) fn set_aligned(&self, index: usize, aligned: bool) {
+        self.registry.set_aligned(index, aligned);
+    }
+    /// See [`OutputWindowRegistry::end_output`].
+    pub(crate) fn end_output(&mut self, index: usize) {
+        self.registry.end_output(index);
+    }
 }
 impl<D: WindowDelivery> WindowDelivery for OutputWindowTap<D> {
     fn offer_window(
@@ -1381,6 +1430,12 @@ impl<D: WindowDelivery> WindowDelivery for OutputWindowTap<D> {
     }
     fn statuses(&self) -> Vec<crate::binding_delivery::BindingStatus> {
         self.delivery.statuses()
+    }
+    fn follower_alignment(&mut self, output_index: usize, aligned: bool, end: bool) {
+        self.set_aligned(output_index, aligned);
+        if end {
+            self.end_output(output_index);
+        }
     }
     fn pump(&mut self, now: Instant) {
         // One output tick has passed: hand any admitted tail to its transport even

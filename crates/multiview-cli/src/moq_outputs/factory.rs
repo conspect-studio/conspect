@@ -830,6 +830,9 @@ impl RegistryFeedFactory {
                 // The opened encoder's actual picture, not the requested one.
                 && candidate.video.coded_width == own.video.coded_width
                 && candidate.video.coded_height == own.video.coded_height
+                // A follower is offered only while its picture is the
+                // output's own (it follows the output's bus, design F3/F4).
+                && self.subscriptions.is_aligned(candidate.output_index)
                 && self.prepared.contains_key(&id)
             {
                 return (alternative, candidate);
