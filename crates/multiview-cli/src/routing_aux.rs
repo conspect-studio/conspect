@@ -392,6 +392,25 @@ impl BackOff {
         }
     }
 
+    /// The smallest integral lateness that is over half the tick:
+    /// `L > tick/2` iff `L >= floor(tick/2) + 1`, for odd and even ticks
+    /// alike. Never 0 while enabled (0 = disabled).
+    #[must_use]
+    pub const fn threshold_ns(&self) -> u64 {
+        if self.tick_ns == 0 {
+            0
+        } else {
+            self.tick_ns / 2 + 1
+        }
+    }
+
+    /// Start a fresh window (Program's histogram was replaced: counts from
+    /// two histograms never form a window). The halved state holds until
+    /// the new window decides.
+    pub fn rebase(&mut self) {
+        self.window = None;
+    }
+
     /// Whether the cadence is halved now.
     #[must_use]
     pub const fn halved(&self) -> bool {
@@ -414,12 +433,17 @@ impl BackOff {
             return self.halved;
         }
         let window = now_counts.since(&earlier);
-        if let Some(p99) = window.fine_quantile_upper_ns(990) {
-            let late = self.tick_ns > 0 && p99 > self.tick_ns / 2;
+        // Decide on the exact over-half-tick count, never on a bucket edge:
+        // at 29.97 fps half a tick (16.683 ms) sits inside the 8..16.7 ms
+        // bucket, so a bucketed p99 of "16.7 ms" fired on windows where no
+        // tick was anywhere near half a tick late (mda001, Dec 2026).
+        if let Some(late) = window.quantile_exceeds(990, self.threshold_ns()) {
             if late != self.halved {
                 if late {
                     tracing::warn!(
-                        p99_ns = p99,
+                        over_half_tick = window.over(),
+                        ticks = window.tally.watched(),
+                        p99_bucket_ns = window.fine_quantile_upper_ns(990),
                         "routing-aux: Program is late; routed pictures compose every second tick"
                     );
                 } else {
@@ -495,12 +519,20 @@ fn lower_priority() {
 fn run(inputs: &AuxInputs, failed: &AtomicBool, halved: &AtomicBool) {
     let mut state = AuxState::default();
     let mut backoff = BackOff::new(inputs.tick_ns);
+    let mut watched: Option<Arc<multiview_engine::lateness::TickLateness>> = None;
     while let Ok(tick) = inputs.rx.recv() {
         if let Some(metrics) = inputs
             .program_lateness
             .as_ref()
             .and_then(|slot| slot.load())
         {
+            if !watched.as_ref().is_some_and(|w| Arc::ptr_eq(w, &metrics)) {
+                // A new Program histogram (first run or a replacement):
+                // watch it and start a fresh window on it.
+                metrics.watch_over_ns(backoff.threshold_ns());
+                backoff.rebase();
+                watched = Some(Arc::clone(&metrics));
+            }
             let now = backoff.observe(std::time::Instant::now(), metrics.snapshot());
             halved.store(now, Ordering::Relaxed);
         }
@@ -1930,6 +1962,7 @@ codec = "h264"
         let tick_ns = 33_366_667; // 29.97
         let lateness = multiview_engine::lateness::TickLateness::shared();
         let mut backoff = BackOff::new(tick_ns);
+        lateness.watch_over_ns(backoff.threshold_ns()); // as `run` does every tick
         let t0 = Instant::now();
         assert!(!backoff.observe(t0, lateness.snapshot()));
         // 100 ticks at 20 ms late (> 16.7 ms = half the tick), 5 s in: too
@@ -1953,6 +1986,90 @@ codec = "h264"
             lateness.record(60_000_000, 0);
         }
         assert!(!off.observe(t0 + Duration::from_secs(11), lateness.snapshot()));
+    }
+
+    /// mda001 (Dec 2026): ticks at 9 ms land in the 8..16.7 ms bucket, so the
+    /// bucketed p99 reads 16.7 ms — above half a 29.97 tick (16.683 ms) —
+    /// although no tick is anywhere near half a tick late. The back-off must
+    /// not halve the routed pictures on that; a real over-half-tick p99 does.
+    #[test]
+    fn the_back_off_ignores_a_bucket_edge_above_half_a_tick() {
+        let tick_ns = 33_366_667; // 29.97
+        let lateness = multiview_engine::lateness::TickLateness::shared();
+        let mut backoff = BackOff::new(tick_ns);
+        lateness.watch_over_ns(backoff.threshold_ns());
+        let t0 = Instant::now();
+        backoff.observe(t0, lateness.snapshot());
+        for _ in 0..290 {
+            lateness.record(5_000_000, 0);
+        }
+        for _ in 0..10 {
+            lateness.record(9_000_000, 0);
+        }
+        let window = lateness.snapshot();
+        assert_eq!(window.fine_quantile_upper_ns(990), Some(16_700_000));
+        assert!(!backoff.observe(t0 + Duration::from_secs(10), window));
+        // 1 % + 1 tick over half a tick: p99 is over, the cadence halves.
+        for _ in 0..296 {
+            lateness.record(5_000_000, 0);
+        }
+        for _ in 0..4 {
+            lateness.record(16_700_000, 0);
+        }
+        assert!(backoff.observe(t0 + Duration::from_secs(20), lateness.snapshot()));
+    }
+
+    /// A 1 ns tick still backs off: its threshold is never the "disabled" 0.
+    #[test]
+    fn a_one_nanosecond_tick_still_backs_off() {
+        let lateness = multiview_engine::lateness::TickLateness::shared();
+        let mut backoff = BackOff::new(1);
+        assert_eq!(backoff.threshold_ns(), 1);
+        assert!(lateness.watch_over_ns(backoff.threshold_ns()));
+        let t0 = Instant::now();
+        backoff.observe(t0, lateness.snapshot());
+        for _ in 0..10 {
+            lateness.record(1, 0); // 1 ns > half a 1 ns tick
+        }
+        assert!(backoff.observe(t0 + Duration::from_secs(10), lateness.snapshot()));
+        for _ in 0..10 {
+            lateness.record(0, 0);
+        }
+        assert!(!backoff.observe(t0 + Duration::from_secs(20), lateness.snapshot()));
+        assert_eq!(BackOff::new(0).threshold_ns(), 0);
+        // Exactly half an even tick is not over it; one ns more is.
+        assert_eq!(BackOff::new(40_000_000).threshold_ns(), 20_000_001);
+        assert_eq!(BackOff::new(33_366_667).threshold_ns(), 16_683_334);
+    }
+
+    /// A replaced Program histogram (fewer over ticks than the old one) is
+    /// rebased: a genuinely late new Program halves within one window.
+    #[test]
+    fn the_back_off_rebases_on_a_replaced_program_histogram() {
+        let tick_ns = 33_366_667;
+        let old = multiview_engine::lateness::TickLateness::shared();
+        let mut backoff = BackOff::new(tick_ns);
+        let half = backoff.threshold_ns();
+        old.watch_over_ns(half);
+        let t0 = Instant::now();
+        backoff.observe(t0, old.snapshot());
+        for _ in 0..300 {
+            old.record(20_000_000, 0);
+        }
+        assert!(backoff.observe(t0 + Duration::from_secs(10), old.snapshot()));
+        for _ in 0..300 {
+            old.record(1_000_000, 0);
+        }
+        assert!(!backoff.observe(t0 + Duration::from_secs(20), old.snapshot()));
+        // Program replaced; the new one is late from its first tick.
+        let new = multiview_engine::lateness::TickLateness::shared();
+        new.watch_over_ns(half);
+        backoff.rebase();
+        backoff.observe(t0 + Duration::from_secs(21), new.snapshot());
+        for _ in 0..30 {
+            new.record(20_000_000, 0);
+        }
+        assert!(backoff.observe(t0 + Duration::from_secs(31), new.snapshot()));
     }
 
     /// Chaos (overlay builds): a routed layout with overlays on whose source

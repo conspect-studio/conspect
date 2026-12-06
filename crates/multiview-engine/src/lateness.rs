@@ -48,6 +48,15 @@ pub struct TickLateness {
     count: AtomicU64,
     sum_ns: AtomicU64,
     max_ns: AtomicU64,
+    /// The watched tally, one word so a reader can never tear it: each tick
+    /// recorded under the watch adds `1 << 32` (watched ticks, high half)
+    /// plus 1 when it is at least `over_ns` late (low half), in ONE
+    /// `fetch_add`. Wraps modulo 2^64; a window difference of under 2^32
+    /// ticks (4.5 years at 30 fps) is exact (see [`Tally`]). Never reset.
+    tally: AtomicU64,
+    /// The exact threshold `over` counts against; 0 = not watched yet. Set
+    /// once.
+    over_ns: AtomicU64,
 }
 
 /// A point-in-time copy of [`TickLateness`] (cumulative).
@@ -64,6 +73,42 @@ pub struct LatenessSnapshot {
     pub sum_ns: u64,
     /// Largest lateness seen, nanoseconds (cumulative, never windowed).
     pub max_ns: u64,
+    /// The watched tally word (see [`Self::watched`] and [`Self::over`]).
+    pub tally: Tally,
+    /// The exact threshold `over` counts against (`None`: not watched).
+    pub over_ns: Option<u64>,
+}
+
+/// The packed watched tally: watched ticks in the high 32 bits, ticks at
+/// least the threshold late in the low 32, modulo 2^64. A difference of two
+/// tallies (wrapping) holds the window's exact counts while the window has
+/// under 2^32 ticks, because the over count never exceeds the tick count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally(pub u64);
+
+impl Tally {
+    /// One watched tick (high half).
+    const TICK: u64 = 1 << 32;
+    /// Window tick counts at or above this are not exact in the tally.
+    pub const EXACT_BELOW: u64 = 1 << 32;
+
+    /// The window `self - earlier`.
+    #[must_use]
+    pub const fn since(self, earlier: Self) -> Self {
+        Self(self.0.wrapping_sub(earlier.0))
+    }
+
+    /// Watched ticks (of a window difference).
+    #[must_use]
+    pub const fn watched(self) -> u64 {
+        self.0 >> 32
+    }
+
+    /// Ticks at least the threshold late (of a window difference).
+    #[must_use]
+    pub const fn over(self) -> u64 {
+        self.0 & 0xFFFF_FFFF
+    }
 }
 
 impl TickLateness {
@@ -86,7 +131,34 @@ impl TickLateness {
         }
         self.sum_ns.fetch_add(late, Ordering::Relaxed);
         self.max_ns.fetch_max(late, Ordering::Relaxed);
+        let over_ns = self.over_ns.load(Ordering::Relaxed);
+        if over_ns > 0 {
+            self.tally
+                .fetch_add(Tally::TICK + u64::from(late >= over_ns), Ordering::Relaxed);
+        }
         self.count.fetch_add(1, Ordering::Release);
+    }
+
+    /// Count, exactly, the ticks at least `threshold_ns` late from now on (the
+    /// buckets only resolve a quantile to a bucket edge: at 29.97 fps half a
+    /// tick is 16.683 ms, inside the bucket whose edge is 16.7 ms).
+    ///
+    /// Set once: the first non-zero threshold wins and the count is never
+    /// reset, so no increment counted under it can be lost to a concurrent
+    /// re-watch. Returns whether `threshold_ns` is the watched threshold.
+    /// A window spanning the start of the watch is undecided
+    /// ([`LatenessSnapshot::quantile_exceeds`]). Wait-free.
+    pub fn watch_over_ns(&self, threshold_ns: u64) -> bool {
+        if threshold_ns == 0 {
+            return false;
+        }
+        match self
+            .over_ns
+            .compare_exchange(0, threshold_ns, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => true,
+            Err(current) => current == threshold_ns,
+        }
     }
 
     /// The cumulative counters now.
@@ -103,6 +175,8 @@ impl TickLateness {
             count,
             sum_ns: self.sum_ns.load(Ordering::Relaxed),
             max_ns: self.max_ns.load(Ordering::Relaxed),
+            tally: Tally(self.tally.load(Ordering::Relaxed)),
+            over_ns: Some(self.over_ns.load(Ordering::Relaxed)).filter(|ns| *ns > 0),
         }
     }
 }
@@ -247,7 +321,38 @@ impl LatenessSnapshot {
             count: self.count.saturating_sub(earlier.count),
             sum_ns: self.sum_ns.saturating_sub(earlier.sum_ns),
             max_ns: self.max_ns,
+            tally: self.tally.since(earlier.tally),
+            // Both ends must be under the watch for the count to cover the
+            // window; otherwise the window is undecided.
+            over_ns: self.over_ns.filter(|_| earlier.over_ns == self.over_ns),
         }
+    }
+
+    /// Ticks at least the watched threshold late (exact; of a window, the
+    /// window's).
+    #[must_use]
+    pub const fn over(&self) -> u64 {
+        self.tally.over()
+    }
+
+    /// Whether the quantile `permille`/1000 of the watched ticks is at least
+    /// the watched threshold, decided exactly from the one-word tally
+    /// (`None` when the threshold is not `threshold_ns` or no watched tick is
+    /// in the window). The quantile reaches the threshold iff fewer than
+    /// `ceil(n * permille / 1000)` of the `n` watched ticks are under it —
+    /// the rank [`Self::quantile_upper_ns`] uses.
+    #[must_use]
+    pub fn quantile_exceeds(&self, permille: u64, threshold_ns: u64) -> Option<bool> {
+        let n = self.tally.watched();
+        // The tally is exact only below 2^32 ticks per window; the window's
+        // full-width tick count says when that bound is reached (e.g. a very
+        // short tick over a long window), and such a window is undecided.
+        if n == 0 || self.over_ns != Some(threshold_ns) || self.count >= Tally::EXACT_BELOW {
+            return None;
+        }
+        let rank = n.saturating_mul(permille.min(1000)).div_ceil(1000).max(1);
+        let under = n.saturating_sub(self.tally.over().min(n));
+        Some(under < rank)
     }
 
     /// The upper edge (ns) of the coarse bucket holding the quantile
@@ -322,6 +427,206 @@ mod tests {
         let w = s.since(&s);
         assert_eq!(w.mean_ns(), None);
         assert_eq!(w.fine_quantile_upper_ns(990), None);
+    }
+
+    /// The exact over count decides p99 against a threshold that falls
+    /// inside a bucket (29.97 fps: half a tick is 16.683 ms, the bucket edge
+    /// 16.7 ms), where the bucket quantile cannot.
+    #[test]
+    fn the_over_count_decides_a_quantile_inside_a_bucket_exactly() {
+        let half = 16_683_333;
+        let h = TickLateness::default();
+        assert_eq!(h.snapshot().over_ns, None);
+        h.watch_over_ns(half);
+        let start = h.snapshot();
+        for _ in 0..97 {
+            h.record(4_000_000, 0);
+        }
+        for _ in 0..3 {
+            h.record(9_000_000, 0); // 3 % in the 8..16.7 ms bucket
+        }
+        let w = h.snapshot().since(&start);
+        assert_eq!(
+            w.fine_quantile_upper_ns(990),
+            Some(16_700_000),
+            "bucketed p99 reads 16.7 ms"
+        );
+        assert_eq!(
+            w.quantile_exceeds(990, half),
+            Some(false),
+            "but no tick is over half a tick"
+        );
+        // 2 ticks of 100 over 16.683 ms: p99 is over.
+        let start = h.snapshot();
+        for _ in 0..98 {
+            h.record(4_000_000, 0);
+        }
+        h.record(16_690_000, 0);
+        h.record(17_000_000, 0);
+        let w = h.snapshot().since(&start);
+        assert_eq!(w.over(), 2);
+        assert_eq!(w.quantile_exceeds(990, half), Some(true));
+        // Exactly 1 of 100 over: p99 (rank 99) is still under.
+        let start = h.snapshot();
+        for _ in 0..99 {
+            h.record(4_000_000, 0);
+        }
+        h.record(20_000_000, 0);
+        assert_eq!(
+            h.snapshot().since(&start).quantile_exceeds(990, half),
+            Some(false)
+        );
+        // Another threshold, or an empty window, is undecided.
+        assert_eq!(w.quantile_exceeds(990, half + 1), None);
+        assert_eq!(start.since(&start).quantile_exceeds(990, half), None);
+        // The threshold is set once: a different one is refused and the
+        // count is never reset.
+        assert!(h.watch_over_ns(half));
+        assert!(!h.watch_over_ns(1));
+        assert!(!h.watch_over_ns(0));
+        assert_eq!(h.snapshot().over(), 3);
+        assert_eq!(h.snapshot().over_ns, Some(half));
+    }
+
+    /// A window that starts before the watch is undecided: its count would
+    /// cover only part of it.
+    #[test]
+    fn a_window_spanning_the_start_of_the_watch_is_undecided() {
+        let half = 16_683_333;
+        let h = TickLateness::default();
+        let before = h.snapshot();
+        for _ in 0..100 {
+            h.record(4_000_000, 0);
+        }
+        assert!(h.watch_over_ns(half));
+        h.record(20_000_000, 0);
+        assert_eq!(
+            h.snapshot().since(&before).quantile_exceeds(990, half),
+            None
+        );
+        let watched = h.snapshot();
+        for _ in 0..10 {
+            h.record(20_000_000, 0);
+        }
+        assert_eq!(
+            h.snapshot().since(&watched).quantile_exceeds(990, half),
+            Some(true)
+        );
+    }
+
+    /// Concurrent watchers and a recorder: every over tick recorded after a
+    /// watch returned is counted (no reset can erase one).
+    #[test]
+    fn concurrent_watches_never_lose_a_counted_tick() {
+        let half = 16_683_333;
+        let h = Arc::new(TickLateness::default());
+        assert!(h.watch_over_ns(half));
+        let watchers: Vec<_> = (0..4)
+            .map(|_| {
+                let h = Arc::clone(&h);
+                std::thread::spawn(move || {
+                    for i in 0..10_000u64 {
+                        let _ = h.watch_over_ns(half + i % 3);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..10_000 {
+            h.record(20_000_000, 0);
+        }
+        for w in watchers {
+            assert!(w.join().is_ok());
+        }
+        assert_eq!(h.snapshot().over(), 10_000);
+    }
+
+    /// Review F5: a reader racing the clock thread never sees an over tick
+    /// without its tick — both live in one word, so every snapshot has
+    /// `over <= watched` and every window between two snapshots is exact.
+    #[test]
+    fn a_racing_snapshot_never_tears_the_tally() {
+        let h = Arc::new(TickLateness::default());
+        assert!(h.watch_over_ns(10));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let h = Arc::clone(&h);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let mut last = h.snapshot();
+                let mut checked = 0u64;
+                while !done.load(Ordering::Acquire) {
+                    let now = h.snapshot();
+                    let w = now.since(&last);
+                    // Every tick is over: a window's over equals its ticks.
+                    if w.tally.over() != w.tally.watched() {
+                        return Err(format!("torn window {:?}", w.tally));
+                    }
+                    last = now;
+                    checked += 1;
+                }
+                Ok(checked)
+            })
+        };
+        for _ in 0..200_000 {
+            h.record(20, 0);
+        }
+        done.store(true, Ordering::Release);
+        let result = reader.join().map_err(|_| "reader panicked".to_owned());
+        assert!(matches!(result, Ok(Ok(_))), "{result:?}");
+        assert_eq!(h.snapshot().tally.watched(), 200_000);
+        assert_eq!(h.snapshot().over(), 200_000);
+    }
+
+    /// Review F6: a window of 2^32 ticks or more (a 1 ns tick over 10 s
+    /// holds 10^10) wraps the tally's tick half; the window's full-width
+    /// count makes it undecided instead of misjudged.
+    #[test]
+    fn a_window_beyond_the_tally_bound_is_undecided() {
+        let earlier = LatenessSnapshot {
+            over_ns: Some(1),
+            ..LatenessSnapshot::default()
+        };
+        // 10^10 ticks, all over: the tally's halves wrapped to garbage.
+        let ticks: u64 = 10_000_000_000;
+        let now = LatenessSnapshot {
+            count: ticks,
+            tally: Tally(ticks.wrapping_mul(Tally::TICK + 1)),
+            over_ns: Some(1),
+            ..LatenessSnapshot::default()
+        };
+        assert_eq!(now.since(&earlier).quantile_exceeds(990, 1), None);
+        // Just under the bound decides.
+        let n = Tally::EXACT_BELOW - 1;
+        let now = LatenessSnapshot {
+            count: n,
+            tally: Tally(n.wrapping_mul(Tally::TICK).wrapping_add(n)),
+            over_ns: Some(1),
+            ..LatenessSnapshot::default()
+        };
+        let w = now.since(&earlier);
+        assert_eq!((w.tally.watched(), w.over()), (n, n));
+        assert_eq!(w.quantile_exceeds(990, 1), Some(true));
+    }
+
+    /// The packed tally's window difference is exact across the 2^32 wrap
+    /// of either half (and of the whole word).
+    #[test]
+    fn the_tally_window_survives_wrapping() {
+        let earlier = Tally(u64::MAX - Tally::TICK + 1 - 5); // near the wrap
+        let mut now = earlier.0;
+        for over in [true, false, true, true] {
+            now = now.wrapping_add(Tally::TICK + u64::from(over));
+        }
+        let w = Tally(now).since(earlier);
+        assert_eq!((w.watched(), w.over()), (4, 3));
+        // An over half full of ones carries into the tick half; the window
+        // difference is unaffected.
+        let earlier = Tally((7 << 32) | 0xFFFF_FFFF);
+        let now = Tally(earlier.0.wrapping_add(2 * Tally::TICK + 2));
+        assert_eq!(
+            (now.since(earlier).watched(), now.since(earlier).over()),
+            (2, 2)
+        );
     }
 
     #[test]
