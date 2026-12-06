@@ -392,17 +392,15 @@ impl BackOff {
         }
     }
 
-    /// The exact lateness threshold: half the tick, at least 1 ns while
-    /// enabled (a 1 ns tick halves to 0, which would read as "not watched");
-    /// 0 only when disabled.
+    /// The smallest integral lateness that is over half the tick:
+    /// `L > tick/2` iff `L >= floor(tick/2) + 1`, for odd and even ticks
+    /// alike. Never 0 while enabled (0 = disabled).
     #[must_use]
     pub const fn threshold_ns(&self) -> u64 {
         if self.tick_ns == 0 {
             0
-        } else if self.tick_ns / 2 == 0 {
-            1
         } else {
-            self.tick_ns / 2
+            self.tick_ns / 2 + 1
         }
     }
 
@@ -1964,7 +1962,7 @@ codec = "h264"
         let tick_ns = 33_366_667; // 29.97
         let lateness = multiview_engine::lateness::TickLateness::shared();
         let mut backoff = BackOff::new(tick_ns);
-        lateness.watch_over_ns(tick_ns / 2); // as `run` does every tick
+        lateness.watch_over_ns(backoff.threshold_ns()); // as `run` does every tick
         let t0 = Instant::now();
         assert!(!backoff.observe(t0, lateness.snapshot()));
         // 100 ticks at 20 ms late (> 16.7 ms = half the tick), 5 s in: too
@@ -2031,10 +2029,17 @@ codec = "h264"
         let t0 = Instant::now();
         backoff.observe(t0, lateness.snapshot());
         for _ in 0..10 {
-            lateness.record(1_000, 0);
+            lateness.record(1, 0); // 1 ns > half a 1 ns tick
         }
         assert!(backoff.observe(t0 + Duration::from_secs(10), lateness.snapshot()));
+        for _ in 0..10 {
+            lateness.record(0, 0);
+        }
+        assert!(!backoff.observe(t0 + Duration::from_secs(20), lateness.snapshot()));
         assert_eq!(BackOff::new(0).threshold_ns(), 0);
+        // Exactly half an even tick is not over it; one ns more is.
+        assert_eq!(BackOff::new(40_000_000).threshold_ns(), 20_000_001);
+        assert_eq!(BackOff::new(33_366_667).threshold_ns(), 16_683_334);
     }
 
     /// A replaced Program histogram (fewer over ticks than the old one) is
@@ -2042,9 +2047,9 @@ codec = "h264"
     #[test]
     fn the_back_off_rebases_on_a_replaced_program_histogram() {
         let tick_ns = 33_366_667;
-        let half = tick_ns / 2;
         let old = multiview_engine::lateness::TickLateness::shared();
         let mut backoff = BackOff::new(tick_ns);
+        let half = backoff.threshold_ns();
         old.watch_over_ns(half);
         let t0 = Instant::now();
         backoff.observe(t0, old.snapshot());

@@ -48,7 +48,7 @@ pub struct TickLateness {
     count: AtomicU64,
     sum_ns: AtomicU64,
     max_ns: AtomicU64,
-    /// Ticks later than `over_ns` (exact, not bucketed); see
+    /// Ticks at least `over_ns` late (exact, not bucketed); see
     /// [`TickLateness::watch_over_ns`]. Never reset.
     over: AtomicU64,
     /// The exact threshold `over` counts against; 0 = not watched yet. Set
@@ -70,7 +70,7 @@ pub struct LatenessSnapshot {
     pub sum_ns: u64,
     /// Largest lateness seen, nanoseconds (cumulative, never windowed).
     pub max_ns: u64,
-    /// Ticks recorded later than [`Self::over_ns`] (exact; 0 while unwatched).
+    /// Ticks recorded at least [`Self::over_ns`] late (exact; 0 while unwatched).
     pub over: u64,
     /// The exact threshold `over` counts against (`None`: not watched).
     pub over_ns: Option<u64>,
@@ -97,13 +97,13 @@ impl TickLateness {
         self.sum_ns.fetch_add(late, Ordering::Relaxed);
         self.max_ns.fetch_max(late, Ordering::Relaxed);
         let over_ns = self.over_ns.load(Ordering::Relaxed);
-        if over_ns > 0 && late > over_ns {
+        if over_ns > 0 && late >= over_ns {
             self.over.fetch_add(1, Ordering::Relaxed);
         }
         self.count.fetch_add(1, Ordering::Release);
     }
 
-    /// Count, exactly, the ticks later than `threshold_ns` from now on (the
+    /// Count, exactly, the ticks at least `threshold_ns` late from now on (the
     /// buckets only resolve a quantile to a bucket edge: at 29.97 fps half a
     /// tick is 16.683 ms, inside the bucket whose edge is 16.7 ms).
     ///
@@ -292,11 +292,11 @@ impl LatenessSnapshot {
         }
     }
 
-    /// Whether the quantile `permille`/1000 is later than the watched
+    /// Whether the quantile `permille`/1000 is at least the watched
     /// threshold, decided exactly from the over count (`None` when the
     /// threshold is not `threshold_ns` or the window is empty). The quantile
-    /// is later than the threshold iff fewer than `ceil(count * permille /
-    /// 1000)` ticks are at or under it — the rank [`Self::quantile_upper_ns`]
+    /// reaches the threshold iff fewer than `ceil(count * permille / 1000)`
+    /// ticks are under it — the rank [`Self::quantile_upper_ns`]
     /// uses.
     #[must_use]
     pub fn quantile_exceeds(&self, permille: u64, threshold_ns: u64) -> Option<bool> {
@@ -308,8 +308,8 @@ impl LatenessSnapshot {
             .saturating_mul(permille.min(1000))
             .div_ceil(1000)
             .max(1);
-        let at_or_under = self.count.saturating_sub(self.over.min(self.count));
-        Some(at_or_under < rank)
+        let under = self.count.saturating_sub(self.over.min(self.count));
+        Some(under < rank)
     }
 
     /// The upper edge (ns) of the coarse bucket holding the quantile
