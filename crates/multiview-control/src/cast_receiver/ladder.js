@@ -535,10 +535,14 @@
       s.firstFrame = false; s.swapped = false; s.busy = true;
       if (s.hlsReplaced) { s.quietUntil = nowMs() + 4000; }
       var mine = ++s.attempt;
-      P.call(null, function (answer) {
+      // Reported (stage `codec`): the engine records and logs it, and keeps MoQ in its answer.
+      var codecWhy = String(clean(detail) || '').replace(/[^\x20-\x7e]/g, '?').slice(0, 80);
+      P.call({ rung: 'moq', stage: 'codec', ms: ms, detail: ('hevc: ' + codecWhy).slice(0, 80) }, function (answer) {
         if (!cur(s, mine)) { return; }
         var a = answer && answer.attach;
-        if (a && (a.rung === 'moq' || a.rung === 'webrtc')) { s.busy = false; tryRung(a, answer.then || [], true); return; }
+        // MoQ again only once; any other answer means MoQ is done for this load (the ladder only steps down).
+        if (!(a && a.rung === 'moq')) { s.tried.moq = true; }
+        if (a && (a.rung === 'moq' || a.rung === 'webrtc') && !s.tried[a.rung]) { s.busy = false; tryRung(a, answer.then || [], true); return; }
         toHls();
       });
       return;

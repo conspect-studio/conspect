@@ -145,11 +145,26 @@ function ctx(extra = {}) {
     firstOpts.onFail('stall', 'no frame for 2 s');
     check('an HEVC MoQ failure retries MoQ with the H.264 lease', sb.moqOpts !== firstOpts && !!sb.moqOpts, '');
     check('the HEVC failure is remembered and HEVC is dropped from the caps', hevcRemembered === 1 && JSON.stringify(ctxCaps.mse_video) === '["h264"]', JSON.stringify(ctxCaps));
-    check('the HEVC retry is not reported as a MoQ failure', calls.length === before + 1 && calls[calls.length - 1] === null, JSON.stringify(calls.slice(before)));
+    check('the HEVC failure is reported as a codec failure (MoQ kept)', calls.length === before + 1 && calls[calls.length - 1] && calls[calls.length - 1].rung === 'moq' && calls[calls.length - 1].stage === 'codec' && /^hevc: /.test(calls[calls.length - 1].detail), JSON.stringify(calls.slice(before)));
     probe.next.push({ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: ['hls'] });
     sb.rtcOpts = null;
     sb.moqOpts.onFail('stall', 'no frame for 2 s');
     check('a second MoQ failure (H.264) steps down to WebRTC', !!sb.rtcOpts && calls[calls.length - 1] && calls[calls.length - 1].rung === 'moq', JSON.stringify(calls.slice(before)));
+    L.stop();
+    // The engine answers the codec failure with WebRTC (MoQ not served now): when WebRTC then fails, the ladder
+    // steps down to HLS, never back up to MoQ.
+    sb.moqOpts = null; sb.rtcOpts = null;
+    ctxCaps.mse_video = ['hevc', 'h264'];
+    begin();
+    L.onAnswer({ v: 1, attach: hevcLease, then: ['webrtc', 'hls'] });
+    probe.next.push({ v: 1, attach: { rung: 'webrtc', whep: 'whep' }, then: ['hls'] });
+    const hevcOpts = sb.moqOpts;
+    hevcOpts.onFail('stall', 'no frame for 2 s');
+    check('a codec failure answered with WebRTC starts WebRTC', !!sb.rtcOpts, '');
+    probe.next.push({ v: 1, attach: lease, then: ['hls'] });
+    sb.moqOpts = null;
+    sb.rtcOpts.onFail('stall', 'peer connection closed');
+    check('WebRTC failing after the codec failure never climbs back to MoQ', sb.moqOpts === null && L.rung() === 'hls', `moq=${!!sb.moqOpts} rung=${L.rung()}`);
     L.stop();
     probe.ctx = savedCtx;
   }

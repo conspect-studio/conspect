@@ -378,7 +378,13 @@ async fn take_ladder(state: &AppState, headers: &HeaderMap, token: &str, body: B
         .as_ref()
         .and_then(|engine| engine.clock(&again.config_id, t1.saturating_mul(1000)));
     let offered = if request.full {
-        let failed = request.failed.as_ref().map(|f| f.rung.clone());
+        // A codec failure keeps its rung in this answer (the receiver retries
+        // it without that codec); any other failure leaves the rung out.
+        let failed = request
+            .failed
+            .as_ref()
+            .filter(|f| f.stage != crate::cast_streams::ladder::CODEC_STAGE)
+            .map(|f| f.rung.clone());
         if let Some(f) = request.failed.as_ref() {
             tracing::info!(
                 stream = %again.stream_id,

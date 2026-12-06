@@ -48,7 +48,20 @@ pub const MAX_LATENCY_MS: u64 = 60_000;
 /// Largest `t0` accepted (microseconds since the Unix epoch, year 2286).
 pub const MAX_T0_US: f64 = 1.0e16;
 /// Every `failed.stage` the protocol knows (decision 3).
-pub const STAGES: &[&str] = &["connect", "first-frame", "stall", "latency", "hook"];
+pub const STAGES: &[&str] = &[
+    "connect",
+    "first-frame",
+    "stall",
+    "latency",
+    "hook",
+    "codec",
+];
+
+/// The stage of a failure that was the rung's CODEC, not the rung: the
+/// receiver dropped that codec from its caps and asks for the same rung again
+/// (an HEVC `MoQ` lease that presented no frame retries `MoQ` with H.264). It is
+/// recorded and logged like every failure but does not leave the rung out.
+pub const CODEC_STAGE: &str = "codec";
 /// Rungs that need the receiver's presented-frame counter (`caps.frames`)
 /// for their stall watchdog: left out when it is absent ("Cast media
 /// status", rule 1).
@@ -1065,11 +1078,12 @@ mod tests {
 
     /// #690: the measured mda001 Chromecast (Chrome 138, `CrKey` 1.56): it has
     /// WebTransport without protocol negotiation, MSE that takes the stream,
-    /// and an `RTCPeerConnection` that lists no H.264 receive codec. It is
-    /// offered `moq` first (negotiated in the SETUP), never `webrtc` (it
-    /// would only stall the TV), and `hls` stays the floor.
+    /// and an `RTCPeerConnection` whose `getCapabilities` lists no video codec
+    /// at all (which says nothing). It is offered `moq` first (negotiated in
+    /// the SETUP), then `webrtc`, then `hls`, the operator's ladder. Only a
+    /// receiver that lists receive codecs without H.264 loses `webrtc`.
     #[test]
-    fn the_measured_chromecast_gets_moq_and_never_an_undecodable_webrtc() {
+    fn the_measured_chromecast_gets_moq_then_webrtc_unless_webrtc_lists_no_h264() {
         let all: Vec<String> = ["srt", "moq", "webrtc", "hls"].map(String::from).to_vec();
         // The measured Chromecast (CrKey 1.56): its WebRTC lists NO receive
         // codecs at all, which says nothing either way. The operator's ladder

@@ -257,7 +257,7 @@
 
   /** Codec strings and picture size from master.m3u8 text: {video, audio, width, height, all}. */
   P.codecsFromMaster = function (text) {
-    var out = { video: null, audio: null, width: 0, height: 0, all: [] };
+    var out = { video: null, audio: null, width: 0, height: 0, bandwidth: 0, framerate: 0, all: [] };
     var m = /CODECS="([^"]+)"/.exec(text || '');
     if (m) {
       var parts = m[1].split(',');
@@ -271,6 +271,10 @@
     }
     var r = /RESOLUTION=(\d+)x(\d+)/.exec(text || '');
     if (r) { out.width = parseInt(r[1], 10); out.height = parseInt(r[2], 10); }
+    var b = /[:,]BANDWIDTH=(\d+)/.exec(text || '');
+    if (b) { out.bandwidth = parseInt(b[1], 10); }
+    var f = /FRAME-RATE=([0-9.]+)/.exec(text || '');
+    if (f) { out.framerate = parseFloat(f[1]); }
     return out;
   };
 
@@ -350,7 +354,17 @@
    * same order. H.264 is never dropped (the floor; Chromecast firmware answers it reliably). null when there is
    * nothing to confirm (no HEVC listed). Without the API, HEVC is dropped: an unconfirmed HEVC is not offered.
    */
+  // The HEVC rendition the engine offers a cast is the run's own HEVC encode of the same picture: Main profile,
+  // 8-bit 4:2:0 (every engine HEVC encoder), at the stream's size and rate. The confirmation asks for Main at
+  // level 5.1 (L153), the highest level any 1080p/4K encode of this engine signals, so a device that is smooth at
+  // it is smooth at the real (lower or equal) level; the size, bit rate and frame rate are the stream's own, read
+  // from master.m3u8 (RESOLUTION, BANDWIDTH, FRAME-RATE), never assumed.
+  var HEVC_CONFIRM_CODEC = 'hvc1.1.6.L153.B0';
   P.confirmMseVideo = function (env, size) {
+    // Without the stream's own figures there is nothing honest to ask: no HEVC.
+    if (!(size.bitrate > 0) || !(size.framerate > 0) || !(size.codedWidth > 0) || !(size.codedHeight > 0)) {
+      return function (families, cb) { cb(families.filter(function (f) { return f !== 'hevc'; })); };
+    }
     return function (families, cb) {
       var MC = env.navigator && env.navigator.mediaCapabilities;
       var out = [];
@@ -364,8 +378,8 @@
         if (!MC || typeof MC.decodingInfo !== 'function') { continue; }
         left += 1;
         (function (fam) {
-          var config = { type: 'media-source', video: { contentType: 'video/mp4; codecs="' + MSE_PROBES[0].codecs[0] + '"',
-            width: size.codedWidth, height: size.codedHeight, bitrate: 6000000, framerate: 30 } };
+          var config = { type: 'media-source', video: { contentType: 'video/mp4; codecs="' + HEVC_CONFIRM_CODEC + '"',
+            width: size.codedWidth, height: size.codedHeight, bitrate: size.bitrate, framerate: size.framerate } };
           var settled = false;
           var once = function (ok) { if (!settled) { settled = true; keep[fam] = ok; left -= 1; if (left === 0) { finish(); } } };
           try {
@@ -481,16 +495,20 @@
     // never presents an HEVC frame (measured, CrKey 1.56). Keep a family only when the device also says it decodes
     // it smoothly at this stream's size and rate (MediaCapabilities). No answer, or no API: the family is dropped
     // (H.264 stays the floor the engine always serves).
-    var confirm = P.confirmMseVideo(env, size);
-    if (confirm) {
-      pending += 1;
-      confirm(caps.mse_video, function (kept) { caps.mse_video = kept; pending -= 1; done(); });
-    }
-    if (env.AudioDecoder && typeof env.AudioDecoder.isConfigSupported === 'function' && codecs.audio) {
-      pending += 1;
+    // Every check is registered before any starts: one that answers synchronously can never finish the probe
+    // with a later check still unregistered (cb is called exactly once, with every answer in).
+    var confirm = P.confirmMseVideo(env, { codedWidth: codecs.width, codedHeight: codecs.height,
+      bitrate: codecs.bandwidth, framerate: codecs.framerate });
+    var audio = env.AudioDecoder && typeof env.AudioDecoder.isConfigSupported === 'function' && codecs.audio;
+    pending += 1;          // this function's own turn
+    if (confirm) { pending += 1; }
+    if (audio) { pending += 1; }
+    if (confirm) { confirm(caps.mse_video, function (kept) { caps.mse_video = kept; pending -= 1; done(); }); }
+    if (audio) {
       settle(env.AudioDecoder.isConfigSupported({ codec: codecs.audio, sampleRate: 48000, numberOfChannels: 2 }),
         function (r) { caps.adec = r; pending -= 1; done(); });
     }
+    pending -= 1;
     done();
   };
 

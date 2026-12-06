@@ -4181,6 +4181,26 @@ mod moq_rung {
         assert!(fake.admitted.lock().unwrap().is_empty());
     }
 
+    /// A `codec` failure is the rung's codec, not the rung: the receiver
+    /// dropped that codec and asks again, so `MoQ` stays in the answer, and
+    /// the failure is still recorded on the stream's fallbacks with its detail.
+    #[tokio::test]
+    async fn a_codec_failure_keeps_moq_and_is_recorded() {
+        let (rig, _fake) = moq_rig(16);
+        let (id, token) = scoped_stream(&rig).await;
+        let mut failed = probe_body();
+        failed["failed"] = serde_json::json!({
+            "rung": "moq", "stage": "codec", "ms": 3199, "detail": "hevc: no frame for 2 s"
+        });
+        let (status, body, _) = ladder(&rig, &token, &failed).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["attach"]["rung"], "moq", "{body}");
+        let (_, doc) = stream_doc(&rig, &id, SCOPED).await;
+        let fallback = &doc["transport"]["fallbacks"][0];
+        assert_eq!(fallback["stage"], "codec", "{doc}");
+        assert_eq!(fallback["detail"], "hevc: no frame for 2 s", "{doc}");
+    }
+
     /// Lens 2 (PR 516): an engine fallback the control plane has not seen
     /// yet is labelled in the engine range; a new attachment is never
     /// cleared for it. The ladder then offers HLS, where every request runs
