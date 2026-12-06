@@ -819,8 +819,12 @@ fn flood_on_a_real_clock(block: Block) -> RealRun {
     let full = Arc::new(AtomicU64::new(0));
     let wipes = Arc::new(AtomicU64::new(0));
     // No CUT in this flood: during the seeded flight every selection and AUTO
-    // is refused, so the 8-frame bordered wipe runs under the flood.
-    seed_bordered_wipe(&handle, 8);
+    // is refused, so the bordered wipe runs under the flood. The flight is
+    // 30 tick indices long, not 8: its progress is tick-indexed, and a
+    // catch-up repeat burst (never counted, see `CountWipes`) consumes indices
+    // without composing a fresh wipe frame. A longer flight keeps the fresh
+    // count above the unchanged `>= 4` bound under a loaded runner.
+    seed_bordered_wipe(&handle, 30);
     // Sources publish fresh frames on real time, off the clock.
     let feeder = {
         let (done, time) = (Arc::clone(&done), Arc::clone(&time));
