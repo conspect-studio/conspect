@@ -1930,6 +1930,7 @@ codec = "h264"
         let tick_ns = 33_366_667; // 29.97
         let lateness = multiview_engine::lateness::TickLateness::shared();
         let mut backoff = BackOff::new(tick_ns);
+        lateness.watch_over_ns(tick_ns / 2); // as `run` does every tick
         let t0 = Instant::now();
         assert!(!backoff.observe(t0, lateness.snapshot()));
         // 100 ticks at 20 ms late (> 16.7 ms = half the tick), 5 s in: too
