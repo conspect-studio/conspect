@@ -687,7 +687,7 @@ fn a_transition_flood_on_a_real_clock_keeps_cadence_with_a_stalled_consumer() {
     assert!(run.completions > 0, "takes really ran");
     assert!(
         run.wipes >= 4,
-        "bordered wipe ticks under the flood (seeded 8-frame flight, no CUT; \
+        "bordered wipe ticks under the flood (seeded 30-frame flight, no CUT; \
          catch-up repeats are not counted): {}",
         run.wipes
     );
