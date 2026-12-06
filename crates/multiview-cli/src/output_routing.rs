@@ -1276,7 +1276,20 @@ pub struct RouterConfig {
     /// Per output: its passthrough (P0) eligibility (#344 D2b). Missing =
     /// not supported on its medium.
     pub passthrough: Vec<PassEligibility>,
+    /// Per output: the output it follows (cast HEVC follower, design note
+    /// `cast-hevc-rendition-design.md` F1/F3), `None` for a configured
+    /// output. A follower is internal: never addressed by a take, it tracks
+    /// its parent's bus at its own settings. Missing = `None`.
+    pub follows: Vec<Option<usize>>,
 }
+
+/// The principal a follower's encoders are charged to (budgeted and capped
+/// like any principal's).
+pub const FOLLOWER_PRINCIPAL: &str = "cast-hevc";
+/// Ticks between two alignment attempts of an unaligned follower.
+pub const ALIGN_RETRY_TICKS: u64 = 300;
+/// Operation ids of follower takes (never reported to a caller).
+const FOLLOWER_OP: &str = "follower:";
 
 /// How a refused start-up (boot) take is retried: re-issued at most once per
 /// `retry_secs`, for at most `window_secs` after the run's first tick.
@@ -1599,6 +1612,11 @@ pub struct OutputRouter {
     first_tick: Option<u64>,
     /// Atomic multi-crosspoint sets (#308).
     sets: sets::SetState,
+    /// Per follower output: the tick its next alignment attempt is due.
+    follower_retry: HashMap<usize, u64>,
+    /// Follower takes to process at this tick's drain (at most one per
+    /// follower).
+    follower_takes: Vec<OutputTake>,
     /// Mailbox messages drained (takes and sets), monotonic (test
     /// observation of the per-tick budget).
     #[cfg(test)]
@@ -1818,6 +1836,8 @@ impl OutputRouter {
             boot: BootTakes::default(),
             first_tick: None,
             sets: sets::SetState::default(),
+            follower_retry: HashMap::new(),
+            follower_takes: Vec::new(),
             #[cfg(test)]
             takes_drained: 0,
             #[cfg(test)]
@@ -1853,6 +1873,13 @@ impl OutputRouter {
             route_gain,
             self.aux.preview_selection.clone(),
         ));
+        if let Some(audio) = self.audio.as_mut() {
+            for (index, parent) in self.cfg.follows.iter().enumerate() {
+                if parent.is_some() {
+                    audio.set_inert(index);
+                }
+            }
+        }
         #[cfg(test)]
         if let Some(audio) = self.audio.as_mut() {
             audio.tap = Some(Arc::clone(&self.audio_tap));
@@ -1989,6 +2016,126 @@ impl OutputRouter {
     }
 
     /// The output's picture format (`None` = the canvas).
+    /// The output follower `index` follows (`None`: a configured output).
+    pub(crate) fn parent_of(&self, index: usize) -> Option<usize> {
+        self.cfg.follows.get(index).copied().flatten()
+    }
+
+    /// The followers of `parent`.
+    fn followers_of(&self, parent: usize) -> Vec<usize> {
+        self.cfg
+            .follows
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| **p == Some(parent))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// F3: a take on a parent starts the same take on each follower (its
+    /// own settings, the internal principal). It never delays the parent:
+    /// the follower is a separate output whose windows are withheld until
+    /// its picture is the parent's.
+    fn follow_take(&mut self, parent: usize, bus: &PictureBus, tick: u64) {
+        for follower in self.followers_of(parent) {
+            self.follower_retry.remove(&follower);
+            self.start_follower_take(follower, bus.clone(), tick);
+        }
+    }
+
+    fn start_follower_take(&mut self, follower: usize, bus: PictureBus, tick: u64) {
+        let take = OutputTake {
+            operation_id: format!("{FOLLOWER_OP}{follower}:{tick}"),
+            output_index: follower,
+            bus: Some(bus),
+            audio: None,
+            principal: FOLLOWER_PRINCIPAL.to_owned(),
+        };
+        // Deferred to this tick's take drain (after the parent's own take
+        // has been processed): bounded, one per follower.
+        self.follower_takes.retain(|t| t.output_index != follower);
+        self.follower_takes.push(take);
+    }
+
+    /// Re-align followers whose last attempt ended, and any follower whose
+    /// bus is not its parent's while no take is pending for it (a parent
+    /// fallback, or a follower that fell back alone).
+    fn retry_followers(&mut self, tick: u64) {
+        for follower in 0..self.cfg.follows.len() {
+            let Some(parent) = self.parent_of(follower) else {
+                continue;
+            };
+            let (Some(p), Some(f)) = (self.outputs.get(parent), self.outputs.get(follower)) else {
+                continue;
+            };
+            if f.pending.is_some() || f.bus == p.bus {
+                continue;
+            }
+            // The parent mid-take: its own take started ours.
+            if p.pending.is_some() {
+                continue;
+            }
+            if self
+                .follower_retry
+                .get(&follower)
+                .is_some_and(|due| tick < *due)
+            {
+                continue;
+            }
+            if self
+                .follower_takes
+                .iter()
+                .any(|t| t.output_index == follower)
+            {
+                continue;
+            }
+            let bus = p.bus.clone();
+            self.follower_retry
+                .insert(follower, tick.saturating_add(ALIGN_RETRY_TICKS));
+            self.start_follower_take(follower, bus, tick);
+        }
+    }
+
+    /// The content tag of the picture `bus` is (equal tags: the same
+    /// picture). Never 0.
+    fn content_tag(bus: &PictureBus) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match bus {
+            PictureBus::Layout(layout) => {
+                (1_u8, &layout.id, layout.body.revision).hash(&mut h);
+            }
+            other => (2_u8, other).hash(&mut h),
+        }
+        h.finish().max(1)
+    }
+
+    /// Tag every key with the picture it carries (followers are offered
+    /// windows only while their key's tag equals their parent's). Run only
+    /// when followers exist; O(keys).
+    fn tag_keys(&self, dispatcher: &mut RenditionDispatcher) {
+        if self.cfg.follows.iter().all(Option::is_none) {
+            return;
+        }
+        // A base key carries Program unless an output keyed on it has moved
+        // (base keys are Program's encoders).
+        for &key in &self.cfg.base_keys {
+            dispatcher.set_key_content(key, Self::content_tag(&PictureBus::Program));
+        }
+        for d in &self.dynamic {
+            dispatcher.set_key_content(d.key, Self::content_tag(&d.bus));
+        }
+        // A passthrough key carries its source's own picture: the same bus
+        // (and identity content) as an encoded key on that source.
+        for (index, o) in self.outputs.iter().enumerate() {
+            if self.pass.on_key(index, o.key) {
+                if let Some(bus) = self.pass.bus_of_key(o.key) {
+                    dispatcher.set_key_content(o.key, Self::content_tag(&bus));
+                }
+            }
+        }
+    }
+
     fn format_of(&self, index: usize) -> Option<AuxFormat> {
         self.cfg.formats.get(index).copied().flatten()
     }
@@ -2165,6 +2312,7 @@ impl OutputRouter {
         self.sync_feeds();
         self.reconcile_clean();
         self.sync_live_keys(dispatcher);
+        self.tag_keys(dispatcher);
         let halved_changed =
             self.aux.halved.load(Ordering::Relaxed) != self.snapshot.load().aux_halved;
         if self.dirty
@@ -2263,6 +2411,15 @@ impl OutputRouter {
 
     fn emit(&mut self, operation_id: String, output_index: usize, tick: u64, outcome: TakeResult) {
         self.dirty = true;
+        if self.parent_of(output_index).is_some() {
+            // A follower's own outcomes are internal: a refused or ended
+            // alignment retries later; nobody waits on them.
+            if !matches!(outcome, TakeResult::Applied) {
+                self.follower_retry
+                    .insert(output_index, tick.saturating_add(ALIGN_RETRY_TICKS));
+            }
+            return;
+        }
         if is_boot_video_take(&operation_id) {
             self.on_boot_outcome(&operation_id, output_index, tick, outcome);
         }
@@ -2643,6 +2800,14 @@ impl OutputRouter {
     /// set the clock owns run first, once that set resolved.
     fn drain_takes(&mut self, tick: u64, dispatcher: &mut RenditionDispatcher) {
         self.run_deferred(tick, dispatcher);
+        self.drain_mailbox(tick, dispatcher);
+        self.retry_followers(tick);
+        for take in std::mem::take(&mut self.follower_takes) {
+            self.process_take(take, tick, dispatcher);
+        }
+    }
+
+    fn drain_mailbox(&mut self, tick: u64, dispatcher: &mut RenditionDispatcher) {
         for _ in 0..TAKE_MAILBOX {
             match self.takes.try_recv() {
                 Ok(RouterMsg::Take(take)) => self.process_take(take, tick, dispatcher),
@@ -2667,6 +2832,24 @@ impl OutputRouter {
         dispatcher: &mut RenditionDispatcher,
     ) {
         let index = take.output_index;
+        let internal = take.operation_id.starts_with(FOLLOWER_OP);
+        if self.parent_of(index).is_some() && !internal {
+            // A follower is never addressed from outside.
+            let _ = self.outcomes.try_send(TakeOutcome {
+                operation_id: take.operation_id,
+                output_index: index,
+                tick,
+                outcome: TakeResult::Refused(RefuseReason::Unroutable),
+                bus: PictureBus::Program,
+                audio: None,
+            });
+            return;
+        }
+        if !internal {
+            if let Some(bus) = take.bus.clone() {
+                self.follow_take(index, &bus, tick);
+            }
+        }
         // Newest wins over an older deferred op on this output; while a set
         // the clock owns holds the output, this take is deferred too.
         self.supersede_deferred(&[index], tick);

@@ -504,8 +504,19 @@ pub struct SubscriptionFactory {
     next_id: Arc<AtomicU64>,
     slots: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
+    /// Output indices whose windows are withheld now: a cast HEVC follower
+    /// whose picture is not its parent's (sorted; any index).
+    unaligned: Unaligned,
 }
+/// The withheld follower outputs, published by the consumer on change only
+/// (wait-free load for readers).
+pub(crate) type Unaligned = Arc<multiview_framestore::SwapCell<Arc<Vec<usize>>>>;
 impl SubscriptionFactory {
+    /// Whether output `index` is offered windows now (a follower aligned to
+    /// its parent's picture; every other output always is).
+    pub(crate) fn is_aligned(&self, index: usize) -> bool {
+        self.unaligned.load().binary_search(&index).is_err()
+    }
     /// Claim once per factory lifecycle, including all cloned handles. Never
     /// reset: a replacement owner would lose the retired-index watermark.
     pub(crate) fn claim_optional_publisher(&self) -> bool {
@@ -771,8 +782,31 @@ pub(crate) struct OutputWindowRegistry {
     peers: Vec<Peer>,
     rejected_windows: u64,
     closed: Arc<AtomicBool>,
+    /// See [`SubscriptionFactory::is_aligned`].
+    unaligned: Unaligned,
 }
 impl OutputWindowRegistry {
+    /// Publish whether output `index` is aligned (see
+    /// [`SubscriptionFactory::is_aligned`]). Called on a change only; one
+    /// small copy and a wait-free swap (off the output clock).
+    pub(crate) fn set_aligned(&self, index: usize, aligned: bool) {
+        let current = self.unaligned.load();
+        let found = current.binary_search(&index);
+        let next = match (found, aligned) {
+            (Ok(at), true) => {
+                let mut next = current.as_ref().clone();
+                next.remove(at);
+                next
+            }
+            (Err(at), false) => {
+                let mut next = current.as_ref().clone();
+                next.insert(at, index);
+                next
+            }
+            _ => return,
+        };
+        self.unaligned.store(Arc::new(next));
+    }
     /// # Errors
     /// [`SubscribeError::Unavailable`] for an empty or self-inconsistent
     /// effective snapshot (duplicate output id, zero geometry, empty codec).
@@ -813,6 +847,8 @@ impl OutputWindowRegistry {
         // neither side keeps a private copy of the admitted set.
         let snapshot = effective_snapshot(effective, generation);
         let closed = Arc::new(AtomicBool::new(false));
+        let unaligned: Unaligned =
+            Arc::new(multiview_framestore::SwapCell::new(Arc::new(Vec::new())));
         (
             Self {
                 effective: Arc::clone(&snapshot),
@@ -821,6 +857,7 @@ impl OutputWindowRegistry {
                 peers: Vec::new(),
                 rejected_windows: 0,
                 closed: closed.clone(),
+                unaligned: Arc::clone(&unaligned),
             },
             SubscriptionFactory {
                 effective: snapshot,
@@ -830,6 +867,7 @@ impl OutputWindowRegistry {
                 slots: Arc::new(AtomicUsize::new(0)),
                 closed,
                 optional_publisher_claimed: Arc::new(AtomicBool::new(false)),
+                unaligned,
             },
         )
     }
@@ -1032,6 +1070,21 @@ impl OutputWindowRegistry {
                 peer.queue.mark_discontinuity(reason);
             }
         }
+    }
+    /// End every subscription of one output (a cast HEVC follower that can
+    /// no longer carry its parent's picture): each transport sees a definite
+    /// end and its receiver attaches again (to the parent's own rendition).
+    pub(crate) fn end_output(&mut self, output_index: usize) {
+        self.reconcile();
+        self.peers.retain_mut(|peer| {
+            if peer.output_index == output_index {
+                peer.own_revoked.store(true, Ordering::Release);
+                peer.queue.close();
+                false
+            } else {
+                true
+            }
+        });
     }
     /// Every subscription ended by the registry itself (run finished/aborted).
     pub(crate) fn close(&mut self) {
@@ -1269,6 +1322,14 @@ impl<D: WindowDelivery> OutputWindowTap<D> {
     pub(crate) fn registry(&self) -> &OutputWindowRegistry {
         &self.registry
     }
+    /// See [`OutputWindowRegistry::set_aligned`].
+    pub(crate) fn set_aligned(&self, index: usize, aligned: bool) {
+        self.registry.set_aligned(index, aligned);
+    }
+    /// See [`OutputWindowRegistry::end_output`].
+    pub(crate) fn end_output(&mut self, index: usize) {
+        self.registry.end_output(index);
+    }
 }
 impl<D: WindowDelivery> WindowDelivery for OutputWindowTap<D> {
     fn offer_window(
@@ -1382,6 +1443,12 @@ impl<D: WindowDelivery> WindowDelivery for OutputWindowTap<D> {
     fn statuses(&self) -> Vec<crate::binding_delivery::BindingStatus> {
         self.delivery.statuses()
     }
+    fn follower_alignment(&mut self, output_index: usize, aligned: bool, end: bool) {
+        self.set_aligned(output_index, aligned);
+        if end {
+            self.end_output(output_index);
+        }
+    }
     fn pump(&mut self, now: Instant) {
         // One output tick has passed: hand any admitted tail to its transport even
         // though no new window was offered (a quiet encoder must not strand it).
@@ -1485,6 +1552,23 @@ pub(crate) mod tests {
         assert_eq!(descriptor.cadence, Rational::new(30_000, 1_001));
         assert_eq!(descriptor.bitrate_bps, params.opened_bit_rate());
         assert_eq!(descriptor.bitrate_bps, Some(500_000));
+    }
+
+    /// Review F1: alignment is published for any output index (a run with
+    /// more than 64 outputs never offers an unaligned follower).
+    #[test]
+    fn alignment_is_published_for_any_output_index() {
+        let (registry, factory) = OutputWindowRegistry::bare(Vec::new(), 1);
+        for index in [0, 63, 64, 65, 1_000] {
+            assert!(factory.is_aligned(index));
+            registry.set_aligned(index, false);
+            assert!(!factory.is_aligned(index), "{index}");
+        }
+        registry.set_aligned(64, true);
+        assert!(factory.is_aligned(64));
+        assert!(!factory.is_aligned(65) && !factory.is_aligned(1_000) && !factory.is_aligned(0));
+        registry.set_aligned(65, false);
+        assert_eq!(factory.unaligned.load().as_ref(), &vec![0, 63, 65, 1_000]);
     }
 
     pub(crate) fn binding(id: &str, index: usize) -> EffectiveBinding {
@@ -2218,6 +2302,63 @@ pub(crate) mod tests {
     /// A registry-only binding (a codec alternative) reaches its subscribers
     /// and never the physical delivery: no sink, no physical admission, no
     /// physical loss accounting.
+    #[test]
+    fn an_unaligned_follower_is_marked_and_its_subscribers_end_others_untouched() {
+        let (tap, live) = OutputWindowTap::new(
+            Spy {
+                offers: Vec::new(),
+                finished: false,
+                pumps: 0,
+            },
+            vec![binding("cast", 0), binding("cast@hevc", 1)],
+            GENERATION,
+        );
+        let mut tap = tap.with_physical_bindings(1);
+        let parent = live
+            .subscribe(&WhepScope::Output("cast".into()), GENERATION)
+            .unwrap();
+        let follower = live
+            .subscribe(&WhepScope::Output("cast@hevc".into()), GENERATION)
+            .unwrap();
+        // Attach both (the registry drains its commands at a window).
+        tap.offer_window(
+            0,
+            1,
+            vec![encoded(0, true).clone_shared_ref().unwrap()],
+            Duration::from_millis(40),
+            Instant::now(),
+        )
+        .unwrap();
+        // Unaligned, inside the grace: marked, subscribers kept.
+        tap.follower_alignment(1, false, false);
+        assert!(!live.is_aligned(1) && live.is_aligned(0));
+        assert!(follower.try_recv_window().is_ok(), "kept inside the grace");
+        // Past the grace: the follower's subscribers end; the parent's stay.
+        tap.follower_alignment(1, false, true);
+        tap.offer_window(
+            0,
+            1,
+            vec![encoded(1, true).clone_shared_ref().unwrap()],
+            Duration::from_millis(40),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                follower.try_recv_window(),
+                Err(SubscribeError::ProducerEnded)
+            ),
+            "the follower subscription ended definitely"
+        );
+        assert!(
+            parent.try_recv_window().is_ok(),
+            "the parent's subscriber is untouched"
+        );
+        // Aligned again: offered again to new attachments.
+        tap.follower_alignment(1, true, false);
+        assert!(live.is_aligned(1));
+    }
+
     #[test]
     fn registry_only_bindings_never_reach_the_physical_delivery() {
         let (tap, live) = OutputWindowTap::new(

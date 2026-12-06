@@ -433,6 +433,7 @@ impl PreviewVertical {
                 audio_tracks: audio_tracks.to_vec(),
                 // Preview renditions never move between encoders.
                 inband_parameter_changes_ok: false,
+                follows: None,
             })
             .collect();
         let mut dispatcher = crate::rendition_dispatch::RenditionDispatcher::new(

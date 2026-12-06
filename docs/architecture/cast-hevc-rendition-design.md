@@ -1,6 +1,8 @@
 # Cast: HEVC through a shared rendition bus — design note
 
-Status: **slice 1 implemented** (HEVC bindings subscribable); slices 2–5 proposed. Class **R3**
+Status: **slices 1–2 implemented** (HEVC bindings subscribable; Program-only reuse). Slice 2 is
+superseded by the **follower** model below (slices F1–F4), because it is not bus-aware: a cast
+output routed to a layout was served Program's HEVC picture. Class **R3**
 (a runtime encoder lifecycle on the data plane). Tracks #699.
 
 ## Requirement
@@ -38,51 +40,72 @@ once; cast only muxes or packetizes.
    byte-identical to FFmpeg's `hvcC` for a real libx265 emission. The tap publishes a
    pending HEVC binding at its first IDR, exactly as it does for H.264. MoQ reframes HEVC
    Annex-B to four-byte lengths. A MoQ adaptive ladder never mixes codec families.
-2. **Reuse: cast attaches to a compatible production HEVC rendition of its bus.** The
-   cast output gains a registry-only *codec alternative* binding: the video key of an
-   existing production HEVC rendition plus the cast output's own audio tracks. It is
-   assembled by the same dispatcher, has no physical sink, and is published as
-   `<cast-id>@hevc`. Compatibility: same bus, `NoReorder`, strict HEVC RAP, geometry ≤ the
-   cast output's format bound, same cadence. No new encoder.
-3. **Acquire: a run-owned rendition broker** for buses with no compatible HEVC rendition.
-   It extends the router's live-open path. A bounded request mailbox carries
-   (bus, codec, geometry, bitrate); admission runs against the router's encoder budget
-   after production reservations; the encoder opens off the clock with
-   `start_at(tick)` and a forced IDR. Its dynamic key is published as a codec-alternative
-   binding with the cast output's audio. A reference-counted demand lease holds it, and
-   it retires after `LINGER_TICKS` with zero holders. One key per compatibility key,
-   reused by every receiver.
-4. **Ladder selection.** `cast_public::attach_moq` asks for the best family the receiver
-   reported for that rung (`mse_video` for MoQ/HLS, `rtc_video` for WebRTC) that the
-   engine can serve now: the HEVC alternative if published (or acquirable within a bounded
-   deadline), else H.264. The rendition id comes from the engine's reuse/acquire result,
-   never from the client. Audio labels and the cast gate are unchanged because the
-   alternative carries the same audio components.
-5. **HLS cast packager HEVC** (`hvc1` sample entry, `hvcC`, SPS-derived codec string,
-   2-byte NAL headers, IRAP sync detection): its own PR. The HLS rung stays H.264 until it
-   lands, and the ladder offers HEVC only on rungs that can carry it.
+2. **Program-only reuse — done, superseded.** `<cast-id>@hevc` reads an existing production
+   HEVC key of the same geometry. It is correct only while the cast output is on Program.
+
+### The follower model (replaces slices 2–5)
+
+"We bus everything": the cast output's picture is a bus (`program`, `aux:<layout>`,
+`src:<id>`, ...). A cast that wants HEVC reads **an HEVC rendition of that same bus**. The
+engine keeps one such rendition per (bus, format, HEVC settings), shared by every receiver
+and every output, budgeted and lingering like every other routed key.
+
+- **F1 — follower outputs.** For each cast output `C` whose run has an HEVC rendition setting
+  of the same geometry, cadence and format, the run adds a registry-only *follower* output
+  `C@hevc`: a router output whose settings are that HEVC rendition, whose base key is the
+  HEVC Program key, and whose feed format is `C`'s. It has no physical sink.
+- **F2 — audio is the parent's, byte for byte.** The dispatcher composes a follower's
+  program-audio slot from its parent binding's composed audio of the same window (shared
+  packet refs; no second AAC encode, no second private audio bus). A follower window whose
+  parent window was not composed (parent held, gap, loss) is not offered; the follower
+  reports a loss and resumes at its next RAP.
+- **F3 — the follower tracks the parent's bus.** When a take for `C` is processed, the
+  router starts the follower's own take to the same bus at `C`'s settings-independent feed
+  (shared open via the normal path: `(bus, format, settings)` reuse, admission against
+  `max_encoders`, charged to the internal principal `cast-hevc`, linger). The parent's take
+  is **never** delayed or refused because of its follower. When both are warm before the
+  parent's move, they cut at the same tick. Otherwise the follower is **withheld** from the
+  parent's cut tick until it lands on the parent's bus at a RAP: withheld windows are not
+  offered (a loss, so subscribers resume only at a RAP). The follower is therefore never
+  offered a picture that differs from the parent's at the same tick, which keeps the cast
+  identity gate's labels (judged against the parent's change list) truthful.
+- **F4 — fallback is H.264 of the same bus.** A follower that cannot align (admission refused,
+  open/warm deadline, encoder failure, fallback) stays withheld and is reported
+  *unaligned*. Its subscribers are ended (registry terminal), the receiver re-attaches on the
+  same rung, and `cast_rendition` offers only an aligned follower, so the receiver gets the
+  parent's H.264, which is always the right bus. The receiver re-creates its MediaSource
+  when a lease's video codec changes. The follower retries alignment on the next parent take
+  or after `ALIGN_RETRY_TICKS`.
+- **F5 — HLS cast packager HEVC**: its own PR; the HLS rung stays H.264 until it lands.
+
+Ladder selection is unchanged: `attach_moq` passes the receiver's MSE families; the engine
+offers the first family it serves **aligned** now.
 
 ## Invariants
 
-- **#1 (output clock).** Nothing new runs on the output clock. The alternative binding in
-  step 2 is one more window assembly of packets already encoded. Step 3's open, encode and
-  reap run on the router's existing off-clock threads; the bake consumer only does
-  `try_send`.
-- **#7 (encode once).** Step 2 adds no encoder. Step 3 adds at most one encoder per
-  compatibility key, shared by every receiver. Audio is never re-encoded.
-- **#10 (bounded).** The alternative binding uses the registry's bounded peer queues and
-  has no physical sink. The broker's mailbox is `try_send` with a fixed capacity, and its
-  encoder count is capped by the router budget. The control-plane wait for an acquire has
-  a deadline and falls back to H.264.
+- **#1 (output clock).** Nothing new runs on the output clock. Followers live on the bake
+  consumer (router + dispatcher), like every routed output. Opens, encodes and reaps run on
+  the router's existing off-clock threads.
+- **#7 (encode once).** At most one HEVC encoder per (bus, format, settings), shared. Audio is
+  never encoded twice: a follower carries its parent's packets.
+- **#10 (bounded).** Followers add at most one router output per cast output. Their windows use
+  the registry's bounded peer queues; withheld windows are dropped, never queued. Encoder
+  count stays capped by `max_encoders`; the `cast-hevc` principal is capped by
+  `max_per_principal` like any other.
+- **Never degrade a requested take.** A follower never delays, refuses or alters its parent's
+  take, audio or labels.
 
 ## Tests
 
 - Slice 1: hvcC/codec-string golden bytes vs FFmpeg; fail-closed CRA, duplicate-set and
   multi-layer cases; tap publication from a real libx265 IDR; HEVC Annex-B framing; ladder
   never mixes codec families.
-- Slice 2: an alternative binding is assembled from the HEVC key with the cast output's
-  audio (labels identical); a lost HEVC window gates only the alternative; an H.264-only
-  receiver is unchanged.
-- Slice 3 (chaos/soak): a hung open is quarantined; mailbox full → refusal, not a wait;
-  attach/detach churn never exceeds one encoder per key; the last detach retires after
-  linger.
+- F2: a follower's audio equals its parent's packets for every window, including across a
+  routed-audio crossfade; a parent gap withholds the follower window with a loss.
+- F3: a take on the parent moves the follower to the same bus; both cut at one tick when
+  warm; a slow follower open never delays the parent and the follower is withheld until it
+  lands at a RAP; two cast outputs on the same bus share one HEVC encoder.
+- F4 (chaos/soak): HEVC admission refused, hung open, dying encoder: the parent is untouched,
+  the follower is unaligned and its subscribers end; take churn (200 takes) never exceeds
+  one encoder per key and never offers a follower window whose bus differs from the
+  parent's at that tick.

@@ -356,6 +356,24 @@
     scheduleRenew(lease, my);
   }
 
+  /** The video codec family of a lease ('hvc1', 'avc1', ...); a change needs a new MediaSource. */
+  function family(lease) { var c = lease && lease.video && lease.video.codec; return c ? String(c).split('.')[0] : ''; }
+
+  /**
+   * The engine re-attached this receiver with another video codec (its HEVC rendition stopped following the
+   * output's bus, or became available again): the player is rebuilt on the same rung with a new MediaSource.
+   * Not a failure; one gap.
+   */
+  function switchCodec(S, my, lease) {
+    info('moq: video codec changed', family(S.lease), '->', family(lease), ': new player');
+    if (S.renewTimer) { clearTimeout(S.renewTimer); S.renewTimer = null; }
+    if (S.player) { try { S.player.close(); } catch (e) { /* ignore */ } S.player = null; }
+    S.firstFrame = false;
+    S.resumed = true;
+    S.quietUntil = nowMs() + 5000;      // the old MediaSource's end of stream and cancel are ours
+    startMoq(lease, my);
+  }
+
   function hardReload() {
     var s = st;
     if (!s || !s.player) { return; }
@@ -376,7 +394,9 @@
       P.call(null, function (answer) {
         if (!cur(S, my) || S.rungName !== 'moq' || !S.player) { return; }
         var a = answer && answer.attach;
-        if (a && a.rung === 'moq' && leaseOk(a)) {
+        if (a && a.rung === 'moq' && leaseOk(a) && family(a) !== family(S.lease)) {
+          switchCodec(S, my, a);
+        } else if (a && a.rung === 'moq' && leaseOk(a)) {
           S.player.renew(a, function (err) { if (err) { info('moq renewal failed:', err); } });
           S.lease = a;
           scheduleRenew(a, my);
@@ -401,7 +421,9 @@
       S.closing = false;
       if (!cur(S, my) || !S.player) { return; }
       var a = answer && answer.attach;
-      if (a && a.rung === 'moq' && leaseOk(a)) {
+      if (a && a.rung === 'moq' && leaseOk(a) && family(a) !== family(S.lease)) {
+        switchCodec(S, my, a);
+      } else if (a && a.rung === 'moq' && leaseOk(a)) {
         S.lease = a;
         S.player.adopt(a, function () {});
         scheduleRenew(a, my);
