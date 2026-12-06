@@ -18314,7 +18314,7 @@
           },
           "stage": {
             "type": "string",
-            "description": "`connect`, `first-frame`, `stall`, `latency` or `hook` (the WebRTC\nmedia-element hook did not take)."
+            "description": "`connect`, `first-frame`, `stall`, `latency`, `hook` (the WebRTC\nmedia-element hook did not take) or `codec` (the `MoQ` rung's codec,\nHEVC, presented no frame; the rung is retried without it)."
           }
         }
       },

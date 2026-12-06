@@ -4289,6 +4289,19 @@ mod webrtc_rung {
         (doc["id"].as_str().unwrap().to_owned(), token_of(&doc))
     }
 
+    /// Only `MoQ` retries without a codec: a `codec` failure claimed for any
+    /// other rung steps that rung down like every failure.
+    #[tokio::test]
+    async fn a_codec_stage_for_another_rung_still_steps_it_down() {
+        let (rig, _fake) = rtc_rig();
+        let (_, token) = scoped(&rig).await;
+        let mut failed = probe_body();
+        failed["failed"] = serde_json::json!({"rung": "webrtc", "stage": "codec"});
+        let (status, body, _) = ladder(&rig, &token, &failed).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["attach"]["rung"], "hls", "{body}");
+    }
+
     fn offer(token: &str, body: Vec<u8>) -> Request<Body> {
         public("POST", &format!("/cast/{token}/whep"))
             .header(header::CONTENT_TYPE, "application/sdp")

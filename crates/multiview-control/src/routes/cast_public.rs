@@ -383,7 +383,9 @@ async fn take_ladder(state: &AppState, headers: &HeaderMap, token: &str, body: B
         let failed = request
             .failed
             .as_ref()
-            .filter(|f| f.stage != crate::cast_streams::ladder::CODEC_STAGE)
+            // Only `MoQ` retries without a codec (HEVC, then H.264): a codec
+            // stage claimed for any other rung steps it down like any failure.
+            .filter(|f| !(f.rung == "moq" && f.stage == crate::cast_streams::ladder::CODEC_STAGE))
             .map(|f| f.rung.clone());
         if let Some(f) = request.failed.as_ref() {
             tracing::info!(

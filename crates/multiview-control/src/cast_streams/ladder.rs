@@ -191,8 +191,9 @@ pub struct ReceiverProbe {
 pub struct Fallback {
     /// The rung that failed.
     pub rung: String,
-    /// `connect`, `first-frame`, `stall`, `latency` or `hook` (the WebRTC
-    /// media-element hook did not take).
+    /// `connect`, `first-frame`, `stall`, `latency`, `hook` (the WebRTC
+    /// media-element hook did not take) or `codec` (the `MoQ` rung's codec,
+    /// HEVC, presented no frame; the rung is retried without it).
     pub stage: String,
     /// The receiver's figure for it (ms), if any.
     pub ms: Option<u64>,
@@ -1025,7 +1026,14 @@ mod tests {
         }
         assert_eq!(
             STAGES,
-            ["connect", "first-frame", "stall", "latency", "hook"]
+            [
+                "connect",
+                "first-frame",
+                "stall",
+                "latency",
+                "hook",
+                "codec"
+            ]
         );
     }
 
