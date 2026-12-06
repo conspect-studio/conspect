@@ -48,6 +48,11 @@ pub struct TickLateness {
     count: AtomicU64,
     sum_ns: AtomicU64,
     max_ns: AtomicU64,
+    /// Ticks later than `over_ns` (exact, not bucketed); see
+    /// [`TickLateness::watch_over_ns`].
+    over: AtomicU64,
+    /// The exact threshold `over` counts against; 0 = not watched.
+    over_ns: AtomicU64,
 }
 
 /// A point-in-time copy of [`TickLateness`] (cumulative).
@@ -64,6 +69,10 @@ pub struct LatenessSnapshot {
     pub sum_ns: u64,
     /// Largest lateness seen, nanoseconds (cumulative, never windowed).
     pub max_ns: u64,
+    /// Ticks recorded later than [`Self::over_ns`] (exact; 0 while unwatched).
+    pub over: u64,
+    /// The exact threshold `over` counts against (`None`: not watched).
+    pub over_ns: Option<u64>,
 }
 
 impl TickLateness {
@@ -86,7 +95,22 @@ impl TickLateness {
         }
         self.sum_ns.fetch_add(late, Ordering::Relaxed);
         self.max_ns.fetch_max(late, Ordering::Relaxed);
+        let over_ns = self.over_ns.load(Ordering::Relaxed);
+        if over_ns > 0 && late > over_ns {
+            self.over.fetch_add(1, Ordering::Relaxed);
+        }
         self.count.fetch_add(1, Ordering::Release);
+    }
+
+    /// Count, exactly, the ticks later than `threshold_ns` from now on (the
+    /// buckets only resolve a quantile to a bucket edge: at 29.97 fps half a
+    /// tick is 16.683 ms, inside the bucket whose edge is 16.7 ms). A
+    /// different threshold restarts the count. `0` stops counting. Wait-free.
+    pub fn watch_over_ns(&self, threshold_ns: u64) {
+        if self.over_ns.load(Ordering::Relaxed) != threshold_ns {
+            self.over_ns.store(threshold_ns, Ordering::Relaxed);
+            self.over.store(0, Ordering::Relaxed);
+        }
     }
 
     /// The cumulative counters now.
@@ -103,6 +127,8 @@ impl TickLateness {
             count,
             sum_ns: self.sum_ns.load(Ordering::Relaxed),
             max_ns: self.max_ns.load(Ordering::Relaxed),
+            over: self.over.load(Ordering::Relaxed),
+            over_ns: Some(self.over_ns.load(Ordering::Relaxed)).filter(|ns| *ns > 0),
         }
     }
 }
@@ -247,7 +273,33 @@ impl LatenessSnapshot {
             count: self.count.saturating_sub(earlier.count),
             sum_ns: self.sum_ns.saturating_sub(earlier.sum_ns),
             max_ns: self.max_ns,
+            over: if self.over_ns == earlier.over_ns {
+                self.over.saturating_sub(earlier.over)
+            } else {
+                self.over
+            },
+            over_ns: self.over_ns,
         }
+    }
+
+    /// Whether the quantile `permille`/1000 is later than the watched
+    /// threshold, decided exactly from the over count (`None` when the
+    /// threshold is not `threshold_ns` or the window is empty). The quantile
+    /// is later than the threshold iff fewer than `ceil(count * permille /
+    /// 1000)` ticks are at or under it — the rank [`Self::quantile_upper_ns`]
+    /// uses.
+    #[must_use]
+    pub fn quantile_exceeds(&self, permille: u64, threshold_ns: u64) -> Option<bool> {
+        if self.count == 0 || self.over_ns != Some(threshold_ns) {
+            return None;
+        }
+        let rank = self
+            .count
+            .saturating_mul(permille.min(1000))
+            .div_ceil(1000)
+            .max(1);
+        let at_or_under = self.count.saturating_sub(self.over.min(self.count));
+        Some(at_or_under < rank)
     }
 
     /// The upper edge (ns) of the coarse bucket holding the quantile
@@ -322,6 +374,64 @@ mod tests {
         let w = s.since(&s);
         assert_eq!(w.mean_ns(), None);
         assert_eq!(w.fine_quantile_upper_ns(990), None);
+    }
+
+    /// The exact over count decides p99 against a threshold that falls
+    /// inside a bucket (29.97 fps: half a tick is 16.683 ms, the bucket edge
+    /// 16.7 ms), where the bucket quantile cannot.
+    #[test]
+    fn the_over_count_decides_a_quantile_inside_a_bucket_exactly() {
+        let half = 16_683_333;
+        let h = TickLateness::default();
+        assert_eq!(h.snapshot().over_ns, None);
+        h.watch_over_ns(half);
+        let start = h.snapshot();
+        for _ in 0..97 {
+            h.record(4_000_000, 0);
+        }
+        for _ in 0..3 {
+            h.record(9_000_000, 0); // 3 % in the 8..16.7 ms bucket
+        }
+        let w = h.snapshot().since(&start);
+        assert_eq!(
+            w.fine_quantile_upper_ns(990),
+            Some(16_700_000),
+            "bucketed p99 reads 16.7 ms"
+        );
+        assert_eq!(
+            w.quantile_exceeds(990, half),
+            Some(false),
+            "but no tick is over half a tick"
+        );
+        // 2 ticks of 100 over 16.683 ms: p99 is over.
+        let start = h.snapshot();
+        for _ in 0..98 {
+            h.record(4_000_000, 0);
+        }
+        h.record(16_690_000, 0);
+        h.record(17_000_000, 0);
+        let w = h.snapshot().since(&start);
+        assert_eq!(w.over, 2);
+        assert_eq!(w.quantile_exceeds(990, half), Some(true));
+        // Exactly 1 of 100 over: p99 (rank 99) is still under.
+        let start = h.snapshot();
+        for _ in 0..99 {
+            h.record(4_000_000, 0);
+        }
+        h.record(20_000_000, 0);
+        assert_eq!(
+            h.snapshot().since(&start).quantile_exceeds(990, half),
+            Some(false)
+        );
+        // Another threshold, or an empty window, is undecided.
+        assert_eq!(w.quantile_exceeds(990, half + 1), None);
+        assert_eq!(start.since(&start).quantile_exceeds(990, half), None);
+        // Re-watching another threshold restarts the count.
+        h.watch_over_ns(1);
+        assert_eq!(h.snapshot().over, 0);
+        h.watch_over_ns(0);
+        h.record(20_000_000, 0);
+        assert_eq!(h.snapshot().over, 0, "unwatched counts nothing");
     }
 
     #[test]
