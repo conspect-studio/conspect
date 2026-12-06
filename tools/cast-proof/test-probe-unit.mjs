@@ -210,6 +210,54 @@ check('an unavailable method never measures', new P.Latency('unavailable').locke
   for (let i = 0; i < 20; i++) { nowMs += 250; t2[0](); }
   check('no stall before the first frame of the load', !w2.stalled() && c2.length === 0);
   w2.stop();
+  // The Chromecast: rVFC fires for the first frames only (hardware video plane), then never again, while the
+  // decoder keeps presenting (getVideoPlaybackQuality rises). That is not a stall; a presented count that stops is,
+  // even while the playhead moves (an audio clock carrying a frozen picture).
+  {
+    let cb = null;
+    const v3 = { paused: false, readyState: 4, currentTime: 0, q: { totalVideoFrames: 0, droppedVideoFrames: 0 },
+      requestVideoFrameCallback(f) { cb = f; return 1; }, getVideoPlaybackQuality() { return this.q; } };
+    const t3 = []; const c3 = [];
+    const w3 = new W.FrameWatchdog(() => v3, (x) => c3.push(x), null, { setInterval: (fn) => { t3.push(fn); return 3; } });
+    check('a video with rVFC uses it', w3.counter === 'rvfc');
+    cb(0, {});                                 // one presented frame, then the callbacks stop
+    let n = 1;
+    for (let i = 0; i < 24; i++) { nowMs += 250; v3.currentTime += 0.25; n += 7; v3.q = { totalVideoFrames: n, droppedVideoFrames: 0 }; t3[0](); }
+    check('rVFC silent, presented count rising: not a stall', !w3.stalled() && c3.length === 0, JSON.stringify(c3));
+    for (let i = 0; i < 9; i++) { nowMs += 250; v3.currentTime += 0.25; t3[0](); }
+    check('presented count fixed while the playhead moves (frozen picture): a stall', w3.stalled() && c3[0] === true, JSON.stringify(c3));
+    for (let i = 0; i < 2; i++) { nowMs += 250; v3.currentTime += 0.25; n += 7; v3.q = { totalVideoFrames: n, droppedVideoFrames: 0 }; t3[0](); }
+    check('frames presented again clear it', !w3.stalled() && c3[c3.length - 1] === false, JSON.stringify(c3));
+    // CAF replaces the element: its lower counts and playhead are a new baseline, not a stall and not progress.
+    const v4 = { paused: false, readyState: 4, currentTime: 0, q: { totalVideoFrames: 0, droppedVideoFrames: 0 },
+      requestVideoFrameCallback() { return 2; }, getVideoPlaybackQuality() { return this.q; } };
+    let current = v3;
+    const w4 = new W.FrameWatchdog(() => current, (x) => c3.push(x), null, { setInterval: (fn) => { t3.push(fn); return 4; } });
+    cb(0, {});
+    const tick4 = t3[t3.length - 1];
+    for (let i = 0; i < 4; i++) { nowMs += 250; n += 7; v3.q = { totalVideoFrames: n, droppedVideoFrames: 0 }; tick4(); }
+    current = v4; let m = 0;
+    for (let i = 0; i < 16; i++) { nowMs += 250; v4.currentTime += 0.25; m += 7; v4.q = { totalVideoFrames: m, droppedVideoFrames: 0 }; tick4(); }
+    check('a replaced element counting from zero is progress, not a stall', !w4.stalled(), '');
+    w3.stop(); w4.stop();
+  }
+  // Without a presented-frame counter, only a playhead moving at about real time at readyState >= 3 counts: a
+  // seek (a jump) or a creeping clock does not.
+  {
+    let cb = null;
+    const v5 = { paused: false, readyState: 4, currentTime: 0, requestVideoFrameCallback(f) { cb = f; return 5; } };
+    const t5 = []; const c5 = [];
+    const w5 = new W.FrameWatchdog(() => v5, (x) => c5.push(x), null, { setInterval: (fn) => { t5.push(fn); return 5; } });
+    cb(0, {});
+    for (let i = 0; i < 16; i++) { nowMs += 250; v5.currentTime += 0.25; t5[0](); }
+    check('no counter: a real-time playhead at readyState 4 is progress', !w5.stalled(), JSON.stringify(c5));
+    for (let i = 0; i < 9; i++) { nowMs += 250; if (i % 3 === 0) { v5.currentTime += 2; } t5[0](); }
+    check('no counter: jumps of the playhead are not progress', w5.stalled(), JSON.stringify(c5));
+    v5.readyState = 2;
+    for (let i = 0; i < 4; i++) { nowMs += 250; v5.currentTime += 0.25; t5[0](); }
+    check('no counter: an advancing playhead below readyState 3 does not clear a stall', w5.stalled());
+    w5.stop();
+  }
 }
 
 // ---- one receiver clock, also without performance.timeOrigin (old Chrome)
@@ -233,6 +281,10 @@ check('an unavailable method never measures', new P.Latency('unavailable').locke
   check('failure memory: seconds left, HLS never remembered', JSON.stringify(P.readSkip(store, 1_060_000)) === '{"moq":540}');
   check('failure memory expires', JSON.stringify(P.readSkip(store, 1_700_000)) === '{}');
   check('failure memory survives a broken store', JSON.stringify(P.readSkip({ getItem() { throw new Error('denied'); } }, 0)) === '{}');
+  const old = { getItem: () => JSON.stringify({ moq: 2_000_000 }), setItem() {} };
+  check('failure memory written by another receiver build is ignored', JSON.stringify(P.readSkip(old, 1_000_000)) === '{}');
+  const other = { getItem: () => JSON.stringify({ build: 'probe-0', webrtc: 2_000_000 }), setItem() {} };
+  check('a memory tagged with another build is ignored', JSON.stringify(P.readSkip(other, 1_000_000)) === '{}');
 }
 
 // ---- older Chromecast Chromium exposes WebTransport without protocol negotiation: MoQ still runs (in-band SETUP)

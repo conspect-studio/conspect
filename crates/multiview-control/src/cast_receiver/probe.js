@@ -194,6 +194,10 @@
     this.isStalled = false;
     this.lastFrameAt = monoMs();
     this.lastCount = -1;
+    this.lastTime = -1;
+    this.lastTimeAt = 0;
+    this.lastPresented = -1;
+    this.sampleEl = null;
     this.stopped = false;
     var handle = null;
     this.seenFrame = false;
@@ -227,6 +231,36 @@
         }
       }
       if (self.counter === 'rvfc' && v && (!handle || handle.v !== v)) { arm(); }   // CAF replaced the element
+      // Cast firmware renders video on a hardware plane and stops requestVideoFrameCallback after the first frames
+      // (measured, CrKey 1.56: a healthy MoQ attachment — playhead 5.3 s and moving, readyState 4, 85 decoded,
+      // 0 dropped, 3.4 s buffered — was stepped down for "no frame for 2 s"). With rVFC the decoder's own
+      // presented count is evidence too: it rising is progress. Only without that counter does a playhead moving
+      // at about real time with the element ready count (a jump, or an audio clock carrying a frozen picture,
+      // does not). Samples belong to one element: CAF replacing it starts a new baseline, never progress.
+      if (self.counter === 'rvfc' && v) {
+        if (self.sampleEl !== v) {
+          self.sampleEl = v; self.lastPresented = -1; self.lastTime = -1; self.lastTimeAt = monoMs();
+        }
+        var pq = null;
+        try { pq = typeof v.getVideoPlaybackQuality === 'function' ? v.getVideoPlaybackQuality() : null; } catch (e) { pq = null; }
+        var presented = P.presentedFrames(pq);
+        var nowT = monoMs();
+        var progressed = false;
+        if (presented !== null) {
+          if (presented > self.lastPresented && self.lastPresented >= 0) { progressed = true; }
+          self.lastPresented = presented;
+        } else if (v.readyState >= 3 && typeof v.currentTime === 'number') {
+          var dt = (nowT - self.lastTimeAt) / 1000;
+          var adv = v.currentTime - self.lastTime;
+          // About real time (0.5x to 2x of the wall time since the last sample): playing, not a seek or a halt.
+          if (self.lastTime >= 0 && dt > 0 && adv >= dt * 0.5 && adv <= dt * 2) { progressed = true; }
+        }
+        if (typeof v.currentTime === 'number') { self.lastTime = v.currentTime; self.lastTimeAt = nowT; }
+        if (progressed) {
+          self.seenFrame = true; self.lastFrameAt = nowT;
+          if (self.isStalled) { self.isStalled = false; onChange(false); }
+        }
+      }
       // Paused or ended is not a stall (and clears one); an element that wants to play and presents nothing for
       // 2 s is, whatever its readyState: buffer starvation is exactly what the watchdog is for. Before the first
       // frame of the load the attempt's first-frame deadline applies, not this.
@@ -284,6 +318,9 @@
     try {
       var raw = storage && storage.getItem(SKIP_KEY);
       var map = raw ? JSON.parse(raw) : {};
+      // A failure another receiver build remembered is not this build's evidence (a watchdog fix must not wait
+      // out a memory its predecessor wrote).
+      if (map.build !== P.BUILD) { return out; }
       for (var k in map) {
         if (Object.prototype.hasOwnProperty.call(map, k) && /^(srt|moq|webrtc)$/.test(k) && typeof map[k] === 'number') {
           var left = Math.round((map[k] - nowMs) / 1000);
@@ -310,6 +347,7 @@
     try {
       var raw = storage.getItem(SKIP_KEY);
       var map = raw ? JSON.parse(raw) : {};
+      if (map.build !== P.BUILD) { map = { build: P.BUILD }; }
       map[rung] = nowMs + seconds * 1000;
       storage.setItem(SKIP_KEY, JSON.stringify(map));
     } catch (e) { /* no storage */ }
@@ -762,6 +800,6 @@
   /** Restart the warm-up of the latency windows from now (after the first frame of a new rung). */
   P.latencyFrom = function (us) { if (run) { run.latency.reset(us); } };
 
-  P.BUILD = 'probe-7';
+  P.BUILD = 'probe-8';
   root.ConspectProbe = P;
 }(this));
