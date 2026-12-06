@@ -574,3 +574,26 @@ construction.
   sleeping, a panicking consumer) and the
   R3 chaos test `crates/multiview-frontdoor/tests/clock_thread_chaos.rs` (saturated
   control runtime + front-door flood; reports the old task topology side by side).
+
+## Concerns
+
+- **The loaded-runner claim is contradicted by measurement.** Section 6 ("Lateness bound the
+  tests assert") states that the chaos test holds 0 repeats and p99 at or below half
+  a period on Linux under saturation. On 2026-12-06, with about 112 CPU burner
+  processes on 56 cores (host load about 136), `tcp_chaos.rs`
+  `tcp_attack_does_not_slip_the_output_clock_and_stays_bounded` failed 11 of 18
+  runs at `idle.repeats == 0` (line 405), `on.repeats <= off.repeats + 1` (line 409)
+  and the p99 bound (line 415). It passed unloaded. Each tick still emits a fresh or
+  last-good frame, except a resync past `MAX_REPEATS_PER_TICK`, which is clamped to the
+  cut and skips ticks (section 4). So the failure is a lateness and repeat-count
+  overrun, not a proven cadence loss on the normal path. The assertions are not
+  loosened; the claim is what is open.
+- **No unloaded CI runner exists.** The chaos test runs inside the workspace-wide
+  `cargo test --locked --workspace` job (`ci.yml`), on shared `ubuntu-24.04` and
+  `ubuntu-latest` runners. Re-checking the bound on a dedicated runner needs a new CI
+  runner, which is outside this change.
+- **Unprivileged scheduling is limited.** Niceness -10 needs `CAP_SYS_NICE`, which the
+  build host lacks. `SCHED_FIFO` stays rejected (see Decision). Any stronger clock
+  scheduling is a separate R3 design, not a test change.
+
+Tracked as issues #496 and #491 (chaos p99 and RSS on loaded runners).
