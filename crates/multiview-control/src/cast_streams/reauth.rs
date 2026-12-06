@@ -128,15 +128,25 @@ pub(crate) fn before_change(
     audio: Option<&RoutedAudio>,
     actor: &str,
 ) -> Vec<String> {
+    let ids = requested_ids(state, config_id, video, layout, audio);
     if state
         .cast_streams
         .slots()
         .iter()
         .all(|s| s.config_id != config_id)
     {
+        // No stream is on the output: no token to re-authorize, but the
+        // change is still a requested one. Its identities are registered
+        // with the engine's labeller (decision 5.4 "Who mints"), or the
+        // output's labels turn engine-minted and every later cast is refused
+        // MoQ/WebRTC clearance until some take is registered again. This
+        // covers the cast API's own take back to Program, made after the
+        // last stream's linger removed the slot.
+        if let Some(labels) = labels(state, config_id) {
+            labels.expect(&ids.iter().map(|(_, id)| *id).collect::<Vec<_>>());
+        }
         return Vec::new();
     }
-    let ids = requested_ids(state, config_id, video, layout, audio);
     let change = Change {
         op: op.map(str::to_owned),
         bus: video.map(RoutedFeed::bus_name),
