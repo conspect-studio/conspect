@@ -326,5 +326,166 @@ function ctx(extra = {}) {
   check('its keyframe and the frame after it are appended', JSON.stringify(accepted) === JSON.stringify([['video', 1000], ['video', 34366]]), JSON.stringify(accepted));
 }
 
+// ---- an audio track change on MoQ keeps the MediaSource and its SourceBuffers (Cast firmware refuses
+// addSourceBuffer on a playing MediaSource: every change was a full reload, "audio switch attach").
+{
+  const sb = ctx(); load('moq.js', sb);
+  const ops = [];
+  const fakeSb = (kind) => ({ kind, updating: false, buffered: { length: 0 }, mode: 'segments',
+    appendBuffer(b) { ops.push([kind, 'append', b.length]); },
+    changeType(t) { ops.push([kind, 'changeType', t]); }, addEventListener() {}, remove() {} });
+  const audioSb = fakeSb('audio');
+  const ms = { readyState: 'open', removeSourceBuffer() { ops.push(['ms', 'remove']); }, addSourceBuffer() { ops.push(['ms', 'add']); return fakeSb('x'); } };
+  const p = Object.create(sb.ConspectMoq.Player.prototype);
+  let hard = null;
+  Object.assign(p, { closed: false, failed: false, ms, sessions: [], lastVTs: 5000000, audioIndex: 0,
+    lease: { audio: [{ track: 'main', codec: 'mp4a.40.2', sample_rate: 48000 }, { track: 'au-abc', codec: 'mp4a.40.2', sample_rate: 48000 }, { track: 'opus', codec: 'opus', sample_rate: 48000 }] },
+    aInits: [{ mime: 'audio/mp4; codecs="mp4a.40.2"', init: new Uint8Array(11) }, { mime: 'audio/mp4; codecs="mp4a.40.2"', init: new Uint8Array(12) }, { mime: 'audio/mp4; codecs="opus"', init: new Uint8Array(13) }] });
+  p.hard = (cause) => { hard = cause; };
+  const T = sb.ConspectMoq.Track || null;
+  check('moq.js exposes Track for the test', T !== null);
+  if (T) {
+    p.at = new T('audio', 'audio/mp4; codecs="mp4a.40.2"', new Uint8Array(11), p);
+    p.at.sb = audioSb; p.at.queue = [new Uint8Array(3)]; p.at.bytes = 3;
+    p.aTs = 4990000; p.aNext = 5011333; p.aq = [{ ts: 5000000, data: new Uint8Array(5) }];
+    const laid = [];
+    p.layAudio = (f) => { laid.push(f.ts); p.aTs = f.ts; };
+    check('setAudio answers handled', p.setAudio(1) === true);
+    check('same codec: no SourceBuffer is removed or added, nothing reset', !ops.some(([k]) => k === 'ms') && hard === null, JSON.stringify(ops) + ' ' + hard);
+    check('the old track\'s reorder window is laid down before the switch', JSON.stringify(laid) === '[5000000]' && p.aq.length === 0, JSON.stringify(laid));
+    check('queued old audio is appended first, then the new init, on the same SourceBuffer', ops.length === 1 && ops[0][1] === 'append' && ops[0][2] === 3 + 12, JSON.stringify(ops));
+    check('the audio timeline continues (aTs/aNext kept: no gap, no overlap)', p.aTs === 5000000 && p.aNext === 5011333, `${p.aTs} ${p.aNext}`);
+    // A codec change behind queued audio: the old-codec bytes go first, then changeType, then the new init.
+    ops.length = 0; p.at.inflight = new Uint8Array(1); p.at.queue = [new Uint8Array(4)]; p.at.bytes = 4;
+    check('a codec change switches type in place, after the queued old-codec audio', p.setAudio(2) === true && ops.length === 0 && hard === null, JSON.stringify(ops));
+    p.at.inflight = null; p.at.pump();
+    p.at.inflight = null; p.at.pump();
+    check('... old audio, then changeType, then the new init', JSON.stringify(ops) === JSON.stringify([['audio', 'append', 4], ['audio', 'changeType', 'audio/mp4; codecs="opus"'], ['audio', 'append', 13]]), JSON.stringify(ops));
+    // Review CR1: new-codec media arriving while the old codec drains (including a quota retry) waits behind it.
+    ops.length = 0; p.at.inflight = null; p.at.queue = []; p.at.bytes = 0; p.at.mime = 'audio/mp4; codecs="opus"';
+    p.at.inflight = new Uint8Array(1); p.at.queue = [new Uint8Array(6)]; p.at.bytes = 6;
+    p.audioIndex = 2; p.setAudio(1);                 // opus -> aac behind queued opus audio
+    p.at.push(new Uint8Array(21), 1); p.at.push(new Uint8Array(22), 2);   // new aac media arrives early
+    p.at.retry = new Uint8Array(7);                  // and a quota retry of old audio is pending
+    p.at.inflight = null; p.at.pump();               // the retry goes first
+    p.at.inflight = null; p.at.pump();               // then the queued old audio
+    p.at.inflight = null; p.at.pump();               // then changeType + new init + the waiting media
+    check('new-codec media never appends before changeType (queue, retry and early frames)', JSON.stringify(ops) === JSON.stringify([['audio', 'append', 7], ['audio', 'append', 6], ['audio', 'changeType', 'audio/mp4; codecs="mp4a.40.2"'], ['audio', 'append', 12 + 21 + 22]]), JSON.stringify(ops));
+    ops.length = 0; p.at.inflight = null; p.at.queue = []; p.at.bytes = 0; delete audioSb.changeType;
+    p.setAudio(2);                                   // aac -> opus with no changeType
+    check('a codec change without changeType resets (the only case that reloads)', /changeType/.test(String(hard)), String(hard));
+  }
+}
+
+// ---- after an audio track change, reads of the old subscription that already resolved never deliver
+{
+  const sb = ctx();
+  // Timestamps encode the track: a0 frames are 1000.., a1 frames are 9000..
+  sb.MoqVendor = { Varint: { decode: (b) => [Number(b[0]) * 1000, b.slice(1)] } };
+  load('moq.js', sb);
+  const delivered = [];
+  const player = { onFrame: (s, kind, ts) => delivered.push(ts), hard() {}, sessionClosed() {} };
+  check('moq.js exposes Session for the test', !!sb.ConspectMoq.Session);
+  if (sb.ConspectMoq.Session) {
+    const s = Object.create(sb.ConspectMoq.Session.prototype);
+    Object.assign(s, { player, closed: false, lease: { audio: [{ track: 'a0' }, { track: 'a1' }] } });
+    let release; const gate = new Promise((r) => { release = r; });
+    const base = { a0: 1, a1: 9 };
+    const track = (name) => ({ subscribe: () => {
+      let groups = 0;
+      const sub = { name, close() { sub.closed = true; },
+        recvGroup: () => Promise.resolve(groups++ < 2 ? (() => { let i = 0; return { readFrame: () => gate.then(() => (i < 2 ? { payload: new Uint8Array([base[name] + i++, 7]) } : null)) }; })() : null) };
+      return sub;
+    } });
+    s.readTrack('audio', track('a0'));
+    s.req = { active: { peek: () => ({ track: (n) => track(n) }) } };
+    await new Promise((r) => setTimeout(r, 0));   // a0's first group is resolved, its frame read is pending
+    s.setAudio(1);
+    release();
+    await new Promise((r) => setTimeout(r, 20));
+    check('no frame of the old track is delivered after the switch', delivered.every((ts) => ts >= 9000), JSON.stringify(delivered));
+    check('the new track is delivered', delivered.filter((ts) => ts >= 9000).length === 4, JSON.stringify(delivered));
+  }
+}
+
+// ---- review CR2: a switch during a lease renewal drops the successor's held frames of the old audio track
+{
+  const sb = ctx(); load('moq.js', sb);
+  const p = Object.create(sb.ConspectMoq.Player.prototype);
+  const switched = [];
+  const succ = { closed: false, lease: {}, held: [{ kind: 'video', ts: 1, data: new Uint8Array(5) }, { kind: 'audio', ts: 2, data: new Uint8Array(3) }, { kind: 'video', ts: 3, data: new Uint8Array(4) }], heldBytes: 12, setAudio(i) { switched.push(i); } };
+  Object.assign(p, { closed: false, failed: false, audioIndex: 0, aq: [], lastVTs: 1, sessions: [succ], at: null,
+    lease: { audio: [{ track: 'a0' }, { track: 'a1' }] }, aInits: [{ mime: 'm', init: new Uint8Array(1) }, { mime: 'm', init: new Uint8Array(1) }] });
+  p.setAudio(1);
+  check('the successor keeps its held video and drops its held old audio', JSON.stringify(succ.held.map((h) => h.kind + h.ts)) === '["video1","video3"]' && succ.heldBytes === 9 && JSON.stringify(switched) === '[1]', JSON.stringify(succ));
+}
+
+// ---- review: rapid switches while a codec change drains; held media is bounded like any pending queue
+{
+  const sb = ctx(); load('moq.js', sb);
+  const T = sb.ConspectMoq.Track;
+  const mk = () => {
+    const ops = []; let hard = null;
+    const p = { ms: { readyState: 'open' }, hard: (c) => { hard = c; }, soft() {}, currentTime: () => 0 };
+    const t = new T('audio', 'A', new Uint8Array(1), p);
+    t.sb = { updating: false, buffered: { length: 0 }, appendBuffer: (b) => ops.push(['append', b.length]), changeType: (m) => ops.push(['ct', m]), addEventListener() {}, remove() {} };
+    return { t, ops, hard: () => hard };
+  };
+  // A -> B (codec change behind queued A audio) -> C (same mime as B): C's init must not append before changeType(B).
+  {
+    const { t, ops } = mk();
+    t.inflight = new Uint8Array(1); t.queue = [new Uint8Array(6)]; t.bytes = 6;
+    t.reinit(new Uint8Array(12), 'B');
+    t.push(new Uint8Array(21), 1);                    // B media, superseded by the next switch
+    t.reinit(new Uint8Array(13), 'B');                // C: same codec string as B
+    t.push(new Uint8Array(31), 2);                    // C media
+    for (let i = 0; i < 3; i++) { t.inflight = null; t.pump(); }
+    check('A->B->C: old audio, then one changeType, then C init + C media only', JSON.stringify(ops) === JSON.stringify([['append', 6], ['ct', 'B'], ['append', 13 + 31]]), JSON.stringify(ops));
+  }
+  // A -> B -> A (back to the old codec while it drains): the transition retargets to A's init (changeType to A is harmless).
+  {
+    const { t, ops } = mk();
+    t.inflight = new Uint8Array(1); t.queue = [new Uint8Array(6)]; t.bytes = 6;
+    t.reinit(new Uint8Array(12), 'B');
+    t.reinit(new Uint8Array(14), 'A');
+    t.push(new Uint8Array(41), 3);
+    for (let i = 0; i < 3; i++) { t.inflight = null; t.pump(); }
+    check('A->B->A: old audio, then the latest init and media, never B', JSON.stringify(ops) === JSON.stringify([['append', 6], ['ct', 'A'], ['append', 14 + 41]]), JSON.stringify(ops));
+  }
+  // Held media is bounded by bytes, not only by count.
+  {
+    const { t, hard } = mk();
+    t.inflight = new Uint8Array(1); t.queue = [new Uint8Array(6)]; t.bytes = 6;
+    t.reinit(new Uint8Array(12), 'B');
+    t.push(new Uint8Array(3 * 1024 * 1024), 1);
+    const early = hard();
+    t.push(new Uint8Array(2 * 1024 * 1024), 2);
+    check('held media over the pending byte bound resets, not grows', early === null && /did not drain/.test(String(hard())), String(hard()));
+  }
+}
+
+// ---- review: the old track's reorder window is laid at the OLD rate; held media is bounded by span too
+{
+  const sb = ctx(); sb.MoqVendor = { encodeDataSegment: (o) => ({ length: 1, dur: o.duration }) }; load('moq.js', sb);
+  const p = Object.create(sb.ConspectMoq.Player.prototype);
+  const durs = [];
+  Object.assign(p, { closed: false, failed: false, audioIndex: 0, sessions: [], lastVTs: 2000000, B: 0, seq: 0, aTs: null, aNext: null,
+    aq: [{ ts: 1000000, data: new Uint8Array(2) }, { ts: 1023220, data: new Uint8Array(2) }],
+    lease: { audio: [{ track: 'a44', codec: 'mp4a.40.2', sample_rate: 44100 }, { track: 'a48', codec: 'mp4a.40.2', sample_rate: 48000 }] },
+    aInits: [{ mime: 'm', init: new Uint8Array(1) }, { mime: 'm', init: new Uint8Array(1) }] });
+  p.at = { push: (seg) => durs.push(seg.dur), sb: null, dropPending() {}, init: null, mime: 'm' };
+  p.setAudio(1);
+  check('the old reorder window is laid at the old track\'s rate (44.1 kHz: 23219 us frames)', JSON.stringify(durs) === '[23219,23220]' && p.audioIndex === 1, JSON.stringify(durs));
+  const T = sb.ConspectMoq.Track; let hard = null;
+  const t = new T('audio', 'A', new Uint8Array(1), { ms: { readyState: 'open' }, hard: (c) => { hard = c; }, soft() {}, currentTime: () => 0 });
+  t.sb = { updating: false, buffered: { length: 0 }, appendBuffer() {}, changeType() {}, addEventListener() {}, remove() {} };
+  t.inflight = new Uint8Array(1); t.queue = [new Uint8Array(6)]; t.bytes = 6;
+  t.reinit(new Uint8Array(12), 'B');
+  t.push(new Uint8Array(10), 0); t.push(new Uint8Array(10), 900000);
+  const early = hard;
+  t.push(new Uint8Array(10), 1200000);
+  check('held media spanning more than 1 s resets, not grows', early === null && /did not drain/.test(String(hard)), String(hard));
+}
+
 console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
 process.exit(failed);

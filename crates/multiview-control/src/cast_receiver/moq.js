@@ -133,6 +133,17 @@
   };
   Track.prototype.clearTimer = function () { if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; } };
   Track.prototype.push = function (frag, ts) {
+    if (this.typeAfter) {
+      // A codec change waits for the old codec's audio to drain: the new track's media waits behind it, under the
+      // same bounds as any pending queue.
+      var ta = this.typeAfter;
+      ta.held.push(frag); ta.heldBytes += frag.length;
+      if (ta.heldFirst === null) { ta.heldFirst = ts; }
+      if (ta.held.length > MAX_PENDING_FRAGMENTS || ta.heldBytes > MAX_PENDING_BYTES || ts - ta.heldFirst > MAX_PENDING_SPAN_US) {
+        this.player.hard('audio switch: codec change did not drain');
+      }
+      return;
+    }
     this.queue.push(frag); this.bytes += frag.length;
     if (this.firstTs === null) { this.firstTs = ts; }
     this.lastTs = ts;
@@ -148,16 +159,59 @@
     }
     this.pump();
   };
-  Track.prototype.dropPending = function () { this.queue = []; this.bytes = 0; this.firstTs = null; this.lastTs = null; };
+  /**
+   * Switch this track to another stream of the same kind in place (an audio track change): the same SourceBuffer,
+   * a new initialization segment queued ahead of the new stream's media, `changeType` first when the codec string
+   * differs. A SourceBuffer is never removed or added while playing: Cast firmware refuses addSourceBuffer on a
+   * MediaSource that already started, which turned every audio change into a full reload. False when the codec
+   * differs and the browser has no `changeType` (the caller resets instead).
+   */
+  Track.prototype.reinit = function (init, mime) {
+    var sb = this.sb;
+    if (this.typeAfter) {
+      // A transition is already waiting for the old codec to drain: retarget it (whatever the codecs), and forget the
+      // media held for the superseded selection. Only the old codec's drain stays queued.
+      this.typeAfter.mime = mime; this.typeAfter.init = init; this.typeAfter.held = []; this.typeAfter.heldBytes = 0; this.typeAfter.heldFirst = null;
+      this.mime = mime; this.init = init;
+      return true;
+    }
+    if (mime !== this.mime && !(sb && typeof sb.changeType === 'function')) { return false; }
+    // What is queued is the old track's audio, laid down before the switch: it is appended first, then the new
+    // init (a queued codec change applies at that boundary), then the new track's media.
+    if (mime !== this.mime) {
+      if (this.queue.length || this.inflight || this.retry) { this.typeAfter = { mime: mime, init: init, held: [], heldBytes: 0, heldFirst: null }; this.mime = mime; this.init = init; return true; }
+      this.pendingType = mime; this.mime = mime;
+    }
+    this.init = init;
+    this.queue.push(init); this.bytes += init.length;
+    this.pump();
+    return true;
+  };
+  Track.prototype.dropPending = function () {
+    this.queue = []; this.bytes = 0; this.firstTs = null; this.lastTs = null;
+    if (this.typeAfter) { this.typeAfter.held = []; this.typeAfter.heldBytes = 0; this.typeAfter.heldFirst = null; }
+  };
   Track.prototype.pump = function () {
     var sb = this.sb;
     if (!sb || sb.updating || this.inflight || this.player.ms.readyState !== 'open') { return; }
     var buf;
     var ts = this.lastTs;
+    if (this.pendingType) {
+      try { sb.changeType(this.pendingType); } catch (e0) { this.player.hard('changeType failed'); return; }
+      this.pendingType = null;
+    }
     if (this.retry) { buf = this.retry; this.retry = null; } else {
+      if (!this.queue.length && this.typeAfter) {
+        // The old codec's audio is appended (nothing queued, in flight or retried): switch type, then the new init,
+        // then the new track's media that waited.
+        var after = this.typeAfter; this.typeAfter = null;
+        try { sb.changeType(after.mime); } catch (e1) { this.player.hard('changeType failed'); return; }
+        this.queue.push(after.init); this.bytes += after.init.length;
+        for (var h = 0; h < after.held.length; h++) { this.queue.push(after.held[h]); this.bytes += after.held[h].length; }
+      }
       if (!this.queue.length) { return; }
       buf = concat(this.queue, this.bytes);
-      this.dropPending();
+      this.queue = []; this.bytes = 0; this.firstTs = null; this.lastTs = null;
     }
     this.inflight = buf;
     var self = this;
@@ -277,21 +331,24 @@
       // arrival order (recvGroup) loses none; ordered() would skip every group that arrives late. The player puts
       // the frames back in timestamp order (a small reorder window) before appending.
       this.audioSub = sub;
+      // After an audio track change this subscription is closed, but reads already resolved still call back: only
+      // the current subscription may deliver (an old track's frame after the new init would play the wrong audio).
+      var current = function () { return !self.closed && self.audioSub === sub; };
       (function nextGroup() {
-        if (self.closed) { return; }
+        if (!current()) { return; }
         sub.recvGroup().then(function (g) {
-          if (self.closed) { return; }
+          if (!current()) { return; }
           if (!g) { return; }
           (function nextFrame() {
-            if (self.closed) { return; }
+            if (!current()) { return; }
             g.readFrame().then(function (f) {
-              if (self.closed) { return; }
+              if (!current()) { return; }
               if (!f) { nextGroup(); return; }
               try { deliver(f, false); } catch (e) { self.player.hard('frame decode: ' + (e && e.message)); }
               nextFrame();
             }, function () { nextGroup(); });
           }());
-        }, function (e) { if (!self.closed) { self.player.sessionClosed(self, e); } });
+        }, function (e) { if (current()) { self.player.sessionClosed(self, e); } });
       }());
       return;
     }
@@ -620,19 +677,37 @@
 
   Player.prototype.setAudio = function (idx) {
     if (!this.lease.audio || idx < 0 || idx >= this.lease.audio.length || idx === this.audioIndex) { return false; }
-    this.audioIndex = idx;
-    // Same MediaSource: replace the audio SourceBuffer content ahead of the playhead with the new track.
     var ai = this.aInits[idx];
-    var old = this.at;
-    if (old && old.sb) {
-      old.clearTimer();
-      try { this.ms.removeSourceBuffer(old.sb); } catch (e) { /* hard reset below */ this.hard('audio switch'); return true; }
+    var at = this.at;
+    // The old track's frames still in the reorder window are laid down first, at the OLD track's sample rate: its
+    // audio stays contiguous up to the switch. aTs and aNext are kept, so the new track continues the same gapless
+    // timeline right after them (its frames at or before aTs are already covered and dropped; a later start is laid
+    // back to back, see layAudio).
+    while (at && this.aq.length) { this.layAudio(this.aq.shift()); }
+    this.audioIndex = idx;
+    if (at && at.sb) {
+      // Same MediaSource, same SourceBuffer: the new track's init segment after the queued old audio, then its
+      // media. A SourceBuffer is never removed or added while playing: a cut, never a reload.
+      if (!at.reinit(ai.init, ai.mime)) { this.hard('audio switch: codec change without changeType'); return true; }
+    } else if (at) {
+      // Not attached yet (before sourceopen): nothing was appended; the attach uses the new init.
+      at.dropPending(); at.init = ai.init; at.mime = ai.mime;
+      this.aTs = null; this.aNext = null;
     }
-    this.at = new Track('audio', ai.mime, ai.init, this);
-    try { this.at.attach(this.ms); } catch (e2) { this.hard('audio switch attach'); return true; }
-    this.aTs = null; this.aNext = null; this.aq = []; this.audioFloor = this.lastVTs !== null ? this.lastVTs - 21334 : null;
+    this.aq = [];
     var sessions = this.sessions;
-    for (var i = 0; i < sessions.length; i++) { if (!sessions[i].closed) { sessions[i].lease.audio = this.lease.audio; sessions[i].setAudio(idx); } }
+    for (var i = 0; i < sessions.length; i++) {
+      var sx = sessions[i];
+      if (sx.closed) { continue; }
+      // A successor's held frames of the old audio track would be accepted at the handover, after the new init:
+      // keep its video, drop its audio (the new subscription refills it).
+      if (sx.held && sx.held.length) {
+        var keep = []; var bytes = 0;
+        for (var k = 0; k < sx.held.length; k++) { if (sx.held[k].kind !== 'audio') { keep.push(sx.held[k]); bytes += sx.held[k].data.length; } }
+        sx.held = keep; sx.heldBytes = bytes;
+      }
+      sx.lease.audio = this.lease.audio; sx.setAudio(idx);
+    }
     return true;
   };
 
@@ -701,6 +776,8 @@
   root.ConspectMoq = {
     open: function (lease, opts) { var p = new Player(lease, opts); p.start(); return p; },
     Player: Player,
+    Track: Track,
+    Session: Session,
     sampleEntry: sampleEntry
   };
 }(this));
