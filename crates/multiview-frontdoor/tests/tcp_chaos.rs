@@ -20,23 +20,40 @@
 //! second in total (default 2000: far above the 512 cap's turnover, so every
 //! attack kind runs and the held population stays far above the cap).
 //!
-//! Asserted (counts and design bounds, not a repeat-count comparison between
-//! legs, issue #722): the door-on leg runs a heavier attacker in-process than
-//! door-off (24 attack tasks competing for the runner's CPU alongside the
-//! baseline's own accept loop), so on a loaded CI runner the two legs are not
-//! directly comparable by raw repeat count — a runner-level stall during the
-//! heavier leg produces extra repeats by design (ADR-T018: the clock absorbs
-//! a stall it cannot prevent with last-good repeats), not because the door
-//! slipped the output clock. `tests/common/witness.rs` (already the fix for
-//! the same class of flake in `chaos_flood.rs`/#289/#321) attributes each
-//! repeat to a witnessed whole-process stall instead of comparing legs:
+//! Asserted (counts and design bounds, never a RAW repeat-count comparison
+//! between legs under runner load — that was the original flake, issue #722):
+//! the door-on leg runs a heavier attacker in-process than door-off (24 attack
+//! tasks competing for the runner's CPU alongside the baseline's own accept
+//! loop), so on a loaded CI runner the two legs are not directly comparable by
+//! raw repeat count — a runner-level stall during the heavier leg produces
+//! extra repeats by design (ADR-T018: the clock absorbs a stall it cannot
+//! prevent with last-good repeats), not because the door slipped the output
+//! clock. `tests/common/witness.rs` (already the fix for the same class of
+//! flake in `chaos_flood.rs`/#289/#321) attributes each repeat to a witnessed
+//! whole-process stall instead of comparing raw counts:
 //! * cadence: each run emits `elapsed / period` ticks within 2, consecutive
 //!   indices, exact PTS from the tick (every platform);
+//! * every leg's `frames_repeated` counter equals the number of captured
+//!   `TickRecord`s marked `repeat` (the first-tick compose-deadline
+//!   placeholder included): the counter and the record stream the rest of
+//!   this test judges are the same set, on every platform (review finding
+//!   F722-2);
 //! * Linux (where the stall witness is reliable): every repeat in every leg
 //!   (idle, door-on, door-off) is explained by a witnessed stall inside its
-//!   `[deadline, emit]` window; unexplained repeats fail. Other platforms:
-//!   not judged (shared-runner whole-process pauses the witness itself can't
-//!   attribute there), printed only;
+//!   `[deadline, emit]` window; unexplained repeats fail (as before). Beyond
+//!   that per-tick pass/fail, the door-on leg's ATTRIBUTABLE lateness (raw
+//!   lateness minus whatever a witnessed stall covers, never negative, so
+//!   host noise is removed before legs are compared — review finding F722-2:
+//!   a per-tick pass alone can excuse a door-induced delay that stays just
+//!   under one period) and attributable repeat count are each bounded against
+//!   the worse of idle/door-off by a small fixed margin;
+//! * other platforms (the stall witness is unreliable there, e.g. macOS
+//!   timer-coalesced sleeps give false gaps): judged instead by a
+//!   deterministic, ABSOLUTE per-leg oracle (never a cross-leg comparison, so
+//!   the original flake cannot recur) — repeats, p99 and worst-tick lateness
+//!   each stay under a fixed bound generous enough for ordinary CI-runner
+//!   noise but tight enough to catch a real clock slip (review finding
+//!   F722-1);
 //! * the door's `open_connections` gauge never exceeds `max_connections`;
 //! * RSS growth during the door-on attack stays under [`RSS_BOUND_KB`];
 //! * Linux: the process fd count returns to its baseline (+ slack) after the
@@ -73,13 +90,43 @@ use common::{binding_request, frame, site_config, FixedSite};
 use multiview_frontdoor::{FrontDoor, FrontDoorConfig, SiteService, TcpDoorConfig, TlsRouting};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpSocket;
-use witness::{assert_cadence, report, run_clock, WITNESS_RELIABLE};
+use witness::{
+    assert_cadence, attributable_percentile_ns, attributable_repeats, lateness_percentile_ns,
+    max_attributable_lateness_ns, max_lateness_ns, report, run_clock, ClockRun, WITNESS_RELIABLE,
+};
 
 const RSS_BOUND_KB: u64 = 64 * 1024;
 const MAX_CONNECTIONS: usize = 512;
 const FD_SLACK: usize = 32;
 /// Attack tasks: six kinds x four lanes.
 const ATTACK_TASKS: u64 = 24;
+
+/// Linux (`WITNESS_RELIABLE`) on-vs-control margin (issue #722 F722-2): once
+/// host noise is removed by subtracting the witnessed stall from each tick's
+/// lateness (never substituted whole, see `attributable_lateness_ns`), the
+/// door-on leg's ATTRIBUTABLE p99/max/repeat count must not exceed the worse
+/// of idle/door-off by more than this. Generous enough for ordinary
+/// scheduler jitter between runs, tight enough that a real extra delay the
+/// door itself causes still fails: half the tick period for latency, two
+/// ticks for repeats.
+const ATTRIBUTABLE_P99_MARGIN_NS: i64 = witness::PERIOD_NS / 2;
+const ATTRIBUTABLE_MAX_MARGIN_NS: i64 = witness::PERIOD_NS / 2;
+const ATTRIBUTABLE_REPEATS_MARGIN: i64 = 2;
+
+/// Non-Linux (macOS; `!WITNESS_RELIABLE`) absolute per-leg oracle (issue #722
+/// F722-1): the stall witness there cannot attribute anything (coalesced
+/// timers produce false gaps with no stall, `witness::WITNESS_RELIABLE`'s
+/// doc), so cross-leg comparison and per-tick witness explanation are both
+/// unavailable. Each leg is instead judged on its own, absolutely, against a
+/// fixed deterministic bound (never depends on another leg's runner-load
+/// noise, so the original raw-count flake cannot recur): the design bound
+/// (ADR-T018) is that repeats are ALLOWED under overload, so this is
+/// generous — sized for a loaded 3-core CI runner (ADR-0109 #340's measured
+/// ~12-20% repeat rate on macOS under control-runtime saturation plus a
+/// flood), not for the production target (Linux, `mda001`).
+const MACOS_MAX_REPEATS_PER_TICK_PCT: f64 = 35.0;
+const MACOS_P99_BOUND_NS: i64 = 40_000_000;
+const MACOS_MAX_LATENESS_BOUND_NS: i64 = 200_000_000;
 
 fn secs() -> u64 {
     std::env::var("FRONTDOOR_TCP_CHAOS_SECS")
@@ -272,6 +319,93 @@ fn start_baseline(port: u16) -> Baseline {
     Baseline { rt, accepted }
 }
 
+/// Linux (`WITNESS_RELIABLE`) on-vs-control bound, issue #722 F722-2: `on`'s
+/// ATTRIBUTABLE p99, max lateness and repeat count (host noise already
+/// subtracted per tick, never excused whole) must not exceed the worse of
+/// `off` and `idle` by more than a small fixed margin. This is the
+/// replacement for the retired raw `on.repeats <= off.repeats + 1`: the
+/// comparison is still door-on vs. its control, but on a quantity a runner
+/// stall cannot inflate for one leg only.
+fn assert_attributable_bounds(name: &str, on: &ClockRun, off: &ClockRun, idle: &ClockRun) {
+    let on_p99 = attributable_percentile_ns(on, 99.0);
+    let off_p99 = attributable_percentile_ns(off, 99.0).max(attributable_percentile_ns(idle, 99.0));
+    let on_max = max_attributable_lateness_ns(on);
+    let off_max = max_attributable_lateness_ns(off).max(max_attributable_lateness_ns(idle));
+    let on_repeats = attributable_repeats(on) as i64;
+    let off_repeats = attributable_repeats(off).max(attributable_repeats(idle)) as i64;
+    eprintln!(
+        "{name}: attributable p99 {:.3} ms (control {:.3} ms), max {:.3} ms (control {:.3} ms), \
+         repeats {on_repeats} (control {off_repeats})",
+        on_p99 as f64 / 1e6,
+        off_p99 as f64 / 1e6,
+        on_max as f64 / 1e6,
+        off_max as f64 / 1e6,
+    );
+    assert!(
+        on_p99 <= off_p99 + ATTRIBUTABLE_P99_MARGIN_NS,
+        "{name}: attributable p99 lateness ({:.3} ms) exceeds its control ({:.3} ms) by more \
+         than {:.3} ms",
+        on_p99 as f64 / 1e6,
+        off_p99 as f64 / 1e6,
+        ATTRIBUTABLE_P99_MARGIN_NS as f64 / 1e6
+    );
+    assert!(
+        on_max <= off_max + ATTRIBUTABLE_MAX_MARGIN_NS,
+        "{name}: attributable max lateness ({:.3} ms) exceeds its control ({:.3} ms) by more \
+         than {:.3} ms",
+        on_max as f64 / 1e6,
+        off_max as f64 / 1e6,
+        ATTRIBUTABLE_MAX_MARGIN_NS as f64 / 1e6
+    );
+    assert!(
+        on_repeats <= off_repeats + ATTRIBUTABLE_REPEATS_MARGIN,
+        "{name}: attributable repeats ({on_repeats}) exceed its control ({off_repeats}) by \
+         more than {ATTRIBUTABLE_REPEATS_MARGIN}"
+    );
+}
+
+/// Non-Linux (`!WITNESS_RELIABLE`, macOS) absolute per-leg oracle, issue #722
+/// F722-1: the stall witness cannot attribute anything there, so judge this
+/// leg deterministically on its own instead of leaving repeats, p99 and
+/// worst-tick lateness completely unjudged (the gap the original #722 diff
+/// left open). Fixed bounds only — never a comparison with another leg,
+/// which is exactly the runner-load-dependent pattern that produced the
+/// original flake.
+fn assert_macos_oracle(name: &str, r: &ClockRun) {
+    let repeats = r.ticks.iter().filter(|t| t.repeat).count();
+    let pct = if r.ticks.is_empty() {
+        0.0
+    } else {
+        100.0 * repeats as f64 / r.ticks.len() as f64
+    };
+    let p99 = lateness_percentile_ns(r, 99.0);
+    let max = max_lateness_ns(r);
+    eprintln!(
+        "{name}: macOS oracle repeats {repeats}/{} ({pct:.1}%) p99 {:.3} ms max {:.3} ms",
+        r.ticks.len(),
+        p99 as f64 / 1e6,
+        max as f64 / 1e6,
+    );
+    assert!(
+        pct <= MACOS_MAX_REPEATS_PER_TICK_PCT,
+        "{name}: {repeats}/{} ticks repeated ({pct:.1}%), above the macOS bound \
+         ({MACOS_MAX_REPEATS_PER_TICK_PCT}%)",
+        r.ticks.len()
+    );
+    assert!(
+        p99 <= MACOS_P99_BOUND_NS,
+        "{name}: p99 lateness {:.3} ms exceeds the macOS bound {:.3} ms",
+        p99 as f64 / 1e6,
+        MACOS_P99_BOUND_NS as f64 / 1e6
+    );
+    assert!(
+        max <= MACOS_MAX_LATENESS_BOUND_NS,
+        "{name}: worst tick lateness {:.3} ms exceeds the macOS bound {:.3} ms",
+        max as f64 / 1e6,
+        MACOS_MAX_LATENESS_BOUND_NS as f64 / 1e6
+    );
+}
+
 #[test]
 fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
     let duration = Duration::from_secs(secs());
@@ -399,22 +533,40 @@ fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
     );
     baseline.rt.shutdown_timeout(Duration::from_secs(2));
 
-    // Every leg, every platform: consecutive indices and exact PTS. Linux
+    // Every leg, every platform: consecutive indices and exact PTS, and the
+    // `frames_repeated` counter matches the captured repeat records exactly
+    // (issue #722 F722-2, `assert_shape` inside `assert_cadence`). Linux
     // (where the stall witness is reliable, `WITNESS_RELIABLE`) also
     // requires every repeat to be explained by a witnessed whole-process
-    // stall, absolutely, per leg (issue #722: no comparison between legs —
-    // the door-on leg's heavier in-process attacker is not directly
-    // comparable to door-off's lighter one on a loaded runner). Other
-    // platforms: not judged, printed only.
+    // stall, absolutely, per leg (unchanged from before #722).
     if !WITNESS_RELIABLE {
         eprintln!(
-            "tcp chaos: repeats NOT judged on this platform (stall witness unreliable); \
-             asserting one frame per tick, consecutive indices and exact PTS only"
+            "tcp chaos: repeats NOT judged per-tick on this platform (stall witness \
+             unreliable); asserting one frame per tick, consecutive indices, exact PTS \
+             and an absolute per-leg oracle instead (see assert_macos_oracle)"
         );
     }
     assert_cadence("idle", &idle);
     assert_cadence("attack_door_on", &on);
     assert_cadence("attack_door_off", &off);
+    if WITNESS_RELIABLE {
+        // F722-2: compare the door-on leg against its own control (door-off),
+        // not a raw repeat count, and only after host noise (a witnessed
+        // whole-process stall) is subtracted from each tick's lateness —
+        // never excusing a door-induced delay just because some gap
+        // overlaps its window (see `attributable_lateness_ns`). idle is the
+        // lightest possible leg and folds into the "worse of" baseline so a
+        // genuinely quiet door-off run cannot itself hide a door-on
+        // regression.
+        assert_attributable_bounds("attack_door_on", &on, &off, &idle);
+    } else {
+        // F722-1: macOS's witness cannot attribute anything, so each leg is
+        // judged on its own against a fixed, deterministic bound instead of
+        // comparing to another leg's runner-load noise (the original flake).
+        assert_macos_oracle("idle", &idle);
+        assert_macos_oracle("attack_door_on", &on);
+        assert_macos_oracle("attack_door_off", &off);
+    }
     assert!(
         max_open.load(Ordering::Relaxed) <= MAX_CONNECTIONS as u64,
         "open connections exceeded the cap"

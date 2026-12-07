@@ -305,6 +305,83 @@ pub fn stalled_within(gaps: &[(i64, i64)], from: i64, to: i64) -> i64 {
         .sum()
 }
 
+/// Lateness attributable to the code under test (issue #722 F722-2): raw
+/// lateness minus whatever witnessed stall overlaps `[deadline, emit]`,
+/// floored at zero. A witnessed host gap is SUBTRACTED, never substituted —
+/// so a door-induced delay that happens to sit next to a short, unrelated
+/// gap keeps the part the gap cannot explain, instead of being excused
+/// whole merely because some gap overlaps its window at all. Meaningful
+/// only where [`WITNESS_RELIABLE`] is true (Linux); macOS's witness records
+/// gaps with no stall at all and would falsely zero out real lateness.
+pub fn attributable_lateness_ns(t: &TickRecord, gaps: &[(i64, i64)]) -> i64 {
+    (t.lateness() - stalled_within(gaps, t.deadline, t.emit)).max(0)
+}
+
+/// Count of repeats in `run` whose attributable lateness (after subtracting
+/// any witnessed stall) is still positive: a repeat the witness only
+/// *partly* explains still counts here, even when the unexplained remainder
+/// stays under one period and so would not, by itself, fail
+/// [`assert_cadence`]'s per-tick check (issue #722 F722-2: a per-tick pass
+/// alone can let many small door-induced repeats through unnoticed; this is
+/// compared across arms by the caller instead).
+pub fn attributable_repeats(run: &ClockRun) -> usize {
+    run.ticks
+        .iter()
+        .filter(|t| t.repeat && attributable_lateness_ns(t, &run.gaps) > 0)
+        .count()
+}
+
+/// The highest attributable lateness (ns) across every tick in `run`, fresh
+/// or repeat (issue #722 F722-2: the on-vs-control bound).
+pub fn max_attributable_lateness_ns(run: &ClockRun) -> i64 {
+    run.ticks
+        .iter()
+        .map(|t| attributable_lateness_ns(t, &run.gaps))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The `pct`th percentile (0-100) of attributable lateness (ns) across
+/// `run`'s ticks (issue #722 F722-2: the on-vs-control bound).
+pub fn attributable_percentile_ns(run: &ClockRun, pct: f64) -> i64 {
+    let mut vals: Vec<i64> = run
+        .ticks
+        .iter()
+        .map(|t| attributable_lateness_ns(t, &run.gaps))
+        .collect();
+    if vals.is_empty() {
+        return 0;
+    }
+    vals.sort_unstable();
+    let idx = (((vals.len() - 1) as f64) * pct / 100.0) as usize;
+    vals[idx]
+}
+
+/// The `pct`th percentile (0-100) of RAW tick lateness (ns), fresh or
+/// repeat, across `run`. Used where the stall witness cannot attribute
+/// anything (`!WITNESS_RELIABLE`, issue #722 F722-1): an absolute per-leg
+/// bound, never a comparison that depends on another leg's runner-load
+/// noise.
+pub fn lateness_percentile_ns(run: &ClockRun, pct: f64) -> i64 {
+    let mut vals: Vec<i64> = run.ticks.iter().map(TickRecord::lateness).collect();
+    if vals.is_empty() {
+        return 0;
+    }
+    vals.sort_unstable();
+    let idx = (((vals.len() - 1) as f64) * pct / 100.0) as usize;
+    vals[idx]
+}
+
+/// The worst RAW tick lateness (ns) across `run`. See
+/// [`lateness_percentile_ns`] for when this applies.
+pub fn max_lateness_ns(run: &ClockRun) -> i64 {
+    run.ticks
+        .iter()
+        .map(TickRecord::lateness)
+        .max()
+        .unwrap_or(0)
+}
+
 pub fn report(name: &str, r: &ClockRun) {
     let mut late: Vec<i64> = r.ticks.iter().map(TickRecord::lateness).collect();
     late.sort_unstable();
@@ -388,6 +465,26 @@ pub fn assert_shape(name: &str, r: &ClockRun) {
             t.index
         );
     }
+    // The engine's `frames_repeated` counter must count the exact same set
+    // of ticks this harness marks `repeat` (issue #722 F722-2): every
+    // `frames_repeated.fetch_add` in `EngineRuntime::run_loop` happens on a
+    // tick this harness also records with `repeat: f.repeat` taken straight
+    // from the same `CompositedFrame`, INCLUDING the very first tick's
+    // compose-deadline placeholder (`CompositorDrive::placeholder_frame`,
+    // `repeat: true` unconditionally — it has nothing to repeat yet, but it
+    // is still counted in `frames_repeated`). A mismatch here means some
+    // increment of the counter is not reflected in the record stream (or
+    // vice versa), so every other assertion in this module — which judges
+    // only `t.repeat` records — would be judging an incomplete picture of
+    // what the counter promises callers (telemetry, the degradation loop).
+    let recorded_repeats = r.ticks.iter().filter(|t| t.repeat).count() as u64;
+    assert_eq!(
+        r.repeats, recorded_repeats,
+        "{name}: frames_repeated counter ({}) must equal the number of captured \
+         TickRecords marked repeat ({recorded_repeats}): every counter increment is a \
+         record's repeat flag, with no exceptions (the first-tick placeholder included)",
+        r.repeats
+    );
 }
 
 /// The assertion #321 retired: "no tick ever repeated". It attributes host
