@@ -882,6 +882,67 @@ fn blend_filled_rect(
     }
     let radius = clamp_radius(corner_radius, rect.width, rect.height);
     let (cols, rows) = canvas.local_clip(rect.x, rect.y, rect.width, rect.height);
+    // A sharp rectangle has one source colour for every pixel. Opaque, the
+    // source-over result over a finite pixel is that colour exactly
+    // (`dst * 0 + src` with a finite `dst`), so it is stored without calling
+    // the fused multiply-add (a libm call on a baseline x86-64 build). A
+    // non-finite pixel (NaN or infinity) keeps the full source-over, whose
+    // result it propagates: the output stays bit-identical to `over`.
+    if radius == 0 && color.a.to_bits() == 1.0_f32.to_bits() {
+        let src = PremulRgba {
+            r: color.r,
+            g: color.g,
+            b: color.b,
+            a: 1.0,
+        };
+        let stored = [src.r, src.g, src.b, src.a];
+        for row in rows {
+            for col in cols.clone() {
+                let Some((cx, cy)) = canvas_xy(rect.x, rect.y, col, row) else {
+                    continue;
+                };
+                if let Some(slot) = canvas
+                    .index(cx, cy)
+                    .and_then(|idx| canvas.pixels.get_mut(idx))
+                {
+                    if slot.iter().all(|v| v.is_finite()) {
+                        *slot = stored;
+                    } else {
+                        let out = over(
+                            src,
+                            PremulRgba {
+                                r: slot[0],
+                                g: slot[1],
+                                b: slot[2],
+                                a: slot[3],
+                            },
+                        );
+                        *slot = [out.r, out.g, out.b, out.a];
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // Translucent but sharp: coverage is 1.0 everywhere, so the premultiplied
+    // source is the same for every pixel and is computed once.
+    if radius == 0 {
+        let src = LinearRgba {
+            r: color.r,
+            g: color.g,
+            b: color.b,
+            a: color.a,
+        }
+        .premultiplied();
+        for row in rows {
+            for col in cols.clone() {
+                if let Some((cx, cy)) = canvas_xy(rect.x, rect.y, col, row) {
+                    canvas.blend_at(cx, cy, src);
+                }
+            }
+        }
+        return;
+    }
     for row in rows {
         for col in cols.clone() {
             let coverage = rect_coverage(rect.width, rect.height, col, row, radius);
@@ -2131,5 +2192,77 @@ mod dirty_rects_tests {
             b.x0 <= 21 && b.x1 >= 43 && b.y0 <= 21 && b.y1 >= 43,
             "ring rect must cover centre±(radius+1): {b:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod sharp_rect_tests {
+    use super::{
+        blend_filled_rect, canvas_xy, rect_coverage, LinearCanvasBuffer, LinearRgba, OverlayColor,
+        OverlayRect,
+    };
+
+    /// Sharp rectangles (opaque and translucent) produce exactly what the
+    /// general per-pixel source-over produces, bit for bit, over every kind of
+    /// canvas value: finite, signed zero, NaN and infinities.
+    #[test]
+    fn sharp_rect_fast_paths_equal_per_pixel_source_over_bit_for_bit() {
+        let specials = [
+            0.0_f32,
+            -0.0,
+            0.25,
+            1.0,
+            7.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let colors = [
+            OverlayColor::opaque(0.2, 0.4, 0.6),
+            OverlayColor::new(0.9, 0.1, 0.3, 0.55),
+            OverlayColor::new(0.5, 0.5, 0.5, 0.0001),
+        ];
+        let rect = OverlayRect::new(1, 1, 6, 5);
+        for color in colors {
+            let mut fast = LinearCanvasBuffer::transparent(8, 8);
+            let mut slow = LinearCanvasBuffer::transparent(8, 8);
+            for (i, (a, b)) in fast
+                .pixels
+                .iter_mut()
+                .zip(slow.pixels.iter_mut())
+                .enumerate()
+            {
+                let pick = |k: usize| specials[(i * 7 + k * 3) % specials.len()];
+                let v = [pick(0), pick(1), pick(2), pick(3)];
+                *a = v;
+                *b = v;
+            }
+            blend_filled_rect(&mut fast, rect, 0, color);
+            // The reference: the general per-pixel path (coverage, premultiply, over).
+            let (cols, rows) = slow.local_clip(rect.x, rect.y, rect.width, rect.height);
+            for row in rows {
+                for col in cols.clone() {
+                    let coverage = rect_coverage(rect.width, rect.height, col, row, 0);
+                    let Some((cx, cy)) = canvas_xy(rect.x, rect.y, col, row) else {
+                        continue;
+                    };
+                    let src = LinearRgba {
+                        r: color.r,
+                        g: color.g,
+                        b: color.b,
+                        a: color.a * coverage,
+                    }
+                    .premultiplied();
+                    slow.blend_at(cx, cy, src);
+                }
+            }
+            let bits = |b: &LinearCanvasBuffer| {
+                b.pixels
+                    .iter()
+                    .flat_map(|p| p.iter().map(|v| v.to_bits()))
+                    .collect::<Vec<u32>>()
+            };
+            assert_eq!(bits(&fast), bits(&slow), "colour {color:?}");
+        }
     }
 }
