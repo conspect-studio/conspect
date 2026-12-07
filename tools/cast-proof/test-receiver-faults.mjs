@@ -173,6 +173,12 @@ async function caseC() {
     checks.push(check('final state PLAYING, overlay hidden', after && after.extra.state === 'PLAYING' && after.extra.overlay === 'playing' && !after.extra.overlayVisible, after ? `${after.extra.state} / ${after.extra.overlay}` : 'none', 'PLAYING'));
     checks.push(check('final latency under 20 s', typeof m.latency_after_s === 'number' && m.latency_after_s < 20, `${m.latency_after_s} s (before ${m.latency_before_s} s, live seeks ${m.live_seeks})`, '< 20 s'));
     checks.push(check('the stall is counted in the report', m.reported_stalls >= 1, m.reported_stalls, '>= 1'));
+    // Why it froze, not only how many times: the report carries the stall with its time, duration and the buffer
+    // it started from (a 12 s hold of segments: about 12 s, from a nearly empty buffer).
+    const log = rep && rep.stats ? rep.stats.stall_log : null;
+    const last = Array.isArray(log) && log.length ? log[log.length - 1] : null;
+    m.stall_log = log;
+    checks.push(check('the stall log records when, how long and from what buffer', !!last && typeof last.at === 'number' && typeof last.ms === 'number' && last.ms >= 3000 && last.ms <= 30000 && typeof last.buf === 'number' && last.rung === 'hls', JSON.stringify(log), '{at, ms 3..30 s, buf, rung hls}'));
     return { name: 'c-segments-stalled-12s', checks, metrics: m, detail: await trace(ctx, faultAt) };
   } finally { server.setFault({ mode: 'none' }); await ctx.close(); }
 }
