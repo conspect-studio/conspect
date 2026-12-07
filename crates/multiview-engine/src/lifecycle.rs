@@ -592,16 +592,21 @@ mod tests {
             .get("web")
             .expect("the attempted scope stays registered");
         assert_eq!(scope.generation, 1);
-        // Condition-based, not a fixed sleep: the scope stays held (generation
-        // 1) for as long as the owner has not confirmed teardown, and across
-        // that whole window no second start may run. Observe the start count
-        // while the scope is held; any start that piled on would show here.
-        assert!(h.scopes.is_current("web", 1));
-        assert_eq!(
-            h.owner.starts.load(Ordering::SeqCst),
-            1,
-            "no start piles onto unconfirmed resources"
-        );
+        // The observation window for the negative claim ("no second start
+        // piles onto unconfirmed resources") is kept: observe the start count
+        // across a real hold, not a single snapshot. Poll for the full window
+        // while the scope is held; any start that piled on during a retry or
+        // health cycle would raise the count above 1 and fail here.
+        let held_until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < held_until {
+            assert!(h.scopes.is_current("web", 1), "the scope must stay held");
+            assert_eq!(
+                h.owner.starts.load(Ordering::SeqCst),
+                1,
+                "no start piles onto unconfirmed resources"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert_eq!(h.manager.status("web").phase, DemandPhase::Failed);
         assert_eq!(
             h.scopes.get("web").map(|s| s.generation),
