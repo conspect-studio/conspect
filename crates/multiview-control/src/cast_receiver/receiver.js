@@ -171,6 +171,13 @@
   var lastPostAt = 0;
   var lastProbeAt = 0;
   var stalls = 0;                // BUFFERING entered after the first PLAYING of a load
+  // The last few stalls of this load, for the report (why a freeze happened, not only how many): each is
+  // {at: seconds since the load, ms: how long it lasted (null while it lasts), buf: buffer ahead when it began,
+  // rung, ct: playhead}. Bounded; the oldest is dropped.
+  var stallLog = [];
+  var STALL_LOG_MAX = 4;
+  var stallOpen = null;
+  var loadAt = 0;
   var hadPlaying = false;
   var tracksReady = false;       // PLAYER_LOAD_COMPLETE seen for the load in the player: the track managers answer
   // Bumped on every accepted LOAD that is not our own retry, and on stop/finish. An in-flight probe (token check,
@@ -295,6 +302,7 @@
       decoded: num(quality ? quality.totalVideoFrames : st.decodedFrames),
       dropped: num(quality ? quality.droppedVideoFrames : st.droppedFrames),
       stalls: stalls,
+      stall_log: stallLog.length ? stallLog.slice() : null,
       current_time: video ? num(video.currentTime, 1) : null
     };
   }
@@ -647,6 +655,7 @@
     step(report.nerd, function () { report.nerd = shrinkNerd(report.nerd); });
     step(report.keys, function () { report.keys = report.keys.slice(-3); });
     step(report.tracks, function () { report.tracks = null; });
+    step(report.stats && report.stats.stall_log, function () { report.stats.stall_log = report.stats.stall_log.slice(-2); });
     step(report.keys, function () { report.keys = null; });
     step(report.nerd, function () { report.nerd = null; });
     step(report.device, function () { report.device = String(report.device).slice(0, 60); });
@@ -979,6 +988,11 @@
     if (hadPlaying && state === 'playing' && now() >= selfSeekUntil) {
       stalls += 1;
       raise = true;
+      var sv = mediaElement();
+      stallOpen = { at: num((now() - loadAt) / 1000, 1), ms: null, buf: sv ? num(bufferAhead(sv), 2) : null,
+        rung: rungs('rung') || 'hls', ct: sv ? num(sv.currentTime, 1) : null };
+      stallLog.push(stallOpen);
+      if (stallLog.length > STALL_LOG_MAX) { stallLog.shift(); }
     }
     playingResetTimer = clear(playingResetTimer);
     setState('buffering', 'player buffering');
@@ -1011,6 +1025,7 @@
     idleTimer = clear(idleTimer);
     pausedTimer = clear(pausedTimer);
     var was = state;
+    if (stallOpen) { stallOpen.ms = Math.round(Math.max(0, (now() - loadAt) / 1000 - stallOpen.at) * 1000); stallOpen = null; }
     hadPlaying = true;
     lastError = null;
     setState('playing', 'player playing');
@@ -1164,6 +1179,7 @@
       retryCount = 0;
       bufferingReloadDone = false;
       stalls = 0;
+      stallLog = []; stallOpen = null; loadAt = now();
       marginS = 0;
       marginStableSince = 0;
       liveSeekAt = 0;
