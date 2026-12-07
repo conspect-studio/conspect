@@ -485,3 +485,48 @@ fn program_source_excluded_from_bus_is_advised_not_rejected() {
         "the advisory names the excluded source: {warnings:?}"
     );
 }
+
+/// #590: a `gain_db` outside the applied bound `[-96, 24]` is legal config
+/// (the clamp at the point of use, `multiview-cli`'s `audio.rs`/`pipeline.rs`,
+/// is defence-in-depth, not a validated contract) — it must still validate —
+/// but the substitution must be VISIBLE: an advisory names the route and the
+/// value that will be clamped on air. An in-range route raises none.
+#[test]
+fn out_of_range_gain_is_advised_not_rejected() {
+    // BASE's two routes carry -3.0 and 0.0: both in range, no advisory.
+    let cfg = parse(BASE);
+    cfg.validate().expect("in-range gains must validate");
+    assert_eq!(
+        cfg.audio_gain_warnings(),
+        Vec::<String>::new(),
+        "in-range gain must raise no advisory"
+    );
+
+    // Push cam_a's route above the +24 dB ceiling the engine clamps to.
+    let over = BASE.replace("gain_db = -3.0", "gain_db = 40.0");
+    let cfg = parse(&over);
+    cfg.validate()
+        .expect("an out-of-range gain is accepted at load, not a load error");
+    let warnings = cfg.audio_gain_warnings();
+    assert_eq!(warnings.len(), 1, "exactly one advisory: {warnings:?}");
+    assert!(
+        warnings[0].contains("cam_a"),
+        "the advisory names the route's input: {warnings:?}"
+    );
+    assert!(
+        warnings[0].contains("40"),
+        "the advisory names the configured value: {warnings:?}"
+    );
+
+    // Push cam_b's route below the -96 dB floor.
+    let under = BASE.replace("gain_db = 0.0", "gain_db = -120.0");
+    let cfg = parse(&under);
+    cfg.validate()
+        .expect("an out-of-range gain is accepted at load, not a load error");
+    let warnings = cfg.audio_gain_warnings();
+    assert_eq!(warnings.len(), 1, "exactly one advisory: {warnings:?}");
+    assert!(
+        warnings[0].contains("cam_b"),
+        "the advisory names the route's input: {warnings:?}"
+    );
+}
