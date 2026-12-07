@@ -20,7 +20,15 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A PR ref is reused by every push to that branch, so superseding an
+  # in-progress run there is the desired fast-iteration behaviour. main's ref
+  # (refs/heads/main) is shared by EVERY push to main: with an unconditional
+  # cancel-in-progress, a rapid pair of merges cancelled the first push's run
+  # mid-flight, including the feature-gated tls clippy leg (20+ min long), so
+  # that leg's own last-known result on main was frequently a cancellation,
+  # never a baselined pass/fail (#607). Push-to-main runs now always run to
+  # completion; only pull_request runs keep cancel-in-progress.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
