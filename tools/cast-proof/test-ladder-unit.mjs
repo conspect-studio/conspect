@@ -487,5 +487,24 @@ function ctx(extra = {}) {
   check('held media spanning more than 1 s resets, not grows', early === null && /did not drain/.test(String(hard)), String(hard));
 }
 
+// ---- a codec change without changeType resets, and the sessions still move to the new audio track
+{
+  const sb = ctx(); load('moq.js', sb);
+  const p = Object.create(sb.ConspectMoq.Player.prototype);
+  const switched = []; let hard = null;
+  const active = { closed: false, lease: {}, held: [{ kind: 'audio', ts: 1, data: new Uint8Array(2) }, { kind: 'video', ts: 2, data: new Uint8Array(3) }], heldBytes: 5, setAudio(i) { switched.push(['active', i]); } };
+  const succ = { closed: false, lease: {}, held: [], heldBytes: 0, setAudio(i) { switched.push(['succ', i]); } };
+  const audioSb = { updating: false, buffered: { length: 0 }, appendBuffer() {}, addEventListener() {}, remove() {} };   // no changeType
+  Object.assign(p, { closed: false, failed: false, audioIndex: 0, aq: [], lastVTs: 1, sessions: [active, succ], ms: { readyState: 'open' },
+    lease: { audio: [{ track: 'aac', codec: 'mp4a.40.2' }, { track: 'opus', codec: 'opus' }] },
+    aInits: [{ mime: 'audio/mp4; codecs="mp4a.40.2"', init: new Uint8Array(1) }, { mime: 'audio/mp4; codecs="opus"', init: new Uint8Array(2) }] });
+  p.hard = (c) => { hard = c; };
+  p.at = new sb.ConspectMoq.Track('audio', 'audio/mp4; codecs="mp4a.40.2"', new Uint8Array(1), p); p.at.sb = audioSb;
+  p.setAudio(1);
+  check('no changeType: a reset with the new track selected', /changeType/.test(String(hard)) && p.audioIndex === 1, `${hard} ${p.audioIndex}`);
+  check('... and every session moves to the new audio track', JSON.stringify(switched) === '[["active",1],["succ",1]]', JSON.stringify(switched));
+  check('... with held old audio dropped and video kept', active.held.length === 1 && active.held[0].kind === 'video' && active.heldBytes === 3, JSON.stringify(active.held));
+}
+
 console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
 process.exit(failed);
