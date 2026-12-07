@@ -607,6 +607,16 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+        // The loop's last observation lands strictly before `held_until`, so a
+        // second start piled on after that last poll but before the deadline
+        // would go unseen. Close that gap with a final observation made at or
+        // after the deadline passed.
+        assert!(h.scopes.is_current("web", 1), "the scope must stay held");
+        assert_eq!(
+            h.owner.starts.load(Ordering::SeqCst),
+            1,
+            "no start piles onto unconfirmed resources"
+        );
         assert_eq!(h.manager.status("web").phase, DemandPhase::Failed);
         assert_eq!(
             h.scopes.get("web").map(|s| s.generation),
