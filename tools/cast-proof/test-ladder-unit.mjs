@@ -506,5 +506,28 @@ function ctx(extra = {}) {
   check('... with held old audio dropped and video kept', active.held.length === 1 && active.held[0].kind === 'video' && active.heldBytes === 3, JSON.stringify(active.held));
 }
 
+// ---- the same switch over the reset budget (real hard(), real close()): the rung fails and every session, with the
+// subscription it was just moved to, is closed; no new MediaSource is made and nothing is delivered afterwards.
+{
+  const sb = ctx(); load('moq.js', sb);
+  const p = Object.create(sb.ConspectMoq.Player.prototype);
+  const S = sb.ConspectMoq.Session.prototype;
+  let made = 0; const fails = []; const closedConns = [];
+  const mk = (name) => { const s = Object.create(S); Object.assign(s, { player: p, closed: false, lease: { audio: [] }, held: [], heldBytes: 0, abort: null, origin: null, conn: { close() { closedConns.push(name); } }, req: { active: { peek: () => null } } }); return s; };
+  const a = mk('active'); const b = mk('successor');
+  const t0 = Date.now();
+  Object.assign(p, { closed: false, failed: false, audioIndex: 0, aq: [], lastVTs: 1, sessions: [a, b], active: a, successor: b, ms: { readyState: 'open' }, hardTotal: 3, hard_n: [t0, t0, t0],
+    lease: { audio: [{ track: 'aac', codec: 'mp4a.40.2' }, { track: 'opus', codec: 'opus' }] },
+    aInits: [{ mime: 'audio/mp4; codecs="mp4a.40.2"', init: new Uint8Array(1) }, { mime: 'audio/mp4; codecs="opus"', init: new Uint8Array(2) }],
+    opts: { onFail: (stage, why) => { fails.push(stage + ': ' + why); p.close(); }, onHard() { made += 100; } } });
+  p.newMediaSource = () => { made += 1; };
+  p.vt = { clearTimer() {} };
+  p.at = new sb.ConspectMoq.Track('audio', 'audio/mp4; codecs="mp4a.40.2"', new Uint8Array(1), p);
+  p.at.sb = { updating: false, buffered: { length: 0 }, appendBuffer() {}, addEventListener() {}, remove() {} };
+  p.setAudio(1);
+  check('over the reset budget the switch fails the rung once, with no new MediaSource', fails.length === 1 && /hard resets/.test(fails[0]) && made === 0, JSON.stringify({ fails, made }));
+  check('... and every session is closed with it', a.closed && b.closed && closedConns.length === 2 && p.sessions.length === 0, JSON.stringify({ a: a.closed, b: b.closed, closedConns }));
+}
+
 console.log(`RESULT ${JSON.stringify({ test: 'ladder-unit', pass: failed === 0, passed, failed: failedNames, parts: [] })}`);
 process.exit(failed);
