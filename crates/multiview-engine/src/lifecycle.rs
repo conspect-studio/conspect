@@ -592,7 +592,26 @@ mod tests {
             .get("web")
             .expect("the attempted scope stays registered");
         assert_eq!(scope.generation, 1);
-        std::thread::sleep(Duration::from_millis(300));
+        // The observation window for the negative claim ("no second start
+        // piles onto unconfirmed resources") is kept: observe the start count
+        // across a real hold, not a single snapshot. Poll for the full window
+        // while the scope is held; any start that piled on during a retry or
+        // health cycle would raise the count above 1 and fail here.
+        let held_until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < held_until {
+            assert!(h.scopes.is_current("web", 1), "the scope must stay held");
+            assert_eq!(
+                h.owner.starts.load(Ordering::SeqCst),
+                1,
+                "no start piles onto unconfirmed resources"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The loop's last observation lands strictly before `held_until`, so a
+        // second start piled on after that last poll but before the deadline
+        // would go unseen. Close that gap with a final observation made at or
+        // after the deadline passed.
+        assert!(h.scopes.is_current("web", 1), "the scope must stay held");
         assert_eq!(
             h.owner.starts.load(Ordering::SeqCst),
             1,
