@@ -675,6 +675,19 @@
     if (this.opts.onClosed) { this.opts.onClosed(s, err); }
   };
 
+  Player.prototype.switchSessionAudio = function (sx, idx) {
+    // Successor frames wait for handover. Keep its video, but discard old-codec audio before
+    // changing subscriptions so checkSwitch cannot append it after the new init segment.
+    if (sx.held && sx.held.length) {
+      var keep = []; var bytes = 0;
+      for (var i = 0; i < sx.held.length; i++) {
+        if (sx.held[i].kind !== 'audio') { keep.push(sx.held[i]); bytes += sx.held[i].data.length; }
+      }
+      sx.held = keep; sx.heldBytes = bytes;
+    }
+    sx.lease.audio = this.lease.audio; sx.setAudio(idx);
+  };
+
   Player.prototype.setAudio = function (idx) {
     if (!this.lease.audio || idx < 0 || idx >= this.lease.audio.length || idx === this.audioIndex) { return false; }
     var ai = this.aInits[idx];
@@ -688,7 +701,18 @@
     if (at && at.sb) {
       // Same MediaSource, same SourceBuffer: the new track's init segment after the queued old audio, then its
       // media. A SourceBuffer is never removed or added while playing: a cut, never a reload.
-      if (!at.reinit(ai.init, ai.mime)) { this.hard('audio switch: codec change without changeType'); return true; }
+      if (!at.reinit(ai.init, ai.mime)) {
+        // Keep the requested track selection across the hard reset. The reset recreates the
+        // buffer with this.audioIndex; switch live sessions before returning so they refill it.
+        this.aq = [];
+        var fallbackSessions = this.sessions;
+        for (var fi = 0; fi < fallbackSessions.length; fi++) {
+          var fs = fallbackSessions[fi];
+          if (fs.closed) { continue; }
+          this.switchSessionAudio(fs, idx);
+        }
+        this.hard('audio switch: codec change without changeType'); return true;
+      }
     } else if (at) {
       // Not attached yet (before sourceopen): nothing was appended; the attach uses the new init.
       at.dropPending(); at.init = ai.init; at.mime = ai.mime;
@@ -699,14 +723,7 @@
     for (var i = 0; i < sessions.length; i++) {
       var sx = sessions[i];
       if (sx.closed) { continue; }
-      // A successor's held frames of the old audio track would be accepted at the handover, after the new init:
-      // keep its video, drop its audio (the new subscription refills it).
-      if (sx.held && sx.held.length) {
-        var keep = []; var bytes = 0;
-        for (var k = 0; k < sx.held.length; k++) { if (sx.held[k].kind !== 'audio') { keep.push(sx.held[k]); bytes += sx.held[k].data.length; } }
-        sx.held = keep; sx.heldBytes = bytes;
-      }
-      sx.lease.audio = this.lease.audio; sx.setAudio(idx);
+      this.switchSessionAudio(sx, idx);
     }
     return true;
   };
