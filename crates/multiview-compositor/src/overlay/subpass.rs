@@ -882,6 +882,46 @@ fn blend_filled_rect(
     }
     let radius = clamp_radius(corner_radius, rect.width, rect.height);
     let (cols, rows) = canvas.local_clip(rect.x, rect.y, rect.width, rect.height);
+    // A sharp rectangle has one source colour for every pixel. Opaque, the
+    // source-over result is that colour exactly (`dst * 0 + src`, every canvas
+    // value being finite), so it is stored without reading the canvas or
+    // calling the fused multiply-add (a libm call on a baseline x86-64 build).
+    if radius == 0 && color.a.to_bits() == 1.0_f32.to_bits() {
+        let src = [color.r, color.g, color.b, 1.0];
+        for row in rows {
+            for col in cols.clone() {
+                let Some((cx, cy)) = canvas_xy(rect.x, rect.y, col, row) else {
+                    continue;
+                };
+                if let Some(slot) = canvas
+                    .index(cx, cy)
+                    .and_then(|idx| canvas.pixels.get_mut(idx))
+                {
+                    *slot = src;
+                }
+            }
+        }
+        return;
+    }
+    // Translucent but sharp: coverage is 1.0 everywhere, so the premultiplied
+    // source is the same for every pixel and is computed once.
+    if radius == 0 {
+        let src = LinearRgba {
+            r: color.r,
+            g: color.g,
+            b: color.b,
+            a: color.a,
+        }
+        .premultiplied();
+        for row in rows {
+            for col in cols.clone() {
+                if let Some((cx, cy)) = canvas_xy(rect.x, rect.y, col, row) {
+                    canvas.blend_at(cx, cy, src);
+                }
+            }
+        }
+        return;
+    }
     for row in rows {
         for col in cols.clone() {
             let coverage = rect_coverage(rect.width, rect.height, col, row, radius);
