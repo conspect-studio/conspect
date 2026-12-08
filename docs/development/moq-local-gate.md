@@ -98,8 +98,10 @@ docs run appends the pinned `base`, `merge_base`, `head`, `paths` and class to
 A later commit is a new SHA, has no stamp, and selects again; a copied stamp does not
 match it. CI is unchanged. Its `inclusive-language` and `docs-sanity` jobs are NOT
 guaranteed for every docs-only change: `ci.yml` `on.pull_request.paths` and `on.push.paths`
-exclude `docs/**/*.md`, so a PR or push touching only those files starts no CI run. A
-prose-only PR outside that exclusion (e.g. root `README.md`) does run them. The local
+exclude `docs/**/*.md`, except `docs/api/**`, `docs/agents/**`, `docs/licensing/**`,
+`docs/standards/**` and `docs/**/AGENTS.md` / `docs/**/CLAUDE.md`, which are re-included. A
+PR or push touching only other `docs/**/*.md` files starts no CI run. A prose-only PR
+outside that exclusion (e.g. root `README.md`, or a re-included docs path) does run them. The local
 variant therefore claims local equivalence, never a CI-guaranteed signal. Changing the
 triggers is out of scope for #559 and was not authorised.
 

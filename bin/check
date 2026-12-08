@@ -70,7 +70,9 @@ COMMANDS = [
 # variant from content; there is no flag a caller can pass to claim it. It runs the
 # the same prose checks CI's inclusive-language and docs-sanity jobs run, plus this runner's
 # own tests. CI does NOT run them for every docs-only change: ci.yml excludes docs/**/*.md
-# from its pull_request/push paths, so a PR touching only those files triggers no CI at all.
+# from its pull_request/push paths, except docs/api/**, docs/agents/**, docs/licensing/**,
+# docs/standards/** and docs/**/AGENTS.md / CLAUDE.md, which re-enter the triggers. A PR
+# touching only other docs Markdown starts no CI run.
 # The variant therefore claims only local equivalence, never a CI guarantee.
 DOCS_BASE_REF = 'origin/main'
 DOCS_COMMANDS = [
@@ -384,7 +386,8 @@ def execute(directory, head, env, selection=None):
         print('DOCS (R0) variant checks completed on CURRENT HEAD:', head,
               'range', selection['merge_base'] + '..' + head, flush=True)
         print('Native/Web legs NOT run: every changed path is prose. Local docs checks only; CI',
-              'coverage depends on its path triggers (docs/**/*.md PRs start no CI run).',
+              'coverage depends on its path triggers (docs/**/*.md outside the re-included',
+              'docs/api, docs/agents, docs/licensing, docs/standards and AGENTS/CLAUDE paths start no CI run).',
               flush=True)
         return
     print('DRAFT proportional checks completed on CURRENT HEAD:', head, flush=True)
