@@ -433,3 +433,59 @@ async fn api_schedules_are_refused_when_they_cannot_be_persisted() {
     .await;
     assert_eq!(body_json(r).await, json!([]));
 }
+
+/// A body a run would refuse (here: zero width, odd height) is refused at
+/// PUT, so it is never stored and replayed every interval.
+#[tokio::test]
+async fn put_refuses_a_capture_view_a_run_would_refuse() {
+    let (h, dir) = harness();
+    let mut body = capture("bad", "vt-1");
+    body["view"]["width"] = json!(0);
+    body["view"]["height"] = json!(721);
+    let r = send(
+        &h.router,
+        request(
+            "PUT",
+            "/api/v1/media/fills/bad/refresh",
+            OPERATOR_TOKEN,
+            Some(&json!({"minutes": 5, "capture": body})),
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let store = dir.path().join(multiview_control::fill_refresh::STORE_FILE);
+    let text = std::fs::read_to_string(store).unwrap_or_default();
+    assert!(!text.contains("\"bad\""), "an invalid body is never stored");
+}
+
+/// A stored body that no longer validates (a tampered or older-release
+/// record), or whose player is gone, is refused by the live boot check.
+#[test]
+fn restore_check_refuses_an_invalid_capture_view_or_a_missing_player() {
+    let mut verdicts = None;
+    let _h = harness_with(|state| {
+        let players: Arc<dyn ResourceRepository> = Arc::new(players(&["vt-1"]));
+        let state = state.with_media_player_store(players);
+        {
+            let check = multiview_control::fill_refresh::restore_check(&state);
+            let mut bad = capture("radar", "vt-1");
+            bad["view"]["width"] = json!(0);
+            let bad = FillSpec {
+                body: serde_json::from_value(bad).unwrap(),
+                ..config_spec("radar", "vt-1")
+            };
+            verdicts = Some((
+                check(&bad),
+                check(&config_spec("radar", "vt-gone")),
+                check(&config_spec("radar", "vt-1")),
+            ));
+        }
+        state
+    });
+    let (bad, gone, good) = verdicts.unwrap();
+    assert!(bad.unwrap_err().contains("capture body"));
+    assert!(gone.unwrap_err().contains("vt-gone"));
+    // A valid body on a run with no known canvas cadence still restores: that
+    // is a runtime condition reported on each run, not a bad record.
+    good.unwrap();
+}

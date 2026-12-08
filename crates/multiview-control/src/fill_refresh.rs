@@ -1167,6 +1167,24 @@ pub fn principal_resolver(state: &crate::state::AppState) -> PrincipalResolver {
     })
 }
 
+/// The live checks a stored API schedule must pass to be restored: the full
+/// capture-body validation a run applies, and a target player that exists.
+pub fn restore_check(
+    state: &crate::state::AppState,
+) -> impl Fn(&FillSpec) -> Result<(), String> + '_ {
+    move |spec: &FillSpec| {
+        state
+            .web_capture
+            .validate_body(&spec.body)
+            .map_err(|e| format!("capture body no longer validates: {e}"))?;
+        state
+            .media_players
+            .get(&spec.player)
+            .map(drop)
+            .map_err(|_| format!("target player {} no longer exists", spec.player))
+    }
+}
+
 /// [`spawn_scheduler`] over a finished [`AppState`]'s capture and load providers.
 #[must_use = "dropping the handle does not stop the task; abort it to stop refreshing"]
 pub fn spawn_for_state(
@@ -1180,13 +1198,7 @@ pub fn spawn_for_state(
             .boot_model
             .as_ref()
             .map(|model| model.state_dir().join(STORE_FILE)),
-        &|spec: &FillSpec| {
-            state
-                .media_players
-                .get(&spec.player)
-                .map(drop)
-                .map_err(|_| format!("target player {} no longer exists", spec.player))
-        },
+        &restore_check(state),
         Arc::new(LiveBackend::new(
             state.web_capture.clone(),
             Arc::clone(&state.player_load),

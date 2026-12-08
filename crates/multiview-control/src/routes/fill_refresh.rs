@@ -182,6 +182,9 @@ pub(crate) async fn put(
             "current Windy terms acceptance required".into(),
         ));
     }
+    // The full capture validation a run would apply: an invalid body is
+    // refused now, never stored and replayed every interval.
+    state.web_capture.validate_body(&body.capture)?;
     let spec = FillSpec {
         fill_id: id.clone(),
         player,
