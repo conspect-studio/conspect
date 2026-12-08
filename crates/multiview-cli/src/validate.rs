@@ -246,10 +246,10 @@ fn start_check(boot: &MultiviewConfig, text: &str, path: &Path) -> StartCheck {
 
 /// Collect every non-fatal advisory for a parsed config — the per-source clock
 /// advisories ([`multiview_config::Source::clock_warnings`], e.g.
-/// `timezone` + `tz_offset_minutes` both set) and the switcher program-source
-/// advisory (#611). The `validate` subcommand renders
-/// these as `WARN` report lines; `multiview run` startup emits each via
-/// `tracing::warn!` before the engine starts.
+/// `timezone` + `tz_offset_minutes` both set), the switcher program-source
+/// advisory (#611), and an out-of-range audio route gain (#590). The
+/// `validate` subcommand renders these as `WARN` report lines; `multiview run`
+/// startup emits each via `tracing::warn!` before the engine starts.
 #[must_use]
 pub fn config_warnings(config: &MultiviewConfig) -> Vec<String> {
     let mut out: Vec<String> = config
@@ -259,6 +259,10 @@ pub fn config_warnings(config: &MultiviewConfig) -> Vec<String> {
         .collect();
     // #611: a switcher program source excluded from the program bus is advised.
     out.extend(config.program_source_warnings());
+    // #590: a route's gain_db outside the applied [-96, 24] clamp is accepted
+    // at load (an existing deployment must not fail to start on upgrade) but
+    // the substitution must be visible, not silent.
+    out.extend(config.audio_gain_warnings());
     out
 }
 

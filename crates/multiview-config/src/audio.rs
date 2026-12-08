@@ -61,6 +61,13 @@ impl AudioChannels {
     }
 }
 
+/// The gain window the point of use (`multiview-cli`'s mixer and output-route
+/// gain, ADR-0108 §5.5) clamps every route's `gain_db` to before converting it
+/// to a linear multiplier. A route outside this window is still accepted at
+/// load (#590): the bound is a runtime clamp, not a validated contract, so an
+/// existing document with an out-of-range value must not fail to start.
+pub const APPLIED_GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -96.0..=24.0;
+
 /// One per-input audio route (ADR-R005 §4.1).
 ///
 /// An input fans out to (a) a clean **discrete track** (named by
@@ -153,6 +160,28 @@ impl AudioRoute {
     pub const fn contributes_to_program(&self) -> bool {
         self.include_in_program_bus && !self.mute
     }
+
+    /// A non-fatal advisory when `gain_db` is finite but outside
+    /// [`APPLIED_GAIN_DB_RANGE`] — the window the point of use clamps to
+    /// (#590). `None` for a non-finite (rejected at [`Self::validate`]) or
+    /// in-range value. Surfaced like [`AudioRouting::validate`]'s siblings:
+    /// `multiview validate` renders it as a `WARN` line and `multiview run`
+    /// emits it via `tracing::warn!` at startup — the load itself still
+    /// succeeds, naming exactly the substitution that will happen on air.
+    #[must_use]
+    pub fn gain_warning(&self) -> Option<String> {
+        if !self.gain_db.is_finite() || APPLIED_GAIN_DB_RANGE.contains(&self.gain_db) {
+            return None;
+        }
+        let clamped = self
+            .gain_db
+            .clamp(*APPLIED_GAIN_DB_RANGE.start(), *APPLIED_GAIN_DB_RANGE.end());
+        Some(format!(
+            "audio route for {:?}: gain_db {} is outside the applied range {:?}; it will be \
+             clamped to {clamped} dB when the route is used",
+            self.input_id, self.gain_db, APPLIED_GAIN_DB_RANGE,
+        ))
+    }
 }
 
 /// The whole-document audio routing block (ADR-R005 §4.1).
@@ -174,6 +203,17 @@ pub struct AudioRouting {
 }
 
 impl AudioRouting {
+    /// Non-fatal advisories (#590) for every route whose `gain_db` is finite
+    /// but outside [`APPLIED_GAIN_DB_RANGE`] — see [`AudioRoute::gain_warning`].
+    /// Empty when every route's gain is in range.
+    #[must_use]
+    pub fn gain_warnings(&self) -> Vec<String> {
+        self.routes
+            .iter()
+            .filter_map(AudioRoute::gain_warning)
+            .collect()
+    }
+
     /// The set of discrete track names this routing declares (the program bus,
     /// `"prog"`, is always available as a selectable track in addition to these).
     #[must_use]

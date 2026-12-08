@@ -1803,6 +1803,22 @@ impl MultiviewConfig {
         out
     }
 
+    /// Non-fatal advisories (#590) for every audio route whose `gain_db` is
+    /// finite but outside the window the point of use clamps to
+    /// ([`AudioRoute::gain_warning`], `multiview-cli`'s mixer and output-route
+    /// gain, ADR-0108 §5.5). The document still validates — the clamp is
+    /// deliberate defence-in-depth, not a validated contract (an existing
+    /// deployment with an out-of-range value must not fail to start) — but the
+    /// substitution is made visible rather than silent. Empty when there is no
+    /// `[audio]` block or every route's gain is in range.
+    #[must_use]
+    pub fn audio_gain_warnings(&self) -> Vec<String> {
+        self.audio
+            .as_ref()
+            .map(AudioRouting::gain_warnings)
+            .unwrap_or_default()
+    }
+
     /// Validate the optional audio routing block (ADR-R005) and every output's
     /// audio selection against it.
     ///
