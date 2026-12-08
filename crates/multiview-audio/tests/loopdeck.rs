@@ -904,3 +904,36 @@ fn ensemble_mean_variance_shrinks_with_k() {
         );
     }
 }
+
+/// A deck committed straight into playout (`stop` → `vamp_from(head)`) plays
+/// its loop head at `head`, the video's commit instant, even when the first
+/// fill arrives later; a plain `vamp` would re-phase at that later fill.
+#[test]
+fn vamp_from_anchors_the_recued_head_at_the_given_frame_not_the_first_fill() {
+    let loop_frames = 1000usize;
+    let channels = 2usize;
+    let mut decoded = vec![0.0f32; loop_frames * channels];
+    for m in 0..loop_frames {
+        let v = (m as f32) / (loop_frames as f32);
+        decoded[m * channels] = v;
+        decoded[m * channels + 1] = v;
+    }
+    let mut deck = LoopDeck::with_segment(stereo(), &decoded, loop_frames, 0).unwrap();
+    deck.stop();
+    deck.vamp_from(5_000);
+    // The audio thread first fills 300 frames after the commit instant.
+    let late = deck.read_at(5_300, 1);
+    assert!(
+        (f64::from(late.interleaved()[0]) - 0.300).abs() < 0.002,
+        "head anchored at the commit frame: 300 frames later is body[300], got {}",
+        late.interleaved()[0]
+    );
+    // Without a pending re-cue, vamp_from holds the phase like vamp.
+    let mut held = LoopDeck::with_segment(stereo(), &decoded, loop_frames, 0).unwrap();
+    held.vamp();
+    let _ = held.read_at(0, 700);
+    held.pause();
+    held.vamp_from(5_000);
+    let resumed = held.read_at(700, 1);
+    assert!((f64::from(resumed.interleaved()[0]) - 0.700).abs() < 0.002);
+}

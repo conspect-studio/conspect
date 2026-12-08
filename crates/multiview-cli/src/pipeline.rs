@@ -18891,6 +18891,7 @@ fn player_runtime_body(
                         crate::player::AudioTransport::Stopped,
                         generation,
                         run_now,
+                        false,
                     );
                     detaching = Some((ticket, generation, None));
                     opener.wake();
@@ -18944,6 +18945,7 @@ fn player_runtime_body(
                         crate::player::AudioTransport::Stopped,
                         generation,
                         run_now,
+                        false,
                     );
                     runtime.binding.store(Arc::new(crate::player::SlotSnapshot {
                         generation,
@@ -19291,10 +19293,19 @@ fn player_runtime_body(
                         }
                         last_stamp = at;
                         frame_index = frame_index.saturating_add(1);
+                        // A `resume` landing in playout carries the commit tick
+                        // as the audio loop head, so audio and video start on
+                        // the same instant (the next control publish moves the
+                        // audio to `Vamping`).
                         handle.control_bus.publish_commit(
                             crate::player::AudioTransport::Stopped,
                             epoch,
                             MediaTime::from_tick(anchor, cadence),
+                            matches!(
+                                player.state(),
+                                crate::player::MediaPlayerState::Playing
+                                    | crate::player::MediaPlayerState::Vamping { .. }
+                            ),
                         );
                         // Epoch visible: the audio gate is released before any
                         // native/journal work.
@@ -28252,6 +28263,127 @@ loop_default = true
         stop.store(true, Ordering::Release);
         let exceptional = worker.join().unwrap();
         assert!(exceptional.is_none(), "normal shutdown uses opener handoff");
+    }
+
+    /// mda001 2026-12-08: a refreshing VT fill (`then = resume`) onto a player
+    /// with no clip (Idle after an engine restart) must start playing by
+    /// itself, and its audio must start on the video's commit instant: the
+    /// commit carries `play_anchor == start_anchor` into the audio rail's
+    /// `Vamping`, so the deck's loop head is anchored there, never at the
+    /// audio thread's next fill.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    #[allow(clippy::too_many_lines)] // one end-to-end scenario sharing the A/B rig setup
+    fn real_runtime_resume_onto_an_idle_player_plays_with_audio_anchored_at_commit() {
+        use crate::player::{ClipSpec, LoadThen};
+        use multiview_core::time::MediaTime;
+        use multiview_engine::{ManualTimeSource, TimeSource};
+        use multiview_ffmpeg::test_fixtures::{generate_player_clip, PlayerClipSpec};
+        use multiview_framestore::tile::TileRead;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let _budget = crate::player::budget_test_guard();
+
+        let mut config = config_with_player();
+        config.media_players[0].default = None;
+        let layout = config.solve_layout().unwrap();
+        let cadence = config.canvas.fps.rational();
+        let boot =
+            super::build_media_player_boot(&config, &layout, cadence, CanvasColor::default());
+        let plan = boot.plans.into_iter().next().unwrap();
+        let handle = plan.player.as_ref().unwrap().clone();
+        let runtime = handle.runtime.as_ref().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, luma: u8, level: f32| {
+            let path = dir.path().join(format!("{name}.mov"));
+            let mut spec = PlayerClipSpec::ffv1(cadence, 25, luma);
+            spec.audio_level = Some(level);
+            generate_player_clip(&path, &spec).unwrap();
+            path
+        };
+        let a = make("a", 30, 0.25);
+        let clock = Arc::new(ManualTimeSource::new());
+        clock.set(1_000_000_000);
+        let source: Arc<dyn TimeSource> = clock.clone();
+        plan.output_origin
+            .store(Some(Arc::new(multiview_engine::epoch::EpochAnchor::new(
+                source,
+                1_000_000_000,
+            ))));
+        let audio_store = Arc::clone(&boot.audio_stores[0].1);
+        let audio_plan = boot.audio_plans.into_iter().next().unwrap();
+        let audio_stop = Arc::new(AtomicBool::new(false));
+        let running_audio_stop = Arc::clone(&audio_stop);
+        let audio_for_thread = Arc::clone(&audio_store);
+        let audio_worker = std::thread::spawn(move || {
+            crate::audio::player_audio_loop(&audio_plan, &audio_for_thread, &running_audio_stop);
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let running_stop = Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            super::player_runtime_loop(&plan, plan.player.as_ref().unwrap(), &running_stop)
+        });
+        let guard = Instant::now();
+        let wait = |what: &str, condition: &dyn Fn() -> bool| {
+            while !condition() {
+                assert!(
+                    guard.elapsed() < Duration::from_secs(15),
+                    "hang guard: {what}"
+                );
+                std::thread::yield_now();
+            }
+        };
+        wait("first NA publish", &|| {
+            !matches!(
+                boot.stores[0].1.read_at(MediaTime::ZERO),
+                TileRead::NoSignal
+            )
+        });
+        runtime
+            .opener
+            .request(ClipSpec::new(&a, LoadThen::Resume))
+            .unwrap();
+        wait("A commits", &|| handle.control_bus.load().clip_epoch.0 >= 1);
+        wait("A plays with no operator verb", &|| {
+            matches!(
+                handle.control_bus.load().state,
+                crate::player::AudioTransport::Vamping
+            )
+        });
+        let control = handle.control_bus.load();
+        let anchor = control.start_anchor.unwrap();
+        assert_eq!(
+            control.play_anchor,
+            Some(anchor),
+            "the audio loop head is the video's commit instant"
+        );
+        clock.set(1_000_000_000 + anchor.as_nanos());
+        assert!(matches!(
+            boot.stores[0].1.read_at(anchor),
+            TileRead::Fresh { .. } | TileRead::Held { .. }
+        ));
+        let frame = (anchor.as_nanos().saturating_mul(48_000) / 1_000_000_000).saturating_add(500);
+        let mut pcm = None;
+        while pcm.is_none() {
+            audio_store.seek_to(frame);
+            let block = audio_store.read(32);
+            let value = block.interleaved().first().copied().unwrap_or(0.0);
+            if value.abs() > 0.1 {
+                pcm = Some(value);
+            }
+            assert!(
+                guard.elapsed() < Duration::from_secs(5),
+                "A PCM missing at the commit instant: control={:?} got={value}",
+                handle.control_bus.load()
+            );
+            std::thread::yield_now();
+        }
+        assert!((pcm.unwrap() - 0.25).abs() < 0.08);
+        audio_stop.store(true, Ordering::Release);
+        audio_worker.join().unwrap();
+        stop.store(true, Ordering::Release);
+        assert!(worker.join().unwrap().is_none());
     }
 
     #[cfg(feature = "ffmpeg")]
