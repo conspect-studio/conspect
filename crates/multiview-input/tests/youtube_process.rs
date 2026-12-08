@@ -319,3 +319,79 @@ async fn the_version_probe_is_capped_and_redacted() {
     let cfg = ResolverConfig::new(ok.to_str().unwrap(), Duration::from_secs(10));
     assert_eq!(probe_version(&cfg).await.unwrap(), "2026.10.26");
 }
+
+/// Issue #667: an operator-supplied cookie file (delivered by the secret
+/// store, never committed) is handed to every `yt-dlp` run as `--cookies`,
+/// before the `--` URL separator.
+#[tokio::test]
+async fn a_configured_cookie_file_is_passed_to_every_run() {
+    let _serial = EXEC_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cookies = dir.path().join("youtube-cookies.txt");
+    std::fs::write(&cookies, "# Netscape HTTP Cookie File\n").unwrap();
+    let body = format!(
+        "case \"$*\" in *player_client=*) echo '{LIVE_JSON}' ;; \
+         *) echo 'ERROR: [youtube] x: No video formats found!' >&2; exit 1 ;; esac"
+    );
+    let bin = fake_yt_dlp(dir.path(), &body);
+    let cfg = config(&bin, None).with_cookies_file(Some(cookies.clone()));
+    resolve_url(&cfg, "https://youtu.be/x").await.unwrap();
+    let calls = calls(dir.path());
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let flag = format!("--cookies {} --", cookies.display());
+    assert!(calls.iter().all(|c| c.contains(&flag)), "{calls:?}");
+}
+
+/// Issue #667: no cookie file configured ⇒ no `--cookies` flag.
+#[tokio::test]
+async fn no_cookie_flag_without_a_cookie_file() {
+    let _serial = EXEC_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = fake_yt_dlp(dir.path(), &format!("echo '{LIVE_JSON}'"));
+    let cfg = config(&bin, None).with_cookies_file(None);
+    resolve_url(&cfg, "https://youtu.be/x").await.unwrap();
+    assert!(!calls(dir.path())[0].contains("--cookies"));
+}
+
+/// Issue #667: the cookie file comes from `MULTIVIEW_YOUTUBE_COOKIES_FILE`
+/// only when it names an existing regular file; empty or missing ⇒ none.
+#[test]
+fn the_cookie_file_setting_needs_an_existing_file() {
+    use multiview_input::youtube::cookies_file_from;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("c.txt");
+    std::fs::write(&file, "x").unwrap();
+    assert_eq!(
+        cookies_file_from(Some(file.as_os_str())),
+        Some(file.clone())
+    );
+    assert_eq!(cookies_file_from(Some(std::ffi::OsStr::new(""))), None);
+    assert_eq!(
+        cookies_file_from(Some(dir.path().join("absent").as_os_str())),
+        None
+    );
+    assert_eq!(cookies_file_from(Some(dir.path().as_os_str())), None);
+    assert_eq!(cookies_file_from(None), None);
+}
+
+/// Issue #667: a bot-checked resolve tells the operator what to do (supply a
+/// fresh authentication cookie), not only yt-dlp's raw line.
+#[test]
+fn a_bot_check_operator_message_asks_for_a_fresh_cookie() {
+    let message = YoutubeError::Resolve(
+        "ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies".to_owned(),
+    )
+    .operator_message();
+    assert!(
+        message.starts_with("YouTube needs a fresh authentication cookie"),
+        "{message}"
+    );
+    assert!(
+        message.contains("MULTIVIEW_YOUTUBE_COOKIES_FILE"),
+        "{message}"
+    );
+    assert!(message.contains("Sign in to confirm"), "{message}");
+    let other =
+        YoutubeError::Resolve("ERROR: No video formats found!".to_owned()).operator_message();
+    assert!(!other.contains("cookie"), "{other}");
+}

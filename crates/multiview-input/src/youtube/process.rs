@@ -21,6 +21,14 @@
 //! invocation that `YouTube` bot-checked ("confirm you're not a bot") once with
 //! `-4`. The family that succeeded is recorded on the [`ResolvedHls`], so the
 //! media fetch can be pinned to the family the URL was signed for.
+//!
+//! Cookies (issue #667): when `YouTube` answers "Sign in to confirm you're not
+//! a bot" over every family, only an authorised cookie helps. The operator
+//! supplies a Netscape cookie file through the secret store (1Password →
+//! a service-user-owned `0600` file, or a systemd credential) and names it in
+//! [`COOKIES_FILE_ENV`]; it is passed as `--cookies <path>`. No cookie is ever
+//! read from a browser profile, committed, or logged. Without the variable no
+//! cookie flag is passed and the bot check is reported as such.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -44,6 +52,10 @@ const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// killed, never awaited (invariant #10).
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The environment variable naming the operator-supplied `YouTube` cookie file
+/// (issue #667). Its value is a path, never cookie content.
+pub const COOKIES_FILE_ENV: &str = "MULTIVIEW_YOUTUBE_COOKIES_FILE";
+
 /// How a `yt-dlp` invocation is located and bounded.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -65,6 +77,10 @@ pub struct ResolverConfig {
     /// The address family `yt-dlp` resolves over (issue #498). Default
     /// [`ResolveFamily::Auto`]: system default, bot check retried over IPv4.
     pub family: ResolveFamily,
+    /// The Netscape cookie file handed to `yt-dlp` as `--cookies <path>`
+    /// (issue #667). `None` passes no cookie flag. [`Self::default`] and
+    /// [`Self::new`] fill it from [`find_cookies_file`].
+    pub cookies_file: Option<std::path::PathBuf>,
 }
 
 impl Default for ResolverConfig {
@@ -74,6 +90,7 @@ impl Default for ResolverConfig {
             timeout: DEFAULT_TIMEOUT,
             js_runtime: find_node(),
             family: ResolveFamily::Auto,
+            cookies_file: find_cookies_file(),
         }
     }
 }
@@ -90,7 +107,15 @@ impl ResolverConfig {
             timeout,
             js_runtime: find_node(),
             family: ResolveFamily::Auto,
+            cookies_file: find_cookies_file(),
         }
+    }
+
+    /// Replace the cookie file (`None` disables the `--cookies` flag).
+    #[must_use]
+    pub fn with_cookies_file(mut self, cookies_file: Option<std::path::PathBuf>) -> Self {
+        self.cookies_file = cookies_file;
+        self
     }
 
     /// Replace the resolve address family (issue #498).
@@ -113,6 +138,31 @@ impl ResolverConfig {
 #[must_use]
 pub fn find_node() -> Option<String> {
     find_on_path("node", std::env::var_os("PATH").as_deref())
+}
+
+/// The cookie file named by [`COOKIES_FILE_ENV`], when it is an existing
+/// regular file. Pure filesystem check; the content is never read here.
+#[must_use]
+pub fn find_cookies_file() -> Option<std::path::PathBuf> {
+    cookies_file_from(std::env::var_os(COOKIES_FILE_ENV).as_deref())
+}
+
+/// The pure rule behind [`find_cookies_file`]: a non-empty `value` that names
+/// an existing regular file, else `None`. A missing file is logged (path only)
+/// so the operator sees why no cookie is used.
+#[must_use]
+pub fn cookies_file_from(value: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    let value = value.filter(|v| !v.is_empty())?;
+    let path = std::path::PathBuf::from(value);
+    if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        Some(path)
+    } else {
+        tracing::warn!(
+            path = %path.display(),
+            "{COOKIES_FILE_ENV} does not name a readable file; resolving YouTube without cookies"
+        );
+        None
+    }
 }
 
 /// Find `name` as an executable regular file in the `PATH`-style `path` list.
@@ -173,6 +223,21 @@ pub fn resolve_args_with_family(
     }
     args.push("--".to_owned());
     args.push(url.to_owned());
+    args
+}
+
+/// Insert `--cookies <path>` before the `--` URL separator of `args` when a
+/// cookie file is configured (issue #667). The path is an argv element, never
+/// shell-interpolated.
+fn with_cookies(config: &ResolverConfig, mut args: Vec<String>) -> Vec<String> {
+    let Some(file) = config.cookies_file.as_ref() else {
+        return args;
+    };
+    let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    args.splice(
+        at..at,
+        ["--cookies".to_owned(), file.to_string_lossy().into_owned()],
+    );
     args
 }
 
@@ -332,14 +397,11 @@ async fn attempt_over(
     url: &str,
 ) -> Result<ResolvedHls, YoutubeError> {
     let js = config.js_runtime.as_deref();
-    let first = run_once(config, &resolve_args_with_family(family, js, clients, url)).await;
+    let args = |js| with_cookies(config, resolve_args_with_family(family, js, clients, url));
+    let first = run_once(config, &args(js)).await;
     let json = match first {
         Err(YoutubeError::Resolve(stderr)) if js.is_some() && rejected_js_runtimes(&stderr) => {
-            run_once(
-                config,
-                &resolve_args_with_family(family, None, clients, url),
-            )
-            .await?
+            run_once(config, &args(None)).await?
         }
         other => other?,
     };

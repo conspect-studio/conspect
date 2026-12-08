@@ -45,8 +45,9 @@ pub mod reresolve;
 pub mod resolve;
 
 pub use process::{
-    find_node, find_on_path, is_bot_check, probe_version, resolve as resolve_url, resolve_args,
-    resolve_args_with_family, ResolverConfig, FALLBACK_PLAYER_CLIENTS,
+    cookies_file_from, find_cookies_file, find_node, find_on_path, is_bot_check, probe_version,
+    resolve as resolve_url, resolve_args, resolve_args_with_family, ResolverConfig,
+    COOKIES_FILE_ENV, FALLBACK_PLAYER_CLIENTS,
 };
 pub use reresolve::{
     ingest_url, run_reresolve_loop, run_reresolve_loop_resolved, ManualClock, ProcessResolver,
@@ -108,6 +109,9 @@ impl YoutubeError {
     ///   yt-dlp-emitted status this resolver does not model).
     /// - [`Self::Unavailable`] ⇒ `"yt-dlp not found on the server"` (the
     ///   capability gate's message, never a raw spawn-error dump).
+    /// - a [`Self::Resolve`] that `YouTube` bot-checked (issue #667) ⇒ asks
+    ///   for a fresh authentication cookie via [`process::COOKIES_FILE_ENV`],
+    ///   then yt-dlp's (redacted) line.
     /// - every other variant ⇒ the resolver's own [`std::fmt::Display`] text
     ///   (JSON parse failure, no HLS master, or a yt-dlp extraction failure,
     ///   which carries yt-dlp's own error line), with every `http(s)://` URL
@@ -122,6 +126,12 @@ impl YoutubeError {
                 "yt-dlp timed out".to_owned()
             }
             Self::Unavailable(_) => "yt-dlp not found on the server".to_owned(),
+            Self::Resolve(stderr) if process::is_bot_check(stderr) => format!(
+                "YouTube needs a fresh authentication cookie; configure it with \
+                 {} (a cookie file from the secret store). yt-dlp: {}",
+                process::COOKIES_FILE_ENV,
+                redact_urls(stderr)
+            ),
             other => redact_urls(&other.to_string()),
         }
     }

@@ -254,6 +254,15 @@ actively changes the player surface and adds anti-automation friction.
   cookies. Support an optional `youtube.cookies_ref` resolved from the **secret store** (never
   inlined; [ADR-M006](../decisions/ADR-M006.md)) and passed to `yt-dlp --cookies`. Cookies are
   sensitive credentials — handle them as secrets and scope them tightly.
+  **Built (issue #667):** set `MULTIVIEW_YOUTUBE_COOKIES_FILE` (for example in
+  `/etc/conspect/env`) to the path of a Netscape-format cookie file that the secret store writes
+  for the service user (1Password → `0600` file, or a systemd credential). Every `yt-dlp` run then
+  gets `--cookies <path>`. The variable holds a path, never cookie content; a missing file is logged
+  (path only) and the resolve runs without cookies. Conspect never reads a browser profile
+  (`--cookies-from-browser` is not used) and never commits a cookie. A bot-checked resolve reports
+  "YouTube needs a fresh authentication cookie; configure it with `MULTIVIEW_YOUTUBE_COOKIES_FILE`"
+  as the source status reason. Note that `yt-dlp` can write refreshed cookies back to that file, so
+  the service user needs write access to it.
 - **The bot check is per client address, and the signed URL is bound to it (issue #498).**
   YouTube can answer "Sign in to confirm you're not a bot" to one address family of a host and not
   the other (mda001, Nov 2026: its IPv6 /64 was bot-checked, its IPv4 was not). googlevideo signs
