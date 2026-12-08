@@ -9284,3 +9284,218 @@ fn the_encoder_identity_includes_the_output_settings_and_format() {
 
 #[path = "output_routing_passthrough_tests.rs"]
 mod passthrough;
+
+/// What the control plane registers for a take onto `bus` (its video).
+fn video_content_of(bus: &PictureBus) -> String {
+    let body = match bus {
+        PictureBus::Layout(layout) => Some(layout.body.as_ref()),
+        _ => None,
+    };
+    multiview_control::cast_streams::identity::video_content(&bus.as_str(), body)
+}
+
+/// How the re-take after the fallback is made (see [`retake_after_fallback`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Retake {
+    /// A plain take the control plane registered for its own operation id.
+    Registered,
+    /// A plain take with no per-operation registration, though an equal
+    /// identity is still in the shared request log (stale or another take's).
+    Unregistered,
+    /// A boot take (the engine re-applying the persisted choice).
+    Boot,
+    /// A one-member set onto the same layout.
+    Set,
+}
+
+/// mda001 2026-12-07 (cast-1 lost MoQ/WebRTC for good): output 1 on a layout
+/// whose audio is one source loses its private audio bus to an unrequested
+/// fallback (a wedged worker; on air a stalled consumer) and carries the
+/// program mix; the real cast labeller mints Video and Audio. Then `how`
+/// re-takes the SAME layout with no audio in the take. Returns whether the
+/// output carries the layout's audio again and the components still minted.
+#[allow(clippy::too_many_lines)]
+// reason: one scenario (take, fallback, re-take) checked end to end on the
+// router and the real cast labeller; splitting it hides the sequence.
+fn retake_after_fallback(
+    how: Retake,
+) -> (
+    String,
+    Vec<multiview_control::cast_streams::identity::Component>,
+) {
+    use multiview_config::LayoutAudio;
+    use multiview_control::cast_streams::identity::{
+        identity, Component, OutputLabels, ENGINE_MINTED,
+    };
+    let encoded = Arc::new(AtomicUsize::new(0));
+    let open: OpenFn = Box::new(move |_| {
+        let enc: Box<dyn LiveEncoder> = Box::new(FakeEnc {
+            forced: false,
+            encoded: Arc::clone(&encoded),
+        });
+        Ok(enc)
+    });
+    let mut x = audio_harness(2, CADENCE, open);
+    // The real cast labeller over output 1 (as the bake consumer runs it).
+    let labels = Arc::new(OutputLabels::new());
+    let mut labeller = crate::cast_output::CastLabeller::new(
+        &[crate::cast_output::CastOutputEntry {
+            id: "cast-1".into(),
+            dir: std::path::PathBuf::new(),
+            gate: Arc::new(crate::cast_output::CastGate::new()),
+            width: 16,
+            height: 16,
+            fps: CADENCE,
+            codec: String::new(),
+            epoch: multiview_output::SharedEpoch::default(),
+            labels: Arc::clone(&labels),
+            index: 1,
+            tracks: Vec::new(),
+        }],
+        &[],
+    );
+    let no_tracks: Arc<Vec<String>> = Arc::new(Vec::new());
+    let mut step = |x: &mut AudioHarness, t: &mut u64| {
+        x.compose_layouts(*t);
+        x.tick(*t);
+        labeller.label(&x.r, *t, &|_| None, &no_tracks);
+        *t += 1;
+    };
+    let minted = |labels: &OutputLabels| -> Vec<Component> {
+        labels
+            .current()
+            .into_iter()
+            .filter(|(_, id)| id & ENGINE_MINTED != 0)
+            .map(|(c, _)| c)
+            .collect()
+    };
+    let wedged = Arc::new(AtomicBool::new(false));
+    let wedge = Arc::clone(&wedged);
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Arc::new(Mutex::new(wait));
+    x.r.set_audio_worker_hook(Arc::new(move |_job| {
+        if wedge.load(Ordering::Acquire) {
+            let _ = wait.lock().unwrap().recv();
+        }
+    }));
+    let bus = layout_bus_with_audio("L", LayoutAudio::Source("bars".into()));
+    let video_id = identity(&Component::Video, &video_content_of(&bus));
+    let audio_id = identity(&Component::Audio, "src:bars");
+    let registered = [(Component::Video, video_id), (Component::Audio, audio_id)];
+    let mut t = x.run(0, 3);
+    labels.expect(&[video_id, audio_id]);
+    labels.expect_for_op("to-layout", &registered);
+    x.h.try_take(take("to-layout", 1, bus.clone())).unwrap();
+    let mut applied = false;
+    for _ in 0..80 {
+        step(&mut x, &mut t);
+        if x.outcomes
+            .try_iter()
+            .any(|o| o.operation_id == "to-layout" && o.outcome == TakeResult::Applied)
+        {
+            applied = true;
+            break;
+        }
+    }
+    assert!(applied, "the layout take applied");
+    for _ in 0..10 {
+        step(&mut x, &mut t);
+    }
+    assert_eq!(x.h.snapshot().outputs[1].audio, "src:bars");
+    assert_eq!(minted(&labels), Vec::<Component>::new(), "requested");
+    let (requested, _) = x.r.cast_requested(1);
+    let unrequested = x.r.cast_unrequested(1);
+    // The bus fails by itself: an unrequested change back to the mix.
+    x.settle = std::time::Duration::ZERO;
+    wedged.store(true, Ordering::Release);
+    for _ in 0..40 {
+        step(&mut x, &mut t);
+        if x.h.snapshot().audio_buses_live == 0 {
+            break;
+        }
+    }
+    assert_eq!(x.h.snapshot().audio_buses_live, 0, "the bus failed");
+    assert!(x.r.cast_unrequested(1) > unrequested, "counted unrequested");
+    for _ in 0..4 {
+        step(&mut x, &mut t);
+    }
+    assert_eq!(x.h.snapshot().outputs[1].audio, "program", "fell back");
+    assert!(
+        minted(&labels).contains(&Component::Audio),
+        "the fallback is engine-minted: {:?}",
+        minted(&labels)
+    );
+    // The worker recovers; the same layout is taken again, no audio.
+    wedged.store(false, Ordering::Release);
+    drop(release);
+    x.settle = SETTLE_BOUND;
+    // Every case leaves equal identities in the shared request log (the
+    // first take's, and here one more): only a registration for the applied
+    // operation itself may clear a minted label.
+    labels.expect(&[video_id, audio_id]);
+    let op = match how {
+        Retake::Registered => {
+            labels.expect_for_op("again", &registered);
+            x.h.try_take(take("again", 1, bus)).unwrap();
+            "again".to_owned()
+        }
+        Retake::Unregistered => {
+            x.h.try_take(take("again", 1, bus)).unwrap();
+            "again".to_owned()
+        }
+        Retake::Boot => {
+            let op = format!("{}cast-1", crate::output_routing::BOOT_TAKE_PREFIX);
+            x.h.try_take(OutputTake {
+                principal: crate::output_routing::BOOT_PRINCIPAL.to_owned(),
+                ..take(&op, 1, bus)
+            })
+            .unwrap();
+            op
+        }
+        Retake::Set => {
+            x.h.try_take_set(take_set("again", "p", &[(1, bus)], None))
+                .unwrap();
+            "again".to_owned()
+        }
+    };
+    let mut again = None;
+    for _ in 0..120 {
+        step(&mut x, &mut t);
+        if let Some(o) = x.outcomes.try_iter().find(|o| o.operation_id == op) {
+            again = Some(o.outcome);
+            break;
+        }
+    }
+    assert_eq!(again, Some(TakeResult::Applied), "{how:?}");
+    for _ in 0..20 {
+        step(&mut x, &mut t);
+    }
+    assert_eq!(x.h.snapshot().outputs[1].bus, "aux:L");
+    if how != Retake::Boot {
+        assert!(x.r.cast_requested(1).0 > requested, "counted: {how:?}");
+    }
+    (x.h.snapshot().outputs[1].audio.clone(), minted(&labels))
+}
+
+/// The fix: a registered re-take restores the layout's audio AND re-labels
+/// every component the fallback minted (MoQ/WebRTC clearance returns).
+#[test]
+fn a_registered_re_take_restores_audio_and_clearance_after_a_fallback() {
+    let (audio, minted) = retake_after_fallback(Retake::Registered);
+    assert_eq!(audio, "src:bars", "the re-take restored the layout's audio");
+    assert!(minted.is_empty(), "re-labelled: {minted:?}");
+}
+
+/// Cross-vendor review R1/R2: an applied take the control plane did not
+/// register for its own operation id never clears a minted label, though an
+/// equal identity sits in the shared request log; nor does a boot take.
+/// A set re-take restores the audio (review R3) but is not registered per
+/// operation, so it leaves the labels minted too (fails closed: HLS).
+#[test]
+fn an_unregistered_boot_or_set_re_take_never_clears_a_minted_label() {
+    for how in [Retake::Unregistered, Retake::Boot, Retake::Set] {
+        let (audio, minted) = retake_after_fallback(how);
+        assert_eq!(audio, "src:bars", "{how:?} restored the layout's audio");
+        assert!(!minted.is_empty(), "{how:?} must not clear: {minted:?}");
+    }
+}
