@@ -12,6 +12,7 @@
 //! build. Every size is computed from the bytes actually written, so boxes
 //! always nest exactly.
 use crate::error::{Error, Result};
+use multiview_ffmpeg::codec_metadata::HevcDecoderConfig;
 
 /// The single track id every cast rendition uses (one track per file set).
 pub const TRACK_ID: u32 = 1;
@@ -288,7 +289,22 @@ pub fn avc_decoder_configuration_record(sps: &[u8], pps: &[u8]) -> Vec<u8> {
 }
 
 fn put_avc1(out: &mut Vec<u8>, width: u32, height: u32, sps: &[u8], pps: &[u8]) {
-    put_box(out, *b"avc1", |b| {
+    put_visual_sample_entry(out, *b"avc1", width, height, |b| {
+        put_box(b, *b"avcC", |c| {
+            c.extend_from_slice(&avc_decoder_configuration_record(sps, pps));
+        });
+    });
+}
+
+/// A `VisualSampleEntry` of type `fourcc` ending in its configuration box.
+fn put_visual_sample_entry(
+    out: &mut Vec<u8>,
+    fourcc: [u8; 4],
+    width: u32,
+    height: u32,
+    configuration: impl FnOnce(&mut Vec<u8>),
+) {
+    put_box(out, fourcc, |b| {
         put_zeros(b, 6);
         put_u16(b, 1); // data_reference_index
         put_zeros(b, 16); // pre_defined / reserved
@@ -301,10 +317,24 @@ fn put_avc1(out: &mut Vec<u8>, width: u32, height: u32, sps: &[u8], pps: &[u8]) 
         put_zeros(b, 32); // compressorname
         put_u16(b, 0x0018); // depth
         put_u16(b, 0xFFFF); // pre_defined = -1
-        put_box(b, *b"avcC", |c| {
-            c.extend_from_slice(&avc_decoder_configuration_record(sps, pps));
-        });
+        configuration(b);
     });
+}
+
+fn put_hvc1(out: &mut Vec<u8>, width: u32, height: u32, record: &[u8]) {
+    put_visual_sample_entry(out, *b"hvc1", width, height, |b| {
+        put_box(b, *b"hvcC", |c| c.extend_from_slice(record));
+    });
+}
+
+/// Build the init segment (`ftyp` + `moov`) of a single HEVC video track
+/// (`hvc1`: parameter sets out of band, in `record`, an
+/// `HEVCDecoderConfigurationRecord`).
+#[must_use]
+pub fn hevc_video_init_segment(timescale: u32, width: u32, height: u32, record: &[u8]) -> Vec<u8> {
+    video_track_init(timescale, width, height, |s| {
+        put_hvc1(s, width, height, record);
+    })
 }
 
 /// Build the init segment (`ftyp` + `moov`) of a single H.264 video track.
@@ -319,6 +349,18 @@ pub fn video_init_segment(
     sps: &[u8],
     pps: &[u8],
 ) -> Vec<u8> {
+    video_track_init(timescale, width, height, |s| {
+        put_avc1(s, width, height, sps, pps);
+    })
+}
+
+/// `ftyp` + `moov` of one video track with the given sample entry.
+fn video_track_init(
+    timescale: u32,
+    width: u32,
+    height: u32,
+    sample_entry: impl FnOnce(&mut Vec<u8>),
+) -> Vec<u8> {
     let mut out = Vec::new();
     put_ftyp(&mut out);
     put_box(&mut out, *b"moov", |moov| {
@@ -331,7 +373,7 @@ pub fn video_init_segment(
                 put_box(mdia, *b"minf", |minf| {
                     put_full_box(minf, *b"vmhd", 0, 1, |v| put_zeros(v, 8));
                     put_dinf(minf);
-                    put_stbl(minf, |s| put_avc1(s, width, height, sps, pps));
+                    put_stbl(minf, sample_entry);
                 });
             });
         });
@@ -619,14 +661,17 @@ pub fn nal_unit_type(nal: &[u8]) -> u8 {
     nal.first().map_or(0, |header| header & 0x1F)
 }
 
-/// An H.264 access unit re-framed for a CMAF sample.
+/// An H.264 or HEVC access unit re-framed for a CMAF sample.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AccessUnit {
     /// The sample bytes: AVCC framing (4-byte lengths) with AUD, SPS, PPS and
     /// filler NAL units removed.
     pub data: Vec<u8>,
-    /// Whether the unit holds an IDR slice (`nal_unit_type` 5).
+    /// Whether the unit holds an IDR slice (H.264 `nal_unit_type` 5; HEVC
+    /// 19 or 20, a closed-GOP random access point).
     pub idr: bool,
+    /// The first VPS NAL unit found in the unit, if any (HEVC only).
+    pub vps: Option<Vec<u8>>,
     /// The first SPS NAL unit found in the unit, if any.
     pub sps: Option<Vec<u8>>,
     /// The first PPS NAL unit found in the unit, if any.
@@ -670,6 +715,105 @@ pub fn h264_access_unit(data: &[u8], framing: Option<NalFraming>) -> Result<Acce
         }
     }
     Ok(unit)
+}
+
+/// The `nal_unit_type` of an HEVC NAL unit; `None` when the slice is shorter
+/// than the two-byte HEVC NAL unit header, or when that header is malformed:
+/// `forbidden_zero_bit` set, `nuh_layer_id` nonzero (single-layer streams
+/// only), or `nuh_temporal_id_plus1` zero.
+#[must_use]
+pub fn hevc_nal_unit_type(nal: &[u8]) -> Option<u8> {
+    match nal {
+        [b0, b1, ..] => {
+            let forbidden_zero_bit = b0 & 0x80;
+            let layer_id = ((b0 & 0x01) << 5) | (b1 >> 3);
+            let temporal_id_plus1 = b1 & 0x07;
+            if forbidden_zero_bit != 0 || layer_id != 0 || temporal_id_plus1 == 0 {
+                return None;
+            }
+            Some((b0 >> 1) & 0x3F)
+        }
+        _ => None,
+    }
+}
+
+/// The HEVC form of [`h264_access_unit`]: drops AUD (35), VPS (32), SPS (33),
+/// PPS (34) and filler (38) NAL units. The sets travel in `hvcC`.
+///
+/// # Errors
+/// Returns [`Error::Output`] when the buffer cannot be split into NAL units.
+pub fn hevc_access_unit(data: &[u8], framing: Option<NalFraming>) -> Result<AccessUnit> {
+    let framing = framing.or_else(|| detect_nal_framing(data));
+    let nals = split_nal_units(data, framing)?;
+    let mut unit = AccessUnit {
+        data: Vec::with_capacity(data.len().saturating_add(8)),
+        framing,
+        ..AccessUnit::default()
+    };
+    for nal in nals {
+        let Some(kind) = hevc_nal_unit_type(nal) else {
+            return Err(Error::Output(format!(
+                "an HEVC NAL unit of {} byte(s) has no valid two-byte header",
+                nal.len()
+            )));
+        };
+        let slot = match kind {
+            32 => &mut unit.vps,
+            33 => &mut unit.sps,
+            34 => &mut unit.pps,
+            35 | 38 => continue,
+            kind => {
+                unit.idr |= matches!(kind, 19 | 20);
+                put_u32(&mut unit.data, to_u32(nal.len()));
+                unit.data.extend_from_slice(nal);
+                continue;
+            }
+        };
+        if slot.is_none() {
+            *slot = Some(nal.to_vec());
+        }
+    }
+    Ok(unit)
+}
+
+/// The first VPS, SPS and PPS of HEVC encoder extradata: a canonical `hvcC`
+/// record (first byte `1`) or NAL units in Annex B / four-byte length framing.
+#[must_use]
+pub fn hevc_parameter_sets(extradata: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let nals = if extradata.first() == Some(&1) {
+        // Validated canonical record: three one-NAL arrays after 23 bytes,
+        // each `type, count (2), length (2), NAL`.
+        HevcDecoderConfig::from_extradata(extradata)?;
+        let mut rest = extradata.get(23..)?;
+        let mut nals = Vec::with_capacity(3);
+        while !rest.is_empty() {
+            let len = usize::from(u16::from_be_bytes(rest.get(3..5)?.try_into().ok()?));
+            let end = len.checked_add(5)?;
+            nals.push(rest.get(5..end)?);
+            rest = rest.get(end..)?;
+        }
+        nals
+    } else {
+        split_nal_units(extradata, None).ok()?
+    };
+    let first = |kind| {
+        nals.iter()
+            .find(|nal| hevc_nal_unit_type(nal) == Some(kind))
+            .map(|nal| nal.to_vec())
+    };
+    Some((first(32)?, first(33)?, first(34)?))
+}
+
+/// The `hvcC` record and `hvc1.*` codec string of one VPS, SPS and PPS;
+/// `None` when the sets are not usable.
+#[must_use]
+pub fn hevc_decoder_config(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<HevcDecoderConfig> {
+    let mut annex_b = Vec::new();
+    for nal in [vps, sps, pps] {
+        annex_b.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b.extend_from_slice(nal);
+    }
+    HevcDecoderConfig::from_extradata(&annex_b)
 }
 
 /// Read the first SPS and PPS out of encoder extradata in either form: an
@@ -1209,5 +1353,35 @@ mod tests {
         assert_eq!(aac_lc_audio_specific_config(47_999, 2), None);
         assert_eq!(asc_object_type(&[0x11, 0x90]), Some(2));
         assert_eq!(asc_object_type(&[]), None);
+    }
+    #[test]
+    fn hevc_nal_types_need_a_two_byte_header() {
+        assert_eq!(hevc_nal_unit_type(&[]), None);
+        assert_eq!(hevc_nal_unit_type(&[0x26]), None);
+        assert_eq!(hevc_nal_unit_type(&[0x26, 0x01]), Some(19));
+        assert_eq!(hevc_nal_unit_type(&[0x40, 0x01]), Some(32));
+        // A one-byte "IDR" in an access unit fails closed, never marks an IDR.
+        assert!(hevc_access_unit(&[0, 0, 0, 1, 0x26], Some(NalFraming::Avcc)).is_err());
+        let unit = hevc_access_unit(&[0, 0, 0, 3, 0x26, 0x01, 0xaf], Some(NalFraming::Avcc))
+            .expect("valid IDR");
+        assert!(unit.idr);
+    }
+
+    #[test]
+    fn hevc_nal_header_rejects_malformed_two_byte_headers() {
+        // forbidden_zero_bit set: 0xa6 = 1 010011 0.
+        assert_eq!(hevc_nal_unit_type(&[0xa6, 0x01, 0xaf]), None);
+        // nuh_layer_id nonzero: 0x27 carries layer bit 5 set (layer_id = 32).
+        assert_eq!(hevc_nal_unit_type(&[0x27, 0x01, 0xaf]), None);
+        // nuh_temporal_id_plus1 zero.
+        assert_eq!(hevc_nal_unit_type(&[0x26, 0x00, 0xaf]), None);
+        // Valid IDR header still classifies as type 19.
+        assert_eq!(hevc_nal_unit_type(&[0x26, 0x01, 0xaf]), Some(19));
+        // Malformed IDRs in an access unit fail closed and never mark an IDR.
+        for bad in [[0xa6, 0x01, 0xaf], [0x27, 0x01, 0xaf], [0x26, 0x00, 0xaf]] {
+            let mut framed = vec![0, 0, 0, 3];
+            framed.extend_from_slice(&bad);
+            assert!(hevc_access_unit(&framed, Some(NalFraming::Avcc)).is_err());
+        }
     }
 }

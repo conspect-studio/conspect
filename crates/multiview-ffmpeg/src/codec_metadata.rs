@@ -512,12 +512,7 @@ impl HevcDecoderConfig {
         let (mut vps, mut sps, mut pps) = (None, None, None);
         let mut idr = false;
         for nal in nals {
-            let header = u16::from_be_bytes(nal.get(..2)?.try_into().ok()?);
-            // forbidden_zero_bit, nuh_layer_id (single layer), nuh_temporal_id_plus1 >= 1.
-            if header & 0x8000 != 0 || header & 0x01f8 != 0 || header.trailing_zeros() >= 3 {
-                return None;
-            }
-            match (header >> 9) & 0x3f {
+            match hevc_nal_header_type(nal)? {
                 32 if vps.is_none() => vps = Some(nal),
                 33 if sps.is_none() => sps = Some(nal),
                 34 if pps.is_none() => pps = Some(nal),
@@ -536,9 +531,13 @@ impl HevcDecoderConfig {
     }
 
     fn from_sets(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Self> {
-        if [vps, sps, pps]
+        // Each set must carry the NAL type of its array (VPS 32, SPS 33, PPS 34)
+        // in a well-formed single-layer header.
+        if [(32_u8, vps), (33, sps), (34, pps)]
             .iter()
-            .any(|nal| nal.len() < 3 || nal.len() > MAX_CONFIG)
+            .any(|&(kind, nal)| {
+                nal.len() < 3 || nal.len() > MAX_CONFIG || hevc_nal_header_type(nal) != Some(kind)
+            })
         {
             return None;
         }
@@ -570,6 +569,17 @@ impl HevcDecoderConfig {
             description,
         })
     }
+}
+
+/// The `nal_unit_type` of a well-formed single-layer HEVC NAL unit: a two-byte
+/// header with `forbidden_zero_bit` clear, `nuh_layer_id` 0 and
+/// `nuh_temporal_id_plus1` at least 1. `None` for any other bytes.
+fn hevc_nal_header_type(nal: &[u8]) -> Option<u8> {
+    let header = u16::from_be_bytes(nal.get(..2)?.try_into().ok()?);
+    if header & 0x8000 != 0 || header & 0x01f8 != 0 || header.trailing_zeros() >= 3 {
+        return None;
+    }
+    u8::try_from((header >> 9) & 0x3f).ok()
 }
 
 /// `hvc1.` codec string (ISO/IEC 14496-15 Annex E): profile space letter and
@@ -790,6 +800,58 @@ mod tests {
         // AVC bytes are never read as HEVC.
         assert!(HevcDecoderConfig::from_initial_rap(&real_rap()).is_none());
         assert!(AvcDecoderConfig::from_initial_rap(&bytes).is_none());
+    }
+    #[test]
+    fn hvcc_arrays_must_hold_the_nal_type_they_declare() {
+        let config = HevcDecoderConfig::from_initial_rap(&real_hevc_rap()).expect("config");
+        // Array headers sit at fixed offsets: 23, then 23 + 5 + len per array.
+        let mut starts = Vec::new();
+        let mut offset = 23;
+        for _ in 0..3 {
+            starts.push(offset);
+            let len = usize::from(u16::from_be_bytes([
+                config.description[offset + 3],
+                config.description[offset + 4],
+            ]));
+            offset += 5 + len;
+        }
+        assert_eq!(offset, config.description.len());
+        // Rewrite one NAL header type inside each array to another set type:
+        // the array type no longer matches the NAL it carries.
+        for (index, &start) in starts.iter().enumerate() {
+            for wrong in [32_u8, 33, 34, 1, 19] {
+                if wrong == 32 + u8::try_from(index).expect("index") {
+                    continue;
+                }
+                let mut record = config.description.clone();
+                let header = start + 5;
+                record[header] = (record[header] & 0x81) | (wrong << 1);
+                assert!(
+                    HevcDecoderConfig::from_extradata(&record).is_none(),
+                    "array {index} carrying NAL type {wrong} must be refused"
+                );
+            }
+            // A corrupt NAL header (forbidden_zero_bit, nuh_layer_id) is refused.
+            for mask in [0x80_u8, 0x01] {
+                let mut record = config.description.clone();
+                record[start + 5] |= mask;
+                assert!(HevcDecoderConfig::from_extradata(&record).is_none());
+            }
+        }
+        // VPS and PPS swapped between their arrays (each array type unchanged).
+        let nals: Vec<&[u8]> = starts
+            .iter()
+            .map(|&start| {
+                let len = usize::from(u16::from_be_bytes([
+                    config.description[start + 3],
+                    config.description[start + 4],
+                ]));
+                &config.description[start + 5..start + 5 + len]
+            })
+            .collect();
+        assert!(HevcDecoderConfig::from_sets(nals[2], nals[1], nals[0]).is_none());
+        assert!(HevcDecoderConfig::from_sets(nals[0], nals[1], nals[0]).is_none());
+        assert!(HevcDecoderConfig::from_sets(nals[0], nals[1], nals[2]).is_some());
     }
     #[test]
     fn hevc_codec_strings_follow_iso_14496_15() {

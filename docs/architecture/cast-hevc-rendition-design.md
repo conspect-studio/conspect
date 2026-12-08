@@ -76,7 +76,11 @@ and every output, budgeted and lingering like every other routed key.
   parent's H.264, which is always the right bus. The receiver re-creates its MediaSource
   when a lease's video codec changes. The follower retries alignment on the next parent take
   or after `ALIGN_RETRY_TICKS`.
-- **F5 — HLS cast packager HEVC**: its own PR; the HLS rung stays H.264 until it lands.
+- **F5 — HLS cast HEVC**, in two parts. *Packaging (done):* `CastPackager` and its validator
+  carry HEVC (`CastVideoCodec::Hevc`: `hvc1`/`hvcC` init, `hvc1.*` `CODECS`, length-prefixed
+  samples, IDR-only segment starts, a new init behind a discontinuity). *Delivery (open):* a
+  packager sink for the follower, its stream URL, the ladder's offer and the receiver's HLS
+  acceptance check. Until it lands the HLS rung stays H.264.
 
 Ladder selection is unchanged: `attach_moq` passes the receiver's MSE families; the engine
 offers the first family it serves **aligned** now.

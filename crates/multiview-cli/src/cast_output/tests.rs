@@ -79,6 +79,7 @@ fn setup(dir: &Path, gate: &Arc<CastGate>, epoch: SharedEpoch, audio: bool) -> C
         gate: Arc::clone(gate),
         epoch,
         video: CastVideoConfig {
+            codec: multiview_output::hls::cast::CastVideoCodec::H264,
             time_base: VIDEO_TB,
             width: 1920,
             height: 1080,

@@ -1,6 +1,6 @@
 //! The Cast packager: HLS with CMAF fMP4 segments, written to a directory.
 //!
-//! [`CastPackager`] takes the encoder's H.264 access units, the AAC frames of
+//! [`CastPackager`] takes the encoder's H.264 or HEVC access units, the AAC frames of
 //! every audio rendition and (optionally) subtitle cues, and publishes, in one
 //! directory, a `master.m3u8`, a `video.m3u8`, one audio playlist per audio
 //! rendition and one `WebVTT` playlist per subtitle rendition. Video and audio
@@ -73,6 +73,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use multiview_core::time::{rescale, MediaTime, Rational};
+use multiview_ffmpeg::codec_metadata::HevcDecoderConfig;
 
 use super::cmaf::{self, Sample};
 use super::subtitle::{
@@ -130,9 +131,21 @@ pub const MAX_CAST_AUDIO_RENDITIONS: usize = 16;
 /// Most subtitle renditions one packager carries (`MAX_SUBTITLE_SLOTS`).
 pub const MAX_CAST_SUBTITLE_RENDITIONS: usize = 8;
 
+/// The video codec of a cast rendition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CastVideoCodec {
+    /// H.264 / AVC (`avc1`).
+    #[default]
+    H264,
+    /// H.265 / HEVC (`hvc1`).
+    Hevc,
+}
+
 /// The video rendition of a [`CastPackager`].
 #[derive(Debug, Clone)]
 pub struct CastVideoConfig {
+    /// The codec of every access unit pushed.
+    pub codec: CastVideoCodec,
     /// Seconds per `pts` / `dts` unit, e.g. `1001/30000`.
     pub time_base: Rational,
     /// Coded width in pixels (`RESOLUTION`, `tkhd`, `avc1`).
@@ -143,7 +156,7 @@ pub struct CastVideoConfig {
     /// segments.
     pub bit_rate: Option<u64>,
     /// The encoder's out-of-band codec configuration: SPS + PPS as Annex B
-    /// NAL units or as an `avcC` record. In-band parameter sets on a keyframe
+    /// NAL units or as an `avcC` record (HEVC: VPS + SPS + PPS or `hvcC`). In-band parameter sets on a keyframe
     /// always take precedence.
     pub extradata: Option<Vec<u8>>,
 }
@@ -230,7 +243,7 @@ pub struct CastPackagerConfig {
     pub wall_anchor: Option<(i64, i64)>,
 }
 
-/// One H.264 access unit, Annex B or AVCC framed.
+/// One H.264 or HEVC access unit, Annex B or length-prefixed.
 #[derive(Debug, Clone, Copy)]
 pub struct VideoUnit<'a> {
     /// Presentation timestamp in the video time base.
@@ -570,6 +583,12 @@ impl VideoClock {
     }
 }
 
+/// The `hvcC` and codec string of a closed HEVC segment's parameter sets.
+fn hevc_config(closed: &ClosedVideo) -> Result<HevcDecoderConfig> {
+    cmaf::hevc_decoder_config(&closed.vps, &closed.sps, &closed.pps)
+        .ok_or_else(|| Error::Output("cast packager: unusable HEVC parameter sets".to_owned()))
+}
+
 /// One buffered video sample of the open segment.
 #[derive(Debug)]
 struct PendingSample {
@@ -587,6 +606,8 @@ struct OpenVideo {
     samples: Vec<PendingSample>,
     /// The segment follows a gap.
     after_gap: bool,
+    /// Empty for H.264.
+    vps: Vec<u8>,
     sps: Vec<u8>,
     pps: Vec<u8>,
 }
@@ -603,6 +624,7 @@ struct ClosedVideo {
     duration_ticks: u64,
     samples: Vec<Sample>,
     after_gap: bool,
+    vps: Vec<u8>,
     sps: Vec<u8>,
     pps: Vec<u8>,
 }
@@ -612,10 +634,12 @@ struct VideoState {
     config: CastVideoConfig,
     clock: VideoClock,
     /// The parameter sets in force (in-band, else from extradata).
+    vps: Option<Vec<u8>>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
-    /// The parameter sets of the newest init file and that file's name.
-    init: Option<(Vec<u8>, Vec<u8>, String)>,
+    /// The parameter sets (VPS, SPS, PPS) of the newest init file and that
+    /// file's name.
+    init: Option<([Vec<u8>; 3], String)>,
     next_init_index: u64,
     open: Option<OpenVideo>,
     last_dts: Option<i64>,
@@ -849,13 +873,20 @@ impl CastPackager {
         if config.window == 0 || config.target_segment_ns <= 0 {
             return Err(bad("window and target segment duration must be positive"));
         }
-        let (sps, pps) = match config.video.extradata.as_deref() {
-            None | Some([]) => (None, None),
-            Some(extradata) => {
-                let (sps, pps) = cmaf::avcc_or_annexb_parameter_sets(extradata)
-                    .ok_or_else(|| bad("the video extradata holds no SPS and PPS"))?;
-                (Some(sps), Some(pps))
-            }
+        let (vps, sps, pps) = match config.video.extradata.as_deref() {
+            None | Some([]) => (None, None, None),
+            Some(extradata) => match config.video.codec {
+                CastVideoCodec::H264 => {
+                    let (sps, pps) = cmaf::avcc_or_annexb_parameter_sets(extradata)
+                        .ok_or_else(|| bad("the video extradata holds no SPS and PPS"))?;
+                    (None, Some(sps), Some(pps))
+                }
+                CastVideoCodec::Hevc => {
+                    let (vps, sps, pps) = cmaf::hevc_parameter_sets(extradata)
+                        .ok_or_else(|| bad("the video extradata holds no VPS, SPS and PPS"))?;
+                    (Some(vps), Some(sps), Some(pps))
+                }
+            },
         };
         // Fixed for the packager's lifetime: `EXT-X-TARGETDURATION` must not
         // change within a live playlist (RFC 8216 §4.4.3.1). Chosen up front
@@ -900,6 +931,7 @@ impl CastPackager {
             video: VideoState {
                 clock: VideoClock::new(config.video.time_base),
                 config: config.video,
+                vps,
                 sps,
                 pps,
                 init: None,
@@ -1037,7 +1069,7 @@ impl AudioState {
 }
 
 impl CastPackager {
-    /// Feed one H.264 access unit (decode order).
+    /// Feed one access unit of the configured codec (decode order).
     ///
     /// # Errors
     /// Returns [`Error::Output`] when the unit cannot be parsed, a timestamp
@@ -1062,9 +1094,15 @@ impl CastPackager {
         }
         self.video.last_dts = Some(unit.dts);
 
-        let access_unit = cmaf::h264_access_unit(unit.data, None)?;
+        let access_unit = match self.video.config.codec {
+            CastVideoCodec::H264 => cmaf::h264_access_unit(unit.data, None)?,
+            CastVideoCodec::Hevc => cmaf::hevc_access_unit(unit.data, None)?,
+        };
         // In-band parameter sets always win over the ones in force (they
         // take effect at the next IDR, which then cuts the segment).
+        if let Some(vps) = access_unit.vps {
+            self.video.vps = Some(vps);
+        }
         if let Some(sps) = access_unit.sps {
             self.video.sps = Some(sps);
         }
@@ -1098,18 +1136,25 @@ impl CastPackager {
     /// sets, drop everything else.
     fn try_start_run(&mut self, sample: PendingSample) -> Result<()> {
         let startable = sample.sync && sample.dts >= 0 && sample.pts >= 0;
-        if !startable || self.video.sps.is_none() || self.video.pps.is_none() {
+        let without_sets = self.video.sps.is_none()
+            || self.video.pps.is_none()
+            || (self.video.config.codec == CastVideoCodec::Hevc && self.video.vps.is_none());
+        if !startable || without_sets {
             // Audio older than this unit can never be part of the stream.
             for audio in &mut self.audio {
                 audio.drop_before(sample.pts, self.video.clock.tb);
             }
         }
-        if self.video.sps.is_none() || self.video.pps.is_none() {
+        if without_sets {
             self.video.skipped_without_sets = self.video.skipped_without_sets.saturating_add(1);
             if self.video.skipped_without_sets >= MAX_UNITS_WITHOUT_PARAMETER_SETS {
-                return Err(Error::Output(
-                    "cast packager: no H.264 parameter sets in-band or in extradata".to_owned(),
-                ));
+                let codec = match self.video.config.codec {
+                    CastVideoCodec::H264 => "H.264",
+                    CastVideoCodec::Hevc => "HEVC",
+                };
+                return Err(Error::Output(format!(
+                    "cast packager: no {codec} parameter sets in-band or in extradata"
+                )));
             }
             return Ok(());
         }
@@ -1162,6 +1207,7 @@ impl CastPackager {
         self.video.open = Some(OpenVideo {
             samples: vec![first],
             after_gap,
+            vps: self.video.vps.clone().unwrap_or_default(),
             sps: self.video.sps.clone().unwrap_or_default(),
             pps: self.video.pps.clone().unwrap_or_default(),
         });
@@ -1174,7 +1220,8 @@ impl CastPackager {
         let Some(open) = self.video.open.as_ref() else {
             return false;
         };
-        let sets_changed = self.video.sps.as_deref() != Some(open.sps.as_slice())
+        let sets_changed = self.video.vps.as_deref().unwrap_or_default() != open.vps.as_slice()
+            || self.video.sps.as_deref() != Some(open.sps.as_slice())
             || self.video.pps.as_deref() != Some(open.pps.as_slice());
         if sets_changed || self.config_change_pending {
             return true;
@@ -1297,6 +1344,7 @@ impl CastPackager {
             duration_ticks,
             samples,
             after_gap: open.after_gap,
+            vps: open.vps,
             sps: open.sps,
             pps: open.pps,
         });
@@ -1388,11 +1436,12 @@ impl CastPackager {
             .map(|(wall_ns, anchor_ns)| wall_ns.saturating_add(media_ns.saturating_sub(anchor_ns)))
     }
 
-    /// Make sure the init file for `sps` / `pps` exists; returns its name
-    /// and whether it replaced an earlier init.
-    fn ensure_video_init(&mut self, sps: &[u8], pps: &[u8]) -> Result<(String, bool)> {
-        if let Some((cur_sps, cur_pps, name)) = self.video.init.as_ref() {
-            if cur_sps == sps && cur_pps == pps {
+    /// Make sure the init file for these parameter sets exists; returns its
+    /// name and whether it replaced an earlier init.
+    fn ensure_video_init(&mut self, closed: &ClosedVideo) -> Result<(String, bool)> {
+        let (vps, sps, pps) = (&closed.vps, &closed.sps, &closed.pps);
+        if let Some(([cur_vps, cur_sps, cur_pps], name)) = self.video.init.as_ref() {
+            if cur_vps == vps && cur_sps == sps && cur_pps == pps {
                 return Ok((name.clone(), false));
             }
         }
@@ -1400,17 +1449,24 @@ impl CastPackager {
             "init-v-{}-{}.mp4",
             self.generation, self.video.next_init_index
         );
-        let bytes = cmaf::video_init_segment(
+        let (timescale, width, height) = (
             self.video.clock.timescale,
             self.video.config.width,
             self.video.config.height,
-            sps,
-            pps,
         );
+        let bytes = match self.video.config.codec {
+            CastVideoCodec::H264 => cmaf::video_init_segment(timescale, width, height, sps, pps),
+            CastVideoCodec::Hevc => cmaf::hevc_video_init_segment(
+                timescale,
+                width,
+                height,
+                &hevc_config(closed)?.description,
+            ),
+        };
         write_renamed(&self.dir.join(&name), &bytes)?;
         self.video.next_init_index = self.video.next_init_index.saturating_add(1);
         let replaced = self.video.init.is_some();
-        self.video.init = Some((sps.to_vec(), pps.to_vec(), name.clone()));
+        self.video.init = Some(([vps.clone(), sps.clone(), pps.clone()], name.clone()));
         self.inits.push(name.clone());
         Ok((name, replaced))
     }
@@ -1464,7 +1520,7 @@ impl CastPackager {
     fn publish_pair(&mut self, closed: &ClosedVideo, frames: Vec<Vec<AudioFrame>>) -> Result<()> {
         let sequence = self.next_sequence;
         let mfhd = u32::try_from(sequence.saturating_add(1)).unwrap_or(u32::MAX);
-        let (init_name, init_replaced) = self.ensure_video_init(&closed.sps, &closed.pps)?;
+        let (init_name, init_replaced) = self.ensure_video_init(closed)?;
         for rendition in 0..self.audio.len() {
             self.ensure_audio_init(rendition)?;
         }
@@ -1549,7 +1605,7 @@ impl CastPackager {
             subtitles: subtitle_names,
             video_init: init_name,
         });
-        self.write_master(&closed.sps)?;
+        self.write_master(closed)?;
         self.retire_old_files()
     }
 }
@@ -1702,8 +1758,11 @@ impl CastPackager {
 
     /// Write `master.m3u8` the first time, and again when `CODECS` changes or
     /// a measured peak bit rate exceeds the advertised `BANDWIDTH`.
-    fn write_master(&mut self, sps: &[u8]) -> Result<()> {
-        let mut codecs = cmaf::avc1_codec_string(sps);
+    fn write_master(&mut self, closed: &ClosedVideo) -> Result<()> {
+        let mut codecs = match self.video.config.codec {
+            CastVideoCodec::H264 => cmaf::avc1_codec_string(&closed.sps),
+            CastVideoCodec::Hevc => hevc_config(closed)?.codec,
+        };
         let mut peak = self
             .video
             .config
@@ -1822,7 +1881,7 @@ impl CastPackager {
             }
             self.on_disk.pop_front();
         }
-        let current = self.video.init.as_ref().map(|(_, _, name)| name.clone());
+        let current = self.video.init.as_ref().map(|(_, name)| name.clone());
         let (on_disk, dir) = (&self.on_disk, &self.dir);
         let mut failed = None;
         self.inits.retain(|name| {
