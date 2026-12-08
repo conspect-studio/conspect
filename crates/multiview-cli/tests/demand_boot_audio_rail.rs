@@ -3,31 +3,21 @@
 //!
 //! The duplicate left the boot rail feeding a store nothing reads (its cursor
 //! parked), so it wedged, tripped the held-stall watchdog and reopened the
-//! origin forever. Its own file: thread counts need their own process.
+//! origin forever. Rail starts are counted by a synchronized, portable seam
+//! (`audio_rail_starts`), recorded on the starting thread before the decode
+//! thread spawns; the run's shutdown joins the demand worker and drains its
+//! in-flight starts, so every start is visible once `run_for` returns.
 #![cfg(feature = "ffmpeg")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
 
+use multiview_cli::audio::audio_rail_starts;
 use multiview_cli::pipeline::Pipeline;
 use multiview_config::MultiviewConfig;
 
-/// Per-source audio producers and the audio encode worker (Linux truncates
-/// `multiview-audio-<id>` to 15 bytes).
-fn audio_threads() -> usize {
-    std::fs::read_dir("/proc/self/task")
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter_map(|task| std::fs::read_to_string(task.path().join("comm")).ok())
-        .filter(|name| name.trim() == "multiview-audio")
-        .count()
-}
-
-/// The most audio threads alive at once over a run bound to `source`.
-async fn peak_audio_threads(source: &str, dir: &std::path::Path) -> usize {
+/// Run a pipeline bound to one audio source `id` for a bounded run.
+async fn run_bound(id: &str, source: &str, dir: &std::path::Path) {
     let doc = format!(
         r##"schema_version = 1
 [canvas]
@@ -44,13 +34,13 @@ columns = ["1fr"]
 rows = ["1fr"]
 areas = ["a"]
 [[sources]]
-id = "s"
+id = "{id}"
 {source}
 [[cells]]
 id = "cell"
 area = "a"
 [cells.source]
-input_id = "s"
+input_id = "{id}"
 [[outputs]]
 kind = "hls"
 path = "{}"
@@ -62,21 +52,7 @@ segment_ms = 1000
     let config = MultiviewConfig::load_from_toml(&doc).expect("fixture parses");
     let mut pipeline = Pipeline::build(&config).expect("builds");
     pipeline.enable_program_audio();
-    let done = Arc::new(AtomicBool::new(false));
-    let sampler = std::thread::spawn({
-        let done = Arc::clone(&done);
-        move || {
-            let mut peak = 0;
-            while !done.load(Ordering::Acquire) {
-                peak = peak.max(audio_threads());
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            peak
-        }
-    });
     pipeline.run_for(75).await.expect("bounded run");
-    done.store(true, Ordering::Release);
-    sampler.join().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -88,16 +64,16 @@ async fn a_boot_audio_rail_is_not_started_twice() {
     std::thread::spawn(move || for _stream in listener.incoming() {});
 
     let dir = tempfile::tempdir().unwrap();
-    // `bars` has no audio producer thread: this is the run's own baseline.
-    let baseline = peak_audio_threads("kind = \"bars\"", dir.path()).await;
-    let with_rail = peak_audio_threads(
+    let id = "boot-audio-691";
+    run_bound(
+        id,
         &format!("kind = \"hls\"\nurl = \"http://[::1]:{port}/a.m3u8\""),
         dir.path(),
     )
     .await;
     assert_eq!(
-        with_rail,
-        baseline + 1,
-        "one audio source runs exactly one audio rail (baseline {baseline})"
+        audio_rail_starts(id),
+        1,
+        "one audio source bound at startup starts exactly one audio rail"
     );
 }

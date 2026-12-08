@@ -1804,6 +1804,35 @@ fn audio_srt_reader(plan: &AudioIngestPlan) -> Option<crate::srt_ingest::SrtRead
         .ok()
 }
 
+/// Audio rail starts per source id this process (issue #691 test seam).
+static AUDIO_RAIL_STARTS: std::sync::Mutex<Option<std::collections::HashMap<String, usize>>> =
+    std::sync::Mutex::new(None);
+
+/// Record one audio rail start for `id`. Called on the starting thread, before
+/// the decode thread spawns, so a reader that has joined the starter sees it.
+/// A rail start is a control-plane event, never on the output clock (inv #1).
+pub(crate) fn note_audio_rail_start(id: &str) {
+    let mut starts = AUDIO_RAIL_STARTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *starts
+        .get_or_insert_with(std::collections::HashMap::new)
+        .entry(id.to_owned())
+        .or_default() += 1;
+}
+
+/// How many audio rails this process started for `id` (test seam, #691).
+#[doc(hidden)]
+#[must_use]
+pub fn audio_rail_starts(id: &str) -> usize {
+    AUDIO_RAIL_STARTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|starts| starts.get(id).copied())
+        .unwrap_or(0)
+}
+
 /// Drive a source's audio decode under the supervised-reconnect bracket: open +
 /// decode the source's best audio stream into `store` (resampling to the
 /// canonical 48 kHz stereo format), reconnecting a *live* source on EOF/error

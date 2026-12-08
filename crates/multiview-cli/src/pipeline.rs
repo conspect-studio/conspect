@@ -12317,6 +12317,7 @@ impl IngestSupervisor {
             // fails (the closure owning it is dropped) — no orphaned latch (ADR-W018 §5).
             let exit_guard = crate::live_sources::ExitGuard::new(&exited);
             let thread_stop = Arc::clone(&stop);
+            crate::audio::note_audio_rail_start(&id);
             let builder = std::thread::Builder::new().name(format!("multiview-audio-{id}"));
             match builder.spawn(move || {
                 let _exit = exit_guard;
@@ -12990,6 +12991,7 @@ fn spawn_live_audio(
     let exit_guard = crate::live_sources::ExitGuard::new(&exited);
     let thread_stop = Arc::clone(stop);
     let thread_store = Arc::clone(&store);
+    crate::audio::note_audio_rail_start(&id);
     match std::thread::Builder::new()
         .name(format!("multiview-audio-{id}"))
         .spawn(move || {
@@ -13317,6 +13319,7 @@ impl crate::source_rails::RailSpawner for DemandSpawner {
         }
         let stop = crate::source_rails::register(&self.registry, &format!("{}/audio", source.id));
         let thread_store = Arc::clone(&store);
+        crate::audio::note_audio_rail_start(&source.id);
         let handle = std::thread::Builder::new()
             .name(format!("multiview-audio-{}", source.id))
             .spawn(move || {
