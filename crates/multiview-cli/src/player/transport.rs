@@ -249,7 +249,9 @@ pub enum PlayerAction {
 pub enum LoadThen {
     /// Park on the new in-point, `Cued`.
     Cue,
-    /// Continue `Playing` / `Vamping` on the new clip; anything else lands `Cued`.
+    /// Continue `Playing` / `Vamping` on the new clip and start `Playing` from
+    /// `Idle` (no clip bound yet); a deliberately cued, paused, stopped or
+    /// ended player lands `Cued`.
     Resume,
 }
 
@@ -400,7 +402,14 @@ impl MediaPlayer {
     /// stamp is anchored at (the audio `start_anchor` uses the same tick).
     pub fn rebind(&mut self, geometry: PlayoutGeometry, then: LoadThen, commit_tick: i64) -> i64 {
         self.state = match (then, self.state) {
-            (LoadThen::Resume, MediaPlayerState::Playing) => MediaPlayerState::Playing,
+            // `resume` is "land and resume playback" (the API contract): a
+            // playing player keeps playing, and so does a player with no clip
+            // yet (`Idle`: nothing was paused or cued by anyone). A refreshing
+            // VT fill after an engine restart starts on its first load
+            // instead of parking every later refresh on a still frame.
+            (LoadThen::Resume, MediaPlayerState::Playing | MediaPlayerState::Idle) => {
+                MediaPlayerState::Playing
+            }
             (LoadThen::Resume, MediaPlayerState::Vamping { .. }) => {
                 MediaPlayerState::Vamping { exit_armed: false }
             }

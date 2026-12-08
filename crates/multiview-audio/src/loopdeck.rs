@@ -491,6 +491,20 @@ impl LoopDeck {
         self.state = DeckState::Vamping { exit_armed: false };
     }
 
+    /// Begin vamping with a pending re-cue (latched by [`LoopDeck::stop`])
+    /// anchored at absolute frame `head`: the loop head plays at `head` rather
+    /// than at whichever frame is read next, so a deck that starts with its
+    /// video (a clip committed straight into playout) shares the video's start
+    /// instant regardless of when the audio thread runs. Without a pending
+    /// re-cue this is [`LoopDeck::vamp`] (the phase is held).
+    pub fn vamp_from(&mut self, head: u64) {
+        self.state = DeckState::Vamping { exit_armed: false };
+        if self.needs_rephase.get() {
+            self.phase.set(head);
+            self.needs_rephase.set(false);
+        }
+    }
+
     /// Pause: contribute silence (the bus mixes nothing for this source) until a
     /// fresh `vamp`. Click-free on resume (silence, not a frozen DC sample).
     pub fn pause(&mut self) {
