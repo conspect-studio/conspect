@@ -17219,7 +17219,9 @@ fn build_media_player_boot_with_state(
                 || std::path::PathBuf::from(&asset.path),
                 |root| std::path::Path::new(root).join(&asset.path),
             );
-            let mut spec = crate::player::ClipSpec::new(path, crate::player::LoadThen::Resume);
+            // The boot default lands cued (the player is `Idle` at boot; `Cue`
+            // keeps the default from starting playout by itself).
+            let mut spec = crate::player::ClipSpec::new(path, crate::player::LoadThen::Cue);
             spec.asset_id = Some(asset_id.to_owned());
             spec.reference = Some(crate::player::SlotReference::Asset {
                 id: asset_id.to_owned(),
