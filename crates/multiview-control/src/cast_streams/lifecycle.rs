@@ -6,6 +6,7 @@
 //! No lock is held across an `.await`: the wait polls the routing snapshot
 //! (a wait-free load) and a non-blocking event subscription.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::output_routing::{OutputTakeRequest, RoutedFeed, TakeSubmitError, CAST_TAKE_PREFIX};
@@ -163,6 +164,31 @@ pub fn recheck_now(state: &AppState) {
     super::reauth::recheck_all(state, "cast");
 }
 
+/// Log each cast output whose engine-minted set (or count of unrequested
+/// changes) moved since `watches` last saw it: a minted label refuses every
+/// push rung on the output, so the reason must be visible. Runs here, on the
+/// control plane, so the bake consumer never snapshots or logs.
+fn report_minted(state: &AppState, watches: &mut HashMap<String, super::identity::MintedWatch>) {
+    let Some(engine) = state.cast_engine.as_ref() else {
+        return;
+    };
+    for output in engine.outputs() {
+        let Some(labels) = engine.labels(&output.id) else {
+            continue;
+        };
+        let watch = watches.entry(output.id.clone()).or_default();
+        if let Some(change) = watch.observe(&labels) {
+            tracing::info!(
+                output = %output.id,
+                minted = ?change.minted,
+                unrequested = change.unrequested,
+                reason = change.reason.map(super::identity::UnrequestedReason::as_str),
+                "cast labels: engine-minted components changed (a minted component refuses MoQ/WebRTC/SRT until a requested take re-labels it)"
+            );
+        }
+    }
+}
+
 /// Start the one 5 s sweep task (idempotent per registry).
 pub(crate) fn spawn_sweeper(state: &AppState) {
     if !state.cast_streams.claim_sweeper() {
@@ -176,6 +202,7 @@ pub(crate) fn spawn_sweeper(state: &AppState) {
     runtime.spawn(async move {
         let mut tick = tokio::time::interval(super::SWEEP_PERIOD);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut minted = HashMap::new();
         loop {
             tick.tick().await;
             if weak.strong_count() <= 1 {
@@ -187,6 +214,7 @@ pub(crate) fn spawn_sweeper(state: &AppState) {
             // owner's current grants (a re-scoped or revoked key, a feed
             // change no take path saw).
             recheck_now(&state);
+            report_minted(&state, &mut minted);
             crate::routes::cast_sessions::reap_streamless_sessions(&state);
         }
     });

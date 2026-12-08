@@ -1351,6 +1351,18 @@ transport session that only the receiver opens: the engine-side bound it would s
 subscription and 64 MiB in total, asserted by the chaos test above. The `clock` the ladder answers is unchanged;
 the lease's own `clock_wall_micros` stays `null`, as decision 2 allows (the receiver uses the ladder's `clock`).
 
+#### Reporting minted labels (design note, invariant #1)
+
+The labeller runs on the bake consumer once per tick. A tick with no change
+takes no lock, allocates nothing and writes no log. It therefore never
+snapshots the minted set. For an unrequested change it stores one atomic
+(a count and the reason) in `OutputLabels`. The control plane's 5 s cast
+sweep compares each output's minted set and that count with what it saw
+last, and logs only a difference. Changes within one sweep period are
+reported together, with the latest reason. Proof: an allocation counter
+around the unchanged tick, and a chaos test that stalls a control-plane
+writer while the labeller runs.
+
 ### 12. Slice 5 engine (design note, as built)
 
 The engine half of the WebRTC rung. The receiver's `rtc.js`, its media-element hook and its harness pin are a

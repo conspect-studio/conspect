@@ -257,6 +257,103 @@ impl ChangeList {
 /// registered for it, per component.
 type OpRequest = (String, Vec<(Component, u64)>);
 
+/// Why the engine changed an output by itself (diagnostics only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnrequestedReason {
+    /// A fallback or stale move landed with no take pending for it.
+    KeyMove,
+    /// The output's audio stage fell back.
+    AudioFallback,
+    /// The output's video fell back.
+    Fallback,
+}
+
+impl UnrequestedReason {
+    /// The log name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KeyMove => "key_move",
+            Self::AudioFallback => "audio_fallback",
+            Self::Fallback => "fallback",
+        }
+    }
+
+    const fn code(self) -> u64 {
+        match self {
+            Self::KeyMove => 1,
+            Self::AudioFallback => 2,
+            Self::Fallback => 3,
+        }
+    }
+
+    const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyMove),
+            2 => Some(Self::AudioFallback),
+            3 => Some(Self::Fallback),
+            _ => None,
+        }
+    }
+}
+
+/// A change [`MintedWatch::observe`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MintedChange {
+    /// The components now engine-minted (empty: all cleared again).
+    pub minted: Vec<Component>,
+    /// Unrequested changes the labeller has noted on this output.
+    pub unrequested: u64,
+    /// The latest one's reason.
+    pub reason: Option<UnrequestedReason>,
+}
+
+/// One observer's memory of an output's minted set, for reporting changes.
+/// It snapshots (allocates), so it belongs to a control-plane task, never to
+/// the bake consumer (invariant #1).
+#[derive(Debug, Default)]
+pub struct MintedWatch {
+    labels: Option<Arc<OutputLabels>>,
+    minted: Vec<Component>,
+    unrequested: u64,
+}
+
+impl MintedWatch {
+    /// What changed since the last observation of `labels`: the minted set,
+    /// or the count of unrequested changes (so a change minted and cleared
+    /// between two observations is still reported). Another engine run
+    /// (other `labels`) starts afresh. `None`: nothing to say.
+    pub fn observe(&mut self, labels: &Arc<OutputLabels>) -> Option<MintedChange> {
+        if !self
+            .labels
+            .as_ref()
+            .is_some_and(|seen| Arc::ptr_eq(seen, labels))
+        {
+            *self = Self {
+                labels: Some(Arc::clone(labels)),
+                ..Self::default()
+            };
+        }
+        let (unrequested, reason) = labels.unrequested();
+        let minted: Vec<Component> = labels
+            .current()
+            .into_iter()
+            .filter(|(_, id)| id & ENGINE_MINTED != 0)
+            .map(|(c, _)| c)
+            .collect();
+        if minted == self.minted && unrequested == self.unrequested {
+            return None;
+        }
+        self.minted.clone_from(&minted);
+        self.unrequested = unrequested;
+        Some(MintedChange {
+            minted,
+            unrequested,
+            reason,
+        })
+    }
+}
+
 /// The published change lists of one output for one engine run.
 ///
 /// One writer (the bake consumer); any number of lock-free readers (the
@@ -276,6 +373,9 @@ pub struct OutputLabels {
     /// [`MAX_OP_REQUESTS`]): the identities registered for it, per
     /// component. Same single writer as `requested`.
     by_op: SwapCell<Arc<Vec<OpRequest>>>,
+    /// `count << 8 | reason` of the unrequested changes. One writer (the
+    /// bake consumer), one atomic store per change.
+    unrequested: AtomicU64,
     /// Serializes the control-plane writers of `requested` (never taken by
     /// the bake consumer).
     expecting: Mutex<u64>,
@@ -293,6 +393,7 @@ impl Default for OutputLabels {
             labelled_through: AtomicU64::new(0),
             requested: SwapCell::from_pointee(Vec::new()),
             by_op: SwapCell::from_pointee(Vec::new()),
+            unrequested: AtomicU64::new(0),
             expecting: Mutex::new(0),
         }
     }
@@ -379,6 +480,32 @@ impl OutputLabels {
         } else {
             engine_minted(id)
         }
+    }
+
+    /// Note an unrequested change for diagnostics (the bake consumer only:
+    /// no lock, no allocation, no log).
+    pub fn note_unrequested(&self, reason: UnrequestedReason) {
+        let count = (self.unrequested.load(Ordering::Relaxed) >> 8).wrapping_add(1);
+        self.unrequested
+            .store((count << 8) | reason.code(), Ordering::Release);
+    }
+
+    /// `(unrequested changes noted, the latest one's reason)`.
+    #[must_use]
+    pub fn unrequested(&self) -> (u64, Option<UnrequestedReason>) {
+        let packed = self.unrequested.load(Ordering::Acquire);
+        (packed >> 8, UnrequestedReason::from_code(packed & 0xff))
+    }
+
+    /// Run `f` while the control-plane writer lock is held (tests: the
+    /// labelling path must make progress with a stalled writer).
+    #[doc(hidden)]
+    pub fn with_writers_stalled<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _serial = self
+            .expecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f()
     }
 
     /// Record `(first_tick, id)` on `component` (the bake consumer only).
@@ -954,6 +1081,30 @@ mod tests {
                 "never twice"
             );
         }
+    }
+
+    #[test]
+    fn the_minted_watch_reports_only_changes() {
+        let labels = Arc::new(OutputLabels::new());
+        let mut watch = MintedWatch::default();
+        assert_eq!(watch.observe(&labels), None);
+        labels.record(&Component::Audio, 0, 7);
+        assert_eq!(watch.observe(&labels), None, "requested: nothing minted");
+        labels.record(&Component::Audio, 5, engine_minted(7));
+        labels.note_unrequested(UnrequestedReason::AudioFallback);
+        let change = watch.observe(&labels).unwrap();
+        assert_eq!(change.minted, vec![Component::Audio]);
+        assert_eq!(change.unrequested, 1);
+        assert_eq!(change.reason, Some(UnrequestedReason::AudioFallback));
+        assert_eq!(watch.observe(&labels), None, "unchanged: said once");
+        labels.record(&Component::Audio, 9, 7);
+        assert_eq!(watch.observe(&labels).unwrap().minted, Vec::new());
+        // Minted and cleared between two observations: still reported.
+        labels.note_unrequested(UnrequestedReason::Fallback);
+        let change = watch.observe(&labels).unwrap();
+        assert_eq!((change.minted.len(), change.unrequested), (0, 2));
+        // Another run's labels start afresh.
+        assert_eq!(watch.observe(&Arc::new(OutputLabels::new())), None);
     }
 
     #[test]

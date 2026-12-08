@@ -643,9 +643,6 @@ struct LabelledOutput {
     unrequested: Option<u64>,
     /// The router's requested-take count last seen (see `label`).
     requested: Option<u64>,
-    /// The engine-minted components now on this output (log once each).
-    minted: Vec<multiview_control::cast_streams::identity::Component>,
-
     /// The control-plane requests this labeller already used.
     consumed: multiview_control::cast_streams::identity::Consumed,
 }
@@ -712,35 +709,6 @@ impl LabelledOutput {
             }
         }
     }
-
-    /// Say once which components turned engine-minted (and when they are
-    /// cleared again): a minted label refuses every push rung on this
-    /// output, so the reason must be visible. Allocates only on a change.
-    fn report_minted(&mut self, unrequested: u64, requested: u64) {
-        use multiview_control::cast_streams::identity::ENGINE_MINTED;
-        let current = self.labels.current();
-        let same = current
-            .iter()
-            .filter(|(_, id)| id & ENGINE_MINTED != 0)
-            .map(|(c, _)| c)
-            .eq(self.minted.iter());
-        if same {
-            return;
-        }
-        let now: Vec<_> = current
-            .into_iter()
-            .filter(|(_, id)| id & ENGINE_MINTED != 0)
-            .map(|(c, _)| c)
-            .collect();
-        tracing::info!(
-            output = self.index,
-            minted = ?now,
-            unrequested,
-            requested,
-            "cast labels: engine-minted components changed (a minted component refuses MoQ/WebRTC/SRT until a requested take re-labels it)"
-        );
-        self.minted = now;
-    }
 }
 
 impl CastLabeller {
@@ -771,7 +739,6 @@ impl CastLabeller {
                     track_inputs: Vec::new(),
                     unrequested: None,
                     requested: None,
-                    minted: Vec::new(),
                     consumed: multiview_control::cast_streams::identity::Consumed::default(),
                 })
                 .collect(),
@@ -819,6 +786,11 @@ impl CastLabeller {
             let forced = out.unrequested.is_some_and(|seen| seen != unrequested);
             let first = out.unrequested.is_none();
             out.unrequested = Some(unrequested);
+            // Diagnostics: one atomic store. The control plane snapshots the
+            // minted set and logs it, never this thread (invariant #1).
+            if let Some(reason) = router.cast_unrequested_reason(out.index).filter(|_| forced) {
+                out.labels.note_unrequested(reason);
+            }
             // A requested take applied (a re-take of the feed on air
             // included): every component labelled in the engine's range is
             // offered to the control plane's requests again. `label` clears
@@ -888,7 +860,6 @@ impl CastLabeller {
                 );
             }
             out.label_tracks(inputs, inputs_moved, retaken, op, from);
-            out.report_minted(unrequested, requested);
             out.labels.set_labelled_through(next);
         }
     }

@@ -9350,15 +9350,21 @@ fn retake_after_fallback(
             epoch: multiview_output::SharedEpoch::default(),
             labels: Arc::clone(&labels),
             index: 1,
-            tracks: Vec::new(),
+            tracks: vec![("commentary".into(), "bars".into())],
         }],
-        &[],
+        &["commentary".to_owned()],
     );
-    let no_tracks: Arc<Vec<String>> = Arc::new(Vec::new());
+    let track_inputs: Arc<Vec<String>> = Arc::new(vec!["bars".to_owned()]);
     let mut step = |x: &mut AudioHarness, t: &mut u64| {
         x.compose_layouts(*t);
         x.tick(*t);
-        labeller.label(&x.r, *t, &|_| None, &no_tracks);
+        labeller.label(&x.r, *t, &|_| None, &track_inputs);
+        // Invariant #1: the same pass again has nothing to change (clean,
+        // minted or re-cleared alike), so it must not touch the heap.
+        let steady = allocation_counter::measure(|| {
+            labeller.label(&x.r, *t, &|_| None, &track_inputs);
+        });
+        assert_eq!(steady.count_total, 0, "steady-state allocation at tick {t}");
         *t += 1;
     };
     let minted = |labels: &OutputLabels| -> Vec<Component> {
@@ -9484,6 +9490,67 @@ fn a_registered_re_take_restores_audio_and_clearance_after_a_fallback() {
     let (audio, minted) = retake_after_fallback(Retake::Registered);
     assert_eq!(audio, "src:bars", "the re-take restored the layout's audio");
     assert!(minted.is_empty(), "re-labelled: {minted:?}");
+}
+
+/// Chaos (invariant #1): a control-plane writer stalls while holding the
+/// labels' writer lock. The bake consumer keeps labelling every tick (the
+/// first pass and steady state) without waiting on it.
+#[test]
+fn labelling_never_waits_on_a_stalled_control_plane_writer() {
+    use multiview_control::cast_streams::identity::OutputLabels;
+    let encoded = Arc::new(AtomicUsize::new(0));
+    let open: OpenFn = Box::new(move |_| {
+        let enc: Box<dyn LiveEncoder> = Box::new(FakeEnc {
+            forced: false,
+            encoded: Arc::clone(&encoded),
+        });
+        Ok(enc)
+    });
+    let mut x = audio_harness(2, CADENCE, open);
+    let labels = Arc::new(OutputLabels::new());
+    let mut labeller = crate::cast_output::CastLabeller::new(
+        &[crate::cast_output::CastOutputEntry {
+            id: "cast-1".into(),
+            dir: std::path::PathBuf::new(),
+            gate: Arc::new(crate::cast_output::CastGate::new()),
+            width: 16,
+            height: 16,
+            fps: CADENCE,
+            codec: String::new(),
+            epoch: multiview_output::SharedEpoch::default(),
+            labels: Arc::clone(&labels),
+            index: 1,
+            tracks: Vec::new(),
+        }],
+        &[],
+    );
+    let inputs: Arc<Vec<String>> = Arc::new(Vec::new());
+    let start = x.run(0, 3);
+    let (held, is_held) = std::sync::mpsc::channel::<()>();
+    let (done, wait_done) = std::sync::mpsc::channel::<()>();
+    let stalled = {
+        let labels = Arc::clone(&labels);
+        std::thread::spawn(move || {
+            labels.with_writers_stalled(|| {
+                held.send(()).unwrap();
+                // Released early only so a regression fails, not hangs.
+                wait_done
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_ok()
+            })
+        })
+    };
+    is_held.recv().unwrap();
+    for t in start..start + 200 {
+        // A first pass, then steady state.
+        labeller.label(&x.r, t, &|_| None, &inputs);
+    }
+    done.send(()).unwrap();
+    assert!(
+        stalled.join().unwrap(),
+        "labelling finished while the writer lock was held"
+    );
+    assert_eq!(labels.labelled_through(), start + 199);
 }
 
 /// Cross-vendor review R1/R2: an applied take the control plane did not
