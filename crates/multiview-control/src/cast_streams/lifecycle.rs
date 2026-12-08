@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::cast_engine::CastEngine;
 use crate::output_routing::{OutputTakeRequest, RoutedFeed, TakeSubmitError, CAST_TAKE_PREFIX};
 use crate::state::AppState;
 
@@ -168,12 +169,22 @@ pub fn recheck_now(state: &AppState) {
 /// changes) moved since `watches` last saw it: a minted label refuses every
 /// push rung on the output, so the reason must be visible. Runs here, on the
 /// control plane, so the bake consumer never snapshots or logs.
-fn report_minted(state: &AppState, watches: &mut HashMap<String, super::identity::MintedWatch>) {
-    let Some(engine) = state.cast_engine.as_ref() else {
+///
+/// A watch holds its run's labels, so one whose output is not in the running
+/// engine (the run ended, or the output left) is dropped.
+fn report_minted(
+    engine: Option<&dyn CastEngine>,
+    watches: &mut HashMap<String, super::identity::MintedWatch>,
+) {
+    let Some(engine) = engine else {
+        watches.clear();
         return;
     };
-    for output in engine.outputs() {
+    let outputs = engine.outputs();
+    watches.retain(|id, _| outputs.iter().any(|output| output.id == *id));
+    for output in outputs {
         let Some(labels) = engine.labels(&output.id) else {
+            watches.remove(&output.id);
             continue;
         };
         let watch = watches.entry(output.id.clone()).or_default();
@@ -214,8 +225,81 @@ pub(crate) fn spawn_sweeper(state: &AppState) {
             // owner's current grants (a re-scoped or revoked key, a feed
             // change no take path saw).
             recheck_now(&state);
-            report_minted(&state, &mut minted);
+            report_minted(state.cast_engine.as_deref(), &mut minted);
             crate::routes::cast_sessions::reap_streamless_sessions(&state);
         }
     });
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use super::report_minted;
+    use crate::cast_engine::{CastEngine, CastEngineError, CastOutputStatus};
+    use crate::cast_streams::identity::OutputLabels;
+
+    #[derive(Default)]
+    struct Run(Mutex<Vec<(String, Arc<OutputLabels>)>>);
+
+    impl CastEngine for Run {
+        fn outputs(&self) -> Vec<CastOutputStatus> {
+            let run = self.0.lock().unwrap();
+            run.iter()
+                .map(|(id, _)| CastOutputStatus {
+                    id: id.clone(),
+                    dir: std::path::PathBuf::new(),
+                    active: false,
+                    ready: false,
+                    generation: 0,
+                    video_segments: 0,
+                    dropped_packets: 0,
+                    last_error: None,
+                    disabled: false,
+                    width: 16,
+                    height: 16,
+                    fps_num: 25,
+                    fps_den: 1,
+                })
+                .collect()
+        }
+        fn activate(&self, _: &str, _: bool) -> Result<u64, CastEngineError> {
+            Err(CastEngineError::NotRunning)
+        }
+        fn deactivate(&self, _: &str) -> Result<(), CastEngineError> {
+            Ok(())
+        }
+        fn labels(&self, id: &str) -> Option<Arc<OutputLabels>> {
+            let run = self.0.lock().unwrap();
+            run.iter()
+                .find(|(known, _)| known == id)
+                .map(|(_, labels)| Arc::clone(labels))
+        }
+    }
+
+    /// The minted watches never keep an ended run's labels alive.
+    #[test]
+    fn watches_of_outputs_that_left_are_dropped() {
+        let (a, b) = (Arc::new(OutputLabels::new()), Arc::new(OutputLabels::new()));
+        let run = Run::default();
+        *run.0.lock().unwrap() = vec![("a".into(), a.clone()), ("b".into(), b.clone())];
+        let mut watches = HashMap::new();
+        report_minted(Some(&run), &mut watches);
+        assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (3, 3));
+        run.0.lock().unwrap().pop();
+        report_minted(Some(&run), &mut watches);
+        assert_eq!((watches.len(), Arc::strong_count(&b)), (1, 1));
+        // The run ended: its slot is empty.
+        run.0.lock().unwrap().clear();
+        report_minted(Some(&run), &mut watches);
+        assert!(watches.is_empty());
+        assert_eq!(Arc::strong_count(&a), 1);
+        // No engine at all clears too.
+        *run.0.lock().unwrap() = vec![("a".into(), a.clone())];
+        report_minted(Some(&run), &mut watches);
+        report_minted(None, &mut watches);
+        assert!(watches.is_empty());
+    }
 }

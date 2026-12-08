@@ -302,9 +302,10 @@ impl UnrequestedReason {
 pub struct MintedChange {
     /// The components now engine-minted (empty: all cleared again).
     pub minted: Vec<Component>,
-    /// Unrequested changes the labeller has noted on this output.
+    /// Unrequested changes the labeller has published on this output.
     pub unrequested: u64,
-    /// The latest one's reason.
+    /// The latest one's reason, only when `unrequested` moved since the last
+    /// report (a minted set can also move without one: a re-pointed track).
     pub reason: Option<UnrequestedReason>,
 }
 
@@ -334,6 +335,14 @@ impl MintedWatch {
                 ..Self::default()
             };
         }
+        // A labeller pass publishing an unrequested change is odd-numbered
+        // while its records and its count are not both in place: read again
+        // next time, so a report never pairs one pass's reason with
+        // another's minted set.
+        let version = labels.publish_version();
+        if version % 2 != 0 {
+            return None;
+        }
         let (unrequested, reason) = labels.unrequested();
         let minted: Vec<Component> = labels
             .current()
@@ -341,9 +350,12 @@ impl MintedWatch {
             .filter(|(_, id)| id & ENGINE_MINTED != 0)
             .map(|(c, _)| c)
             .collect();
-        if minted == self.minted && unrequested == self.unrequested {
+        if labels.publish_version() != version
+            || (minted == self.minted && unrequested == self.unrequested)
+        {
             return None;
         }
+        let reason = reason.filter(|_| unrequested != self.unrequested);
         self.minted.clone_from(&minted);
         self.unrequested = unrequested;
         Some(MintedChange {
@@ -376,6 +388,9 @@ pub struct OutputLabels {
     /// `count << 8 | reason` of the unrequested changes. One writer (the
     /// bake consumer), one atomic store per change.
     unrequested: AtomicU64,
+    /// Odd while the bake consumer publishes an unrequested change
+    /// ([`Self::begin_unrequested`] to [`Self::end_unrequested`]).
+    publishing: AtomicU64,
     /// Serializes the control-plane writers of `requested` (never taken by
     /// the bake consumer).
     expecting: Mutex<u64>,
@@ -394,6 +409,7 @@ impl Default for OutputLabels {
             requested: SwapCell::from_pointee(Vec::new()),
             by_op: SwapCell::from_pointee(Vec::new()),
             unrequested: AtomicU64::new(0),
+            publishing: AtomicU64::new(0),
             expecting: Mutex::new(0),
         }
     }
@@ -482,15 +498,27 @@ impl OutputLabels {
         }
     }
 
-    /// Note an unrequested change for diagnostics (the bake consumer only:
-    /// no lock, no allocation, no log).
-    pub fn note_unrequested(&self, reason: UnrequestedReason) {
-        let count = (self.unrequested.load(Ordering::Relaxed) >> 8).wrapping_add(1);
-        self.unrequested
-            .store((count << 8) | reason.code(), Ordering::Release);
+    /// Start publishing unrequested changes, before their labels are
+    /// recorded (the bake consumer only; one atomic add, never waits).
+    pub fn begin_unrequested(&self) {
+        self.publishing.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// `(unrequested changes noted, the latest one's reason)`.
+    /// Finish it, after their labels are recorded: `changes` more
+    /// unrequested changes, the latest for `reason` (the bake consumer only:
+    /// no lock, no allocation, no log).
+    pub fn end_unrequested(&self, changes: u64, reason: UnrequestedReason) {
+        let count = (self.unrequested.load(Ordering::Relaxed) >> 8).wrapping_add(changes);
+        self.unrequested
+            .store((count << 8) | reason.code(), Ordering::Release);
+        self.publishing.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn publish_version(&self) -> u64 {
+        self.publishing.load(Ordering::Acquire)
+    }
+
+    /// `(unrequested changes published, the latest one's reason)`.
     #[must_use]
     pub fn unrequested(&self) -> (u64, Option<UnrequestedReason>) {
         let packed = self.unrequested.load(Ordering::Acquire);
@@ -1090,8 +1118,10 @@ mod tests {
         assert_eq!(watch.observe(&labels), None);
         labels.record(&Component::Audio, 0, 7);
         assert_eq!(watch.observe(&labels), None, "requested: nothing minted");
+        labels.begin_unrequested();
         labels.record(&Component::Audio, 5, engine_minted(7));
-        labels.note_unrequested(UnrequestedReason::AudioFallback);
+        assert_eq!(watch.observe(&labels), None, "half published: wait");
+        labels.end_unrequested(1, UnrequestedReason::AudioFallback);
         let change = watch.observe(&labels).unwrap();
         assert_eq!(change.minted, vec![Component::Audio]);
         assert_eq!(change.unrequested, 1);
@@ -1100,9 +1130,13 @@ mod tests {
         labels.record(&Component::Audio, 9, 7);
         assert_eq!(watch.observe(&labels).unwrap().minted, Vec::new());
         // Minted and cleared between two observations: still reported.
-        labels.note_unrequested(UnrequestedReason::Fallback);
+        labels.begin_unrequested();
+        labels.end_unrequested(2, UnrequestedReason::Fallback);
         let change = watch.observe(&labels).unwrap();
-        assert_eq!((change.minted.len(), change.unrequested), (0, 2));
+        assert_eq!((change.minted.len(), change.unrequested), (0, 3));
+        // A set moving without an unrequested change carries no old reason.
+        labels.record(&Component::Audio, 12, engine_minted(7));
+        assert_eq!(watch.observe(&labels).unwrap().reason, None);
         // Another run's labels start afresh.
         assert_eq!(watch.observe(&Arc::new(OutputLabels::new())), None);
     }

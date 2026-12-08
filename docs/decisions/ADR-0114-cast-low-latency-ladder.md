@@ -1355,11 +1355,17 @@ the lease's own `clock_wall_micros` stays `null`, as decision 2 allows (the rece
 
 The labeller runs on the bake consumer once per tick. A tick with no change
 takes no lock, allocates nothing and writes no log. It therefore never
-snapshots the minted set. For an unrequested change it stores one atomic
-(a count and the reason) in `OutputLabels`. The control plane's 5 s cast
-sweep compares each output's minted set and that count with what it saw
-last, and logs only a difference. Changes within one sweep period are
-reported together, with the latest reason. Proof: an allocation counter
+snapshots the minted set. When the router counted unrequested changes since
+the last pass, it adds all of them and the latest reason to `OutputLabels`,
+and marks the pass with an atomic version that is odd until its labels and
+that count are both recorded. The control plane's 5 s cast sweep compares
+each output's minted set and the count with what it saw last, and logs only
+a difference. It skips an output whose version is odd or moves during the
+read, so one report never mixes two passes. The reason is given only when
+the count moved. Changes within one sweep period are reported together, with
+the latest reason. The sweep drops what it holds for an output that is no
+longer in the running engine; changes of a run that ends before the next
+sweep are not reported. Proof: an allocation counter
 around the unchanged tick, and a chaos test that stalls a control-plane
 writer while the labeller runs.
 

@@ -785,12 +785,18 @@ impl CastLabeller {
             let unrequested = router.cast_unrequested(out.index);
             let forced = out.unrequested.is_some_and(|seen| seen != unrequested);
             let first = out.unrequested.is_none();
-            out.unrequested = Some(unrequested);
-            // Diagnostics: one atomic store. The control plane snapshots the
-            // minted set and logs it, never this thread (invariant #1).
-            if let Some(reason) = router.cast_unrequested_reason(out.index).filter(|_| forced) {
-                out.labels.note_unrequested(reason);
+            // Diagnostics: every change the router counted since the last
+            // pass, published around this pass's records with two atomics.
+            // The control plane snapshots and logs, never this thread
+            // (invariant #1).
+            let changes = unrequested.wrapping_sub(out.unrequested.unwrap_or(0));
+            let publish = router
+                .cast_unrequested_reason(out.index)
+                .filter(|_| changes != 0);
+            if publish.is_some() {
+                out.labels.begin_unrequested();
             }
+            out.unrequested = Some(unrequested);
             // A requested take applied (a re-take of the feed on air
             // included): every component labelled in the engine's range is
             // offered to the control plane's requests again. `label` clears
@@ -860,6 +866,9 @@ impl CastLabeller {
                 );
             }
             out.label_tracks(inputs, inputs_moved, retaken, op, from);
+            if let Some(reason) = publish {
+                out.labels.end_unrequested(changes, reason);
+            }
             out.labels.set_labelled_through(next);
         }
     }

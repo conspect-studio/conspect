@@ -9308,6 +9308,18 @@ enum Retake {
     Set,
 }
 
+/// The components of `labels` now engine-minted.
+fn minted_of(
+    labels: &multiview_control::cast_streams::identity::OutputLabels,
+) -> Vec<multiview_control::cast_streams::identity::Component> {
+    labels
+        .current()
+        .into_iter()
+        .filter(|(_, id)| id & multiview_control::cast_streams::identity::ENGINE_MINTED != 0)
+        .map(|(c, _)| c)
+        .collect()
+}
+
 /// mda001 2026-12-07 (cast-1 lost MoQ/WebRTC for good): output 1 on a layout
 /// whose audio is one source loses its private audio bus to an unrequested
 /// fallback (a wedged worker; on air a stalled consumer) and carries the
@@ -9324,9 +9336,7 @@ fn retake_after_fallback(
     Vec<multiview_control::cast_streams::identity::Component>,
 ) {
     use multiview_config::LayoutAudio;
-    use multiview_control::cast_streams::identity::{
-        identity, Component, OutputLabels, ENGINE_MINTED,
-    };
+    use multiview_control::cast_streams::identity::{identity, Component, OutputLabels};
     let encoded = Arc::new(AtomicUsize::new(0));
     let open: OpenFn = Box::new(move |_| {
         let enc: Box<dyn LiveEncoder> = Box::new(FakeEnc {
@@ -9355,25 +9365,34 @@ fn retake_after_fallback(
         &["commentary".to_owned()],
     );
     let track_inputs: Arc<Vec<String>> = Arc::new(vec!["bars".to_owned()]);
+    // Invariant #1: the one label pass of a tick on which nothing it reads
+    // moved (clean, minted or re-cleared alike) must not touch the heap.
+    let mut last = None;
+    let (mut steady_clean, mut steady_minted) = (0_u32, 0_u32);
     let mut step = |x: &mut AudioHarness, t: &mut u64| {
         x.compose_layouts(*t);
         x.tick(*t);
-        labeller.label(&x.r, *t, &|_| None, &track_inputs);
-        // Invariant #1: the same pass again has nothing to change (clean,
-        // minted or re-cleared alike), so it must not touch the heap.
-        let steady = allocation_counter::measure(|| {
+        let now = (
+            x.r.cast_unrequested(1),
+            x.r.cast_requested(1).0,
+            x.r.cast_video_fingerprint(1),
+            x.r.cast_audio_fingerprint(1),
+        );
+        if last.replace(now) == Some(now) {
+            let was_minted = !minted_of(&labels).is_empty();
+            let used = allocation_counter::measure(|| {
+                labeller.label(&x.r, *t, &|_| None, &track_inputs);
+            });
+            assert_eq!(used.count_total, 0, "steady-state allocation at tick {t}");
+            if was_minted {
+                steady_minted += 1;
+            } else {
+                steady_clean += 1;
+            }
+        } else {
             labeller.label(&x.r, *t, &|_| None, &track_inputs);
-        });
-        assert_eq!(steady.count_total, 0, "steady-state allocation at tick {t}");
+        }
         *t += 1;
-    };
-    let minted = |labels: &OutputLabels| -> Vec<Component> {
-        labels
-            .current()
-            .into_iter()
-            .filter(|(_, id)| id & ENGINE_MINTED != 0)
-            .map(|(c, _)| c)
-            .collect()
     };
     let wedged = Arc::new(AtomicBool::new(false));
     let wedge = Arc::clone(&wedged);
@@ -9408,7 +9427,7 @@ fn retake_after_fallback(
         step(&mut x, &mut t);
     }
     assert_eq!(x.h.snapshot().outputs[1].audio, "src:bars");
-    assert_eq!(minted(&labels), Vec::<Component>::new(), "requested");
+    assert_eq!(minted_of(&labels), Vec::<Component>::new(), "requested");
     let (requested, _) = x.r.cast_requested(1);
     let unrequested = x.r.cast_unrequested(1);
     // The bus fails by itself: an unrequested change back to the mix.
@@ -9427,9 +9446,9 @@ fn retake_after_fallback(
     }
     assert_eq!(x.h.snapshot().outputs[1].audio, "program", "fell back");
     assert!(
-        minted(&labels).contains(&Component::Audio),
+        minted_of(&labels).contains(&Component::Audio),
         "the fallback is engine-minted: {:?}",
-        minted(&labels)
+        minted_of(&labels)
     );
     // The worker recovers; the same layout is taken again, no audio.
     wedged.store(false, Ordering::Release);
@@ -9480,7 +9499,9 @@ fn retake_after_fallback(
     if how != Retake::Boot {
         assert!(x.r.cast_requested(1).0 > requested, "counted: {how:?}");
     }
-    (x.h.snapshot().outputs[1].audio.clone(), minted(&labels))
+    assert!(steady_minted > 0, "measured while minted");
+    assert!(steady_clean > 0, "measured while clean");
+    (x.h.snapshot().outputs[1].audio.clone(), minted_of(&labels))
 }
 
 /// The fix: a registered re-take restores the layout's audio AND re-labels
@@ -9551,6 +9572,53 @@ fn labelling_never_waits_on_a_stalled_control_plane_writer() {
         "labelling finished while the writer lock was held"
     );
     assert_eq!(labels.labelled_through(), start + 199);
+}
+
+/// Several outcomes between two label passes (and before the first) are all
+/// published, with the latest reason.
+#[test]
+fn every_unrequested_change_between_label_passes_is_published() {
+    use multiview_control::cast_streams::identity::{OutputLabels, UnrequestedReason};
+    let encoded = Arc::new(AtomicUsize::new(0));
+    let open: OpenFn = Box::new(move |_| {
+        let enc: Box<dyn LiveEncoder> = Box::new(FakeEnc {
+            forced: false,
+            encoded: Arc::clone(&encoded),
+        });
+        Ok(enc)
+    });
+    let mut x = audio_harness(2, CADENCE, open);
+    let labels = Arc::new(OutputLabels::new());
+    let mut labeller = crate::cast_output::CastLabeller::new(
+        &[crate::cast_output::CastOutputEntry {
+            id: "cast-1".into(),
+            dir: std::path::PathBuf::new(),
+            gate: Arc::new(crate::cast_output::CastGate::new()),
+            width: 16,
+            height: 16,
+            fps: CADENCE,
+            codec: String::new(),
+            epoch: multiview_output::SharedEpoch::default(),
+            labels: Arc::clone(&labels),
+            index: 1,
+            tracks: Vec::new(),
+        }],
+        &[],
+    );
+    let inputs: Arc<Vec<String>> = Arc::new(Vec::new());
+    let t = x.run(0, 3);
+    x.r.count_unrequested(1, UnrequestedReason::KeyMove);
+    x.r.count_unrequested(1, UnrequestedReason::Fallback);
+    labeller.label(&x.r, t, &|_| None, &inputs);
+    assert_eq!(labels.unrequested(), (2, Some(UnrequestedReason::Fallback)));
+    x.r.count_unrequested(1, UnrequestedReason::Fallback);
+    x.r.count_unrequested(1, UnrequestedReason::KeyMove);
+    x.r.count_unrequested(1, UnrequestedReason::AudioFallback);
+    labeller.label(&x.r, t + 1, &|_| None, &inputs);
+    let all = (5, Some(UnrequestedReason::AudioFallback));
+    assert_eq!(labels.unrequested(), all);
+    labeller.label(&x.r, t + 2, &|_| None, &inputs);
+    assert_eq!(labels.unrequested(), all, "published once");
 }
 
 /// Cross-vendor review R1/R2: an applied take the control plane did not
