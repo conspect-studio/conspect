@@ -225,7 +225,45 @@ fn requested_ids(
         let content = audio_slot_content(&choice, feed, layout_audio.as_ref());
         ids.push((Component::Audio, identity(&Component::Audio, &content)));
     }
+    // The discrete tracks the output carries, each at its accepted route
+    // input: a requested change re-labels a track the engine re-pointed
+    // by itself only when it carries exactly this again.
+    if let Some(config) = desired(state) {
+        for (name, input) in carried_tracks(&config, config_id) {
+            let component = Component::Track(name);
+            let id = identity(&component, &super::identity::track_content(&input));
+            ids.push((component, id));
+        }
+    }
     ids
+}
+
+/// The discrete tracks `config_id` carries in `config` (the engine's own
+/// rule, [`multiview_config::Output::carried_audio`]), with their route
+/// inputs. A track without a resolvable input is left out.
+fn carried_tracks(
+    config: &multiview_config::MultiviewConfig,
+    config_id: &str,
+) -> Vec<(String, String)> {
+    let Some(output) = output_of(config, config_id) else {
+        return Vec::new();
+    };
+    let declared: Vec<&str> = config
+        .audio
+        .as_ref()
+        .map(multiview_config::AudioRouting::declared_tracks)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| *t != multiview_config::PROGRAM_TRACK)
+        .collect();
+    let (_, tracks) = output.carried_audio(&declared);
+    tracks
+        .into_iter()
+        .filter_map(|track| {
+            crate::routes::output_routing::track_input(config, track)
+                .map(|input| (track.to_owned(), input))
+        })
+        .collect()
 }
 
 /// The output's configured audio choice as a routed choice.

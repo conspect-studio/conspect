@@ -1604,6 +1604,11 @@ pub struct OutputRouter {
     /// stale move landing, an audio stage falling back). ADR-0114 decision
     /// 5.4: the cast labeller mints those in the engine's range.
     unrequested: Vec<u64>,
+    /// Per output: requested takes the engine applied (an `Applied` outcome
+    /// of a take that is not a follower's own). The cast labeller re-labels
+    /// an engine-minted component through the control plane's requests
+    /// when this moves, so a re-take of the feed on air restores clearance.
+    requested: Vec<u64>,
     #[cfg(test)]
     audio_tap: crate::routing_audio::AudioTapCell,
     /// Start-up (boot) takes (#329).
@@ -1831,6 +1836,7 @@ impl OutputRouter {
             reaper: Some(reaper),
             audio: None,
             unrequested: Vec::new(),
+            requested: Vec::new(),
             #[cfg(test)]
             audio_tap,
             boot: BootTakes::default(),
@@ -2207,18 +2213,30 @@ impl OutputRouter {
         }
     }
 
-    fn count_unrequested(&mut self, index: usize) {
+    fn count_unrequested(&mut self, index: usize, reason: &'static str) {
         if self.unrequested.len() <= index {
             self.unrequested.resize(index.saturating_add(1), 0);
         }
         if let Some(n) = self.unrequested.get_mut(index) {
             *n = n.wrapping_add(1);
         }
+        // Rare (a fallback); it costs any cast on this output its push
+        // rungs until a requested take, so say which change it was.
+        tracing::info!(
+            output = index,
+            reason,
+            "routing: the engine changed an output by itself (unrequested)"
+        );
     }
 
     /// Changes the engine made by itself on output `index` (see the field).
     pub(crate) fn cast_unrequested(&self, index: usize) -> u64 {
         self.unrequested.get(index).copied().unwrap_or(0)
+    }
+
+    /// Requested takes applied on output `index` (see the field).
+    pub(crate) fn cast_requested(&self, index: usize) -> u64 {
+        self.requested.get(index).copied().unwrap_or(0)
     }
 
     /// A fingerprint of the picture output `index` carries (equal
@@ -2422,6 +2440,14 @@ impl OutputRouter {
         }
         if is_boot_video_take(&operation_id) {
             self.on_boot_outcome(&operation_id, output_index, tick, outcome);
+        }
+        if outcome == TakeResult::Applied {
+            if self.requested.len() <= output_index {
+                self.requested.resize(output_index.saturating_add(1), 0);
+            }
+            if let Some(n) = self.requested.get_mut(output_index) {
+                *n = n.wrapping_add(1);
+            }
         }
         // Outcomes are rare control events (not per tick); the clone is the
         // output's current bus name at most.
@@ -3451,7 +3477,7 @@ impl OutputRouter {
                                 out.key = key;
                                 out.since = at;
                             }
-                            self.count_unrequested(output_index);
+                            self.count_unrequested(output_index, "key_move");
                             self.dirty = true;
                         }
                     }
@@ -3462,7 +3488,7 @@ impl OutputRouter {
                 } => self.move_refused(output_index, reason, tick, dispatcher),
                 MoveOutcome::Superseded { output_index } => superseded.push(output_index),
                 MoveOutcome::AudioFallback { output_index } => {
-                    self.count_unrequested(output_index);
+                    self.count_unrequested(output_index, "audio_fallback");
                 }
                 MoveOutcome::AudioApplied { .. } | MoveOutcome::AudioRefused { .. } => {
                     if let Some(audio) = self.audio.as_mut() {
@@ -3471,7 +3497,7 @@ impl OutputRouter {
                     self.dirty = true;
                 }
                 MoveOutcome::Fallback { output_index } => {
-                    self.count_unrequested(output_index);
+                    self.count_unrequested(output_index, "fallback");
                     self.pass_fell_back(output_index, dispatcher);
                     if let Some(out) = self.outputs.get_mut(output_index) {
                         out.bus = PictureBus::Program;
@@ -3743,7 +3769,27 @@ impl OutputRouter {
                     }
                     if current.as_ref() == Some(&bus) {
                         self.cancel_dispatcher_move(index, dispatcher, tick);
-                        if choice.is_some() {
+                        if choice.is_none() {
+                            // A re-take of the feed on air re-asserts the
+                            // output's own audio choice: an audio bus that
+                            // failed back to the program mix (an unrequested
+                            // fallback) is opened again, so the output carries
+                            // what this take requested. Unchanged audio
+                            // applies at once.
+                            let own = self.audio.as_ref().map(|a| a.choice(index));
+                            if let (Some(own), Some(p)) = (
+                                own,
+                                self.outputs.get_mut(index).and_then(|o| o.pending.as_mut()),
+                            ) {
+                                p.take.audio = Some(own);
+                            }
+                        }
+                        let has_audio = self
+                            .outputs
+                            .get(index)
+                            .and_then(|o| o.pending.as_ref())
+                            .is_some_and(|p| p.take.audio.is_some());
+                        if has_audio {
                             // The video is already on air: the audio alone.
                             self.start_audio_take(index, tick, dispatcher);
                         } else if let Some(p) =

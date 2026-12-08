@@ -48,6 +48,11 @@ use crate::output_routing::{RoutedAudio, RoutedFeed, RoutedLayout};
 
 /// Change-list entries kept per output and component.
 pub const MAX_CHANGES: usize = 16;
+/// Control-plane requests kept per output (newest last). A requested change
+/// registers one identity per component it carries (video, the audio slot
+/// and every discrete track, at most [`MAX_COMPONENTS`]), so this holds the
+/// registrations of several changes in flight at once.
+pub const MAX_REQUESTS: usize = 4 * MAX_COMPONENTS;
 /// Identities an attachment is cleared for per component: the current one
 /// and the unsettled changes (the registry bounds those at
 /// [`super::MAX_CARRY`]).
@@ -258,7 +263,7 @@ pub struct OutputLabels {
     lists: SwapCell<Arc<BTreeMap<Component, ChangeList>>>,
     labelled_through: AtomicU64,
     /// Identities the control plane minted for the changes it requested,
-    /// each with a sequence number (newest last, at most [`MAX_CHANGES`]).
+    /// each with a sequence number (newest last, at most [`MAX_REQUESTS`]).
     /// The control plane is the ONLY writer (serialized by `expecting`);
     /// the bake consumer only loads it and keeps what it consumed in its own
     /// [`Consumed`] (PR 516 review round 2: no read-modify-write from two
@@ -304,7 +309,7 @@ impl OutputLabels {
             *seq = seq.saturating_add(1);
             all.push((*seq, *id));
         }
-        while all.len() > MAX_CHANGES {
+        while all.len() > MAX_REQUESTS {
             all.remove(0);
         }
         self.requested.store(Arc::new(all));

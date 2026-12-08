@@ -641,8 +641,55 @@ struct LabelledOutput {
     tracks: Vec<(String, String, Option<usize>)>,
     track_inputs: Vec<Option<String>>,
     unrequested: Option<u64>,
+    /// The router's requested-take count last seen (see `label`).
+    requested: Option<u64>,
+    /// The engine-minted components now on this output (log once each).
+    minted: Vec<multiview_control::cast_streams::identity::Component>,
     /// The control-plane requests this labeller already used.
     consumed: multiview_control::cast_streams::identity::Consumed,
+}
+
+/// Whether `component`'s current label on `labels` is engine-minted.
+fn minted_now(
+    labels: &multiview_control::cast_streams::identity::OutputLabels,
+    component: &multiview_control::cast_streams::identity::Component,
+) -> bool {
+    labels
+        .lists()
+        .get(component)
+        .and_then(multiview_control::cast_streams::identity::ChangeList::current)
+        .is_some_and(|id| id & multiview_control::cast_streams::identity::ENGINE_MINTED != 0)
+}
+
+impl LabelledOutput {
+    /// Say once which components turned engine-minted (and when they are
+    /// cleared again): a minted label refuses every push rung on this
+    /// output, so the reason must be visible. Allocates only on a change.
+    fn report_minted(&mut self, unrequested: u64, requested: u64) {
+        use multiview_control::cast_streams::identity::ENGINE_MINTED;
+        let current = self.labels.current();
+        let same = current
+            .iter()
+            .filter(|(_, id)| id & ENGINE_MINTED != 0)
+            .map(|(c, _)| c)
+            .eq(self.minted.iter());
+        if same {
+            return;
+        }
+        let now: Vec<_> = current
+            .into_iter()
+            .filter(|(_, id)| id & ENGINE_MINTED != 0)
+            .map(|(c, _)| c)
+            .collect();
+        tracing::info!(
+            output = self.index,
+            minted = ?now,
+            unrequested,
+            requested,
+            "cast labels: engine-minted components changed (a minted component refuses MoQ/WebRTC/SRT until a requested take re-labels it)"
+        );
+        self.minted = now;
+    }
 }
 
 impl CastLabeller {
@@ -672,6 +719,8 @@ impl CastLabeller {
                         .collect(),
                     track_inputs: Vec::new(),
                     unrequested: None,
+                    requested: None,
+                    minted: Vec::new(),
                     consumed: multiview_control::cast_streams::identity::Consumed::default(),
                 })
                 .collect(),
@@ -721,6 +770,15 @@ impl CastLabeller {
             let forced = out.unrequested.is_some_and(|seen| seen != unrequested);
             let first = out.unrequested.is_none();
             out.unrequested = Some(unrequested);
+            // A requested take applied (a re-take of the feed on air
+            // included): every component labelled in the engine's range is
+            // offered to the control plane's requests again. `label` clears
+            // it only when an unused request names exactly what the output
+            // carries now; otherwise it stays engine-minted. An unrequested
+            // change in the same pass wins (`forced`).
+            let requested = router.cast_requested(out.index);
+            let retaken = !forced && out.requested.is_some_and(|seen| seen != requested);
+            out.requested = Some(requested);
             let label = |labels: &multiview_control::cast_streams::identity::OutputLabels,
                          consumed: &mut multiview_control::cast_streams::identity::Consumed,
                          id: u64| {
@@ -733,7 +791,8 @@ impl CastLabeller {
                 }
             };
             let video = router.cast_video_fingerprint(out.index);
-            if out.video != Some(video) || forced {
+            let relabel_video = retaken && minted_now(&out.labels, &Component::Video);
+            if out.video != Some(video) || forced || relabel_video {
                 out.video = Some(video);
                 if let Some(content) = router.cast_video_content(out.index) {
                     let id = identity(&Component::Video, &content);
@@ -745,7 +804,8 @@ impl CastLabeller {
                 }
             }
             let audio = router.cast_audio_fingerprint(out.index);
-            if out.audio != Some(audio) || forced {
+            let relabel_audio = retaken && minted_now(&out.labels, &Component::Audio);
+            if out.audio != Some(audio) || forced || relabel_audio {
                 out.audio = Some(audio);
                 let id = identity(&Component::Audio, &router.cast_audio_content(out.index));
                 out.labels.record(
@@ -757,7 +817,8 @@ impl CastLabeller {
             if out.track_inputs.len() != out.tracks.len() {
                 out.track_inputs = vec![None; out.tracks.len()];
             }
-            let check_tracks = inputs_moved || out.track_inputs.iter().any(Option::is_none);
+            let check_tracks =
+                inputs_moved || retaken || out.track_inputs.iter().any(Option::is_none);
             for ((name, configured, at), seen) in out
                 .tracks
                 .iter()
@@ -767,19 +828,31 @@ impl CastLabeller {
                 let input = at
                     .and_then(|at| inputs.get(at))
                     .map_or(configured.as_str(), String::as_str);
-                if seen.as_deref() != Some(input) {
+                let component = Component::Track(name.clone());
+                let relabel = retaken
+                    && seen.as_deref() == Some(input)
+                    && minted_now(&out.labels, &component);
+                if seen.as_deref() != Some(input) || relabel {
                     let input = input.to_owned();
                     let first_seen = seen.is_none();
-                    let component = Component::Track(name.clone());
                     let id = identity(&component, &track_content(&input));
                     // A re-pointed track is a change nobody requested through
-                    // the routing seam: engine range.
-                    let labelled = if first_seen { id } else { engine_minted(id) };
+                    // the routing seam: engine range. A requested take later
+                    // re-labels it through the control plane's requests (an
+                    // unused request naming exactly this input clears it).
+                    let labelled = if first_seen {
+                        id
+                    } else if relabel {
+                        out.labels.label(id, &mut out.consumed)
+                    } else {
+                        engine_minted(id)
+                    };
                     out.labels
                         .record(&component, if first_seen { 0 } else { from }, labelled);
                     *seen = Some(input);
                 }
             }
+            out.report_minted(unrequested, requested);
             out.labels.set_labelled_through(next);
         }
     }

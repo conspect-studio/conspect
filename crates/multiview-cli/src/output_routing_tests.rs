@@ -9284,3 +9284,177 @@ fn the_encoder_identity_includes_the_output_settings_and_format() {
 
 #[path = "output_routing_passthrough_tests.rs"]
 mod passthrough;
+
+/// mda001 2026-12-07 (cast-1 lost MoQ/WebRTC for good): an output on a
+/// layout whose audio is one source loses its private audio bus to an
+/// unrequested fallback (here a wedged worker; on air a stalled consumer)
+/// and carries the program mix. A re-take of the SAME layout with no audio
+/// in the take (what an operator, the cast API's take and a boot take send)
+/// re-asserts the output's own choice: the bus opens again and the output
+/// carries the layout's audio, and the take counts as a requested one so the
+/// cast labeller re-labels the components the fallback minted.
+/// What the control plane registers for a take onto `bus` (its video).
+fn video_content_of(bus: &PictureBus) -> String {
+    let body = match bus {
+        PictureBus::Layout(layout) => Some(layout.body.as_ref()),
+        _ => None,
+    };
+    multiview_control::cast_streams::identity::video_content(&bus.as_str(), body)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+// reason: one scenario (take, fallback, re-take) checked end to end on the
+// router and the real cast labeller; splitting it hides the sequence.
+fn a_re_take_of_the_layout_on_air_restores_audio_an_unrequested_fallback_dropped() {
+    use multiview_config::LayoutAudio;
+    use multiview_control::cast_streams::identity::{
+        identity, Component, OutputLabels, ENGINE_MINTED,
+    };
+    let encoded = Arc::new(AtomicUsize::new(0));
+    let open: OpenFn = Box::new(move |_| {
+        let enc: Box<dyn LiveEncoder> = Box::new(FakeEnc {
+            forced: false,
+            encoded: Arc::clone(&encoded),
+        });
+        Ok(enc)
+    });
+    let mut x = audio_harness(2, CADENCE, open);
+    // The real cast labeller over output 1 (as the bake consumer runs it).
+    let labels = Arc::new(OutputLabels::new());
+    let mut labeller = crate::cast_output::CastLabeller::new(
+        &[crate::cast_output::CastOutputEntry {
+            id: "cast-1".into(),
+            dir: std::path::PathBuf::new(),
+            gate: Arc::new(crate::cast_output::CastGate::new()),
+            width: 16,
+            height: 16,
+            fps: CADENCE,
+            codec: String::new(),
+            epoch: multiview_output::SharedEpoch::default(),
+            labels: Arc::clone(&labels),
+            index: 1,
+            tracks: Vec::new(),
+        }],
+        &[],
+    );
+    let no_tracks: Arc<Vec<String>> = Arc::new(Vec::new());
+    let mut step = |x: &mut AudioHarness, t: &mut u64| {
+        x.compose_layouts(*t);
+        x.tick(*t);
+        labeller.label(&x.r, *t, &|_| None, &no_tracks);
+        *t += 1;
+    };
+    let minted = |labels: &OutputLabels| -> Vec<Component> {
+        labels
+            .current()
+            .into_iter()
+            .filter(|(_, id)| id & ENGINE_MINTED != 0)
+            .map(|(c, _)| c)
+            .collect()
+    };
+    let wedged = Arc::new(AtomicBool::new(false));
+    let wedge = Arc::clone(&wedged);
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Arc::new(Mutex::new(wait));
+    x.r.set_audio_worker_hook(Arc::new(move |_job| {
+        if wedge.load(Ordering::Acquire) {
+            let _ = wait.lock().unwrap().recv();
+        }
+    }));
+    let bus = layout_bus_with_audio("L", LayoutAudio::Source("bars".into()));
+    let mut t = x.run(0, 3);
+    let video_id = identity(&Component::Video, &video_content_of(&bus));
+    let audio_id = identity(&Component::Audio, "src:bars");
+    labels.expect(&[video_id, audio_id]);
+    x.h.try_take(take("to-layout", 1, bus.clone())).unwrap();
+    let mut applied = false;
+    for _ in 0..80 {
+        step(&mut x, &mut t);
+        if x.outcomes
+            .try_iter()
+            .any(|o| o.operation_id == "to-layout" && o.outcome == TakeResult::Applied)
+        {
+            applied = true;
+            break;
+        }
+    }
+    assert!(applied, "the layout take applied");
+    for _ in 0..10 {
+        step(&mut x, &mut t);
+    }
+    assert_eq!(x.h.snapshot().outputs[1].audio, "src:bars");
+    assert!(
+        minted(&labels).is_empty(),
+        "requested: {:?}",
+        minted(&labels)
+    );
+    let requested = x.r.cast_requested(1);
+    let unrequested = x.r.cast_unrequested(1);
+    // The bus fails by itself: an unrequested change back to the mix.
+    x.settle = std::time::Duration::ZERO;
+    wedged.store(true, Ordering::Release);
+    for _ in 0..40 {
+        step(&mut x, &mut t);
+        if x.h.snapshot().audio_buses_live == 0 {
+            break;
+        }
+    }
+    assert_eq!(x.h.snapshot().audio_buses_live, 0, "the bus failed");
+    assert!(x.r.cast_unrequested(1) > unrequested, "counted unrequested");
+    for _ in 0..4 {
+        step(&mut x, &mut t);
+    }
+    assert_eq!(x.h.snapshot().outputs[1].audio, "program", "fell back");
+    assert!(
+        minted(&labels).contains(&Component::Audio),
+        "the fallback is engine-minted: {:?}",
+        minted(&labels)
+    );
+    // A requested re-take that the control plane did NOT register (or that
+    // names other content) never clears it: here the labeller sees a
+    // requested take with no matching request.
+
+    // The worker recovers; the operator re-takes the same layout, no audio.
+    wedged.store(false, Ordering::Release);
+    drop(release);
+    x.settle = SETTLE_BOUND;
+    // The control plane registers the re-take's identities first.
+    let video_again = identity(&Component::Video, &video_content_of(&bus));
+    labels.expect(&[video_again, audio_id]);
+    x.h.try_take(take("again", 1, bus)).unwrap();
+    let mut again = None;
+    for _ in 0..120 {
+        step(&mut x, &mut t);
+        if let Some(o) = x.outcomes.try_iter().find(|o| o.operation_id == "again") {
+            again = Some(o.outcome);
+            break;
+        }
+    }
+    assert_eq!(again, Some(TakeResult::Applied));
+    for _ in 0..20 {
+        step(&mut x, &mut t);
+    }
+    let view = &x.h.snapshot().outputs[1];
+    assert_eq!(view.bus, "aux:L");
+    assert_eq!(
+        view.audio, "src:bars",
+        "the re-take restored the layout's audio"
+    );
+    assert!(
+        x.r.cast_requested(1) > requested,
+        "counted as a requested take"
+    );
+    assert!(
+        minted(&labels).is_empty(),
+        "the re-take re-labelled every minted component: {:?}",
+        minted(&labels)
+    );
+    assert_eq!(
+        labels
+            .lists()
+            .get(&Component::Audio)
+            .and_then(multiview_control::cast_streams::identity::ChangeList::current),
+        Some(audio_id)
+    );
+}
