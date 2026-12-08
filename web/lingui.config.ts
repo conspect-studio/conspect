@@ -20,9 +20,13 @@ const config: LinguiConfig = {
   ],
   // Lingui 6 removed the `format: "po"` string shorthand — the PO formatter is
   // now a separate package (`@lingui/format-po`) supplied via `formatter()`.
-  // `lineNumbers: true` keeps the `#: src/...:NN` origin comments the committed
-  // catalogs already carry, so `lingui extract` stays byte-stable.
-  format: formatter({ lineNumbers: true }),
+  // `lineNumbers: false` keeps only the `#: src/<path>` origin file (no `:NN`
+  // line suffix), so the freshness check (ADR-W023/#575) keys solely on
+  // message content + file path. A comment or blank line that shifts a
+  // message's line number no longer changes the catalog, so it no longer
+  // forces a regeneration; adding/removing/changing a message, or moving it
+  // to a different file, still does.
+  format: formatter({ lineNumbers: false }),
   // Emit compiled catalogs as TypeScript (`messages.ts`) keyed by the
   // content-hash message IDs the macro generates at runtime. The app imports
   // these compiled `.ts` catalogs directly (see src/i18n/I18nProvider.tsx);
