@@ -4,6 +4,8 @@ import importlib.machinery
 import importlib.util
 import pathlib
 import json
+import os
+import shutil
 import time
 import subprocess
 import tempfile
@@ -253,6 +255,187 @@ class GateTests(unittest.TestCase):
                     gate.execute(directory, 'head', {})
                 records = [json.loads(line) for line in (directory / 'commands.jsonl').read_text().splitlines()]
                 self.assertEqual([record['status'] for record in records], ['failed'])
+
+
+LOCAL_GATE = pathlib.Path(os.environ.get('DSH_HOME', pathlib.Path.home() / '.dsh')) / 'skills/dsh-harness/scripts/local-gate.mjs'
+GIT_ENV = {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
+           'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid',
+           'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+
+
+class DocsVariantTests(unittest.TestCase):
+    """Issue #559: real temporary repositories; no Rust builds or npm installs."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(dir=gate.ROOT / 'target')
+        self.repo = pathlib.Path(self._tmp.name)
+        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'CARGO_'))}, **GIT_ENV}
+        self.sh('git', 'init', '-q', '-b', 'main')
+        (self.repo / 'bin').mkdir()
+        (self.repo / 'scripts').mkdir()
+        for relative in ('bin/check', 'scripts/classify.sh', 'scripts/check-inclusive-language.sh',
+                         'scripts/check-markdown-links.sh'):
+            shutil.copy2(gate.ROOT / relative, self.repo / relative)
+        # A stub self-test: the real file would recurse into this test.
+        (self.repo / 'scripts/test_final_head_gate.py').write_text('print("stub gate tests ok")\n')
+        (self.repo / '.gitignore').write_text('/target\n')
+        (self.repo / 'README.md').write_text('# fixture\n')
+        (self.repo / 'lib.rs').write_text('fn main() {}\n')
+        self.commit('base')
+        self.sh('git', 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.sh('git', 'checkout', '-q', '-b', 'feature')
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def sh(self, *args, **kwargs):
+        return subprocess.run(args, cwd=self.repo, env=self.env, check=True, capture_output=True,
+                              text=True, **kwargs).stdout.strip()
+
+    def commit(self, message):
+        self.sh('git', 'add', '-A')
+        self.sh('git', 'commit', '-q', '--allow-empty', '-m', message)
+        return self.sh('git', 'rev-parse', 'HEAD')
+
+    def select(self):
+        return gate.select_variant(self.repo)
+
+    def test_prose_only_range_selects_docs_and_pins_range(self):
+        (self.repo / 'docs').mkdir()
+        (self.repo / 'docs/ADR-9999.md').write_text('# decision\n')
+        (self.repo / 'README.md').write_text('# fixture\nmore\n')
+        head = self.commit('docs')
+        base = self.sh('git', 'rev-parse', 'origin/main')
+        selection = self.select()
+        self.assertEqual(selection['variant'], 'docs', selection)
+        self.assertEqual((selection['head'], selection['base'], selection['merge_base']), (head, base, base))
+        self.assertEqual(selection['paths'], ['README.md', 'docs/ADR-9999.md'])
+        self.assertEqual(selection['class'], 'R0')
+
+    def test_code_and_spec_and_config_paths_select_full(self):
+        for path, content in (('lib.rs', 'fn main() { }\n'), ('docs/api/openapi.md', '# spec\n'),
+                              ('AGENTS.md', '# policy\n'), ('scripts/new.sh', 'true\n'),
+                              ('crates/x/notes.txt', 'x\n'), ('web/logo.png', 'x')):
+            with self.subTest(path=path):
+                self.sh('git', 'checkout', '-q', '-B', 'feature', 'origin/main')
+                target = self.repo / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+                self.commit('change')
+                self.assertEqual(self.select()['variant'], 'full')
+
+    def test_ci_prose_allowlist_mirror(self):
+        for path in ('README.md', 'docs/a/b/c.md', 'docs/x.md', 'docs/img/a.png', 'notes.txt',
+                     'crates/x/README.md', 'web/README.md'):
+            self.assertTrue(gate.ci_prose(path), path)
+        for path in ('docs/api/x.md', 'docs/api/openapi.json', 'crates/x/notes.txt', 'web/logo.png',
+                     'tools/x.md', 'lib.rs', 'Makefile', '.hidden.md', 'docs/.x.md', 'docs/api'):
+            self.assertFalse(gate.ci_prose(path), path)
+
+    def test_docs_head_over_earlier_code_commit_selects_full(self):
+        (self.repo / 'lib.rs').write_text('fn main() { }\n')
+        self.commit('code')
+        (self.repo / 'README.md').write_text('# docs after code\n')
+        self.commit('docs')
+        selection = self.select()
+        self.assertEqual(selection['variant'], 'full')
+        self.assertIn('lib.rs', selection['paths'])
+
+    def test_ambiguity_fails_upward(self):
+        cases = {
+            'symlink': lambda: (self.repo / 'link.md').symlink_to('lib.rs'),
+            'executable': lambda: (self.repo / 'README.md').chmod(0o755),
+            'empty': lambda: None,
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                self.sh('git', 'checkout', '-q', '-B', 'feature', 'origin/main')
+                mutate()
+                self.commit(name)
+                self.assertEqual(self.select()['variant'], 'full')
+        self.sh('git', 'update-ref', '-d', 'refs/remotes/origin/main')
+        self.assertEqual(self.select()['variant'], 'full')
+
+    def test_classifier_comes_from_merge_base_not_the_branch(self):
+        (self.repo / 'README.md').write_text('# prose\n')
+        self.commit('docs')
+        # A working-tree classifier that answers R0 for everything is never consulted ...
+        (self.repo / 'scripts/classify.sh').write_text('#!/bin/sh\necho R3\n')
+        self.assertEqual(self.select()['variant'], 'docs')
+        self.sh('git', 'checkout', '--', 'scripts/classify.sh')
+        # ... and a branch that edits the classifier itself owes the full gate.
+        classifier = self.repo / 'scripts/classify.sh'
+        classifier.write_text(classifier.read_text().replace('*.md | *.txt', '*.rs | *.md | *.txt'))
+        (self.repo / 'lib.rs').write_text('fn main() { }\n')
+        self.commit('loosen classifier')
+        self.assertEqual(self.select()['variant'], 'full')
+
+    def test_full_variant_keeps_every_full_command(self):
+        with tempfile.TemporaryDirectory(dir=gate.ROOT / 'target') as tmp:
+            with patch.object(gate, 'validate'), patch.object(gate, 'run_command') as run, patch.object(gate, 'verify_test_execution'):
+                gate.execute(pathlib.Path(tmp), 'head', {}, {'variant': 'full'})
+            self.assertEqual([call.args[0] for call in run.call_args_list], [argv for _, argv in gate.COMMANDS])
+        self.assertEqual([label for label, _ in gate.DOCS_COMMANDS],
+                         ['gate-tests', 'inclusive-language', 'markdown-links'])
+
+    def run_check(self):
+        return subprocess.run(['python3', '-B', 'bin/check'], cwd=self.repo, env=self.env,
+                              capture_output=True, text=True)
+
+    def test_docs_variant_runs_prose_checks_and_records_auditable_receipt(self):
+        (self.repo / 'README.md').write_text('# fixture\n[broken](missing.md)\n')
+        self.commit('broken link')
+        result = self.run_check()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        (self.repo / 'README.md').write_text('# fixture\n[ok](lib.rs)\n')
+        head = self.commit('fixed link')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Gate variant: docs', result.stdout)
+        directory = self.repo / 'target/main-draft-gate'
+        receipt = json.loads((directory / 'variants.jsonl').read_text().splitlines()[-1])
+        self.assertEqual((receipt['variant'], receipt['head'], receipt['status']), ('docs', head, 'passed'))
+        self.assertEqual(receipt['paths'], ['README.md'])
+        labels = [json.loads(line)['label'] for line in (directory / 'commands.jsonl').read_text().splitlines()
+                  if json.loads(line)['head'] == head]
+        self.assertEqual(labels, ['gate-tests', 'inclusive-language', 'markdown-links'])
+
+    def test_validate_only_reports_variant_and_never_passes(self):
+        (self.repo / 'README.md').write_text('# prose\n')
+        self.commit('docs')
+        result = subprocess.run(['python3', '-B', 'bin/check', '--validate-only'], cwd=self.repo,
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Gate variant: docs', result.stdout)
+        self.assertIn('NO gate pass', result.stdout)
+        self.assertFalse((self.repo / 'target/main-draft-gate/variants.jsonl').exists())
+
+    def pre_push(self, sha):
+        line = f'refs/heads/feature {sha} refs/heads/feature {"0" * 40}\n'
+        return subprocess.run(['node', str(LOCAL_GATE), '--pre-push', 'origin'], cwd=self.repo,
+                              env=self.env, input=line, capture_output=True, text=True)
+
+    def test_hook_admits_docs_sha_and_rejects_code_sha_reusing_docs_stamp(self):
+        if not LOCAL_GATE.is_file() or shutil.which('node') is None:
+            self.skipTest(f'push hook not installed here: {LOCAL_GATE}')
+        (self.repo / 'docs').mkdir()
+        (self.repo / 'docs/ADR-9999.md').write_text('# decision\n')
+        docs_sha = self.commit('docs')
+        self.assertNotEqual(self.pre_push(docs_sha).returncode, 0)
+        result = subprocess.run(['node', str(LOCAL_GATE), '-C', str(self.repo)], cwd=self.repo,
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        common = pathlib.Path(self.sh('git', 'rev-parse', '--path-format=absolute', '--git-common-dir'))
+        stamp = common / 'dsh-local-gate' / docs_sha
+        self.assertEqual(json.loads(stamp.read_text()), {'head': docs_sha, 'command': 'bin/check'})
+        self.assertEqual(self.pre_push(docs_sha).returncode, 0)
+        # A post-stamp code commit has a new SHA: no stamp, and a copied docs stamp is refused.
+        (self.repo / 'lib.rs').write_text('fn main() { }\n')
+        code_sha = self.commit('code')
+        self.assertNotEqual(self.pre_push(code_sha).returncode, 0)
+        shutil.copy(stamp, common / 'dsh-local-gate' / code_sha)
+        self.assertNotEqual(self.pre_push(code_sha).returncode, 0)
+        self.assertEqual(gate.select_variant(self.repo)['variant'], 'full')
 
 
 if __name__ == '__main__':

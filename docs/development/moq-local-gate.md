@@ -76,6 +76,27 @@ web checks remain **UNRUN** until the captain authorizes execution. The gate doe
 not execute the full workspace test suite locally. Clippy remains required;
 a compiler/lint failure must be fixed or reported, never relabeled as a pass.
 
+## Docs/R0 variant (issue #559)
+
+The push hook accepts only a `./bin/check` stamp for the exact pushed SHA, so
+`bin/check` chooses its variant from content; no caller flag can claim it. It runs
+`DOCS_COMMANDS` (its own mechanical tests, `check-inclusive-language.sh`,
+`check-markdown-links.sh` — the always-on CI jobs a docs-only PR gets) instead of
+`COMMANDS` only when every condition holds:
+
+- `origin/main` and HEAD resolve, and the range `merge-base(origin/main, HEAD)..HEAD`
+  is non-empty, so an earlier code commit on the branch still owes the full gate;
+- every changed path is a regular file (`100644`) before and after, with no
+  symlink, submodule or executable bit;
+- every path is in the `ci.yml` `changes` prose allowlist (mirrored as `ci_prose`)
+  **and** `scripts/classify.sh`, taken from the merge base, says `R0`.
+
+Anything else, including a git or classifier error, selects the full gate. A passing
+docs run appends the pinned `base`, `merge_base`, `head`, `paths` and class to
+`target/main-draft-gate/variants.jsonl`, and each command record carries `variant`.
+A later commit is a new SHA, has no stamp, and selects again; a copied stamp does not
+match it. CI is unchanged and still runs its configured checks on the PR.
+
 ## Resource and process contract
 
 The runner reuses the resource/process machinery reviewed in `0b20f816`, not its
