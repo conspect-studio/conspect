@@ -144,6 +144,9 @@ pub(crate) fn before_change(
         // last stream's linger removed the slot.
         if let Some(labels) = labels(state, config_id) {
             labels.expect(&ids.iter().map(|(_, id)| *id).collect::<Vec<_>>());
+            if let Some(op) = op {
+                labels.expect_for_op(op, &ids);
+            }
         }
         return Vec::new();
     }
@@ -161,6 +164,11 @@ pub(crate) fn before_change(
     // identities only because the control plane registered them first.
     if let Some(labels) = labels(state, config_id) {
         labels.expect(&ids.iter().map(|(_, id)| *id).collect::<Vec<_>>());
+        // Per take as well: an engine-minted component is re-labelled only
+        // when exactly this operation applies carrying exactly these.
+        if let Some(op) = op {
+            labels.expect_for_op(op, &ids);
+        }
     }
     report(state, revoked, actor)
 }

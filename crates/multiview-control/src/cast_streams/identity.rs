@@ -48,11 +48,10 @@ use crate::output_routing::{RoutedAudio, RoutedFeed, RoutedLayout};
 
 /// Change-list entries kept per output and component.
 pub const MAX_CHANGES: usize = 16;
-/// Control-plane requests kept per output (newest last). A requested change
-/// registers one identity per component it carries (video, the audio slot
-/// and every discrete track, at most [`MAX_COMPONENTS`]), so this holds the
-/// registrations of several changes in flight at once.
-pub const MAX_REQUESTS: usize = 4 * MAX_COMPONENTS;
+/// Requested takes whose per-component identities are kept per output for
+/// [`OutputLabels::label_for_op`] (newest last). A take applies within its
+/// deadline, long before this many later takes are registered.
+pub const MAX_OP_REQUESTS: usize = 8;
 /// Identities an attachment is cleared for per component: the current one
 /// and the unsettled changes (the registry bounds those at
 /// [`super::MAX_CARRY`]).
@@ -254,6 +253,10 @@ impl ChangeList {
     }
 }
 
+/// One requested take's registration: its operation id and the identities
+/// registered for it, per component.
+type OpRequest = (String, Vec<(Component, u64)>);
+
 /// The published change lists of one output for one engine run.
 ///
 /// One writer (the bake consumer); any number of lock-free readers (the
@@ -263,12 +266,16 @@ pub struct OutputLabels {
     lists: SwapCell<Arc<BTreeMap<Component, ChangeList>>>,
     labelled_through: AtomicU64,
     /// Identities the control plane minted for the changes it requested,
-    /// each with a sequence number (newest last, at most [`MAX_REQUESTS`]).
+    /// each with a sequence number (newest last, at most [`MAX_CHANGES`]).
     /// The control plane is the ONLY writer (serialized by `expecting`);
     /// the bake consumer only loads it and keeps what it consumed in its own
     /// [`Consumed`] (PR 516 review round 2: no read-modify-write from two
     /// threads, so no registration is lost and none is consumed twice).
     requested: SwapCell<Arc<Vec<(u64, u64)>>>,
+    /// Per requested take (operation id, newest last, at most
+    /// [`MAX_OP_REQUESTS`]): the identities registered for it, per
+    /// component. Same single writer as `requested`.
+    by_op: SwapCell<Arc<Vec<OpRequest>>>,
     /// Serializes the control-plane writers of `requested` (never taken by
     /// the bake consumer).
     expecting: Mutex<u64>,
@@ -285,6 +292,7 @@ impl Default for OutputLabels {
             lists: SwapCell::from_pointee(BTreeMap::new()),
             labelled_through: AtomicU64::new(0),
             requested: SwapCell::from_pointee(Vec::new()),
+            by_op: SwapCell::from_pointee(Vec::new()),
             expecting: Mutex::new(0),
         }
     }
@@ -309,7 +317,7 @@ impl OutputLabels {
             *seq = seq.saturating_add(1);
             all.push((*seq, *id));
         }
-        while all.len() > MAX_REQUESTS {
+        while all.len() > MAX_CHANGES {
             all.remove(0);
         }
         self.requested.store(Arc::new(all));
@@ -335,6 +343,41 @@ impl OutputLabels {
                 id
             }
             None => engine_minted(id),
+        }
+    }
+
+    /// The control plane registers the identities of requested take `op`
+    /// per component (alongside [`Self::expect`]), so the engine can re-label
+    /// a component it minted when exactly this take applies
+    /// ([`Self::label_for_op`]). Control-plane writers only; serialized.
+    pub fn expect_for_op(&self, op: &str, ids: &[(Component, u64)]) {
+        let _serial = self
+            .expecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.by_op.load().as_ref().clone();
+        all.retain(|(known, _)| known.as_str() != op);
+        all.push((op.to_owned(), ids.to_vec()));
+        while all.len() > MAX_OP_REQUESTS {
+            all.remove(0);
+        }
+        self.by_op.store(Arc::new(all));
+    }
+
+    /// The label of `component` carrying `id` after requested take `op`
+    /// applied: `id` only when the control plane registered exactly this
+    /// `(component, id)` for `op` itself (an identity registered for another
+    /// take, however equal, never clears it), else the engine's range. The
+    /// caller uses one applied op once.
+    #[must_use]
+    pub fn label_for_op(&self, op: &str, component: &Component, id: u64) -> u64 {
+        let registered = self.by_op.load().iter().any(|(known, ids)| {
+            known.as_str() == op && ids.iter().any(|(c, i)| c == component && *i == id)
+        });
+        if registered {
+            id
+        } else {
+            engine_minted(id)
         }
     }
 
@@ -666,6 +709,28 @@ impl Drop for CastAttachment {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
+
+    /// Cross-vendor review R1: an engine-minted component is re-labelled
+    /// only by what was registered for exactly the applied operation.
+    #[test]
+    fn label_for_op_clears_only_the_operations_own_registration() {
+        let labels = OutputLabels::new();
+        let video = Component::Video;
+        let audio = Component::Audio;
+        labels.expect(&[7, 9]);
+        labels.expect_for_op("a", &[(video.clone(), 7)]);
+        assert_eq!(labels.label_for_op("a", &video, 7), 7);
+        // Another op, another component or other content: engine range.
+        assert_eq!(labels.label_for_op("b", &video, 7), engine_minted(7));
+        assert_eq!(labels.label_for_op("a", &audio, 7), engine_minted(7));
+        assert_eq!(labels.label_for_op("a", &video, 9), engine_minted(9));
+        assert_eq!(labels.label_for_op("", &video, 7), engine_minted(7));
+        // Bounded: the oldest registration is forgotten.
+        for n in 0..MAX_OP_REQUESTS {
+            labels.expect_for_op(&format!("x{n}"), &[]);
+        }
+        assert_eq!(labels.label_for_op("a", &video, 7), engine_minted(7));
+    }
     use super::*;
 
     fn labels(entries: &[(Component, u64, u64)], through: u64) -> Arc<OutputLabels> {
