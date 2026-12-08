@@ -684,3 +684,158 @@ fn idle_replacement_applies_immediately() {
     assert!(!s.status()[0].update_pending);
     assert_eq!(s.players("radar").unwrap(), vec!["vt-2".to_owned()]);
 }
+
+fn api_spec(fill: &str, player: &str, minutes: u32) -> FillSpec {
+    FillSpec {
+        owner: FillOwner::Key("key-ops".into()),
+        source: FillSource::Api,
+        ..spec(fill, player, minutes)
+    }
+}
+fn store_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STORE_FILE);
+    (dir, path)
+}
+
+#[test]
+fn an_api_schedule_survives_a_restart_and_is_due_at_once() {
+    let (_dir, path) = store_dir();
+    let mut before = Scheduler::default();
+    before.attach_store(path.clone(), T0);
+    before
+        .put_api(api_spec("vt-vt-1-windy", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    assert!(before.status()[0].persistent);
+    drop(before);
+
+    // A restart much later: the schedule is back, with its owner and intent,
+    // and due in the slot containing boot so the idle player refills now.
+    let boot = T0 + 7_777;
+    let mut after = Scheduler::default();
+    after.attach_store(path, boot);
+    let e = entry(&after, "vt-vt-1-windy");
+    assert_eq!(e.spec.player, "vt-1");
+    assert_eq!(e.spec.minutes, 5);
+    assert_eq!(e.spec.then, LoadThen::Resume);
+    assert_eq!(e.spec.source, FillSource::Api);
+    assert_eq!(e.spec.owner, FillOwner::Key("key-ops".into()));
+    assert!(e.next_due <= boot && boot < e.next_due + 300);
+    let fake = Fake::default();
+    let keys: PrincipalResolver = Arc::new(|k| {
+        (k == "key-ops").then(|| Principal {
+            key_id: k.to_owned(),
+            role: Role::Operator,
+            scoped_object_ids: None,
+            scoped_output_ids: None,
+            scoped_discovery_domains: None,
+        })
+    });
+    after.tick(boot, &fake, &keys);
+    assert_eq!(
+        fake.submits().len(),
+        1,
+        "the restored schedule runs at boot"
+    );
+    assert_eq!(fake.submits()[0].0, "key-ops", "as its registering key");
+}
+
+#[test]
+fn a_deleted_api_schedule_stays_deleted_after_a_restart() {
+    let (_dir, path) = store_dir();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0);
+    s.put_api(api_spec("a", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    s.put_api(api_spec("b", "vt-2", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    assert!(s.delete_api("a").unwrap());
+    assert!(!s.delete_api("a").unwrap());
+    let mut after = Scheduler::default();
+    after.attach_store(path, T0 + 60);
+    let ids: Vec<_> = after.status().into_iter().map(|st| st.fill_id).collect();
+    assert_eq!(ids, ["b"]);
+}
+
+#[test]
+fn a_replacement_staged_behind_a_running_capture_is_what_gets_stored() {
+    let (_dir, path) = store_dir();
+    let fake = Fake::default();
+    let keys: PrincipalResolver = Arc::new(|k| {
+        Some(Principal {
+            key_id: k.to_owned(),
+            role: Role::Operator,
+            scoped_object_ids: None,
+            scoped_output_ids: None,
+            scoped_discovery_domains: None,
+        })
+    });
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0);
+    s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::CurrentSlot)
+        .unwrap();
+    s.tick(T0, &fake, &keys);
+    assert!(s.in_flight() > 0);
+    s.put_api(api_spec("radar", "vt-1", 15), T0 + 1, FirstDue::NextSlot)
+        .unwrap();
+    let mut after = Scheduler::default();
+    after.attach_store(path, T0 + 2);
+    assert_eq!(entry(&after, "radar").spec.minutes, 15);
+}
+
+#[test]
+fn a_failed_store_write_rejects_the_change_and_keeps_the_running_schedule() {
+    let (dir, path) = store_dir();
+    let mut s = Scheduler::default();
+    s.attach_store(path, T0);
+    s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    // The state directory disappears: nothing can be stored any more.
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    let err = s
+        .put_api(api_spec("radar", "vt-1", 30), T0, FirstDue::NextSlot)
+        .unwrap_err();
+    assert!(matches!(err, ControlError::Repository(_)));
+    assert_eq!(entry(&s, "radar").spec.minutes, 5, "not applied unsaved");
+    assert!(s.delete_api("radar").is_err());
+    assert!(s.entries.contains_key("radar"), "not removed unsaved");
+}
+
+#[test]
+fn a_corrupt_store_is_set_aside_not_overwritten() {
+    let (dir, path) = store_dir();
+    std::fs::write(&path, b"{not json").unwrap();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0);
+    assert!(s.status().is_empty());
+    let kept = dir.path().join(format!("{STORE_FILE}.corrupt-{T0}"));
+    assert_eq!(std::fs::read(&kept).unwrap(), b"{not json");
+    s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    assert!(path.exists());
+}
+
+#[test]
+fn a_config_fill_wins_over_a_stored_api_schedule_of_the_same_id() {
+    let (_dir, path) = store_dir();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0);
+    s.put_api(api_spec("radar", "vt-9", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    let mut after = Scheduler::default();
+    after
+        .upsert(spec("radar", "vt-1", 10), T0, FirstDue::CurrentSlot)
+        .unwrap();
+    after.attach_store(path, T0);
+    let e = entry(&after, "radar");
+    assert_eq!(e.spec.source, FillSource::Config);
+    assert_eq!(e.spec.player, "vt-1");
+}
+
+#[test]
+fn without_a_store_api_schedules_report_not_persistent() {
+    let mut s = Scheduler::default();
+    s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    assert!(!s.status()[0].persistent);
+}

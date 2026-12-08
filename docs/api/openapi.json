@@ -18454,7 +18454,7 @@
           },
           "persistent": {
             "type": "boolean",
-            "description": "Whether the schedule survives a server restart (config: yes; API: no)."
+            "description": "Whether the schedule survives a server restart (config: always; API:\nwhen the server has a state directory to persist it in)."
           },
           "phase": {
             "type": "string",

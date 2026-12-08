@@ -28,13 +28,19 @@
 //!   the registering API key, re-resolved from the key store before every run
 //!   and every load, so revocation or re-scoping stops the schedule. Nothing is
 //!   ever escalated beyond what that principal could do over HTTP.
+//! * **Durability**: an API schedule is written to `<state dir>/fill-refresh.json`
+//!   (atomic, 0600) *before* it takes effect, and a removal before it is
+//!   dropped; boot reinstalls every stored schedule due in its current slot, so
+//!   a restart neither loses a schedule nor waits a whole interval to refill
+//!   the (now idle) player. A failed write rejects the change and leaves the
+//!   running schedule untouched.
 use crate::{
     auth::{authorize_object, Action, Principal, Role},
     error::{ControlError, ControlResult},
     player_load::{LoadThen, PlayerLoadProvider},
     web_capture::{CaptureBody, CaptureMode, StepTiming, Terms, View, WINDY_TERMS_VERSION},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -73,7 +79,8 @@ const CONFIG_FRAMES: u32 = 60;
 pub enum FillSource {
     /// Declared in `[[media_fill]]`; edited through config, not this API.
     Config,
-    /// Registered through `PUT /api/v1/media/fills/{id}/refresh` (runtime only).
+    /// Registered through `PUT /api/v1/media/fills/{id}/refresh`; persisted in
+    /// the state directory and reinstalled at boot.
     Api,
 }
 
@@ -263,7 +270,8 @@ pub struct FillRefreshStatus {
     pub consecutive_failures: u32,
     /// A replacement schedule is staged and takes effect when the in-flight run ends.
     pub update_pending: bool,
-    /// Whether the schedule survives a server restart (config: yes; API: no).
+    /// Whether the schedule survives a server restart (config: always; API:
+    /// when the server has a state directory to persist it in).
     pub persistent: bool,
 }
 
@@ -306,6 +314,59 @@ pub type PrincipalResolver = Arc<dyn Fn(&str) -> Option<Principal> + Send + Sync
 pub struct Scheduler {
     entries: BTreeMap<String, Entry>,
     max_in_flight: usize,
+    /// Durable store of API schedules; `None` keeps them in memory only.
+    store: Option<std::path::PathBuf>,
+}
+
+/// File (in the server state directory) holding the API schedules.
+pub const STORE_FILE: &str = "fill-refresh.json";
+const STORE_VERSION: u32 = 1;
+
+/// One persisted API schedule: exactly the intent `PUT` registered.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredFill {
+    fill_id: String,
+    player: String,
+    minutes: u32,
+    then: LoadThen,
+    capture: CaptureBody,
+    /// The registering API key; re-resolved before every run.
+    owner_key: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredFills {
+    version: u32,
+    fills: Vec<StoredFill>,
+}
+
+impl StoredFill {
+    fn of(spec: &FillSpec) -> Option<Self> {
+        let FillOwner::Key(owner_key) = &spec.owner else {
+            return None;
+        };
+        (spec.source == FillSource::Api).then(|| Self {
+            fill_id: spec.fill_id.clone(),
+            player: spec.player.clone(),
+            minutes: spec.minutes,
+            then: spec.then,
+            capture: spec.body.clone(),
+            owner_key: owner_key.clone(),
+        })
+    }
+    fn into_spec(self) -> FillSpec {
+        FillSpec {
+            fill_id: self.fill_id,
+            player: self.player,
+            minutes: self.minutes,
+            then: self.then,
+            body: self.capture,
+            owner: FillOwner::Key(self.owner_key),
+            source: FillSource::Api,
+        }
+    }
 }
 impl Default for Scheduler {
     fn default() -> Self {
@@ -397,7 +458,132 @@ impl Scheduler {
         Self {
             entries: BTreeMap::new(),
             max_in_flight: max_in_flight.max(1),
+            store: None,
         }
+    }
+
+    /// Persist API schedules in `path` (the state directory's [`STORE_FILE`])
+    /// and reinstall the ones stored there, each due in its current slot. A
+    /// stored schedule for a fill already installed (a config fill wins) or
+    /// one that no longer validates is skipped with a warning, never fatal.
+    /// An unreadable or corrupt store is moved aside (`*.corrupt-<unix>`) and
+    /// reported; the scheduler then starts with no API schedules rather than
+    /// overwriting the evidence.
+    pub fn attach_store(&mut self, path: std::path::PathBuf, now: u64) {
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<StoredFills>(&bytes) {
+                Ok(stored) if stored.version == STORE_VERSION => {
+                    for fill in stored.fills {
+                        let id = fill.fill_id.clone();
+                        if self.entries.contains_key(&id) {
+                            tracing::warn!(fill = %id, "stored fill refresh shadowed by a config fill; config wins");
+                            continue;
+                        }
+                        match self.upsert(fill.into_spec(), now, FirstDue::CurrentSlot) {
+                            Ok(()) => tracing::info!(fill = %id, "fill refresh schedule restored"),
+                            Err(e) => {
+                                tracing::warn!(fill = %id, error = %e, "stored fill refresh not restored");
+                            }
+                        }
+                    }
+                }
+                Ok(stored) => {
+                    tracing::error!(version = stored.version, path = %path.display(), "fill refresh store has an unknown version; not loaded");
+                    set_aside(&path, now);
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, path = %path.display(), "fill refresh store is corrupt; not loaded");
+                    set_aside(&path, now);
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::error!(error = %e, path = %path.display(), "fill refresh store unreadable; not loaded");
+            }
+        }
+        self.store = Some(path);
+    }
+
+    /// The API schedules as they must be stored: the latest intent of each
+    /// (a staged replacement over the spec still running).
+    fn stored(&self) -> Vec<StoredFill> {
+        self.entries
+            .values()
+            .filter_map(|e| StoredFill::of(e.staged.as_ref().map_or(&e.spec, |(s, _)| s)))
+            .collect()
+    }
+
+    fn persist(&self, fills: Vec<StoredFill>) -> ControlResult<()> {
+        let Some(path) = &self.store else {
+            return Ok(());
+        };
+        let text = serde_json::to_string_pretty(&StoredFills {
+            version: STORE_VERSION,
+            fills,
+        })
+        .map_err(|e| ControlError::Repository(format!("fill refresh store: {e}")))?;
+        crate::boot_model::write_atomic(path, &text).map_err(|e| {
+            tracing::error!(error = %e, path = %path.display(), "fill refresh store write failed");
+            ControlError::Repository("fill refresh schedule could not be saved".into())
+        })
+    }
+
+    /// Validate an API schedule against the same rules as [`Self::upsert`]
+    /// without installing it.
+    fn check(&self, spec: &FillSpec) -> ControlResult<()> {
+        if !(1..=MAX_MINUTES).contains(&spec.minutes) {
+            return Err(ControlError::Validation(format!(
+                "refresh minutes must be 1..={MAX_MINUTES}"
+            )));
+        }
+        if spec.body.fill_id != spec.fill_id
+            || spec.body.target_player.as_deref() != Some(spec.player.as_str())
+        {
+            return Err(ControlError::Validation(
+                "capture body must name this fill and its player".into(),
+            ));
+        }
+        if !self.entries.contains_key(&spec.fill_id) && self.entries.len() >= MAX_FILLS {
+            return Err(ControlError::Conflict(format!(
+                "at most {MAX_FILLS} scheduled fills"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Install or replace an API schedule durably: stored first, then
+    /// installed. A failed write leaves the running schedule untouched.
+    /// # Errors
+    /// The [`Self::upsert`] validation errors, or the store write failing.
+    pub fn put_api(&mut self, spec: FillSpec, now: u64, first: FirstDue) -> ControlResult<()> {
+        self.check(&spec)?;
+        let record = StoredFill::of(&spec)
+            .ok_or_else(|| ControlError::Validation("not an API schedule".into()))?;
+        let mut fills: Vec<StoredFill> = self
+            .stored()
+            .into_iter()
+            .filter(|f| f.fill_id != spec.fill_id)
+            .collect();
+        fills.push(record);
+        self.persist(fills)?;
+        self.upsert(spec, now, first)
+    }
+
+    /// Remove an API schedule durably: dropped from the store first, then
+    /// from the scheduler. Returns whether it existed.
+    /// # Errors
+    /// The store write failing (the schedule then keeps running).
+    pub fn delete_api(&mut self, fill: &str) -> ControlResult<bool> {
+        if !self.entries.contains_key(fill) {
+            return Ok(false);
+        }
+        let fills = self
+            .stored()
+            .into_iter()
+            .filter(|f| f.fill_id != fill)
+            .collect();
+        self.persist(fills)?;
+        Ok(self.remove(fill))
     }
 
     /// Install or replace a fill. Replacing an idle fill takes effect at once;
@@ -548,7 +734,7 @@ impl Scheduler {
                 last_error: e.last_error.clone(),
                 consecutive_failures: e.failures,
                 update_pending: e.staged.is_some(),
-                persistent: e.spec.source == FillSource::Config,
+                persistent: e.spec.source == FillSource::Config || self.store.is_some(),
             })
             .collect()
     }
@@ -817,6 +1003,15 @@ pub fn spec_from_config(fill: &multiview_config::MediaFill) -> Result<FillSpec, 
     })
 }
 
+/// Move an unloadable store aside so the next write cannot destroy it.
+fn set_aside(path: &std::path::Path, now: u64) {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".corrupt-{now}"));
+    if let Err(e) = std::fs::rename(path, &aside) {
+        tracing::error!(error = %e, path = %path.display(), "fill refresh store could not be moved aside");
+    }
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -830,6 +1025,7 @@ fn unix_now() -> u64 {
 pub fn spawn_scheduler(
     refresh: Arc<FillRefresh>,
     fills: &[multiview_config::MediaFill],
+    store: Option<std::path::PathBuf>,
     backend: Arc<dyn RefreshBackend>,
     resolve: PrincipalResolver,
 ) -> tokio::task::JoinHandle<()> {
@@ -847,6 +1043,12 @@ pub fn spawn_scheduler(
                 }
                 Err(_) => {}
             }
+        }
+        // After the config fills, so a config declaration wins its id.
+        if let Some(path) = store {
+            core.attach_store(path, now);
+        } else {
+            tracing::warn!("no state directory: API fill refresh schedules will not survive a restart");
         }
     });
     tokio::spawn(async move {
@@ -891,6 +1093,10 @@ pub fn spawn_for_state(
     spawn_scheduler(
         Arc::clone(&state.fill_refresh),
         fills,
+        state
+            .boot_model
+            .as_ref()
+            .map(|model| model.state_dir().join(STORE_FILE)),
         Arc::new(LiveBackend::new(
             state.web_capture.clone(),
             Arc::clone(&state.player_load),

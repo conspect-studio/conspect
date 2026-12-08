@@ -25,6 +25,21 @@ fn config_spec(fill: &str, player: &str) -> FillSpec {
         source: FillSource::Config,
     }
 }
+fn players(ids: &[&str]) -> InMemoryMediaPlayerStore {
+    let players = InMemoryMediaPlayerStore::new();
+    for id in ids {
+        players
+            .create(
+                id,
+                ResourceInput {
+                    name: (*id).to_owned(),
+                    body: json!({"id": id, "eof_policy": "loop"}),
+                },
+            )
+            .unwrap();
+    }
+    players
+}
 fn harness() -> support::Harness {
     harness_sourced(FillSource::Config)
 }
@@ -332,4 +347,56 @@ async fn status_reports_whether_a_schedule_survives_restart() {
     )
     .await;
     assert_eq!(body_json(r).await["persistent"], true);
+}
+
+/// mda001, 2026-12-09: a restart dropped the Windy schedule registered over
+/// HTTP. With a state directory, PUT and DELETE are durable.
+#[tokio::test]
+async fn api_schedules_put_and_delete_over_http_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join(multiview_control::fill_refresh::STORE_FILE);
+    let path = store.clone();
+    let h = harness_with(move |state| {
+        state
+            .fill_refresh
+            .with_core(|core| core.attach_store(path, 1_800_000_000));
+        let players: Arc<dyn ResourceRepository> = Arc::new(players(&["vt-1"]));
+        state.with_media_player_store(players)
+    });
+    for fill in ["keep", "drop"] {
+        let body = json!({"minutes": 5, "capture": capture(fill, "vt-1")});
+        let r = send(
+            &h.router,
+            request(
+                "PUT",
+                &format!("/api/v1/media/fills/{fill}/refresh"),
+                OPERATOR_TOKEN,
+                Some(&body),
+            ),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_json(r).await["persistent"], true);
+    }
+    let r = send(
+        &h.router,
+        request(
+            "DELETE",
+            "/api/v1/media/fills/drop/refresh",
+            OPERATOR_TOKEN,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+
+    // "Restart": a fresh scheduler over the same state directory.
+    let mut after = multiview_control::fill_refresh::Scheduler::default();
+    after.attach_store(store, 1_800_000_000 + 3_600);
+    let ids: Vec<_> = after.status().into_iter().map(|s| s.fill_id).collect();
+    assert_eq!(ids, ["keep"]);
+    let st = &after.status()[0];
+    assert_eq!(st.player, "vt-1");
+    assert_eq!(st.source, FillSource::Api);
+    assert!(st.persistent);
 }

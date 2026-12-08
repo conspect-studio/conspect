@@ -205,7 +205,7 @@ pub(crate) async fn put(
                     "fill is declared in config; edit [[media_fill]] instead".into(),
                 ));
             }
-            core.upsert(spec, epoch_now(), first)
+            core.put_api(spec, epoch_now(), first)
         })
     })
     .await
@@ -259,10 +259,7 @@ pub(crate) async fn delete(
             Some(FillSource::Config) => Err(ControlError::Conflict(
                 "fill is declared in config; edit [[media_fill]] instead".into(),
             )),
-            Some(FillSource::Api) => {
-                core.remove(&fill);
-                Ok(())
-            }
+            Some(FillSource::Api) => core.delete_api(&fill).map(drop),
         })
     })
     .await
