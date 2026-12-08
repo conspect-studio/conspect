@@ -18,6 +18,13 @@ corpus, the Architecture Decision Records, and the workspace skeleton are in pla
 functionality ships yet — this is the documentation-and-scaffolding foundation that the
 implementation will build against.
 
+### Fixed
+
+- **A source bound at startup no longer runs two audio connections (#691).** The
+  demand manager adopted boot rails before the program bus existed, so it started
+  a second audio rail; the first fed a store nothing read, wedged, and reopened
+  the origin about every 50 s.
+
 ### Changed
 
 - **Conspect Source-Available Non-Commercial License, Version 2.0** now governs

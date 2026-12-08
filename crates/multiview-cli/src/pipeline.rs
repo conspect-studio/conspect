@@ -6443,6 +6443,16 @@ impl Pipeline {
             )));
             bus
         });
+        // Issue #691: `demand()` adopted the boot rails before the bus existed,
+        // when no audio rail resolves. Adopt the audio ones now, before the
+        // worker starts, or it starts a second rail and orphans the boot one.
+        if audio_bus.is_some() {
+            for (id, rails) in &self.boot_rails {
+                if rails.audio {
+                    demand.adopt(id, Rails::AUDIO);
+                }
+            }
+        }
         // The program-bus loudness normaliser (AUD-6): pair one with the audio bus
         // so the mixed program is normalised toward the target LUFS with a
         // true-peak ceiling BEFORE encode, while discrete tracks stay unaltered
