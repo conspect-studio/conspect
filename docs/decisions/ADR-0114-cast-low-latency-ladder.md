@@ -1368,8 +1368,10 @@ the latest reason.
 A run can end between two sweeps, and can also start after the last one. So
 the run's teardown (`CastRunGuard`, once per run, never per tick) hands each
 output's id and labels to a lock-free handoff (`EndedRuns`) before it
-empties the outputs slot. The next sweep drains the handoff first and reads
-each ended output's labels one last time. If it watched the output, it
+empties the outputs slot. The next sweep reads the running outputs, then
+drains the handoff, and reads each ended output's labels one last time. That
+order matters: a run missing from the first read was handed over before it
+left the slot, so it is in the same drain and is reported once. If it watched the output, it
 reports what changed since its last read; if not, it reports everything the
 run minted. Each report is marked `ended`, and the labels are released after
 it. The sweep also does a final read of any watch whose output left the

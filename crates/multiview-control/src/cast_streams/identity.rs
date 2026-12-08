@@ -402,15 +402,28 @@ pub const MAX_ENDED_OUTPUTS: usize = 64;
 /// One ended output: its config id and its run's labels.
 pub type EndedOutput = (String, Arc<OutputLabels>);
 
+/// One queued ended output, taken exactly once: by the drain that swaps its
+/// list out, or by the push that evicts it.
+type Ticket = Arc<Mutex<Option<EndedOutput>>>;
+
+/// Take a ticket's output. Only the one owner that removed the ticket from
+/// the published list calls this, so the lock is never contended.
+fn redeem(ticket: &Ticket) -> Option<EndedOutput> {
+    ticket.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
 /// The handoff of ended runs' labels from engine teardown to the control
 /// plane's cast sweep, so a run that starts and ends between two sweeps is
 /// still reported. Teardown pushes once per run (never per tick); the sweep
-/// drains. Both are lock-free and never wait. At most
-/// [`MAX_ENDED_OUTPUTS`] are kept: on overflow the oldest are dropped and
-/// counted ([`Self::drain`]), so the sweep can say reports were lost.
+/// drains. The list is published lock-free: a push is a compare-and-swap and
+/// a drain one atomic swap, so neither overwrites the other nor waits for it.
+/// A [`SwapCell`] may keep a replaced list for a while, so the list holds
+/// tickets whose content is taken out: no stale copy keeps labels alive. At
+/// most [`MAX_ENDED_OUTPUTS`] are kept: on overflow the oldest are dropped
+/// and counted ([`Self::drain`]), so the sweep can say reports were lost.
 #[derive(Debug, Default)]
 pub struct EndedRuns {
-    outputs: SwapCell<Arc<Vec<EndedOutput>>>,
+    queued: SwapCell<Arc<Vec<Ticket>>>,
     dropped: AtomicU64,
 }
 
@@ -420,33 +433,40 @@ impl EndedRuns {
         if ended.is_empty() {
             return;
         }
-        let mut dropped = 0_usize;
-        self.outputs.rcu(|current| {
-            let mut all = current.as_ref().clone();
-            all.extend_from_slice(ended);
-            dropped = all.len().saturating_sub(MAX_ENDED_OUTPUTS);
-            all.drain(..dropped);
+        let added: Vec<Ticket> = ended
+            .iter()
+            .map(|output| Arc::new(Mutex::new(Some(output.clone()))))
+            .collect();
+        let joined =
+            |current: &[Ticket]| -> Vec<Ticket> { current.iter().chain(&added).cloned().collect() };
+        // The value replaced is the one the winning attempt was built on.
+        let replaced = self.queued.rcu(|current| {
+            let mut all = joined(current);
+            all.drain(..all.len().saturating_sub(MAX_ENDED_OUTPUTS));
             all
         });
-        if dropped != 0 {
+        let all = joined(&replaced);
+        let evicted = all.len().saturating_sub(MAX_ENDED_OUTPUTS);
+        for ticket in all.iter().take(evicted) {
+            drop(redeem(ticket));
+        }
+        if evicted != 0 {
             self.dropped
-                .fetch_add(u64::try_from(dropped).unwrap_or(u64::MAX), Ordering::AcqRel);
+                .fetch_add(u64::try_from(evicted).unwrap_or(u64::MAX), Ordering::AcqRel);
         }
     }
 
     /// Take every ended output handed over so far, oldest first, and the
-    /// count of those dropped by overflow since the run started (monotonic).
+    /// count of those dropped by overflow since the handoff was made
+    /// (monotonic).
     #[must_use]
     pub fn drain(&self) -> (Vec<EndedOutput>, u64) {
         let dropped = self.dropped.load(Ordering::Acquire);
-        if self.outputs.load().is_empty() {
+        if self.queued.load().is_empty() {
             return (Vec::new(), dropped);
         }
-        let taken = self.outputs.swap(Arc::new(Vec::new()));
-        // The cell keeps the replaced value readable for one more publish:
-        // publish once more, so the ended runs' labels are released here.
-        self.outputs.store(Arc::new(Vec::new()));
-        (Arc::unwrap_or_clone(taken), dropped)
+        let taken = self.queued.swap(Arc::new(Vec::new()));
+        (taken.iter().filter_map(redeem).collect(), dropped)
     }
 }
 
@@ -1244,6 +1264,50 @@ mod tests {
         assert_eq!(Arc::strong_count(&labels), 1 + MAX_ENDED_OUTPUTS);
         drop(taken);
         assert_eq!(Arc::strong_count(&labels), 1, "nothing retained");
+    }
+
+    /// Concurrent teardowns and sweeps: every pushed output is drained
+    /// exactly once or counted as dropped.
+    #[test]
+    fn concurrent_pushes_and_drains_account_for_every_output() {
+        const PUSHERS: usize = 4;
+        const EACH: usize = 2_000;
+        let ended = Arc::new(EndedRuns::default());
+        let labels = Arc::new(OutputLabels::new());
+        let pushers: Vec<_> = (0..PUSHERS)
+            .map(|p| {
+                let (ended, labels) = (Arc::clone(&ended), Arc::clone(&labels));
+                std::thread::spawn(move || {
+                    for n in 0..EACH {
+                        ended.push(&[(format!("{p}-{n}"), Arc::clone(&labels))]);
+                        if n % 8 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut take = |(taken, dropped): (Vec<EndedOutput>, u64)| {
+            for (id, _) in taken {
+                assert!(seen.insert(id), "drained twice");
+            }
+            (seen.len(), dropped)
+        };
+        // Review 740c (HIGH): drains racing the pushes the whole time.
+        while !pushers.iter().all(std::thread::JoinHandle::is_finished) {
+            take(ended.drain());
+        }
+        for pusher in pushers {
+            pusher.join().unwrap();
+        }
+        let (drained, dropped) = take(ended.drain());
+        assert_eq!(
+            drained + usize::try_from(dropped).unwrap(),
+            PUSHERS * EACH,
+            "an output vanished uncounted"
+        );
+        assert_eq!(Arc::strong_count(&labels), 1);
     }
 
     #[test]

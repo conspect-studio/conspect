@@ -183,16 +183,17 @@ struct MintedState {
 /// rung on the output, so the reason must be visible. Runs here, on the
 /// control plane, so the bake consumer never snapshots or logs.
 ///
-/// Ended runs first: teardown hands each run's labels over
-/// ([`CastEngine::take_ended`]), so a run that ended since the last sweep is
+/// The running outputs are read BEFORE the ended ones are drained. Teardown
+/// hands a run over before it empties the outputs, so a run missing from that
+/// read is already in this drain: it is finished once, never first as gone
+/// and again at the next sweep. Then ended runs: teardown hands each run's
+/// labels over ([`CastEngine::take_ended`]), so a run that ended since the last sweep is
 /// reported (marked `ended`) even when it started after it. A watch whose
 /// output is not in the running engine with the labels it holds is read one
 /// last time the same way and dropped, so nothing of an ended run is kept
 /// past one sweep. Returns what it logged.
 fn report_minted(engine: Option<&dyn CastEngine>, state: &mut MintedState) -> Vec<MintedReport> {
     use super::identity::MintedWatch;
-    let (ended, dropped) =
-        engine.map_or_else(|| (Vec::new(), state.dropped), CastEngine::take_ended);
     let live: Vec<(String, std::sync::Arc<super::identity::OutputLabels>)> =
         engine.map_or_else(Vec::new, |engine| {
             engine
@@ -204,6 +205,8 @@ fn report_minted(engine: Option<&dyn CastEngine>, state: &mut MintedState) -> Ve
                 })
                 .collect()
         });
+    let (ended, dropped) =
+        engine.map_or_else(|| (Vec::new(), state.dropped), CastEngine::take_ended);
     let mut reports = Vec::new();
     for (id, labels) in &ended {
         let change = match state.watches.remove(id) {
@@ -316,9 +319,25 @@ mod tests {
     struct Run {
         live: Mutex<Vec<EndedOutput>>,
         ended: EndedRuns,
+        /// Tear the run down just before the sweep's n-th engine call from
+        /// now (0: the next one).
+        end_before_call: Mutex<Option<usize>>,
     }
 
     impl Run {
+        fn called(&self) {
+            let mut after = self.end_before_call.lock().unwrap();
+            match *after {
+                Some(0) => {
+                    *after = None;
+                    drop(after);
+                    self.end();
+                }
+                Some(n) => *after = Some(n - 1),
+                None => {}
+            }
+        }
+
         fn start(&self, outputs: &[(&str, &Arc<OutputLabels>)]) {
             *self.live.lock().unwrap() = outputs
                 .iter()
@@ -335,6 +354,7 @@ mod tests {
 
     impl CastEngine for Run {
         fn outputs(&self) -> Vec<CastOutputStatus> {
+            self.called();
             let run = self.live.lock().unwrap();
             run.iter()
                 .map(|(id, _)| CastOutputStatus {
@@ -361,12 +381,14 @@ mod tests {
             Ok(())
         }
         fn labels(&self, id: &str) -> Option<Arc<OutputLabels>> {
+            self.called();
             let run = self.live.lock().unwrap();
             run.iter()
                 .find(|(known, _)| known == id)
                 .map(|(_, labels)| Arc::clone(labels))
         }
         fn take_ended(&self) -> (Vec<EndedOutput>, u64) {
+            self.called();
             self.ended.drain()
         }
     }
@@ -430,6 +452,33 @@ mod tests {
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert_eq!((reports[0].1.unrequested, reports[0].2), (2, true));
         assert_eq!(Arc::strong_count(&a), 1);
+    }
+
+    /// Review 740c (MEDIUM): teardown at any point of a sweep (before each
+    /// of its engine calls) reports the run's last change exactly once.
+    #[test]
+    fn a_teardown_during_a_sweep_is_reported_exactly_once() {
+        // A sweep calls outputs(), labels() and take_ended(); 3: after it.
+        for point in 0..4 {
+            let run = Run::default();
+            let mut state = MintedState::default();
+            let a = fresh();
+            run.start(&[("a", &a)]);
+            mint(&a, 5);
+            assert_eq!(report_minted(Some(&run), &mut state).len(), 1);
+            mint(&a, 10);
+            *run.end_before_call.lock().unwrap() = Some(point);
+            let mut reports = report_minted(Some(&run), &mut state);
+            if point == 3 {
+                run.end();
+            }
+            reports.extend(report_minted(Some(&run), &mut state));
+            reports.extend(report_minted(Some(&run), &mut state));
+            let totals: Vec<u64> = reports.iter().map(|r| r.1.unrequested).collect();
+            assert_eq!(totals, vec![2], "teardown at {point}: {reports:?}");
+            assert!(state.watches.is_empty(), "teardown at {point}");
+            assert_eq!(Arc::strong_count(&a), 1, "teardown at {point}");
+        }
     }
 
     /// Runs replace each other between sweeps (same output id): each ended
