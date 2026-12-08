@@ -28,6 +28,31 @@ use std::time::{Duration, Instant};
 /// libav directly, as before. An operator escape hatch.
 pub const DISABLE_ENV: &str = "MULTIVIEW_DISABLE_HLS_FETCH";
 
+/// Comma-separated source IDs whose relay should fetch each segment with one
+/// whole GET instead of a probe and parallel range GETs. Other sources retain
+/// the default range strategy. Consecutive whole segments can still overlap.
+const WHOLE_SEGMENT_SOURCES_ENV: &str = "MULTIVIEW_HLS_WHOLE_SEGMENT_SOURCES";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentMode {
+    Parallel,
+    Whole,
+}
+
+impl SegmentMode {
+    fn for_source(id: &str, whole_sources: &str) -> Self {
+        if whole_sources
+            .split(',')
+            .map(str::trim)
+            .any(|entry| !entry.is_empty() && entry == id)
+        {
+            Self::Whole
+        } else {
+            Self::Parallel
+        }
+    }
+}
+
 /// Completed segments kept for the local playlist (bounded memory).
 const WINDOW: usize = 8;
 /// Longest accepted request or header line, terminator included.
@@ -347,7 +372,8 @@ pub struct FetchStats {
     pub last_rate_milli: AtomicU64,
     /// Smoothed fetch rate (EWMA, alpha 1/4), x1000.
     pub avg_rate_milli: AtomicU64,
-    /// 1 when the origin served ranges for the last segment, else 0.
+    /// 1 when the last transfer used ranges, else 0. A whole GET does not
+    /// test whether the origin supports ranges.
     pub ranges_supported: AtomicU64,
     /// Set when a fetcher gave up on the origin: the next connect lets libav
     /// open it directly (then the flag clears), so a fetcher-specific failure
@@ -725,6 +751,13 @@ impl HlsFetcher {
         let coord_shared = Arc::clone(&shared);
         let id = source_id.to_owned();
         let observation_gate = Arc::clone(&observation_active);
+        let segment_mode = SegmentMode::for_source(
+            source_id,
+            &std::env::var(WHOLE_SEGMENT_SOURCES_ENV).unwrap_or_default(),
+        );
+        if segment_mode == SegmentMode::Whole {
+            tracing::info!(source = source_id, "hls fetch: using whole segment GETs");
+        }
         std::thread::Builder::new()
             .name(format!("multiview-hls-{source_id}"))
             .spawn(move || {
@@ -733,6 +766,7 @@ impl HlsFetcher {
                     agent: &agent,
                     playlist: &base,
                     segments: &segment_base,
+                    segment_mode,
                     journal: has_observer.then(crate::event_journal::feed).flatten(),
                 };
                 coordinate(&origin, first, &coord_shared, &st, &observation_active);
@@ -1041,17 +1075,18 @@ fn with_retries<T>(
     Err(last)
 }
 
-/// Fetch one segment: a probe range, then the rest as parallel ranges (or the
-/// whole body when the origin ignores `Range`, or when throttled down to one
-/// connection). Returns `(bytes, ranged)`.
-pub(crate) fn fetch_segment(
+/// Fetch one segment: use a whole GET in whole mode or when throttled to one
+/// part. Otherwise probe for range support and fetch the rest in parallel.
+/// Returns `(bytes, ranged)`, where `ranged` describes the transfer, not the origin.
+fn fetch_segment(
     agent: &ureq::Agent,
     url: &str,
     deadline: Instant,
     stop: &AtomicBool,
     throttle: &Throttle,
+    mode: SegmentMode,
 ) -> Result<(Vec<u8>, bool), String> {
-    if throttle.parts() == 1 {
+    if mode == SegmentMode::Whole || throttle.parts() == 1 {
         return with_retries(u32::MAX, deadline, stop, throttle, || {
             match get(agent, url, None, throttle).map_err(Failure::retry)? {
                 (200, _, body) => Ok((body, false)),
@@ -1130,6 +1165,7 @@ struct Origin<'a> {
     playlist: &'a url::Url,
     /// The playlist's final URL (segment URIs resolve against it).
     segments: &'a url::Url,
+    segment_mode: SegmentMode,
 }
 
 /// A finished segment download: `(bytes, ranged, wall)` or the error.
@@ -1300,6 +1336,7 @@ fn coordinate(
             // A segment older than ~3 target durations has left the playlist.
             let deadline = Instant::now() + Duration::from_secs_f64(target * 3.0);
             let seq = seg.seq;
+            let mode = origin.segment_mode;
             in_flight += 1;
             let spawned = std::thread::Builder::new()
                 .name(format!("multiview-hls-seg-{id}"))
@@ -1311,6 +1348,7 @@ fn coordinate(
                         deadline,
                         &shared.stop,
                         &stats.throttle,
+                        mode,
                     )
                     .map(|(b, ranged)| (b, ranged, t0.elapsed()));
                     let _ = tx.send((seq, r));
@@ -2488,6 +2526,7 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
             &stop,
             &throttle,
+            SegmentMode::Parallel,
         )
         .expect("fetched after the pause");
         assert_eq!(body, b"segment");
@@ -2518,6 +2557,7 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
             &stop,
             &Throttle::default(),
+            SegmentMode::Parallel,
         )
         .expect_err("forbidden");
         assert!(err.contains("403"), "{err}");
@@ -2686,6 +2726,7 @@ mod tests {
             Instant::now() + Duration::from_secs(60),
             &stop,
             &Throttle::default(),
+            SegmentMode::Parallel,
         )
         .expect("fetch");
         let wall = t0.elapsed();
@@ -2694,6 +2735,33 @@ mod tests {
         assert_eq!(o.hits.load(Ordering::SeqCst), 7, "probe + 6 ranges");
         // Single flow: ~19.5 s. Probe (~1.8 s) + 6 parallel (~3 s) ≈ 5 s.
         assert!(wall < Duration::from_secs(8), "took {wall:?}");
+    }
+
+    #[test]
+    fn configured_whole_mode_uses_one_get_even_when_origin_supports_ranges() {
+        let data = body(200_000);
+        let o = origin(data.clone(), 2_000_000, Duration::ZERO, true);
+        let url = format!("http://[::1]:{}/seg.ts", o.port);
+        let (got, ranged) = fetch_segment(
+            &agent(),
+            &url,
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+            &Throttle::default(),
+            SegmentMode::for_source("cnn-usa", " , bbc , cnn-usa ,cnn-usa-backup"),
+        )
+        .expect("fetch");
+        assert!(!ranged);
+        assert_eq!(got, data);
+        assert_eq!(o.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            SegmentMode::for_source("cnn", "cnn-usa,cnn-usa-backup"),
+            SegmentMode::Parallel
+        );
+        assert_eq!(
+            SegmentMode::for_source("cnn-usa", ""),
+            SegmentMode::Parallel
+        );
     }
 
     #[test]
@@ -2708,6 +2776,7 @@ mod tests {
             Instant::now() + Duration::from_secs(20),
             &stop,
             &Throttle::default(),
+            SegmentMode::Parallel,
         )
         .expect("fetch");
         assert!(!ranged);
