@@ -28295,14 +28295,14 @@ loop_default = true
         let handle = plan.player.as_ref().unwrap().clone();
         let runtime = handle.runtime.as_ref().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let make = |name: &str, luma: u8, level: f32| {
-            let path = dir.path().join(format!("{name}.mov"));
-            let mut spec = PlayerClipSpec::ffv1(cadence, 25, luma);
-            spec.audio_level = Some(level);
-            generate_player_clip(&path, &spec).unwrap();
-            path
-        };
-        let a = make("a", 30, 0.25);
+        // A ramp: each audio sample's value is its position in the clip.
+        let a = dir.path().join("ramp.mov");
+        let mut ramp = PlayerClipSpec::ffv1(cadence, 25, 30);
+        ramp.audio_level = Some(1.0);
+        ramp.audio_ramp = true;
+        generate_player_clip(&a, &ramp).unwrap();
+        let total = 25u64 * 48_000 * u64::try_from(cadence.den).unwrap()
+            / u64::try_from(cadence.num).unwrap();
         let clock = Arc::new(ManualTimeSource::new());
         clock.set(1_000_000_000);
         let source: Arc<dyn TimeSource> = clock.clone();
@@ -28363,23 +28363,35 @@ loop_default = true
             boot.stores[0].1.read_at(anchor),
             TileRead::Fresh { .. } | TileRead::Held { .. }
         ));
-        let frame = (anchor.as_nanos().saturating_mul(48_000) / 1_000_000_000).saturating_add(500);
+        // Read well after the commit instant: the head is anchored at the
+        // commit tick, so the sample `offset` frames later is ramp[offset]. A
+        // deck re-phased at its first fill instead (plain `vamp`) plays an
+        // earlier ramp position here.
+        let offset: i64 = 20_000;
+        let head = anchor.as_nanos().saturating_mul(48_000) / 1_000_000_000;
         let mut pcm = None;
         while pcm.is_none() {
-            audio_store.seek_to(frame);
-            let block = audio_store.read(32);
+            audio_store.seek_to(head + offset);
+            let block = audio_store.read(1);
             let value = block.interleaved().first().copied().unwrap_or(0.0);
-            if value.abs() > 0.1 {
+            if value.abs() > 0.01 {
                 pcm = Some(value);
             }
             assert!(
                 guard.elapsed() < Duration::from_secs(5),
-                "A PCM missing at the commit instant: control={:?} got={value}",
+                "A PCM missing: control={:?} got={value}",
                 handle.control_bus.load()
             );
             std::thread::yield_now();
         }
-        assert!((pcm.unwrap() - 0.25).abs() < 0.08);
+        let expected =
+            f64::from(u32::try_from(offset).unwrap()) / f64::from(u32::try_from(total).unwrap());
+        assert!(offset < i64::try_from(total).unwrap(), "inside one lap");
+        let got = pcm.unwrap();
+        assert!(
+            (f64::from(got) - expected).abs() < 0.01,
+            "audio phase: sample {offset} after the commit tick must be ramp[{offset}]={expected}, got {got}"
+        );
         audio_stop.store(true, Ordering::Release);
         audio_worker.join().unwrap();
         stop.store(true, Ordering::Release);
