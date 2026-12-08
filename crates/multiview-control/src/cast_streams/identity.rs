@@ -325,6 +325,36 @@ impl MintedWatch {
     /// between two observations is still reported). Another engine run
     /// (other `labels`) starts afresh. `None`: nothing to say.
     pub fn observe(&mut self, labels: &Arc<OutputLabels>) -> Option<MintedChange> {
+        self.read(labels, true)
+    }
+
+    /// The report of an output whose run ended before any sweep watched it:
+    /// everything minted or unrequested over the whole run.
+    #[must_use]
+    pub fn unwatched(labels: &Arc<OutputLabels>) -> Option<MintedChange> {
+        Self::default().read(labels, false)
+    }
+
+    /// Whether this watch observes `labels` (the same run's).
+    #[must_use]
+    pub fn watches(&self, labels: &Arc<OutputLabels>) -> bool {
+        self.labels
+            .as_ref()
+            .is_some_and(|seen| Arc::ptr_eq(seen, labels))
+    }
+
+    /// The last report of a run that ended (or an output that left it):
+    /// what changed since the last observation, read from the labels this
+    /// watch holds, which it then releases. The labeller of an ended run no
+    /// longer publishes, so an odd version (a pass cut short by a panic) is
+    /// read as it stands rather than waited for.
+    #[must_use]
+    pub fn finish(mut self) -> Option<MintedChange> {
+        let labels = self.labels.clone()?;
+        self.read(&labels, false)
+    }
+
+    fn read(&mut self, labels: &Arc<OutputLabels>, settled: bool) -> Option<MintedChange> {
         if !self
             .labels
             .as_ref()
@@ -340,7 +370,7 @@ impl MintedWatch {
         // next time, so a report never pairs one pass's reason with
         // another's minted set.
         let version = labels.publish_version();
-        if version % 2 != 0 {
+        if settled && version % 2 != 0 {
             return None;
         }
         let (unrequested, reason) = labels.unrequested();
@@ -350,7 +380,7 @@ impl MintedWatch {
             .filter(|(_, id)| id & ENGINE_MINTED != 0)
             .map(|(c, _)| c)
             .collect();
-        if labels.publish_version() != version
+        if (settled && labels.publish_version() != version)
             || (minted == self.minted && unrequested == self.unrequested)
         {
             return None;
@@ -363,6 +393,60 @@ impl MintedWatch {
             unrequested,
             reason,
         })
+    }
+}
+
+/// Ended outputs [`EndedRuns`] keeps until the next sweep drains them.
+pub const MAX_ENDED_OUTPUTS: usize = 64;
+
+/// One ended output: its config id and its run's labels.
+pub type EndedOutput = (String, Arc<OutputLabels>);
+
+/// The handoff of ended runs' labels from engine teardown to the control
+/// plane's cast sweep, so a run that starts and ends between two sweeps is
+/// still reported. Teardown pushes once per run (never per tick); the sweep
+/// drains. Both are lock-free and never wait. At most
+/// [`MAX_ENDED_OUTPUTS`] are kept: on overflow the oldest are dropped and
+/// counted ([`Self::drain`]), so the sweep can say reports were lost.
+#[derive(Debug, Default)]
+pub struct EndedRuns {
+    outputs: SwapCell<Arc<Vec<EndedOutput>>>,
+    dropped: AtomicU64,
+}
+
+impl EndedRuns {
+    /// Hand over the outputs of a run that ended (engine teardown).
+    pub fn push(&self, ended: &[EndedOutput]) {
+        if ended.is_empty() {
+            return;
+        }
+        let mut dropped = 0_usize;
+        self.outputs.rcu(|current| {
+            let mut all = current.as_ref().clone();
+            all.extend_from_slice(ended);
+            dropped = all.len().saturating_sub(MAX_ENDED_OUTPUTS);
+            all.drain(..dropped);
+            all
+        });
+        if dropped != 0 {
+            self.dropped
+                .fetch_add(u64::try_from(dropped).unwrap_or(u64::MAX), Ordering::AcqRel);
+        }
+    }
+
+    /// Take every ended output handed over so far, oldest first, and the
+    /// count of those dropped by overflow since the run started (monotonic).
+    #[must_use]
+    pub fn drain(&self) -> (Vec<EndedOutput>, u64) {
+        let dropped = self.dropped.load(Ordering::Acquire);
+        if self.outputs.load().is_empty() {
+            return (Vec::new(), dropped);
+        }
+        let taken = self.outputs.swap(Arc::new(Vec::new()));
+        // The cell keeps the replaced value readable for one more publish:
+        // publish once more, so the ended runs' labels are released here.
+        self.outputs.store(Arc::new(Vec::new()));
+        (Arc::unwrap_or_clone(taken), dropped)
     }
 }
 
@@ -1139,6 +1223,27 @@ mod tests {
         assert_eq!(watch.observe(&labels).unwrap().reason, None);
         // Another run's labels start afresh.
         assert_eq!(watch.observe(&Arc::new(OutputLabels::new())), None);
+    }
+
+    #[test]
+    fn ended_runs_are_bounded_and_drained_once() {
+        let ended = EndedRuns::default();
+        let labels = Arc::new(OutputLabels::new());
+        let one = |n: usize| (format!("o{n}"), Arc::clone(&labels));
+        ended.push(&[one(0), one(1)]);
+        let (taken, dropped) = ended.drain();
+        assert_eq!((taken.len(), dropped), (2, 0));
+        drop(taken);
+        assert_eq!(ended.drain().0.len(), 0, "drained once");
+        let many: Vec<_> = (0..MAX_ENDED_OUTPUTS + 3).map(one).collect();
+        ended.push(&many);
+        drop(many);
+        let (taken, dropped) = ended.drain();
+        assert_eq!((taken.len(), dropped), (MAX_ENDED_OUTPUTS, 3));
+        assert_eq!(taken[0].0, "o3", "the oldest are dropped");
+        assert_eq!(Arc::strong_count(&labels), 1 + MAX_ENDED_OUTPUTS);
+        drop(taken);
+        assert_eq!(Arc::strong_count(&labels), 1, "nothing retained");
     }
 
     #[test]

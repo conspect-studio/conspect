@@ -433,6 +433,7 @@ where
     if let Some(slot) = crate::cast_output::installed_cast_outputs() {
         state = state.with_cast_engine(std::sync::Arc::new(crate::cast_output::CastEngineAdapter(
             slot,
+            crate::cast_output::installed_cast_ended(),
         )));
     }
     #[cfg(feature = "ffmpeg")]

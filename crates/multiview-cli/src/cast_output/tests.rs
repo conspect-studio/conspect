@@ -972,3 +972,42 @@ fn the_ladder_clock_pair_is_a_point_of_the_outbound_epoch() {
     epoch.set(WallClockRef::new(wall0, 0, Rational::new(0, 0)));
     assert_eq!(super::clock_pair(&epoch, now), None);
 }
+
+/// Review 740b (HIGH): the run's teardown hands every cast output's labels to
+/// the control plane's handoff before it empties the slot, so a run that
+/// starts and ends between two sweeps is still reported.
+#[test]
+fn the_run_guard_hands_its_labels_over_before_it_empties_the_slot() {
+    let labels = Arc::new(multiview_control::cast_streams::identity::OutputLabels::new());
+    let slot = super::cast_outputs_slot();
+    slot.store(Arc::new(vec![super::CastOutputEntry {
+        id: "cast-1".into(),
+        dir: std::path::PathBuf::new(),
+        gate: Arc::new(super::CastGate::new()),
+        width: 16,
+        height: 16,
+        fps: Rational::new(25, 1),
+        codec: String::new(),
+        epoch: SharedEpoch::default(),
+        labels: Arc::clone(&labels),
+        index: 0,
+        tracks: Vec::new(),
+    }]));
+    let ended: super::CastEndedSlot = Arc::default();
+    let engine = super::CastEngineAdapter(Arc::clone(&slot), Some(Arc::clone(&ended)));
+    {
+        let _run = super::CastRunGuard(Arc::clone(&slot), Arc::clone(&ended));
+    }
+    assert!(slot.load().is_empty(), "the slot is emptied");
+    let (taken, dropped) = multiview_control::cast_engine::CastEngine::take_ended(&engine);
+    assert_eq!(dropped, 0);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].0, "cast-1");
+    assert!(Arc::ptr_eq(&taken[0].1, &labels));
+    assert!(
+        multiview_control::cast_engine::CastEngine::take_ended(&engine)
+            .0
+            .is_empty(),
+        "drained once"
+    );
+}

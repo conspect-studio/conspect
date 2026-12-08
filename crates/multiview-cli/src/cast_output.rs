@@ -887,16 +887,29 @@ pub fn cast_outputs_slot() -> CastOutputsSlot {
     Arc::new(multiview_framestore::SwapCell::new(Arc::new(Vec::new())))
 }
 
+/// Where ended runs hand their outputs' labels to the control plane's cast
+/// sweep (ADR-0114 section 11): filled once per run at teardown, drained by
+/// the sweep, bounded.
+pub type CastEndedSlot = Arc<multiview_control::cast_streams::identity::EndedRuns>;
+
 /// Empties a [`CastOutputsSlot`] and ends every gate in it when the run that
 /// filled it returns (normally, with an error, or by unwinding), so the
-/// control plane never activates an output of a run that is gone.
-pub(crate) struct CastRunGuard(pub(crate) CastOutputsSlot);
+/// control plane never activates an output of a run that is gone. Before
+/// that, it hands the run's labels to [`CastEndedSlot`] (once, lock-free), so
+/// the sweep still reports what the run minted.
+pub(crate) struct CastRunGuard(pub(crate) CastOutputsSlot, pub(crate) CastEndedSlot);
 
 impl Drop for CastRunGuard {
     fn drop(&mut self) {
-        for entry in self.0.load().iter() {
+        let outputs = self.0.load();
+        for entry in outputs.iter() {
             entry.gate.end();
         }
+        let ended: Vec<_> = outputs
+            .iter()
+            .map(|entry| (entry.id.clone(), Arc::clone(&entry.labels)))
+            .collect();
+        self.1.push(&ended);
         self.0.store(Arc::new(Vec::new()));
     }
 }
@@ -904,7 +917,7 @@ impl Drop for CastRunGuard {
 /// The control plane's [`CastEngine`](multiview_control::cast_engine::CastEngine)
 /// over a run's [`CastOutputsSlot`]. Every call is one lock-free slot load
 /// plus atomics: it never waits on the engine.
-pub struct CastEngineAdapter(pub CastOutputsSlot);
+pub struct CastEngineAdapter(pub CastOutputsSlot, pub Option<CastEndedSlot>);
 
 impl CastEngineAdapter {
     fn entry(
@@ -979,6 +992,17 @@ impl multiview_control::cast_engine::CastEngine for CastEngineAdapter {
             .iter()
             .find(|entry| entry.id == id)
             .map(|entry| Arc::clone(&entry.labels))
+    }
+
+    fn take_ended(
+        &self,
+    ) -> (
+        Vec<multiview_control::cast_streams::identity::EndedOutput>,
+        u64,
+    ) {
+        self.1
+            .as_ref()
+            .map_or_else(|| (Vec::new(), 0), |ended| ended.drain())
     }
 
     fn clock(
@@ -1097,6 +1121,28 @@ pub fn install_cast_srt(rung: Option<multiview_control::cast_srt::SharedCastSrt>
 #[must_use]
 pub fn installed_cast_srt() -> Option<multiview_control::cast_srt::SharedCastSrt> {
     installed_srt_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+fn installed_ended() -> &'static Mutex<Option<CastEndedSlot>> {
+    static SLOT: std::sync::OnceLock<Mutex<Option<CastEndedSlot>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Install (or with `None` clear) the runs' ended-labels handoff for the
+/// control plane (beside [`install_cast_outputs`]).
+pub fn install_cast_ended(slot: Option<CastEndedSlot>) {
+    *installed_ended()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = slot;
+}
+
+/// The installed ended-labels handoff, if any.
+#[must_use]
+pub fn installed_cast_ended() -> Option<CastEndedSlot> {
+    installed_ended()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()

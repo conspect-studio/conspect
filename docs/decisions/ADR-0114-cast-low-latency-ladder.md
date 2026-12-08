@@ -1363,9 +1363,20 @@ each output's minted set and the count with what it saw last, and logs only
 a difference. It skips an output whose version is odd or moves during the
 read, so one report never mixes two passes. The reason is given only when
 the count moved. Changes within one sweep period are reported together, with
-the latest reason. The sweep drops what it holds for an output that is no
-longer in the running engine; changes of a run that ends before the next
-sweep are not reported. Proof: an allocation counter
+the latest reason.
+
+A run can end between two sweeps, and can also start after the last one. So
+the run's teardown (`CastRunGuard`, once per run, never per tick) hands each
+output's id and labels to a lock-free handoff (`EndedRuns`) before it
+empties the outputs slot. The next sweep drains the handoff first and reads
+each ended output's labels one last time. If it watched the output, it
+reports what changed since its last read; if not, it reports everything the
+run minted. Each report is marked `ended`, and the labels are released after
+it. The sweep also does a final read of any watch whose output left the
+running engine. Overflow policy: the handoff keeps at most
+`MAX_ENDED_OUTPUTS` (64) ended outputs between two sweeps. A push past that
+drops the oldest and counts them, and the sweep logs a warning with that
+count. Teardown never waits for the sweep, and memory stays bounded. Proof: an allocation counter
 around the unchanged tick, and a chaos test that stalls a control-plane
 writer while the labeller runs.
 

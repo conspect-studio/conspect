@@ -165,39 +165,107 @@ pub fn recheck_now(state: &AppState) {
     super::reauth::recheck_all(state, "cast");
 }
 
+/// One minted-label report: the output, what changed, and whether it was the
+/// last report of a run that ended (or of an output that left it).
+type MintedReport = (String, super::identity::MintedChange, bool);
+
+/// The sweep's memory for minted-label reports.
+#[derive(Debug, Default)]
+struct MintedState {
+    /// One watch per output of the running engine.
+    watches: HashMap<String, super::identity::MintedWatch>,
+    /// Ended outputs dropped by the handoff's overflow, as last reported.
+    dropped: u64,
+}
+
 /// Log each cast output whose engine-minted set (or count of unrequested
-/// changes) moved since `watches` last saw it: a minted label refuses every
-/// push rung on the output, so the reason must be visible. Runs here, on the
+/// changes) moved since the last sweep: a minted label refuses every push
+/// rung on the output, so the reason must be visible. Runs here, on the
 /// control plane, so the bake consumer never snapshots or logs.
 ///
-/// A watch holds its run's labels, so one whose output is not in the running
-/// engine (the run ended, or the output left) is dropped.
-fn report_minted(
-    engine: Option<&dyn CastEngine>,
-    watches: &mut HashMap<String, super::identity::MintedWatch>,
-) {
-    let Some(engine) = engine else {
-        watches.clear();
-        return;
-    };
-    let outputs = engine.outputs();
-    watches.retain(|id, _| outputs.iter().any(|output| output.id == *id));
-    for output in outputs {
-        let Some(labels) = engine.labels(&output.id) else {
-            watches.remove(&output.id);
-            continue;
+/// Ended runs first: teardown hands each run's labels over
+/// ([`CastEngine::take_ended`]), so a run that ended since the last sweep is
+/// reported (marked `ended`) even when it started after it. A watch whose
+/// output is not in the running engine with the labels it holds is read one
+/// last time the same way and dropped, so nothing of an ended run is kept
+/// past one sweep. Returns what it logged.
+fn report_minted(engine: Option<&dyn CastEngine>, state: &mut MintedState) -> Vec<MintedReport> {
+    use super::identity::MintedWatch;
+    let (ended, dropped) =
+        engine.map_or_else(|| (Vec::new(), state.dropped), CastEngine::take_ended);
+    let live: Vec<(String, std::sync::Arc<super::identity::OutputLabels>)> =
+        engine.map_or_else(Vec::new, |engine| {
+            engine
+                .outputs()
+                .into_iter()
+                .filter_map(|output| {
+                    let labels = engine.labels(&output.id)?;
+                    Some((output.id, labels))
+                })
+                .collect()
+        });
+    let mut reports = Vec::new();
+    for (id, labels) in &ended {
+        let change = match state.watches.remove(id) {
+            Some(watch) if watch.watches(labels) => watch.finish(),
+            other => {
+                if let Some(change) = other.and_then(MintedWatch::finish) {
+                    reports.push((id.clone(), change, true));
+                }
+                MintedWatch::unwatched(labels)
+            }
         };
-        let watch = watches.entry(output.id.clone()).or_default();
-        if let Some(change) = watch.observe(&labels) {
-            tracing::info!(
-                output = %output.id,
-                minted = ?change.minted,
-                unrequested = change.unrequested,
-                reason = change.reason.map(super::identity::UnrequestedReason::as_str),
-                "cast labels: engine-minted components changed (a minted component refuses MoQ/WebRTC/SRT until a requested take re-labels it)"
-            );
+        if let Some(change) = change {
+            reports.push((id.clone(), change, true));
         }
     }
+    let gone: Vec<String> = state
+        .watches
+        .iter()
+        .filter(|(id, watch)| {
+            !live
+                .iter()
+                .any(|(live_id, labels)| live_id == *id && watch.watches(labels))
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in gone {
+        if let Some(change) = state.watches.remove(&id).and_then(MintedWatch::finish) {
+            reports.push((id, change, true));
+        }
+    }
+    for (id, labels) in live {
+        // Already reported as ended (teardown ran during this sweep).
+        if ended
+            .iter()
+            .any(|(_, done)| std::sync::Arc::ptr_eq(done, &labels))
+        {
+            continue;
+        }
+        let watch = state.watches.entry(id.clone()).or_default();
+        if let Some(change) = watch.observe(&labels) {
+            reports.push((id, change, false));
+        }
+    }
+    for (output, change, ended) in &reports {
+        tracing::info!(
+            output = %output,
+            minted = ?change.minted,
+            unrequested = change.unrequested,
+            reason = change.reason.map(super::identity::UnrequestedReason::as_str),
+            ended,
+            "cast labels: engine-minted components changed (a minted component refuses MoQ/WebRTC/SRT until a requested take re-labels it)"
+        );
+    }
+    if dropped != state.dropped {
+        tracing::warn!(
+            dropped = dropped.wrapping_sub(state.dropped),
+            max = super::identity::MAX_ENDED_OUTPUTS,
+            "cast labels: ended outputs were not reported (more ended between two sweeps than the handoff keeps)"
+        );
+        state.dropped = dropped;
+    }
+    reports
 }
 
 /// Start the one 5 s sweep task (idempotent per registry).
@@ -213,7 +281,7 @@ pub(crate) fn spawn_sweeper(state: &AppState) {
     runtime.spawn(async move {
         let mut tick = tokio::time::interval(super::SWEEP_PERIOD);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut minted = HashMap::new();
+        let mut minted = MintedState::default();
         loop {
             tick.tick().await;
             if weak.strong_count() <= 1 {
@@ -225,28 +293,49 @@ pub(crate) fn spawn_sweeper(state: &AppState) {
             // owner's current grants (a re-scoped or revoked key, a feed
             // change no take path saw).
             recheck_now(&state);
-            report_minted(state.cast_engine.as_deref(), &mut minted);
+            let _ = report_minted(state.cast_engine.as_deref(), &mut minted);
             crate::routes::cast_sessions::reap_streamless_sessions(&state);
         }
     });
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use super::report_minted;
+    use super::{report_minted, MintedState};
     use crate::cast_engine::{CastEngine, CastEngineError, CastOutputStatus};
-    use crate::cast_streams::identity::OutputLabels;
+    use crate::cast_streams::identity::{
+        engine_minted, Component, EndedOutput, EndedRuns, OutputLabels, UnrequestedReason,
+    };
 
+    /// A fake engine: the running outputs and the teardown handoff, as the
+    /// CLI adapter publishes them.
     #[derive(Default)]
-    struct Run(Mutex<Vec<(String, Arc<OutputLabels>)>>);
+    struct Run {
+        live: Mutex<Vec<EndedOutput>>,
+        ended: EndedRuns,
+    }
+
+    impl Run {
+        fn start(&self, outputs: &[(&str, &Arc<OutputLabels>)]) {
+            *self.live.lock().unwrap() = outputs
+                .iter()
+                .map(|(id, labels)| ((*id).to_owned(), Arc::clone(labels)))
+                .collect();
+        }
+
+        /// Teardown: hand the run over, then empty the slot.
+        fn end(&self) {
+            let run = std::mem::take(&mut *self.live.lock().unwrap());
+            self.ended.push(&run);
+        }
+    }
 
     impl CastEngine for Run {
         fn outputs(&self) -> Vec<CastOutputStatus> {
-            let run = self.0.lock().unwrap();
+            let run = self.live.lock().unwrap();
             run.iter()
                 .map(|(id, _)| CastOutputStatus {
                     id: id.clone(),
@@ -272,34 +361,163 @@ mod tests {
             Ok(())
         }
         fn labels(&self, id: &str) -> Option<Arc<OutputLabels>> {
-            let run = self.0.lock().unwrap();
+            let run = self.live.lock().unwrap();
             run.iter()
                 .find(|(known, _)| known == id)
                 .map(|(_, labels)| Arc::clone(labels))
         }
+        fn take_ended(&self) -> (Vec<EndedOutput>, u64) {
+            self.ended.drain()
+        }
     }
 
-    /// The minted watches never keep an ended run's labels alive.
+    /// An unrequested audio fallback, published as the labeller does.
+    fn mint(labels: &OutputLabels, at: u64) {
+        labels.begin_unrequested();
+        labels.record(&Component::Audio, at, engine_minted(7));
+        labels.end_unrequested(1, UnrequestedReason::AudioFallback);
+    }
+
+    fn fresh() -> Arc<OutputLabels> {
+        let labels = Arc::new(OutputLabels::new());
+        labels.record(&Component::Audio, 0, 7);
+        labels
+    }
+
+    /// Review 740b (HIGH): a run that starts AND ends between two sweeps is
+    /// reported at the next sweep, from the teardown handoff, then released.
     #[test]
-    fn watches_of_outputs_that_left_are_dropped() {
-        let (a, b) = (Arc::new(OutputLabels::new()), Arc::new(OutputLabels::new()));
+    fn a_run_that_starts_and_ends_between_sweeps_is_reported() {
         let run = Run::default();
-        *run.0.lock().unwrap() = vec![("a".into(), a.clone()), ("b".into(), b.clone())];
-        let mut watches = HashMap::new();
-        report_minted(Some(&run), &mut watches);
-        assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (3, 3));
-        run.0.lock().unwrap().pop();
-        report_minted(Some(&run), &mut watches);
-        assert_eq!((watches.len(), Arc::strong_count(&b)), (1, 1));
-        // The run ended: its slot is empty.
-        run.0.lock().unwrap().clear();
-        report_minted(Some(&run), &mut watches);
-        assert!(watches.is_empty());
+        let mut state = MintedState::default();
+        assert_eq!(report_minted(Some(&run), &mut state), Vec::new());
+        let a = fresh();
+        run.start(&[("a", &a)]);
+        mint(&a, 10);
+        run.end();
+        let reports = report_minted(Some(&run), &mut state);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let (id, change, ended) = &reports[0];
+        assert_eq!((id.as_str(), *ended), ("a", true));
+        assert_eq!(change.minted, vec![Component::Audio]);
+        assert_eq!(
+            (change.unrequested, change.reason),
+            (1, Some(UnrequestedReason::AudioFallback))
+        );
+        assert!(state.watches.is_empty());
+        assert_eq!(Arc::strong_count(&a), 1, "released");
+        assert_eq!(report_minted(Some(&run), &mut state), Vec::new(), "once");
+        // A clean run that ends says nothing.
+        let b = fresh();
+        run.start(&[("b", &b)]);
+        run.end();
+        assert_eq!(report_minted(Some(&run), &mut state), Vec::new());
+    }
+
+    /// A watched run changes after one sweep and ends before the next: its
+    /// last change is reported once (as ended), not its whole history again.
+    #[test]
+    fn a_watched_run_that_ends_reports_its_last_change_once() {
+        let run = Run::default();
+        let mut state = MintedState::default();
+        let a = fresh();
+        run.start(&[("a", &a)]);
+        mint(&a, 5);
+        assert_eq!(report_minted(Some(&run), &mut state).len(), 1);
+        mint(&a, 10);
+        run.end();
+        let reports = report_minted(Some(&run), &mut state);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!((reports[0].1.unrequested, reports[0].2), (2, true));
         assert_eq!(Arc::strong_count(&a), 1);
-        // No engine at all clears too.
-        *run.0.lock().unwrap() = vec![("a".into(), a.clone())];
-        report_minted(Some(&run), &mut watches);
-        report_minted(None, &mut watches);
-        assert!(watches.is_empty());
+    }
+
+    /// Runs replace each other between sweeps (same output id): each ended
+    /// run is reported, then the new one is watched.
+    #[test]
+    fn runs_replaced_between_sweeps_are_each_reported() {
+        let run = Run::default();
+        let mut state = MintedState::default();
+        let (one, two, three) = (fresh(), fresh(), fresh());
+        run.start(&[("a", &one)]);
+        let _ = report_minted(Some(&run), &mut state);
+        mint(&one, 5);
+        run.end();
+        run.start(&[("a", &two)]);
+        mint(&two, 1);
+        run.end();
+        run.start(&[("a", &three)]);
+        mint(&three, 1);
+        let reports = report_minted(Some(&run), &mut state);
+        let ended: Vec<bool> = reports.iter().map(|(_, _, ended)| *ended).collect();
+        assert_eq!(ended, vec![true, true, false], "{reports:?}");
+        assert_eq!((Arc::strong_count(&one), Arc::strong_count(&two)), (1, 1));
+    }
+
+    /// More ended outputs than the handoff keeps: the newest are reported
+    /// and the loss is counted, never blocking teardown.
+    #[test]
+    fn an_overflowing_handoff_reports_the_newest_and_counts_the_rest() {
+        use crate::cast_streams::identity::MAX_ENDED_OUTPUTS;
+        let run = Run::default();
+        let mut state = MintedState::default();
+        for n in 0..MAX_ENDED_OUTPUTS + 2 {
+            let labels = fresh();
+            mint(&labels, 1);
+            let id = format!("o{n}");
+            run.start(&[(id.as_str(), &labels)]);
+            run.end();
+        }
+        let reports = report_minted(Some(&run), &mut state);
+        assert_eq!(reports.len(), MAX_ENDED_OUTPUTS);
+        assert_eq!(reports[0].0, "o2");
+        assert_eq!(state.dropped, 2);
+    }
+
+    /// The handoff and the final read never wait on a control-plane writer
+    /// holding the labels' lock, nor on a labeller pass cut short mid-publish.
+    #[test]
+    fn teardown_and_the_final_read_never_wait() {
+        let run = Run::default();
+        let mut state = MintedState::default();
+        let a = fresh();
+        run.start(&[("a", &a)]);
+        a.begin_unrequested();
+        a.record(&Component::Audio, 3, engine_minted(7));
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (done, wait_done) = std::sync::mpsc::channel::<()>();
+        let stalled = {
+            let a = Arc::clone(&a);
+            std::thread::spawn(move || {
+                a.with_writers_stalled(|| {
+                    held.send(()).unwrap();
+                    wait_done
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .is_ok()
+                })
+            })
+        };
+        is_held.recv().unwrap();
+        run.end();
+        let reports = report_minted(Some(&run), &mut state);
+        done.send(()).unwrap();
+        assert!(stalled.join().unwrap(), "done while the writer held");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].1.minted, vec![Component::Audio]);
+    }
+
+    /// No engine at all: watches are finished and dropped.
+    #[test]
+    fn no_engine_drops_every_watch() {
+        let run = Run::default();
+        let mut state = MintedState::default();
+        let a = fresh();
+        run.start(&[("a", &a)]);
+        let _ = report_minted(Some(&run), &mut state);
+        mint(&a, 2);
+        let reports = report_minted(None, &mut state);
+        assert_eq!((reports.len(), reports[0].2), (1, true));
+        assert!(state.watches.is_empty());
+        assert_eq!(Arc::strong_count(&a), 2, "only the run itself holds it");
     }
 }

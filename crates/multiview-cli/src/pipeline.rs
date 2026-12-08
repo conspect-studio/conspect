@@ -2556,6 +2556,9 @@ pub struct Pipeline {
     /// The current run's cast outputs (ADR-0111), published by
     /// [`Pipeline::build_sink_runners`] and emptied when the run ends.
     cast_outputs: crate::cast_output::CastOutputsSlot,
+    /// Where each run hands its cast outputs' labels at teardown, for the
+    /// control plane's minted-label report (ADR-0114 section 11).
+    cast_ended: crate::cast_output::CastEndedSlot,
     /// Source-kind audio applicability, refreshed at frame-boundary live edits.
     /// Missing PCM from a decoded source is unknown, not proof of no audio.
     #[cfg(feature = "overlay")]
@@ -4194,6 +4197,7 @@ impl Pipeline {
             tile_spec_apply,
             push_links: Arc::new(multiview_framestore::SwapCell::new(Arc::new(Vec::new()))),
             cast_outputs: crate::cast_output::cast_outputs_slot(),
+            cast_ended: Arc::default(),
             #[cfg(feature = "overlay")]
             audio_free_sources,
             #[cfg(feature = "overlay")]
@@ -5707,6 +5711,12 @@ impl Pipeline {
         Arc::clone(&self.cast_outputs)
     }
 
+    /// Where each run hands its cast outputs' labels when it ends.
+    #[must_use]
+    pub fn cast_ended(&self) -> crate::cast_output::CastEndedSlot {
+        Arc::clone(&self.cast_ended)
+    }
+
     /// Test seam: the next run's shared bake consumer sleeps ONCE for `stall`
     /// at the first hot item at or after tick `at` (a stall in the path every
     /// output shares, unlike a stall inside one sink). Used only by the cast
@@ -6080,7 +6090,10 @@ impl Pipeline {
         #[cfg(feature = "aes67")]
         self.ensure_aes67_has_program_audio()?;
         // The run's cast outputs are published until this function returns.
-        let _cast_run = crate::cast_output::CastRunGuard(Arc::clone(&self.cast_outputs));
+        let _cast_run = crate::cast_output::CastRunGuard(
+            Arc::clone(&self.cast_outputs),
+            Arc::clone(&self.cast_ended),
+        );
         let StreamPlan {
             policy,
             runners,
