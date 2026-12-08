@@ -40,13 +40,16 @@ fn players(ids: &[&str]) -> InMemoryMediaPlayerStore {
     }
     players
 }
-fn harness() -> support::Harness {
+/// The harness plus the state directory its schedule store lives in.
+fn harness() -> (support::Harness, tempfile::TempDir) {
     harness_sourced(FillSource::Config)
 }
 /// "radar" -> vt-1 (config) plus "scoped-layout" -> vt-1 with `source`: the
 /// scoped principal may touch fill `scoped-layout` and player
 /// `scoped-layout`, but NOT the existing schedule's player `vt-1`.
-fn harness_sourced(source: FillSource) -> support::Harness {
+fn harness_sourced(source: FillSource) -> (support::Harness, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join(multiview_control::fill_refresh::STORE_FILE);
     let players = InMemoryMediaPlayerStore::new();
     for id in ["vt-1", "scoped-layout"] {
         players
@@ -60,8 +63,9 @@ fn harness_sourced(source: FillSource) -> support::Harness {
             .unwrap();
     }
     let players: Arc<dyn ResourceRepository> = Arc::new(players);
-    harness_with(move |state| {
+    let h = harness_with(move |state| {
         state.fill_refresh.with_core(|core| {
+            core.attach_store(store, 1_800_000_000, &|_| Ok(()));
             core.upsert(
                 config_spec("radar", "vt-1"),
                 1_800_000_000,
@@ -78,7 +82,8 @@ fn harness_sourced(source: FillSource) -> support::Harness {
                 .unwrap();
         });
         state.with_media_player_store(players)
-    })
+    });
+    (h, dir)
 }
 fn request(
     method: &str,
@@ -101,7 +106,7 @@ fn request(
 
 #[tokio::test]
 async fn status_is_object_authorized_on_fill_and_player() {
-    let h = harness();
+    let (h, _dir) = harness();
     let r = send(&h.router, get("/api/v1/media/fills/refresh", VIEWER_TOKEN)).await;
     assert_eq!(r.status(), StatusCode::OK);
     let all = body_json(r).await;
@@ -152,7 +157,7 @@ async fn status_is_object_authorized_on_fill_and_player() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reason: one linear walk of the registration contract
 async fn runtime_schedule_registration_rules() {
-    let h = harness();
+    let (h, _dir) = harness();
     let ok = json!({"minutes": 10, "capture": capture("vt-1-fill", "vt-1")});
     // Viewer and scoped principals cannot register.
     for token in [VIEWER_TOKEN, SCOPED_TOKEN] {
@@ -280,7 +285,7 @@ async fn runtime_schedule_registration_rules() {
 #[tokio::test]
 async fn put_and_delete_never_reach_a_schedule_whose_player_is_unauthorized() {
     for source in [FillSource::Api, FillSource::Config] {
-        let h = harness_sourced(source);
+        let (h, _dir) = harness_sourced(source);
         // The caller is authorized for the fill id AND the player it names,
         // but the existing schedule targets vt-1, outside its scope.
         let hijack = json!({"minutes": 1, "capture": capture("scoped-layout", "scoped-layout")});
@@ -325,7 +330,7 @@ async fn put_and_delete_never_reach_a_schedule_whose_player_is_unauthorized() {
 
 #[tokio::test]
 async fn status_reports_whether_a_schedule_survives_restart() {
-    let h = harness();
+    let (h, _dir) = harness();
     let ok = json!({"minutes": 3, "capture": capture("fresh", "vt-1")});
     let r = send(
         &h.router,
@@ -339,7 +344,7 @@ async fn status_reports_whether_a_schedule_survives_restart() {
     .await;
     assert_eq!(r.status(), StatusCode::OK);
     let st = body_json(r).await;
-    assert_eq!(st["persistent"], false);
+    assert_eq!(st["persistent"], true, "an API schedule is durable");
     assert_eq!(st["update_pending"], false);
     let r = send(
         &h.router,
@@ -359,7 +364,7 @@ async fn api_schedules_put_and_delete_over_http_survive_a_restart() {
     let h = harness_with(move |state| {
         state
             .fill_refresh
-            .with_core(|core| core.attach_store(path, 1_800_000_000));
+            .with_core(|core| core.attach_store(path, 1_800_000_000, &|_| Ok(())));
         let players: Arc<dyn ResourceRepository> = Arc::new(players(&["vt-1"]));
         state.with_media_player_store(players)
     });
@@ -392,11 +397,39 @@ async fn api_schedules_put_and_delete_over_http_survive_a_restart() {
 
     // "Restart": a fresh scheduler over the same state directory.
     let mut after = multiview_control::fill_refresh::Scheduler::default();
-    after.attach_store(store, 1_800_000_000 + 3_600);
+    after.attach_store(store, 1_800_000_000 + 3_600, &|_| Ok(()));
     let ids: Vec<_> = after.status().into_iter().map(|s| s.fill_id).collect();
     assert_eq!(ids, ["keep"]);
     let st = &after.status()[0];
     assert_eq!(st.player, "vt-1");
     assert_eq!(st.source, FillSource::Api);
     assert!(st.persistent);
+}
+
+/// No state directory: an API schedule would be lost at the next restart, so
+/// it is refused instead of accepted memory-only.
+#[tokio::test]
+async fn api_schedules_are_refused_when_they_cannot_be_persisted() {
+    let h = harness_with(|state| {
+        let players: Arc<dyn ResourceRepository> = Arc::new(players(&["vt-1"]));
+        state.with_media_player_store(players)
+    });
+    let body = json!({"minutes": 5, "capture": capture("fresh", "vt-1")});
+    let r = send(
+        &h.router,
+        request(
+            "PUT",
+            "/api/v1/media/fills/fresh/refresh",
+            OPERATOR_TOKEN,
+            Some(&body),
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    let r = send(
+        &h.router,
+        get("/api/v1/media/fills/refresh", OPERATOR_TOKEN),
+    )
+    .await;
+    assert_eq!(body_json(r).await, json!([]));
 }

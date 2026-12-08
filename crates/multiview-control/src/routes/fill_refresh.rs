@@ -151,8 +151,9 @@ pub(crate) async fn get(
             (status = 200, description = "Schedule installed; runs as the calling key.", body = crate::fill_refresh::FillRefreshStatus),
             (status = 403, description = "Not authorized for this fill or player.", body = crate::problem::Problem),
             (status = 404, description = "Unknown target player.", body = crate::problem::Problem),
-            (status = 409, description = "Config-declared fill or schedule capacity reached.", body = crate::problem::Problem),
+            (status = 409, description = "Config-declared fill, schedule capacity reached, or no state directory to persist the schedule in.", body = crate::problem::Problem),
             (status = 422, description = "Invalid interval, body identity or terms.", body = crate::problem::Problem),
+            (status = 500, description = "The schedule could not be saved; nothing changed.", body = crate::problem::Problem),
         ),
     )
 )]
@@ -239,7 +240,8 @@ pub(crate) async fn put(
             (status = 204, description = "Schedule removed; the current clip keeps playing."),
             (status = 403, description = "Not authorized for this fill.", body = crate::problem::Problem),
             (status = 404, description = "No schedule for this fill.", body = crate::problem::Problem),
-            (status = 409, description = "Config-declared fill.", body = crate::problem::Problem),
+            (status = 409, description = "Config-declared fill, or no state directory to persist the removal in.", body = crate::problem::Problem),
+            (status = 500, description = "The removal could not be saved; the schedule keeps running.", body = crate::problem::Problem),
         ),
     )
 )]

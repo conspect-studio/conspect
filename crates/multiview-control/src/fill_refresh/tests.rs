@@ -692,6 +692,10 @@ fn api_spec(fill: &str, player: &str, minutes: u32) -> FillSpec {
         ..spec(fill, player, minutes)
     }
 }
+#[allow(clippy::unnecessary_wraps)]
+fn any_player(_: &FillSpec) -> Result<(), String> {
+    Ok(())
+}
 fn store_dir() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(STORE_FILE);
@@ -702,7 +706,7 @@ fn store_dir() -> (tempfile::TempDir, std::path::PathBuf) {
 fn an_api_schedule_survives_a_restart_and_is_due_at_once() {
     let (_dir, path) = store_dir();
     let mut before = Scheduler::default();
-    before.attach_store(path.clone(), T0);
+    before.attach_store(path.clone(), T0, &any_player);
     before
         .put_api(api_spec("vt-vt-1-windy", "vt-1", 5), T0, FirstDue::NextSlot)
         .unwrap();
@@ -713,7 +717,7 @@ fn an_api_schedule_survives_a_restart_and_is_due_at_once() {
     // and due in the slot containing boot so the idle player refills now.
     let boot = T0 + 7_777;
     let mut after = Scheduler::default();
-    after.attach_store(path, boot);
+    after.attach_store(path, boot, &any_player);
     let e = entry(&after, "vt-vt-1-windy");
     assert_eq!(e.spec.player, "vt-1");
     assert_eq!(e.spec.minutes, 5);
@@ -744,7 +748,7 @@ fn an_api_schedule_survives_a_restart_and_is_due_at_once() {
 fn a_deleted_api_schedule_stays_deleted_after_a_restart() {
     let (_dir, path) = store_dir();
     let mut s = Scheduler::default();
-    s.attach_store(path.clone(), T0);
+    s.attach_store(path.clone(), T0, &any_player);
     s.put_api(api_spec("a", "vt-1", 5), T0, FirstDue::NextSlot)
         .unwrap();
     s.put_api(api_spec("b", "vt-2", 5), T0, FirstDue::NextSlot)
@@ -752,7 +756,7 @@ fn a_deleted_api_schedule_stays_deleted_after_a_restart() {
     assert!(s.delete_api("a").unwrap());
     assert!(!s.delete_api("a").unwrap());
     let mut after = Scheduler::default();
-    after.attach_store(path, T0 + 60);
+    after.attach_store(path, T0 + 60, &any_player);
     let ids: Vec<_> = after.status().into_iter().map(|st| st.fill_id).collect();
     assert_eq!(ids, ["b"]);
 }
@@ -771,7 +775,7 @@ fn a_replacement_staged_behind_a_running_capture_is_what_gets_stored() {
         })
     });
     let mut s = Scheduler::default();
-    s.attach_store(path.clone(), T0);
+    s.attach_store(path.clone(), T0, &any_player);
     s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::CurrentSlot)
         .unwrap();
     s.tick(T0, &fake, &keys);
@@ -779,7 +783,7 @@ fn a_replacement_staged_behind_a_running_capture_is_what_gets_stored() {
     s.put_api(api_spec("radar", "vt-1", 15), T0 + 1, FirstDue::NextSlot)
         .unwrap();
     let mut after = Scheduler::default();
-    after.attach_store(path, T0 + 2);
+    after.attach_store(path, T0 + 2, &any_player);
     assert_eq!(entry(&after, "radar").spec.minutes, 15);
 }
 
@@ -787,7 +791,7 @@ fn a_replacement_staged_behind_a_running_capture_is_what_gets_stored() {
 fn a_failed_store_write_rejects_the_change_and_keeps_the_running_schedule() {
     let (dir, path) = store_dir();
     let mut s = Scheduler::default();
-    s.attach_store(path, T0);
+    s.attach_store(path, T0, &any_player);
     s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
         .unwrap();
     // The state directory disappears: nothing can be stored any more.
@@ -806,7 +810,7 @@ fn a_corrupt_store_is_set_aside_not_overwritten() {
     let (dir, path) = store_dir();
     std::fs::write(&path, b"{not json").unwrap();
     let mut s = Scheduler::default();
-    s.attach_store(path.clone(), T0);
+    s.attach_store(path.clone(), T0, &any_player);
     assert!(s.status().is_empty());
     let kept = dir.path().join(format!("{STORE_FILE}.corrupt-{T0}"));
     assert_eq!(std::fs::read(&kept).unwrap(), b"{not json");
@@ -819,23 +823,134 @@ fn a_corrupt_store_is_set_aside_not_overwritten() {
 fn a_config_fill_wins_over_a_stored_api_schedule_of_the_same_id() {
     let (_dir, path) = store_dir();
     let mut s = Scheduler::default();
-    s.attach_store(path.clone(), T0);
+    s.attach_store(path.clone(), T0, &any_player);
     s.put_api(api_spec("radar", "vt-9", 5), T0, FirstDue::NextSlot)
         .unwrap();
     let mut after = Scheduler::default();
     after
         .upsert(spec("radar", "vt-1", 10), T0, FirstDue::CurrentSlot)
         .unwrap();
-    after.attach_store(path, T0);
+    after.attach_store(path, T0, &any_player);
     let e = entry(&after, "radar");
     assert_eq!(e.spec.source, FillSource::Config);
     assert_eq!(e.spec.player, "vt-1");
 }
 
 #[test]
-fn without_a_store_api_schedules_report_not_persistent() {
+fn without_a_store_api_schedules_are_refused_not_kept_in_memory() {
     let mut s = Scheduler::default();
+    let err = s
+        .put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap_err();
+    assert!(matches!(err, ControlError::Conflict(_)));
+    assert!(s.status().is_empty());
+}
+
+#[test]
+fn an_unreadable_store_is_set_aside_before_any_write() {
+    let (dir, path) = store_dir();
+    // A directory where the file belongs: reading it fails (EISDIR).
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("evidence"), b"keep").unwrap();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    let kept = dir.path().join(format!("{STORE_FILE}.corrupt-{T0}"));
+    assert_eq!(std::fs::read(kept.join("evidence")).unwrap(), b"keep");
     s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
         .unwrap();
-    assert!(!s.status()[0].persistent);
+    assert!(path.is_file());
+}
+
+#[test]
+fn a_store_that_cannot_be_set_aside_is_not_attached_and_not_overwritten() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (dir, path) = store_dir();
+    std::fs::write(&path, b"{not json").unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root ignores directory permissions; the rename would then succeed.
+    let rename_blocked = std::fs::File::create(dir.path().join("probe")).is_err();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    let refused = s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot);
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    if rename_blocked {
+        assert!(matches!(refused, Err(ControlError::Conflict(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+    }
+}
+
+#[test]
+fn stored_records_that_no_longer_validate_are_kept_aside_not_restored() {
+    let (dir, path) = store_dir();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    for (fill, player) in [("good", "vt-1"), ("gone", "vt-gone"), ("stale", "vt-1")] {
+        s.put_api(api_spec(fill, player, 5), T0, FirstDue::NextSlot)
+            .unwrap();
+    }
+    // Tamper "stale" into an old-terms record that still deserializes.
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for f in doc["fills"].as_array_mut().unwrap() {
+        if f["fill_id"] == "stale" {
+            f["capture"]["terms"]["version"] = "windy-1999-01-01".into();
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let mut after = Scheduler::default();
+    let live = |spec: &FillSpec| {
+        if spec.player == "vt-gone" {
+            Err("target player vt-gone no longer exists".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    after.attach_store(path, T0 + 60, &live);
+    let ids: Vec<_> = after.status().into_iter().map(|st| st.fill_id).collect();
+    assert_eq!(ids, ["good"]);
+    let rejected: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            dir.path()
+                .join(format!("{STORE_FILE}.rejected-{}", T0 + 60)),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut kept: Vec<_> = rejected["fills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["fill_id"].as_str().unwrap().to_owned())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["gone", "stale"]);
+}
+
+#[test]
+fn a_write_visible_but_not_synced_is_still_applied_so_memory_matches_disk() {
+    fn renamed_then_sync_failed(
+        path: &std::path::Path,
+        text: &str,
+    ) -> Result<(), crate::boot_model::AtomicWriteError> {
+        std::fs::write(path, text).unwrap();
+        Err(crate::boot_model::AtomicWriteError::AfterRename(
+            std::io::Error::other("fsync"),
+        ))
+    }
+    let (_dir, path) = store_dir();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    s.write = renamed_then_sync_failed;
+    s.put_api(api_spec("a", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    s.put_api(api_spec("b", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    assert!(s.delete_api("a").unwrap());
+    let live: Vec<_> = s.status().into_iter().map(|st| st.fill_id).collect();
+    let mut after = Scheduler::default();
+    after.attach_store(path, T0 + 60, &any_player);
+    let restored: Vec<_> = after.status().into_iter().map(|st| st.fill_id).collect();
+    assert_eq!(live, ["b"]);
+    assert_eq!(restored, live, "a restart applies exactly what was running");
 }

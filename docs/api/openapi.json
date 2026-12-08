@@ -6748,7 +6748,7 @@
             }
           },
           "409": {
-            "description": "Config-declared fill or schedule capacity reached.",
+            "description": "Config-declared fill, schedule capacity reached, or no state directory to persist the schedule in.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6759,6 +6759,16 @@
           },
           "422": {
             "description": "Invalid interval, body identity or terms.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The schedule could not be saved; nothing changed.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6810,7 +6820,17 @@
             }
           },
           "409": {
-            "description": "Config-declared fill.",
+            "description": "Config-declared fill, or no state directory to persist the removal in.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The removal could not be saved; the schedule keeps running.",
             "content": {
               "application/json": {
                 "schema": {
