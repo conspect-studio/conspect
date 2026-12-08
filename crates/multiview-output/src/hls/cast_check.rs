@@ -449,7 +449,12 @@ fn walk_avcc_sample(sample: &[u8], hevc: bool) -> Result<Option<u8>, String> {
             ));
         };
         let (kind, vcl) = if hevc {
-            let kind = cmaf::hevc_nal_unit_type(nal);
+            let Some(kind) = cmaf::hevc_nal_unit_type(nal) else {
+                return Err(format!(
+                    "an HEVC NAL unit of {} byte(s) has no two-byte header",
+                    nal.len()
+                ));
+            };
             (kind, kind < 32)
         } else {
             let kind = cmaf::nal_unit_type(nal);
@@ -1599,6 +1604,21 @@ fn media_90k(ticks: u64, timescale: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hevc_samples_need_a_two_byte_nal_header() {
+        // One-byte NAL 0x26 would read as type 19 (IDR_W_RADL) from its first byte.
+        let one_byte = [0, 0, 0, 1, 0x26];
+        assert!(walk_avcc_sample(&one_byte, true).is_err());
+        // A real two-byte IDR header is accepted.
+        let idr = [0, 0, 0, 3, 0x26, 0x01, 0xaf];
+        assert_eq!(walk_avcc_sample(&idr, true), Ok(Some(19)));
+        // A short NAL after a valid one is refused too.
+        let tail = [0, 0, 0, 3, 0x26, 0x01, 0xaf, 0, 0, 0, 1, 0x02];
+        assert!(walk_avcc_sample(&tail, true).is_err());
+        // H.264 keeps its one-byte header.
+        assert_eq!(walk_avcc_sample(&[0, 0, 0, 1, 0x65], false), Ok(Some(5)));
+    }
 
     #[test]
     fn attribute_lists_keep_commas_inside_quotes() {

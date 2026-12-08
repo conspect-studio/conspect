@@ -717,10 +717,14 @@ pub fn h264_access_unit(data: &[u8], framing: Option<NalFraming>) -> Result<Acce
     Ok(unit)
 }
 
-/// The `nal_unit_type` of an HEVC NAL unit (0 for an empty slice).
+/// The `nal_unit_type` of an HEVC NAL unit; `None` when the slice is shorter
+/// than the two-byte HEVC NAL unit header.
 #[must_use]
-pub fn hevc_nal_unit_type(nal: &[u8]) -> u8 {
-    nal.first().map_or(0, |header| (header >> 1) & 0x3F)
+pub fn hevc_nal_unit_type(nal: &[u8]) -> Option<u8> {
+    match nal {
+        [header, _, ..] => Some((header >> 1) & 0x3F),
+        _ => None,
+    }
 }
 
 /// The HEVC form of [`h264_access_unit`]: drops AUD (35), VPS (32), SPS (33),
@@ -737,7 +741,13 @@ pub fn hevc_access_unit(data: &[u8], framing: Option<NalFraming>) -> Result<Acce
         ..AccessUnit::default()
     };
     for nal in nals {
-        let slot = match hevc_nal_unit_type(nal) {
+        let Some(kind) = hevc_nal_unit_type(nal) else {
+            return Err(Error::Output(format!(
+                "an HEVC NAL unit of {} byte(s) has no two-byte header",
+                nal.len()
+            )));
+        };
+        let slot = match kind {
             32 => &mut unit.vps,
             33 => &mut unit.sps,
             34 => &mut unit.pps,
@@ -778,7 +788,7 @@ pub fn hevc_parameter_sets(extradata: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8
     };
     let first = |kind| {
         nals.iter()
-            .find(|nal| hevc_nal_unit_type(nal) == kind)
+            .find(|nal| hevc_nal_unit_type(nal) == Some(kind))
             .map(|nal| nal.to_vec())
     };
     Some((first(32)?, first(33)?, first(34)?))
@@ -1333,5 +1343,17 @@ mod tests {
         assert_eq!(aac_lc_audio_specific_config(47_999, 2), None);
         assert_eq!(asc_object_type(&[0x11, 0x90]), Some(2));
         assert_eq!(asc_object_type(&[]), None);
+    }
+    #[test]
+    fn hevc_nal_types_need_a_two_byte_header() {
+        assert_eq!(hevc_nal_unit_type(&[]), None);
+        assert_eq!(hevc_nal_unit_type(&[0x26]), None);
+        assert_eq!(hevc_nal_unit_type(&[0x26, 0x01]), Some(19));
+        assert_eq!(hevc_nal_unit_type(&[0x40, 0x01]), Some(32));
+        // A one-byte "IDR" in an access unit fails closed, never marks an IDR.
+        assert!(hevc_access_unit(&[0, 0, 0, 1, 0x26], Some(NalFraming::Avcc)).is_err());
+        let unit = hevc_access_unit(&[0, 0, 0, 3, 0x26, 0x01, 0xaf], Some(NalFraming::Avcc))
+            .expect("valid IDR");
+        assert!(unit.idr);
     }
 }
