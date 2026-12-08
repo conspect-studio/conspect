@@ -117,6 +117,7 @@ fn config(dir: &Path, audio: bool) -> CastPackagerConfig {
         window: 10,
         target_segment_ns: 2_000_000_000,
         video: CastVideoConfig {
+            codec: multiview_output::hls::cast::CastVideoCodec::H264,
             time_base: VIDEO_TB,
             width: 1920,
             height: 1080,

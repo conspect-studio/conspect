@@ -11496,6 +11496,7 @@ fn run_cast_output(
     } = run;
     let (width, height) = params.video_dimensions().unwrap_or((0, 0));
     let video = CastVideoConfig {
+        codec: multiview_output::hls::cast::CastVideoCodec::H264,
         time_base,
         width,
         height,
