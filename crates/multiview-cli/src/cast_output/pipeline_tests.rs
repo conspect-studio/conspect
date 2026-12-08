@@ -1562,7 +1562,7 @@ fn a_foreign_directory_disables_the_cast_output_without_touching_it_or_the_run()
             // The adapter the control plane uses, over a slot of this run.
             let slot = super::cast_outputs_slot();
             slot.store(Arc::new(vec![ctl.cast.clone()]));
-            let engine = super::CastEngineAdapter(Arc::clone(&slot));
+            let engine = super::CastEngineAdapter(Arc::clone(&slot), None);
             let outputs = engine.outputs();
             assert_eq!(outputs.len(), 1);
             let status = &outputs[0];
@@ -1893,7 +1893,7 @@ fn serve_control(
     .with_output_routing(Arc::new(
         crate::output_routing_control::OutputRoutingAdapter::new(routing_slot),
     ))
-    .with_cast_engine(Arc::new(super::CastEngineAdapter(cast_slot)));
+    .with_cast_engine(Arc::new(super::CastEngineAdapter(cast_slot, None)));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

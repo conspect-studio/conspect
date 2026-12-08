@@ -643,9 +643,6 @@ struct LabelledOutput {
     unrequested: Option<u64>,
     /// The router's requested-take count last seen (see `label`).
     requested: Option<u64>,
-    /// The engine-minted components now on this output (log once each).
-    minted: Vec<multiview_control::cast_streams::identity::Component>,
-
     /// The control-plane requests this labeller already used.
     consumed: multiview_control::cast_streams::identity::Consumed,
 }
@@ -712,35 +709,6 @@ impl LabelledOutput {
             }
         }
     }
-
-    /// Say once which components turned engine-minted (and when they are
-    /// cleared again): a minted label refuses every push rung on this
-    /// output, so the reason must be visible. Allocates only on a change.
-    fn report_minted(&mut self, unrequested: u64, requested: u64) {
-        use multiview_control::cast_streams::identity::ENGINE_MINTED;
-        let current = self.labels.current();
-        let same = current
-            .iter()
-            .filter(|(_, id)| id & ENGINE_MINTED != 0)
-            .map(|(c, _)| c)
-            .eq(self.minted.iter());
-        if same {
-            return;
-        }
-        let now: Vec<_> = current
-            .into_iter()
-            .filter(|(_, id)| id & ENGINE_MINTED != 0)
-            .map(|(c, _)| c)
-            .collect();
-        tracing::info!(
-            output = self.index,
-            minted = ?now,
-            unrequested,
-            requested,
-            "cast labels: engine-minted components changed (a minted component refuses MoQ/WebRTC/SRT until a requested take re-labels it)"
-        );
-        self.minted = now;
-    }
 }
 
 impl CastLabeller {
@@ -771,7 +739,6 @@ impl CastLabeller {
                     track_inputs: Vec::new(),
                     unrequested: None,
                     requested: None,
-                    minted: Vec::new(),
                     consumed: multiview_control::cast_streams::identity::Consumed::default(),
                 })
                 .collect(),
@@ -818,6 +785,17 @@ impl CastLabeller {
             let unrequested = router.cast_unrequested(out.index);
             let forced = out.unrequested.is_some_and(|seen| seen != unrequested);
             let first = out.unrequested.is_none();
+            // Diagnostics: every change the router counted since the last
+            // pass, published around this pass's records with two atomics.
+            // The control plane snapshots and logs, never this thread
+            // (invariant #1).
+            let changes = unrequested.wrapping_sub(out.unrequested.unwrap_or(0));
+            let publish = router
+                .cast_unrequested_reason(out.index)
+                .filter(|_| changes != 0);
+            if publish.is_some() {
+                out.labels.begin_unrequested();
+            }
             out.unrequested = Some(unrequested);
             // A requested take applied (a re-take of the feed on air
             // included): every component labelled in the engine's range is
@@ -888,7 +866,9 @@ impl CastLabeller {
                 );
             }
             out.label_tracks(inputs, inputs_moved, retaken, op, from);
-            out.report_minted(unrequested, requested);
+            if let Some(reason) = publish {
+                out.labels.end_unrequested(changes, reason);
+            }
             out.labels.set_labelled_through(next);
         }
     }
@@ -907,16 +887,29 @@ pub fn cast_outputs_slot() -> CastOutputsSlot {
     Arc::new(multiview_framestore::SwapCell::new(Arc::new(Vec::new())))
 }
 
+/// Where ended runs hand their outputs' labels to the control plane's cast
+/// sweep (ADR-0114 section 11): filled once per run at teardown, drained by
+/// the sweep, bounded.
+pub type CastEndedSlot = Arc<multiview_control::cast_streams::identity::EndedRuns>;
+
 /// Empties a [`CastOutputsSlot`] and ends every gate in it when the run that
 /// filled it returns (normally, with an error, or by unwinding), so the
-/// control plane never activates an output of a run that is gone.
-pub(crate) struct CastRunGuard(pub(crate) CastOutputsSlot);
+/// control plane never activates an output of a run that is gone. Before
+/// that, it hands the run's labels to [`CastEndedSlot`] (once, lock-free), so
+/// the sweep still reports what the run minted.
+pub(crate) struct CastRunGuard(pub(crate) CastOutputsSlot, pub(crate) CastEndedSlot);
 
 impl Drop for CastRunGuard {
     fn drop(&mut self) {
-        for entry in self.0.load().iter() {
+        let outputs = self.0.load();
+        for entry in outputs.iter() {
             entry.gate.end();
         }
+        let ended: Vec<_> = outputs
+            .iter()
+            .map(|entry| (entry.id.clone(), Arc::clone(&entry.labels)))
+            .collect();
+        self.1.push(&ended);
         self.0.store(Arc::new(Vec::new()));
     }
 }
@@ -924,7 +917,7 @@ impl Drop for CastRunGuard {
 /// The control plane's [`CastEngine`](multiview_control::cast_engine::CastEngine)
 /// over a run's [`CastOutputsSlot`]. Every call is one lock-free slot load
 /// plus atomics: it never waits on the engine.
-pub struct CastEngineAdapter(pub CastOutputsSlot);
+pub struct CastEngineAdapter(pub CastOutputsSlot, pub Option<CastEndedSlot>);
 
 impl CastEngineAdapter {
     fn entry(
@@ -999,6 +992,17 @@ impl multiview_control::cast_engine::CastEngine for CastEngineAdapter {
             .iter()
             .find(|entry| entry.id == id)
             .map(|entry| Arc::clone(&entry.labels))
+    }
+
+    fn take_ended(
+        &self,
+    ) -> (
+        Vec<multiview_control::cast_streams::identity::EndedOutput>,
+        u64,
+    ) {
+        self.1
+            .as_ref()
+            .map_or_else(|| (Vec::new(), 0), |ended| ended.drain())
     }
 
     fn clock(
@@ -1117,6 +1121,28 @@ pub fn install_cast_srt(rung: Option<multiview_control::cast_srt::SharedCastSrt>
 #[must_use]
 pub fn installed_cast_srt() -> Option<multiview_control::cast_srt::SharedCastSrt> {
     installed_srt_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+fn installed_ended() -> &'static Mutex<Option<CastEndedSlot>> {
+    static SLOT: std::sync::OnceLock<Mutex<Option<CastEndedSlot>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Install (or with `None` clear) the runs' ended-labels handoff for the
+/// control plane (beside [`install_cast_outputs`]).
+pub fn install_cast_ended(slot: Option<CastEndedSlot>) {
+    *installed_ended()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = slot;
+}
+
+/// The installed ended-labels handoff, if any.
+#[must_use]
+pub fn installed_cast_ended() -> Option<CastEndedSlot> {
+    installed_ended()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()

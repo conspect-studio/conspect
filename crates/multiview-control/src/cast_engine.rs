@@ -114,6 +114,13 @@ pub trait CastEngine: Send + Sync {
         let _ = id;
         None
     }
+
+    /// The outputs of runs that ended since the last call, with their
+    /// labels, and the count of those dropped by overflow (monotonic; see
+    /// [`crate::cast_streams::identity::EndedRuns`]). Lock-free.
+    fn take_ended(&self) -> (Vec<crate::cast_streams::identity::EndedOutput>, u64) {
+        (Vec::new(), 0)
+    }
 }
 
 /// A shared [`CastEngine`].

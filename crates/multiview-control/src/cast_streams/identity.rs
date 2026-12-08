@@ -257,6 +257,219 @@ impl ChangeList {
 /// registered for it, per component.
 type OpRequest = (String, Vec<(Component, u64)>);
 
+/// Why the engine changed an output by itself (diagnostics only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnrequestedReason {
+    /// A fallback or stale move landed with no take pending for it.
+    KeyMove,
+    /// The output's audio stage fell back.
+    AudioFallback,
+    /// The output's video fell back.
+    Fallback,
+}
+
+impl UnrequestedReason {
+    /// The log name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KeyMove => "key_move",
+            Self::AudioFallback => "audio_fallback",
+            Self::Fallback => "fallback",
+        }
+    }
+
+    const fn code(self) -> u64 {
+        match self {
+            Self::KeyMove => 1,
+            Self::AudioFallback => 2,
+            Self::Fallback => 3,
+        }
+    }
+
+    const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyMove),
+            2 => Some(Self::AudioFallback),
+            3 => Some(Self::Fallback),
+            _ => None,
+        }
+    }
+}
+
+/// A change [`MintedWatch::observe`] saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MintedChange {
+    /// The components now engine-minted (empty: all cleared again).
+    pub minted: Vec<Component>,
+    /// Unrequested changes the labeller has published on this output.
+    pub unrequested: u64,
+    /// The latest one's reason, only when `unrequested` moved since the last
+    /// report (a minted set can also move without one: a re-pointed track).
+    pub reason: Option<UnrequestedReason>,
+}
+
+/// One observer's memory of an output's minted set, for reporting changes.
+/// It snapshots (allocates), so it belongs to a control-plane task, never to
+/// the bake consumer (invariant #1).
+#[derive(Debug, Default)]
+pub struct MintedWatch {
+    labels: Option<Arc<OutputLabels>>,
+    minted: Vec<Component>,
+    unrequested: u64,
+}
+
+impl MintedWatch {
+    /// What changed since the last observation of `labels`: the minted set,
+    /// or the count of unrequested changes (so a change minted and cleared
+    /// between two observations is still reported). Another engine run
+    /// (other `labels`) starts afresh. `None`: nothing to say.
+    pub fn observe(&mut self, labels: &Arc<OutputLabels>) -> Option<MintedChange> {
+        self.read(labels, true)
+    }
+
+    /// The report of an output whose run ended before any sweep watched it:
+    /// everything minted or unrequested over the whole run.
+    #[must_use]
+    pub fn unwatched(labels: &Arc<OutputLabels>) -> Option<MintedChange> {
+        Self::default().read(labels, false)
+    }
+
+    /// Whether this watch observes `labels` (the same run's).
+    #[must_use]
+    pub fn watches(&self, labels: &Arc<OutputLabels>) -> bool {
+        self.labels
+            .as_ref()
+            .is_some_and(|seen| Arc::ptr_eq(seen, labels))
+    }
+
+    /// The last report of a run that ended (or an output that left it):
+    /// what changed since the last observation, read from the labels this
+    /// watch holds, which it then releases. The labeller of an ended run no
+    /// longer publishes, so an odd version (a pass cut short by a panic) is
+    /// read as it stands rather than waited for.
+    #[must_use]
+    pub fn finish(mut self) -> Option<MintedChange> {
+        let labels = self.labels.clone()?;
+        self.read(&labels, false)
+    }
+
+    fn read(&mut self, labels: &Arc<OutputLabels>, settled: bool) -> Option<MintedChange> {
+        if !self
+            .labels
+            .as_ref()
+            .is_some_and(|seen| Arc::ptr_eq(seen, labels))
+        {
+            *self = Self {
+                labels: Some(Arc::clone(labels)),
+                ..Self::default()
+            };
+        }
+        // A labeller pass publishing an unrequested change is odd-numbered
+        // while its records and its count are not both in place: read again
+        // next time, so a report never pairs one pass's reason with
+        // another's minted set.
+        let version = labels.publish_version();
+        if settled && version % 2 != 0 {
+            return None;
+        }
+        let (unrequested, reason) = labels.unrequested();
+        let minted: Vec<Component> = labels
+            .current()
+            .into_iter()
+            .filter(|(_, id)| id & ENGINE_MINTED != 0)
+            .map(|(c, _)| c)
+            .collect();
+        if (settled && labels.publish_version() != version)
+            || (minted == self.minted && unrequested == self.unrequested)
+        {
+            return None;
+        }
+        let reason = reason.filter(|_| unrequested != self.unrequested);
+        self.minted.clone_from(&minted);
+        self.unrequested = unrequested;
+        Some(MintedChange {
+            minted,
+            unrequested,
+            reason,
+        })
+    }
+}
+
+/// Ended outputs [`EndedRuns`] keeps until the next sweep drains them.
+pub const MAX_ENDED_OUTPUTS: usize = 64;
+
+/// One ended output: its config id and its run's labels.
+pub type EndedOutput = (String, Arc<OutputLabels>);
+
+/// One queued ended output, taken exactly once: by the drain that swaps its
+/// list out, or by the push that evicts it.
+type Ticket = Arc<Mutex<Option<EndedOutput>>>;
+
+/// Take a ticket's output. Only the one owner that removed the ticket from
+/// the published list calls this, so the lock is never contended.
+fn redeem(ticket: &Ticket) -> Option<EndedOutput> {
+    ticket.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// The handoff of ended runs' labels from engine teardown to the control
+/// plane's cast sweep, so a run that starts and ends between two sweeps is
+/// still reported. Teardown pushes once per run (never per tick); the sweep
+/// drains. The list is published lock-free: a push is a compare-and-swap and
+/// a drain one atomic swap, so neither overwrites the other nor waits for it.
+/// A [`SwapCell`] may keep a replaced list for a while, so the list holds
+/// tickets whose content is taken out: no stale copy keeps labels alive. At
+/// most [`MAX_ENDED_OUTPUTS`] are kept: on overflow the oldest are dropped
+/// and counted ([`Self::drain`]), so the sweep can say reports were lost.
+#[derive(Debug, Default)]
+pub struct EndedRuns {
+    queued: SwapCell<Arc<Vec<Ticket>>>,
+    dropped: AtomicU64,
+}
+
+impl EndedRuns {
+    /// Hand over the outputs of a run that ended (engine teardown).
+    pub fn push(&self, ended: &[EndedOutput]) {
+        if ended.is_empty() {
+            return;
+        }
+        let added: Vec<Ticket> = ended
+            .iter()
+            .map(|output| Arc::new(Mutex::new(Some(output.clone()))))
+            .collect();
+        let joined =
+            |current: &[Ticket]| -> Vec<Ticket> { current.iter().chain(&added).cloned().collect() };
+        // The value replaced is the one the winning attempt was built on.
+        let replaced = self.queued.rcu(|current| {
+            let mut all = joined(current);
+            all.drain(..all.len().saturating_sub(MAX_ENDED_OUTPUTS));
+            all
+        });
+        let all = joined(&replaced);
+        let evicted = all.len().saturating_sub(MAX_ENDED_OUTPUTS);
+        for ticket in all.iter().take(evicted) {
+            drop(redeem(ticket));
+        }
+        if evicted != 0 {
+            self.dropped
+                .fetch_add(u64::try_from(evicted).unwrap_or(u64::MAX), Ordering::AcqRel);
+        }
+    }
+
+    /// Take every ended output handed over so far, oldest first, and the
+    /// count of those dropped by overflow since the handoff was made
+    /// (monotonic).
+    #[must_use]
+    pub fn drain(&self) -> (Vec<EndedOutput>, u64) {
+        let dropped = self.dropped.load(Ordering::Acquire);
+        if self.queued.load().is_empty() {
+            return (Vec::new(), dropped);
+        }
+        let taken = self.queued.swap(Arc::new(Vec::new()));
+        (taken.iter().filter_map(redeem).collect(), dropped)
+    }
+}
+
 /// The published change lists of one output for one engine run.
 ///
 /// One writer (the bake consumer); any number of lock-free readers (the
@@ -276,6 +489,12 @@ pub struct OutputLabels {
     /// [`MAX_OP_REQUESTS`]): the identities registered for it, per
     /// component. Same single writer as `requested`.
     by_op: SwapCell<Arc<Vec<OpRequest>>>,
+    /// `count << 8 | reason` of the unrequested changes. One writer (the
+    /// bake consumer), one atomic store per change.
+    unrequested: AtomicU64,
+    /// Odd while the bake consumer publishes an unrequested change
+    /// ([`Self::begin_unrequested`] to [`Self::end_unrequested`]).
+    publishing: AtomicU64,
     /// Serializes the control-plane writers of `requested` (never taken by
     /// the bake consumer).
     expecting: Mutex<u64>,
@@ -293,6 +512,8 @@ impl Default for OutputLabels {
             labelled_through: AtomicU64::new(0),
             requested: SwapCell::from_pointee(Vec::new()),
             by_op: SwapCell::from_pointee(Vec::new()),
+            unrequested: AtomicU64::new(0),
+            publishing: AtomicU64::new(0),
             expecting: Mutex::new(0),
         }
     }
@@ -379,6 +600,44 @@ impl OutputLabels {
         } else {
             engine_minted(id)
         }
+    }
+
+    /// Start publishing unrequested changes, before their labels are
+    /// recorded (the bake consumer only; one atomic add, never waits).
+    pub fn begin_unrequested(&self) {
+        self.publishing.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Finish it, after their labels are recorded: `changes` more
+    /// unrequested changes, the latest for `reason` (the bake consumer only:
+    /// no lock, no allocation, no log).
+    pub fn end_unrequested(&self, changes: u64, reason: UnrequestedReason) {
+        let count = (self.unrequested.load(Ordering::Relaxed) >> 8).wrapping_add(changes);
+        self.unrequested
+            .store((count << 8) | reason.code(), Ordering::Release);
+        self.publishing.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn publish_version(&self) -> u64 {
+        self.publishing.load(Ordering::Acquire)
+    }
+
+    /// `(unrequested changes published, the latest one's reason)`.
+    #[must_use]
+    pub fn unrequested(&self) -> (u64, Option<UnrequestedReason>) {
+        let packed = self.unrequested.load(Ordering::Acquire);
+        (packed >> 8, UnrequestedReason::from_code(packed & 0xff))
+    }
+
+    /// Run `f` while the control-plane writer lock is held (tests: the
+    /// labelling path must make progress with a stalled writer).
+    #[doc(hidden)]
+    pub fn with_writers_stalled<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _serial = self
+            .expecting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f()
     }
 
     /// Record `(first_tick, id)` on `component` (the bake consumer only).
@@ -954,6 +1213,101 @@ mod tests {
                 "never twice"
             );
         }
+    }
+
+    #[test]
+    fn the_minted_watch_reports_only_changes() {
+        let labels = Arc::new(OutputLabels::new());
+        let mut watch = MintedWatch::default();
+        assert_eq!(watch.observe(&labels), None);
+        labels.record(&Component::Audio, 0, 7);
+        assert_eq!(watch.observe(&labels), None, "requested: nothing minted");
+        labels.begin_unrequested();
+        labels.record(&Component::Audio, 5, engine_minted(7));
+        assert_eq!(watch.observe(&labels), None, "half published: wait");
+        labels.end_unrequested(1, UnrequestedReason::AudioFallback);
+        let change = watch.observe(&labels).unwrap();
+        assert_eq!(change.minted, vec![Component::Audio]);
+        assert_eq!(change.unrequested, 1);
+        assert_eq!(change.reason, Some(UnrequestedReason::AudioFallback));
+        assert_eq!(watch.observe(&labels), None, "unchanged: said once");
+        labels.record(&Component::Audio, 9, 7);
+        assert_eq!(watch.observe(&labels).unwrap().minted, Vec::new());
+        // Minted and cleared between two observations: still reported.
+        labels.begin_unrequested();
+        labels.end_unrequested(2, UnrequestedReason::Fallback);
+        let change = watch.observe(&labels).unwrap();
+        assert_eq!((change.minted.len(), change.unrequested), (0, 3));
+        // A set moving without an unrequested change carries no old reason.
+        labels.record(&Component::Audio, 12, engine_minted(7));
+        assert_eq!(watch.observe(&labels).unwrap().reason, None);
+        // Another run's labels start afresh.
+        assert_eq!(watch.observe(&Arc::new(OutputLabels::new())), None);
+    }
+
+    #[test]
+    fn ended_runs_are_bounded_and_drained_once() {
+        let ended = EndedRuns::default();
+        let labels = Arc::new(OutputLabels::new());
+        let one = |n: usize| (format!("o{n}"), Arc::clone(&labels));
+        ended.push(&[one(0), one(1)]);
+        let (taken, dropped) = ended.drain();
+        assert_eq!((taken.len(), dropped), (2, 0));
+        drop(taken);
+        assert_eq!(ended.drain().0.len(), 0, "drained once");
+        let many: Vec<_> = (0..MAX_ENDED_OUTPUTS + 3).map(one).collect();
+        ended.push(&many);
+        drop(many);
+        let (taken, dropped) = ended.drain();
+        assert_eq!((taken.len(), dropped), (MAX_ENDED_OUTPUTS, 3));
+        assert_eq!(taken[0].0, "o3", "the oldest are dropped");
+        assert_eq!(Arc::strong_count(&labels), 1 + MAX_ENDED_OUTPUTS);
+        drop(taken);
+        assert_eq!(Arc::strong_count(&labels), 1, "nothing retained");
+    }
+
+    /// Concurrent teardowns and sweeps: every pushed output is drained
+    /// exactly once or counted as dropped.
+    #[test]
+    fn concurrent_pushes_and_drains_account_for_every_output() {
+        const PUSHERS: usize = 4;
+        const EACH: usize = 2_000;
+        let ended = Arc::new(EndedRuns::default());
+        let labels = Arc::new(OutputLabels::new());
+        let pushers: Vec<_> = (0..PUSHERS)
+            .map(|p| {
+                let (ended, labels) = (Arc::clone(&ended), Arc::clone(&labels));
+                std::thread::spawn(move || {
+                    for n in 0..EACH {
+                        ended.push(&[(format!("{p}-{n}"), Arc::clone(&labels))]);
+                        if n % 8 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut take = |(taken, dropped): (Vec<EndedOutput>, u64)| {
+            for (id, _) in taken {
+                assert!(seen.insert(id), "drained twice");
+            }
+            (seen.len(), dropped)
+        };
+        // Review 740c (HIGH): drains racing the pushes the whole time.
+        while !pushers.iter().all(std::thread::JoinHandle::is_finished) {
+            take(ended.drain());
+        }
+        for pusher in pushers {
+            pusher.join().unwrap();
+        }
+        let (drained, dropped) = take(ended.drain());
+        assert_eq!(
+            drained + usize::try_from(dropped).unwrap(),
+            PUSHERS * EACH,
+            "an output vanished uncounted"
+        );
+        assert_eq!(Arc::strong_count(&labels), 1);
     }
 
     #[test]

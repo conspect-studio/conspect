@@ -19,6 +19,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use multiview_control::cast_streams::identity::UnrequestedReason;
+
 use multiview_compositor::pipeline::Nv12Image;
 use multiview_core::time::{MediaTime, Rational};
 use multiview_engine::clean_gate::{CleanDskGate, CleanReservation};
@@ -1604,6 +1606,8 @@ pub struct OutputRouter {
     /// stale move landing, an audio stage falling back). ADR-0114 decision
     /// 5.4: the cast labeller mints those in the engine's range.
     unrequested: Vec<u64>,
+    /// Per output: why the latest of those happened (diagnostics only).
+    unrequested_reason: Vec<UnrequestedReason>,
     /// Per output: takes the engine applied (an `Applied` outcome that is
     /// neither a follower's own nor a boot take) and the operation id of the
     /// latest. The cast labeller re-labels an engine-minted component when
@@ -1838,6 +1842,7 @@ impl OutputRouter {
             reaper: Some(reaper),
             audio: None,
             unrequested: Vec::new(),
+            unrequested_reason: Vec::new(),
             requested: Vec::new(),
             #[cfg(test)]
             audio_tap,
@@ -2215,25 +2220,28 @@ impl OutputRouter {
         }
     }
 
-    fn count_unrequested(&mut self, index: usize, reason: &'static str) {
+    fn count_unrequested(&mut self, index: usize, reason: UnrequestedReason) {
         if self.unrequested.len() <= index {
-            self.unrequested.resize(index.saturating_add(1), 0);
+            let len = index.saturating_add(1);
+            self.unrequested.resize(len, 0);
+            self.unrequested_reason.resize(len, reason);
         }
         if let Some(n) = self.unrequested.get_mut(index) {
             *n = n.wrapping_add(1);
         }
-        // Rare (a fallback); it costs any cast on this output its push
-        // rungs until a requested take, so say which change it was.
-        tracing::info!(
-            output = index,
-            reason,
-            "routing: the engine changed an output by itself (unrequested)"
-        );
+        if let Some(latest) = self.unrequested_reason.get_mut(index) {
+            *latest = reason;
+        }
     }
 
     /// Changes the engine made by itself on output `index` (see the field).
     pub(crate) fn cast_unrequested(&self, index: usize) -> u64 {
         self.unrequested.get(index).copied().unwrap_or(0)
+    }
+
+    /// Why the latest of [`Self::cast_unrequested`] happened.
+    pub(crate) fn cast_unrequested_reason(&self, index: usize) -> Option<UnrequestedReason> {
+        self.unrequested_reason.get(index).copied()
     }
 
     /// Takes applied on output `index` and the latest one's operation id
@@ -3488,7 +3496,7 @@ impl OutputRouter {
                                 out.key = key;
                                 out.since = at;
                             }
-                            self.count_unrequested(output_index, "key_move");
+                            self.count_unrequested(output_index, UnrequestedReason::KeyMove);
                             self.dirty = true;
                         }
                     }
@@ -3499,7 +3507,7 @@ impl OutputRouter {
                 } => self.move_refused(output_index, reason, tick, dispatcher),
                 MoveOutcome::Superseded { output_index } => superseded.push(output_index),
                 MoveOutcome::AudioFallback { output_index } => {
-                    self.count_unrequested(output_index, "audio_fallback");
+                    self.count_unrequested(output_index, UnrequestedReason::AudioFallback);
                 }
                 MoveOutcome::AudioApplied { .. } | MoveOutcome::AudioRefused { .. } => {
                     if let Some(audio) = self.audio.as_mut() {
@@ -3508,7 +3516,7 @@ impl OutputRouter {
                     self.dirty = true;
                 }
                 MoveOutcome::Fallback { output_index } => {
-                    self.count_unrequested(output_index, "fallback");
+                    self.count_unrequested(output_index, UnrequestedReason::Fallback);
                     self.pass_fell_back(output_index, dispatcher);
                     if let Some(out) = self.outputs.get_mut(output_index) {
                         out.bus = PictureBus::Program;

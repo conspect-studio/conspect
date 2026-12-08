@@ -1229,6 +1229,7 @@ async fn run_pipeline_until_ctrl_c(
             pipeline.output_routing(),
         ));
         multiview_cli::cast_output::install_cast_outputs(Some(pipeline.cast_outputs()));
+        multiview_cli::cast_output::install_cast_ended(Some(pipeline.cast_ended()));
         multiview_cli::cast_output::install_cast_windows(Some(pipeline.window_subscriptions()));
         start_cast_srt(config);
         multiview_cli::output_routing_control::install_program_metrics(Some(
