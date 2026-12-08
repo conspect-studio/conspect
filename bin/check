@@ -68,7 +68,10 @@ COMMANDS = [
 # Issue #559: the proportional docs/R0 variant. The pre-push hook accepts only a
 # `./bin/check` stamp for the exact pushed SHA, so this script itself selects the
 # variant from content; there is no flag a caller can pass to claim it. It runs the
-# same always-on prose checks CI runs for a docs-only PR, plus this runner's own tests.
+# the same prose checks CI's inclusive-language and docs-sanity jobs run, plus this runner's
+# own tests. CI does NOT run them for every docs-only change: ci.yml excludes docs/**/*.md
+# from its pull_request/push paths, so a PR touching only those files triggers no CI at all.
+# The variant therefore claims only local equivalence, never a CI guarantee.
 DOCS_BASE_REF = 'origin/main'
 DOCS_COMMANDS = [
     ('gate-tests', ['python3', '-B', 'scripts/test_final_head_gate.py']),
@@ -114,8 +117,10 @@ def git(*args):
 
 def changed_entries(root, merge_base, head):
     """(old mode, new mode, path) for every path in merge_base..head; renames are delete+add."""
+    # --ignore-submodules=none overrides diff.ignoreSubmodules=all and .gitmodules ignore=all,
+    # so a changed gitlink is always listed (mode 160000 fails the prose check upward).
     raw = subprocess.check_output(['git', 'diff', '--raw', '-z', '--no-renames', '--no-ext-diff',
-                                   merge_base, head], cwd=root)
+                                   '--ignore-submodules=none', merge_base, head], cwd=root)
     fields = raw.decode('utf-8', 'surrogateescape').split('\0')
     entries = []
     index = 0
@@ -378,7 +383,8 @@ def execute(directory, head, env, selection=None):
                                      'finished_unix': time.time()}) + '\n')
         print('DOCS (R0) variant checks completed on CURRENT HEAD:', head,
               'range', selection['merge_base'] + '..' + head, flush=True)
-        print('Native/Web legs NOT run: every changed path is prose; CI still runs its checks.',
+        print('Native/Web legs NOT run: every changed path is prose. Local docs checks only; CI',
+              'coverage depends on its path triggers (docs/**/*.md PRs start no CI run).',
               flush=True)
         return
     print('DRAFT proportional checks completed on CURRENT HEAD:', head, flush=True)

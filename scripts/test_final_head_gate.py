@@ -324,6 +324,41 @@ class DocsVariantTests(unittest.TestCase):
                 self.commit('change')
                 self.assertEqual(self.select()['variant'], 'full')
 
+    def test_changed_submodule_hidden_by_config_or_gitmodules_selects_full(self):
+        # A gitlink change is invisible to a plain `git diff` when diff.ignoreSubmodules=all
+        # or .gitmodules says ignore=all. The docs variant must still see it and fail upward.
+        first, second = '1' * 40, '2' * 40
+        base = self.sh('git', 'rev-parse', 'origin/main')
+        for label in ('config', 'gitmodules'):
+            with self.subTest(suppression=label):
+                self.sh('git', 'checkout', '-q', '-B', 'feature', base)
+                # Setup is committed on the merge base, so the range under test holds only the bump.
+                self.sh('git', 'update-index', '--add', '--cacheinfo', f'160000,{first},sub')
+                self.sh('git', 'commit', '-q', '-m', 'add submodule')
+                self.sh('git', 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+                self.sh('git', 'checkout', '-q', '-B', 'feature', 'origin/main')
+                if label == 'config':
+                    self.sh('git', 'config', 'diff.ignoreSubmodules', 'all')
+                else:
+                    (self.repo / '.gitmodules').write_text(
+                        '[submodule "sub"]\n\tpath = sub\n\tignore = all\n')
+                    self.sh('git', 'add', '.gitmodules')
+                    self.sh('git', 'commit', '-q', '-m', 'ignore submodule')
+                    # The ignore lives inside the range; the gitlink bump below must still be seen.
+                try:
+                    self.sh('git', 'update-index', '--cacheinfo', f'160000,{second},sub')
+                    (self.repo / 'README.md').write_text(f'# doc {label}\n')
+                    self.commit('doc plus submodule bump')
+                    selection = self.select()
+                    self.assertEqual(selection['variant'], 'full', selection)
+                    self.assertIn('sub', selection['paths'])
+                finally:
+                    # --unset fails on an absent key; clearing is best-effort, never a test error.
+                    subprocess.run(['git', 'config', '--unset', 'diff.ignoreSubmodules'], cwd=self.repo,
+                                   env=self.env, capture_output=True)
+                self.sh('git', 'update-ref', '-d', 'refs/remotes/origin/main')
+                self.sh('git', 'update-ref', 'refs/remotes/origin/main', base)
+
     def test_ci_prose_allowlist_mirror(self):
         for path in ('README.md', 'docs/a/b/c.md', 'docs/x.md', 'docs/img/a.png', 'notes.txt',
                      'crates/x/README.md', 'web/README.md'):
