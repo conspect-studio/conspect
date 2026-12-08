@@ -718,11 +718,21 @@ pub fn h264_access_unit(data: &[u8], framing: Option<NalFraming>) -> Result<Acce
 }
 
 /// The `nal_unit_type` of an HEVC NAL unit; `None` when the slice is shorter
-/// than the two-byte HEVC NAL unit header.
+/// than the two-byte HEVC NAL unit header, or when that header is malformed:
+/// `forbidden_zero_bit` set, `nuh_layer_id` nonzero (single-layer streams
+/// only), or `nuh_temporal_id_plus1` zero.
 #[must_use]
 pub fn hevc_nal_unit_type(nal: &[u8]) -> Option<u8> {
     match nal {
-        [header, _, ..] => Some((header >> 1) & 0x3F),
+        [b0, b1, ..] => {
+            let forbidden_zero_bit = b0 & 0x80;
+            let layer_id = ((b0 & 0x01) << 5) | (b1 >> 3);
+            let temporal_id_plus1 = b1 & 0x07;
+            if forbidden_zero_bit != 0 || layer_id != 0 || temporal_id_plus1 == 0 {
+                return None;
+            }
+            Some((b0 >> 1) & 0x3F)
+        }
         _ => None,
     }
 }
@@ -743,7 +753,7 @@ pub fn hevc_access_unit(data: &[u8], framing: Option<NalFraming>) -> Result<Acce
     for nal in nals {
         let Some(kind) = hevc_nal_unit_type(nal) else {
             return Err(Error::Output(format!(
-                "an HEVC NAL unit of {} byte(s) has no two-byte header",
+                "an HEVC NAL unit of {} byte(s) has no valid two-byte header",
                 nal.len()
             )));
         };
@@ -1355,5 +1365,23 @@ mod tests {
         let unit = hevc_access_unit(&[0, 0, 0, 3, 0x26, 0x01, 0xaf], Some(NalFraming::Avcc))
             .expect("valid IDR");
         assert!(unit.idr);
+    }
+
+    #[test]
+    fn hevc_nal_header_rejects_malformed_two_byte_headers() {
+        // forbidden_zero_bit set: 0xa6 = 1 010011 0.
+        assert_eq!(hevc_nal_unit_type(&[0xa6, 0x01, 0xaf]), None);
+        // nuh_layer_id nonzero: 0x27 carries layer bit 5 set (layer_id = 32).
+        assert_eq!(hevc_nal_unit_type(&[0x27, 0x01, 0xaf]), None);
+        // nuh_temporal_id_plus1 zero.
+        assert_eq!(hevc_nal_unit_type(&[0x26, 0x00, 0xaf]), None);
+        // Valid IDR header still classifies as type 19.
+        assert_eq!(hevc_nal_unit_type(&[0x26, 0x01, 0xaf]), Some(19));
+        // Malformed IDRs in an access unit fail closed and never mark an IDR.
+        for bad in [[0xa6, 0x01, 0xaf], [0x27, 0x01, 0xaf], [0x26, 0x00, 0xaf]] {
+            let mut framed = vec![0, 0, 0, 3];
+            framed.extend_from_slice(&bad);
+            assert!(hevc_access_unit(&framed, Some(NalFraming::Avcc)).is_err());
+        }
     }
 }

@@ -451,7 +451,7 @@ fn walk_avcc_sample(sample: &[u8], hevc: bool) -> Result<Option<u8>, String> {
         let (kind, vcl) = if hevc {
             let Some(kind) = cmaf::hevc_nal_unit_type(nal) else {
                 return Err(format!(
-                    "an HEVC NAL unit of {} byte(s) has no two-byte header",
+                    "an HEVC NAL unit of {} byte(s) has no valid two-byte header",
                     nal.len()
                 ));
             };
@@ -1618,6 +1618,19 @@ mod tests {
         assert!(walk_avcc_sample(&tail, true).is_err());
         // H.264 keeps its one-byte header.
         assert_eq!(walk_avcc_sample(&[0, 0, 0, 1, 0x65], false), Ok(Some(5)));
+    }
+
+    #[test]
+    fn hevc_samples_reject_malformed_two_byte_headers() {
+        // forbidden_zero_bit set, nonzero layer_id, and temporal_id_plus1 zero.
+        for bad in [[0xa6, 0x01, 0xaf], [0x27, 0x01, 0xaf], [0x26, 0x00, 0xaf]] {
+            let mut sample = vec![0, 0, 0, 3];
+            sample.extend_from_slice(&bad);
+            assert!(walk_avcc_sample(&sample, true).is_err(), "{bad:02x?}");
+        }
+        // The valid IDR header is still accepted as type 19.
+        let idr = [0, 0, 0, 3, 0x26, 0x01, 0xaf];
+        assert_eq!(walk_avcc_sample(&idr, true), Ok(Some(19)));
     }
 
     #[test]
