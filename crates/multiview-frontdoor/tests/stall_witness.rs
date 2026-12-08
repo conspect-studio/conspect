@@ -243,3 +243,36 @@ fn the_excuse_is_proportional_to_the_witnessed_stall() {
     ));
     assert_eq!((c.explained, c.unexplained.len()), (1, 0), "{c:?}");
 }
+
+/// Issue #638: the harness itself is held for 200 ms (6 periods) after the
+/// runtime is seeded and before its loop starts, as a preempted test thread
+/// was on CI job 141398135459 (`h3 idle: one frame per tick: 183 vs expected
+/// 180`, tick 0 78.9 ms late). The clock catches up from its seed, so it
+/// emits more than `duration / period + 2` ticks: the old expectation (whole
+/// periods from an instant read after the seed) fails this run. The expected
+/// count anchored to the seed judges it with the same ±2 bound and passes.
+#[test]
+#[cfg(target_os = "linux")] // the tick budget is judged here only: common::WITNESS_RELIABLE
+fn harness_setup_time_is_not_charged_to_the_clock() {
+    let _serial = serial();
+    let duration = Duration::from_secs(3);
+    let run = common::run_clock_with_setup_delay(duration, Duration::from_millis(200), |_| {});
+    common::report("setup delay", &run);
+    let period = u128::try_from(common::PERIOD_NS).unwrap();
+    let after_setup = u64::try_from(duration.as_nanos() / period).unwrap();
+    let ticks = u64::try_from(run.ticks.len()).unwrap();
+    assert!(
+        ticks > after_setup + 2,
+        "the setup delay must have made the old expectation fail: {ticks} ticks vs {after_setup}"
+    );
+    common::assert_shape("setup delay", &run);
+}
+
+#[test]
+fn expected_ticks_are_whole_periods_from_the_seed() {
+    let p = common::PERIOD_NS;
+    assert_eq!(common::expected_ticks(1_000, 1_000), 0);
+    assert_eq!(common::expected_ticks(1_000, 1_000 + 180 * p), 180);
+    assert_eq!(common::expected_ticks(1_000, 1_000 + 180 * p - 1), 179);
+    assert_eq!(common::expected_ticks(1_000, 0), 0);
+}
