@@ -67,11 +67,14 @@ fn rtsp_server_serves_describe_setup_play_to_tcp_client() {
     ));
     sink.deliver(&packet);
     let handle = RtspServerHandle::start_with_queue(config, queue).expect("start RTSP server");
-    let mut client = TcpStream::connect("[::1]:8554").unwrap();
+    let client = TcpStream::connect("[::1]:8554").unwrap();
+    let mut client = RtspTestClient::new(client);
     client
+        .stream
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     client
+        .stream
         .set_write_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     let mut cseq = 1;
@@ -137,16 +140,13 @@ fn rtsp_server_serves_describe_setup_play_to_tcp_client() {
         "PLAY response has RTP-Info: {play}"
     );
 
-    // Repeat the complete access unit after PLAY, then assert RTP arrives as an
-    // interleaved frame on the negotiated RTP channel.
+    // Repeat after PLAY, and accept legal RTCP on channel 1 before RTP on 0.
+    // The initial bootstrap packet may also be buffered before PLAY; this test
+    // only establishes that valid RTP is delivered after PLAY, not its AU epoch.
     sink.deliver(&packet);
-    let mut frame_header = [0_u8; 4];
-    client.read_exact(&mut frame_header).unwrap();
-    assert_eq!(&frame_header[..2], &[b'$', 0], "interleaved RTP header");
-    let frame_len = u16::from_be_bytes([frame_header[2], frame_header[3]]) as usize;
-    assert!(frame_len > 12, "RTP packet length: {frame_len}");
-    let mut rtp = vec![0; frame_len];
-    client.read_exact(&mut rtp).unwrap();
+    let (channel, rtp) = client.read_interleaved_rtp(Duration::from_secs(3));
+    assert_eq!(channel, 0, "negotiated RTP channel");
+    assert!(rtp.len() > 12, "RTP packet length: {}", rtp.len());
     assert_eq!(rtp[0] >> 6, 2, "RTP version");
     assert_eq!(rtp[1] & 0x7f, 96, "RTP payload type");
     drop(handle);
@@ -161,8 +161,66 @@ fn h264_bootstrap_access_unit() -> Vec<u8> {
     ]
 }
 
+struct RtspTestClient {
+    stream: TcpStream,
+    received: Vec<u8>,
+}
+
+impl RtspTestClient {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            received: Vec::new(),
+        }
+    }
+
+    fn receive_exact(&mut self, length: usize, deadline: Instant) -> Vec<u8> {
+        let previous_timeout = self.stream.read_timeout().expect("get RTSP read timeout");
+        let result = (|| {
+            while self.received.len() < length {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for RTP on channel 0"
+                );
+                let read_timeout = previous_timeout.map_or(remaining, |prior| prior.min(remaining));
+                self.stream
+                    .set_read_timeout(Some(read_timeout))
+                    .expect("set RTSP read timeout");
+                let mut buf = [0_u8; 2048];
+                let count = self.stream.read(&mut buf).expect("read RTSP stream");
+                assert_ne!(count, 0, "server closed RTSP stream");
+                self.received.extend_from_slice(&buf[..count]);
+            }
+            self.received.drain(..length).collect()
+        })();
+        self.stream
+            .set_read_timeout(previous_timeout)
+            .expect("restore RTSP read timeout");
+        result
+    }
+
+    fn read_interleaved_rtp(&mut self, timeout: Duration) -> (u8, Vec<u8>) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for RTP on channel 0"
+            );
+            let header = self.receive_exact(4, deadline);
+            assert_eq!(header[0], b'$', "expected interleaved frame");
+            let length = u16::from_be_bytes([header[2], header[3]]) as usize;
+            let payload = self.receive_exact(length, deadline);
+            if header[1] == 0 {
+                return (header[1], payload);
+            }
+            assert_eq!(header[1], 1, "unexpected interleaved channel");
+        }
+    }
+}
+
 fn send_request(
-    client: &mut TcpStream,
+    client: &mut RtspTestClient,
     url: &str,
     method: &str,
     cseq: u32,
@@ -170,41 +228,41 @@ fn send_request(
 ) -> String {
     let header = headers.unwrap_or("");
     write!(
-        client,
+        client.stream,
         "{method} {url} RTSP/1.0\r\nCSeq: {cseq}\r\n{header}\r\n"
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut response = Vec::new();
-    let mut buf = [0_u8; 2048];
     loop {
-        if let Some(header_end) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+        if let Some(header_end) = client.received.windows(4).position(|w| w == b"\r\n\r\n") {
             let header_end = header_end + 4;
-            let head = String::from_utf8_lossy(&response[..header_end]);
+            let head = String::from_utf8_lossy(&client.received[..header_end]);
             let body_length = response_header(&head, "Content-Length")
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(0);
-            if response.len() >= header_end + body_length {
-                return String::from_utf8_lossy(&response).into_owned();
+            if client.received.len() >= header_end + body_length {
+                let bytes: Vec<_> = client.received.drain(..header_end + body_length).collect();
+                return String::from_utf8_lossy(&bytes).into_owned();
             }
         }
         assert!(
             Instant::now() < deadline,
             "timed out waiting for {method} response: {}",
-            String::from_utf8_lossy(&response)
+            String::from_utf8_lossy(&client.received)
         );
-        let count = match client.read(&mut buf) {
+        let mut buf = [0_u8; 2048];
+        let count = match client.stream.read(&mut buf) {
             Ok(count) => count,
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock
                     || error.kind() == std::io::ErrorKind::TimedOut =>
             {
-                continue;
+                continue
             }
             Err(error) => panic!("reading {method} response failed: {error}"),
         };
         assert_ne!(count, 0, "server closed before {method} response");
-        response.extend_from_slice(&buf[..count]);
+        client.received.extend_from_slice(&buf[..count]);
     }
 }
 
