@@ -696,6 +696,22 @@ fn api_spec(fill: &str, player: &str, minutes: u32) -> FillSpec {
 fn any_player(_: &FillSpec) -> Result<(), String> {
     Ok(())
 }
+/// The one evidence file `<store>.<kind>-<now>-<random>` in `dir`.
+fn evidence(dir: &std::path::Path, kind: &str, now: u64) -> std::path::PathBuf {
+    let prefix = format!("{STORE_FILE}.{kind}-{now}-");
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.pop().unwrap()
+}
 fn store_dir() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(STORE_FILE);
@@ -812,7 +828,7 @@ fn a_corrupt_store_is_set_aside_not_overwritten() {
     let mut s = Scheduler::default();
     s.attach_store(path.clone(), T0, &any_player);
     assert!(s.status().is_empty());
-    let kept = dir.path().join(format!("{STORE_FILE}.corrupt-{T0}"));
+    let kept = evidence(dir.path(), "corrupt", T0);
     assert_eq!(std::fs::read(&kept).unwrap(), b"{not json");
     s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
         .unwrap();
@@ -854,13 +870,15 @@ fn an_unreadable_store_is_set_aside_before_any_write() {
     std::fs::write(path.join("evidence"), b"keep").unwrap();
     let mut s = Scheduler::default();
     s.attach_store(path.clone(), T0, &any_player);
-    let kept = dir.path().join(format!("{STORE_FILE}.corrupt-{T0}"));
+    let kept = evidence(dir.path(), "corrupt", T0);
     assert_eq!(std::fs::read(kept.join("evidence")).unwrap(), b"keep");
     s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
         .unwrap();
     assert!(path.is_file());
 }
 
+// Blocks the rename with directory permissions, which only unix enforces so.
+#[cfg(unix)]
 #[test]
 fn a_store_that_cannot_be_set_aside_is_not_attached_and_not_overwritten() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -909,14 +927,9 @@ fn stored_records_that_no_longer_validate_are_kept_aside_not_restored() {
     after.attach_store(path, T0 + 60, &live);
     let ids: Vec<_> = after.status().into_iter().map(|st| st.fill_id).collect();
     assert_eq!(ids, ["good"]);
-    let rejected: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(
-            dir.path()
-                .join(format!("{STORE_FILE}.rejected-{}", T0 + 60)),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let rejected: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(evidence(dir.path(), "rejected", T0 + 60)).unwrap())
+            .unwrap();
     let mut kept: Vec<_> = rejected["fills"]
         .as_array()
         .unwrap()
@@ -928,7 +941,7 @@ fn stored_records_that_no_longer_validate_are_kept_aside_not_restored() {
 }
 
 #[test]
-fn a_write_visible_but_not_synced_is_still_applied_so_memory_matches_disk() {
+fn a_write_visible_but_not_synced_is_applied_but_never_acknowledged_as_saved() {
     fn renamed_then_sync_failed(
         path: &std::path::Path,
         text: &str,
@@ -941,16 +954,56 @@ fn a_write_visible_but_not_synced_is_still_applied_so_memory_matches_disk() {
     let (_dir, path) = store_dir();
     let mut s = Scheduler::default();
     s.attach_store(path.clone(), T0, &any_player);
-    s.write = renamed_then_sync_failed;
     s.put_api(api_spec("a", "vt-1", 5), T0, FirstDue::NextSlot)
         .unwrap();
-    s.put_api(api_spec("b", "vt-1", 5), T0, FirstDue::NextSlot)
-        .unwrap();
-    assert!(s.delete_api("a").unwrap());
+    s.write = renamed_then_sync_failed;
+    let put = s.put_api(api_spec("b", "vt-1", 5), T0, FirstDue::NextSlot);
+    assert!(
+        matches!(put, Err(ControlError::CommitIndeterminate(_))),
+        "an un-synced write is never answered as saved"
+    );
+    let del = s.delete_api("a");
+    assert!(matches!(del, Err(ControlError::CommitIndeterminate(_))));
+    // Applied in memory, so memory matches what a restart would load...
     let live: Vec<_> = s.status().into_iter().map(|st| st.fill_id).collect();
+    assert_eq!(live, ["b"]);
+    // ...but not reported durable while the sync is unconfirmed.
+    assert!(s.status().iter().all(|st| !st.persistent));
+    s.resync();
+    assert!(s.status().iter().all(|st| !st.persistent), "still failing");
     let mut after = Scheduler::default();
     after.attach_store(path, T0 + 60, &any_player);
     let restored: Vec<_> = after.status().into_iter().map(|st| st.fill_id).collect();
-    assert_eq!(live, ["b"]);
     assert_eq!(restored, live, "a restart applies exactly what was running");
+
+    // Once a sync succeeds (the scheduler retries every tick), it is durable.
+    s.write = crate::boot_model::write_atomic_checked;
+    s.resync();
+    assert!(s.status().iter().all(|st| st.persistent));
+}
+
+#[test]
+fn quarantine_never_overwrites_earlier_evidence() {
+    let (dir, path) = store_dir();
+    // Two corrupt stores found in the same boot second (or after a clock
+    // step back) must both be kept.
+    for body in [&b"{first"[..], &b"{second"[..]] {
+        std::fs::write(&path, body).unwrap();
+        let mut s = Scheduler::default();
+        s.attach_store(path.clone(), T0, &any_player);
+    }
+    let prefix = format!("{STORE_FILE}.corrupt-{T0}-");
+    let mut kept: Vec<Vec<u8>> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        })
+        .map(|p| std::fs::read(p).unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, [b"{first".to_vec(), b"{second".to_vec()]);
 }

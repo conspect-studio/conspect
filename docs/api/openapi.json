@@ -6776,6 +6776,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Applied and written, but the directory sync failed: durability is unconfirmed (`commit-indeterminate`). Read the schedule before retrying.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       },
@@ -6831,6 +6841,16 @@
           },
           "500": {
             "description": "The removal could not be saved; the schedule keeps running.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Removed and written, but the directory sync failed: durability is unconfirmed (`commit-indeterminate`).",
             "content": {
               "application/json": {
                 "schema": {

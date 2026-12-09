@@ -319,6 +319,9 @@ pub struct Scheduler {
     store: Option<std::path::PathBuf>,
     /// The store writer (tests inject an after-rename failure).
     write: StoreWriter,
+    /// The last store write was confirmed durable (directory synced). False
+    /// after an after-rename sync failure until a later write syncs.
+    durable: bool,
 }
 
 type StoreWriter = fn(&std::path::Path, &str) -> Result<(), crate::boot_model::AtomicWriteError>;
@@ -465,6 +468,7 @@ impl Scheduler {
             max_in_flight: max_in_flight.max(1),
             store: None,
             write: crate::boot_model::write_atomic_checked,
+            durable: true,
         }
     }
 
@@ -475,11 +479,12 @@ impl Scheduler {
     /// `PUT` does (`check`): Windy terms, fill/player identity, interval, and a
     /// target player that still exists. A schedule whose id a config fill
     /// already holds is shadowed (config wins). Shadowed and rejected records
-    /// are written to `<store>.rejected-<unix>` and logged, never silently
+    /// are written to `<store>.rejected-<unix>-<random>` and logged, never silently
     /// dropped.
     ///
     /// Fails closed: a store that cannot be read or parsed is moved aside
-    /// (`<store>.corrupt-<unix>`). If it cannot be moved aside, the store is
+    /// (`<store>.corrupt-<unix>-<random>`, a fresh name that never replaces earlier
+    /// evidence). If it cannot be moved aside, the store is
     /// **not** attached, so API schedule changes are refused rather than
     /// overwriting it.
     pub fn attach_store(
@@ -538,15 +543,19 @@ impl Scheduler {
             }
         }
         if !rejected.is_empty() {
-            let mut kept = path.as_os_str().to_owned();
-            kept.push(format!(".rejected-{now}"));
+            let Some(kept) = evidence_path(&path, "rejected", now) else {
+                tracing::error!(
+                    "no free name to keep rejected fill refresh records; store not attached"
+                );
+                return;
+            };
             let text = serde_json::to_string_pretty(&StoredFills {
                 version: STORE_VERSION,
                 fills: rejected,
             });
             match text
                 .map_err(std::io::Error::other)
-                .and_then(|t| crate::boot_model::write_atomic(std::path::Path::new(&kept), &t))
+                .and_then(|t| crate::boot_model::write_atomic(&kept, &t))
             {
                 Ok(()) => {}
                 Err(e) => {
@@ -569,9 +578,11 @@ impl Scheduler {
     }
 
     /// Write the store. `Ok(true)`: durable. `Ok(false)`: the new content is
-    /// visible (a restart will apply it) but the directory sync failed, so the
-    /// caller must still apply the change in memory to keep both in step.
-    fn persist(&self, fills: Vec<StoredFill>) -> ControlResult<bool> {
+    /// visible (a restart will most likely apply it) but the directory sync
+    /// failed, so its durability is unconfirmed: the caller applies the change
+    /// in memory to keep both in step and reports the outcome as
+    /// indeterminate, never as saved.
+    fn persist(&mut self, fills: Vec<StoredFill>) -> ControlResult<bool> {
         let Some(path) = &self.store else {
             return Err(ControlError::Conflict(
                 "fill refresh schedules cannot be saved on this server (no state directory); \
@@ -585,9 +596,13 @@ impl Scheduler {
         })
         .map_err(|e| ControlError::Repository(format!("fill refresh store: {e}")))?;
         match (self.write)(path, &text) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.durable = true;
+                Ok(true)
+            }
             Err(crate::boot_model::AtomicWriteError::AfterRename(e)) => {
-                tracing::error!(error = %e, path = %path.display(), "fill refresh store renamed into place but the directory sync failed; applying it");
+                tracing::error!(error = %e, path = %path.display(), "fill refresh store renamed into place but the directory sync failed; applied, durability unconfirmed");
+                self.durable = false;
                 Ok(false)
             }
             Err(e) => {
@@ -642,8 +657,38 @@ impl Scheduler {
             .collect();
         fills.push(record);
         // Once the store holds it (even un-synced), memory must hold it too.
-        self.persist(fills)?;
-        self.upsert(spec, now, first)
+        let synced = self.persist(fills)?;
+        self.upsert(spec, now, first)?;
+        Self::acknowledge(synced)
+    }
+
+    /// `Ok` only for a confirmed-durable write. An un-synced write is applied
+    /// but answered as indeterminate (503), so no caller is told a change is
+    /// saved before it is.
+    fn acknowledge(synced: bool) -> ControlResult<()> {
+        if synced {
+            Ok(())
+        } else {
+            Err(ControlError::CommitIndeterminate(
+                "the fill refresh schedule is applied and written, but the state directory \
+                 sync failed, so it may not survive a power loss; the scheduler retries the sync"
+                    .into(),
+            ))
+        }
+    }
+
+    /// Retry the durable write after an unconfirmed sync (every scheduler
+    /// tick, on the blocking pool). A no-op while the store is durable.
+    pub fn resync(&mut self) {
+        if self.durable || self.store.is_none() {
+            return;
+        }
+        let fills = self.stored();
+        match self.persist(fills) {
+            Ok(true) => tracing::info!("fill refresh store sync confirmed"),
+            Ok(false) => {}
+            Err(e) => tracing::error!(error = %e, "fill refresh store resync failed"),
+        }
     }
 
     /// Remove an API schedule durably: dropped from the store first, then
@@ -659,8 +704,9 @@ impl Scheduler {
             .into_iter()
             .filter(|f| f.fill_id != fill)
             .collect();
-        self.persist(fills)?;
-        Ok(self.remove(fill))
+        let synced = self.persist(fills)?;
+        let existed = self.remove(fill);
+        Self::acknowledge(synced).map(|()| existed)
     }
 
     /// Install or replace a fill. Replacing an idle fill takes effect at once;
@@ -811,7 +857,8 @@ impl Scheduler {
                 last_error: e.last_error.clone(),
                 consecutive_failures: e.failures,
                 update_pending: e.staged.is_some(),
-                persistent: e.spec.source == FillSource::Config || self.store.is_some(),
+                persistent: e.spec.source == FillSource::Config
+                    || (self.store.is_some() && self.durable),
             })
             .collect()
     }
@@ -1080,13 +1127,34 @@ pub fn spec_from_config(fill: &multiview_config::MediaFill) -> Result<FillSpec, 
     })
 }
 
-/// Move an unloadable store aside so no later write can destroy it.
-/// Returns whether it is out of the way.
+/// A fresh evidence path `<store>.<kind>-<unix>-<random>` that does not exist
+/// yet, so quarantining never overwrites earlier evidence (two boots in the
+/// same second, or a clock step back). `None` if no free name was found.
+fn evidence_path(path: &std::path::Path, kind: &str, now: u64) -> Option<std::path::PathBuf> {
+    (0..8).find_map(|_| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{kind}-{now}-{}", uuid::Uuid::new_v4().simple()));
+        let candidate = std::path::PathBuf::from(name);
+        // symlink_metadata: a dangling symlink also counts as taken.
+        std::fs::symlink_metadata(&candidate)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            .then_some(candidate)
+    })
+}
+
+/// Move an unloadable store aside so no later write can destroy it, under a
+/// fresh name that never replaces earlier evidence. Returns whether it is out
+/// of the way.
 fn set_aside(path: &std::path::Path, kind: &str, now: u64) -> bool {
-    let mut aside = path.as_os_str().to_owned();
-    aside.push(format!(".{kind}-{now}"));
+    let Some(aside) = evidence_path(path, kind, now) else {
+        tracing::error!(path = %path.display(), "no free name to move the fill refresh store aside; API schedule changes are refused");
+        return false;
+    };
     match std::fs::rename(path, &aside) {
-        Ok(()) => true,
+        Ok(()) => {
+            tracing::error!(from = %path.display(), to = %aside.display(), "fill refresh store moved aside");
+            true
+        }
         Err(e) => {
             tracing::error!(error = %e, path = %path.display(), "fill refresh store could not be moved aside; API schedule changes are refused");
             false
@@ -1141,6 +1209,7 @@ pub fn spawn_scheduler(
             let resolve2 = Arc::clone(&resolve);
             let busy = tokio::task::spawn_blocking(move || {
                 refresh2.with_core(|core| {
+                    core.resync();
                     core.tick(unix_now(), backend2.as_ref(), &resolve2);
                     core.in_flight() > 0
                 })

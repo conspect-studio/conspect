@@ -154,6 +154,7 @@ pub(crate) async fn get(
             (status = 409, description = "Config-declared fill, schedule capacity reached, or no state directory to persist the schedule in.", body = crate::problem::Problem),
             (status = 422, description = "Invalid interval, body identity or terms.", body = crate::problem::Problem),
             (status = 500, description = "The schedule could not be saved; nothing changed.", body = crate::problem::Problem),
+            (status = 503, description = "Applied and written, but the directory sync failed: durability is unconfirmed (`commit-indeterminate`). Read the schedule before retrying.", body = crate::problem::Problem),
         ),
     )
 )]
@@ -202,7 +203,7 @@ pub(crate) async fn put(
     let refresh = state.fill_refresh.clone();
     let fill = id.clone();
     let actor = principal.clone();
-    tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         refresh.with_core(|core| {
             if existing_visible(core, &actor, &fill)? == Some(FillSource::Config) {
                 return Err(ControlError::Conflict(
@@ -213,14 +214,19 @@ pub(crate) async fn put(
         })
     })
     .await
-    .map_err(|_| ControlError::Repository("fill refresh worker failed".into()))??;
-    state.audit(
-        &principal.key_id,
-        crate::audit::AuditAction::Update,
-        "fill-refresh",
-        &id,
-        Some(serde_json::json!({"minutes": body.minutes})),
-    );
+    .map_err(|_| ControlError::Repository("fill refresh worker failed".into()))?;
+    // An indeterminate commit is applied: audit it like a saved one, then
+    // report it as indeterminate.
+    if matches!(&outcome, Ok(()) | Err(ControlError::CommitIndeterminate(_))) {
+        state.audit(
+            &principal.key_id,
+            crate::audit::AuditAction::Update,
+            "fill-refresh",
+            &id,
+            Some(serde_json::json!({"minutes": body.minutes})),
+        );
+    }
+    outcome?;
     state
         .fill_refresh
         .status()
@@ -245,6 +251,7 @@ pub(crate) async fn put(
             (status = 404, description = "No schedule for this fill.", body = crate::problem::Problem),
             (status = 409, description = "Config-declared fill, or no state directory to persist the removal in.", body = crate::problem::Problem),
             (status = 500, description = "The removal could not be saved; the schedule keeps running.", body = crate::problem::Problem),
+            (status = 503, description = "Removed and written, but the directory sync failed: durability is unconfirmed (`commit-indeterminate`).", body = crate::problem::Problem),
         ),
     )
 )]
@@ -258,7 +265,7 @@ pub(crate) async fn delete(
     let refresh = state.fill_refresh.clone();
     let fill = id.clone();
     let actor = principal.clone();
-    tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         refresh.with_core(|core| match existing_visible(core, &actor, &fill)? {
             None => Err(missing(&fill)),
             Some(FillSource::Config) => Err(ControlError::Conflict(
@@ -268,13 +275,16 @@ pub(crate) async fn delete(
         })
     })
     .await
-    .map_err(|_| ControlError::Repository("fill refresh worker failed".into()))??;
-    state.audit(
-        &principal.key_id,
-        crate::audit::AuditAction::Delete,
-        "fill-refresh",
-        &id,
-        None,
-    );
+    .map_err(|_| ControlError::Repository("fill refresh worker failed".into()))?;
+    if matches!(&outcome, Ok(()) | Err(ControlError::CommitIndeterminate(_))) {
+        state.audit(
+            &principal.key_id,
+            crate::audit::AuditAction::Delete,
+            "fill-refresh",
+            &id,
+            None,
+        );
+    }
+    outcome?;
     Ok(StatusCode::NO_CONTENT)
 }
