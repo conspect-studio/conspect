@@ -696,7 +696,7 @@ fn api_spec(fill: &str, player: &str, minutes: u32) -> FillSpec {
 fn any_player(_: &FillSpec) -> Result<(), String> {
     Ok(())
 }
-/// The one evidence file `<store>.<kind>-<now>-<random>` in `dir`.
+/// The one evidence file `<store>.<kind>-<now>-<random>/<store>` in `dir`.
 fn evidence(dir: &std::path::Path, kind: &str, now: u64) -> std::path::PathBuf {
     let prefix = format!("{STORE_FILE}.{kind}-{now}-");
     let mut found: Vec<_> = std::fs::read_dir(dir)
@@ -710,7 +710,7 @@ fn evidence(dir: &std::path::Path, kind: &str, now: u64) -> std::path::PathBuf {
         })
         .collect();
     assert_eq!(found.len(), 1, "{found:?}");
-    found.pop().unwrap()
+    found.pop().unwrap().join(STORE_FILE)
 }
 fn store_dir() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -1002,8 +1002,131 @@ fn quarantine_never_overwrites_earlier_evidence() {
                 .to_string_lossy()
                 .starts_with(&prefix)
         })
-        .map(|p| std::fs::read(p).unwrap())
+        .map(|p| std::fs::read(p.join(STORE_FILE)).unwrap())
         .collect();
     kept.sort();
     assert_eq!(kept, [b"{first".to_vec(), b"{second".to_vec()]);
+}
+
+/// Every racer asks for the same evidence names in the same order, so they
+/// collide on purpose.
+fn colliding_names() -> impl FnMut() -> String {
+    let mut next = 0;
+    move || {
+        next += 1;
+        next.to_string()
+    }
+}
+
+/// Eight threads keep evidence at once with colliding names, each placing its
+/// own content with `place(id, to)`. Every racer must keep its own.
+fn race_keep_evidence(
+    kind: &str,
+    place: impl Fn(usize, &std::path::Path) -> std::io::Result<()> + Sync,
+) {
+    const RACERS: usize = 8;
+    for _ in 0..50 {
+        let (_dir, path) = store_dir();
+        let start = std::sync::Barrier::new(RACERS);
+        let kept: Vec<_> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..RACERS)
+                .map(|id| {
+                    let (start, path, place) = (&start, &path, &place);
+                    scope.spawn(move || {
+                        start.wait();
+                        let kept =
+                            keep_evidence(path, kind, T0, colliding_names(), |to| place(id, to));
+                        (id, kept.unwrap())
+                    })
+                })
+                .collect();
+            racers.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        for (id, path) in kept {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), id.to_string());
+        }
+    }
+}
+
+#[test]
+fn concurrent_corrupt_quarantines_all_keep_their_evidence() {
+    let sources = tempfile::tempdir().unwrap();
+    race_keep_evidence("corrupt", |id, to| {
+        let from = sources.path().join(format!("source-{id}"));
+        std::fs::write(&from, id.to_string())?;
+        rename_no_replace(&from, to)
+    });
+}
+
+#[test]
+fn concurrent_rejected_records_all_keep_their_evidence() {
+    race_keep_evidence("rejected", |id, to| write_no_replace(to, &id.to_string()));
+}
+
+/// A file planted at the final evidence path after the directory is reserved
+/// (the window between `mkdir` and placement) is never replaced: placement
+/// fails, and the planted file and the source are both intact.
+#[test]
+fn a_file_planted_after_the_reservation_is_never_replaced() {
+    for kind in ["corrupt", "rejected"] {
+        let (_dir, path) = store_dir();
+        std::fs::write(&path, b"store").unwrap();
+        let kept = keep_evidence(&path, kind, T0, colliding_names(), |to| {
+            std::fs::write(to, b"planted").unwrap();
+            if kind == "corrupt" {
+                rename_no_replace(&path, to)
+            } else {
+                write_no_replace(to, "rejected records")
+            }
+        });
+        let err = kept.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "{kind}: {err}"
+        );
+        let planted = path
+            .with_file_name(format!("{STORE_FILE}.{kind}-{T0}-1"))
+            .join(STORE_FILE);
+        assert_eq!(std::fs::read(planted).unwrap(), b"planted", "{kind}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"store", "{kind}");
+    }
+}
+
+/// A store that is a directory (unreadable as a file) is moved aside whole,
+/// and an existing target is refused.
+#[test]
+fn rename_no_replace_moves_a_directory_and_refuses_an_existing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to, taken) = (
+        dir.path().join("a"),
+        dir.path().join("b"),
+        dir.path().join("c"),
+    );
+    std::fs::create_dir(&from).unwrap();
+    std::fs::write(from.join("x"), b"keep").unwrap();
+    std::fs::write(&taken, b"earlier").unwrap();
+    let err = rename_no_replace(&from, &taken).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&taken).unwrap(), b"earlier");
+    rename_no_replace(&from, &to).unwrap();
+    assert_eq!(std::fs::read(to.join("x")).unwrap(), b"keep");
+}
+
+#[test]
+fn quarantine_refuses_rather_than_replacing_a_taken_name() {
+    let (dir, path) = store_dir();
+    std::fs::write(&path, b"new").unwrap();
+    let taken = dir.path().join(format!("{STORE_FILE}.corrupt-{T0}-x"));
+    std::fs::write(&taken, b"earlier").unwrap();
+    let kept = keep_evidence(
+        &path,
+        "corrupt",
+        T0,
+        || "x".into(),
+        |to| rename_no_replace(&path, to),
+    );
+    assert!(kept.is_err());
+    assert_eq!(std::fs::read(&taken).unwrap(), b"earlier");
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
 }

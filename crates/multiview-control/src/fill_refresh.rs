@@ -479,11 +479,11 @@ impl Scheduler {
     /// `PUT` does (`check`): Windy terms, fill/player identity, interval, and a
     /// target player that still exists. A schedule whose id a config fill
     /// already holds is shadowed (config wins). Shadowed and rejected records
-    /// are written to `<store>.rejected-<unix>-<random>` and logged, never silently
+    /// are written to `<store>.rejected-<unix>-<random>/` and logged, never silently
     /// dropped.
     ///
     /// Fails closed: a store that cannot be read or parsed is moved aside
-    /// (`<store>.corrupt-<unix>-<random>`, a fresh name that never replaces earlier
+    /// (into `<store>.corrupt-<unix>-<random>/`, a new directory that never replaces earlier
     /// evidence). If it cannot be moved aside, the store is
     /// **not** attached, so API schedule changes are refused rather than
     /// overwriting it.
@@ -543,21 +543,18 @@ impl Scheduler {
             }
         }
         if !rejected.is_empty() {
-            let Some(kept) = evidence_path(&path, "rejected", now) else {
-                tracing::error!(
-                    "no free name to keep rejected fill refresh records; store not attached"
-                );
-                return;
-            };
             let text = serde_json::to_string_pretty(&StoredFills {
                 version: STORE_VERSION,
                 fills: rejected,
             });
-            match text
-                .map_err(std::io::Error::other)
-                .and_then(|t| crate::boot_model::write_atomic(&kept, &t))
-            {
-                Ok(()) => {}
+            match text.map_err(std::io::Error::other).and_then(|t| {
+                keep_evidence(&path, "rejected", now, random_suffix, |to| {
+                    write_no_replace(to, &t)
+                })
+            }) {
+                Ok(kept) => {
+                    tracing::error!(path = %kept.display(), "rejected fill refresh records kept");
+                }
                 Err(e) => {
                     // The originals must not be lost: leave the store unattached.
                     tracing::error!(error = %e, "rejected fill refresh records could not be kept; store not attached");
@@ -1127,36 +1124,99 @@ pub fn spec_from_config(fill: &multiview_config::MediaFill) -> Result<FillSpec, 
     })
 }
 
-/// A fresh evidence path `<store>.<kind>-<unix>-<random>` that does not exist
-/// yet, so quarantining never overwrites earlier evidence (two boots in the
-/// same second, or a clock step back). `None` if no free name was found.
-fn evidence_path(path: &std::path::Path, kind: &str, now: u64) -> Option<std::path::PathBuf> {
-    (0..8).find_map(|_| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(format!(".{kind}-{now}-{}", uuid::Uuid::new_v4().simple()));
-        let candidate = std::path::PathBuf::from(name);
-        // symlink_metadata: a dangling symlink also counts as taken.
-        std::fs::symlink_metadata(&candidate)
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            .then_some(candidate)
-    })
+/// Move `from` to `to` without ever replacing anything at `to`: fails with
+/// `AlreadyExists` if `to` exists, atomically (no gap between a check and
+/// the move). Linux/Apple use `renameat2(RENAME_NOREPLACE)`/`RENAME_EXCL`,
+/// which also moves directories; elsewhere, or where the filesystem lacks it,
+/// `link(2)` + `unlink(2)`, which fails on an existing name too (files only).
+fn rename_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            // Kernel or filesystem without it: fall back to link + unlink.
+            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
 }
 
-/// Move an unloadable store aside so no later write can destroy it, under a
-/// fresh name that never replaces earlier evidence. Returns whether it is out
-/// of the way.
-fn set_aside(path: &std::path::Path, kind: &str, now: u64) -> bool {
-    let Some(aside) = evidence_path(path, kind, now) else {
-        tracing::error!(path = %path.display(), "no free name to move the fill refresh store aside; API schedule changes are refused");
-        return false;
+/// Keep evidence at `<store>.<kind>-<unix>-<suffix>/<store name>`, never
+/// replacing anything. `mkdir(2)` reserves the directory (it fails on any
+/// existing name; a taken one is retried with a new suffix), and `place`
+/// must put the evidence at the path it is given with a no-replace primitive
+/// so a file planted in the directory after it was reserved is never
+/// replaced either.
+///
+/// `Ok` only once the evidence is in place **and** synced. `Err` after a
+/// successful `place` means the evidence is in place but its durability is
+/// unconfirmed: it is never deleted, and the caller treats the store as not
+/// safely set aside.
+fn keep_evidence(
+    path: &std::path::Path,
+    kind: &str,
+    now: u64,
+    mut suffix: impl FnMut() -> String,
+    place: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<std::path::PathBuf> {
+    let (Some(parent), Some(store_name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other("store path has no parent or name"));
     };
-    match std::fs::rename(path, &aside) {
-        Ok(()) => {
-            tracing::error!(from = %path.display(), to = %aside.display(), "fill refresh store moved aside");
+    for _ in 0..8 {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{kind}-{now}-{}", suffix()));
+        let dir = std::path::PathBuf::from(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+        let kept = dir.join(store_name);
+        if let Err(e) = place(&kept) {
+            // Removes the directory only while it is still empty.
+            let _ = std::fs::remove_dir(&dir);
+            return Err(e);
+        }
+        crate::boot_model::sync_parent_directory(&dir)?;
+        crate::boot_model::sync_parent_directory(parent)?;
+        return Ok(kept);
+    }
+    Err(std::io::Error::other("no free evidence name"))
+}
+
+/// Write `text` to an exclusive temp file next to `to`, sync it, then publish
+/// it at `to` without replacing anything there.
+fn write_no_replace(to: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = to
+        .parent()
+        .ok_or_else(|| std::io::Error::other("evidence path has no directory"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(to).map(drop).map_err(|e| e.error)
+}
+
+fn random_suffix() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Move an unloadable store aside so no later write can destroy it. Returns
+/// whether it is durably out of the way; `false` leaves the store unattached,
+/// so API schedule changes are refused.
+fn set_aside(path: &std::path::Path, kind: &str, now: u64) -> bool {
+    match keep_evidence(path, kind, now, random_suffix, |to| {
+        rename_no_replace(path, to)
+    }) {
+        Ok(kept) => {
+            tracing::error!(from = %path.display(), to = %kept.display(), "fill refresh store moved aside");
             true
         }
         Err(e) => {
-            tracing::error!(error = %e, path = %path.display(), "fill refresh store could not be moved aside; API schedule changes are refused");
+            tracing::error!(error = %e, path = %path.display(), "fill refresh store could not be durably moved aside; API schedule changes are refused");
             false
         }
     }
