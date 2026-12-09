@@ -64,7 +64,7 @@ class GateTests(unittest.TestCase):
 
     def test_missing_openssl_fails_preflight_before_commands(self):
         for args in (['bin/check'], ['bin/check', '--validate-only']):
-            with self.subTest(args=args), patch.object(gate.sys, 'argv', args), patch.object(gate, 'validate', return_value='head'), patch.object(gate, 'environment', return_value={'PATH': '/missing'}), patch.object(gate.shutil, 'which', return_value=None) as which, patch.object(gate, 'execute') as execute, patch.object(gate, 'resources') as resources:
+            with self.subTest(args=args), patch.object(gate.sys, 'argv', args), patch.object(gate, 'validate', return_value=gate.git('rev-parse', 'HEAD')), patch.object(gate, 'environment', return_value={'PATH': '/missing'}), patch.object(gate.shutil, 'which', return_value=None) as which, patch.object(gate, 'execute') as execute, patch.object(gate, 'resources') as resources:
                 with self.assertRaisesRegex(RuntimeError, '^required native prerequisite unavailable: openssl executable on PATH$'):
                     gate.main()
                 which.assert_called_once_with('openssl', path='/missing')
