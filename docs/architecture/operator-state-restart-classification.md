@@ -20,7 +20,7 @@ Scope: focused static source trace at `origin/main` `e18880116e6f25a233ac9df6f3f
 | Mesh relay opt-in | Memory-only operator change (confirmed) | `/mesh/relay` calls `MeshState::set_relay_enabled`; `MeshState::new` initializes declined and holds state in an `RwLock`; no durable write/boot restore in traced route/state path. Peer inventory itself is ephemeral observation. |
 | Telemetry consent | Memory-only operator change (confirmed) | `/telemetry/consent` calls `ConsentState::apply`; state is a Mutex-backed record defaulting off; no durable write/restore in traced path. |
 | Alarm acknowledgements | Memory-only operator change (confirmed) | `/alarms/{id}/ack` calls repository `acknowledge`; AppState default is `InMemoryAlarmStore`. A `SqliteAlarmStore` type exists, but the audit did not verify production wiring/boot restoration; classify deployment wiring as unresolved, not durable. |
-| Lease install via `/licence/lease` | Not classified as process-memory-only without caveat | API mutates `LeaseStore`; CLI also wires a lease directory watcher and other install paths. The focused audit did not establish whether the API-installed binding is written to the durable lease directory. Verify that path before issue classification. |
+| Lease install via `/licence/lease` | Memory-only operator change (confirmed for the API path) | `routes/licence.rs` calls `LeaseStore::install_binding` (in-memory `RwLock`) and writes an account audit entry; no write to the lease directory that the boot watcher reads. Lost on restart unless also dropped as a file. Tracked in #758. |
 | Routing `/routing/{video,audio,subtitle}/take`, `/commands/swap` | Memory-only operator change (confirmed) | Routes only submit `Command::RouteVideo/RouteAudio/RouteSubtitle/SwapSource` and audit; no persistence call in `routes/routing.rs`, `routes/mod.rs` or consumers in `multiview-control`/`multiview-cli`. Contrast `/routing/output/take` and `/patch/take`, which persist via `persist_route`. |
 | Device `/devices/{id}/set-mode` | Memory-only operator change (confirmed) | `devices::set_mode` audits and dispatches `PollerControl::SetMode`; it never updates configured `desired_mode`. Request is lost on restart or when no poller runs. |
 | Source demand `/sources/{id}/start`, `/sources/{id}/stop` | Memory-only operator change (confirmed) | `routes/sources.rs` calls `source_demand` start/stop and audits; no `commit_resource`. Source definitions/activation config are separate and persisted. |
@@ -28,7 +28,7 @@ Scope: focused static source trace at `origin/main` `e18880116e6f25a233ac9df6f3f
 | Windy Premium account (`web_capture/windy_account.rs`) | Persisted (durable) | Credential only in owner-bound encrypted vault; state file holds vault ref and verify verdict; state is published in memory only after `persist` succeeds, storage failure returns `AccountError::Storage`. Not a memory-only gap. Restart test not verified in this audit. |
 | Media-player load binding journal (`multiview-cli` `player::BindingJournal`) | Persisted (durable, observed by static trace) | `pipeline.rs` recovers the previous binding from the journal at boot; finalize failure warns and boot recovers the previous binding. Distinct from transport state below. |
 | Process `IdempotencyStore` (`concurrency.rs`) vs web-capture idempotency ledger (`web_capture_store.rs`) | Process store: ephemeral by design (dedupe cache); capture ledger: durable | `IdempotencyStore` is a Mutex `HashMap` in `AppState`; keys are forgotten on restart, so a retried non-capture command may re-execute. Capture ledger (`durable(path)`, reserve/complete/abandon) is durable. Whether process-level dedupe must survive restart is a product decision, not an operator-intent store. |
-| Media-player transport play/pause/stop/cue/seek | Likely memory-only; confirmation required | Routes submit transport commands; player boot path restores loaded asset/binding (journal above), not demonstrated transport state. Runtime restore behavior needs a focused restart test. |
+| Media-player transport play/pause/stop/cue/seek | Memory-only operator change (confirmed by trace; no restart test run) | `routes/media_players.rs` only submits transport verbs; the binding journal restores loaded asset/binding, not transport state. Tracked in #759, which decides whether transport state is operator intent. |
 | `active.toml` Running snapshot | Persisted but fail-soft, not authoritative accepted intent | `persist_running_now` validates and atomically writes a composed snapshot; startup/debounce/shutdown failures only warn and continue. Accepted `desired.json` outranks it for modeled intent. |
 | Audit/account audit, config revisions, pending actions, tickets/data requests/support bundles, alarm/warning mirrors | Ephemeral by default / backend-dependent | `AppState::new` uses in-memory repositories for audit/account-audit, config-version, pending-actions, tickets, and data requests. Alarm SQLite exists but default is memory. These are records/history/queues, not automatically operator runtime configuration; persistence is a separate retention/product contract. |
 | Device-pattern state, stop/run state, salvo live recall legs | Unknown | This focused source pass did not verify a complete write/restore path. Do not assert durable or memory-only pending targeted trace. |
@@ -39,7 +39,7 @@ ADR-M012 is Proposed; management-capability-matrix §2.11 says the switcher/medi
 
 ## Confirmed issue breakdown
 
-Not fixed by this docs slice; no implementation is claimed. Subissues (parent #744), each requiring durable write-before-apply, validated boot restore, fail-closed behavior on storage failure, and a restart regression test:
+Not fixed by this docs slice; no implementation is claimed. Subissues (linked to #744 as GitHub sub-issues, verified via the GraphQL `subIssues` field), each requiring durable write-before-apply, validated boot restore, fail-closed behavior on storage failure, and a restart regression test:
 
 | # | Operation |
 |---|---|
@@ -54,5 +54,7 @@ Not fixed by this docs slice; no implementation is claimed. Subissues (parent #7
 | #755 | Device `/set-mode` requested mode |
 | #756 | Source `/start` and `/stop` demand |
 | #757 | Program output `/commands/start` and `/commands/stop` |
+| #758 | API lease install `/licence/lease` |
+| #759 | Media-player transport state |
 
-Still unconfirmed (no subissue until traced): media-player transport, lease install via `/licence/lease`, device-pattern/salvo recall legs. Define whether active/on-air state is product intent before persisting it. Per-store restart tests exist only for stores noted as implemented elsewhere (e.g. #743); none is added here.
+Still unconfirmed (no subissue until traced): device-pattern state and salvo recall legs. Define whether active/on-air state is product intent before persisting it. Per-store restart tests exist only for stores noted as implemented elsewhere (e.g. #743); none is added here.
