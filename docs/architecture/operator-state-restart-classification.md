@@ -31,7 +31,7 @@ Scope: focused static source trace at `origin/main` `e18880116e6f25a233ac9df6f3f
 | Media-player transport play/pause/stop/cue/seek | Memory-only operator change (confirmed by trace; no restart test run) | `routes/media_players.rs` only submits transport verbs; the binding journal restores loaded asset/binding, not transport state. Tracked in #759, which decides whether transport state is operator intent. |
 | `active.toml` Running snapshot | Persisted but fail-soft, not authoritative accepted intent | `persist_running_now` validates and atomically writes a composed snapshot; startup/debounce/shutdown failures only warn and continue. Accepted `desired.json` outranks it for modeled intent. |
 | Audit/account audit, config revisions, pending actions, tickets/data requests/support bundles, alarm/warning mirrors | Ephemeral by default / backend-dependent | `AppState::new` uses in-memory repositories for audit/account-audit, config-version, pending-actions, tickets, and data requests. Alarm SQLite exists but default is memory. These are records/history/queues, not automatically operator runtime configuration; persistence is a separate retention/product contract. |
-| Device-pattern state, stop/run state, salvo live recall legs | Unknown | This focused source pass did not verify a complete write/restore path. Do not assert durable or memory-only pending targeted trace. |
+| Device-pattern state, salvo live recall legs | Unknown | This focused source pass did not verify a complete write/restore path. Do not assert durable or memory-only pending targeted trace. |
 
 ## ADR-M012 boundary
 
