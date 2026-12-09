@@ -28,13 +28,20 @@
 //!   the registering API key, re-resolved from the key store before every run
 //!   and every load, so revocation or re-scoping stops the schedule. Nothing is
 //!   ever escalated beyond what that principal could do over HTTP.
+//! * **Durability**: an API schedule is written to `<state dir>/fill-refresh.json`
+//!   (atomic, 0600) *before* it takes effect, and a removal before it is
+//!   dropped; boot reinstalls every stored schedule due in its current slot, so
+//!   a restart neither loses a schedule nor waits a whole interval to refill
+//!   the (now idle) player. A failed write rejects the change and leaves the
+//!   running schedule untouched; with no state directory API schedules are
+//!   refused outright, never accepted memory-only.
 use crate::{
     auth::{authorize_object, Action, Principal, Role},
     error::{ControlError, ControlResult},
     player_load::{LoadThen, PlayerLoadProvider},
     web_capture::{CaptureBody, CaptureMode, StepTiming, Terms, View, WINDY_TERMS_VERSION},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -73,7 +80,8 @@ const CONFIG_FRAMES: u32 = 60;
 pub enum FillSource {
     /// Declared in `[[media_fill]]`; edited through config, not this API.
     Config,
-    /// Registered through `PUT /api/v1/media/fills/{id}/refresh` (runtime only).
+    /// Registered through `PUT /api/v1/media/fills/{id}/refresh`; persisted in
+    /// the state directory and reinstalled at boot.
     Api,
 }
 
@@ -263,7 +271,8 @@ pub struct FillRefreshStatus {
     pub consecutive_failures: u32,
     /// A replacement schedule is staged and takes effect when the in-flight run ends.
     pub update_pending: bool,
-    /// Whether the schedule survives a server restart (config: yes; API: no).
+    /// Whether the schedule survives a server restart (config: always; API:
+    /// when the server has a state directory to persist it in).
     pub persistent: bool,
 }
 
@@ -306,6 +315,66 @@ pub type PrincipalResolver = Arc<dyn Fn(&str) -> Option<Principal> + Send + Sync
 pub struct Scheduler {
     entries: BTreeMap<String, Entry>,
     max_in_flight: usize,
+    /// Durable store of API schedules; `None` refuses API schedules.
+    store: Option<std::path::PathBuf>,
+    /// The store writer (tests inject an after-rename failure).
+    write: StoreWriter,
+    /// The last store write was confirmed durable (directory synced). False
+    /// after an after-rename sync failure until a later write syncs.
+    durable: bool,
+}
+
+type StoreWriter = fn(&std::path::Path, &str) -> Result<(), crate::boot_model::AtomicWriteError>;
+
+/// File (in the server state directory) holding the API schedules.
+pub const STORE_FILE: &str = "fill-refresh.json";
+const STORE_VERSION: u32 = 1;
+
+/// One persisted API schedule: exactly the intent `PUT` registered.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredFill {
+    fill_id: String,
+    player: String,
+    minutes: u32,
+    then: LoadThen,
+    capture: CaptureBody,
+    /// The registering API key; re-resolved before every run.
+    owner_key: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredFills {
+    version: u32,
+    fills: Vec<StoredFill>,
+}
+
+impl StoredFill {
+    fn of(spec: &FillSpec) -> Option<Self> {
+        let FillOwner::Key(owner_key) = &spec.owner else {
+            return None;
+        };
+        (spec.source == FillSource::Api).then(|| Self {
+            fill_id: spec.fill_id.clone(),
+            player: spec.player.clone(),
+            minutes: spec.minutes,
+            then: spec.then,
+            capture: spec.body.clone(),
+            owner_key: owner_key.clone(),
+        })
+    }
+    fn into_spec(self) -> FillSpec {
+        FillSpec {
+            fill_id: self.fill_id,
+            player: self.player,
+            minutes: self.minutes,
+            then: self.then,
+            body: self.capture,
+            owner: FillOwner::Key(self.owner_key),
+            source: FillSource::Api,
+        }
+    }
 }
 impl Default for Scheduler {
     fn default() -> Self {
@@ -397,7 +466,244 @@ impl Scheduler {
         Self {
             entries: BTreeMap::new(),
             max_in_flight: max_in_flight.max(1),
+            store: None,
+            write: crate::boot_model::write_atomic_checked,
+            durable: true,
         }
+    }
+
+    /// Persist API schedules in `path` (the state directory's [`STORE_FILE`])
+    /// and reinstall the ones stored there, each due in its current slot.
+    ///
+    /// A stored schedule is reinstalled only if it passes the same checks a
+    /// `PUT` does (`check`): Windy terms, fill/player identity, interval, and a
+    /// target player that still exists. A schedule whose id a config fill
+    /// already holds is shadowed (config wins). Shadowed and rejected records
+    /// are written to `<store>.rejected-<unix>-<random>/` and logged, never silently
+    /// dropped.
+    ///
+    /// Fails closed: a store that cannot be read or parsed is moved aside
+    /// (into `<store>.corrupt-<unix>-<random>/`, a new directory that never replaces earlier
+    /// evidence). If it cannot be moved aside, the store is
+    /// **not** attached, so API schedule changes are refused rather than
+    /// overwriting it.
+    pub fn attach_store(
+        &mut self,
+        path: std::path::PathBuf,
+        now: u64,
+        check: &dyn Fn(&FillSpec) -> Result<(), String>,
+    ) {
+        let stored = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<StoredFills>(&bytes) {
+                Ok(stored) if stored.version == STORE_VERSION => stored.fills,
+                Ok(stored) => {
+                    tracing::error!(version = stored.version, path = %path.display(), "fill refresh store has an unknown version; not loaded");
+                    if !set_aside(&path, "corrupt", now) {
+                        return;
+                    }
+                    Vec::new()
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, path = %path.display(), "fill refresh store is corrupt; not loaded");
+                    if !set_aside(&path, "corrupt", now) {
+                        return;
+                    }
+                    Vec::new()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                tracing::error!(error = %e, path = %path.display(), "fill refresh store unreadable; not loaded");
+                if !set_aside(&path, "corrupt", now) {
+                    return;
+                }
+                Vec::new()
+            }
+        };
+        let mut rejected = Vec::new();
+        for fill in stored {
+            let id = fill.fill_id.clone();
+            let spec = fill.clone().into_spec();
+            let verdict = if self.entries.contains_key(&id) {
+                Err("shadowed by a config [[media_fill]] of the same id".to_owned())
+            } else {
+                self.check(&spec)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| check(&spec))
+            };
+            match verdict.and_then(|()| {
+                self.upsert(spec, now, FirstDue::CurrentSlot)
+                    .map_err(|e| e.to_string())
+            }) {
+                Ok(()) => tracing::info!(fill = %id, "fill refresh schedule restored"),
+                Err(reason) => {
+                    tracing::error!(fill = %id, %reason, "stored fill refresh not restored; kept in the rejected file");
+                    rejected.push(fill);
+                }
+            }
+        }
+        if !rejected.is_empty() {
+            let text = serde_json::to_string_pretty(&StoredFills {
+                version: STORE_VERSION,
+                fills: rejected,
+            });
+            match text.map_err(std::io::Error::other).and_then(|t| {
+                keep_evidence(&path, "rejected", now, random_suffix, |to| {
+                    write_no_replace(to, &t)
+                })
+            }) {
+                Ok(kept) => {
+                    tracing::error!(path = %kept.display(), "rejected fill refresh records kept");
+                }
+                Err(e) => {
+                    // The originals must not be lost: leave the store unattached.
+                    tracing::error!(error = %e, "rejected fill refresh records could not be kept; store not attached");
+                    return;
+                }
+            }
+        }
+        self.store = Some(path);
+    }
+
+    /// The API schedules as they must be stored: the latest intent of each
+    /// (a staged replacement over the spec still running).
+    fn stored(&self) -> Vec<StoredFill> {
+        self.entries
+            .values()
+            .filter_map(|e| StoredFill::of(e.staged.as_ref().map_or(&e.spec, |(s, _)| s)))
+            .collect()
+    }
+
+    /// Write the store. `Ok(true)`: durable. `Ok(false)`: the new content is
+    /// visible (a restart will most likely apply it) but the directory sync
+    /// failed, so its durability is unconfirmed: the caller applies the change
+    /// in memory to keep both in step and reports the outcome as
+    /// indeterminate, never as saved.
+    fn persist(&mut self, fills: Vec<StoredFill>) -> ControlResult<bool> {
+        let Some(path) = &self.store else {
+            return Err(ControlError::Conflict(
+                "fill refresh schedules cannot be saved on this server (no state directory); \
+                 declare the fill in [[media_fill]] instead"
+                    .into(),
+            ));
+        };
+        let text = serde_json::to_string_pretty(&StoredFills {
+            version: STORE_VERSION,
+            fills,
+        })
+        .map_err(|e| ControlError::Repository(format!("fill refresh store: {e}")))?;
+        match (self.write)(path, &text) {
+            Ok(()) => {
+                self.durable = true;
+                Ok(true)
+            }
+            Err(crate::boot_model::AtomicWriteError::AfterRename(e)) => {
+                tracing::error!(error = %e, path = %path.display(), "fill refresh store renamed into place but the directory sync failed; applied, durability unconfirmed");
+                self.durable = false;
+                Ok(false)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, path = %path.display(), "fill refresh store write failed");
+                Err(ControlError::Repository(
+                    "fill refresh schedule could not be saved".into(),
+                ))
+            }
+        }
+    }
+
+    /// Validate an API schedule against the same rules as [`Self::upsert`]
+    /// without installing it.
+    fn check(&self, spec: &FillSpec) -> ControlResult<()> {
+        if !(1..=MAX_MINUTES).contains(&spec.minutes) {
+            return Err(ControlError::Validation(format!(
+                "refresh minutes must be 1..={MAX_MINUTES}"
+            )));
+        }
+        if spec.body.fill_id != spec.fill_id
+            || spec.body.target_player.as_deref() != Some(spec.player.as_str())
+        {
+            return Err(ControlError::Validation(
+                "capture body must name this fill and its player".into(),
+            ));
+        }
+        if !spec.body.terms.accepted || spec.body.terms.version != WINDY_TERMS_VERSION {
+            return Err(ControlError::Validation(
+                "current Windy terms acceptance required".into(),
+            ));
+        }
+        if !self.entries.contains_key(&spec.fill_id) && self.entries.len() >= MAX_FILLS {
+            return Err(ControlError::Conflict(format!(
+                "at most {MAX_FILLS} scheduled fills"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Install or replace an API schedule durably: stored first, then
+    /// installed. A failed write leaves the running schedule untouched.
+    /// # Errors
+    /// The [`Self::upsert`] validation errors, or the store write failing.
+    pub fn put_api(&mut self, spec: FillSpec, now: u64, first: FirstDue) -> ControlResult<()> {
+        self.check(&spec)?;
+        let record = StoredFill::of(&spec)
+            .ok_or_else(|| ControlError::Validation("not an API schedule".into()))?;
+        let mut fills: Vec<StoredFill> = self
+            .stored()
+            .into_iter()
+            .filter(|f| f.fill_id != spec.fill_id)
+            .collect();
+        fills.push(record);
+        // Once the store holds it (even un-synced), memory must hold it too.
+        let synced = self.persist(fills)?;
+        self.upsert(spec, now, first)?;
+        Self::acknowledge(synced)
+    }
+
+    /// `Ok` only for a confirmed-durable write. An un-synced write is applied
+    /// but answered as indeterminate (503), so no caller is told a change is
+    /// saved before it is.
+    fn acknowledge(synced: bool) -> ControlResult<()> {
+        if synced {
+            Ok(())
+        } else {
+            Err(ControlError::CommitIndeterminate(
+                "the fill refresh schedule is applied and written, but the state directory \
+                 sync failed, so it may not survive a power loss; the scheduler retries the sync"
+                    .into(),
+            ))
+        }
+    }
+
+    /// Retry the durable write after an unconfirmed sync (every scheduler
+    /// tick, on the blocking pool). A no-op while the store is durable.
+    pub fn resync(&mut self) {
+        if self.durable || self.store.is_none() {
+            return;
+        }
+        let fills = self.stored();
+        match self.persist(fills) {
+            Ok(true) => tracing::info!("fill refresh store sync confirmed"),
+            Ok(false) => {}
+            Err(e) => tracing::error!(error = %e, "fill refresh store resync failed"),
+        }
+    }
+
+    /// Remove an API schedule durably: dropped from the store first, then
+    /// from the scheduler. Returns whether it existed.
+    /// # Errors
+    /// The store write failing (the schedule then keeps running).
+    pub fn delete_api(&mut self, fill: &str) -> ControlResult<bool> {
+        if !self.entries.contains_key(fill) {
+            return Ok(false);
+        }
+        let fills = self
+            .stored()
+            .into_iter()
+            .filter(|f| f.fill_id != fill)
+            .collect();
+        let synced = self.persist(fills)?;
+        let existed = self.remove(fill);
+        Self::acknowledge(synced).map(|()| existed)
     }
 
     /// Install or replace a fill. Replacing an idle fill takes effect at once;
@@ -548,7 +854,8 @@ impl Scheduler {
                 last_error: e.last_error.clone(),
                 consecutive_failures: e.failures,
                 update_pending: e.staged.is_some(),
-                persistent: e.spec.source == FillSource::Config,
+                persistent: e.spec.source == FillSource::Config
+                    || (self.store.is_some() && self.durable),
             })
             .collect()
     }
@@ -817,6 +1124,104 @@ pub fn spec_from_config(fill: &multiview_config::MediaFill) -> Result<FillSpec, 
     })
 }
 
+/// Move `from` to `to` without ever replacing anything at `to`: fails with
+/// `AlreadyExists` if `to` exists, atomically (no gap between a check and
+/// the move). Linux/Apple use `renameat2(RENAME_NOREPLACE)`/`RENAME_EXCL`,
+/// which also moves directories; elsewhere, or where the filesystem lacks it,
+/// `link(2)` + `unlink(2)`, which fails on an existing name too (files only).
+fn rename_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            // Kernel or filesystem without it: fall back to link + unlink.
+            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    std::fs::hard_link(from, to)?;
+    std::fs::remove_file(from)
+}
+
+/// Keep evidence at `<store>.<kind>-<unix>-<suffix>/<store name>`, never
+/// replacing anything. `mkdir(2)` reserves the directory (it fails on any
+/// existing name; a taken one is retried with a new suffix), and `place`
+/// must put the evidence at the path it is given with a no-replace primitive
+/// so a file planted in the directory after it was reserved is never
+/// replaced either.
+///
+/// `Ok` only once the evidence is in place **and** synced. `Err` after a
+/// successful `place` means the evidence is in place but its durability is
+/// unconfirmed: it is never deleted, and the caller treats the store as not
+/// safely set aside.
+fn keep_evidence(
+    path: &std::path::Path,
+    kind: &str,
+    now: u64,
+    mut suffix: impl FnMut() -> String,
+    place: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<std::path::PathBuf> {
+    let (Some(parent), Some(store_name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other("store path has no parent or name"));
+    };
+    for _ in 0..8 {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{kind}-{now}-{}", suffix()));
+        let dir = std::path::PathBuf::from(name);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+        let kept = dir.join(store_name);
+        if let Err(e) = place(&kept) {
+            // Removes the directory only while it is still empty.
+            let _ = std::fs::remove_dir(&dir);
+            return Err(e);
+        }
+        crate::boot_model::sync_parent_directory(&dir)?;
+        crate::boot_model::sync_parent_directory(parent)?;
+        return Ok(kept);
+    }
+    Err(std::io::Error::other("no free evidence name"))
+}
+
+/// Write `text` to an exclusive temp file next to `to`, sync it, then publish
+/// it at `to` without replacing anything there.
+fn write_no_replace(to: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = to
+        .parent()
+        .ok_or_else(|| std::io::Error::other("evidence path has no directory"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(to).map(drop).map_err(|e| e.error)
+}
+
+fn random_suffix() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Move an unloadable store aside so no later write can destroy it. Returns
+/// whether it is durably out of the way; `false` leaves the store unattached,
+/// so API schedule changes are refused.
+fn set_aside(path: &std::path::Path, kind: &str, now: u64) -> bool {
+    match keep_evidence(path, kind, now, random_suffix, |to| {
+        rename_no_replace(path, to)
+    }) {
+        Ok(kept) => {
+            tracing::error!(from = %path.display(), to = %kept.display(), "fill refresh store moved aside");
+            true
+        }
+        Err(e) => {
+            tracing::error!(error = %e, path = %path.display(), "fill refresh store could not be durably moved aside; API schedule changes are refused");
+            false
+        }
+    }
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -830,6 +1235,8 @@ fn unix_now() -> u64 {
 pub fn spawn_scheduler(
     refresh: Arc<FillRefresh>,
     fills: &[multiview_config::MediaFill],
+    store: Option<std::path::PathBuf>,
+    restore_check: &dyn Fn(&FillSpec) -> Result<(), String>,
     backend: Arc<dyn RefreshBackend>,
     resolve: PrincipalResolver,
 ) -> tokio::task::JoinHandle<()> {
@@ -848,6 +1255,12 @@ pub fn spawn_scheduler(
                 Err(_) => {}
             }
         }
+        // After the config fills, so a config declaration wins its id.
+        if let Some(path) = store {
+            core.attach_store(path, now, restore_check);
+        } else {
+            tracing::warn!("no state directory: API fill refresh schedules are refused");
+        }
     });
     tokio::spawn(async move {
         loop {
@@ -856,6 +1269,7 @@ pub fn spawn_scheduler(
             let resolve2 = Arc::clone(&resolve);
             let busy = tokio::task::spawn_blocking(move || {
                 refresh2.with_core(|core| {
+                    core.resync();
                     core.tick(unix_now(), backend2.as_ref(), &resolve2);
                     core.in_flight() > 0
                 })
@@ -882,6 +1296,24 @@ pub fn principal_resolver(state: &crate::state::AppState) -> PrincipalResolver {
     })
 }
 
+/// The live checks a stored API schedule must pass to be restored: the full
+/// capture-body validation a run applies, and a target player that exists.
+pub fn restore_check(
+    state: &crate::state::AppState,
+) -> impl Fn(&FillSpec) -> Result<(), String> + '_ {
+    move |spec: &FillSpec| {
+        state
+            .web_capture
+            .validate_body(&spec.body)
+            .map_err(|e| format!("capture body no longer validates: {e}"))?;
+        state
+            .media_players
+            .get(&spec.player)
+            .map(drop)
+            .map_err(|_| format!("target player {} no longer exists", spec.player))
+    }
+}
+
 /// [`spawn_scheduler`] over a finished [`AppState`]'s capture and load providers.
 #[must_use = "dropping the handle does not stop the task; abort it to stop refreshing"]
 pub fn spawn_for_state(
@@ -891,6 +1323,11 @@ pub fn spawn_for_state(
     spawn_scheduler(
         Arc::clone(&state.fill_refresh),
         fills,
+        state
+            .boot_model
+            .as_ref()
+            .map(|model| model.state_dir().join(STORE_FILE)),
+        &restore_check(state),
         Arc::new(LiveBackend::new(
             state.web_capture.clone(),
             Arc::clone(&state.player_load),

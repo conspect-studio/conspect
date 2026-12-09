@@ -2800,7 +2800,7 @@ fn write_atomic_commit(path: &Path, content: &str) -> Result<(), AtomicWriteErro
     write_atomic_with_sync(path, content, sync_parent_directory)
 }
 
-fn sync_parent_directory(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_parent_directory(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir).and_then(|handle| handle.sync_all())
 }
 

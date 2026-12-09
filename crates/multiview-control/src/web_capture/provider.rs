@@ -195,6 +195,22 @@ impl Provider {
             ));
         }
         let credentials = self.capture_credentials(body.view.public)?;
+        if body.target_player.is_some() && self.output_cadence.is_none() {
+            // A player accepts only the exact canvas rate: an unconformed
+            // artifact would be admitted, captured and then refused at load.
+            return Err(ControlError::Conflict(
+                "player-targeted capture needs the canvas cadence, which this run does not know"
+                    .into(),
+            ));
+        }
+        self.build_capture(body, credentials)
+    }
+
+    fn build_capture(
+        &self,
+        body: &CaptureBody,
+        credentials: Option<WindyCredentials>,
+    ) -> ControlResult<Capture> {
         let capture = Capture {
             width: body.view.width,
             height: body.view.height,
@@ -214,18 +230,26 @@ impl Provider {
             capture: body.view.capture_options(),
             output_cadence: self.output_cadence,
         };
-        if body.target_player.is_some() && self.output_cadence.is_none() {
-            // A player accepts only the exact canvas rate: an unconformed
-            // artifact would be admitted, captured and then refused at load.
-            return Err(ControlError::Conflict(
-                "player-targeted capture needs the canvas cadence, which this run does not know"
-                    .into(),
-            ));
-        }
         capture
             .validate()
             .map_err(|_| ControlError::Validation("invalid capture view".into()))?;
         Ok(capture)
+    }
+
+    /// Validate a capture body exactly as a submit would (terms, geometry,
+    /// cadence, Windy view, step timeline), without authorization or the
+    /// runtime conditions (Premium credentials, a known canvas cadence,
+    /// admission) a submit also needs. Used to vet a schedule before it is stored or
+    /// restored, so an invalid body never reaches the scheduler.
+    /// # Errors
+    /// The same validation errors a submit returns for this body.
+    pub fn validate_body(&self, body: &CaptureBody) -> ControlResult<()> {
+        if !body.terms.accepted || body.terms.version != WINDY_TERMS_VERSION {
+            return Err(ControlError::Validation(
+                "current Windy terms acceptance required".into(),
+            ));
+        }
+        self.build_capture(body, None).map(drop)
     }
 
     fn submit_with_origin(
