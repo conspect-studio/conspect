@@ -76,6 +76,35 @@ web checks remain **UNRUN** until the captain authorizes execution. The gate doe
 not execute the full workspace test suite locally. Clippy remains required;
 a compiler/lint failure must be fixed or reported, never relabeled as a pass.
 
+## Docs/R0 variant (issue #559)
+
+The push hook accepts only a `./bin/check` stamp for the exact pushed SHA, so
+`bin/check` chooses its variant from content; no caller flag can claim it. It runs
+`DOCS_COMMANDS` (its own mechanical tests, `check-inclusive-language.sh`,
+`check-markdown-links.sh` — the same checks as CI's `inclusive-language` and `docs-sanity`
+jobs, run locally) instead of
+`COMMANDS` only when every condition holds:
+
+- `origin/main` and HEAD resolve, and the range `merge-base(origin/main, HEAD)..HEAD`
+  is non-empty, so an earlier code commit on the branch still owes the full gate;
+- every changed path is a regular file (`100644`) before and after, with no
+  symlink, submodule or executable bit;
+- every path is in the `ci.yml` `changes` prose allowlist (mirrored as `ci_prose`)
+  **and** `scripts/classify.sh`, taken from the merge base, says `R0`.
+
+Anything else, including a git or classifier error, selects the full gate. A passing
+docs run appends the pinned `base`, `merge_base`, `head`, `paths` and class to
+`target/main-draft-gate/variants.jsonl`, and each command record carries `variant`.
+A later commit is a new SHA, has no stamp, and selects again; a copied stamp does not
+match it. CI is unchanged. Its `inclusive-language` and `docs-sanity` jobs are NOT
+guaranteed for every docs-only change: `ci.yml` `on.pull_request.paths` and `on.push.paths`
+exclude `docs/**/*.md`, except `docs/api/**`, `docs/agents/**`, `docs/licensing/**`,
+`docs/standards/**` and `docs/**/AGENTS.md` / `docs/**/CLAUDE.md`, which are re-included. A
+PR or push touching only other `docs/**/*.md` files starts no CI run. A prose-only PR
+outside that exclusion (e.g. root `README.md`, or a re-included docs path) does run them. The local
+variant therefore claims local equivalence, never a CI-guaranteed signal. Changing the
+triggers is out of scope for #559 and was not authorised.
+
 ## Resource and process contract
 
 The runner reuses the resource/process machinery reviewed in `0b20f816`, not its

@@ -641,8 +641,74 @@ struct LabelledOutput {
     tracks: Vec<(String, String, Option<usize>)>,
     track_inputs: Vec<Option<String>>,
     unrequested: Option<u64>,
+    /// The router's requested-take count last seen (see `label`).
+    requested: Option<u64>,
     /// The control-plane requests this labeller already used.
     consumed: multiview_control::cast_streams::identity::Consumed,
+}
+
+/// Whether `component`'s current label on `labels` is engine-minted.
+fn minted_now(
+    labels: &multiview_control::cast_streams::identity::OutputLabels,
+    component: &multiview_control::cast_streams::identity::Component,
+) -> bool {
+    labels
+        .lists()
+        .get(component)
+        .and_then(multiview_control::cast_streams::identity::ChangeList::current)
+        .is_some_and(|id| id & multiview_control::cast_streams::identity::ENGINE_MINTED != 0)
+}
+
+impl LabelledOutput {
+    /// Label the discrete tracks whose route input moved (or, after a
+    /// requested take `op`, re-label a minted one through exactly that take's
+    /// registration). `from`: the first tick of a change.
+    fn label_tracks(
+        &mut self,
+        inputs: &Arc<Vec<String>>,
+        inputs_moved: bool,
+        retaken: bool,
+        op: &str,
+        from: u64,
+    ) {
+        use multiview_control::cast_streams::identity::{
+            engine_minted, identity, track_content, Component,
+        };
+        if self.track_inputs.len() != self.tracks.len() {
+            self.track_inputs = vec![None; self.tracks.len()];
+        }
+        let check_tracks = inputs_moved || retaken || self.track_inputs.iter().any(Option::is_none);
+        if !check_tracks {
+            return;
+        }
+        for ((name, configured, at), seen) in self.tracks.iter().zip(self.track_inputs.iter_mut()) {
+            let input = at
+                .and_then(|at| inputs.get(at))
+                .map_or(configured.as_str(), String::as_str);
+            let component = Component::Track(name.clone());
+            let relabel =
+                retaken && seen.as_deref() == Some(input) && minted_now(&self.labels, &component);
+            if seen.as_deref() != Some(input) || relabel {
+                let input = input.to_owned();
+                let first_seen = seen.is_none();
+                let id = identity(&component, &track_content(&input));
+                // A re-pointed track is a change nobody requested through
+                // the routing seam: engine range. A requested take later
+                // re-labels it, only through what the control plane
+                // registered for exactly that take.
+                let labelled = if first_seen {
+                    id
+                } else if relabel {
+                    self.labels.label_for_op(op, &component, id)
+                } else {
+                    engine_minted(id)
+                };
+                self.labels
+                    .record(&component, if first_seen { 0 } else { from }, labelled);
+                *seen = Some(input);
+            }
+        }
+    }
 }
 
 impl CastLabeller {
@@ -672,6 +738,7 @@ impl CastLabeller {
                         .collect(),
                     track_inputs: Vec::new(),
                     unrequested: None,
+                    requested: None,
                     consumed: multiview_control::cast_streams::identity::Consumed::default(),
                 })
                 .collect(),
@@ -695,9 +762,7 @@ impl CastLabeller {
         undelivered: &dyn Fn(usize) -> Option<i128>,
         inputs: &Arc<Vec<String>>,
     ) {
-        use multiview_control::cast_streams::identity::{
-            engine_minted, identity, track_content, Component,
-        };
+        use multiview_control::cast_streams::identity::{engine_minted, identity, Component};
         if self.outputs.is_empty() {
             return;
         }
@@ -720,65 +785,89 @@ impl CastLabeller {
             let unrequested = router.cast_unrequested(out.index);
             let forced = out.unrequested.is_some_and(|seen| seen != unrequested);
             let first = out.unrequested.is_none();
+            // Diagnostics: every change the router counted since the last
+            // pass, published around this pass's records with two atomics.
+            // The control plane snapshots and logs, never this thread
+            // (invariant #1).
+            let changes = unrequested.wrapping_sub(out.unrequested.unwrap_or(0));
+            let publish = router
+                .cast_unrequested_reason(out.index)
+                .filter(|_| changes != 0);
+            if publish.is_some() {
+                out.labels.begin_unrequested();
+            }
             out.unrequested = Some(unrequested);
+            // A requested take applied (a re-take of the feed on air
+            // included): every component labelled in the engine's range is
+            // offered to the control plane's requests again. `label` clears
+            // it only when an unused request names exactly what the output
+            // carries now; otherwise it stays engine-minted. An unrequested
+            // change in the same pass wins (`forced`).
+            //
+            // The counter only says WHEN to look; WHAT clears a minted label
+            // is the control plane's registration for exactly the applied
+            // take's operation id, naming this component with exactly the
+            // content carried now (`label_for_op`; cross-vendor review R1):
+            // a take it did not register (a set, the video of an audio-only
+            // take) or an identity registered for another take never clears
+            // it.
+            let (requested, op) = router.cast_requested(out.index);
+            let retaken = !forced && out.requested.is_some_and(|seen| seen != requested);
+            out.requested = Some(requested);
             let label = |labels: &multiview_control::cast_streams::identity::OutputLabels,
                          consumed: &mut multiview_control::cast_streams::identity::Consumed,
-                         id: u64| {
+                         component: &Component,
+                         id: u64,
+                         relabel: bool| {
                 if first {
                     id
                 } else if forced {
                     engine_minted(id)
+                } else if relabel {
+                    labels.label_for_op(op, component, id)
                 } else {
                     labels.label(id, consumed)
                 }
             };
             let video = router.cast_video_fingerprint(out.index);
-            if out.video != Some(video) || forced {
+            let relabel_video = retaken && minted_now(&out.labels, &Component::Video);
+            if out.video != Some(video) || forced || relabel_video {
                 out.video = Some(video);
                 if let Some(content) = router.cast_video_content(out.index) {
                     let id = identity(&Component::Video, &content);
                     out.labels.record(
                         &Component::Video,
                         if first { 0 } else { from },
-                        label(&out.labels, &mut out.consumed, id),
+                        label(
+                            &out.labels,
+                            &mut out.consumed,
+                            &Component::Video,
+                            id,
+                            relabel_video,
+                        ),
                     );
                 }
             }
             let audio = router.cast_audio_fingerprint(out.index);
-            if out.audio != Some(audio) || forced {
+            let relabel_audio = retaken && minted_now(&out.labels, &Component::Audio);
+            if out.audio != Some(audio) || forced || relabel_audio {
                 out.audio = Some(audio);
                 let id = identity(&Component::Audio, &router.cast_audio_content(out.index));
                 out.labels.record(
                     &Component::Audio,
                     if first { 0 } else { from },
-                    label(&out.labels, &mut out.consumed, id),
+                    label(
+                        &out.labels,
+                        &mut out.consumed,
+                        &Component::Audio,
+                        id,
+                        relabel_audio,
+                    ),
                 );
             }
-            if out.track_inputs.len() != out.tracks.len() {
-                out.track_inputs = vec![None; out.tracks.len()];
-            }
-            let check_tracks = inputs_moved || out.track_inputs.iter().any(Option::is_none);
-            for ((name, configured, at), seen) in out
-                .tracks
-                .iter()
-                .zip(out.track_inputs.iter_mut())
-                .filter(|_| check_tracks)
-            {
-                let input = at
-                    .and_then(|at| inputs.get(at))
-                    .map_or(configured.as_str(), String::as_str);
-                if seen.as_deref() != Some(input) {
-                    let input = input.to_owned();
-                    let first_seen = seen.is_none();
-                    let component = Component::Track(name.clone());
-                    let id = identity(&component, &track_content(&input));
-                    // A re-pointed track is a change nobody requested through
-                    // the routing seam: engine range.
-                    let labelled = if first_seen { id } else { engine_minted(id) };
-                    out.labels
-                        .record(&component, if first_seen { 0 } else { from }, labelled);
-                    *seen = Some(input);
-                }
+            out.label_tracks(inputs, inputs_moved, retaken, op, from);
+            if let Some(reason) = publish {
+                out.labels.end_unrequested(changes, reason);
             }
             out.labels.set_labelled_through(next);
         }
@@ -798,16 +887,29 @@ pub fn cast_outputs_slot() -> CastOutputsSlot {
     Arc::new(multiview_framestore::SwapCell::new(Arc::new(Vec::new())))
 }
 
+/// Where ended runs hand their outputs' labels to the control plane's cast
+/// sweep (ADR-0114 section 11): filled once per run at teardown, drained by
+/// the sweep, bounded.
+pub type CastEndedSlot = Arc<multiview_control::cast_streams::identity::EndedRuns>;
+
 /// Empties a [`CastOutputsSlot`] and ends every gate in it when the run that
 /// filled it returns (normally, with an error, or by unwinding), so the
-/// control plane never activates an output of a run that is gone.
-pub(crate) struct CastRunGuard(pub(crate) CastOutputsSlot);
+/// control plane never activates an output of a run that is gone. Before
+/// that, it hands the run's labels to [`CastEndedSlot`] (once, lock-free), so
+/// the sweep still reports what the run minted.
+pub(crate) struct CastRunGuard(pub(crate) CastOutputsSlot, pub(crate) CastEndedSlot);
 
 impl Drop for CastRunGuard {
     fn drop(&mut self) {
-        for entry in self.0.load().iter() {
+        let outputs = self.0.load();
+        for entry in outputs.iter() {
             entry.gate.end();
         }
+        let ended: Vec<_> = outputs
+            .iter()
+            .map(|entry| (entry.id.clone(), Arc::clone(&entry.labels)))
+            .collect();
+        self.1.push(&ended);
         self.0.store(Arc::new(Vec::new()));
     }
 }
@@ -815,7 +917,7 @@ impl Drop for CastRunGuard {
 /// The control plane's [`CastEngine`](multiview_control::cast_engine::CastEngine)
 /// over a run's [`CastOutputsSlot`]. Every call is one lock-free slot load
 /// plus atomics: it never waits on the engine.
-pub struct CastEngineAdapter(pub CastOutputsSlot);
+pub struct CastEngineAdapter(pub CastOutputsSlot, pub Option<CastEndedSlot>);
 
 impl CastEngineAdapter {
     fn entry(
@@ -890,6 +992,17 @@ impl multiview_control::cast_engine::CastEngine for CastEngineAdapter {
             .iter()
             .find(|entry| entry.id == id)
             .map(|entry| Arc::clone(&entry.labels))
+    }
+
+    fn take_ended(
+        &self,
+    ) -> (
+        Vec<multiview_control::cast_streams::identity::EndedOutput>,
+        u64,
+    ) {
+        self.1
+            .as_ref()
+            .map_or_else(|| (Vec::new(), 0), |ended| ended.drain())
     }
 
     fn clock(
@@ -1008,6 +1121,28 @@ pub fn install_cast_srt(rung: Option<multiview_control::cast_srt::SharedCastSrt>
 #[must_use]
 pub fn installed_cast_srt() -> Option<multiview_control::cast_srt::SharedCastSrt> {
     installed_srt_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+fn installed_ended() -> &'static Mutex<Option<CastEndedSlot>> {
+    static SLOT: std::sync::OnceLock<Mutex<Option<CastEndedSlot>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Install (or with `None` clear) the runs' ended-labels handoff for the
+/// control plane (beside [`install_cast_outputs`]).
+pub fn install_cast_ended(slot: Option<CastEndedSlot>) {
+    *installed_ended()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = slot;
+}
+
+/// The installed ended-labels handoff, if any.
+#[must_use]
+pub fn installed_cast_ended() -> Option<CastEndedSlot> {
+    installed_ended()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()

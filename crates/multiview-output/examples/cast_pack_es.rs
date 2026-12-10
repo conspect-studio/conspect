@@ -151,6 +151,7 @@ fn main() {
         window,
         target_segment_ns: 2_000_000_000,
         video: CastVideoConfig {
+            codec: multiview_output::hls::cast::CastVideoCodec::H264,
             time_base: Rational::new(fps.1, fps.0),
             width: u32::try_from(size.0).unwrap(),
             height: u32::try_from(size.1).unwrap(),

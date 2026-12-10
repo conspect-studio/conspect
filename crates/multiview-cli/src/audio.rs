@@ -2573,7 +2573,12 @@ fn follow_video_control(
     *last_gen = ctrl.generation;
     match ctrl.state {
         AudioTransport::Vamping => {
-            deck.vamp();
+            // A clip committed straight into playout starts its loop head at
+            // the video's commit tick, not at this thread's next fill.
+            match ctrl.play_anchor {
+                Some(head) => deck.vamp_from(media_time_to_audio_frame(head)),
+                None => deck.vamp(),
+            }
             if let Some(anchor) = ctrl.exit_arm_anchor {
                 // Arm at the video's anchor → the same next-vamp boundary.
                 deck.arm_exit_at(media_time_to_audio_frame(anchor));

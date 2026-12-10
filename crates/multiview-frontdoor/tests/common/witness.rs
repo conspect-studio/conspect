@@ -51,7 +51,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use multiview_compositor::blend::LinearRgba;
 use multiview_compositor::pipeline::{CanvasColor, Nv12Image};
@@ -200,6 +200,28 @@ impl Witness {
 /// `on_tick(index)` runs inside the tick's `state_of` (on the program runtime):
 /// the negative control blocks there.
 pub fn run_clock(duration: Duration, on_tick: impl FnMut(u64) + Send + 'static) -> ClockRun {
+    run_clock_with_setup_delay(duration, Duration::ZERO, on_tick)
+}
+
+/// Expected tick count of a run: whole periods from the clock's seed (tick 0's
+/// deadline) to the moment the run returned, on the clock's own time source
+/// (issue #638). Measuring from a separate wall-clock instant taken after the
+/// seed charged any setup time between the two (a test thread preempted on a
+/// loaded 2-core runner) to the clock as "extra" ticks: CI job 141398135459
+/// counted 183 ticks against 180 expected with tick 0 78.9 ms late.
+pub fn expected_ticks(seed: i64, end: i64) -> u64 {
+    ((end - seed).max(0) / PERIOD_NS) as u64
+}
+
+/// [`run_clock`] with `setup_delay` of harness time spent after the runtime
+/// is seeded and before its loop starts: the setup control in
+/// `stall_witness.rs` (issue #638) uses it to prove the expected count is
+/// anchored to the seed, not to an instant read after it.
+pub fn run_clock_with_setup_delay(
+    duration: Duration,
+    setup_delay: Duration,
+    on_tick: impl FnMut(u64) + Send + 'static,
+) -> ClockRun {
     let program_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("program")
@@ -219,10 +241,11 @@ pub fn run_clock(duration: Duration, on_tick: impl FnMut(u64) + Send + 'static) 
         let records = Arc::new(Mutex::new(Vec::<TickRecord>::with_capacity(4096)));
         let rec = Arc::clone(&records);
         let ts = Arc::clone(&time);
+        let end_time = Arc::clone(&time);
         let stop = StopSignal::new();
         let stop2 = stop.clone();
         let repeats = runtime.frames_repeated_counter();
-        let started = Instant::now();
+        std::thread::sleep(setup_delay);
         let stopper = tokio::spawn(async move {
             tokio::time::sleep(duration).await;
             stop2.stop();
@@ -250,12 +273,12 @@ pub fn run_clock(duration: Duration, on_tick: impl FnMut(u64) + Send + 'static) 
             )
             .await
             .unwrap();
-        let elapsed = started.elapsed();
+        let end = end_time.now_nanos();
         stopper.await.unwrap();
         let r = records.lock().unwrap().clone();
         (
             r,
-            (elapsed.as_nanos() as i64 / PERIOD_NS) as u64,
+            expected_ticks(seed, end),
             repeats.load(Ordering::Relaxed),
         )
     });

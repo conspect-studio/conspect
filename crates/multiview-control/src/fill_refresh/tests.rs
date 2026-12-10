@@ -684,3 +684,449 @@ fn idle_replacement_applies_immediately() {
     assert!(!s.status()[0].update_pending);
     assert_eq!(s.players("radar").unwrap(), vec!["vt-2".to_owned()]);
 }
+
+fn api_spec(fill: &str, player: &str, minutes: u32) -> FillSpec {
+    FillSpec {
+        owner: FillOwner::Key("key-ops".into()),
+        source: FillSource::Api,
+        ..spec(fill, player, minutes)
+    }
+}
+#[allow(clippy::unnecessary_wraps)]
+fn any_player(_: &FillSpec) -> Result<(), String> {
+    Ok(())
+}
+/// The one evidence file `<store>.<kind>-<now>-<random>/<store>` in `dir`.
+fn evidence(dir: &std::path::Path, kind: &str, now: u64) -> std::path::PathBuf {
+    let prefix = format!("{STORE_FILE}.{kind}-{now}-");
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.pop().unwrap().join(STORE_FILE)
+}
+fn store_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(STORE_FILE);
+    (dir, path)
+}
+
+#[test]
+fn an_api_schedule_survives_a_restart_and_is_due_at_once() {
+    let (_dir, path) = store_dir();
+    let mut before = Scheduler::default();
+    before.attach_store(path.clone(), T0, &any_player);
+    before
+        .put_api(api_spec("vt-vt-1-windy", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    assert!(before.status()[0].persistent);
+    drop(before);
+
+    // A restart much later: the schedule is back, with its owner and intent,
+    // and due in the slot containing boot so the idle player refills now.
+    let boot = T0 + 7_777;
+    let mut after = Scheduler::default();
+    after.attach_store(path, boot, &any_player);
+    let e = entry(&after, "vt-vt-1-windy");
+    assert_eq!(e.spec.player, "vt-1");
+    assert_eq!(e.spec.minutes, 5);
+    assert_eq!(e.spec.then, LoadThen::Resume);
+    assert_eq!(e.spec.source, FillSource::Api);
+    assert_eq!(e.spec.owner, FillOwner::Key("key-ops".into()));
+    assert!(e.next_due <= boot && boot < e.next_due + 300);
+    let fake = Fake::default();
+    let keys: PrincipalResolver = Arc::new(|k| {
+        (k == "key-ops").then(|| Principal {
+            key_id: k.to_owned(),
+            role: Role::Operator,
+            scoped_object_ids: None,
+            scoped_output_ids: None,
+            scoped_discovery_domains: None,
+        })
+    });
+    after.tick(boot, &fake, &keys);
+    assert_eq!(
+        fake.submits().len(),
+        1,
+        "the restored schedule runs at boot"
+    );
+    assert_eq!(fake.submits()[0].0, "key-ops", "as its registering key");
+}
+
+#[test]
+fn a_deleted_api_schedule_stays_deleted_after_a_restart() {
+    let (_dir, path) = store_dir();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    s.put_api(api_spec("a", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    s.put_api(api_spec("b", "vt-2", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    assert!(s.delete_api("a").unwrap());
+    assert!(!s.delete_api("a").unwrap());
+    let mut after = Scheduler::default();
+    after.attach_store(path, T0 + 60, &any_player);
+    let ids: Vec<_> = after.status().into_iter().map(|st| st.fill_id).collect();
+    assert_eq!(ids, ["b"]);
+}
+
+#[test]
+fn a_replacement_staged_behind_a_running_capture_is_what_gets_stored() {
+    let (_dir, path) = store_dir();
+    let fake = Fake::default();
+    let keys: PrincipalResolver = Arc::new(|k| {
+        Some(Principal {
+            key_id: k.to_owned(),
+            role: Role::Operator,
+            scoped_object_ids: None,
+            scoped_output_ids: None,
+            scoped_discovery_domains: None,
+        })
+    });
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::CurrentSlot)
+        .unwrap();
+    s.tick(T0, &fake, &keys);
+    assert!(s.in_flight() > 0);
+    s.put_api(api_spec("radar", "vt-1", 15), T0 + 1, FirstDue::NextSlot)
+        .unwrap();
+    let mut after = Scheduler::default();
+    after.attach_store(path, T0 + 2, &any_player);
+    assert_eq!(entry(&after, "radar").spec.minutes, 15);
+}
+
+#[test]
+fn a_failed_store_write_rejects_the_change_and_keeps_the_running_schedule() {
+    let (dir, path) = store_dir();
+    let mut s = Scheduler::default();
+    s.attach_store(path, T0, &any_player);
+    s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    // The state directory disappears: nothing can be stored any more.
+    std::fs::remove_dir_all(dir.path()).unwrap();
+    let err = s
+        .put_api(api_spec("radar", "vt-1", 30), T0, FirstDue::NextSlot)
+        .unwrap_err();
+    assert!(matches!(err, ControlError::Repository(_)));
+    assert_eq!(entry(&s, "radar").spec.minutes, 5, "not applied unsaved");
+    assert!(s.delete_api("radar").is_err());
+    assert!(s.entries.contains_key("radar"), "not removed unsaved");
+}
+
+#[test]
+fn a_corrupt_store_is_set_aside_not_overwritten() {
+    let (dir, path) = store_dir();
+    std::fs::write(&path, b"{not json").unwrap();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    assert!(s.status().is_empty());
+    let kept = evidence(dir.path(), "corrupt", T0);
+    assert_eq!(std::fs::read(&kept).unwrap(), b"{not json");
+    s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    assert!(path.exists());
+}
+
+#[test]
+fn a_config_fill_wins_over_a_stored_api_schedule_of_the_same_id() {
+    let (_dir, path) = store_dir();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    s.put_api(api_spec("radar", "vt-9", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    let mut after = Scheduler::default();
+    after
+        .upsert(spec("radar", "vt-1", 10), T0, FirstDue::CurrentSlot)
+        .unwrap();
+    after.attach_store(path, T0, &any_player);
+    let e = entry(&after, "radar");
+    assert_eq!(e.spec.source, FillSource::Config);
+    assert_eq!(e.spec.player, "vt-1");
+}
+
+#[test]
+fn without_a_store_api_schedules_are_refused_not_kept_in_memory() {
+    let mut s = Scheduler::default();
+    let err = s
+        .put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap_err();
+    assert!(matches!(err, ControlError::Conflict(_)));
+    assert!(s.status().is_empty());
+}
+
+#[test]
+fn an_unreadable_store_is_set_aside_before_any_write() {
+    let (dir, path) = store_dir();
+    // A directory where the file belongs: reading it fails (EISDIR).
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("evidence"), b"keep").unwrap();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    let kept = evidence(dir.path(), "corrupt", T0);
+    assert_eq!(std::fs::read(kept.join("evidence")).unwrap(), b"keep");
+    s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    assert!(path.is_file());
+}
+
+// Blocks the rename with directory permissions, which only unix enforces so.
+#[cfg(unix)]
+#[test]
+fn a_store_that_cannot_be_set_aside_is_not_attached_and_not_overwritten() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (dir, path) = store_dir();
+    std::fs::write(&path, b"{not json").unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root ignores directory permissions; the rename would then succeed.
+    let rename_blocked = std::fs::File::create(dir.path().join("probe")).is_err();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    let refused = s.put_api(api_spec("radar", "vt-1", 5), T0, FirstDue::NextSlot);
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    if rename_blocked {
+        assert!(matches!(refused, Err(ControlError::Conflict(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+    }
+}
+
+#[test]
+fn stored_records_that_no_longer_validate_are_kept_aside_not_restored() {
+    let (dir, path) = store_dir();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    for (fill, player) in [("good", "vt-1"), ("gone", "vt-gone"), ("stale", "vt-1")] {
+        s.put_api(api_spec(fill, player, 5), T0, FirstDue::NextSlot)
+            .unwrap();
+    }
+    // Tamper "stale" into an old-terms record that still deserializes.
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for f in doc["fills"].as_array_mut().unwrap() {
+        if f["fill_id"] == "stale" {
+            f["capture"]["terms"]["version"] = "windy-1999-01-01".into();
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let mut after = Scheduler::default();
+    let live = |spec: &FillSpec| {
+        if spec.player == "vt-gone" {
+            Err("target player vt-gone no longer exists".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    after.attach_store(path, T0 + 60, &live);
+    let ids: Vec<_> = after.status().into_iter().map(|st| st.fill_id).collect();
+    assert_eq!(ids, ["good"]);
+    let rejected: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(evidence(dir.path(), "rejected", T0 + 60)).unwrap())
+            .unwrap();
+    let mut kept: Vec<_> = rejected["fills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["fill_id"].as_str().unwrap().to_owned())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, ["gone", "stale"]);
+}
+
+#[test]
+fn a_write_visible_but_not_synced_is_applied_but_never_acknowledged_as_saved() {
+    fn renamed_then_sync_failed(
+        path: &std::path::Path,
+        text: &str,
+    ) -> Result<(), crate::boot_model::AtomicWriteError> {
+        std::fs::write(path, text).unwrap();
+        Err(crate::boot_model::AtomicWriteError::AfterRename(
+            std::io::Error::other("fsync"),
+        ))
+    }
+    let (_dir, path) = store_dir();
+    let mut s = Scheduler::default();
+    s.attach_store(path.clone(), T0, &any_player);
+    s.put_api(api_spec("a", "vt-1", 5), T0, FirstDue::NextSlot)
+        .unwrap();
+    s.write = renamed_then_sync_failed;
+    let put = s.put_api(api_spec("b", "vt-1", 5), T0, FirstDue::NextSlot);
+    assert!(
+        matches!(put, Err(ControlError::CommitIndeterminate(_))),
+        "an un-synced write is never answered as saved"
+    );
+    let del = s.delete_api("a");
+    assert!(matches!(del, Err(ControlError::CommitIndeterminate(_))));
+    // Applied in memory, so memory matches what a restart would load...
+    let live: Vec<_> = s.status().into_iter().map(|st| st.fill_id).collect();
+    assert_eq!(live, ["b"]);
+    // ...but not reported durable while the sync is unconfirmed.
+    assert!(s.status().iter().all(|st| !st.persistent));
+    s.resync();
+    assert!(s.status().iter().all(|st| !st.persistent), "still failing");
+    let mut after = Scheduler::default();
+    after.attach_store(path, T0 + 60, &any_player);
+    let restored: Vec<_> = after.status().into_iter().map(|st| st.fill_id).collect();
+    assert_eq!(restored, live, "a restart applies exactly what was running");
+
+    // Once a sync succeeds (the scheduler retries every tick), it is durable.
+    s.write = crate::boot_model::write_atomic_checked;
+    s.resync();
+    assert!(s.status().iter().all(|st| st.persistent));
+}
+
+#[test]
+fn quarantine_never_overwrites_earlier_evidence() {
+    let (dir, path) = store_dir();
+    // Two corrupt stores found in the same boot second (or after a clock
+    // step back) must both be kept.
+    for body in [&b"{first"[..], &b"{second"[..]] {
+        std::fs::write(&path, body).unwrap();
+        let mut s = Scheduler::default();
+        s.attach_store(path.clone(), T0, &any_player);
+    }
+    let prefix = format!("{STORE_FILE}.corrupt-{T0}-");
+    let mut kept: Vec<Vec<u8>> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        })
+        .map(|p| std::fs::read(p.join(STORE_FILE)).unwrap())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, [b"{first".to_vec(), b"{second".to_vec()]);
+}
+
+/// Every racer asks for the same evidence names in the same order, so they
+/// collide on purpose.
+fn colliding_names() -> impl FnMut() -> String {
+    let mut next = 0;
+    move || {
+        next += 1;
+        next.to_string()
+    }
+}
+
+/// Eight threads keep evidence at once with colliding names, each placing its
+/// own content with `place(id, to)`. Every racer must keep its own.
+fn race_keep_evidence(
+    kind: &str,
+    place: impl Fn(usize, &std::path::Path) -> std::io::Result<()> + Sync,
+) {
+    const RACERS: usize = 8;
+    for _ in 0..50 {
+        let (_dir, path) = store_dir();
+        let start = std::sync::Barrier::new(RACERS);
+        let kept: Vec<_> = std::thread::scope(|scope| {
+            let racers: Vec<_> = (0..RACERS)
+                .map(|id| {
+                    let (start, path, place) = (&start, &path, &place);
+                    scope.spawn(move || {
+                        start.wait();
+                        let kept =
+                            keep_evidence(path, kind, T0, colliding_names(), |to| place(id, to));
+                        (id, kept.unwrap())
+                    })
+                })
+                .collect();
+            racers.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        for (id, path) in kept {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), id.to_string());
+        }
+    }
+}
+
+#[test]
+fn concurrent_corrupt_quarantines_all_keep_their_evidence() {
+    let sources = tempfile::tempdir().unwrap();
+    race_keep_evidence("corrupt", |id, to| {
+        let from = sources.path().join(format!("source-{id}"));
+        std::fs::write(&from, id.to_string())?;
+        rename_no_replace(&from, to)
+    });
+}
+
+#[test]
+fn concurrent_rejected_records_all_keep_their_evidence() {
+    race_keep_evidence("rejected", |id, to| write_no_replace(to, &id.to_string()));
+}
+
+/// A file planted at the final evidence path after the directory is reserved
+/// (the window between `mkdir` and placement) is never replaced: placement
+/// fails, and the planted file and the source are both intact.
+#[test]
+fn a_file_planted_after_the_reservation_is_never_replaced() {
+    for kind in ["corrupt", "rejected"] {
+        let (_dir, path) = store_dir();
+        std::fs::write(&path, b"store").unwrap();
+        let kept = keep_evidence(&path, kind, T0, colliding_names(), |to| {
+            std::fs::write(to, b"planted").unwrap();
+            if kind == "corrupt" {
+                rename_no_replace(&path, to)
+            } else {
+                write_no_replace(to, "rejected records")
+            }
+        });
+        let err = kept.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "{kind}: {err}"
+        );
+        let planted = path
+            .with_file_name(format!("{STORE_FILE}.{kind}-{T0}-1"))
+            .join(STORE_FILE);
+        assert_eq!(std::fs::read(planted).unwrap(), b"planted", "{kind}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"store", "{kind}");
+    }
+}
+
+/// A store that is a directory (unreadable as a file) is moved aside whole,
+/// and an existing target is refused.
+#[test]
+fn rename_no_replace_moves_a_directory_and_refuses_an_existing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to, taken) = (
+        dir.path().join("a"),
+        dir.path().join("b"),
+        dir.path().join("c"),
+    );
+    std::fs::create_dir(&from).unwrap();
+    std::fs::write(from.join("x"), b"keep").unwrap();
+    std::fs::write(&taken, b"earlier").unwrap();
+    let err = rename_no_replace(&from, &taken).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&taken).unwrap(), b"earlier");
+    rename_no_replace(&from, &to).unwrap();
+    assert_eq!(std::fs::read(to.join("x")).unwrap(), b"keep");
+}
+
+#[test]
+fn quarantine_refuses_rather_than_replacing_a_taken_name() {
+    let (dir, path) = store_dir();
+    std::fs::write(&path, b"new").unwrap();
+    let taken = dir.path().join(format!("{STORE_FILE}.corrupt-{T0}-x"));
+    std::fs::write(&taken, b"earlier").unwrap();
+    let kept = keep_evidence(
+        &path,
+        "corrupt",
+        T0,
+        || "x".into(),
+        |to| rename_no_replace(&path, to),
+    );
+    assert!(kept.is_err());
+    assert_eq!(std::fs::read(&taken).unwrap(), b"earlier");
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+}

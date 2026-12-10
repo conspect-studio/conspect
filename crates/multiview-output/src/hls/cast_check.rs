@@ -12,6 +12,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use multiview_ffmpeg::codec_metadata::HevcDecoderConfig;
+
 use super::cmaf::{self, BoxRef};
 
 /// Limits of [`check_cast_dir_with`].
@@ -267,7 +269,7 @@ fn report<T>(errors: &mut Vec<String>, name: &str, what: &str) -> Option<T> {
 #[derive(Debug, Clone, Default)]
 struct InitInfo {
     timescale: u32,
-    /// `avc1.PPCCLL` or `mp4a.40.N`.
+    /// `avc1.PPCCLL`, `hvc1.*` or `mp4a.40.N`.
     codec: String,
     video: bool,
 }
@@ -371,6 +373,23 @@ fn parse_init(name: &str, bytes: &[u8], errors: &mut Vec<String>) -> Option<Init
                 video: true,
             })
         }
+        b"hvc1" => {
+            let inner = entry
+                .payload
+                .get(78..)
+                .and_then(|b| cmaf::read_boxes(b).ok());
+            let Some(hvcc) = inner.as_ref().and_then(|boxes| find(boxes, *b"hvcC")) else {
+                return fail("hvc1 sample entry without hvcC");
+            };
+            let Some(config) = HevcDecoderConfig::from_extradata(hvcc) else {
+                return fail("hvcC does not match its VPS, SPS and PPS");
+            };
+            Some(InitInfo {
+                timescale,
+                codec: config.codec,
+                video: true,
+            })
+        }
         b"mp4a" => {
             let inner = entry
                 .payload
@@ -413,9 +432,9 @@ struct SegmentInfo {
     first_offset: i64,
 }
 
-/// Check that an AVCC sample's NAL lengths walk exactly to its end; returns
-/// the type of its first VCL NAL (1..=5), if any.
-fn walk_avcc_sample(sample: &[u8]) -> Result<Option<u8>, String> {
+/// Check that a sample's four-byte NAL lengths walk exactly to its end;
+/// returns the type of its first VCL NAL (H.264 1..=5, HEVC 0..=31), if any.
+fn walk_avcc_sample(sample: &[u8], hevc: bool) -> Result<Option<u8>, String> {
     let mut rest = sample;
     let mut first_vcl = None;
     while !rest.is_empty() {
@@ -429,8 +448,19 @@ fn walk_avcc_sample(sample: &[u8]) -> Result<Option<u8>, String> {
                 tail.len()
             ));
         };
-        let kind = cmaf::nal_unit_type(nal);
-        if first_vcl.is_none() && (1..=5).contains(&kind) {
+        let (kind, vcl) = if hevc {
+            let Some(kind) = cmaf::hevc_nal_unit_type(nal) else {
+                return Err(format!(
+                    "an HEVC NAL unit of {} byte(s) has no valid two-byte header",
+                    nal.len()
+                ));
+            };
+            (kind, kind < 32)
+        } else {
+            let kind = cmaf::nal_unit_type(nal);
+            (kind, (1..=5).contains(&kind))
+        };
+        if first_vcl.is_none() && vcl {
             first_vcl = Some(kind);
         }
         rest = tail.get(len..).unwrap_or_default();
@@ -547,11 +577,36 @@ fn locate_fragment<'a>(
     })
 }
 
+/// A video segment must open on a sync sample holding an IDR slice.
+fn check_first_sample(
+    name: &str,
+    sample_flags: Option<u32>,
+    first_vcl: Option<u8>,
+    hevc: bool,
+    errors: &mut Vec<String>,
+) {
+    if sample_flags.is_none_or(|f| f & 0x0001_0000 != 0) {
+        errors.push(format!("{name}: the first sample is not a sync sample"));
+    }
+    let idr = if hevc {
+        matches!(first_vcl, Some(19 | 20))
+    } else {
+        first_vcl == Some(5)
+    };
+    if !idr {
+        errors.push(format!(
+            "{name}: the first sample does not start with an IDR slice (first VCL NAL type {})",
+            first_vcl.map_or_else(|| "none".to_owned(), |k| k.to_string())
+        ));
+    }
+}
+
 /// Parse and check one media segment (`styp` + `moof` + `mdat`).
 fn parse_segment(
     name: &str,
     bytes: &[u8],
     video: bool,
+    hevc: bool,
     errors: &mut Vec<String>,
 ) -> Option<SegmentInfo> {
     let Fragment {
@@ -615,19 +670,12 @@ fn parse_segment(
         let size = usize::try_from(size).unwrap_or(usize::MAX);
         let end = cursor.saturating_add(size);
         if video {
-            match bytes.get(cursor..end).map(walk_avcc_sample) {
+            match bytes
+                .get(cursor..end)
+                .map(|sample| walk_avcc_sample(sample, hevc))
+            {
                 Some(Ok(first_vcl)) if index == 0 => {
-                    let sync = sample_flags.is_some_and(|f| f & 0x0001_0000 == 0);
-                    if !sync {
-                        errors.push(format!("{name}: the first sample is not a sync sample"));
-                    }
-                    if first_vcl != Some(5) {
-                        errors.push(format!(
-                            "{name}: the first sample does not start with an IDR slice (first \
-                             VCL NAL type {})",
-                            first_vcl.map_or_else(|| "none".to_owned(), |k| k.to_string())
-                        ));
-                    }
+                    check_first_sample(name, sample_flags, first_vcl, hevc, errors);
                 }
                 Some(Err(what)) => errors.push(format!("{name}: sample {index}: {what}")),
                 Some(Ok(_)) | None => {}
@@ -769,6 +817,7 @@ fn load_segment(
     name: &str,
     uri: &str,
     video: bool,
+    hevc: bool,
     errors: &mut Vec<String>,
 ) -> Option<SegmentInfo> {
     if !plain_file_name(uri) {
@@ -776,7 +825,7 @@ fn load_segment(
         return None;
     }
     match std::fs::read(dir.join(uri)) {
-        Ok(bytes) => parse_segment(uri, &bytes, video, errors),
+        Ok(bytes) => parse_segment(uri, &bytes, video, hevc, errors),
         Err(e) => {
             errors.push(format!("{name}: segment {uri} cannot be read: {e}"));
             None
@@ -853,7 +902,8 @@ fn check_rendition(
             }
             rendition.codec = Some(init.codec.clone());
         }
-        let info = load_segment(dir, name, uri, video, errors);
+        let hevc = init.as_ref().is_some_and(|i| i.codec.starts_with("hvc1."));
+        let info = load_segment(dir, name, uri, video, hevc, errors);
         let mut start = None;
         let mut start_ticks = None;
         if let (Some(info), Some(init)) = (&info, &init) {
@@ -1554,6 +1604,34 @@ fn media_90k(ticks: u64, timescale: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hevc_samples_need_a_two_byte_nal_header() {
+        // One-byte NAL 0x26 would read as type 19 (IDR_W_RADL) from its first byte.
+        let one_byte = [0, 0, 0, 1, 0x26];
+        assert!(walk_avcc_sample(&one_byte, true).is_err());
+        // A real two-byte IDR header is accepted.
+        let idr = [0, 0, 0, 3, 0x26, 0x01, 0xaf];
+        assert_eq!(walk_avcc_sample(&idr, true), Ok(Some(19)));
+        // A short NAL after a valid one is refused too.
+        let tail = [0, 0, 0, 3, 0x26, 0x01, 0xaf, 0, 0, 0, 1, 0x02];
+        assert!(walk_avcc_sample(&tail, true).is_err());
+        // H.264 keeps its one-byte header.
+        assert_eq!(walk_avcc_sample(&[0, 0, 0, 1, 0x65], false), Ok(Some(5)));
+    }
+
+    #[test]
+    fn hevc_samples_reject_malformed_two_byte_headers() {
+        // forbidden_zero_bit set, nonzero layer_id, and temporal_id_plus1 zero.
+        for bad in [[0xa6, 0x01, 0xaf], [0x27, 0x01, 0xaf], [0x26, 0x00, 0xaf]] {
+            let mut sample = vec![0, 0, 0, 3];
+            sample.extend_from_slice(&bad);
+            assert!(walk_avcc_sample(&sample, true).is_err(), "{bad:02x?}");
+        }
+        // The valid IDR header is still accepted as type 19.
+        let idr = [0, 0, 0, 3, 0x26, 0x01, 0xaf];
+        assert_eq!(walk_avcc_sample(&idr, true), Ok(Some(19)));
+    }
 
     #[test]
     fn attribute_lists_keep_commas_inside_quotes() {

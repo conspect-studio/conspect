@@ -151,8 +151,10 @@ pub(crate) async fn get(
             (status = 200, description = "Schedule installed; runs as the calling key.", body = crate::fill_refresh::FillRefreshStatus),
             (status = 403, description = "Not authorized for this fill or player.", body = crate::problem::Problem),
             (status = 404, description = "Unknown target player.", body = crate::problem::Problem),
-            (status = 409, description = "Config-declared fill or schedule capacity reached.", body = crate::problem::Problem),
+            (status = 409, description = "Config-declared fill, schedule capacity reached, or no state directory to persist the schedule in.", body = crate::problem::Problem),
             (status = 422, description = "Invalid interval, body identity or terms.", body = crate::problem::Problem),
+            (status = 500, description = "The schedule could not be saved; nothing changed.", body = crate::problem::Problem),
+            (status = 503, description = "Applied and written, but the directory sync failed: durability is unconfirmed (`commit-indeterminate`). Read the schedule before retrying.", body = crate::problem::Problem),
         ),
     )
 )]
@@ -181,6 +183,9 @@ pub(crate) async fn put(
             "current Windy terms acceptance required".into(),
         ));
     }
+    // The full capture validation a run would apply: an invalid body is
+    // refused now, never stored and replayed every interval.
+    state.web_capture.validate_body(&body.capture)?;
     let spec = FillSpec {
         fill_id: id.clone(),
         player,
@@ -198,25 +203,30 @@ pub(crate) async fn put(
     let refresh = state.fill_refresh.clone();
     let fill = id.clone();
     let actor = principal.clone();
-    tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         refresh.with_core(|core| {
             if existing_visible(core, &actor, &fill)? == Some(FillSource::Config) {
                 return Err(ControlError::Conflict(
                     "fill is declared in config; edit [[media_fill]] instead".into(),
                 ));
             }
-            core.upsert(spec, epoch_now(), first)
+            core.put_api(spec, epoch_now(), first)
         })
     })
     .await
-    .map_err(|_| ControlError::Repository("fill refresh worker failed".into()))??;
-    state.audit(
-        &principal.key_id,
-        crate::audit::AuditAction::Update,
-        "fill-refresh",
-        &id,
-        Some(serde_json::json!({"minutes": body.minutes})),
-    );
+    .map_err(|_| ControlError::Repository("fill refresh worker failed".into()))?;
+    // An indeterminate commit is applied: audit it like a saved one, then
+    // report it as indeterminate.
+    if matches!(&outcome, Ok(()) | Err(ControlError::CommitIndeterminate(_))) {
+        state.audit(
+            &principal.key_id,
+            crate::audit::AuditAction::Update,
+            "fill-refresh",
+            &id,
+            Some(serde_json::json!({"minutes": body.minutes})),
+        );
+    }
+    outcome?;
     state
         .fill_refresh
         .status()
@@ -239,7 +249,9 @@ pub(crate) async fn put(
             (status = 204, description = "Schedule removed; the current clip keeps playing."),
             (status = 403, description = "Not authorized for this fill.", body = crate::problem::Problem),
             (status = 404, description = "No schedule for this fill.", body = crate::problem::Problem),
-            (status = 409, description = "Config-declared fill.", body = crate::problem::Problem),
+            (status = 409, description = "Config-declared fill, or no state directory to persist the removal in.", body = crate::problem::Problem),
+            (status = 500, description = "The removal could not be saved; the schedule keeps running.", body = crate::problem::Problem),
+            (status = 503, description = "Removed and written, but the directory sync failed: durability is unconfirmed (`commit-indeterminate`).", body = crate::problem::Problem),
         ),
     )
 )]
@@ -253,26 +265,26 @@ pub(crate) async fn delete(
     let refresh = state.fill_refresh.clone();
     let fill = id.clone();
     let actor = principal.clone();
-    tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         refresh.with_core(|core| match existing_visible(core, &actor, &fill)? {
             None => Err(missing(&fill)),
             Some(FillSource::Config) => Err(ControlError::Conflict(
                 "fill is declared in config; edit [[media_fill]] instead".into(),
             )),
-            Some(FillSource::Api) => {
-                core.remove(&fill);
-                Ok(())
-            }
+            Some(FillSource::Api) => core.delete_api(&fill).map(drop),
         })
     })
     .await
-    .map_err(|_| ControlError::Repository("fill refresh worker failed".into()))??;
-    state.audit(
-        &principal.key_id,
-        crate::audit::AuditAction::Delete,
-        "fill-refresh",
-        &id,
-        None,
-    );
+    .map_err(|_| ControlError::Repository("fill refresh worker failed".into()))?;
+    if matches!(&outcome, Ok(()) | Err(ControlError::CommitIndeterminate(_))) {
+        state.audit(
+            &principal.key_id,
+            crate::audit::AuditAction::Delete,
+            "fill-refresh",
+            &id,
+            None,
+        );
+    }
+    outcome?;
     Ok(StatusCode::NO_CONTENT)
 }

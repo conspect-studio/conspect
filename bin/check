@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -64,6 +65,48 @@ COMMANDS = [
     ('probe-syntax', ['node', '--check', 'web/scripts/moq-cloudflare-probe.mjs']),
 ]
 
+# Issue #559: the proportional docs/R0 variant. The pre-push hook accepts only a
+# `./bin/check` stamp for the exact pushed SHA, so this script itself selects the
+# variant from content; there is no flag a caller can pass to claim it. It runs the
+# the same prose checks CI's inclusive-language and docs-sanity jobs run, plus this runner's
+# own tests. CI does NOT run them for every docs-only change: ci.yml excludes docs/**/*.md
+# from its pull_request/push paths, except docs/api/**, docs/agents/**, docs/licensing/**,
+# docs/standards/** and docs/**/AGENTS.md / CLAUDE.md, which re-enter the triggers. A PR
+# touching only other docs Markdown starts no CI run.
+# The variant therefore claims only local equivalence, never a CI guarantee.
+DOCS_BASE_REF = 'origin/main'
+DOCS_COMMANDS = [
+    ('gate-tests', ['python3', '-B', 'scripts/test_final_head_gate.py']),
+    ('inclusive-language', ['./scripts/check-inclusive-language.sh']),
+    ('markdown-links', ['./scripts/check-markdown-links.sh']),
+]
+# Mirror of the prose negations in .github/workflows/ci.yml `changes` (ADR-0046).
+# A path must be prose under BOTH this and scripts/classify.sh; the two lists differ
+# (classify.sh also treats crates/**/*.txt and web/ images as prose, CI does not), and
+# any disagreement fails upward to the full gate.
+PROSE_EXTENSIONS = {
+    'md': ('docs', 'root', 'crates', 'web', 'examples', '.github'),
+    'txt': ('docs', 'root'),
+    'png': ('docs', 'root'), 'jpg': ('docs', 'root'), 'jpeg': ('docs', 'root'),
+    'gif': ('docs', 'root'), 'svg': ('docs', 'root'), 'webp': ('docs', 'root'),
+}
+
+
+def ci_prose(path):
+    parts = path.split('/')
+    extension = parts[-1].rsplit('.', 1)[-1] if '.' in parts[-1] else ''
+    if extension not in PROSE_EXTENSIONS or '' in parts or parts[-1].startswith('.'):
+        return False
+    if len(parts) == 1:
+        return 'root' in PROSE_EXTENSIONS[extension]
+    if parts[0] == 'docs':
+        return parts[1] != 'api' and 'docs' in PROSE_EXTENSIONS[extension]
+    return parts[0] in PROSE_EXTENSIONS[extension]
+
+
+# Only ordinary files may be prose. A symlink, submodule or executable fails upward.
+PROSE_MODES = {'100644', '000000'}
+
 
 def require(condition, message):
     if not condition:
@@ -72,6 +115,81 @@ def require(condition, message):
 
 def git(*args):
     return subprocess.check_output(['git', *args], cwd=ROOT, text=True).strip()
+
+
+def changed_entries(root, merge_base, head):
+    """(old mode, new mode, path) for every path in merge_base..head; renames are delete+add."""
+    # --ignore-submodules=none overrides diff.ignoreSubmodules=all and .gitmodules ignore=all,
+    # so a changed gitlink is always listed (mode 160000 fails the prose check upward).
+    raw = subprocess.check_output(['git', 'diff', '--raw', '-z', '--no-renames', '--no-ext-diff',
+                                   '--ignore-submodules=none', merge_base, head], cwd=root)
+    fields = raw.decode('utf-8', 'surrogateescape').split('\0')
+    entries = []
+    index = 0
+    while index < len(fields) and fields[index]:
+        meta = fields[index].split()
+        require(len(meta) == 5 and meta[0].startswith(':') and index + 1 < len(fields),
+                'unparseable git diff --raw output')
+        entries.append((meta[0][1:], meta[1], fields[index + 1]))
+        index += 2
+    return entries
+
+
+def select_variant(root=ROOT, base_ref=DOCS_BASE_REF):
+    """Pick 'docs' only for a provably prose-only range; anything uncertain is 'full'.
+
+    Eligibility reuses scripts/classify.sh (the same allowlist as CI's `changes` job,
+    ADR-0046) over the pinned merge-base..HEAD range, so a docs-only HEAD on top of an
+    earlier code commit in the same branch still owes the full gate.
+    """
+    def full(reason, **extra):
+        return {'variant': 'full', 'reason': reason, **extra}
+
+    def run(*args, **kwargs):
+        return subprocess.run(args, cwd=root, capture_output=True, text=True, **kwargs)
+
+    head = run('git', 'rev-parse', '--verify', 'HEAD^{commit}')
+    base = run('git', 'rev-parse', '--verify', '--quiet', f'{base_ref}^{{commit}}')
+    if head.returncode or base.returncode:
+        return full(f'base {base_ref} or HEAD unresolved')
+    head, base = head.stdout.strip(), base.stdout.strip()
+    merge_base = run('git', 'merge-base', base, head)
+    if merge_base.returncode:
+        return full(f'no merge base with {base_ref}', base=base)
+    merge_base = merge_base.stdout.strip()
+    pinned = {'base_ref': base_ref, 'base': base, 'merge_base': merge_base, 'head': head}
+    try:
+        entries = changed_entries(root, merge_base, head)
+    except (RuntimeError, subprocess.CalledProcessError) as error:
+        return full(f'diff unreadable: {error}', **pinned)
+    paths = sorted({path for _, _, path in entries})
+    pinned['paths'] = paths
+    if not paths:
+        return full('empty range: nothing proves prose-only', **pinned)
+    odd = sorted({path for old, new, path in entries if {old, new} - PROSE_MODES})
+    if odd:
+        return full(f'non-regular file mode: {", ".join(odd)}', **pinned)
+    outside = [path for path in paths if not ci_prose(path)]
+    if outside:
+        return full(f'outside CI prose allowlist: {", ".join(outside)}', **pinned)
+    if any('\n' in path or '\r' in path for path in paths):
+        return full('path contains a line break', **pinned)
+    # The classifier comes from the merge base, never from the range under test: a branch
+    # cannot loosen the allowlist that admits it (an edit to it is R2 anyway).
+    classifier = run('git', 'show', f'{merge_base}:scripts/classify.sh')
+    if classifier.returncode:
+        return full('classifier missing at merge base', **pinned)
+    with tempfile.NamedTemporaryFile('w', suffix='.sh') as script:
+        script.write(classifier.stdout)
+        script.flush()
+        classified = run('bash', script.name, '--files', '--quiet', input='\n'.join(paths) + '\n')
+    change_class = classified.stdout.strip()
+    if classified.returncode or change_class not in ('R0', 'R1', 'R2', 'R3'):
+        return full('classifier failed', **pinned)
+    pinned['class'] = change_class
+    if change_class != 'R0':
+        return full(f'class {change_class} owes the full gate', **pinned)
+    return {'variant': 'docs', 'reason': 'R0 prose-only range', **pinned}
 
 
 def validate(expected_head=None):
@@ -188,8 +306,10 @@ def stop_process_group(process):
     process.wait()
 
 
-def run_command(command, log, env, timeout_seconds=600):
-    before = resources()
+def run_command(command, log, env, timeout_seconds=600, sample=None):
+    # The docs variant builds nothing, so it samples targets without the disk floor.
+    resources_sample = sample or resources
+    before = resources_sample()
     peak = before
     print('+', shlex.join(command), 'log:', log.relative_to(ROOT), flush=True)
     started = time.monotonic()
@@ -206,9 +326,9 @@ def run_command(command, log, env, timeout_seconds=600):
                     result = process.wait(timeout=min(5, remaining))
                     break
                 except subprocess.TimeoutExpired:
-                    peak = max(peak, resources())
+                    peak = max(peak, resources_sample())
             require(result == 0, f'{shlex.join(command)} exited {result}; see {log}')
-            peak = max(peak, resources())
+            peak = max(peak, resources_sample())
         finally:
             stop_process_group(process)
             after = target_bytes()
@@ -233,16 +353,19 @@ def verify_test_execution(command, log):
                 f'no passing browser tests reported; see {log}')
 
 
-def execute(directory, head, env):
-    for label, command in COMMANDS:
+def execute(directory, head, env, selection=None):
+    selection = selection or {'variant': 'full'}
+    docs = selection['variant'] == 'docs'
+    commands = DOCS_COMMANDS if docs else COMMANDS
+    for label, command in commands:
         validate(head)
         started = time.time()
         log = directory / f'{head}-{label}-{time.time_ns()}.log'
-        record = {'head': head, 'label': label, 'command': command,
+        record = {'head': head, 'variant': selection['variant'], 'label': label, 'command': command,
                   'started_unix': started, 'timeout_seconds': command_timeout(label),
                   'log': str(log.relative_to(ROOT))}
         try:
-            run_command(command, log, env, command_timeout(label))
+            run_command(command, log, env, command_timeout(label), target_bytes if docs else None)
             verify_test_execution(command, log)
             validate(head)
         except BaseException as error:
@@ -254,6 +377,19 @@ def execute(directory, head, env):
         with (directory / 'commands.jsonl').open('a') as output:
             output.write(json.dumps(record) + '\n')
     validate(head)
+    if docs:
+        # Auditable receipt: the stamp's './bin/check' for this SHA meant the docs variant
+        # over exactly this pinned range. A later commit is a new SHA and re-selects.
+        with (directory / 'variants.jsonl').open('a') as output:
+            output.write(json.dumps({**selection, 'head': head, 'status': 'passed',
+                                     'finished_unix': time.time()}) + '\n')
+        print('DOCS (R0) variant checks completed on CURRENT HEAD:', head,
+              'range', selection['merge_base'] + '..' + head, flush=True)
+        print('Native/Web legs NOT run: every changed path is prose. Local docs checks only; CI',
+              'coverage depends on its path triggers (docs/**/*.md outside the re-included',
+              'docs/api, docs/agents, docs/licensing, docs/standards and AGENTS/CLAUDE paths start no CI run).',
+              flush=True)
+        return
     print('DRAFT proportional checks completed on CURRENT HEAD:', head, flush=True)
     print('NOT merge approval; full workspace suite NOT run locally; require normal CI green.', flush=True)
     print('Native logs are host-tested evidence, not deployment or CI matrix acceptance.', flush=True)
@@ -263,7 +399,13 @@ def main():
     require(sys.argv[1:] in ([], ['--validate-only']), 'usage: bin/check [--validate-only]')
     head = validate()
     env = environment()
-    prerequisites(env)
+    selection = select_variant()
+    require(selection['variant'] in ('docs', 'full'), 'unknown gate variant')
+    require(selection['variant'] == 'full' or selection['head'] == head,
+            'HEAD changed during variant selection')
+    print('Gate variant:', selection['variant'], '-', selection['reason'], flush=True)
+    if selection['variant'] == 'full':
+        prerequisites(env)
     if sys.argv[1:]:
         resources()
         print('Preflight target bytes:', target_bytes(), '; cap:', MAX_TARGET,
@@ -277,7 +419,7 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise RuntimeError('another local gate is already active') from error
-        execute(directory, head, env)
+        execute(directory, head, env, selection)
 
 
 if __name__ == '__main__':

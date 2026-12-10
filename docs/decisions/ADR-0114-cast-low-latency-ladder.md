@@ -1351,6 +1351,37 @@ transport session that only the receiver opens: the engine-side bound it would s
 subscription and 64 MiB in total, asserted by the chaos test above. The `clock` the ladder answers is unchanged;
 the lease's own `clock_wall_micros` stays `null`, as decision 2 allows (the receiver uses the ladder's `clock`).
 
+#### Reporting minted labels (design note, invariant #1)
+
+The labeller runs on the bake consumer once per tick. A tick with no change
+takes no lock, allocates nothing and writes no log. It therefore never
+snapshots the minted set. When the router counted unrequested changes since
+the last pass, it adds all of them and the latest reason to `OutputLabels`,
+and marks the pass with an atomic version that is odd until its labels and
+that count are both recorded. The control plane's 5 s cast sweep compares
+each output's minted set and the count with what it saw last, and logs only
+a difference. It skips an output whose version is odd or moves during the
+read, so one report never mixes two passes. The reason is given only when
+the count moved. Changes within one sweep period are reported together, with
+the latest reason.
+
+A run can end between two sweeps, and can also start after the last one. So
+the run's teardown (`CastRunGuard`, once per run, never per tick) hands each
+output's id and labels to a lock-free handoff (`EndedRuns`) before it
+empties the outputs slot. The next sweep reads the running outputs, then
+drains the handoff, and reads each ended output's labels one last time. That
+order matters: a run missing from the first read was handed over before it
+left the slot, so it is in the same drain and is reported once. If it watched the output, it
+reports what changed since its last read; if not, it reports everything the
+run minted. Each report is marked `ended`, and the labels are released after
+it. The sweep also does a final read of any watch whose output left the
+running engine. Overflow policy: the handoff keeps at most
+`MAX_ENDED_OUTPUTS` (64) ended outputs between two sweeps. A push past that
+drops the oldest and counts them, and the sweep logs a warning with that
+count. Teardown never waits for the sweep, and memory stays bounded. Proof: an allocation counter
+around the unchanged tick, and a chaos test that stalls a control-plane
+writer while the labeller runs.
+
 ### 12. Slice 5 engine (design note, as built)
 
 The engine half of the WebRTC rung. The receiver's `rtc.js`, its media-element hook and its harness pin are a

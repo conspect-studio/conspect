@@ -102,6 +102,11 @@ no subprocess, published per tick into the same per-tile store — see
 
 ### 2.2 HLS
 
+- **Shared live relay:** If whole-segment HTTP downloads consistently beat split-range downloads
+  for a source, set `MULTIVIEW_HLS_WHOLE_SEGMENT_SOURCES` to its exact, case-sensitive source ID.
+  Separate multiple IDs with commas. Restart the service to apply an environment change.
+  The relay still overlaps consecutive downloads and shares the result between audio and video.
+  Unlisted sources keep the default range strategy.
 - **Resilient pull:** `hls.reconnect`, `hls.reconnect_at_eof`, `hls.reconnect_streamed`,
   `hls.http_persistent` (keep-alive). `http.headers` / `http.user_agent` for CDN gating (values may
   reference `${secret:ref}`).

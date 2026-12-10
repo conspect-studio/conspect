@@ -71,6 +71,14 @@ pub struct PlayerControl {
     /// The output media time of the first tick of the committed clip
     /// (`from_tick(commit_tick)`); `None` until the first commit.
     pub start_anchor: Option<MediaTime>,
+    /// The output media time a clip committed **landing in playout** (a
+    /// `resume` load) starts at: the audio rail re-phases a fresh deck's loop
+    /// head to this instant, the same tick the video stamps its first frame,
+    /// instead of to whenever the audio thread next fills. Set by
+    /// [`PlayerControlBus::publish_commit`], carried while the transport stays
+    /// `Vamping`, cleared by a `Paused`/`Stopped` publish (an operator `play`
+    /// after a cue re-phases at play time as before).
+    pub play_anchor: Option<MediaTime>,
 }
 
 impl Default for PlayerControl {
@@ -81,6 +89,7 @@ impl Default for PlayerControl {
             exit_arm_anchor: None,
             clip_epoch: Generation::NONE,
             start_anchor: None,
+            play_anchor: None,
         }
     }
 }
@@ -126,24 +135,39 @@ impl PlayerControlBus {
     pub fn publish(&self, state: AudioTransport, exit_arm_anchor: Option<MediaTime>) {
         // Single writer (the video rail): carry the committed epoch forward.
         let current = self.load();
+        let play_anchor = match state {
+            AudioTransport::Vamping => current.play_anchor,
+            AudioTransport::Paused | AudioTransport::Stopped => None,
+        };
         self.store(
             state,
             exit_arm_anchor,
             current.clip_epoch,
             current.start_anchor,
+            play_anchor,
         );
     }
 
     /// Publish a clip commit: the new `clip_epoch` and `start_anchor` together
     /// with the landing state. Call **after** moving the clip's deck into the
     /// [`AudioCommitSlot`], so a sampler that sees the epoch finds the deck.
+    ///
+    /// `plays` is whether the clip landed in playout (`Playing`/`Vamping`); it
+    /// sets [`PlayerControl::play_anchor`] to `start_anchor`.
     pub fn publish_commit(
         &self,
         state: AudioTransport,
         clip_epoch: Generation,
         start_anchor: MediaTime,
+        plays: bool,
     ) {
-        self.store(state, None, clip_epoch, Some(start_anchor));
+        self.store(
+            state,
+            None,
+            clip_epoch,
+            Some(start_anchor),
+            plays.then_some(start_anchor),
+        );
     }
 
     fn store(
@@ -152,6 +176,7 @@ impl PlayerControlBus {
         exit_arm_anchor: Option<MediaTime>,
         clip_epoch: Generation,
         start_anchor: Option<MediaTime>,
+        play_anchor: Option<MediaTime>,
     ) {
         let generation = self
             .next_gen
@@ -162,6 +187,7 @@ impl PlayerControlBus {
             exit_arm_anchor,
             clip_epoch,
             start_anchor,
+            play_anchor,
         }));
     }
 
@@ -232,5 +258,31 @@ impl EpochAdopter {
                 epoch: ctrl.clip_epoch,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod play_anchor_tests {
+    use super::{AudioTransport, Generation, PlayerControlBus};
+
+    #[test]
+    fn play_anchor_rides_a_playing_commit_and_clears_on_pause_or_stop() {
+        use multiview_core::time::MediaTime;
+        let bus = PlayerControlBus::new();
+        let at = MediaTime::from_nanos(7_000_000_000);
+        bus.publish_commit(AudioTransport::Stopped, Generation(3), at, true);
+        assert_eq!(bus.load().play_anchor, Some(at));
+        bus.publish(AudioTransport::Vamping, None);
+        assert_eq!(bus.load().play_anchor, Some(at), "carried into the vamp");
+        bus.publish(AudioTransport::Paused, None);
+        assert_eq!(bus.load().play_anchor, None, "a pause clears it");
+        bus.publish(AudioTransport::Vamping, None);
+        assert_eq!(
+            bus.load().play_anchor,
+            None,
+            "a later play re-phases at play time"
+        );
+        bus.publish_commit(AudioTransport::Stopped, Generation(4), at, false);
+        assert_eq!(bus.load().play_anchor, None, "a cued commit carries none");
     }
 }

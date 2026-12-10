@@ -210,7 +210,7 @@ async fn real_request(server: &Server) {
     .await
     .expect("request timed out")
     .unwrap();
-    stream.finish().await.unwrap();
+    finish_accepting_no_error(&mut stream).await;
     let response = tokio::time::timeout(TIMEOUT, stream.recv_response())
         .await
         .expect("response timed out")

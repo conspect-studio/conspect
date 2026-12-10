@@ -24,8 +24,8 @@
 )]
 
 use multiview_cli::player::{
-    EofPolicy, MediaPlayer, MediaPlayerState, PlayerAction, PlayoutGeometry, PlayoutGeometryError,
-    TransportMailbox, TransportVerb,
+    EofPolicy, LoadThen, MediaPlayer, MediaPlayerState, PlayerAction, PlayoutGeometry,
+    PlayoutGeometryError, TransportMailbox, TransportVerb,
 };
 use multiview_core::time::{MediaTime, Rational};
 
@@ -587,4 +587,39 @@ proptest! {
             }
         }
     }
+}
+
+/// mda001 2026-12-08: after an engine restart a refreshing VT fill (`then =
+/// resume`) landed every later refresh `Cued`, so the wall showed one still
+/// radar frame forever. `resume` from a player with no clip yet (`Idle`)
+/// starts playing; a deliberately cued/paused/stopped player stays parked,
+/// and `cue` never starts playout.
+#[test]
+fn resume_starts_an_idle_player_and_never_starts_a_parked_one() {
+    let resume = |mut p: MediaPlayer| {
+        p.rebind(geom(0, 5, 0, 5), LoadThen::Resume, 10);
+        p.state()
+    };
+    let idle = || MediaPlayer::idle(cad_25(), EofPolicy::Loop).unwrap();
+    assert_eq!(resume(idle()), MediaPlayerState::Playing);
+    let mut playing = idle();
+    playing.play(MediaTime::ZERO);
+    assert_eq!(resume(playing), MediaPlayerState::Playing);
+    let cued = MediaPlayer::new(geom(0, 5, 0, 5), EofPolicy::Loop, MediaTime::ZERO);
+    assert_eq!(resume(cued), MediaPlayerState::Cued);
+    let mut paused = MediaPlayer::new(geom(0, 5, 0, 5), EofPolicy::Loop, MediaTime::ZERO);
+    paused.play(MediaTime::ZERO);
+    paused.pause();
+    assert_eq!(resume(paused), MediaPlayerState::Cued);
+    let mut stopped = MediaPlayer::new(geom(0, 5, 0, 5), EofPolicy::Loop, MediaTime::ZERO);
+    stopped.play(MediaTime::ZERO);
+    stopped.stop();
+    assert_eq!(resume(stopped), MediaPlayerState::Cued);
+    let mut fresh = idle();
+    fresh.rebind(geom(0, 5, 0, 5), LoadThen::Cue, 10);
+    assert_eq!(
+        fresh.state(),
+        MediaPlayerState::Cued,
+        "cue never starts playout"
+    );
 }

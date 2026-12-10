@@ -1134,6 +1134,10 @@ pub struct PlayerClipSpec {
     /// a constant DC level `amplitude` for the clip's duration (a constant is
     /// easy to recognise in the audio store, unlike a tone's phase).
     pub audio_level: Option<f32>,
+    /// When set with `audio_level`, the audio is a ramp instead of a constant:
+    /// sample `n` of `total` is `audio_level × n / total`, so a sample's value
+    /// identifies its position in the clip (an A/V phase check).
+    pub audio_ramp: bool,
     /// Keyframe interval in frames. `1` (the default) makes every frame a
     /// keyframe; a larger value (FFV1 only) writes real non-keyframe packets so
     /// a container seek lands on a preceding keyframe.
@@ -1158,6 +1162,7 @@ impl PlayerClipSpec {
             height: 48,
             luma_base,
             audio_level: None,
+            audio_ramp: false,
             gop: 1,
             pts_offset_frames: 0,
         }
@@ -1258,11 +1263,23 @@ pub fn generate_player_clip(path: &Path, spec: &PlayerClipSpec) -> Result<()> {
             .saturating_mul(u64::from(AUDIO_RATE))
             .saturating_mul(u64::try_from(spec.cadence.den).unwrap_or(1))
             / u64::try_from(spec.cadence.num).unwrap_or(1).max(1);
-        let block = vec![*level; usize::try_from(BLOCK * 2).unwrap_or(0)];
+        let mut block = vec![*level; usize::try_from(BLOCK * 2).unwrap_or(0)];
         let mut written = 0u64;
         while written < total {
             let n = BLOCK.min(total - written);
             let samples = usize::try_from(n).unwrap_or(0);
+            if spec.audio_ramp {
+                for (i, pair) in block.chunks_exact_mut(2).take(samples).enumerate() {
+                    let at = written.saturating_add(u64::try_from(i).unwrap_or(0));
+                    // Fixture clips are short (< 2^32 samples), so u32 is exact.
+                    let at = f64::from(u32::try_from(at).unwrap_or(u32::MAX));
+                    let len = f64::from(u32::try_from(total.max(1)).unwrap_or(u32::MAX));
+                    #[allow(clippy::cast_possible_truncation, clippy::as_conversions)]
+                    // reason: a [0, level] value narrowed to the f32 PCM sample
+                    let v = (f64::from(*level) * at / len) as f32;
+                    pair.fill(v);
+                }
+            }
             enc.send_interleaved_f32(&block, samples, i64::try_from(written).unwrap_or(0))?;
             while let Some(pkt) = enc.receive_packet()? {
                 mux.write_packet(*index, pkt)?;

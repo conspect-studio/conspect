@@ -5637,7 +5637,10 @@ export interface components {
             minutes: number;
             /** @description Next due time (RFC 3339 UTC); meaningful while idle. */
             next_due?: string | null;
-            /** @description Whether the schedule survives a server restart (config: yes; API: no). */
+            /**
+             * @description Whether the schedule survives a server restart (config: always; API:
+             *     when the server has a state directory to persist it in).
+             */
             persistent: boolean;
             /** @description `idle`, `capturing` or `loading`. */
             phase: string;

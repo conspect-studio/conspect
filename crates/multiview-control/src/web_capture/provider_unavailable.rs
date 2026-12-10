@@ -118,6 +118,21 @@ impl Provider {
         if !body.view.public {
             return Err(ControlError::Conflict("Windy Premium is not available: set and verify the Windy account (Settings → Integrations → Windy)".into()));
         }
+        self.validate_body(body)?;
+        Err(ControlError::EngineBusy)
+    }
+
+    /// Validate a capture body exactly as [`submit`](Self::submit) does (terms,
+    /// geometry, Windy view, step timeline), without authorization or the
+    /// Premium check. Parity with the unix provider.
+    /// # Errors
+    /// The same validation errors a submit returns for this body.
+    pub fn validate_body(&self, body: &CaptureBody) -> ControlResult<()> {
+        if !body.terms.accepted || body.terms.version != WINDY_TERMS_VERSION {
+            return Err(ControlError::Validation(
+                "current Windy terms acceptance required".into(),
+            ));
+        }
         let capture = Capture {
             width: body.view.width,
             height: body.view.height,
@@ -139,8 +154,7 @@ impl Provider {
         };
         capture
             .validate()
-            .map_err(|_| ControlError::Validation("invalid capture view".into()))?;
-        Err(ControlError::EngineBusy)
+            .map_err(|_| ControlError::Validation("invalid capture view".into()))
     }
 
     pub(crate) fn submit_scheduled(
