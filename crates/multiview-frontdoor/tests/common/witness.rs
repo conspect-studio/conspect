@@ -159,29 +159,6 @@ pub const WITNESS_RELIABLE: bool = cfg!(target_os = "linux");
 /// The shortest witness sleep that counts as a gap: five times the 1 ms sleep.
 pub const MIN_GAP_NS: i64 = 5_000_000;
 
-/// Non-Linux (macOS) emission-progress floor (review finding F722-3): the
-/// exact wall-clock tick budget (`ticks + 2 >= expected && ticks <=
-/// expected + 2`, [`WITNESS_RELIABLE`] only) is not attributable here —
-/// a whole-process pause the witness cannot explain can cost real ticks —
-/// but leaving the count completely unjudged left the macOS oracle
-/// vacuous: a stopped or never-started clock (0 ticks) still passes every
-/// absolute repeat/p99/max check in `assert_macos_oracle` (0% repeats, p99
-/// 0 ms, max 0 ms), because those are computed only over whatever ticks
-/// WERE captured. This floor is deterministic and macOS-valid (it reads
-/// only the wall-clock `expected` tick count and the captured count, never
-/// the witness) and generous enough to absorb ordinary timer-coalesced
-/// pauses, while still failing a clock that made little or no real
-/// progress over the measured window.
-pub const MACOS_MIN_TICK_FRACTION: f64 = 0.5;
-
-/// Non-Linux (macOS) emission-progress ceiling (review finding F722-3,
-/// restoring a loosened form of the per-leg tick-count check origin/main
-/// enforced tightly, `ticks <= expected + 2`): generous enough that
-/// ordinary scheduler jitter never trips it, but still catches a clock
-/// that emitted ticks far faster than the wall-clock cadence allows (a
-/// pacer defect, not host noise).
-pub const MACOS_MAX_TICK_MULTIPLE: f64 = 2.0;
-
 /// The witness thread: sleeps 1 ms in a loop and records every sleep that
 /// took at least [`MIN_GAP_NS`], stamped inside the sleep.
 struct Witness {
@@ -453,54 +430,32 @@ pub fn assert_cadence(name: &str, r: &ClockRun) {
     );
 }
 
-/// Assert emitted-tick shape. Linux's reliable witness can compare captured
-/// tick count with elapsed wall time exactly. On other platforms (macOS),
-/// whole-process pauses the witness cannot explain make that exact budget
-/// un-attributable, so the tight `+2`/`-2` bound does not apply — but the
-/// tick count is NOT left completely unjudged (review finding F722-3): a
-/// stopped or never-started clock still emits 0 ticks regardless of host
-/// noise, and 0 ticks is not "ordinary scheduler jitter". Assert a
-/// deterministic, generous, non-vacuous emission-progress floor and
-/// ceiling instead: the clock made real progress proportional to the
-/// measured wall-clock window, within [`MACOS_MIN_TICK_FRACTION`] and
-/// [`MACOS_MAX_TICK_MULTIPLE`] of `expected`. Neither bound reads the
-/// witness, so both are deterministic and macOS-valid; both are wide
-/// enough that ordinary CI-runner noise never trips them, while a stopped
-/// clock (0 ticks) or a runaway pacer still fails.
+/// Assert emitted-tick shape. The output clock is a FIXED-CADENCE emitter
+/// (invariant #1): it ticks on its own time source regardless of what the
+/// witness can or cannot attribute on this host, so the wall-clock tick
+/// budget is a property of the pacer, not of witness reliability. Restored
+/// to the one bound every platform can check without reading the witness at
+/// all (issue #722 repair: the macOS branch's prior floor/ceiling,
+/// `MACOS_MIN_TICK_FRACTION`/`MACOS_MAX_TICK_MULTIPLE`, was wide enough to
+/// pass a clock running at half speed or double speed for seconds at a
+/// time — far looser than the pacer can ever legitimately drift, and looser
+/// than this exact bound needs to be: `assert_shape`'s own `expected` is
+/// computed from the SAME wall-clock `Instant::elapsed()` the ticks are
+/// paced against, not from the witness, so coalesced timers or a
+/// descheduled witness thread do not change what "one frame per tick"
+/// means here): `ticks + 2 >= expected && ticks <= expected + 2`, on every
+/// platform. A stopped or runaway clock still fails everywhere; a
+/// genuinely late host (a real pause, more than 2 ticks worth) still shows
+/// up here before any witness attribution is even attempted — the witness
+/// only decides whether the REPEATS it caused are excused, not whether the
+/// clock ticked at all.
 pub fn assert_shape(name: &str, r: &ClockRun) {
     let ticks = r.ticks.len() as u64;
-    if WITNESS_RELIABLE {
-        assert!(
-            ticks + 2 >= r.expected && ticks <= r.expected + 2,
-            "{name}: one frame per tick: {ticks} vs expected {}",
-            r.expected
-        );
-    } else {
-        eprintln!(
-            "{name}: wall-clock tick budget NOT judged exactly on this platform (stall witness \
-             unreliable); captured {ticks} of expected {} ticks, judged instead by a generous \
-             emission-progress floor/ceiling (see MACOS_MIN_TICK_FRACTION/MACOS_MAX_TICK_MULTIPLE)",
-            r.expected
-        );
-        let min_ticks = (r.expected as f64 * MACOS_MIN_TICK_FRACTION) as u64;
-        assert!(
-            ticks >= min_ticks,
-            "{name}: emitted only {ticks} ticks over a window expecting {} (floor {min_ticks}, \
-             {:.0}% of expected): the clock made no meaningful progress — a stopped or \
-             never-emitting clock must not pass a macOS run just because the absolute \
-             repeat/p99/max oracle is vacuous for zero ticks (review finding F722-3)",
-            r.expected,
-            MACOS_MIN_TICK_FRACTION * 100.0
-        );
-        let max_ticks = (r.expected as f64 * MACOS_MAX_TICK_MULTIPLE) as u64;
-        assert!(
-            ticks <= max_ticks,
-            "{name}: emitted {ticks} ticks over a window expecting {} (ceiling {max_ticks}, \
-             {:.0}x expected): the clock ran far faster than wall-clock cadence allows",
-            r.expected,
-            MACOS_MAX_TICK_MULTIPLE
-        );
-    }
+    assert!(
+        ticks + 2 >= r.expected && ticks <= r.expected + 2,
+        "{name}: one frame per tick: {ticks} vs expected {}",
+        r.expected
+    );
     for pair in r.ticks.windows(2) {
         assert_eq!(
             pair[1].index,

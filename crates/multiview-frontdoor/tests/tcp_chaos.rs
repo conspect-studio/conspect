@@ -20,24 +20,39 @@
 //! second in total (default 2000: far above the 512 cap's turnover, so every
 //! attack kind runs and the held population stays far above the cap).
 //!
-//! Asserted (counts and design bounds, never a RAW repeat-count comparison
-//! between legs under runner load — that was the original flake, issue #722):
+//! Asserted (counts and design bounds; the raw, unattributed, cross-leg
+//! repeat-count comparison the original #722 flake broke on a loaded runner
+//! is retired on Linux in favour of an ATTRIBUTABLE comparison below, but a
+//! real door-induced regression must still fail everywhere — review of the
+//! #722 fix series found it had gone too far and removed real signal; this
+//! repair restores it on an attributable/control basis instead of the raw
+//! basis that flaked):
 //! the door-on leg runs a heavier attacker in-process than door-off (24 attack
 //! tasks competing for the runner's CPU alongside the baseline's own accept
 //! loop), so on a loaded CI runner the two legs are not directly comparable by
-//! raw repeat count — a runner-level stall during the heavier leg produces
-//! extra repeats by design (ADR-T018: the clock absorbs a stall it cannot
-//! prevent with last-good repeats), not because the door slipped the output
-//! clock. `tests/common/witness.rs` (already the fix for the same class of
-//! flake in `chaos_flood.rs`/#289/#321) attributes each repeat to a witnessed
-//! whole-process stall instead of comparing raw counts:
+//! raw repeat count under host noise — a runner-level stall during the
+//! heavier leg can produce extra repeats by design (ADR-T018: the clock
+//! absorbs a stall it cannot prevent with last-good repeats), not because the
+//! door slipped the output clock. `tests/common/witness.rs` (already the fix
+//! for the same class of flake in `chaos_flood.rs`/#289/#321) attributes each
+//! repeat to a witnessed whole-process stall instead of comparing raw counts
+//! where that attribution is reliable:
 //! * cadence: each run emits `elapsed / period` ticks within 2, consecutive
-//!   indices, exact PTS from the tick (every platform);
+//!   indices, exact PTS from the tick — on EVERY platform, unconditionally
+//!   (restored in this repair: the #722 series loosened this to a wide
+//!   proportional floor/ceiling on macOS, `MACOS_MIN_TICK_FRACTION`/
+//!   `MACOS_MAX_TICK_MULTIPLE`, which is not read from the witness at all
+//!   and so had no reason to be looser than the exact bound Linux keeps);
 //! * every leg's `frames_repeated` counter equals the number of captured
 //!   `TickRecord`s marked `repeat` (the first-tick compose-deadline
 //!   placeholder included): the counter and the record stream the rest of
 //!   this test judges are the same set, on every platform (review finding
 //!   F722-2);
+//! * `idle` (door up, nothing attacking it) must show ZERO repeats, on
+//!   every platform (restored in this repair for macOS; Linux already
+//!   requires every idle repeat to be witness-explained, which an
+//!   unprovoked idle run never produces in practice — the explicit
+//!   `== 0` makes that a hard requirement instead of an implied one);
 //! * Linux (where the stall witness is reliable): every repeat in every leg
 //!   (idle, door-on, door-off) is explained by a witnessed stall inside its
 //!   `[deadline, emit]` window; unexplained repeats fail (as before). Beyond
@@ -46,14 +61,21 @@
 //!   host noise is removed before legs are compared — review finding F722-2:
 //!   a per-tick pass alone can excuse a door-induced delay that stays just
 //!   under one period) and attributable repeat count are each bounded against
-//!   the worse of idle/door-off by a small fixed margin;
+//!   the worse of idle/door-off by the ORIGINAL pre-#722 margins (4 ms p99,
+//!   one tick for repeats — restored in this repair: attribution is what
+//!   makes reusing the original tight margins safe against runner noise now,
+//!   see `ATTRIBUTABLE_P99_MARGIN_NS`/`ATTRIBUTABLE_REPEATS_MARGIN`);
 //! * other platforms (the stall witness is unreliable there, e.g. macOS
-//!   timer-coalesced sleeps give false gaps): judged instead by a
-//!   deterministic, ABSOLUTE per-leg oracle (never a cross-leg comparison, so
-//!   the original flake cannot recur) — repeats, p99 and worst-tick lateness
-//!   each stay under a fixed bound generous enough for ordinary CI-runner
-//!   noise but tight enough to catch a real clock slip (review finding
-//!   F722-1);
+//!   timer-coalesced sleeps give false gaps): judged by a deterministic,
+//!   ABSOLUTE per-leg oracle — repeats, p99 and worst-tick lateness each stay
+//!   under a fixed bound generous enough for ordinary CI-runner noise but
+//!   tight enough to catch a real clock slip (review finding F722-1) — plus
+//!   a restored macOS-valid on-vs-control check, `assert_macos_on_vs_control`
+//!   (this repair): the original repeat-margin formula, a raw (not
+//!   attributable) comparison that is still a real signal underneath the
+//!   absolute percentage ceiling alone, which this repair found was wide
+//!   enough to hide a door-induced regression failing the original two
+//!   repeats versus zero case;
 //! * the door's `open_connections` gauge never exceeds `max_connections`;
 //! * RSS growth during the door-on attack stays under [`RSS_BOUND_KB`];
 //! * Linux: the process fd count returns to its baseline (+ slack) after the
@@ -91,8 +113,9 @@ use multiview_frontdoor::{FrontDoor, FrontDoorConfig, SiteService, TcpDoorConfig
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpSocket;
 use witness::{
-    assert_cadence, attributable_percentile_ns, attributable_repeats, lateness_percentile_ns,
-    max_attributable_lateness_ns, max_lateness_ns, report, run_clock, ClockRun, WITNESS_RELIABLE,
+    assert_cadence, assert_shape, attributable_percentile_ns, attributable_repeats, cadence,
+    lateness_percentile_ns, max_attributable_lateness_ns, max_lateness_ns, report, run_clock,
+    ClockRun, TickRecord, WITNESS_RELIABLE,
 };
 
 const RSS_BOUND_KB: u64 = 64 * 1024;
@@ -101,32 +124,54 @@ const FD_SLACK: usize = 32;
 /// Attack tasks: six kinds x four lanes.
 const ATTACK_TASKS: u64 = 24;
 
-/// Linux (`WITNESS_RELIABLE`) on-vs-control margin (issue #722 F722-2): once
-/// host noise is removed by subtracting the witnessed stall from each tick's
-/// lateness (never substituted whole, see `attributable_lateness_ns`), the
-/// door-on leg's ATTRIBUTABLE p99/max/repeat count must not exceed the worse
-/// of idle/door-off by more than this. Generous enough for ordinary
-/// scheduler jitter between runs, tight enough that a real extra delay the
-/// door itself causes still fails: half the tick period for latency, two
-/// ticks for repeats.
-const ATTRIBUTABLE_P99_MARGIN_NS: i64 = witness::PERIOD_NS / 2;
+/// Linux (`WITNESS_RELIABLE`) on-vs-control margin (issue #722 F722-2,
+/// repair restoring the original slice-1 margins onto the attributable
+/// quantity): once host noise is removed by subtracting the witnessed
+/// stall from each tick's lateness (never substituted whole, see
+/// `attributable_lateness_ns`), the door-on leg's ATTRIBUTABLE p99/repeat
+/// count must not exceed the worse of idle/door-off by more than the
+/// ORIGINAL pre-#722 bounds the raw comparison used
+/// (`on.p99_ns <= off.p99_ns.max(idle.p99_ns) + 4ms`,
+/// `on.repeats <= off.repeats + 1`): 4 ms for p99, one tick for repeats.
+/// Attribution (not raw count) is what makes a margin this tight safe
+/// against runner noise now; max lateness keeps the wider half-period
+/// margin (worst-tick lateness is far noisier than p99 even after
+/// subtracting a witnessed stall).
+const ATTRIBUTABLE_P99_MARGIN_NS: i64 = 4_000_000;
 const ATTRIBUTABLE_MAX_MARGIN_NS: i64 = witness::PERIOD_NS / 2;
-const ATTRIBUTABLE_REPEATS_MARGIN: i64 = 2;
+const ATTRIBUTABLE_REPEATS_MARGIN: i64 = 1;
 
 /// Non-Linux (macOS; `!WITNESS_RELIABLE`) absolute per-leg oracle (issue #722
 /// F722-1): the stall witness there cannot attribute anything (coalesced
 /// timers produce false gaps with no stall, `witness::WITNESS_RELIABLE`'s
-/// doc), so cross-leg comparison and per-tick witness explanation are both
-/// unavailable. Each leg is instead judged on its own, absolutely, against a
-/// fixed deterministic bound (never depends on another leg's runner-load
-/// noise, so the original raw-count flake cannot recur): the design bound
-/// (ADR-T018) is that repeats are ALLOWED under overload, so this is
-/// generous — sized for a loaded 3-core CI runner (ADR-0109 #340's measured
-/// ~12-20% repeat rate on macOS under control-runtime saturation plus a
-/// flood), not for the production target (Linux, `mda001`).
+/// doc), so per-tick witness explanation is unavailable. Each leg is
+/// instead judged on its own, absolutely, against a fixed deterministic
+/// bound (never depends on another leg's runner-load noise, so the
+/// original raw-count flake cannot recur): the design bound (ADR-T018) is
+/// that repeats are ALLOWED under overload, so this is generous — sized
+/// for a loaded 3-core CI runner (ADR-0109 #340's measured ~12-20% repeat
+/// rate on macOS under control-runtime saturation plus a flood), not for
+/// the production target (Linux, `mda001`).
 const MACOS_MAX_REPEATS_PER_TICK_PCT: f64 = 35.0;
 const MACOS_P99_BOUND_NS: i64 = 40_000_000;
 const MACOS_MAX_LATENESS_BOUND_NS: i64 = 200_000_000;
+
+/// Non-Linux (macOS) on-vs-control margin (repair, this issue): the F722-1
+/// fix dropped cross-leg comparison entirely on macOS (only the absolute
+/// per-leg oracle remained), leaving a door-induced regression that stays
+/// under the generous absolute bound (`MACOS_MAX_REPEATS_PER_TICK_PCT`)
+/// but is still clearly worse than its own control undetected. Restore a
+/// macOS-valid on-vs-control check using the ORIGINAL formula
+/// (`on.repeats <= off.repeats.max(idle.repeats) + 1`) — this is exactly
+/// the bound a macOS CI run once failed on a real 2-repeats-vs-0 case
+/// (`on <= off + 1`, 2 > 0 + 1): on macOS this is intentionally a RAW
+/// count, not attributable, because the witness cannot attribute anything
+/// there; it is one more deterministic, absolute-feeling comparison
+/// layered under the percentage oracle, not a replacement for it, and is
+/// expected to occasionally need widening if a loaded CI runner proves it
+/// too tight (see `tests_oracle_synthetic.rs` for the deterministic case
+/// this restores).
+const MACOS_REPEATS_MARGIN: u64 = 1;
 
 fn secs() -> u64 {
     std::env::var("FRONTDOOR_TCP_CHAOS_SECS")
@@ -406,6 +451,30 @@ fn assert_macos_oracle(name: &str, r: &ClockRun) {
     );
 }
 
+/// macOS on-vs-control repeat bound (repair, this issue): the original
+/// slice-1 formula (`on.repeats <= off.repeats + 1`) restored verbatim as
+/// a RAW repeat-count comparison against the worse of door-off/idle — not
+/// attributable (the witness cannot attribute anything on macOS), but
+/// still a real on-vs-control signal underneath `assert_macos_oracle`'s
+/// absolute percentage ceiling, which alone is too generous to catch a
+/// door-induced regression that stays under 35% but is clearly worse than
+/// its own control (the original failing case this restores: 2 repeats on
+/// vs. 0 off, `2 <= 0 + 1` is false). `idle` folds into the control so a
+/// genuinely quiet door-off run cannot itself hide a door-on regression.
+fn assert_macos_on_vs_control(on: &ClockRun, off: &ClockRun, idle: &ClockRun) {
+    let control = off.repeats.max(idle.repeats);
+    eprintln!(
+        "attack_door_on: macOS on-vs-control repeats {} (control {control}, margin {MACOS_REPEATS_MARGIN})",
+        on.repeats
+    );
+    assert!(
+        on.repeats <= control + MACOS_REPEATS_MARGIN,
+        "attack_door_on: repeats ({}) exceed the worse of door-off/idle ({control}) by more \
+         than {MACOS_REPEATS_MARGIN}",
+        on.repeats
+    );
+}
+
 #[test]
 fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
     let duration = Duration::from_secs(secs());
@@ -566,6 +635,20 @@ fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
         assert_macos_oracle("idle", &idle);
         assert_macos_oracle("attack_door_on", &on);
         assert_macos_oracle("attack_door_off", &off);
+        // Repair (this issue): restore the original slice-1 idle oracle —
+        // the lightest possible leg (door up, nothing attacking it, no
+        // competing CPU load) must show ZERO repeats; any repeat here means
+        // the clock fell behind compose with nothing forcing it to, on any
+        // platform. `assert_macos_oracle`'s generous percentage ceiling
+        // alone would let this slip through unnoticed.
+        assert_eq!(
+            idle.repeats, 0,
+            "idle: no tick fell behind compose with nothing attacking the door: {idle:?}"
+        );
+        // Repair (this issue): macOS also needs an on-vs-control signal
+        // underneath the absolute oracle (restored verbatim from the
+        // original pre-#722 formula) — see `assert_macos_on_vs_control`.
+        assert_macos_on_vs_control(&on, &off, &idle);
     }
     assert!(
         max_open.load(Ordering::Relaxed) <= MAX_CONNECTIONS as u64,
@@ -595,4 +678,149 @@ fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
         );
     }
     assert_eq!(snap.tcp_open_connections, 0, "{snap:?}");
+}
+
+/// Deterministic, synthetic `ClockRun` fixtures and oracle tests (repair,
+/// this issue): the live integration test above exercises the real engine
+/// and a real attacker, so it cannot prove WHICH of the many combinations
+/// the oracle must reject actually fails deterministically — a passing CI
+/// run only shows that this host, this time, did not trip the bounds. These
+/// tests build `ClockRun`s by hand (no engine, no network, no timing
+/// dependency) and assert the macOS and Linux oracles reject exactly the
+/// cases the review named, and still accept a healthy run:
+/// * the original 2-vs-0 on-vs-control failure (`on <= off + 1`, 2 > 0 + 1)
+///   on macOS;
+/// * zero emitted ticks (a stopped/never-started clock) — on every
+///   platform now that `assert_shape`'s cadence bound is unconditional;
+/// * a starved repeat storm (every tick a repeat) failing the macOS
+///   percentage oracle;
+/// * a healthy idle run (fresh ticks, no repeats, on-cadence) passing both
+///   `assert_cadence` and the macOS on-vs-control check.
+#[cfg(test)]
+mod oracle_synthetic {
+    use super::{
+        assert_macos_on_vs_control, assert_macos_oracle, cadence, witness, ClockRun, TickRecord,
+    };
+
+    /// Build a `ClockRun` of `n` consecutive ticks starting at tick 0, each
+    /// `period_ns` apart, with the first `repeats` of them marked `repeat`
+    /// and given `extra_late_ns` additional lateness (still exactly on its
+    /// own PTS/index — only `deadline`/`emit` carry the lateness, matching
+    /// how the real harness fills `TickRecord`).
+    fn synthetic_run(n: u64, repeats: u64, extra_late_ns: i64) -> ClockRun {
+        let period_ns = witness::PERIOD_NS;
+        let mut ticks = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let deadline = i64::try_from(i).unwrap() * period_ns;
+            let is_repeat = i < repeats;
+            let late = if is_repeat { extra_late_ns } else { 0 };
+            ticks.push(TickRecord {
+                index: i,
+                pts: multiview_core::time::MediaTime::from_tick(
+                    i64::try_from(i).unwrap(),
+                    cadence(),
+                ),
+                deadline,
+                emit: deadline + late,
+                repeat: is_repeat,
+            });
+        }
+        ClockRun {
+            ticks,
+            expected: n,
+            repeats,
+            gaps: Vec::new(),
+        }
+    }
+
+    /// The original issue #722 failing case, restored: the door-on leg has
+    /// 2 repeats, its control (door-off) has 0. The retired raw formula
+    /// `on.repeats <= off.repeats + 1` fails here (`2 <= 0 + 1` is false),
+    /// and so must `assert_macos_on_vs_control` (the formula this repair
+    /// restores on macOS, underneath the absolute percentage oracle which
+    /// alone is far too generous to catch a regression this small).
+    #[test]
+    #[should_panic(expected = "exceed the worse of door-off/idle")]
+    fn on_vs_control_2_vs_0_fails() {
+        let on = synthetic_run(100, 2, witness::PERIOD_NS + 1_000_000);
+        let off = synthetic_run(100, 0, 0);
+        let idle = synthetic_run(100, 0, 0);
+        assert_macos_on_vs_control(&on, &off, &idle);
+    }
+
+    /// A healthy on-vs-control pair (0 repeats on both sides) must pass —
+    /// the restored check must not reject ordinary quiet runs.
+    #[test]
+    fn on_vs_control_0_vs_0_passes() {
+        let on = synthetic_run(100, 0, 0);
+        let off = synthetic_run(100, 0, 0);
+        let idle = synthetic_run(100, 0, 0);
+        assert_macos_on_vs_control(&on, &off, &idle);
+    }
+
+    /// Zero emitted ticks over a window that expected many: a stopped or
+    /// never-started clock. This must fail `assert_shape`'s unconditional
+    /// `ticks + 2 >= expected` bound on every platform (the gap review
+    /// finding F722-3 found vacuous in the macOS proportional-floor
+    /// version, and that this repair closes by making the bound exact and
+    /// unconditional instead of a wide platform-specific fraction).
+    #[test]
+    #[should_panic(expected = "one frame per tick")]
+    fn zero_ticks_over_a_real_window_fails() {
+        let run = ClockRun {
+            ticks: Vec::new(),
+            expected: 120,
+            repeats: 0,
+            gaps: Vec::new(),
+        };
+        super::assert_shape("zero-ticks", &run);
+    }
+
+    /// A starved repeat storm: every tick in the run is a repeat, each
+    /// badly late. `assert_macos_oracle`'s repeat-rate percentage ceiling
+    /// (`MACOS_MAX_REPEATS_PER_TICK_PCT`, 35%) must reject 100%.
+    #[test]
+    #[should_panic(expected = "ticks repeated")]
+    fn starved_repeat_storm_fails_macos_percentage_oracle() {
+        let run = synthetic_run(100, 100, 50_000_000);
+        assert_macos_oracle("storm", &run);
+    }
+
+    /// A starved repeat storm also fails the on-vs-control check against a
+    /// quiet control, independent of the percentage oracle.
+    #[test]
+    #[should_panic(expected = "exceed the worse of door-off/idle")]
+    fn starved_repeat_storm_fails_on_vs_control() {
+        let on = synthetic_run(100, 100, 50_000_000);
+        let off = synthetic_run(100, 0, 0);
+        let idle = synthetic_run(100, 0, 0);
+        assert_macos_on_vs_control(&on, &off, &idle);
+    }
+
+    /// A healthy idle run (on-cadence, no repeats, lateness well inside
+    /// every bound) must pass every oracle this file defines: the macOS
+    /// absolute oracle, the macOS on-vs-control check, and (via
+    /// `assert_cadence`/`assert_shape`) the unconditional cadence bound.
+    #[test]
+    fn healthy_idle_run_passes_every_oracle() {
+        let idle = synthetic_run(120, 0, 0);
+        super::assert_shape("healthy idle", &idle);
+        assert_macos_oracle("healthy idle", &idle);
+        let off = synthetic_run(120, 0, 0);
+        let control = synthetic_run(120, 0, 0);
+        assert_macos_on_vs_control(&idle, &off, &control);
+    }
+
+    /// `idle.repeats == 0` is asserted directly in the live test's macOS
+    /// branch (the repair restoring the original slice-1 oracle): prove the
+    /// predicate itself distinguishes a healthy idle run (0 repeats) from
+    /// one with even a single repeat, independent of the live integration
+    /// test's timing.
+    #[test]
+    fn idle_repeats_must_be_exactly_zero() {
+        let healthy = synthetic_run(50, 0, 0);
+        assert_eq!(healthy.repeats, 0);
+        let one_repeat = synthetic_run(50, 1, witness::PERIOD_NS + 1_000_000);
+        assert_ne!(one_repeat.repeats, 0);
+    }
 }
