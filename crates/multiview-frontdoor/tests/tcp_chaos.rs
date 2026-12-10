@@ -131,8 +131,9 @@ const ATTACK_TASKS: u64 = 24;
 /// `attributable_lateness_ns`), the door-on leg's ATTRIBUTABLE p99, max
 /// lateness and repeat count must not exceed the worse of idle/door-off by
 /// more than the original margins: 4 ms p99, one full period max lateness,
-/// and one repeat. Attribution (not raw count) makes these margins safe
-/// against runner noise.
+/// and one repeat. The max bound compares attributable `on` lateness against
+/// raw control max plus one period, matching the original raw max bound while
+/// allowing witnessed host stalls to be subtracted from the attack leg.
 const ATTRIBUTABLE_P99_MARGIN_NS: i64 = 4_000_000;
 const ATTRIBUTABLE_MAX_MARGIN_NS: i64 = witness::PERIOD_NS;
 const ATTRIBUTABLE_REPEATS_MARGIN: i64 = 1;
@@ -357,15 +358,15 @@ fn start_baseline(port: u16) -> Baseline {
 /// Linux (`WITNESS_RELIABLE`) on-vs-control bound, issue #722 F722-2: `on`'s
 /// ATTRIBUTABLE p99, max lateness and repeat count (host noise already
 /// subtracted per tick, never excused whole) must not exceed the worse of
-/// `off` and `idle` by more than a small fixed margin. This is the
-/// replacement for the retired raw `on.repeats <= off.repeats + 1`: the
-/// comparison is still door-on vs. its control, but on a quantity a runner
-/// stall cannot inflate for one leg only.
+/// `off` and `idle` by more than the corresponding margin. For max lateness,
+/// compare attributable on-max with raw control max plus one period. This
+/// preserves the original raw max bound while subtracting witnessed stalls
+/// from the attack leg, rather than allowing nearly two periods of difference.
 fn assert_attributable_bounds(name: &str, on: &ClockRun, off: &ClockRun, idle: &ClockRun) {
     let on_p99 = attributable_percentile_ns(on, 99.0);
     let off_p99 = attributable_percentile_ns(off, 99.0).max(attributable_percentile_ns(idle, 99.0));
     let on_max = max_attributable_lateness_ns(on);
-    let off_max = max_attributable_lateness_ns(off).max(max_attributable_lateness_ns(idle));
+    let off_max = max_lateness_ns(off).max(max_lateness_ns(idle));
     let on_repeats = attributable_repeats(on) as i64;
     let off_repeats = attributable_repeats(off).max(attributable_repeats(idle)) as i64;
     eprintln!(
@@ -689,10 +690,9 @@ mod oracle_synthetic {
     };
 
     /// Build a `ClockRun` of `n` consecutive ticks starting at tick 0, each
-    /// `period_ns` apart, with the first `repeats` of them marked `repeat`
-    /// and given `extra_late_ns` additional lateness (still exactly on its
-    /// own PTS/index — only `deadline`/`emit` carry the lateness, matching
-    /// how the real harness fills `TickRecord`).
+    /// `period_ns` apart. The first `repeats` ticks are repeats and receive
+    /// `extra_late_ns`; all other ticks emit on time. PTS/index stay exact,
+    /// while `deadline`/`emit` carry the lateness, as in the real harness.
     fn synthetic_run(n: u64, repeats: u64, extra_late_ns: i64) -> ClockRun {
         let period_ns = witness::PERIOD_NS;
         let mut ticks = Vec::with_capacity(n as usize);
@@ -717,6 +717,14 @@ mod oracle_synthetic {
             repeats,
             gaps: Vec::new(),
         }
+    }
+
+    /// Create one fresh tick with an explicit emission slip and no repeats.
+    /// This isolates max lateness from both the repeat-count and cadence gates.
+    fn synthetic_fresh_slip(n: u64, late_ns: i64) -> ClockRun {
+        let mut run = synthetic_run(n, 0, 0);
+        run.ticks[0].emit += late_ns;
+        run
     }
 
     /// The original issue #722 failing case, restored: the door-on leg has
@@ -806,7 +814,7 @@ mod oracle_synthetic {
     fn attributable_max_over_one_period_fails_linux_bound() {
         let idle = synthetic_run(100, 0, 0);
         let off = synthetic_run(100, 0, 0);
-        let on = synthetic_run(100, 1, witness::PERIOD_NS + 1);
+        let on = synthetic_fresh_slip(100, witness::PERIOD_NS + 1);
         assert_attributable_bounds("on", &on, &off, &idle);
     }
 
@@ -814,7 +822,7 @@ mod oracle_synthetic {
     fn attributable_max_at_one_period_passes_linux_bound() {
         let idle = synthetic_run(100, 0, 0);
         let off = synthetic_run(100, 0, 0);
-        let on = synthetic_run(100, 1, witness::PERIOD_NS);
+        let on = synthetic_fresh_slip(100, witness::PERIOD_NS);
         assert_attributable_bounds("on", &on, &off, &idle);
     }
 
