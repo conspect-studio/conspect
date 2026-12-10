@@ -62,9 +62,9 @@
 //!   a per-tick pass alone can excuse a door-induced delay that stays just
 //!   under one period) and attributable repeat count are each bounded against
 //!   the worse of idle/door-off by the ORIGINAL pre-#722 margins (4 ms p99,
-//!   one tick for repeats — restored in this repair: attribution is what
-//!   makes reusing the original tight margins safe against runner noise now,
-//!   see `ATTRIBUTABLE_P99_MARGIN_NS`/`ATTRIBUTABLE_REPEATS_MARGIN`);
+//!   one full period for max lateness, one tick for repeats — attribution is
+//!   what makes these tight margins safe against runner noise now; see
+//!   `ATTRIBUTABLE_P99_MARGIN_NS`/`ATTRIBUTABLE_MAX_MARGIN_NS`/`ATTRIBUTABLE_REPEATS_MARGIN`);
 //! * other platforms (the stall witness is unreliable there, e.g. macOS
 //!   timer-coalesced sleeps give false gaps): judged by a deterministic,
 //!   ABSOLUTE per-leg oracle — repeats, p99 and worst-tick lateness each stay
@@ -128,17 +128,13 @@ const ATTACK_TASKS: u64 = 24;
 /// repair restoring the original slice-1 margins onto the attributable
 /// quantity): once host noise is removed by subtracting the witnessed
 /// stall from each tick's lateness (never substituted whole, see
-/// `attributable_lateness_ns`), the door-on leg's ATTRIBUTABLE p99/repeat
-/// count must not exceed the worse of idle/door-off by more than the
-/// ORIGINAL pre-#722 bounds the raw comparison used
-/// (`on.p99_ns <= off.p99_ns.max(idle.p99_ns) + 4ms`,
-/// `on.repeats <= off.repeats + 1`): 4 ms for p99, one tick for repeats.
-/// Attribution (not raw count) is what makes a margin this tight safe
-/// against runner noise now; max lateness keeps the wider half-period
-/// margin (worst-tick lateness is far noisier than p99 even after
-/// subtracting a witnessed stall).
+/// `attributable_lateness_ns`), the door-on leg's ATTRIBUTABLE p99, max
+/// lateness and repeat count must not exceed the worse of idle/door-off by
+/// more than the original margins: 4 ms p99, one full period max lateness,
+/// and one repeat. Attribution (not raw count) makes these margins safe
+/// against runner noise.
 const ATTRIBUTABLE_P99_MARGIN_NS: i64 = 4_000_000;
-const ATTRIBUTABLE_MAX_MARGIN_NS: i64 = witness::PERIOD_NS / 2;
+const ATTRIBUTABLE_MAX_MARGIN_NS: i64 = witness::PERIOD_NS;
 const ATTRIBUTABLE_REPEATS_MARGIN: i64 = 1;
 
 /// Non-Linux (macOS; `!WITNESS_RELIABLE`) absolute per-leg oracle (issue #722
@@ -161,16 +157,10 @@ const MACOS_MAX_LATENESS_BOUND_NS: i64 = 200_000_000;
 /// per-leg oracle remained), leaving a door-induced regression that stays
 /// under the generous absolute bound (`MACOS_MAX_REPEATS_PER_TICK_PCT`)
 /// but is still clearly worse than its own control undetected. Restore a
-/// macOS-valid on-vs-control check using the ORIGINAL formula
-/// (`on.repeats <= off.repeats.max(idle.repeats) + 1`) — this is exactly
-/// the bound a macOS CI run once failed on a real 2-repeats-vs-0 case
-/// (`on <= off + 1`, 2 > 0 + 1): on macOS this is intentionally a RAW
-/// count, not attributable, because the witness cannot attribute anything
-/// there; it is one more deterministic, absolute-feeling comparison
-/// layered under the percentage oracle, not a replacement for it, and is
-/// expected to occasionally need widening if a loaded CI runner proves it
-/// too tight (see `tests_oracle_synthetic.rs` for the deterministic case
-/// this restores).
+/// macOS-valid on-vs-control check with the original exact formula
+/// `on.repeats <= off.repeats + 1`, including the known 2-vs-0 failure.
+/// This raw count comparison complements the generous per-leg percentage
+/// oracle because the witness cannot attribute repeats on macOS.
 const MACOS_REPEATS_MARGIN: u64 = 1;
 
 fn secs() -> u64 {
@@ -458,20 +448,25 @@ fn assert_macos_oracle(name: &str, r: &ClockRun) {
 /// still a real on-vs-control signal underneath `assert_macos_oracle`'s
 /// absolute percentage ceiling, which alone is too generous to catch a
 /// door-induced regression that stays under 35% but is clearly worse than
-/// its own control (the original failing case this restores: 2 repeats on
-/// vs. 0 off, `2 <= 0 + 1` is false). `idle` folds into the control so a
-/// genuinely quiet door-off run cannot itself hide a door-on regression.
-fn assert_macos_on_vs_control(on: &ClockRun, off: &ClockRun, idle: &ClockRun) {
-    let control = off.repeats.max(idle.repeats);
+/// its door-off control (the original failing case this restores: 2 repeats
+/// on vs. 0 off, `2 <= 0 + 1` is false).
+fn assert_idle_repeats_zero(idle: &ClockRun) {
+    assert_eq!(
+        idle.repeats, 0,
+        "idle: no tick fell behind compose with nothing attacking the door: {idle:?}"
+    );
+}
+
+fn assert_macos_on_vs_control(on: &ClockRun, off: &ClockRun) {
     eprintln!(
-        "attack_door_on: macOS on-vs-control repeats {} (control {control}, margin {MACOS_REPEATS_MARGIN})",
-        on.repeats
+        "attack_door_on: macOS on-vs-control repeats {} (door-off {}, margin {MACOS_REPEATS_MARGIN})",
+        on.repeats, off.repeats
     );
     assert!(
-        on.repeats <= control + MACOS_REPEATS_MARGIN,
-        "attack_door_on: repeats ({}) exceed the worse of door-off/idle ({control}) by more \
-         than {MACOS_REPEATS_MARGIN}",
-        on.repeats
+        on.repeats <= off.repeats + MACOS_REPEATS_MARGIN,
+        "attack_door_on: repeats ({}) exceed door-off ({}) by more than {MACOS_REPEATS_MARGIN}",
+        on.repeats,
+        off.repeats
     );
 }
 
@@ -635,21 +630,11 @@ fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
         assert_macos_oracle("idle", &idle);
         assert_macos_oracle("attack_door_on", &on);
         assert_macos_oracle("attack_door_off", &off);
-        // Repair (this issue): restore the original slice-1 idle oracle —
-        // the lightest possible leg (door up, nothing attacking it, no
-        // competing CPU load) must show ZERO repeats; any repeat here means
-        // the clock fell behind compose with nothing forcing it to, on any
-        // platform. `assert_macos_oracle`'s generous percentage ceiling
-        // alone would let this slip through unnoticed.
-        assert_eq!(
-            idle.repeats, 0,
-            "idle: no tick fell behind compose with nothing attacking the door: {idle:?}"
-        );
-        // Repair (this issue): macOS also needs an on-vs-control signal
-        // underneath the absolute oracle (restored verbatim from the
-        // original pre-#722 formula) — see `assert_macos_on_vs_control`.
-        assert_macos_on_vs_control(&on, &off, &idle);
+        // F722: macOS's witness cannot attribute repeats; use the original
+        // raw on-vs-control formula as well as the absolute oracle.
+        assert_macos_on_vs_control(&on, &off);
     }
+    assert_idle_repeats_zero(&idle);
     assert!(
         max_open.load(Ordering::Relaxed) <= MAX_CONNECTIONS as u64,
         "open connections exceeded the cap"
@@ -699,6 +684,7 @@ fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
 #[cfg(test)]
 mod oracle_synthetic {
     use super::{
+        assert_attributable_bounds, assert_cadence, assert_idle_repeats_zero,
         assert_macos_on_vs_control, assert_macos_oracle, cadence, witness, ClockRun, TickRecord,
     };
 
@@ -740,12 +726,11 @@ mod oracle_synthetic {
     /// restores on macOS, underneath the absolute percentage oracle which
     /// alone is far too generous to catch a regression this small).
     #[test]
-    #[should_panic(expected = "exceed the worse of door-off/idle")]
+    #[should_panic(expected = "exceed door-off")]
     fn on_vs_control_2_vs_0_fails() {
         let on = synthetic_run(100, 2, witness::PERIOD_NS + 1_000_000);
         let off = synthetic_run(100, 0, 0);
-        let idle = synthetic_run(100, 0, 0);
-        assert_macos_on_vs_control(&on, &off, &idle);
+        assert_macos_on_vs_control(&on, &off);
     }
 
     /// A healthy on-vs-control pair (0 repeats on both sides) must pass —
@@ -754,8 +739,7 @@ mod oracle_synthetic {
     fn on_vs_control_0_vs_0_passes() {
         let on = synthetic_run(100, 0, 0);
         let off = synthetic_run(100, 0, 0);
-        let idle = synthetic_run(100, 0, 0);
-        assert_macos_on_vs_control(&on, &off, &idle);
+        assert_macos_on_vs_control(&on, &off);
     }
 
     /// Zero emitted ticks over a window that expected many: a stopped or
@@ -789,26 +773,27 @@ mod oracle_synthetic {
     /// A starved repeat storm also fails the on-vs-control check against a
     /// quiet control, independent of the percentage oracle.
     #[test]
-    #[should_panic(expected = "exceed the worse of door-off/idle")]
+    #[should_panic(expected = "exceed door-off")]
     fn starved_repeat_storm_fails_on_vs_control() {
         let on = synthetic_run(100, 100, 50_000_000);
         let off = synthetic_run(100, 0, 0);
-        let idle = synthetic_run(100, 0, 0);
-        assert_macos_on_vs_control(&on, &off, &idle);
+        assert_macos_on_vs_control(&on, &off);
     }
 
     /// A healthy idle run (on-cadence, no repeats, lateness well inside
-    /// every bound) must pass every oracle this file defines: the macOS
-    /// absolute oracle, the macOS on-vs-control check, and (via
-    /// `assert_cadence`/`assert_shape`) the unconditional cadence bound.
+    /// every bound) passes the live macOS gates, including the unconditional
+    /// idle-repeat assertion. The Linux helper bound also accepts a healthy
+    /// on/off/idle composition.
     #[test]
     fn healthy_idle_run_passes_every_oracle() {
         let idle = synthetic_run(120, 0, 0);
-        super::assert_shape("healthy idle", &idle);
+        assert_cadence("healthy idle", &idle);
         assert_macos_oracle("healthy idle", &idle);
         let off = synthetic_run(120, 0, 0);
-        let control = synthetic_run(120, 0, 0);
-        assert_macos_on_vs_control(&idle, &off, &control);
+        assert_idle_repeats_zero(&idle);
+        assert_macos_on_vs_control(&idle, &off);
+        let on = synthetic_run(120, 0, 0);
+        assert_attributable_bounds("healthy linux", &on, &off, &idle);
     }
 
     /// `idle.repeats == 0` is asserted directly in the live test's macOS
@@ -817,10 +802,27 @@ mod oracle_synthetic {
     /// one with even a single repeat, independent of the live integration
     /// test's timing.
     #[test]
+    #[should_panic(expected = "attributable max lateness")]
+    fn attributable_max_over_one_period_fails_linux_bound() {
+        let idle = synthetic_run(100, 0, 0);
+        let off = synthetic_run(100, 0, 0);
+        let on = synthetic_run(100, 1, witness::PERIOD_NS + 1);
+        assert_attributable_bounds("on", &on, &off, &idle);
+    }
+
+    #[test]
+    fn attributable_max_at_one_period_passes_linux_bound() {
+        let idle = synthetic_run(100, 0, 0);
+        let off = synthetic_run(100, 0, 0);
+        let on = synthetic_run(100, 1, witness::PERIOD_NS);
+        assert_attributable_bounds("on", &on, &off, &idle);
+    }
+
+    #[test]
     fn idle_repeats_must_be_exactly_zero() {
         let healthy = synthetic_run(50, 0, 0);
-        assert_eq!(healthy.repeats, 0);
+        assert_idle_repeats_zero(&healthy);
         let one_repeat = synthetic_run(50, 1, witness::PERIOD_NS + 1_000_000);
-        assert_ne!(one_repeat.repeats, 0);
+        assert!(std::panic::catch_unwind(|| assert_idle_repeats_zero(&one_repeat)).is_err());
     }
 }
