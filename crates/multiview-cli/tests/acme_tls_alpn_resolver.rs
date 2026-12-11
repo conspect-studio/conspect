@@ -47,11 +47,10 @@ impl SiteService for FixedSite {
     }
 }
 
-/// An explicit `ring` crypto provider for the test TLS client (distinct from
-/// the server side's `aws-lc-rs`, matching the design note's "ring or
-/// aws-lc provider" allowance for the test client).
+/// An explicit `aws-lc-rs` crypto provider for the test TLS client, matching
+/// the server-side provider and the design note's provider allowance.
 fn client_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 #[derive(Debug)]

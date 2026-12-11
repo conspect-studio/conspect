@@ -215,7 +215,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -224,7 +224,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
 /// One HTTP/1.1 GET over TLS to the TCP door; the raw response head.
 async fn tcp_get(addr: SocketAddr, path: &str) -> String {
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -257,8 +257,11 @@ async fn h3(udp: u16) -> Client {
         "[::1]:0".parse().unwrap(),
         SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, udp)),
         "localhost",
-        client::insecure_client_config(Arc::new(rustls::crypto::ring::default_provider()), b"h3")
-            .unwrap(),
+        client::insecure_client_config(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            b"h3",
+        )
+        .unwrap(),
         TIMEOUT,
     )
     .await
@@ -434,8 +437,11 @@ async fn behind_proxy_refuses_quic_from_a_trusted_proxy_source() {
     let run = door.run.as_ref().unwrap();
     let endpoint = noq::Endpoint::client("[::1]:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(
-        client::insecure_client_config(Arc::new(rustls::crypto::ring::default_provider()), b"h3")
-            .unwrap(),
+        client::insecure_client_config(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            b"h3",
+        )
+        .unwrap(),
     );
     let connecting = endpoint
         .connect(

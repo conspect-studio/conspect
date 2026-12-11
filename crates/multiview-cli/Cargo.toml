@@ -213,9 +213,8 @@ allocation-counter = "0.8"
 # adds no new license/advisory surface.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Test-only TLS client for the front-door TCP door's ACME TLS-ALPN-01
-# resolver wiring test (#290/#291): a rustls client with an EXPLICIT `ring`
-# provider (distinct from the server side's `aws-lc-rs`, matching the design
-# note's "ring or aws-lc provider" allowance) that negotiates the
+# resolver wiring test (#290/#291): a rustls client with an EXPLICIT `aws-lc-rs`
+# provider matching the server side. It negotiates the
 # `acme-tls/1` ALPN and inspects the leaf it receives. All three are already
 # in the lock via `multiview-frontdoor`'s dev-deps / `multiview-control`'s
 # `tls` feature; no new crate. Also used by `tests/tls_cli.rs` (rcgen: a

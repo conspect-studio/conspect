@@ -159,6 +159,7 @@ impl GpuContext {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("multiview-compositor device"),
+            default_queue: wgpu::QueueDescriptor::default(),
             required_features,
             // Request the ADAPTER's real limits, not `downlevel_defaults()`
             // (WebGL2 floor: max_texture_dimension_2d = 2048). A 4K canvas needs
