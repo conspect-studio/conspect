@@ -374,6 +374,27 @@ impl LeaseStore {
         pinned: &PinnedKey,
         now: DateTime<Utc>,
     ) -> Result<Lease, InstallError> {
+        let lease = self.check_binding(binding, pinned, now)?;
+        self.publish_binding(binding, now);
+        Ok(lease)
+    }
+
+    /// Validate a binding exactly as [`LeaseStore::install_binding`] does —
+    /// signature, fingerprint continuity and grant staleness — **without**
+    /// publishing anything. The store is never touched.
+    ///
+    /// A durable producer (the `POST /licence/lease` route) calls this first so
+    /// that a binding is persisted only after it is known to verify, then calls
+    /// `install_binding` to apply it.
+    ///
+    /// # Errors
+    /// The same typed [`InstallError`] `install_binding` would return.
+    pub fn check_binding(
+        &self,
+        binding: &LeaseBinding,
+        pinned: &PinnedKey,
+        now: DateTime<Utc>,
+    ) -> Result<Lease, InstallError> {
         // 1. Verify the Ed25519 signature against the pinned key, BOUND to the
         //    binding's `instance_binding_id`. The signature covers the binding id
         //    (a presence tag + length-prefixed bytes), so a grafted/tampered or
@@ -415,19 +436,17 @@ impl LeaseStore {
             }
         }
         let _ = now; // `now` reserved for a future not-yet-valid check; staleness is grant-ordered.
+        Ok(binding.entitlement.lease.clone())
+    }
 
-        // 4. Install — publish the ENTIRE snapshot (entitlement + install instant +
-        //    fingerprint score + binding anchor) under ONE lock write, so a
-        //    concurrent reader can NEVER observe a torn state (lease present while
-        //    the binding anchor is still absent). That torn window would make a
-        //    device with a freshly-installed lease look "fresh" to the heartbeat
-        //    client and skip the cross-instance-replay guard. EVERY install surface
-        //    (heartbeat, control-route + offline file-drop uploads, mesh relay)
-        //    converges here, so `current_binding_id()` reflects the installed lease
-        //    the instant `current()` does. A binding-less producer (`None`) simply
-        //    anchors no identity. A poisoned lock is recovered by replacing the
-        //    inner value (the store is a single-value cache; no invariant to lose).
-        let lease = binding.entitlement.lease.clone();
+    /// Publish an already-validated binding (see [`LeaseStore::check_binding`]).
+    fn publish_binding(&self, binding: &LeaseBinding, now: DateTime<Utc>) {
+        // Publish the ENTIRE snapshot (entitlement + install instant + fingerprint
+        // score + binding anchor) under ONE lock write, so a concurrent reader can
+        // NEVER observe a torn state (lease present while the binding anchor is
+        // still absent). EVERY install surface (heartbeat, control-route + offline
+        // file-drop uploads, mesh relay) converges here. A poisoned lock is
+        // recovered by replacing the inner value (single-value cache).
         let snapshot = Installed {
             entitlement: binding.entitlement.clone(),
             at: now,
@@ -438,7 +457,6 @@ impl LeaseStore {
             Ok(mut guard) => *guard = Some(snapshot),
             Err(poisoned) => *poisoned.into_inner() = Some(snapshot),
         }
-        Ok(lease)
     }
 
     /// The current computed status at the store's injected clock, or `None` when
