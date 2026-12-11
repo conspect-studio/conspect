@@ -1034,10 +1034,13 @@ pub struct SharedSocket {
     pub peers: Option<PeerHook>,
 }
 
-/// A rustls server configuration (TLS 1.3, `ring`, the provider the MoQ
-/// listener already uses) from the `MULTIVIEW_MOQ_CERTIFICATE` /
-/// `_PRIVATE_KEY` PEM files, for the front door's HTTP/3 endpoint when no
-/// site certificate is configured (slice 2). The files are opened with the
+/// A rustls server configuration (TLS 1.3, `aws-lc-rs`) from the
+/// `MULTIVIEW_MOQ_CERTIFICATE` / `MULTIVIEW_MOQ_PRIVATE_KEY` PEM files.
+/// Rustls 0.23.48 deprecates `ring`'s `default_provider`; `aws-lc-rs` aligns
+/// with the existing control/server TLS provider and supports provider changes
+/// that prefer post-quantum key exchange.
+/// The files supply the front door's HTTP/3 endpoint when no site certificate
+/// is configured (slice 2). The files are opened with the
 /// same checks as the listener (`O_NOFOLLOW`, regular files, the key not
 /// readable by group/other) and read through the opened descriptors.
 ///
@@ -1078,7 +1081,7 @@ pub fn server_tls_from_files(
         anyhow::ensure!(!chain.is_empty(), "empty certificate chain");
         let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&read(key, true)?)
             .map_err(|_| anyhow::anyhow!("unparsable private key"))?;
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         Ok(rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
