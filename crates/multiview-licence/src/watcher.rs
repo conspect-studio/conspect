@@ -230,3 +230,56 @@ fn render_install_error(err: &InstallError) -> String {
         }
     }
 }
+
+/// Durably persist a **verified** binding into `dir` so the boot-time watcher
+/// restores it after a restart (issue #758).
+///
+/// Write-before-apply: the caller must validate the binding with
+/// [`LeaseStore::check_binding`] first. The bytes are written to a temporary
+/// file in `dir`, flushed with `fsync`, then atomically renamed to a
+/// content-addressed `.lease` name, and the directory is synced. A storage
+/// failure returns `Err` and leaves no published file behind, so the caller
+/// fails closed rather than reporting a memory-only success.
+///
+/// # Errors
+/// Returns a message describing the failing storage step.
+pub fn persist_binding(dir: &Path, binding: &LeaseBinding) -> Result<PathBuf, String> {
+    use std::io::Write;
+
+    let bytes = binding
+        .to_cbor()
+        .map_err(|e| format!("encode failed: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create lease dir failed: {e}"))?;
+
+    // Deterministic name from the verified lease: the serial and grant instant.
+    // A replay of the same grant rewrites the same file (idempotent); a newer
+    // grant gets a new name, and the store's staleness check still applies.
+    let lease = &binding.entitlement.lease;
+    let stem: String = lease
+        .serial
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let granted = lease.granted_at.timestamp_nanos_opt().unwrap_or(0);
+    let final_path = dir.join(format!("api-{stem}-{granted}.lease"));
+    let tmp_path = dir.join(format!(".api-{stem}-{granted}.lease.tmp"));
+
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp_path, &final_path)?;
+        std::fs::File::open(dir)?.sync_all()
+    };
+    if let Err(err) = write() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("durable write failed: {err}"));
+    }
+    Ok(final_path)
+}

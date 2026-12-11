@@ -1277,10 +1277,13 @@ async fn run_pipeline_until_ctrl_c(
                 // supervised ingest_loop the startup path builds.
                 ingest: Some(pipeline.live_ingest_spawner()),
                 live_apply,
-                licence: Some(multiview_control::LicenceState::new(
-                    Arc::clone(&plane.store),
-                    plane.pinned.clone(),
-                )),
+                licence: Some(
+                    multiview_control::LicenceState::new(
+                        Arc::clone(&plane.store),
+                        plane.pinned.clone(),
+                    )
+                    .with_lease_dir(multiview_cli::licence::lease_dir_from_env()),
+                ),
                 mesh: Some(Arc::clone(&plane.mesh)),
                 source_events: Some(pipeline.source_event_reader()),
                 #[cfg(feature = "webrtc-native")]

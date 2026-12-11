@@ -311,6 +311,23 @@ pub(crate) async fn install_lease(
     };
 
     let now = state.licence.store.now();
+    // Validate without publishing, persist the verified binding into the boot-
+    // watched lease directory, then apply. A storage failure fails closed: the
+    // store is untouched and no memory-only success is reported (issue #758).
+    if let Err(err) = state.licence.store.check_binding(&binding, pinned, now) {
+        return install_error_problem(&err).into_response();
+    }
+    let Some(dir) = state.licence.lease_dir.as_deref() else {
+        return Problem::new(503, "lease_store_unavailable", "Lease store unavailable")
+            .with_detail("no durable lease directory is configured; the install was not applied")
+            .into_response();
+    };
+    if let Err(reason) = multiview_licence::watcher::persist_binding(dir, &binding) {
+        tracing::warn!(%reason, "lease install refused: durable write failed");
+        return Problem::new(503, "lease_store_unavailable", "Lease store unavailable")
+            .with_detail("the lease could not be persisted; the install was not applied")
+            .into_response();
+    }
     match state.licence.store.install_binding(&binding, pinned, now) {
         Ok(lease) => {
             let valid_to = lease.valid_to_rfc3339();

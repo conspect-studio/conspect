@@ -79,7 +79,68 @@ fn binding(key: &SigningKey, serial: &str, granted: DateTime<Utc>, score: u8) ->
 /// `now` so the computed ladder state is deterministic.
 fn licence_state(pinned: PinnedKey, now: DateTime<Utc>) -> LicenceState {
     let store = Arc::new(LeaseStore::with_clock(Arc::new(move || now)));
-    LicenceState::new(store, Some(pinned))
+    LicenceState::new(store, Some(pinned)).with_lease_dir(lease_dir("install"))
+}
+
+/// A unique durable lease directory for one test (issue #758).
+fn lease_dir(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::env::temp_dir().join(format!("conspect-ctrl-{tag}-{nanos}"))
+}
+
+#[tokio::test]
+async fn install_without_a_durable_lease_dir_fails_closed_and_applies_nothing() {
+    let (key, pinned) = keypair();
+    let now = epoch();
+    let store = Arc::new(LeaseStore::with_clock(Arc::new(move || now)));
+    let licence = LicenceState::new(Arc::clone(&store), Some(pinned));
+    let h = harness_with(|state| state.with_licence(licence));
+
+    let cbor = binding(&key, "serial-NODIR", now, 100)
+        .to_cbor()
+        .expect("encode binding");
+    let resp = send(
+        &h.router,
+        post_cbor("/api/v1/licence/lease", ADMIN_TOKEN, cbor),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no durable store means no memory-only success"
+    );
+    assert!(store.current().is_none(), "nothing is applied");
+}
+
+#[tokio::test]
+async fn install_with_an_unwritable_lease_dir_fails_closed_and_applies_nothing() {
+    let (key, pinned) = keypair();
+    let now = epoch();
+    let base = lease_dir("blocked");
+    std::fs::create_dir_all(&base).expect("base");
+    // A regular file where the lease directory should be: the durable write fails.
+    let blocker = base.join("not-a-dir");
+    std::fs::write(&blocker, b"x").expect("blocker");
+    let store = Arc::new(LeaseStore::with_clock(Arc::new(move || now)));
+    let licence = LicenceState::new(Arc::clone(&store), Some(pinned)).with_lease_dir(&blocker);
+    let h = harness_with(|state| state.with_licence(licence));
+
+    let cbor = binding(&key, "serial-BLOCKED", now, 100)
+        .to_cbor()
+        .expect("encode binding");
+    let resp = send(
+        &h.router,
+        post_cbor("/api/v1/licence/lease", ADMIN_TOKEN, cbor),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        store.current().is_none(),
+        "a storage failure applies nothing"
+    );
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// A `POST` with a Bearer token and a raw `application/cbor` body.
