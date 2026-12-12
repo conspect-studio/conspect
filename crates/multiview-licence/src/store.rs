@@ -398,6 +398,9 @@ impl LeaseStore {
     }
 
     /// Validate, durably persist, and publish one install under the store's writer fence.
+    ///
+    /// # Errors
+    /// Returns the validation error, or the persistence error before publication.
     pub fn install_binding_durable<E>(
         &self,
         binding: &LeaseBinding,
