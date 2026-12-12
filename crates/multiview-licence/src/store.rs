@@ -158,6 +158,12 @@ pub enum InstallError {
 }
 
 /// Error from a durable lease install transaction.
+///
+/// `Storage` means persistence failed before replacement and the store did not
+/// publish the binding. `AppliedButUncertain` means replacement is visible, its
+/// directory sync failed, and the store published the binding to match that file;
+/// callers must not interpret every error as "not applied". A retry of the same
+/// binding can complete file and directory sync without another replacement.
 #[derive(Debug, thiserror::Error)]
 pub enum DurableInstallError<E> {
     /// The binding failed validation.
