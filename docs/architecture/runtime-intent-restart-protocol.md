@@ -1,9 +1,11 @@
 # Runtime-intent restart protocol — design proposal (#744)
 
-Status: **proposal, not implemented**. This note gives the thirteen #744
-sub-issues (#747–#759) one shared protocol instead of thirteen independent
-ones, so each fix is reviewed against the same contract and the same test
-shape. It does not implement any sub-issue and changes no runtime code.
+Status: **proposal, not implemented or implementation guidance**. This note
+identifies risks and candidate design constraints for the thirteen #744
+sub-issues (#747–#759). It does not establish a safe protocol or make any
+route safe to implement by copying this document. Each sub-issue requires its
+own design review, route/bus audit, tests, and explicit acceptance of its
+failure and recovery semantics. This document changes no runtime code.
 
 ## Why one protocol, not thirteen ad hoc fixes
 
@@ -27,16 +29,17 @@ it:
   every stored schedule due in its current slot; an after-rename sync failure
   is reported as *indeterminate*, not silently "saved".
 * **API lease install** (issue #758, branch `ship/758/api-lease-durability`,
-  commit `7459c2ac9`, **not yet merged to `main`** — this precedent is cited
-  for its design shape only, not as completed work): validate without
-  publishing, persist into the boot-watched lease directory
-  (write-to-temp/fsync/rename), then apply; a storage failure or missing
-  directory returns 503 and applies nothing.
+  commit `7459c2ac9`, **not yet merged to `main`** — this is a distinct
+  signed-grant/license-install adapter, not a generic store precedent): its
+  grant verification, authorization and persistence boundary are specific to
+  lease installation. Do not copy its route or adapter for unrelated stores.
+  Consult its actual branch contract before citing it. Its storage-error
+  distinctions may inform discussion of atomic replacement, but do not imply
+  that it proves these routes safe.
 
-All thirteen sub-issues (#747–#759) are open; none is implemented or merged
-at the time of this proposal, including #758. Any later reference to one of
-them as "done" must be re-verified against its actual merge state, not
-assumed from this note.
+The source snapshot treats these sub-issues as open and unmerged, including
+#758. Re-verify current merge state before citing any as done. This proposal
+does not establish that their designs or implementations are safe.
 
 None of the remaining thirteen stores (switcher PGM/PVW, keyer on-air, routing
 takes, graphics playout, tally overrides, mesh relay, telemetry consent, alarm
@@ -75,30 +78,23 @@ not assumed solved by §§1–3's write/restore/fail-closed shape alone.
 
 A mutating route that changes an intent store performs, in order:
 
-1. Validate the request against the full in-scope contract (shape,
-   authorization, referenced-object existence) **before** any write — the
-   existing per-route checks are unchanged.
-2. Serialize the complete new record for that store (not a delta) with an
-   explicit version tag (`store_version`, independent of the schema version —
-   see Versioning below).
-3. Write it durably before the operation is applied or acknowledged:
-   temp-file-in-same-directory + `fsync` the file + atomic rename + `fsync`
-   the containing directory (`boot_model::write_atomic_checked`'s
-   `write_atomic_with_sync`, the same primitive `desired.json` and
-   `fill_refresh.rs`'s **normal store write** already use for every ordinary
-   create/update/replace of their main file).
-4. The route applies the change to the live runtime state only once the
-   write in step 3 is at least **visible** at its target path (the rename
-   completed) — never before. Visibility has two outcomes, both defined in
-   §3: a write that is visible *and* confirmed durable (directory fsync
-   succeeded) applies and returns an ordinary success; a write that is
-   visible but *not yet* confirmed durable (directory fsync failed) also
-   applies — the file and the live state must never diverge — but returns
-   the indeterminate outcome, not success. A write that never became visible
-   at all (failed before the rename) never applies and never returns success
-   or indeterminate; it is refused per §3. "Durable" in step 3 above
-   therefore means "visible, with or without a confirmed fsync"; a fully
-   unconfirmed, invisible write is refused, not applied.
+1. Acquire the per-store transaction fence before any state-dependent
+   validation. Validate the request against the full in-scope contract (shape,
+   authorization, referenced-object existence) before any write.
+2. Serialize the complete new record (not a delta) with an explicit version
+   tag (`store_version`, independent of schema version — see Versioning).
+3. Commit the complete record with the store's transaction/fencing mechanism.
+   A per-store serialization fence must cover validation against current state,
+   generation assignment, durable persistence, and publication. Do not release
+   the fence between validation and commit. For a filesystem adapter, use a
+   same-directory temp file, file `fsync`, atomic replacement, then directory
+   `fsync`; track replacement visibility and crash durability separately.
+4. Publish the committed generation to live state only after its commit point.
+   A pre-replacement failure means no publish and a refused request. If
+   replacement succeeds but directory `fsync` fails, the replacement is
+   visible but durability is unconfirmed: return indeterminate, not success.
+   Do not blindly roll back or allow a conflicting write. Keep the store fenced
+   until the adapter reconciles visible data and publication.
 
 **Do not use a no-replace rename (`RENAME_NOREPLACE`/`RENAME_EXCL`,
 `fill_refresh.rs`'s `write_no_replace`/`rename_no_replace`) for the normal
@@ -151,19 +147,19 @@ Boot reads the store's durable record(s), the same way `boot_model` reads
 
 ### 3. Fail-closed on storage failure
 
-* If the durable write in step (1.3) fails before the rename is visible
-  (`Before`/"fails to write the temp file" in `AtomicWriteError` terms), the
-  operation is refused: no store change, no live-state change, no "succeeded
-  in memory" response. The route returns a problem response (409/503 as
-  appropriate, matching the licence-lease precedent) naming the storage
-  failure, not a generic 500.
-* If the rename itself succeeds but the following directory `fsync` fails
-  (`AtomicWriteError::AfterRename`), the new content is visible on disk but
-  its durability is unconfirmed. Follow the fill-refresh precedent exactly:
-  apply the change in memory (the file and the live state must not diverge),
-  log at `error`, and report the outcome to the caller as **indeterminate**,
-  never as a plain "saved" 200/202. The next successful write of the same
-  store re-confirms durability.
+* A failure before atomic replacement (`AtomicWriteError::Before`) means the
+  record did not become visible. Refuse the request and do not publish it.
+* `AtomicWriteError::AfterRename` means replacement became visible, but the
+  directory `fsync` did not confirm crash durability. The outcome is
+  indeterminate, not success. Do not assume a later write automatically
+  resolves this condition. Keep the store fenced until the adapter reconciles
+  the visible generation, pending idempotency result, and publication. Permit
+  a new request only after reconciliation commits a known generation or
+  restores known-good data without violating the domain contract.
+* Do not copy #758's lease adapter as a generic implementation pattern. Its
+  signature and grant-validation boundary are specific to lease installation;
+  only atomic-replacement error distinctions may be relevant. Verify #758's
+  actual branch and contract before citing it.
 * A corrupt *existing* store at boot never resets silently to defaults (see
   §2); a storage-unavailable condition at boot for a store that is required
   for safe operation stops that sub-system's restore with a logged error, not
@@ -188,45 +184,46 @@ own snapshot) shows the thirteen routes split into two groups, not one:
   (#752), alarm `ack_alarm` (#753), source `start_source`/`stop_source`
   (#756), and licence `install_lease` (#758, read on its own unmerged branch).
 
-For the first group, the durable write happens under the same
-`IdempotencyKey` reservation `submit_accepted` already requires, so a retried
-request with the same key cannot double-write or produce two conflicting
-durable records — no new work needed beyond wiring the write into that
-existing admission path.
+An in-process `IdempotencyKey` reservation is not a durable idempotency
+record. It may suppress a concurrent duplicate while the process lives, but
+it cannot return the original result after restart or prevent a retry from
+re-applying after restart. Do not claim restart deduplication from the
+`submit_accepted` reservation or from replacing one latest-intent record.
 
-For the second group, adding the durable write without first deciding
-whether the route needs idempotency at all would be wrong: each of these six
-sub-issues must explicitly decide, and state in its own PR, whether its route
-(a) adds `IdempotencyKey` extraction the same way the first group already has
-it, matching `submit_accepted`'s pattern, or (b) documents why a durable
-replace-on-latest-intent write is safe without a request-level idempotency
-key (for instance because the write itself is naturally idempotent — the same
-accepted body always produces the same record, so a client-side retry
-converges on one record regardless of request de-duplication). This proposal
-does not assert idempotency-key coverage it has not verified, and does not
-pre-decide which of (a)/(b) each of the six routes should choose.
+Any route that promises retry deduplication MUST durably associate the key
+(scoped to authenticated principal and operation) with a request fingerprint
+and result state. Persist `Pending` before publishing an operation; persist
+`Committed` with the replayable result after its commit point. A matching
+retry returns the saved result without applying again; key reuse with a
+different fingerprint is rejected. Define pending recovery explicitly:
+resume safely, report indeterminate, or reconcile with a domain-specific
+query; never silently treat pending as new. Document retention limits. The
+intent record and idempotency result must share an atomic transaction or a
+documented crash-recovery protocol.
 
-* A later write to the same key (same store entry — e.g. the same tally
-  override, the same device mode) **supersedes** the earlier one; the durable
-  record always reflects the latest accepted intent, never an append-only log
-  the restore path must replay and reconcile. This matches `fill_refresh.rs`'s
-  `stored()`: "the latest intent of each (a staged replacement over the spec
-  still running)".
-* The HTTP acknowledgement (2xx) is only returned after the durable write
-  commits (§1) — never before, and never from a handler that returns success
-  optimistically while the write happens asynchronously afterward. An
-  indeterminate write (§3) acknowledges with the indeterminate outcome
-  encoded in the response body or a response header, not with a plain
-  success.
-* A duplicate-apply race (two requests racing the same key, a retry racing a
-  restart) is resolved by the existing idempotency reservation plus the
-  supersede rule: the durable store never ends up with two records for one
-  key, and a restore reads exactly one record per key.
+Routes without `IdempotencyKey` extraction must decide whether to add it or
+accept a weaker guarantee. Without a durable idempotency record, state that
+only process-local duplicate suppression applies (if present), restart
+deduplication is not provided, and retries may repeat an operation. Replacing
+the latest-intent record may converge to one state for repeated bodies, but
+does not prove one-time application or replay the original result. Never
+present replacement as equivalent to durable request idempotency.
+
+* A later write to the same store entry may supersede earlier intent only
+  under the serialization fence (§6). The durable record holds the latest
+  committed generation, not an append-only replay log.
+* Return success only after the declared commit point. Return indeterminate
+  if a commit may have happened but its outcome cannot be confirmed.
+* Test concurrent same-key requests, different-body key conflicts, restart
+  after `Pending`, restart after commit but before response delivery, and
+  replay of a committed result. Also assert any weaker guarantee where a route
+  offers no durable idempotency record.
 
 ### 5. Store-only mode (no state directory configured)
 
-Three existing precedents disagree on behavior with no state directory, and
-this protocol picks the fill-refresh answer as the default for new stores:
+Existing precedents differ on behavior with no state directory. This proposal
+suggests the fill-refresh refusal as a candidate default, not an established
+safe implementation rule. Each store needs a reviewed failure contract:
 
 * `fill_refresh.rs`: with no state directory, an **API** schedule write is
   refused outright ("fill refresh schedules cannot be saved on this server …
@@ -272,60 +269,57 @@ the write/restore/fail-closed machinery:
   schedules" call already run from, before the HTTP listener starts accepting
   the affected routes' traffic, so no request can observe a restored object as
   absent during the restore window.
+* **Per-store transaction fence and generation.** Serialize concurrent writes
+  to one store family across validation, state-dependent checks, generation
+  allocation, durable replacement, and publication. Atomic rename alone does
+  not prevent lost updates: handlers can validate against the same old value
+  and publish out of order. Allocate a monotonically increasing generation
+  under the fence; include it in the record and publication. Consumers must
+  reject stale generations. Async commands carry their generation, and each
+  consumer ignores any command older than its latest accepted generation.
+  Define generation recovery at startup and overflow behavior. Use a separate
+  fence for each store family; unrelated stores do not share a transaction.
 * A store family that is naturally a single scalar (telemetry consent,
   mesh relay opt-in, program run/stop intent) does not need a keyed map; its
   adapter still owns one durable file plus the same write-before-apply and
   fail-closed call shape.
-* **Synchronous-apply routes vs. bounded-async-mailbox routes — two adapter
-  shapes, not one.** §1 step 4 assumes the route itself applies the change to
-  live state before returning, the way `submit_accepted`'s callers (tally,
-  device mode, switcher/keyer, routing takes, run/stop) enqueue a command and
-  treat admission to the bus as the application boundary. That assumption
-  does not hold for every one of the thirteen routes. Media-player transport
-  (#759) is the clearest case: `media_players.rs`'s `load`/`cue`/`play`/
-  `pause`/`stop`/`seek` submit into a **bounded, per-player, two-class
-  transport mailbox** — state verbs conflated latest-wins, targeted load/
-  cue/seek a bounded drop-oldest FIFO — that the player thread drains
-  between frames, off the control-plane request entirely and with no
-  synchronous apply acknowledgment back to the route. `submit_accepted`'s
-  202 means "admitted to the bus," never "applied by the player." For such a
-  route, §1 step 4's "apply the change... and return success" cannot mean
-  "the player actually moved": it can only mean "the durable write
-  committed and the command was admitted to the bus without being shed."
-  Whether the player later actually reaches that state, and how a boot
-  restore reconciles a durably accepted intent against whatever transport
-  state the player thread independently recovers, is **not decided by this
-  protocol** and is out of scope for this note; each sub-issue whose route
-  has this bounded-mailbox shape (at minimum #759, and any other route
-  found to share it) must design and document, in its own PR, an explicit
-  per-route adapter contract covering: what "applied" means when admission
-  and execution are decoupled; what happens to the durable record when the
-  bus sheds the command after a successful write (the write already
-  committed — does the record then describe an intent the engine never
-  executed, and if so how is that surfaced to the next restore or to the
-  operator); and how a restored durable intent is reconciled against
-  independently-recovered engine-owned state (for #759 specifically, ADR-0057
-  currently treats loaded asset, transport and position as engine-owned,
-  non-persisted state — reconciling that boundary is this protocol's open
-  question, not its answer). This note's write-before-apply/fail-closed/
-  restore shape (§§1–3) still applies to the durable-write half of such a
-  route; only the apply/acknowledgment half needs a route-specific decision
-  this note does not make.
+* **Asynchronous consumers and command-bus capacity — every route needs an
+  explicit contract.** A successful durable write followed by a failed or
+  shed bus submission is not a successful operation and must not produce a
+  plain 2xx. Classify every route and each downstream bus/queue: state its
+  capacity and overflow policy, whether submit can fail after persistence,
+  and whether the route can roll back, retain a pending intent for retry, or
+  must return indeterminate. Cover switcher, keyer, routing, graphics, tally,
+  mesh, telemetry, alarm, device, source, run/stop, media-player, and lease
+  install routes. Do not audit only the media-player mailbox. A route may
+  acknowledge admission only after the bounded bus accepts the command, and
+  must state that admission is not execution.
+
+  Media-player transport (#759) shows the risk: `media_players.rs` submits
+  load/cue/play/pause/stop/seek into a bounded per-player, two-class mailbox
+  drained between frames, with no synchronous apply acknowledgment. State
+  verbs use conflated latest-wins behavior; targeted load/cue/seek use a
+  bounded drop-oldest FIFO. This describes one route only; it does not prove
+  the behavior or capacity of other buses. A durable record may remain after
+  submit rejection and then describe unexecuted intent. The route must surface
+  that condition and reconcile it on retry or restore. ADR-0057 treats loaded
+  asset, transport, and position as engine-owned state. This proposal does not
+  resolve that boundary or make any route implementation safe by itself.
 
 ### 7. Storage failure tests
 
-Every sub-issue's restart regression test (required by its own acceptance)
-is paired with a storage-failure test using the same two injection points
-`fill_refresh.rs`'s and `desired.json`'s own merged test suites already use: a
-write failure *before* the rename becomes visible (temp-file create or write
-fails) and a failure *after* the rename but during the directory `fsync`. The
-first asserts the refusal: no store change, no live-state change, a typed
-failure response. The second asserts the indeterminate-but-applied outcome:
-the live state changed, the response says indeterminate, and the store
-content is visible (matching §3). Reuse the existing injectable
-`AtomicWriteError`-style seam (`fill_refresh.rs`'s `self.write` field being a
-fault-injectable closure in tests) rather than inventing a new fault-injection
-mechanism per store.
+Every sub-issue must test restart recovery and each route must test its store
+fence, generation ordering, and downstream bus result. Inject failures before
+replacement and after replacement but before directory `fsync`. The first
+case must refuse without publication. The second must return indeterminate
+and exercise reconciliation; do not assert safe publication merely because
+the file is visible. Also test bus rejection after persistence, queue overflow,
+and retry/recovery for each route's actual capacity and overflow policy. Test
+concurrent updates that validate against the same old state and prove that
+generations publish in order. Where a route offers durable idempotency, test
+concurrent retries and restart recovery for `Pending` and `Committed` results.
+Use a fault-injection seam appropriate to each store; do not assume one
+existing closure fits all.
 
 ### 8. Versioning and migration
 
@@ -406,9 +400,11 @@ mechanism per store.
   "stopped due to a fault" vs. "stopped by the operator") before committing
   to the two-state record.
 * **Decoupled admission vs. apply (§6, most acute for #759).** This note's
-  write-before-apply/fail-closed/restore shape (§§1–3) is unconditionally
-  safe to use for the durable-write half of any of the thirteen routes. It
-  does **not** by itself make any route's *application* safe, correct, or
+  write/restore shape (§§1–3) does not by itself make even the durable-write
+  half safe for any route. Per-store transaction fencing, generation
+  publication, bus outcomes, and durable idempotency are required where
+  applicable. It does **not** by itself make any route's *application* safe,
+  correct, or
   even well-defined when admission (the durable write, the bus submit) and
   apply (the player thread, or any other off-request consumer, actually
   changing state) are decoupled, as they are for media-player transport
