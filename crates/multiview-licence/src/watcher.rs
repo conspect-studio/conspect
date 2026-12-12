@@ -131,15 +131,16 @@ impl LeaseDirectoryWatcher {
                 let granted = std::fs::read(&path)
                     .ok()
                     .and_then(|bytes| LeaseBinding::from_bytes(&bytes).ok())
-                    .map(|binding| binding.entitlement.lease.granted_at)
-                    .unwrap_or(DateTime::UNIX_EPOCH);
+                    .map_or(DateTime::UNIX_EPOCH, |binding| {
+                        binding.entitlement.lease.granted_at
+                    });
                 let is_api = path
                     .file_name()
                     .is_some_and(|name| name == "api-current.lease");
                 (granted, is_api, path)
             })
             .collect();
-        candidates.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        candidates.sort_by_key(|candidate| (candidate.0, candidate.1));
 
         for (_, _, path) in candidates {
             let Some(token) = seen_token(&path) else {
