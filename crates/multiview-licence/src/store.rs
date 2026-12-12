@@ -423,8 +423,8 @@ impl LeaseStore {
     /// Validate a binding exactly as [`LeaseStore::install_binding`] does —
     /// signature, fingerprint continuity and grant staleness — **without**
     /// publishing anything. This is a point-in-time validation: callers that need
-    /// atomic validation and publication must use [`LeaseStore::transaction`] or
-    /// [`LeaseStore::install_binding_durable`].
+    /// atomic validation and publication must use [`LeaseStore::install_binding`]
+    /// or [`LeaseStore::install_binding_durable`].
     ///
     /// # Errors
     /// The same typed [`InstallError`] `install_binding` would return.
