@@ -1,5 +1,11 @@
 # Operator-change restart classification (issue #744)
 
+The shared write-before-apply / validated-restore / fail-closed shape every
+sub-issue below should follow is proposed in
+[`runtime-intent-restart-protocol.md`](runtime-intent-restart-protocol.md).
+That note is a design proposal, not an implementation; it does not change this
+table's classifications.
+
 Observation vs intent: device status, discovery, cast sessions, pollers and process caches are observations and need no restart guarantee; operator intent (a change the operator expects to remain after restart) does. The memory-only rows below are intent.
 
 Scope: focused static source trace at `origin/main` `e18880116e6f25a233ac9df6f3fe73f2d081d084`. “Persisted” means durable accepted intent or an explicit durable snapshot is restored at boot; `active.toml` alone is observational and fail-soft. This is not a complete trace of every AppState field or runtime test.
