@@ -33,15 +33,15 @@ relevant, but they are **not equivalent precedents** for this protocol:
   tradeoffs are specific to fill-refresh and are not asserted for config-backed
   collections or the protocol proposed here.
 * **API lease install** (issue #758) is a separate signed-grant/license-install
-  adapter. The cited adapter is unmerged and unsafe as a precedent: its
-  `persist_binding` performs rename followed by directory sync in one function,
-  and any post-rename sync error returns `Err` even though the new `.lease` is
-  already visible. Do not copy or cite that adapter as evidence of safe
-  persistence. No atomic-replacement guarantees from this protocol transfer
-  to it, and none of its guarantees transfer to this protocol.
+  adapter. Its current implementation reports a post-rename directory-sync
+  failure as `AppliedButUncertain`: it publishes the visible binding, returns
+  HTTP 503, and requires a retry of the same binding to confirm durability. This
+  endpoint-specific behavior is not evidence that the protocol proposed here is
+  implemented or safe to copy. No atomic-replacement guarantees from this
+  protocol transfer to it, and none of its guarantees transfer to this protocol.
 
-The #758 adapter is not a precedent for this proposal. This note does not
-establish that its design or implementation is safe.
+The #758 adapter remains separate from this proposal. This note does not
+establish that its design or implementation is a safe pattern for other stores.
 
 None of the remaining thirteen stores (switcher PGM/PVW, keyer on-air, routing
 takes, graphics playout, tally overrides, mesh relay, telemetry consent, alarm
@@ -168,12 +168,11 @@ Boot reads the store's durable record(s), the same way `boot_model` reads
   the visible generation, pending idempotency result, and publication. Permit
   a new request only after reconciliation commits a known generation or
   restores known-good data without violating the domain contract.
-* The #758 lease adapter is unmerged and unsafe as a precedent: its
-  `persist_binding` renames the `.lease` file and then syncs its directory in
-  one function. A post-rename sync error returns `Err` while the new file is
-  already visible. No atomic-replacement guarantees transfer between that
-  adapter and this protocol; do not use it as an implementation pattern or
-  evidence of safe persistence.
+* The #758 lease adapter uses separate, endpoint-specific handling: after
+  rename, a directory-sync failure yields `AppliedButUncertain`, publishes the
+  visible binding, and returns HTTP 503 for an identical retry. This does not
+  establish the protocol proposed here or make the lease adapter a safe pattern
+  for other stores. No atomic-replacement guarantees transfer between them.
 * A corrupt *existing* store at boot never resets silently to defaults (see
   §2); a storage-unavailable condition at boot for a store that is required
   for safe operation stops that sub-system's restore with a logged error, not
@@ -196,7 +195,8 @@ own snapshot) shows the thirteen routes split into two groups, not one:
 * **Does NOT currently extract `IdempotencyKey`**: graphics `cue`/`take`/
   `clear`/`next` (#749), mesh `set_relay` (#751), telemetry `set_consent`
   (#752), alarm `ack_alarm` (#753), source `start_source`/`stop_source`
-  (#756), and licence `install_lease` (#758, read on its own unmerged branch).
+  (#756), and licence `install_lease` (#758, whose endpoint-specific durable
+  behavior is tracked separately).
 
 An in-process `IdempotencyKey` reservation is not a durable idempotency
 record. It may suppress a concurrent duplicate while the process lives, but
