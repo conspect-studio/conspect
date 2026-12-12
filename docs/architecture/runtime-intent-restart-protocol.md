@@ -64,9 +64,10 @@ shape); UI/API surface changes; the config-collection and fill-refresh paths
 above. The config-collection `desired.json` path is a **partial/unsafe precedent**,
 not evidence that this protocol is satisfied: `BeforeRename` returns a repository
 failure without publication, while `AfterRename` returns `CommitIndeterminate`
-(503) after the replacement is visible, and its caller still invokes
-`model.set_accepted(desired)` for both outcomes. It neither guarantees no
-accepted-state mutation on failure nor fences and reconciles the visible
+(503) after the replacement is visible. Its caller invokes
+`model.set_accepted(desired)` on success and on that `AfterRename` outcome, but
+not on `BeforeRename`. Thus the indeterminate failure can mutate accepted state;
+the path does not fence and reconcile the visible
 post-rename generation. Do not tell implementers that path meets this protocol
 until it is reconciled. The fill-refresh path has separate semantics and is not
 being certified here.
