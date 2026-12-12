@@ -89,7 +89,7 @@ A mutating route that changes an intent store performs, in order:
    applies — the file and the live state must never diverge — but returns
    the indeterminate outcome, not success. A write that never became visible
    at all (failed before the rename) never applies and never returns success
-   or indeterminate; it is refused per §3. "Durable" in step 3's heading
+   or indeterminate; it is refused per §3. "Durable" in step 3 above
    therefore means "visible, with or without a confirmed fsync"; a fully
    unconfirmed, invisible write is refused, not applied.
 
