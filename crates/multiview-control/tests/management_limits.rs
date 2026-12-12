@@ -71,22 +71,21 @@ async fn the_served_control_plane_rate_limits_per_source_ip() {
         },
     ));
 
-    // First request from the loopback client is within the per-IP burst of 1.
-    assert_eq!(
-        http_get_status(addr, "/api/v1/openapi.json")
-            .await
-            .as_deref(),
-        Some("200"),
-        "first request should be admitted"
+    // Launch both requests together so the assertion cannot accidentally cross the
+    // one-second refill boundary on a heavily loaded CI runner. Exactly one request
+    // must consume the single-token burst; the other must be rejected, regardless of
+    // which connection wins the scheduler race. This still proves ConnectInfo reaches
+    // the per-IP guard over a genuine socket.
+    let (first, second) = tokio::join!(
+        http_get_status(addr, "/api/v1/openapi.json"),
+        http_get_status(addr, "/api/v1/openapi.json"),
     );
-    // The second request (same source IP, immediately) exceeds the burst → 429.
-    // Proves ConnectInfo reached the per-IP guard over a real socket.
+    let mut statuses = [first, second];
+    statuses.sort();
     assert_eq!(
-        http_get_status(addr, "/api/v1/openapi.json")
-            .await
-            .as_deref(),
-        Some("429"),
-        "second request from the same IP should be rate-limited"
+        statuses,
+        [Some("200".to_owned()), Some("429".to_owned())],
+        "one concurrent request should be admitted and the other rate-limited"
     );
 
     shutdown_tx.send(()).unwrap();
