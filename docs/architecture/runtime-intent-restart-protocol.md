@@ -62,6 +62,13 @@ This note does not re-decide intent-vs-observation for the thirteen rows —
 each sub-issue already carries that decision from the classification table.
 It only standardizes *how* a confirmed-intent store is made durable.
 
+Also out of scope, and **not resolved by this note**: the application-side
+boundary for a route whose admission (durable write, bus submit) and apply
+(a separate consumer thread actually changing state) are decoupled — see §6
+and "Decoupled admission vs. apply" below. This affects at least #759
+(media-player transport) and must be designed and reviewed per sub-issue,
+not assumed solved by §§1–3's write/restore/fail-closed shape alone.
+
 ## Protocol shape
 
 ### 1. Durable write-before-apply
@@ -269,6 +276,41 @@ the write/restore/fail-closed machinery:
   mesh relay opt-in, program run/stop intent) does not need a keyed map; its
   adapter still owns one durable file plus the same write-before-apply and
   fail-closed call shape.
+* **Synchronous-apply routes vs. bounded-async-mailbox routes — two adapter
+  shapes, not one.** §1 step 4 assumes the route itself applies the change to
+  live state before returning, the way `submit_accepted`'s callers (tally,
+  device mode, switcher/keyer, routing takes, run/stop) enqueue a command and
+  treat admission to the bus as the application boundary. That assumption
+  does not hold for every one of the thirteen routes. Media-player transport
+  (#759) is the clearest case: `media_players.rs`'s `load`/`cue`/`play`/
+  `pause`/`stop`/`seek` submit into a **bounded, per-player, two-class
+  transport mailbox** — state verbs conflated latest-wins, targeted load/
+  cue/seek a bounded drop-oldest FIFO — that the player thread drains
+  between frames, off the control-plane request entirely and with no
+  synchronous apply acknowledgment back to the route. `submit_accepted`'s
+  202 means "admitted to the bus," never "applied by the player." For such a
+  route, §1 step 4's "apply the change... and return success" cannot mean
+  "the player actually moved": it can only mean "the durable write
+  committed and the command was admitted to the bus without being shed."
+  Whether the player later actually reaches that state, and how a boot
+  restore reconciles a durably accepted intent against whatever transport
+  state the player thread independently recovers, is **not decided by this
+  protocol** and is out of scope for this note; each sub-issue whose route
+  has this bounded-mailbox shape (at minimum #759, and any other route
+  found to share it) must design and document, in its own PR, an explicit
+  per-route adapter contract covering: what "applied" means when admission
+  and execution are decoupled; what happens to the durable record when the
+  bus sheds the command after a successful write (the write already
+  committed — does the record then describe an intent the engine never
+  executed, and if so how is that surfaced to the next restore or to the
+  operator); and how a restored durable intent is reconciled against
+  independently-recovered engine-owned state (for #759 specifically, ADR-0057
+  currently treats loaded asset, transport and position as engine-owned,
+  non-persisted state — reconciling that boundary is this protocol's open
+  question, not its answer). This note's write-before-apply/fail-closed/
+  restore shape (§§1–3) still applies to the durable-write half of such a
+  route; only the apply/acknowledgment half needs a route-specific decision
+  this note does not make.
 
 ### 7. Storage failure tests
 
@@ -363,6 +405,25 @@ mechanism per store.
   its implementer should confirm there is no needed third state (e.g.
   "stopped due to a fault" vs. "stopped by the operator") before committing
   to the two-state record.
+* **Decoupled admission vs. apply (§6, most acute for #759).** This note's
+  write-before-apply/fail-closed/restore shape (§§1–3) is unconditionally
+  safe to use for the durable-write half of any of the thirteen routes. It
+  does **not** by itself make any route's *application* safe, correct, or
+  even well-defined when admission (the durable write, the bus submit) and
+  apply (the player thread, or any other off-request consumer, actually
+  changing state) are decoupled, as they are for media-player transport
+  (#759): the route enqueues into a bounded, frame-cadence-drained mailbox
+  with no synchronous apply acknowledgment, and ADR-0057 currently treats
+  the player's loaded asset, transport mode and position as engine-owned
+  state this protocol does not reconcile. Resolving that reconciliation —
+  what "applied" means, what a shed-after-write record means, how a
+  restored intent meets independently-recovered engine state, and what
+  restart-time seek/position semantics are correct — is **explicitly left
+  to #759's own design and review**, not decided or expanded here. This
+  note's contribution to #759 is limited to the durable-write/restore/
+  fail-closed shape of §§1–3 and the adapter-shape question named in §6; it
+  is not sufficient on its own for a safe #759 implementation, and must not
+  be read as resolving #759's admission/apply boundary.
 
 This note makes no implementation claim; it is reviewed and revised before any
 of the thirteen sub-issues cites it as settled.
