@@ -422,15 +422,13 @@ impl LeaseStore {
 
     /// Validate a binding exactly as [`LeaseStore::install_binding`] does —
     /// signature, fingerprint continuity and grant staleness — **without**
-    /// publishing anything. The store is never touched.
-    ///
-    /// A durable producer (the `POST /licence/lease` route) calls this first so
-    /// that a binding is persisted only after it is known to verify, then calls
-    /// `install_binding` to apply it.
+    /// publishing anything. This is a point-in-time validation: callers that need
+    /// atomic validation and publication must use [`LeaseStore::transaction`] or
+    /// [`LeaseStore::install_binding_durable`].
     ///
     /// # Errors
     /// The same typed [`InstallError`] `install_binding` would return.
-    pub fn check_binding(
+    pub(crate) fn check_binding(
         &self,
         binding: &LeaseBinding,
         pinned: &PinnedKey,

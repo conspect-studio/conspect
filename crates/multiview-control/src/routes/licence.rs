@@ -37,6 +37,7 @@ use axum::Json;
 use multiview_licence::challenge::{ChallengeCounters, ChallengeFile};
 use multiview_licence::store::{InstallError, LeaseBinding, LicenceStatusView};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::auth::{Action, Principal};
 use crate::error::ControlResult;
@@ -316,15 +317,28 @@ pub(crate) async fn install_lease(
             .with_detail("no durable lease directory is configured; the install was not applied")
             .into_response();
     };
-    // The store holds its shared producer fence across current-state validation,
-    // atomic persistence, and publication. No competing heartbeat or mesh update
-    // can install a stale generation between these steps.
-    match state
-        .licence
-        .store
-        .install_binding_durable(&binding, pinned, now, || {
-            multiview_licence::watcher::persist_binding(dir, &binding).map(|_| ())
-        }) {
+    // The store transaction serializes validation, durable persistence, and
+    // publication against every producer so no competing update can race this
+    // generation. Disk I/O must not block the async executor worker.
+    let store = Arc::clone(&state.licence.store);
+    let pinned = pinned.clone();
+    let dir = dir.to_path_buf();
+    let install = tokio::task::spawn_blocking(move || {
+        store.install_binding_durable(&binding, &pinned, now, || {
+            multiview_licence::watcher::persist_binding(&dir, &binding).map(|_| ())
+        })
+    })
+    .await;
+    let install = match install {
+        Ok(result) => result,
+        Err(err) => {
+            tracing::error!(%err, "lease install worker failed");
+            return Problem::new(503, "lease_store_unavailable", "Lease store unavailable")
+                .with_detail("the lease install worker failed; the install was not applied")
+                .into_response();
+        }
+    };
+    match install {
         Err(multiview_licence::store::DurableInstallError::Install(err)) => {
             install_error_problem(&err).into_response()
         }

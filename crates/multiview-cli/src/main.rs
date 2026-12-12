@@ -1282,8 +1282,7 @@ async fn run_pipeline_until_ctrl_c(
                         Arc::clone(&plane.store),
                         plane.pinned.clone(),
                     )
-                    .with_lease_dir(multiview_cli::licence::lease_dir_from_env())
-                    .with_lease_writer(Arc::clone(&plane.lease_writer)),
+                    .with_lease_dir(multiview_cli::licence::lease_dir_from_env()),
                 ),
                 mesh: Some(Arc::clone(&plane.mesh)),
                 source_events: Some(pipeline.source_event_reader()),
@@ -1835,8 +1834,7 @@ async fn run_software_until_ctrl_c(
                         Arc::clone(&plane.store),
                         plane.pinned.clone(),
                     )
-                    .with_lease_dir(multiview_cli::licence::lease_dir_from_env())
-                    .with_lease_writer(Arc::clone(&plane.lease_writer)),
+                    .with_lease_dir(multiview_cli::licence::lease_dir_from_env()),
                 ),
                 mesh: Some(Arc::clone(&plane.mesh)),
                 source_events: None,
