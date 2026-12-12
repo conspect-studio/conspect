@@ -158,7 +158,13 @@ fn post_cbor(path: &str, token: &str, body: Vec<u8>) -> Request<Body> {
 async fn install_then_get_shows_tier_and_computed_ladder_state() {
     let (key, pinned) = keypair();
     let now = epoch();
-    let h = harness_with(|state| state.with_licence(licence_state(pinned, now)));
+    let durable_dir = lease_dir("route-restart");
+    let store = Arc::new(LeaseStore::with_clock(Arc::new(move || now)));
+    let h = harness_with(|state| {
+        state.with_licence(
+            LicenceState::new(Arc::clone(&store), Some(pinned)).with_lease_dir(durable_dir.clone()),
+        )
+    });
 
     // Before any install the resource is an honest `licensed: false` 200.
     let resp = send(&h.router, support::get("/api/v1/licence", ADMIN_TOKEN)).await;
@@ -208,6 +214,31 @@ async fn install_then_get_shows_tier_and_computed_ladder_state() {
     assert_eq!(post["status"]["lease"]["serial"], "serial-CTRL01");
     assert_eq!(post["status"]["config_locked"], false);
     assert_eq!(post["status"]["watermark"], false);
+
+    // A fresh store and router over the same lease directory model a process restart.
+    let lease_path = durable_dir.clone();
+    let restart_store = Arc::new(LeaseStore::with_clock(Arc::new(move || now)));
+    // Reuse the issuer public key from the original signed binding.
+    let restart_pinned = PinnedKey::from_verifying_key(&key.verifying_key());
+    let restart_licence = LicenceState::new(restart_store.clone(), Some(restart_pinned.clone()))
+        .with_lease_dir(lease_path.clone());
+    let restart_h = harness_with(|state| state.with_licence(restart_licence));
+    let watcher = multiview_licence::watcher::LeaseDirectoryWatcher::new(
+        lease_path.clone(),
+        restart_pinned,
+        restart_store.clone(),
+    );
+    assert!(
+        matches!(watcher.poll_once(now), multiview_licence::watcher::PollOutcome::Installed { ref serial } if serial == "serial-CTRL01")
+    );
+    let restarted = send(
+        &restart_h.router,
+        support::get("/api/v1/licence", VIEWER_TOKEN),
+    )
+    .await;
+    let restarted_body = body_json(restarted).await;
+    assert_eq!(restarted_body["status"]["lease"]["serial"], "serial-CTRL01");
+    let _ = std::fs::remove_dir_all(lease_path);
 }
 
 #[tokio::test]

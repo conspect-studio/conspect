@@ -250,12 +250,25 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// restores it after a restart (issue #758).
 ///
 /// The store transaction validates while holding its writer fence, then calls
-/// this writer before publication. The binding is one replaceable generation;
-/// storage failure leaves memory unpublished and the caller fails closed.
+/// this writer before publication. Atomic rename is the commit point: before it,
+/// errors mean no apply; after it, return success because the visible file is
+/// authoritative and a refusal would contradict the state read by watchers/boot.
+/// A failed directory sync after rename is logged; crash persistence is uncertain.
 ///
 /// # Errors
 /// Returns a message describing the failing storage step.
 pub fn persist_binding(dir: &Path, binding: &LeaseBinding) -> Result<PathBuf, String> {
+    persist_binding_with(dir, binding, |_| std::fs::File::open(dir)?.sync_all())
+}
+
+/// Persist a binding with an injectable post-replacement durability barrier.
+/// The hook is used to test the crash-consistency boundary deterministically.
+#[doc(hidden)]
+pub fn persist_binding_with(
+    dir: &Path,
+    binding: &LeaseBinding,
+    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<PathBuf, String> {
     let bytes = binding
         .to_cbor()
         .map_err(|e| format!("encode failed: {e}"))?;
@@ -296,16 +309,21 @@ pub fn persist_binding(dir: &Path, binding: &LeaseBinding) -> Result<PathBuf, St
         // API grant over the latest attempted generation.
         std::fs::rename(&temp_path, &final_path)?;
         replaced = true;
-        std::fs::File::open(dir)?.sync_all()
+        sync_directory(&dir)?;
+        Ok(())
     })();
     if let Err(err) = result {
         let _ = std::fs::remove_file(&temp_path);
-        let stage = if replaced {
-            "after atomic replacement; visibility is indeterminate"
-        } else {
-            "before atomic replacement"
-        };
-        return Err(format!("durable write failed {stage}: {err}"));
+        if replaced {
+            // Rename is the commit point. Once the authoritative path is visible,
+            // report success even if the directory durability barrier fails: a
+            // refusal would contradict the state that the watcher and boot read.
+            tracing::warn!(path = %final_path.display(), error = %err, "lease replacement visible but directory sync failed");
+            return Ok(final_path);
+        }
+        return Err(format!(
+            "durable write failed before atomic replacement: {err}"
+        ));
     }
     Ok(final_path)
 }

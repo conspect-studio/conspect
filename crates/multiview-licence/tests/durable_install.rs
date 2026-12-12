@@ -22,7 +22,9 @@ use multiview_licence::entitlement::{
 use multiview_licence::lease::{Lease, LeaseSource};
 use multiview_licence::store::{LeaseBinding, LeaseStore};
 use multiview_licence::verify::{PinnedKey, SignedLease};
-use multiview_licence::watcher::{persist_binding, LeaseDirectoryWatcher, PollOutcome};
+use multiview_licence::watcher::{
+    persist_binding, persist_binding_with, LeaseDirectoryWatcher, PollOutcome,
+};
 use multiview_licence::ACTIVATION_WINDOW_DAYS;
 
 fn epoch() -> DateTime<Utc> {
@@ -114,6 +116,48 @@ fn a_corrupt_persisted_file_is_rejected_and_never_half_applied() {
         "corrupt state is rejected, got {outcome:?}"
     );
     assert!(fresh.current().is_none(), "no half-applied lease");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn post_rename_directory_sync_failure_reports_applied_visible_state_truthfully() {
+    let (key, pinned) = keypair();
+    let now = epoch();
+    let dir = temp_dir("post-rename-sync");
+    let store = LeaseStore::with_clock(Arc::new(move || now));
+    let incoming = binding(&key, "serial-VISIBLE", now);
+    let persisted = persist_binding_with(&dir, &incoming, |_| {
+        Err(std::io::Error::other("injected directory fsync failure"))
+    });
+
+    assert!(
+        persisted.is_ok(),
+        "rename commits visible state despite failed directory durability barrier"
+    );
+    let path = dir.join("api-current.lease");
+    assert!(path.is_file(), "the authoritative path is visible");
+    store
+        .install_binding_durable(&incoming, &pinned, now, || {
+            persist_binding_with(&dir, &incoming, |_| {
+                Err(std::io::Error::other("injected directory fsync failure"))
+            })
+            .map(|_| ())
+        })
+        .expect("visible post-rename state must be applied, not falsely refused");
+    assert_eq!(
+        store.current().expect("live lease").lease.serial,
+        "serial-VISIBLE"
+    );
+
+    let fresh = Arc::new(LeaseStore::with_clock(Arc::new(move || now)));
+    let watcher = LeaseDirectoryWatcher::new(dir.clone(), pinned, Arc::clone(&fresh));
+    assert!(
+        matches!(watcher.poll_once(now), PollOutcome::Installed { ref serial } if serial == "serial-VISIBLE")
+    );
+    assert_eq!(
+        fresh.current().expect("boot-restored lease").lease.serial,
+        "serial-VISIBLE"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
