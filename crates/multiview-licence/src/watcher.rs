@@ -120,19 +120,28 @@ impl LeaseDirectoryWatcher {
 
         let mut installed: Option<String> = None;
         let mut rejected = 0_usize;
-        // Process API intent after drop-ins for deterministic ties. Grant order
-        // decides authority: newer valid leases remain installed; stale ones fail.
-        let mut candidates: Vec<PathBuf> = entries
+        // Process grants in ascending signed grant time. This removes the
+        // filesystem's unspecified iteration order from which valid lease wins.
+        // API intent sorts after a drop-in at an equal grant time.
+        let mut candidates: Vec<(DateTime<Utc>, bool, PathBuf)> = entries
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| is_candidate(path))
+            .map(|path| {
+                let granted = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| LeaseBinding::from_bytes(&bytes).ok())
+                    .map(|binding| binding.entitlement.lease.granted_at)
+                    .unwrap_or(DateTime::UNIX_EPOCH);
+                let is_api = path
+                    .file_name()
+                    .is_some_and(|name| name == "api-current.lease");
+                (granted, is_api, path)
+            })
             .collect();
-        candidates.sort_by_key(|path| {
-            path.file_name()
-                .is_some_and(|name| name == "api-current.lease")
-        });
+        candidates.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
 
-        for path in candidates {
+        for (_, _, path) in candidates {
             let Some(token) = seen_token(&path) else {
                 continue;
             };

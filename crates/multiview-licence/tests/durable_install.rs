@@ -186,7 +186,7 @@ fn post_rename_directory_sync_failure_returns_uncertain_and_reconciles_live_stat
 }
 
 #[test]
-fn newer_drop_in_binding_can_supersede_older_api_candidate() {
+fn newer_drop_in_binding_wins_independent_of_directory_order() {
     let (key, pinned) = keypair();
     let now = epoch();
     let dir = temp_dir("api-authority");
