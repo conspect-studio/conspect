@@ -139,6 +139,17 @@ pub struct EntitlementPlane {
     heartbeat_client: std::sync::OnceLock<std::sync::Arc<HeartbeatClient<ConspectHttpServer>>>,
 }
 
+/// The configured lease directory: [`LEASE_DIR_ENV`] or [`DEFAULT_LEASE_DIR`].
+/// The same directory the boot watcher restores from (issue #758).
+#[must_use]
+pub fn lease_dir_from_env() -> std::path::PathBuf {
+    std::env::var(LEASE_DIR_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_LEASE_DIR.to_owned())
+        .into()
+}
+
 impl EntitlementPlane {
     /// Assemble the entitlement plane from the process environment: read the
     /// pinned key from [`PUBKEY_ENV`] (hex), build the shared store, and — when a

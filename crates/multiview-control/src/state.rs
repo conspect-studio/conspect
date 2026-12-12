@@ -91,6 +91,11 @@ pub struct LicenceState {
     /// it serves an empty-but-well-formed challenge (zeroed counters, no digests)
     /// so the endpoint never fails and never leaks an identifier.
     pub challenge: Option<ChallengeFile>,
+    /// The boot-watched lease directory an API install is durably written into
+    /// before it is applied (issue #758), or `None` when the deployment has no
+    /// durable lease directory. With `None` the install route fails closed
+    /// rather than reporting a memory-only success.
+    pub lease_dir: Option<std::path::PathBuf>,
 }
 
 impl LicenceState {
@@ -102,6 +107,7 @@ impl LicenceState {
             store,
             pinned,
             challenge: None,
+            lease_dir: None,
         }
     }
 
@@ -111,6 +117,14 @@ impl LicenceState {
     #[must_use]
     pub fn with_challenge(mut self, challenge: ChallengeFile) -> Self {
         self.challenge = Some(challenge);
+        self
+    }
+
+    /// Attach the durable lease directory an API install writes before applying
+    /// (issue #758).
+    #[must_use]
+    pub fn with_lease_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.lease_dir = Some(dir.into());
         self
     }
 }
