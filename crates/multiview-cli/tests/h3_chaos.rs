@@ -173,7 +173,7 @@ fn site() -> axum::Router {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 async fn connect(udp: u16) -> Option<Client> {

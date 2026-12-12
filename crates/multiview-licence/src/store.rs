@@ -27,7 +27,7 @@
 //! threshold, reject a stale (older) grant, then install. One code path, one set
 //! of typed rejections.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -157,6 +157,37 @@ pub enum InstallError {
     },
 }
 
+/// Error from a durable lease install transaction.
+///
+/// `Storage` means persistence failed before replacement and the store did not
+/// publish the binding. `AppliedButUncertain` means replacement is visible, its
+/// directory sync failed, and the store published the binding to match that file;
+/// callers must not interpret every error as "not applied". A retry of the same
+/// binding can complete file and directory sync without another replacement.
+#[derive(Debug, thiserror::Error)]
+pub enum DurableInstallError<E> {
+    /// The binding failed validation.
+    #[error("lease rejected: {0}")]
+    Install(#[source] InstallError),
+    /// Persistence failed before the authoritative file became visible.
+    #[error("durable lease storage failed before replacement")]
+    Storage(E),
+    /// The authoritative file is visible and live state was reconciled, but its
+    /// directory entry durability is uncertain. The caller must not acknowledge
+    /// success and may retry the same binding.
+    #[error("lease is visible and applied but directory durability is uncertain")]
+    AppliedButUncertain(E),
+}
+
+/// Result of a persistence attempt after the writer has made its decision.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DurableWrite<E> {
+    /// File contents and the containing directory were synced.
+    Durable,
+    /// Replacement is visible, but syncing its directory failed.
+    VisibleButUncertain(E),
+}
+
 /// The licensed-vs-detected hardware class pair, rendered on the licence
 /// resource (brief §11 endpoint 3: `hardware_class{licensed,detected}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +289,8 @@ pub struct LeaseStore {
     gpus_in_use: RwLock<u32>,
     /// The injected clock; the store never reads a system clock directly.
     clock: Clock,
+    /// Serializes state-dependent validation and publication across every producer.
+    transaction: Mutex<()>,
 }
 
 impl Default for LeaseStore {
@@ -285,6 +318,7 @@ impl LeaseStore {
             installed: RwLock::new(None),
             gpus_in_use: RwLock::new(0),
             clock,
+            transaction: Mutex::new(()),
         }
     }
 
@@ -374,6 +408,63 @@ impl LeaseStore {
         pinned: &PinnedKey,
         now: DateTime<Utc>,
     ) -> Result<Lease, InstallError> {
+        let _transaction = match self.transaction.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let lease = self.check_binding(binding, pinned, now)?;
+        self.publish_binding(binding, now);
+        Ok(lease)
+    }
+
+    /// Validate, durably persist, and publish one install under the store's writer fence.
+    ///
+    /// # Errors
+    /// Returns the validation error, or the persistence error before publication.
+    pub fn install_binding_durable<E>(
+        &self,
+        binding: &LeaseBinding,
+        pinned: &PinnedKey,
+        now: DateTime<Utc>,
+        persist: impl FnOnce() -> Result<DurableWrite<E>, E>,
+    ) -> Result<Lease, DurableInstallError<E>> {
+        let _transaction = match self.transaction.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let lease = self
+            .check_binding(binding, pinned, now)
+            .map_err(DurableInstallError::Install)?;
+        match persist() {
+            Ok(DurableWrite::Durable) => {
+                self.publish_binding(binding, now);
+                Ok(lease)
+            }
+            Ok(DurableWrite::VisibleButUncertain(error)) => {
+                // The file is already the boot/watcher authority. Reconcile the
+                // live snapshot before returning a non-success outcome, so a 503
+                // never leaves disk and this process describing different leases.
+                self.publish_binding(binding, now);
+                Err(DurableInstallError::AppliedButUncertain(error))
+            }
+            Err(error) => Err(DurableInstallError::Storage(error)),
+        }
+    }
+
+    /// Validate a binding exactly as [`LeaseStore::install_binding`] does —
+    /// signature, fingerprint continuity and grant staleness — **without**
+    /// publishing anything. This is a point-in-time validation: callers that need
+    /// atomic validation and publication must use [`LeaseStore::install_binding`]
+    /// or [`LeaseStore::install_binding_durable`].
+    ///
+    /// # Errors
+    /// The same typed [`InstallError`] `install_binding` would return.
+    pub(crate) fn check_binding(
+        &self,
+        binding: &LeaseBinding,
+        pinned: &PinnedKey,
+        now: DateTime<Utc>,
+    ) -> Result<Lease, InstallError> {
         // 1. Verify the Ed25519 signature against the pinned key, BOUND to the
         //    binding's `instance_binding_id`. The signature covers the binding id
         //    (a presence tag + length-prefixed bytes), so a grafted/tampered or
@@ -415,19 +506,17 @@ impl LeaseStore {
             }
         }
         let _ = now; // `now` reserved for a future not-yet-valid check; staleness is grant-ordered.
+        Ok(binding.entitlement.lease.clone())
+    }
 
-        // 4. Install — publish the ENTIRE snapshot (entitlement + install instant +
-        //    fingerprint score + binding anchor) under ONE lock write, so a
-        //    concurrent reader can NEVER observe a torn state (lease present while
-        //    the binding anchor is still absent). That torn window would make a
-        //    device with a freshly-installed lease look "fresh" to the heartbeat
-        //    client and skip the cross-instance-replay guard. EVERY install surface
-        //    (heartbeat, control-route + offline file-drop uploads, mesh relay)
-        //    converges here, so `current_binding_id()` reflects the installed lease
-        //    the instant `current()` does. A binding-less producer (`None`) simply
-        //    anchors no identity. A poisoned lock is recovered by replacing the
-        //    inner value (the store is a single-value cache; no invariant to lose).
-        let lease = binding.entitlement.lease.clone();
+    /// Publish an already-validated binding (see [`LeaseStore::check_binding`]).
+    fn publish_binding(&self, binding: &LeaseBinding, now: DateTime<Utc>) {
+        // Publish the ENTIRE snapshot (entitlement + install instant + fingerprint
+        // score + binding anchor) under ONE lock write, so a concurrent reader can
+        // NEVER observe a torn state (lease present while the binding anchor is
+        // still absent). EVERY install surface (heartbeat, control-route + offline
+        // file-drop uploads, mesh relay) converges here. A poisoned lock is
+        // recovered by replacing the inner value (single-value cache).
         let snapshot = Installed {
             entitlement: binding.entitlement.clone(),
             at: now,
@@ -438,7 +527,6 @@ impl LeaseStore {
             Ok(mut guard) => *guard = Some(snapshot),
             Err(poisoned) => *poisoned.into_inner() = Some(snapshot),
         }
-        Ok(lease)
     }
 
     /// The current computed status at the store's injected clock, or `None` when

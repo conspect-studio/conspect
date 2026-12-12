@@ -145,7 +145,7 @@ impl PlaneMap {
 #[derive(Debug)]
 struct WgpuReadback {
     device: wgpu::Device,
-    submission: wgpu::SubmissionIndex,
+    submission: Option<wgpu::SubmissionIndex>,
     planes: [PlaneMap; 2],
 }
 
@@ -155,7 +155,7 @@ impl PendingReadback for WgpuReadback {
         // zero budget is a non-blocking `Poll`.
         let poll_type = match wait {
             Some(timeout) if !timeout.is_zero() => wgpu::PollType::Wait {
-                submission_index: Some(self.submission.clone()),
+                submission_index: self.submission.clone(),
                 timeout: Some(timeout),
             },
             _ => wgpu::PollType::Poll,
@@ -338,6 +338,7 @@ impl GpuCompositor {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
                 view_formats: &[],
             });
             std::sync::Mutex::new(OverlayResources {
@@ -808,6 +809,7 @@ impl GpuCompositor {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::R8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         });
@@ -1001,7 +1003,10 @@ impl GpuCompositor {
                 wgpu::TextureFormat::R8Unorm,
             )
         });
-        let y_array_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let y_array_view = y_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..wgpu::TextureViewDescriptor::default()
+        });
         let uv_tex = SurfacePool::grow_texture(uv_array, alloc_count, uv_need, |d| {
             tile_plane_texture(
                 device,
@@ -1010,7 +1015,10 @@ impl GpuCompositor {
                 wgpu::TextureFormat::Rg8Unorm,
             )
         });
-        let uv_array_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let uv_array_view = uv_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..wgpu::TextureViewDescriptor::default()
+        });
 
         // Straight R8 alpha array (ADR-0058): grow-only on the max ALPHA-tile
         // extent + alpha-tile count; a 1x1x1 placeholder while every tile is
@@ -1680,6 +1688,7 @@ fn tile_plane_texture(
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
         view_formats: &[],
     })
 }
@@ -1699,6 +1708,7 @@ fn linear_canvas_texture(device: &wgpu::Device, dim: Dim2) -> wgpu::Texture {
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     })
 }
@@ -1724,6 +1734,7 @@ fn nv12_out_texture(
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     })
 }

@@ -1741,9 +1741,10 @@ export interface paths {
          *     rejection: `signature_invalid` (422), `fingerprint_mismatch` (409),
          *     `lease_stale` (409). A binding that is not well-formed CBOR is a `422`
          *     `malformed_binding` (bad-inputs-are-the-purpose). When no issuer key has been
-         *     pinned, the install is refused with a `409` `no_pinned_key`. A rejection never
-         *     degrades the machine — the previously-installed (or empty) state stays put
-         *     (fail toward leniency).
+         *     pinned, the install is refused with a `409` `no_pinned_key`. Storage errors
+         *     return `503`; uncertain directory durability returns `503` after live state
+         *     is reconciled to the visible binding, and the client can retry that binding.
+         *     Rejections never degrade the machine (fail toward leniency).
          */
         post: operations["install_lease"];
         delete?: never;
@@ -4112,7 +4113,7 @@ export interface components {
         };
         /** @description An IS-05 **activation** block: when a staged change takes effect. */
         Activation: {
-            mode?: null | components["schemas"]["ActivationMode"];
+            mode?: components["schemas"]["ActivationMode"] | null;
             /**
              * @description The requested activation time (TAI `<seconds>:<nanoseconds>`), for a
              *     scheduled mode.
@@ -4192,7 +4193,7 @@ export interface components {
         ApplyLayoutRequest: {
             /** @description The layout id to make active on the running multiview. */
             layout: string;
-            target?: null | components["schemas"]["ApplyLayoutTarget"];
+            target?: components["schemas"]["ApplyLayoutTarget"] | null;
         };
         /** @description Where `apply-layout` sends the layout when `target` is present (#307). */
         ApplyLayoutTarget: {
@@ -4299,7 +4300,7 @@ export interface components {
              *     (ADR-R005 §4.3), in output order. Always empty on `GET`.
              */
             outputs_updated?: components["schemas"]["OutputsUpdatedEntryDoc"][];
-            routing?: null | components["schemas"]["AudioRoutingDoc"];
+            routing?: components["schemas"]["AudioRoutingDoc"] | null;
             /**
              * @description `"prog"` + every declared discrete track, in declaration order — the
              *     set per-output `audio.tracks` selections resolve against.
@@ -4350,7 +4351,7 @@ export interface components {
         };
         /** @description Request body for `PUT .../events/automation`: the rule, or `null` to remove it. */
         AutomationPut: {
-            rule?: null | components["schemas"]["EventAutomationRuleDoc"];
+            rule?: components["schemas"]["EventAutomationRuleDoc"] | null;
         };
         /** @description Public status of one source's automation. */
         AutomationStatus: {
@@ -4382,7 +4383,7 @@ export interface components {
             executor_running: boolean;
             /** @description Bounded action log, newest first. */
             log: components["schemas"]["AutomationLogEntry"][];
-            rule?: null | components["schemas"]["EventAutomationRuleDoc"];
+            rule?: components["schemas"]["EventAutomationRuleDoc"] | null;
             /** @description Live executor status. */
             status: components["schemas"]["AutomationStatus"];
         };
@@ -4404,7 +4405,7 @@ export interface components {
             decode_resize?: boolean | null;
             /** @description The backend kind. */
             kind: components["schemas"]["BackendKind"];
-            max_resolution?: null | components["schemas"]["BackendResolution"];
+            max_resolution?: components["schemas"]["BackendResolution"] | null;
             /** @description The pipeline stage this entry describes. */
             stage: components["schemas"]["PipelineStage"];
         };
@@ -4580,7 +4581,7 @@ export interface components {
              *     has been removed and every URL masked.
              */
             config?: unknown;
-            diagnostics?: null | components["schemas"]["Diagnostics"];
+            diagnostics?: components["schemas"]["Diagnostics"] | null;
             /**
              * @description The incident markers in the window, present iff `incidents` (or
              *     `diagnostics`) was requested.
@@ -4708,6 +4709,12 @@ export interface components {
         CaptureMode: "steps" | "realtime";
         /** @description `GET /api/v1/cast/config`. */
         CastConfigDoc: {
+            /**
+             * @description `[cast] android_tv`: the web sender sets `androidReceiverCompatible`, so a
+             *     cast to an Android TV with the Conspect app installed launches it
+             *     (ADR-0114 slice 6).
+             */
+            android_tv: boolean;
             /** @description The custom message namespace. */
             namespace: string;
             /** @description The cast outputs this principal may use. */
@@ -4717,9 +4724,7 @@ export interface components {
              *     `null` = none registered (use Google's Default Media Receiver).
              */
             receiver_app_id?: string | null;
-            /** @description `[cast] android_tv`: set the Cast SDK `androidReceiverCompatible` option (default false). */
-            android_tv?: boolean;
-            receiver_last_fetch?: null | components["schemas"]["ReceiverFetch"];
+            receiver_last_fetch?: components["schemas"]["ReceiverFetch"] | null;
             /** @description Where the receiver app is served (`/cast/receiver/`). */
             receiver_path: string;
         };
@@ -4777,7 +4782,7 @@ export interface components {
              *     error reason, e.g. `ERROR`, `FINISHED`), while not playing.
              */
             idle_reason?: string | null;
-            last_report?: null | components["schemas"]["ReceiverReport"];
+            last_report?: components["schemas"]["ReceiverReport"] | null;
             /**
              * @description The device-reachable media URL the session LOADs. For a session
              *     that plays a cast stream the token is redacted:
@@ -4821,6 +4826,13 @@ export interface components {
             content_type: string;
             /**
              * Format: int64
+             * @description Coded packets the cast output's sink did not receive since the run
+             *     started (each loss publishes an `EXT-X-DISCONTINUITY`). A rising
+             *     figure while a receiver plays explains its rebuffering.
+             */
+            dropped_packets: number;
+            /**
+             * Format: int64
              * @description When the token expires unless a playlist is fetched (Unix ms).
              */
             expires_unix_ms: number;
@@ -4834,7 +4846,7 @@ export interface components {
             hls_video_segment_format: string;
             /** @description The stream id (not a secret). */
             id: string;
-            last_report?: null | components["schemas"]["ReceiverReport"];
+            last_report?: components["schemas"]["ReceiverReport"] | null;
             /** @description The cast output's API id. */
             output: string;
             /**
@@ -4844,14 +4856,14 @@ export interface components {
             path?: string | null;
             /** @description A receiver can start now. */
             ready: boolean;
-            receiver?: null | components["schemas"]["ReceiverProbe"];
+            receiver?: components["schemas"]["ReceiverProbe"] | null;
             /**
              * Format: int64
              * @description Video segments published (Google's Default Media Receiver starts
              *     slowly on a young playlist: wait for 8).
              */
             segments: number;
-            transport?: null | components["schemas"]["Transport"];
+            transport?: components["schemas"]["Transport"] | null;
         };
         /** @description The `POST /api/v1/cast/sessions/{id}/volume` request body. */
         CastVolumeRequest: {
@@ -4924,12 +4936,12 @@ export interface components {
          */
         ClockFaceDoc: "analog" | "digital" | "dual";
         CloudflareRelayConfig: {
-            upstreams?: null | components["schemas"]["CloudflareUpstreams"];
+            upstreams?: components["schemas"]["CloudflareUpstreams"] | null;
         };
         CloudflareRequest: {
             account_id: string;
             auth_domain?: string | null;
-            config?: null | components["schemas"]["CloudflareRelayConfig"];
+            config?: components["schemas"]["CloudflareRelayConfig"] | null;
             /** @description auto creates a missing managed relay on reconcile; manual only observes. */
             mode?: string | null;
             name?: string | null;
@@ -4988,7 +5000,7 @@ export interface components {
         CompositorCapability: {
             /** @description The composite-usability class. */
             class: components["schemas"]["CompositorClass"];
-            device_type?: null | components["schemas"]["CompositorDeviceType"];
+            device_type?: components["schemas"]["CompositorDeviceType"] | null;
             /** @description The adapter's driver string — present only when an adapter resolved. */
             driver?: string | null;
         };
@@ -5039,7 +5051,7 @@ export interface components {
             active?: components["schemas"]["TransportParams"][];
             /** @description Whether the endpoint is master-enabled. */
             master_enable?: boolean;
-            staged?: null | components["schemas"]["ConnectionRequest"];
+            staged?: components["schemas"]["ConnectionRequest"] | null;
             /**
              * @description The TAI instant (`<seconds>:<nanoseconds>`) the pending change was staged
              *     at, captured so an `ActivateScheduledRelative` offset has a base to
@@ -5193,7 +5205,7 @@ export interface components {
             status: string;
             /** @description Item ids bound to this source. */
             used_by: string[];
-            weather?: null | components["schemas"]["WeatherLocationView"];
+            weather?: components["schemas"]["WeatherLocationView"] | null;
         };
         /**
          * @description `OpenAPI` mirror of `multiview_config::DetectionZone` (normalized
@@ -5258,7 +5270,7 @@ export interface components {
              *     (`warning`/`minor`/`major`/`critical`); absent disables the alarm.
              */
             alarm_on_offline?: string | null;
-            auth?: null | components["schemas"]["DeviceAuthDoc"];
+            auth?: components["schemas"]["DeviceAuthDoc"] | null;
             /** @description The desired converged work mode (driver vocabulary, e.g. `decoder`). */
             desired_mode?: string | null;
             /** @description Human-friendly display name. */
@@ -5267,7 +5279,7 @@ export interface components {
             driver: components["schemas"]["DeviceDriverDoc"];
             /** @description Stable device id; may be omitted (the path id is injected). */
             id?: string | null;
-            reconnect?: null | components["schemas"]["ReconnectPolicyDoc"];
+            reconnect?: components["schemas"]["ReconnectPolicyDoc"] | null;
             /**
              * Format: int32
              * @description The explicit spare decode index targeted by an index-scoped `zowietek`
@@ -5567,6 +5579,11 @@ export interface components {
              * @description When it was reported (Unix ms).
              */
             at_unix_ms: number;
+            /**
+             * @description What the receiver saw (`no frame for 2 s`, a player error), at most
+             *     [`MAX_DETAIL`] printable ASCII characters; `None` from older receivers.
+             */
+            detail?: string | null;
             /**
              * Format: int64
              * @description The receiver's figure for it (ms), if any.
@@ -6091,7 +6108,7 @@ export interface components {
             key?: string | null;
             /** @description Operator-facing name. */
             name: string;
-            style?: null | components["schemas"]["StyleDoc"];
+            style?: components["schemas"]["StyleDoc"] | null;
             /** @description Template id. */
             template: string;
         };
@@ -6171,7 +6188,7 @@ export interface components {
             source_pts?: number | null;
             /** @description One-line decoded summary. */
             summary: string;
-            timing?: null | components["schemas"]["JournalTiming"];
+            timing?: components["schemas"]["JournalTiming"] | null;
             /** @description Transport context. */
             transport: components["schemas"]["JournalTransport"];
         };
@@ -6206,7 +6223,7 @@ export interface components {
             airs_end_at?: string | null;
             /** @description How the time was derived. */
             class: components["schemas"]["JournalTimingClass"];
-            clock_source?: null | components["schemas"]["JournalClockSource"];
+            clock_source?: components["schemas"]["JournalClockSource"] | null;
             /**
              * Format: int64
              * @description Declared duration.
@@ -6306,10 +6323,10 @@ export interface components {
              *     only); `""` clears it. Downstream keyers only (`keyer-usk` on a USK).
              */
             color?: string | null;
-            family?: null | components["schemas"]["KeyerFamilyWire"];
+            family?: components["schemas"]["KeyerFamilyWire"] | null;
             /** @description `keyer_set`: fill source id (a source; `in:<n>` is refused). */
             fill?: string | null;
-            fly?: null | components["schemas"]["KeyerRectDoc"];
+            fly?: components["schemas"]["KeyerRectDoc"] | null;
             /**
              * Format: float
              * @description `keyer_set`: luma or chroma gain, finite and `>= 0`.
@@ -6336,11 +6353,11 @@ export interface components {
             loss?: string | null;
             /** @description `keyer_set`: `stale`, `reconnecting` or `no_signal`. */
             loss_trigger?: string | null;
-            mask?: null | components["schemas"]["KeyerRectDoc"];
-            max_source?: null | components["schemas"]["KeyerSizeDoc"];
+            mask?: components["schemas"]["KeyerRectDoc"] | null;
+            max_source?: components["schemas"]["KeyerSizeDoc"] | null;
             /** @description `keyer_cut` / `keyer_auto`: the target state. */
             on?: boolean | null;
-            on_air?: null | components["schemas"]["KeyerOnAir"];
+            on_air?: components["schemas"]["KeyerOnAir"] | null;
             /** @description `keyer_set`: go on at boot through the fresh gate. */
             on_at_start?: boolean | null;
             /**
@@ -6373,12 +6390,12 @@ export interface components {
             can_take: boolean;
             /** @description `class1`: every keyer verb lands at one tick. */
             class: string;
-            cost?: null | components["schemas"]["KeyerCost"];
+            cost?: components["schemas"]["KeyerCost"] | null;
             /** @description The keyer object id. */
             keyer: string;
             /** @description Whether the keyer is on air now. */
             on_air: boolean;
-            refusal?: null | components["schemas"]["PatchRefusal"];
+            refusal?: components["schemas"]["PatchRefusal"] | null;
         };
         /**
          * @description An in-flight keyer AUTO: the weight at output tick `t` is
@@ -6445,7 +6462,7 @@ export interface components {
             family: string;
             /** @description Fill source id, or `"redacted"`. */
             fill: string;
-            fly?: null | components["schemas"]["KeyerRectDoc"];
+            fly?: components["schemas"]["KeyerRectDoc"] | null;
             /**
              * Format: float
              * @description Luma gain (the committed value; meaningful for `luma`).
@@ -6461,13 +6478,13 @@ export interface components {
             loss: string;
             /** @description `stale`, `reconnecting` or `no_signal`. */
             loss_trigger: string;
-            mask?: null | components["schemas"]["KeyerRectDoc"];
-            max_source?: null | components["schemas"]["KeyerSizeDoc"];
+            mask?: components["schemas"]["KeyerRectDoc"] | null;
+            max_source?: components["schemas"]["KeyerSizeDoc"] | null;
             /** @description On air. */
             on_air: boolean;
             /** @description An operator command is held waiting for fresh sources. */
             pending: boolean;
-            ramp?: null | components["schemas"]["KeyerRampView"];
+            ramp?: components["schemas"]["KeyerRampView"] | null;
             /**
              * Format: int32
              * @description AUTO rate in frames.
@@ -6659,7 +6676,7 @@ export interface components {
         LicenceResource: {
             /** @description Whether a verified lease is currently installed. */
             licensed: boolean;
-            status?: null | components["schemas"]["LicenceStatusDoc"];
+            status?: components["schemas"]["LicenceStatusDoc"] | null;
         };
         /**
          * @description `OpenAPI` mirror of [`multiview_licence::LicenceStatusView`] — the computed
@@ -6707,13 +6724,13 @@ export interface components {
              *     a filesystem path, URL or credential; at most 256 bytes.
              */
             detail?: string | null;
-            native?: null | components["schemas"]["NativeLoadAck"];
+            native?: components["schemas"]["NativeLoadAck"] | null;
             /**
              * Format: int64
              * @description Operation id.
              */
             operation: number;
-            reason?: null | components["schemas"]["LoadFailureCode"];
+            reason?: components["schemas"]["LoadFailureCode"] | null;
             /** @description Lifecycle state name. */
             state: string;
         };
@@ -6757,7 +6774,7 @@ export interface components {
             repeated?: number | null;
             /** @description The stable config resource id this record is attributed to, if any. */
             resource_id?: string | null;
-            resource_kind?: null | components["schemas"]["LogResourceKindDoc"];
+            resource_kind?: components["schemas"]["LogResourceKindDoc"] | null;
             /** @description The process run id, when configured. */
             run_id?: string | null;
             /**
@@ -7225,29 +7242,29 @@ export interface components {
          *     accepted by `POST`/`PUT /api/v1/outputs/{id}`.
          */
         OutputBodyDoc: {
-            audio?: null | components["schemas"]["OutputAudioDoc"];
+            audio?: components["schemas"]["OutputAudioDoc"] | null;
             /** @description Video codec (`h264`, `hevc`, …). */
             codec: string;
-            gpu_pin?: null | components["schemas"]["DevicePinDoc"];
+            gpu_pin?: components["schemas"]["DevicePinDoc"] | null;
             /** @description Stable operator id; may be omitted (the path id is injected). */
             id?: string | null;
             /** @enum {string} */
             kind: "rtsp_server";
-            metadata?: null | components["schemas"]["OutputMetadataDoc"];
+            metadata?: components["schemas"]["OutputMetadataDoc"] | null;
             /** @description Mount point (e.g. `/multiview`). */
             mount: string;
-            orientation?: null | components["schemas"]["OutputOrientationDoc"];
+            orientation?: components["schemas"]["OutputOrientationDoc"] | null;
         } | {
-            audio?: null | components["schemas"]["OutputAudioDoc"];
+            audio?: components["schemas"]["OutputAudioDoc"] | null;
             /** @description Video codec. */
             codec: string;
-            gpu_pin?: null | components["schemas"]["DevicePinDoc"];
+            gpu_pin?: components["schemas"]["DevicePinDoc"] | null;
             /** @description Stable operator id; may be omitted. */
             id?: string | null;
             /** @enum {string} */
             kind: "ll_hls";
-            metadata?: null | components["schemas"]["OutputMetadataDoc"];
-            orientation?: null | components["schemas"]["OutputOrientationDoc"];
+            metadata?: components["schemas"]["OutputMetadataDoc"] | null;
+            orientation?: components["schemas"]["OutputOrientationDoc"] | null;
             /** @description Output path. */
             path: string;
             /**
@@ -7256,16 +7273,16 @@ export interface components {
              */
             segment_ms?: number | null;
         } | {
-            audio?: null | components["schemas"]["OutputAudioDoc"];
+            audio?: components["schemas"]["OutputAudioDoc"] | null;
             /** @description Video codec. */
             codec: string;
-            gpu_pin?: null | components["schemas"]["DevicePinDoc"];
+            gpu_pin?: components["schemas"]["DevicePinDoc"] | null;
             /** @description Stable operator id; may be omitted. */
             id?: string | null;
             /** @enum {string} */
             kind: "hls";
-            metadata?: null | components["schemas"]["OutputMetadataDoc"];
-            orientation?: null | components["schemas"]["OutputOrientationDoc"];
+            metadata?: components["schemas"]["OutputMetadataDoc"] | null;
+            orientation?: components["schemas"]["OutputOrientationDoc"] | null;
             /** @description Output path. */
             path: string;
             /**
@@ -7274,71 +7291,71 @@ export interface components {
              */
             segment_ms?: number | null;
         } | {
-            audio?: null | components["schemas"]["OutputAudioDoc"];
-            gpu_pin?: null | components["schemas"]["DevicePinDoc"];
+            audio?: components["schemas"]["OutputAudioDoc"] | null;
+            gpu_pin?: components["schemas"]["DevicePinDoc"] | null;
             /** @description Stable operator id; may be omitted. */
             id?: string | null;
             /** @enum {string} */
             kind: "ndi";
-            metadata?: null | components["schemas"]["OutputMetadataDoc"];
+            metadata?: components["schemas"]["OutputMetadataDoc"] | null;
             /** @description NDI source name to advertise. */
             name: string;
-            orientation?: null | components["schemas"]["OutputOrientationDoc"];
+            orientation?: components["schemas"]["OutputOrientationDoc"] | null;
         } | {
-            audio?: null | components["schemas"]["OutputAudioDoc"];
+            audio?: components["schemas"]["OutputAudioDoc"] | null;
             /** @description Video codec. */
             codec: string;
-            gpu_pin?: null | components["schemas"]["DevicePinDoc"];
+            gpu_pin?: components["schemas"]["DevicePinDoc"] | null;
             /** @description Stable operator id; may be omitted. */
             id?: string | null;
             /** @enum {string} */
             kind: "rtmp";
-            metadata?: null | components["schemas"]["OutputMetadataDoc"];
-            orientation?: null | components["schemas"]["OutputOrientationDoc"];
+            metadata?: components["schemas"]["OutputMetadataDoc"] | null;
+            orientation?: components["schemas"]["OutputOrientationDoc"] | null;
             /** @description Destination URL. */
             url: string;
         } | {
-            audio?: null | components["schemas"]["OutputAudioDoc"];
+            audio?: components["schemas"]["OutputAudioDoc"] | null;
             /** @description Video codec. */
             codec: string;
-            gpu_pin?: null | components["schemas"]["DevicePinDoc"];
+            gpu_pin?: components["schemas"]["DevicePinDoc"] | null;
             /** @description Stable operator id; may be omitted. */
             id?: string | null;
             /** @enum {string} */
             kind: "srt";
-            metadata?: null | components["schemas"]["OutputMetadataDoc"];
-            orientation?: null | components["schemas"]["OutputOrientationDoc"];
+            metadata?: components["schemas"]["OutputMetadataDoc"] | null;
+            orientation?: components["schemas"]["OutputOrientationDoc"] | null;
             /** @description Destination URL. */
             url: string;
         } | {
-            audio?: null | components["schemas"]["OutputAudioDoc"];
+            audio?: components["schemas"]["OutputAudioDoc"] | null;
             /** @description Video codec. */
             codec: string;
-            gpu_pin?: null | components["schemas"]["DevicePinDoc"];
+            gpu_pin?: components["schemas"]["DevicePinDoc"] | null;
             /** @description Stable operator id; may be omitted. */
             id?: string | null;
             /** @enum {string} */
             kind: "rist";
-            metadata?: null | components["schemas"]["OutputMetadataDoc"];
-            orientation?: null | components["schemas"]["OutputOrientationDoc"];
-            rist?: null | components["schemas"]["RistOptionsDoc"];
+            metadata?: components["schemas"]["OutputMetadataDoc"] | null;
+            orientation?: components["schemas"]["OutputOrientationDoc"] | null;
+            rist?: components["schemas"]["RistOptionsDoc"] | null;
             /** @description Destination URL (`rist://host:port`). */
             url: string;
         } | {
-            audio?: null | components["schemas"]["OutputAudioDoc"];
+            audio?: components["schemas"]["OutputAudioDoc"] | null;
             /** @description PCM depth: `L24` (Class A interop default) or `L16`. */
             depth?: string | null;
-            gpu_pin?: null | components["schemas"]["DevicePinDoc"];
+            gpu_pin?: components["schemas"]["DevicePinDoc"] | null;
             /** @description Stable operator id; may be omitted. */
             id?: string | null;
             /** @enum {string} */
             kind: "aes67";
             /** @description Display name (no mount/path/url to derive one from). */
             label: string;
-            metadata?: null | components["schemas"]["OutputMetadataDoc"];
+            metadata?: components["schemas"]["OutputMetadataDoc"] | null;
             /** @description Multicast `group:port` to send to (`[ff3e::1]:5004`). */
             multicast: string;
-            orientation?: null | components["schemas"]["OutputOrientationDoc"];
+            orientation?: components["schemas"]["OutputOrientationDoc"] | null;
             /**
              * Format: int32
              * @description Packet time in milliseconds (`1` = Class A).
@@ -7350,7 +7367,7 @@ export interface components {
              */
             ptp_domain?: number | null;
         } | {
-            audio?: null | components["schemas"]["OutputAudioDoc"];
+            audio?: components["schemas"]["OutputAudioDoc"] | null;
             /** @description The rendition to consume; `h264` (the default) is the only value. */
             codec?: string | null;
             /**
@@ -7358,7 +7375,7 @@ export interface components {
              *     `<state dir>/cast/<id>`.
              */
             dir?: string | null;
-            gpu_pin?: null | components["schemas"]["DevicePinDoc"];
+            gpu_pin?: components["schemas"]["DevicePinDoc"] | null;
             /**
              * @description Stable operator id (required): 1 to 64 characters of
              *     `[A-Za-z0-9_-]`.
@@ -7366,7 +7383,7 @@ export interface components {
             id: string;
             /** @enum {string} */
             kind: "cast";
-            metadata?: null | components["schemas"]["OutputMetadataDoc"];
+            metadata?: components["schemas"]["OutputMetadataDoc"] | null;
         };
         /** @description One per-output clock in [`ProgramMetricsReport::output_clocks`] (#343). */
         OutputClockReport: {
@@ -7517,7 +7534,7 @@ export interface components {
              * @description DVB / MPEG-TS service id (program number), `1..=65535`.
              */
             service_id?: number | null;
-            timed?: null | components["schemas"]["OutputTimedMetadataDoc"];
+            timed?: components["schemas"]["OutputTimedMetadataDoc"] | null;
             /**
              * @description Service/program title (TS SDT `service_name`, RTMP `onMetaData` title,
              *     container `title`, SDP `s=`).
@@ -7646,7 +7663,7 @@ export interface components {
             effective_audio: Record<string, never>;
             /** @description The output's API id (the id `/api/v1/outputs/{id}` addresses). */
             output: string;
-            pending?: null | components["schemas"]["PendingRoute"];
+            pending?: components["schemas"]["PendingRoute"] | null;
             /**
              * Format: int64
              * @description The tick the current feed went on air (engine readback).
@@ -8029,7 +8046,7 @@ export interface components {
         PipelineStage: "decode" | "composite" | "encode";
         /** @description One planned crosspoint. */
         PlannedCrosspoint: {
-            cost?: null | components["schemas"]["SlotCost"];
+            cost?: components["schemas"]["SlotCost"] | null;
             /** @description The destination as requested. */
             destination: components["schemas"]["PatchDestination"];
             /**
@@ -8052,7 +8069,7 @@ export interface components {
              *     `subtitle` (a subtitle slot's route-table re-point).
              */
             path: string;
-            refusal?: null | components["schemas"]["PatchRefusal"];
+            refusal?: components["schemas"]["PatchRefusal"] | null;
         };
         /**
          * @description `OpenAPI` mirror of [`multiview_config::playback::PlaybackUrl`] — one
@@ -8098,7 +8115,7 @@ export interface components {
         };
         /** @description `POST take|clear|next` body (all fields optional; send `{}`). */
         PlayoutInput: {
-            transition?: null | components["schemas"]["TransitionDoc"];
+            transition?: components["schemas"]["TransitionDoc"] | null;
         };
         /**
          * @description The `GET /api/v1/preview/capabilities` response (ADR-P006 move 6): what preview
@@ -8111,7 +8128,7 @@ export interface components {
              *     fallback literal everywhere — ADR-P006 move 6).
              */
             fallback: string;
-            focus?: null | components["schemas"]["FocusLimits"];
+            focus?: components["schemas"]["FocusLimits"] | null;
             /** @description True only when an authorized `MoQ` transport provider is ready. */
             moq: boolean;
             /** @description Per-scope WHEP availability + the program fidelity label. */
@@ -8402,25 +8419,46 @@ export interface components {
         };
         /** @description What the receiver says it can do (`caps` of the probe). */
         ReceiverCaps: {
-            adec?: null | components["schemas"]["Support"];
-            frames?: null | components["schemas"]["FrameCounter"];
+            adec?: components["schemas"]["Support"] | null;
+            frames?: components["schemas"]["FrameCounter"] | null;
+            /**
+             * @description Why the receiver kept or dropped HEVC (its decoder's own answer, at
+             *     most 48 printable characters): `supported=1 smooth=0 efficient=0`,
+             *     `no-api`, `timeout`, ... `None`: not reported.
+             */
+            hevc_check?: string | null;
             /** @description Media Source Extensions accept the stream's codec strings. */
             mse?: boolean | null;
+            /**
+             * @description Video codec families MSE decodes, best first (`hevc`, `h264`): the
+             *     HLS and `MoQ` rungs. `None`: the probe did not report it.
+             */
+            mse_video?: string[] | null;
             /** @description `RTCPeerConnection` exists. */
             rtc?: boolean | null;
             /** @description H.264 `profile-level-id` values the receiver can take (at most 8). */
             rtc_h264: string[];
             /** @description Opus receive. */
             rtc_opus?: boolean | null;
+            /**
+             * @description Video codec families `RTCRtpReceiver` takes, best first: the WebRTC
+             *     rung. `None`: the probe did not report it.
+             */
+            rtc_video?: string[] | null;
             /** @description `requestVideoFrameCallback` exists. */
             rvfc?: boolean | null;
             /** @description The libsrt version an Android TV app loaded (`null` on the web). */
             srt?: string | null;
-            vdec?: null | components["schemas"]["Support"];
+            vdec?: components["schemas"]["Support"] | null;
             /** @description The same with `prefer-hardware`. */
             vdec_hw?: boolean | null;
             /** @description `WebTransport` exists. */
             wt?: boolean | null;
+            /**
+             * @description `WebTransport` negotiates application protocols (`wt-available-protocols`,
+             *     Chrome 143+). Without it the `MoQ` version is negotiated in the SETUP.
+             */
+            wt_protocols?: boolean | null;
         };
         /** @description The last fetch of the receiver app (no IP). */
         ReceiverFetch: {
@@ -8750,13 +8788,13 @@ export interface components {
              *     `0`/absent ⇒ `librist` auto).
              */
             buffer_ms?: number | null;
-            encryption?: null | components["schemas"]["RistEncryptionDoc"];
+            encryption?: components["schemas"]["RistEncryptionDoc"] | null;
             /**
              * Format: int32
              * @description `MPEG-TS`-aligned packet size (default 1316).
              */
             pkt_size?: number | null;
-            profile?: null | components["schemas"]["RistProfileDoc"];
+            profile?: components["schemas"]["RistProfileDoc"] | null;
         };
         /** @description `OpenAPI` mirror of `multiview_config::RistPeer` (Tier-2 bonding endpoint). */
         RistPeerDoc: {
@@ -8885,7 +8923,7 @@ export interface components {
             encoder_sessions?: string | null;
             /** @description Video encoders running. */
             encoders: number;
-            passthrough?: null | components["schemas"]["PassthroughTotals"];
+            passthrough?: components["schemas"]["PassthroughTotals"] | null;
         };
         /** @description A crosspoint plan, or an output plan when `target.kind` is `output`. */
         RoutingPlanRequestDoc: components["schemas"]["RouteTakeRequest"] | components["schemas"]["OutputRouteRequest"];
@@ -8893,7 +8931,7 @@ export interface components {
         RoutingPlanResponseDoc: components["schemas"]["RoutePlan"] | components["schemas"]["OutputPlan"];
         /** @description The `GET /api/v1/routing` body (ADR-0108 §6.2), filtered per object. */
         RoutingState: {
-            buses?: null | components["schemas"]["RoutingBuses"];
+            buses?: components["schemas"]["RoutingBuses"] | null;
             /** @description One row per output the caller may read. */
             outputs: components["schemas"]["OutputRouteState"][];
         };
@@ -8903,7 +8941,7 @@ export interface components {
             name?: string | null;
             /** @description Ordered item ids (full replacement). */
             rundown: string[];
-            transition?: null | components["schemas"]["TransitionDoc"];
+            transition?: components["schemas"]["TransitionDoc"] | null;
         };
         /**
          * @description `OpenAPI` mirror of [`multiview_config::Salvo`].
@@ -8984,11 +9022,11 @@ export interface components {
             outputs: components["schemas"]["ScopeCapability"];
             /** @description The composited program canvas scope. */
             program: components["schemas"]["ScopeCapability"];
-            wall?: null | components["schemas"]["ScopeCapability"];
+            wall?: components["schemas"]["ScopeCapability"] | null;
         };
         /** @description Per-scope WHEP availability (plus the program scope's fidelity label). */
         ScopeCapability: {
-            fidelity?: null | components["schemas"]["ProgramFidelity"];
+            fidelity?: components["schemas"]["ProgramFidelity"] | null;
             /** @description Whether a WHEP focus can be opened on this scope. */
             whep: boolean;
         };
@@ -9150,19 +9188,19 @@ export interface components {
          *     `POST`/`PUT /api/v1/sources/{id}`.
          */
         SourceBodyDoc: components["schemas"]["SourceKindDoc"] & {
-            activation?: null | components["schemas"]["SourceActivationView"];
-            auth?: null | components["schemas"]["SourceAuthDoc"];
-            captions?: null | components["schemas"]["CaptionSelectorDoc"];
-            color_override?: null | components["schemas"]["ColorOverrideDoc"];
+            activation?: components["schemas"]["SourceActivationView"] | null;
+            auth?: components["schemas"]["SourceAuthDoc"] | null;
+            captions?: components["schemas"]["CaptionSelectorDoc"] | null;
+            color_override?: components["schemas"]["ColorOverrideDoc"] | null;
             /** @description Human-friendly display name. */
             display_name?: string | null;
-            epg?: null | components["schemas"]["EpgSourceDoc"];
-            gpu_pin?: null | components["schemas"]["DevicePinDoc"];
+            epg?: components["schemas"]["EpgSourceDoc"] | null;
+            gpu_pin?: components["schemas"]["DevicePinDoc"] | null;
             /** @description Stable input id; may be omitted (the path id is injected). */
             id?: string | null;
-            origin?: null | components["schemas"]["SourceOriginDoc"];
-            playlist_metadata?: null | components["schemas"]["PlaylistMetadataDoc"];
-            wallclock?: null | components["schemas"]["SourceWallClockDoc"];
+            origin?: components["schemas"]["SourceOriginDoc"] | null;
+            playlist_metadata?: components["schemas"]["PlaylistMetadataDoc"] | null;
+            wallclock?: components["schemas"]["SourceWallClockDoc"] | null;
         };
         /**
          * @description One stream a device serves or can push, bindable as an ordinary managed
@@ -9246,7 +9284,7 @@ export interface components {
             id: string;
             /** @description The phase. */
             phase: components["schemas"]["SourceDemandPhase"];
-            starting_phase?: null | components["schemas"]["SourceStartingPhase"];
+            starting_phase?: components["schemas"]["SourceStartingPhase"] | null;
             /** @description Whether its video rail is running (a lingering rail runs with no consumer). */
             video_running: boolean;
             /** @description Whether consumers want its video. */
@@ -9267,7 +9305,7 @@ export interface components {
             epoch: string;
             /** @description Public occurrence identity, not an asset identity. */
             event_id: string;
-            label?: null | components["schemas"]["SourceEventLabel"];
+            label?: components["schemas"]["SourceEventLabel"] | null;
             /** @description Observational lifecycle, not an automation command. */
             lifecycle: components["schemas"]["SourceEventLifecycle"];
             /**
@@ -9288,7 +9326,7 @@ export interface components {
             marker_type_id?: string | null;
             /** @description Evidence origin; vendor markers never imply a splice boundary. */
             origin: components["schemas"]["SourceEventOrigin"];
-            timer?: null | components["schemas"]["SourceEventTimer"];
+            timer?: components["schemas"]["SourceEventTimer"] | null;
             /** @description Public vendor namespace when applicable. */
             vendor?: string | null;
         };
@@ -9331,7 +9369,7 @@ export interface components {
             events: components["schemas"]["SourceEventDto"][];
             /** @description Newest decoded markers first, with predicted times. */
             markers?: components["schemas"]["SourceMarkerDto"][] | null;
-            source_clock?: null | components["schemas"]["SourceClockDto"];
+            source_clock?: components["schemas"]["SourceClockDto"] | null;
             /** @description Exact source identity requested by the caller. */
             source_id: string;
         };
@@ -9422,7 +9460,7 @@ export interface components {
             /** @description Optional `User-Agent` header (printable, no CR/LF, <= 1 KiB). */
             user_agent?: string | null;
         } | {
-            address_family?: null | components["schemas"]["YoutubeAddressFamilyDoc"];
+            address_family?: components["schemas"]["YoutubeAddressFamilyDoc"] | null;
             /** @enum {string} */
             kind: "youtube";
             /** @description Watch/live/channel URL. */
@@ -9440,7 +9478,7 @@ export interface components {
         } | {
             /** @enum {string} */
             kind: "rist";
-            rist?: null | components["schemas"]["RistOptionsDoc"];
+            rist?: components["schemas"]["RistOptionsDoc"] | null;
             /** @description Source URL (`rist://[::]:port` or peer host). */
             url: string;
         } | {
@@ -9487,7 +9525,7 @@ export interface components {
             airs_at?: string | null;
             /** @description Predicted instant the break end reaches this multiview's output, UTC. */
             airs_end_at?: string | null;
-            clock_source?: null | components["schemas"]["JournalClockSource"];
+            clock_source?: components["schemas"]["JournalClockSource"] | null;
             /**
              * Format: int64
              * @description Declared duration.
@@ -9900,7 +9938,7 @@ export interface components {
             program: string;
             /** @description Referenced source for `select_program`/`select_preview`. */
             source?: string | null;
-            transition?: null | components["schemas"]["TransitionDescriptorDoc"];
+            transition?: components["schemas"]["TransitionDescriptorDoc"] | null;
         };
         /** @description Engine-owned bus selection and current tick, never guessed from request. */
         SwitcherStateResponse: {
@@ -10000,9 +10038,9 @@ export interface components {
             build: components["schemas"]["BuildInfo"];
             /** @description The compositor's resolved acceleration tier. */
             compositor: components["schemas"]["CompositorCapability"];
-            ndi_attribution?: null | components["schemas"]["NdiAttribution"];
-            network?: null | components["schemas"]["NetworkCapability"];
-            youtube?: null | components["schemas"]["YoutubeCapability"];
+            ndi_attribution?: components["schemas"]["NdiAttribution"] | null;
+            network?: components["schemas"]["NetworkCapability"] | null;
+            youtube?: components["schemas"]["YoutubeCapability"] | null;
         };
         /** @description The `200` body of a hot (Class-1 / Reset-lite) `/routing/{kind}/take`. */
         TakeApplied: {
@@ -10484,8 +10522,14 @@ export interface components {
              * @description From the start of the attempt to the first presented frame (ms).
              */
             first_frame_ms?: number | null;
-            latency_method?: null | components["schemas"]["LatencyMethod"];
-            latency_ms?: null | components["schemas"]["LatencyStats"];
+            latency_method?: components["schemas"]["LatencyMethod"] | null;
+            latency_ms?: components["schemas"]["LatencyStats"] | null;
+            /**
+             * @description Why rungs ahead of `rung` were left out at the last ladder call
+             *     (`srt: kind=chromecast (not android-tv/android)`, `srt: no probe`,
+             *     `srt: skip (receiver memory)`, `srt: no capacity`, ...). Bounded.
+             */
+            offer_notes: string[];
             /**
              * Format: int64
              * @description When the receiver last reported these figures (Unix ms).
@@ -10510,7 +10554,7 @@ export interface components {
          *     carry an empty body.
          */
         TransportBody: {
-            artifactRef?: null | components["schemas"]["ArtifactRef"];
+            artifactRef?: components["schemas"]["ArtifactRef"] | null;
             /** @description The media-library asset id (required for `load`, ignored otherwise). */
             asset?: string | null;
             /**
@@ -10560,7 +10604,7 @@ export interface components {
         };
         /** @description Site-specific bounded view. */
         View: {
-            capture?: null | components["schemas"]["CaptureMode"];
+            capture?: components["schemas"]["CaptureMode"] | null;
             /**
              * Format: int32
              * @description Steps-mode hold of the newest step in ms, 0 through 10000 (default 1000).
@@ -10727,8 +10771,8 @@ export interface components {
              * @description How many file changes have been successfully applied since start.
              */
             applied_count: number;
-            last_applied?: null | components["schemas"]["WatchStamp"];
-            last_rejected?: null | components["schemas"]["WatchStamp"];
+            last_applied?: components["schemas"]["WatchStamp"] | null;
+            last_rejected?: components["schemas"]["WatchStamp"] | null;
             /**
              * @description The watched config file path (absent when no watcher was ever
              *     started; kept after a stop so the status names what *was* watched).
@@ -10793,7 +10837,7 @@ export interface components {
              *     gust_kmh, pressure_hpa, rain_since_9am_mm}` or `null`.
              */
             observation?: Record<string, never> | null;
-            observation_freshness?: null | components["schemas"]["FreshnessDoc"];
+            observation_freshness?: components["schemas"]["FreshnessDoc"] | null;
             /**
              * @description `ok` | `pending` (no data yet) | `error` (last fetch failed, may still
              *     hold last-good data) | `expired` (forecast past its expiry).
@@ -10818,7 +10862,7 @@ export interface components {
             last_verified_at?: string | null;
             /** @description Premium capture is enabled (the current credential passed its check). */
             premium_available: boolean;
-            result?: null | components["schemas"]["WindyVerdict"];
+            result?: components["schemas"]["WindyVerdict"] | null;
             /** @description A credential is stored (encrypted at rest). */
             set: boolean;
             /** @description A login check is running. */
@@ -10903,7 +10947,7 @@ export interface operations {
                  */
                 cursor?: number | null;
                 /** @description Restrict the listing to a single action kind (`kebab-case` slug). */
-                filter?: null | components["schemas"]["AccountAuditKind"];
+                filter?: components["schemas"]["AccountAuditKind"] | null;
                 /**
                  * @description The maximum number of entries to return (clamped to
                  *     [`MAX_AUDIT_PAGE_LIMIT`]; defaults to [`DEFAULT_AUDIT_PAGE_LIMIT`]).
@@ -15895,6 +15939,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description Storage failed or lease durability is uncertain. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     get_heartbeat_status: {
@@ -16340,7 +16393,7 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Config-declared fill or schedule capacity reached. */
+            /** @description Config-declared fill, schedule capacity reached, or no state directory to persist the schedule in. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -16351,6 +16404,24 @@ export interface operations {
             };
             /** @description Invalid interval, body identity or terms. */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The schedule could not be saved; nothing changed. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Applied and written, but the directory sync failed: durability is unconfirmed (`commit-indeterminate`). Read the schedule before retrying. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -16397,8 +16468,26 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
-            /** @description Config-declared fill. */
+            /** @description Config-declared fill, or no state directory to persist the removal in. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description The removal could not be saved; the schedule keeps running. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Removed and written, but the directory sync failed: durability is unconfirmed (`commit-indeterminate`). */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

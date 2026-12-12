@@ -33,7 +33,7 @@ multiview-framestore = { workspace = true }
 multiview-ffmpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
-approx = "0.5.1"
+approx = "0.7.0"
 proptest = "1.11.0"
 tempfile = "3"
 

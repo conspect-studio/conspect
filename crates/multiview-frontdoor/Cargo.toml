@@ -52,9 +52,9 @@ webrtc = ["dep:multiview-webrtc", "multiview-webrtc/native"]
 proptest = "1.11.0"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 # The TCP door tests build throwaway certificates and a TLS client with the
-# `ring` provider (dev only; already in the lock).
+# `aws-lc-rs` provider (dev only; already in the lock).
 rcgen = "0.14"
-rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "ring", "tls12"] }
 # The chaos test drives the REAL engine tick loop (EngineRuntime + RealtimePacer)
 # on a program runtime while the front door is flooded. Pure-Rust crates.
 multiview-engine = { workspace = true }

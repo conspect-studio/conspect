@@ -21,13 +21,16 @@
 //! back-pressure the engine.
 
 use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
-use crate::store::{system_now, InstallError, LeaseBinding, LeaseStore};
+use crate::store::{system_now, DurableWrite, InstallError, LeaseBinding, LeaseStore};
 use crate::verify::PinnedKey;
 
 /// The default lease directory (brief §2 of the CONSPECT-1 scope). Linux
@@ -117,12 +120,29 @@ impl LeaseDirectoryWatcher {
 
         let mut installed: Option<String> = None;
         let mut rejected = 0_usize;
+        // Process grants in ascending signed grant time. This removes the
+        // filesystem's unspecified iteration order from which valid lease wins.
+        // API intent sorts after a drop-in at an equal grant time.
+        let mut candidates: Vec<(DateTime<Utc>, bool, PathBuf)> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| is_candidate(path))
+            .map(|path| {
+                let granted = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| LeaseBinding::from_bytes(&bytes).ok())
+                    .map_or(DateTime::UNIX_EPOCH, |binding| {
+                        binding.entitlement.lease.granted_at
+                    });
+                let is_api = path
+                    .file_name()
+                    .is_some_and(|name| name == "api-current.lease");
+                (granted, is_api, path)
+            })
+            .collect();
+        candidates.sort_by_key(|candidate| (candidate.0, candidate.1));
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_candidate(&path) {
-                continue;
-            }
+        for (_, _, path) in candidates {
             let Some(token) = seen_token(&path) else {
                 continue;
             };
@@ -176,6 +196,18 @@ impl LeaseDirectoryWatcher {
         let bytes = std::fs::read(path).map_err(|e| format!("read failed: {e}"))?;
         let binding =
             LeaseBinding::from_bytes(&bytes).map_err(|e| format!("decode failed: {e}"))?;
+        if path
+            .file_name()
+            .is_some_and(|name| name == "api-current.lease")
+        {
+            return self
+                .store
+                .install_binding_durable(&binding, &self.pinned, now, || {
+                    Ok::<DurableWrite<String>, String>(DurableWrite::Durable)
+                })
+                .map(|lease| lease.serial)
+                .map_err(|err| format!("invalid durable API intent: {err}"));
+        }
         self.store
             .install_binding(&binding, &self.pinned, now)
             .map(|lease| lease.serial)
@@ -229,4 +261,111 @@ fn render_install_error(err: &InstallError) -> String {
             format!("lease_stale (incoming {incoming} older than active {active})")
         }
     }
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Durably persist a **verified** binding into `dir` so the boot-time watcher
+/// restores it after a restart (issue #758).
+///
+/// The store transaction validates while holding its writer fence, then calls
+/// this writer before publication. Atomic rename makes the file visible, but only
+/// a successful directory sync confirms durability. A failed sync returns an
+/// explicit uncertain outcome; the store reconciles live state before the API
+/// reports failure, and an identical retry can sync the authoritative file.
+///
+/// # Errors
+/// Returns a message describing the failing storage step.
+pub fn persist_binding(dir: &Path, binding: &LeaseBinding) -> Result<DurableWrite<String>, String> {
+    persist_binding_with(dir, binding, |_| std::fs::File::open(dir)?.sync_all())
+}
+
+/// Persist a binding with an injectable post-replacement durability barrier.
+/// The hook is used to test the crash-consistency boundary deterministically.
+#[doc(hidden)]
+pub fn persist_binding_with(
+    dir: &Path,
+    binding: &LeaseBinding,
+    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<DurableWrite<String>, String> {
+    let bytes = binding
+        .to_cbor()
+        .map_err(|e| format!("encode failed: {e}"))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create lease dir failed: {e}"))?;
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("resolve lease dir failed: {e}"))?;
+
+    // A retry must first complete barriers on the already-visible authoritative
+    // bytes. Replacing them again would create another rename durability window.
+    let final_path = dir.join("api-current.lease");
+    if std::fs::read(&final_path).ok().as_deref() == Some(bytes.as_slice()) {
+        let sync_existing = (|| -> std::io::Result<()> {
+            OpenOptions::new()
+                .write(true)
+                .open(&final_path)?
+                .sync_all()?;
+            sync_directory(&dir)
+        })();
+        return match sync_existing {
+            Ok(()) => Ok(DurableWrite::Durable),
+            Err(err) => Ok(DurableWrite::VisibleButUncertain(format!(
+                "{}: {err}",
+                final_path.display()
+            ))),
+        };
+    }
+
+    // The unique same-directory temporary file uses a process-local counter;
+    // the fixed final name makes only the latest API intent authoritative at boot.
+    let granted = binding
+        .entitlement
+        .lease
+        .granted_at
+        .timestamp_nanos_opt()
+        .unwrap_or(0);
+    let final_path = dir.join("api-current.lease");
+    let temp_path = dir.join(format!(
+        ".api-{granted}-{}-{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut replaced = false;
+    let result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&temp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        // One authoritative latest-intent file means boot cannot choose an older
+        // API grant over the latest attempted generation.
+        std::fs::rename(&temp_path, &final_path)?;
+        replaced = true;
+        sync_directory(&dir)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&temp_path);
+        if replaced {
+            // Replacement is visible but not known durable. Pass this distinction
+            // to the store, which must reconcile the live snapshot before returning
+            // a non-success result to the API.
+            tracing::warn!(path = %final_path.display(), error = %err, "lease replacement visible but directory sync failed");
+            return Ok(DurableWrite::VisibleButUncertain(format!(
+                "{}: {err}",
+                final_path.display()
+            )));
+        }
+        return Err(format!(
+            "durable write failed before atomic replacement: {err}"
+        ));
+    }
+    Ok(DurableWrite::Durable)
 }

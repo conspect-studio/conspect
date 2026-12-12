@@ -20,6 +20,7 @@ export function streamDoc(overrides: Partial<CastStream> = {}): CastStream {
     hls_video_segment_format: 'fmp4',
     ready: true,
     segments: 12,
+    dropped_packets: 0,
     expires_unix_ms: 0,
     fetches: { playlists: 0, segments: 0, cast_device: false },
     ...overrides,

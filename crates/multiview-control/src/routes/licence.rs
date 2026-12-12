@@ -37,6 +37,7 @@ use axum::Json;
 use multiview_licence::challenge::{ChallengeCounters, ChallengeFile};
 use multiview_licence::store::{InstallError, LeaseBinding, LicenceStatusView};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::auth::{Action, Principal};
 use crate::error::ControlResult;
@@ -252,9 +253,10 @@ pub(crate) async fn get_licence(
 /// rejection: `signature_invalid` (422), `fingerprint_mismatch` (409),
 /// `lease_stale` (409). A binding that is not well-formed CBOR is a `422`
 /// `malformed_binding` (bad-inputs-are-the-purpose). When no issuer key has been
-/// pinned, the install is refused with a `409` `no_pinned_key`. A rejection never
-/// degrades the machine — the previously-installed (or empty) state stays put
-/// (fail toward leniency).
+/// pinned, the install is refused with a `409` `no_pinned_key`. Storage errors
+/// return `503`; uncertain directory durability returns `503` after live state
+/// is reconciled to the visible binding, and the client can retry that binding.
+/// Rejections never degrade the machine (fail toward leniency).
 #[cfg_attr(
     feature = "openapi",
     utoipa::path(
@@ -269,6 +271,7 @@ pub(crate) async fn get_licence(
             (status = 409, description = "Fingerprint mismatch, stale grant, or no pinned key.", body = crate::problem::Problem),
             (status = 413, description = "The binding body exceeds the size cap.", body = crate::problem::Problem),
             (status = 422, description = "Malformed CBOR or an invalid signature.", body = crate::problem::Problem),
+            (status = 503, description = "Storage failed or lease durability is uncertain.", body = crate::problem::Problem),
         ),
     )
 )]
@@ -311,7 +314,61 @@ pub(crate) async fn install_lease(
     };
 
     let now = state.licence.store.now();
-    match state.licence.store.install_binding(&binding, pinned, now) {
+    let Some(dir) = state.licence.lease_dir.as_deref() else {
+        return Problem::new(503, "lease_store_unavailable", "Lease store unavailable")
+            .with_detail("no durable lease directory is configured; the install was not applied")
+            .into_response();
+    };
+    let lease_audit = (
+        binding.entitlement.lease.serial.clone(),
+        binding.entitlement.lease.valid_to_rfc3339(),
+    );
+    // The store transaction serializes validation, durable persistence, and
+    // publication against every producer so no competing update can race this
+    // generation. Disk I/O must not block the async executor worker.
+    let store = Arc::clone(&state.licence.store);
+    let pinned = pinned.clone();
+    let dir = dir.to_path_buf();
+    let install = tokio::task::spawn_blocking(move || {
+        store.install_binding_durable(&binding, &pinned, now, || {
+            multiview_licence::watcher::persist_binding(&dir, &binding)
+        })
+    })
+    .await;
+    let install = match install {
+        Ok(result) => result,
+        Err(err) => {
+            tracing::error!(%err, "lease install worker failed");
+            return Problem::new(503, "lease_store_unavailable", "Lease store unavailable")
+                .with_detail("the lease install worker failed; the install was not applied")
+                .into_response();
+        }
+    };
+    match install {
+        Err(multiview_licence::store::DurableInstallError::Install(err)) => {
+            install_error_problem(&err).into_response()
+        }
+        Err(multiview_licence::store::DurableInstallError::Storage(reason)) => {
+            tracing::warn!(%reason, "lease install refused: durable write failed");
+            Problem::new(503, "lease_store_unavailable", "Lease store unavailable")
+                .with_detail("the lease could not be persisted; the install was not applied")
+                .into_response()
+        }
+        Err(multiview_licence::store::DurableInstallError::AppliedButUncertain(reason)) => {
+            tracing::error!(%reason, "lease is applied but durable directory sync failed");
+            state.audit_account(
+                &principal.key_id,
+                crate::account_audit::AccountAuditKind::LeaseInstall,
+                Some(serde_json::json!({
+                    "serial": lease_audit.0,
+                    "valid_to": lease_audit.1,
+                    "durability": "uncertain",
+                })),
+            );
+            Problem::new(503, "lease_durability_uncertain", "Lease durability uncertain")
+                .with_detail("the lease is visible and active, but its persistence is uncertain; retry the same binding")
+                .into_response()
+        }
         Ok(lease) => {
             let valid_to = lease.valid_to_rfc3339();
             // Account-side evidence trail (ADR-0053 §4 / brief §10): every lease
@@ -333,7 +390,6 @@ pub(crate) async fn install_lease(
             };
             (StatusCode::OK, Json(installed)).into_response()
         }
-        Err(err) => install_error_problem(&err).into_response(),
     }
 }
 

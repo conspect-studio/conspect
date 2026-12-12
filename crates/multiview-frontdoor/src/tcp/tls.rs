@@ -159,7 +159,7 @@ mod tests {
     /// Route a real `ClientHello` built by a rustls client with `alpn` and
     /// server name `name` (an IP literal sends no SNI).
     fn route(alpn: &[&[u8]], name: &str, turn_sni: Option<&str>) -> HelloRoute {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
