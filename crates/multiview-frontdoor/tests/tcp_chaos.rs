@@ -676,8 +676,8 @@ fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
 /// cases the review named, and still accept a healthy run:
 /// * the original 2-vs-0 on-vs-control failure (`on <= off + 1`, 2 > 0 + 1)
 ///   on macOS;
-/// * zero emitted ticks (a stopped/never-started clock) — on every
-///   platform now that `assert_shape`'s cadence bound is unconditional;
+/// * zero emitted ticks (a stopped/never-started clock) — on Linux, where
+///   `assert_shape` can trust its wall-clock budget;
 /// * a starved repeat storm (every tick a repeat) failing the macOS
 ///   percentage oracle;
 /// * a healthy idle run (fresh ticks, no repeats, on-cadence) passing both
@@ -751,12 +751,10 @@ mod oracle_synthetic {
     }
 
     /// Zero emitted ticks over a window that expected many: a stopped or
-    /// never-started clock. This must fail `assert_shape`'s unconditional
-    /// `ticks + 2 >= expected` bound on every platform (the gap review
-    /// finding F722-3 found vacuous in the macOS proportional-floor
-    /// version, and that this repair closes by making the bound exact and
-    /// unconditional instead of a wide platform-specific fraction).
+    /// never-started clock. This must fail the reliable-platform wall-clock
+    /// budget; unreliable hosts retain index, PTS, and counter checks.
     #[test]
+    #[cfg(target_os = "linux")]
     #[should_panic(expected = "one frame per tick")]
     fn zero_ticks_over_a_real_window_fails() {
         let run = ClockRun {

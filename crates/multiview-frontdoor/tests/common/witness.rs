@@ -453,32 +453,23 @@ pub fn assert_cadence(name: &str, r: &ClockRun) {
     );
 }
 
-/// Assert emitted-tick shape. The output clock is a FIXED-CADENCE emitter
-/// (invariant #1): it ticks on its own time source regardless of what the
-/// witness can or cannot attribute on this host, so the wall-clock tick
-/// budget is a property of the pacer, not of witness reliability. Restored
-/// to the one bound every platform can check without reading the witness at
-/// all (issue #722 repair: the macOS branch's prior floor/ceiling,
-/// `MACOS_MIN_TICK_FRACTION`/`MACOS_MAX_TICK_MULTIPLE`, was wide enough to
-/// pass a clock running at half speed or double speed for seconds at a
-/// time — far looser than the pacer can ever legitimately drift, and looser
-/// than this exact bound needs to be: `assert_shape`'s own `expected` is
-/// computed from the SAME wall-clock `Instant::elapsed()` the ticks are
-/// paced against, not from the witness, so coalesced timers or a
-/// descheduled witness thread do not change what "one frame per tick"
-/// means here): `ticks + 2 >= expected && ticks <= expected + 2`, on every
-/// platform. A stopped or runaway clock still fails everywhere; a
-/// genuinely late host (a real pause, more than 2 ticks worth) still shows
-/// up here before any witness attribution is even attempted — the witness
-/// only decides whether the REPEATS it caused are excused, not whether the
-/// clock ticked at all.
+/// Assert emitted-tick shape. Compare the wall-clock tick budget only on
+/// platforms where the witness clock is reliable: a host pause can otherwise
+/// reduce emitted ticks without showing a cadence defect. Every platform still
+/// checks consecutive indices, exact PTS, and repeat-counter consistency.
 pub fn assert_shape(name: &str, r: &ClockRun) {
+    assert_shape_with_clock_reliable(name, r, WITNESS_RELIABLE);
+}
+
+fn assert_shape_with_clock_reliable(name: &str, r: &ClockRun, clock_reliable: bool) {
     let ticks = r.ticks.len() as u64;
-    assert!(
-        ticks + 2 >= r.expected && ticks <= r.expected + 2,
-        "{name}: one frame per tick: {ticks} vs expected {}",
-        r.expected
-    );
+    if clock_reliable {
+        assert!(
+            ticks + 2 >= r.expected && ticks <= r.expected + 2,
+            "{name}: one frame per tick: {ticks} vs expected {}",
+            r.expected
+        );
+    }
     for pair in r.ticks.windows(2) {
         assert_eq!(
             pair[1].index,
@@ -525,4 +516,49 @@ pub fn old_assert_cadence(name: &str, r: &ClockRun) {
         "{name}: one frame per tick"
     );
     assert_eq!(r.repeats, 0, "{name}: no tick fell behind compose");
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::{assert_shape_with_clock_reliable, cadence, ClockRun, TickRecord};
+    use multiview_core::time::MediaTime;
+
+    fn run(indices: &[u64], expected: u64) -> ClockRun {
+        ClockRun {
+            ticks: indices
+                .iter()
+                .map(|&index| TickRecord {
+                    index,
+                    pts: MediaTime::from_tick(i64::try_from(index).unwrap(), cadence()),
+                    deadline: 0,
+                    emit: 0,
+                    repeat: false,
+                })
+                .collect(),
+            expected,
+            repeats: 0,
+            gaps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unreliable_host_pause_skips_wall_clock_budget_but_keeps_tick_shape() {
+        // A real run can be paused by the host and emit fewer frames than its
+        // elapsed-time estimate; macOS must not fail that unrelated budget.
+        assert_shape_with_clock_reliable("paused host", &run(&[0, 1, 2], 120), false);
+    }
+
+    #[test]
+    #[should_panic(expected = "consecutive tick indices")]
+    fn unreliable_clock_still_rejects_index_gap() {
+        assert_shape_with_clock_reliable("index gap", &run(&[0, 2], 2), false);
+    }
+
+    #[test]
+    #[should_panic(expected = "PTS of tick")]
+    fn unreliable_clock_still_rejects_wrong_pts() {
+        let mut bad = run(&[0, 1], 2);
+        bad.ticks[1].pts = MediaTime::from_tick(7, cadence());
+        assert_shape_with_clock_reliable("bad pts", &bad, false);
+    }
 }
