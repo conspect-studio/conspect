@@ -57,7 +57,15 @@ scope: which stores are intent vs. observation (the classification doc already
 decided that per issue); the actual Rust types, file layout, or wire format
 for any one store (each sub-issue's implementer chooses those, following this
 shape); UI/API surface changes; the config-collection and fill-refresh paths
-above, which already satisfy the contract and need no change.
+above. The config-collection `desired.json` path is a **partial/unsafe precedent**,
+not evidence that this protocol is satisfied: `BeforeRename` returns a repository
+failure without publication, while `AfterRename` returns `CommitIndeterminate`
+(503) after the replacement is visible, and its caller still invokes
+`model.set_accepted(desired)` for both outcomes. It neither guarantees no
+accepted-state mutation on failure nor fences and reconciles the visible
+post-rename generation. Do not tell implementers that path meets this protocol
+until it is reconciled. The fill-refresh path has separate semantics and is not
+being certified here.
 
 This note does not re-decide intent-vs-observation for the thirteen rows —
 each sub-issue already carries that decision from the classification table.
