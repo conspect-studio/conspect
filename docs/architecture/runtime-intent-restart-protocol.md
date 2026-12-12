@@ -13,21 +13,25 @@ failure and recovery semantics. This document changes no runtime code.
 lists thirteen confirmed memory-only operator-intent stores. Each sub-issue
 repeats the same five acceptance lines verbatim: durable write-before-apply,
 validated restore, fail-closed, a restart test plus a storage-failure test,
-and an explicit intent-vs-observation decision. Two durable precedents already
-exist and agree on the shape without having coordinated on a shared name for
-it:
+and an explicit intent-vs-observation decision. Two existing mechanisms are
+relevant, but they are **not equivalent precedents** for this protocol:
 
 * **Config-backed collections** (`docs/architecture/live-durable-desired-state.md`):
-  write-through into `desired.json` via `boot_model::commit_resource`/
-  `commit_desired*` before the store or the live engine changes; a failed
-  write returns 5xx before any mutation; boot restores through validation and
-  refuses a corrupt envelope outright.
+  `desired.json` is an existing persistence mechanism, but only a partial and
+  unsafe counterexample for this protocol. `commit_desired` can return
+  `CommitIndeterminate` (503) after rename, while its caller publishes the
+  accepted state for that outcome. It therefore does not guarantee that a
+  failing request precedes every mutation. Boot validates the envelope and
+  refuses a corrupt one; that does not repair the post-rename acknowledgement
+  gap.
 * **API fill-refresh schedules** (`crates/multiview-control/src/fill_refresh.rs`,
-  issue #472/#743): an atomic temp-write/fsync/rename into
+  issue #472/#743): a separate mechanism writes atomically to
   `<state dir>/fill-refresh.json` before the schedule takes effect; no state
   directory refuses the write outright (never memory-only); boot reinstalls
   every stored schedule due in its current slot; an after-rename sync failure
-  is reported as *indeterminate*, not silently "saved".
+  is reported as *indeterminate*, not silently "saved". Its guarantees and
+  tradeoffs are specific to fill-refresh and are not asserted for config-backed
+  collections or the protocol proposed here.
 * **API lease install** (issue #758) is a separate signed-grant/license-install
   adapter. The cited adapter is unmerged and unsafe as a precedent: its
   `persist_binding` performs rename followed by directory sync in one function,
@@ -110,11 +114,12 @@ is explicitly designed to fail if the destination already exists, which is
 correct for preserving a quarantined file forever but wrong for a store whose
 whole purpose is repeated replacement on every later accepted request.
 `write_atomic_with_sync`'s plain `rename(2)` — replace whatever is at the
-target path — is the write primitive for every live record in this protocol,
-matching exactly what `desired.json` and `fill_refresh.rs`'s main store file
-already do on every commit. The no-replace primitive is reserved for the one
-case in §2 where a corrupt record must be preserved untouched rather than
-overwritten.
+target path — is the write primitive for every live record in this protocol.
+This is only a filesystem-mechanism comparison: `desired.json` and
+`fill_refresh.rs`'s main store file also use replacement rename, but their
+acknowledgement and recovery semantics are distinct and are not certified here.
+The no-replace primitive is reserved for the one case in §2 where a corrupt
+record must be preserved untouched rather than overwritten.
 
 A store with natural per-key granularity (tally overrides, device modes,
 source demand holds) may use one file per key or one keyed document per
