@@ -270,6 +270,7 @@ pub(crate) async fn get_licence(
             (status = 409, description = "Fingerprint mismatch, stale grant, or no pinned key.", body = crate::problem::Problem),
             (status = 413, description = "The binding body exceeds the size cap.", body = crate::problem::Problem),
             (status = 422, description = "Malformed CBOR or an invalid signature.", body = crate::problem::Problem),
+            (status = 503, description = "Storage failed or lease durability is uncertain.", body = crate::problem::Problem),
         ),
     )
 )]
@@ -325,7 +326,7 @@ pub(crate) async fn install_lease(
     let dir = dir.to_path_buf();
     let install = tokio::task::spawn_blocking(move || {
         store.install_binding_durable(&binding, &pinned, now, || {
-            multiview_licence::watcher::persist_binding(&dir, &binding).map(|_| ())
+            multiview_licence::watcher::persist_binding(&dir, &binding)
         })
     })
     .await;
@@ -346,6 +347,12 @@ pub(crate) async fn install_lease(
             tracing::warn!(%reason, "lease install refused: durable write failed");
             Problem::new(503, "lease_store_unavailable", "Lease store unavailable")
                 .with_detail("the lease could not be persisted; the install was not applied")
+                .into_response()
+        }
+        Err(multiview_licence::store::DurableInstallError::AppliedButUncertain(reason)) => {
+            tracing::error!(%reason, "lease is applied but durable directory sync failed");
+            Problem::new(503, "lease_durability_uncertain", "Lease durability uncertain")
+                .with_detail("the lease is visible and active, but its persistence is uncertain; retry the same binding")
                 .into_response()
         }
         Ok(lease) => {

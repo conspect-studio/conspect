@@ -1,7 +1,7 @@
 //! Durable API lease install (issue #758): a binding persisted before apply is
 //! restored by the boot watcher after a restart; a corrupt persisted file is
-//! rejected without a half-applied state; a storage failure returns an error
-//! and publishes nothing.
+//! rejected without a half-applied state; uncertain directory durability returns
+//! an error only after live state matches the visible file.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -20,7 +20,7 @@ use multiview_licence::entitlement::{
     Entitlement, EntitlementFlags, GpuLimit, HardwareClass, Tier,
 };
 use multiview_licence::lease::{Lease, LeaseSource};
-use multiview_licence::store::{LeaseBinding, LeaseStore};
+use multiview_licence::store::{DurableInstallError, DurableWrite, LeaseBinding, LeaseStore};
 use multiview_licence::verify::{PinnedKey, SignedLease};
 use multiview_licence::watcher::{
     persist_binding, persist_binding_with, LeaseDirectoryWatcher, PollOutcome,
@@ -79,7 +79,10 @@ fn a_persisted_api_install_is_restored_by_the_boot_watcher() {
     let b = binding(&key, "serial-RESTART", now);
 
     // The API install writes the verified binding before it applies it.
-    persist_binding(&dir, &b).expect("durable write succeeds");
+    assert_eq!(
+        persist_binding(&dir, &b).expect("durable write succeeds"),
+        DurableWrite::Durable
+    );
 
     // A restart: a fresh empty store and a boot watcher over the same directory.
     let fresh = Arc::new(LeaseStore::with_clock(Arc::new(move || now)));
@@ -102,7 +105,10 @@ fn a_corrupt_persisted_file_is_rejected_and_never_half_applied() {
     let (key, pinned) = keypair();
     let now = epoch();
     let dir = temp_dir("corrupt");
-    persist_binding(&dir, &binding(&key, "serial-GOOD", now)).expect("write");
+    assert_eq!(
+        persist_binding(&dir, &binding(&key, "serial-GOOD", now)).expect("write"),
+        DurableWrite::Durable
+    );
     // Corrupt the persisted file in place (truncate to garbage).
     for entry in std::fs::read_dir(&dir).expect("read dir").flatten() {
         std::fs::write(entry.path(), [0xFF_u8, 0x00, 0x13]).expect("corrupt");
@@ -120,7 +126,7 @@ fn a_corrupt_persisted_file_is_rejected_and_never_half_applied() {
 }
 
 #[test]
-fn post_rename_directory_sync_failure_reports_applied_visible_state_truthfully() {
+fn post_rename_directory_sync_failure_returns_uncertain_and_reconciles_live_state() {
     let (key, pinned) = keypair();
     let now = epoch();
     let dir = temp_dir("post-rename-sync");
@@ -131,23 +137,25 @@ fn post_rename_directory_sync_failure_reports_applied_visible_state_truthfully()
     });
 
     assert!(
-        persisted.is_ok(),
-        "rename commits visible state despite failed directory durability barrier"
+        matches!(persisted, Ok(DurableWrite::VisibleButUncertain(_))),
+        "a visible rename with failed directory sync is not durable success"
     );
     let path = dir.join("api-current.lease");
     assert!(path.is_file(), "the authoritative path is visible");
-    store
-        .install_binding_durable(&incoming, &pinned, now, || {
-            persist_binding_with(&dir, &incoming, |_| {
-                Err(std::io::Error::other("injected directory fsync failure"))
-            })
-            .map(|_| ())
+    let result = store.install_binding_durable(&incoming, &pinned, now, || {
+        persist_binding_with(&dir, &incoming, |_| {
+            Err(std::io::Error::other("injected directory fsync failure"))
         })
-        .expect("visible post-rename state must be applied, not falsely refused");
+    });
+    assert!(matches!(
+        result,
+        Err(DurableInstallError::AppliedButUncertain(_))
+    ));
     assert_eq!(
         store.current().expect("live lease").lease.serial,
         "serial-VISIBLE"
     );
+    assert_eq!(store.current_binding_id(), incoming.instance_binding_id);
 
     let fresh = Arc::new(LeaseStore::with_clock(Arc::new(move || now)));
     let watcher = LeaseDirectoryWatcher::new(dir.clone(), pinned, Arc::clone(&fresh));

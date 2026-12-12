@@ -163,9 +163,23 @@ pub enum DurableInstallError<E> {
     /// The binding failed validation.
     #[error("lease rejected: {0}")]
     Install(#[source] InstallError),
-    /// Persistence failed before publication.
-    #[error("durable lease storage failed")]
+    /// Persistence failed before the authoritative file became visible.
+    #[error("durable lease storage failed before replacement")]
     Storage(E),
+    /// The authoritative file is visible and live state was reconciled, but its
+    /// directory entry durability is uncertain. The caller must not acknowledge
+    /// success and may retry the same binding.
+    #[error("lease is visible and applied but directory durability is uncertain")]
+    AppliedButUncertain(E),
+}
+
+/// Result of a persistence attempt after the writer has made its decision.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DurableWrite<E> {
+    /// File contents and the containing directory were synced.
+    Durable,
+    /// Replacement is visible, but syncing its directory failed.
+    VisibleButUncertain(E),
 }
 
 /// The licensed-vs-detected hardware class pair, rendered on the licence
@@ -406,7 +420,7 @@ impl LeaseStore {
         binding: &LeaseBinding,
         pinned: &PinnedKey,
         now: DateTime<Utc>,
-        persist: impl FnOnce() -> Result<(), E>,
+        persist: impl FnOnce() -> Result<DurableWrite<E>, E>,
     ) -> Result<Lease, DurableInstallError<E>> {
         let _transaction = match self.transaction.lock() {
             Ok(guard) => guard,
@@ -415,9 +429,20 @@ impl LeaseStore {
         let lease = self
             .check_binding(binding, pinned, now)
             .map_err(DurableInstallError::Install)?;
-        persist().map_err(DurableInstallError::Storage)?;
-        self.publish_binding(binding, now);
-        Ok(lease)
+        match persist() {
+            Ok(DurableWrite::Durable) => {
+                self.publish_binding(binding, now);
+                Ok(lease)
+            }
+            Ok(DurableWrite::VisibleButUncertain(error)) => {
+                // The file is already the boot/watcher authority. Reconcile the
+                // live snapshot before returning a non-success outcome, so a 503
+                // never leaves disk and this process describing different leases.
+                self.publish_binding(binding, now);
+                Err(DurableInstallError::AppliedButUncertain(error))
+            }
+            Err(error) => Err(DurableInstallError::Storage(error)),
+        }
     }
 
     /// Validate a binding exactly as [`LeaseStore::install_binding`] does —

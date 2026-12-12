@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
-use crate::store::{system_now, InstallError, LeaseBinding, LeaseStore};
+use crate::store::{system_now, DurableWrite, InstallError, LeaseBinding, LeaseStore};
 use crate::verify::PinnedKey;
 
 /// The default lease directory (brief §2 of the CONSPECT-1 scope). Linux
@@ -185,7 +185,9 @@ impl LeaseDirectoryWatcher {
         {
             return self
                 .store
-                .install_binding_durable(&binding, &self.pinned, now, || Ok::<(), String>(()))
+                .install_binding_durable(&binding, &self.pinned, now, || {
+                    Ok::<DurableWrite<String>, String>(DurableWrite::Durable)
+                })
                 .map(|lease| lease.serial)
                 .map_err(|err| format!("invalid durable API intent: {err}"));
         }
@@ -250,14 +252,14 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// restores it after a restart (issue #758).
 ///
 /// The store transaction validates while holding its writer fence, then calls
-/// this writer before publication. Atomic rename is the commit point: before it,
-/// errors mean no apply; after it, return success because the visible file is
-/// authoritative and a refusal would contradict the state read by watchers/boot.
-/// A failed directory sync after rename is logged; crash persistence is uncertain.
+/// this writer before publication. Atomic rename makes the file visible, but only
+/// a successful directory sync confirms durability. A failed sync returns an
+/// explicit uncertain outcome; the store reconciles live state before the API
+/// reports failure, and an identical retry can sync the authoritative file.
 ///
 /// # Errors
 /// Returns a message describing the failing storage step.
-pub fn persist_binding(dir: &Path, binding: &LeaseBinding) -> Result<PathBuf, String> {
+pub fn persist_binding(dir: &Path, binding: &LeaseBinding) -> Result<DurableWrite<String>, String> {
     persist_binding_with(dir, binding, |_| std::fs::File::open(dir)?.sync_all())
 }
 
@@ -268,7 +270,7 @@ pub fn persist_binding_with(
     dir: &Path,
     binding: &LeaseBinding,
     sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<PathBuf, String> {
+) -> Result<DurableWrite<String>, String> {
     let bytes = binding
         .to_cbor()
         .map_err(|e| format!("encode failed: {e}"))?;
@@ -315,15 +317,18 @@ pub fn persist_binding_with(
     if let Err(err) = result {
         let _ = std::fs::remove_file(&temp_path);
         if replaced {
-            // Rename is the commit point. Once the authoritative path is visible,
-            // report success even if the directory durability barrier fails: a
-            // refusal would contradict the state that the watcher and boot read.
+            // Replacement is visible but not known durable. Pass this distinction
+            // to the store, which must reconcile the live snapshot before returning
+            // a non-success result to the API.
             tracing::warn!(path = %final_path.display(), error = %err, "lease replacement visible but directory sync failed");
-            return Ok(final_path);
+            return Ok(DurableWrite::VisibleButUncertain(format!(
+                "{}: {err}",
+                final_path.display()
+            )));
         }
         return Err(format!(
             "durable write failed before atomic replacement: {err}"
         ));
     }
-    Ok(final_path)
+    Ok(DurableWrite::Durable)
 }
