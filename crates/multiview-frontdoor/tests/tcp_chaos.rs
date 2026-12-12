@@ -676,8 +676,8 @@ fn tcp_attack_does_not_slip_the_output_clock_and_stays_bounded() {
 /// cases the review named, and still accept a healthy run:
 /// * the original 2-vs-0 on-vs-control failure (`on <= off + 1`, 2 > 0 + 1)
 ///   on macOS;
-/// * zero emitted ticks (a stopped/never-started clock) — on Linux, where
-///   `assert_shape` can trust its wall-clock budget;
+/// * zero emitted ticks (a stopped/never-started clock) — on every
+///   platform, independent of the wall-clock budget;
 /// * a starved repeat storm (every tick a repeat) failing the macOS
 ///   percentage oracle;
 /// * a healthy idle run (fresh ticks, no repeats, on-cadence) passing both
@@ -750,12 +750,10 @@ mod oracle_synthetic {
         assert_macos_on_vs_control(&on, &off);
     }
 
-    /// Zero emitted ticks over a window that expected many: a stopped or
-    /// never-started clock. This must fail the reliable-platform wall-clock
-    /// budget; unreliable hosts retain index, PTS, and counter checks.
+    /// Zero emitted ticks indicate a stopped or never-started clock, even on
+    /// a platform where host pauses make the wall-clock count unreliable.
     #[test]
-    #[cfg(target_os = "linux")]
-    #[should_panic(expected = "one frame per tick")]
+    #[should_panic(expected = "clock made no progress")]
     fn zero_ticks_over_a_real_window_fails() {
         let run = ClockRun {
             ticks: Vec::new(),

@@ -463,6 +463,10 @@ pub fn assert_shape(name: &str, r: &ClockRun) {
 
 fn assert_shape_with_clock_reliable(name: &str, r: &ClockRun, clock_reliable: bool) {
     let ticks = r.ticks.len() as u64;
+    assert!(
+        ticks > 0,
+        "{name}: clock made no progress: zero ticks captured"
+    );
     if clock_reliable {
         assert!(
             ticks + 2 >= r.expected && ticks <= r.expected + 2,
@@ -546,6 +550,18 @@ mod shape_tests {
         // A real run can be paused by the host and emit fewer frames than its
         // elapsed-time estimate; macOS must not fail that unrelated budget.
         assert_shape_with_clock_reliable("paused host", &run(&[0, 1, 2], 120), false);
+    }
+
+    #[test]
+    #[should_panic(expected = "clock made no progress")]
+    fn unreliable_clock_still_rejects_zero_ticks() {
+        assert_shape_with_clock_reliable("stopped", &run(&[], 120), false);
+    }
+
+    #[test]
+    #[should_panic(expected = "one frame per tick")]
+    fn reliable_clock_keeps_expected_count_tolerance() {
+        assert_shape_with_clock_reliable("short run", &run(&[0, 1, 2], 120), true);
     }
 
     #[test]
