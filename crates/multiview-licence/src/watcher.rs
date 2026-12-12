@@ -120,12 +120,19 @@ impl LeaseDirectoryWatcher {
 
         let mut installed: Option<String> = None;
         let mut rejected = 0_usize;
+        // Process API intent after drop-ins for deterministic ties. Grant order
+        // decides authority: newer valid leases remain installed; stale ones fail.
+        let mut candidates: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| is_candidate(path))
+            .collect();
+        candidates.sort_by_key(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "api-current.lease")
+        });
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !is_candidate(&path) {
-                continue;
-            }
+        for path in candidates {
             let Some(token) = seen_token(&path) else {
                 continue;
             };
@@ -278,6 +285,26 @@ pub fn persist_binding_with(
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("resolve lease dir failed: {e}"))?;
+
+    // A retry must first complete barriers on the already-visible authoritative
+    // bytes. Replacing them again would create another rename durability window.
+    let final_path = dir.join("api-current.lease");
+    if std::fs::read(&final_path).ok().as_deref() == Some(bytes.as_slice()) {
+        let sync_existing = (|| -> std::io::Result<()> {
+            OpenOptions::new()
+                .write(true)
+                .open(&final_path)?
+                .sync_all()?;
+            sync_directory(&dir)
+        })();
+        return match sync_existing {
+            Ok(()) => Ok(DurableWrite::Durable),
+            Err(err) => Ok(DurableWrite::VisibleButUncertain(format!(
+                "{}: {err}",
+                final_path.display()
+            ))),
+        };
+    }
 
     // The unique same-directory temporary file uses a process-local counter;
     // the fixed final name makes only the latest API intent authoritative at boot.

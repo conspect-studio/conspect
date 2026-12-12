@@ -253,9 +253,10 @@ pub(crate) async fn get_licence(
 /// rejection: `signature_invalid` (422), `fingerprint_mismatch` (409),
 /// `lease_stale` (409). A binding that is not well-formed CBOR is a `422`
 /// `malformed_binding` (bad-inputs-are-the-purpose). When no issuer key has been
-/// pinned, the install is refused with a `409` `no_pinned_key`. A rejection never
-/// degrades the machine — the previously-installed (or empty) state stays put
-/// (fail toward leniency).
+/// pinned, the install is refused with a `409` `no_pinned_key`. Storage errors
+/// return `503`; uncertain directory durability returns `503` after live state
+/// is reconciled to the visible binding, and the client can retry that binding.
+/// Rejections never degrade the machine (fail toward leniency).
 #[cfg_attr(
     feature = "openapi",
     utoipa::path(
@@ -318,6 +319,10 @@ pub(crate) async fn install_lease(
             .with_detail("no durable lease directory is configured; the install was not applied")
             .into_response();
     };
+    let lease_audit = (
+        binding.entitlement.lease.serial.clone(),
+        binding.entitlement.lease.valid_to_rfc3339(),
+    );
     // The store transaction serializes validation, durable persistence, and
     // publication against every producer so no competing update can race this
     // generation. Disk I/O must not block the async executor worker.
@@ -351,6 +356,15 @@ pub(crate) async fn install_lease(
         }
         Err(multiview_licence::store::DurableInstallError::AppliedButUncertain(reason)) => {
             tracing::error!(%reason, "lease is applied but durable directory sync failed");
+            state.audit_account(
+                &principal.key_id,
+                crate::account_audit::AccountAuditKind::LeaseInstall,
+                Some(serde_json::json!({
+                    "serial": lease_audit.0,
+                    "valid_to": lease_audit.1,
+                    "durability": "uncertain",
+                })),
+            );
             Problem::new(503, "lease_durability_uncertain", "Lease durability uncertain")
                 .with_detail("the lease is visible and active, but its persistence is uncertain; retry the same binding")
                 .into_response()

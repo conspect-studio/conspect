@@ -157,6 +157,22 @@ fn post_rename_directory_sync_failure_returns_uncertain_and_reconciles_live_stat
     );
     assert_eq!(store.current_binding_id(), incoming.instance_binding_id);
 
+    // A retry on the same incoming binding must fsync the existing authoritative
+    // file and directory without taking a second rename path.
+    let file_synced = std::cell::Cell::new(false);
+    let retry = persist_binding_with(&dir, &incoming, |_| {
+        file_synced.set(true);
+        Ok(())
+    });
+    assert_eq!(retry, Ok(DurableWrite::Durable));
+    assert!(
+        file_synced.get(),
+        "retry syncs the directory after file sync"
+    );
+    let recovered =
+        store.install_binding_durable(&incoming, &pinned, now, || persist_binding(&dir, &incoming));
+    assert!(recovered.is_ok(), "same-binding retry completes durability");
+
     let fresh = Arc::new(LeaseStore::with_clock(Arc::new(move || now)));
     let watcher = LeaseDirectoryWatcher::new(dir.clone(), pinned, Arc::clone(&fresh));
     assert!(
@@ -166,6 +182,28 @@ fn post_rename_directory_sync_failure_returns_uncertain_and_reconciles_live_stat
         fresh.current().expect("boot-restored lease").lease.serial,
         "serial-VISIBLE"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn newer_drop_in_binding_can_supersede_older_api_candidate() {
+    let (key, pinned) = keypair();
+    let now = epoch();
+    let dir = temp_dir("api-authority");
+    let authoritative = binding(&key, "serial-API", now);
+    let drop_in = binding(&key, "serial-DROPIN", now + chrono::Duration::seconds(1));
+    assert_eq!(
+        persist_binding(&dir, &authoritative).unwrap(),
+        DurableWrite::Durable
+    );
+    std::fs::write(dir.join("newer.lease"), drop_in.to_cbor().unwrap()).unwrap();
+
+    let store = Arc::new(LeaseStore::with_clock(Arc::new(move || now)));
+    let watcher = LeaseDirectoryWatcher::new(dir.clone(), pinned, Arc::clone(&store));
+    assert!(
+        matches!(watcher.poll_once(now), PollOutcome::Installed { ref serial } if serial == "serial-DROPIN")
+    );
+    assert_eq!(store.current().unwrap().lease.serial, "serial-DROPIN");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
