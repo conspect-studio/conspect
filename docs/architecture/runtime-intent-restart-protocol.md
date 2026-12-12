@@ -26,10 +26,17 @@ it:
   directory refuses the write outright (never memory-only); boot reinstalls
   every stored schedule due in its current slot; an after-rename sync failure
   is reported as *indeterminate*, not silently "saved".
-* **API lease install** (issue #758, commit `7459c2ac9`): validate without
+* **API lease install** (issue #758, branch `ship/758/api-lease-durability`,
+  commit `7459c2ac9`, **not yet merged to `main`** — this precedent is cited
+  for its design shape only, not as completed work): validate without
   publishing, persist into the boot-watched lease directory
   (write-to-temp/fsync/rename), then apply; a storage failure or missing
   directory returns 503 and applies nothing.
+
+All thirteen sub-issues (#747–#759) are open; none is implemented or merged
+at the time of this proposal, including #758. Any later reference to one of
+them as "done" must be re-verified against its actual merge state, not
+assumed from this note.
 
 None of the remaining thirteen stores (switcher PGM/PVW, keyer on-air, routing
 takes, graphics playout, tally overrides, mesh relay, telemetry consent, alarm
@@ -68,20 +75,47 @@ A mutating route that changes an intent store performs, in order:
    explicit version tag (`store_version`, independent of the schema version —
    see Versioning below).
 3. Write it durably before the operation is applied or acknowledged:
-   temp-file-in-same-directory + `fsync` the file + atomic rename (collision-
-   free rename, e.g. `renameat2(RENAME_NOREPLACE)`/`RENAME_EXCL` where
-   available, matching `fill_refresh.rs`'s `write_no_replace`) + `fsync` the
-   containing directory.
-4. Only on a confirmed durable write does the route apply the change to the
-   live runtime state and return success.
+   temp-file-in-same-directory + `fsync` the file + atomic rename + `fsync`
+   the containing directory (`boot_model::write_atomic_checked`'s
+   `write_atomic_with_sync`, the same primitive `desired.json` and
+   `fill_refresh.rs`'s **normal store write** already use for every ordinary
+   create/update/replace of their main file).
+4. The route applies the change to the live runtime state only once the
+   write in step 3 is at least **visible** at its target path (the rename
+   completed) — never before. Visibility has two outcomes, both defined in
+   §3: a write that is visible *and* confirmed durable (directory fsync
+   succeeded) applies and returns an ordinary success; a write that is
+   visible but *not yet* confirmed durable (directory fsync failed) also
+   applies — the file and the live state must never diverge — but returns
+   the indeterminate outcome, not success. A write that never became visible
+   at all (failed before the rename) never applies and never returns success
+   or indeterminate; it is refused per §3. "Durable" in step 3's heading
+   therefore means "visible, with or without a confirmed fsync"; a fully
+   unconfirmed, invisible write is refused, not applied.
+
+**Do not use a no-replace rename (`RENAME_NOREPLACE`/`RENAME_EXCL`,
+`fill_refresh.rs`'s `write_no_replace`/`rename_no_replace`) for the normal
+store write.** That primitive exists in `fill_refresh.rs` only to *set aside
+a corrupt store as untouchable evidence* (`set_aside`, `keep_evidence`) — it
+is explicitly designed to fail if the destination already exists, which is
+correct for preserving a quarantined file forever but wrong for a store whose
+whole purpose is repeated replacement on every later accepted request.
+`write_atomic_with_sync`'s plain `rename(2)` — replace whatever is at the
+target path — is the write primitive for every live record in this protocol,
+matching exactly what `desired.json` and `fill_refresh.rs`'s main store file
+already do on every commit. The no-replace primitive is reserved for the one
+case in §2 where a corrupt record must be preserved untouched rather than
+overwritten.
 
 A store with natural per-key granularity (tally overrides, device modes,
 source demand holds) may use one file per key or one keyed document per
 store family; either is acceptable as long as step 3's atomicity covers one
-complete record per write, matching the "replace exactly that item" rule
+complete record per write — a full replace of that one file's content, not a
+delta — matching the "replace exactly that item" rule
 `live-durable-desired-state.md` uses for config collections. A rename-based
-write is the only mechanism considered here; no sub-issue should invent
-UPDATE-in-place/truncate.
+write (replacing) is the only mechanism considered here for normal writes; no
+sub-issue should invent UPDATE-in-place/truncate, and no sub-issue should
+apply a no-replace rename to its live store file.
 
 ### 2. Validated restore at boot
 
@@ -134,13 +168,37 @@ Boot reads the store's durable record(s), the same way `boot_model` reads
 
 ### 4. Idempotency, supersede and acknowledgement
 
-* Every mutating request that touches one of these stores carries (or is
-  assigned) an idempotency key, exactly as the existing accepted-command path
-  already requires via `IdempotencyKey` extraction (`routes/mod.rs`
-  `submit_accepted`). The durable write happens under that same reservation,
-  not as a side effect after the command is admitted, so a retried request
-  with the same key cannot double-write or produce two conflicting durable
-  records.
+Route-by-route verification (static read of `origin/main`, this proposal's
+own snapshot) shows the thirteen routes split into two groups, not one:
+
+* **Already extracts `IdempotencyKey`**: switcher PGM/PVW/cut/auto
+  (`submit_switcher`, #747), keyer verbs (`switcher_keyers::submit`, #748),
+  tally `set_override`/`clear_override` (#750), routing `take_route` and
+  `cmd_swap` (#754), device `set_mode` (#755), program `cmd_start`/`cmd_stop`
+  (#757), and every media-player transport route (#759).
+* **Does NOT currently extract `IdempotencyKey`**: graphics `cue`/`take`/
+  `clear`/`next` (#749), mesh `set_relay` (#751), telemetry `set_consent`
+  (#752), alarm `ack_alarm` (#753), source `start_source`/`stop_source`
+  (#756), and licence `install_lease` (#758, read on its own unmerged branch).
+
+For the first group, the durable write happens under the same
+`IdempotencyKey` reservation `submit_accepted` already requires, so a retried
+request with the same key cannot double-write or produce two conflicting
+durable records — no new work needed beyond wiring the write into that
+existing admission path.
+
+For the second group, adding the durable write without first deciding
+whether the route needs idempotency at all would be wrong: each of these six
+sub-issues must explicitly decide, and state in its own PR, whether its route
+(a) adds `IdempotencyKey` extraction the same way the first group already has
+it, matching `submit_accepted`'s pattern, or (b) documents why a durable
+replace-on-latest-intent write is safe without a request-level idempotency
+key (for instance because the write itself is naturally idempotent — the same
+accepted body always produces the same record, so a client-side retry
+converges on one record regardless of request de-duplication). This proposal
+does not assert idempotency-key coverage it has not verified, and does not
+pre-decide which of (a)/(b) each of the six routes should choose.
+
 * A later write to the same key (same store entry — e.g. the same tally
   override, the same device mode) **supersedes** the earlier one; the durable
   record always reflects the latest accepted intent, never an append-only log
@@ -216,13 +274,13 @@ the write/restore/fail-closed machinery:
 
 Every sub-issue's restart regression test (required by its own acceptance)
 is paired with a storage-failure test using the same two injection points
-`fill_refresh.rs`/`desired.json`/the lease watcher already use in their own
-suites: a write failure *before* the rename becomes visible (temp-file create
-or write fails) and a failure *after* the rename but during the directory
-`fsync`. The first asserts the refusal: no store change, no live-state change,
-a typed failure response. The second asserts the indeterminate-but-applied
-outcome: the live state changed, the response says indeterminate, and the
-store content is visible (matching §3). Reuse the existing injectable
+`fill_refresh.rs`'s and `desired.json`'s own merged test suites already use: a
+write failure *before* the rename becomes visible (temp-file create or write
+fails) and a failure *after* the rename but during the directory `fsync`. The
+first asserts the refusal: no store change, no live-state change, a typed
+failure response. The second asserts the indeterminate-but-applied outcome:
+the live state changed, the response says indeterminate, and the store
+content is visible (matching §3). Reuse the existing injectable
 `AtomicWriteError`-style seam (`fill_refresh.rs`'s `self.write` field being a
 fault-injectable closure in tests) rather than inventing a new fault-injection
 mechanism per store.
@@ -250,16 +308,17 @@ mechanism per store.
 
 * Each of the thirteen sub-issues ships independently, as its own PR with its
   own restart test and storage-failure test — this note does not ask for one
-  giant PR. A sub-issue's implementer may copy the write/restore skeleton
-  from an already-merged sibling (starting with #758, already merged) rather
-  than re-deriving it from this note each time.
+  giant PR. All thirteen, including #758, are open and unmerged as of this
+  proposal (see "Why one protocol" above); a sub-issue's implementer may copy
+  the write/restore skeleton from whichever sibling PR merges first, rather
+  than re-deriving it from this note each time, but must re-check that
+  sibling's actual merge state before citing it as a precedent.
 * Rollout order follows the classification doc's existing ranking (operator
   impact): on-air/live state first (#747, #748, #754), then playout and
   overrides (#749, #750), then opt-in/consent/ack stores (#751, #752, #753),
   then device/source/run intents (#755, #756, #757), then media-player
-  transport (#759) and the already-fixed lease path (#758, done) — this is
-  the same order the classification doc proposed and this note does not
-  reorder it.
+  transport (#759) and the lease install path (#758) — this is the same
+  order the classification doc proposed and this note does not reorder it.
 * A sub-issue that discovers this shape does not fit its store (for example a
   store whose "latest wins" supersede rule is unsafe for its domain) stops and
   documents the mismatch in its own PR rather than silently diverging from
