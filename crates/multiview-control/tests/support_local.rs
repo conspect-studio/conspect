@@ -109,6 +109,7 @@ fn harness_at_tier(tier: &str) -> (Harness, Arc<dyn DataRequestRepository>) {
                 pinned: Some(pinned),
                 challenge: None,
                 lease_dir: None,
+                lease_writer: Arc::new(std::sync::Mutex::new(())),
             })
             .with_data_requests(Arc::clone(&dr))
             .with_retention(Arc::new(RetentionStore::new()))
