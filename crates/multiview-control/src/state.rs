@@ -96,6 +96,8 @@ pub struct LicenceState {
     /// durable lease directory. With `None` the install route fails closed
     /// rather than reporting a memory-only success.
     pub lease_dir: Option<std::path::PathBuf>,
+    /// Shared persistence fence used by API, heartbeat and mesh install sources.
+    pub lease_writer: Arc<std::sync::Mutex<()>>,
 }
 
 impl LicenceState {
@@ -108,6 +110,7 @@ impl LicenceState {
             pinned,
             challenge: None,
             lease_dir: None,
+            lease_writer: Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -125,6 +128,13 @@ impl LicenceState {
     #[must_use]
     pub fn with_lease_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.lease_dir = Some(dir.into());
+        self
+    }
+
+    /// Attach the shared writer fence for every lease producer.
+    #[must_use]
+    pub fn with_lease_writer(mut self, writer: Arc<std::sync::Mutex<()>>) -> Self {
+        self.lease_writer = writer;
         self
     }
 }

@@ -21,7 +21,10 @@
 //! back-pressure the engine.
 
 use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -176,6 +179,16 @@ impl LeaseDirectoryWatcher {
         let bytes = std::fs::read(path).map_err(|e| format!("read failed: {e}"))?;
         let binding =
             LeaseBinding::from_bytes(&bytes).map_err(|e| format!("decode failed: {e}"))?;
+        if path
+            .file_name()
+            .is_some_and(|name| name == "api-current.lease")
+        {
+            return self
+                .store
+                .install_binding_durable(&binding, &self.pinned, now, || Ok::<(), String>(()))
+                .map(|lease| lease.serial)
+                .map_err(|err| format!("invalid durable API intent: {err}"));
+        }
         self.store
             .install_binding(&binding, &self.pinned, now)
             .map(|lease| lease.serial)
@@ -231,55 +244,68 @@ fn render_install_error(err: &InstallError) -> String {
     }
 }
 
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Durably persist a **verified** binding into `dir` so the boot-time watcher
 /// restores it after a restart (issue #758).
 ///
-/// Write-before-apply: the caller must validate the binding with
-/// [`LeaseStore::check_binding`] first. The bytes are written to a temporary
-/// file in `dir`, flushed with `fsync`, then atomically renamed to a
-/// content-addressed `.lease` name, and the directory is synced. A storage
-/// failure returns `Err` and leaves no published file behind, so the caller
-/// fails closed rather than reporting a memory-only success.
+/// The store transaction validates while holding its writer fence, then calls
+/// this writer before publication. The binding is one replaceable generation;
+/// storage failure leaves memory unpublished and the caller fails closed.
 ///
 /// # Errors
 /// Returns a message describing the failing storage step.
 pub fn persist_binding(dir: &Path, binding: &LeaseBinding) -> Result<PathBuf, String> {
-    use std::io::Write;
-
     let bytes = binding
         .to_cbor()
         .map_err(|e| format!("encode failed: {e}"))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("create lease dir failed: {e}"))?;
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("resolve lease dir failed: {e}"))?;
 
-    // Deterministic name from the verified lease: the serial and grant instant.
-    // A replay of the same grant rewrites the same file (idempotent); a newer
-    // grant gets a new name, and the store's staleness check still applies.
-    let lease = &binding.entitlement.lease;
-    let stem: String = lease
-        .serial
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let granted = lease.granted_at.timestamp_nanos_opt().unwrap_or(0);
-    let final_path = dir.join(format!("api-{stem}-{granted}.lease"));
-    let tmp_path = dir.join(format!(".api-{stem}-{granted}.lease.tmp"));
-
-    let write = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
+    // The unique same-directory temporary file uses a process-local counter;
+    // the fixed final name makes only the latest API intent authoritative at boot.
+    let granted = binding
+        .entitlement
+        .lease
+        .granted_at
+        .timestamp_nanos_opt()
+        .unwrap_or(0);
+    let final_path = dir.join("api-current.lease");
+    let temp_path = dir.join(format!(
+        ".api-{granted}-{}-{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut replaced = false;
+    let result = (|| -> std::io::Result<()> {
+        let mut file = options.open(&temp_path)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
-        std::fs::rename(&tmp_path, &final_path)?;
+        // One authoritative latest-intent file means boot cannot choose an older
+        // API grant over the latest attempted generation.
+        std::fs::rename(&temp_path, &final_path)?;
+        replaced = true;
         std::fs::File::open(dir)?.sync_all()
-    };
-    if let Err(err) = write() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("durable write failed: {err}"));
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&temp_path);
+        let stage = if replaced {
+            "after atomic replacement; visibility is indeterminate"
+        } else {
+            "before atomic replacement"
+        };
+        return Err(format!("durable write failed {stage}: {err}"));
     }
     Ok(final_path)
 }

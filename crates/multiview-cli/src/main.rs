@@ -1282,7 +1282,8 @@ async fn run_pipeline_until_ctrl_c(
                         Arc::clone(&plane.store),
                         plane.pinned.clone(),
                     )
-                    .with_lease_dir(multiview_cli::licence::lease_dir_from_env()),
+                    .with_lease_dir(multiview_cli::licence::lease_dir_from_env())
+                    .with_lease_writer(Arc::clone(&plane.lease_writer)),
                 ),
                 mesh: Some(Arc::clone(&plane.mesh)),
                 source_events: Some(pipeline.source_event_reader()),
@@ -1829,10 +1830,14 @@ async fn run_software_until_ctrl_c(
                 // document renders on this path, so the honest default
                 // (everything `restart`) is the truth (ADR-W022).
                 live_apply: multiview_control::LiveApplyCaps::default(),
-                licence: Some(multiview_control::LicenceState::new(
-                    Arc::clone(&plane.store),
-                    plane.pinned.clone(),
-                )),
+                licence: Some(
+                    multiview_control::LicenceState::new(
+                        Arc::clone(&plane.store),
+                        plane.pinned.clone(),
+                    )
+                    .with_lease_dir(multiview_cli::licence::lease_dir_from_env())
+                    .with_lease_writer(Arc::clone(&plane.lease_writer)),
+                ),
                 mesh: Some(Arc::clone(&plane.mesh)),
                 source_events: None,
                 // The software run path has no ingest pipeline, so no webrtc

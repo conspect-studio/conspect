@@ -27,7 +27,7 @@
 //! threshold, reject a stale (older) grant, then install. One code path, one set
 //! of typed rejections.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -157,6 +157,17 @@ pub enum InstallError {
     },
 }
 
+/// Error from a durable lease install transaction.
+#[derive(Debug, thiserror::Error)]
+pub enum DurableInstallError<E> {
+    /// The binding failed validation.
+    #[error("lease rejected: {0}")]
+    Install(#[source] InstallError),
+    /// Persistence failed before publication.
+    #[error("durable lease storage failed")]
+    Storage(E),
+}
+
 /// The licensed-vs-detected hardware class pair, rendered on the licence
 /// resource (brief §11 endpoint 3: `hardware_class{licensed,detected}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +269,8 @@ pub struct LeaseStore {
     gpus_in_use: RwLock<u32>,
     /// The injected clock; the store never reads a system clock directly.
     clock: Clock,
+    /// Serializes state-dependent validation and publication across every producer.
+    transaction: Mutex<()>,
 }
 
 impl Default for LeaseStore {
@@ -285,6 +298,7 @@ impl LeaseStore {
             installed: RwLock::new(None),
             gpus_in_use: RwLock::new(0),
             clock,
+            transaction: Mutex::new(()),
         }
     }
 
@@ -374,7 +388,31 @@ impl LeaseStore {
         pinned: &PinnedKey,
         now: DateTime<Utc>,
     ) -> Result<Lease, InstallError> {
+        let _transaction = match self.transaction.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let lease = self.check_binding(binding, pinned, now)?;
+        self.publish_binding(binding, now);
+        Ok(lease)
+    }
+
+    /// Validate, durably persist, and publish one install under the store's writer fence.
+    pub fn install_binding_durable<E>(
+        &self,
+        binding: &LeaseBinding,
+        pinned: &PinnedKey,
+        now: DateTime<Utc>,
+        persist: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Lease, DurableInstallError<E>> {
+        let _transaction = match self.transaction.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let lease = self
+            .check_binding(binding, pinned, now)
+            .map_err(DurableInstallError::Install)?;
+        persist().map_err(DurableInstallError::Storage)?;
         self.publish_binding(binding, now);
         Ok(lease)
     }

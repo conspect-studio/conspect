@@ -127,6 +127,8 @@ pub struct EntitlementPlane {
     /// material — see `spawn_mesh_discovery`). Always wired so the API serves a
     /// real shared store; control-plane only, no engine handle (invariant #10).
     pub mesh: Arc<MeshState>,
+    /// One writer fence shared by control-plane and background install producers.
+    pub lease_writer: Arc<std::sync::Mutex<()>>,
     /// The retained device-licensing client, set once when `spawn_heartbeat` builds
     /// it (ADR-I009). The operator-invoked one-shot lifecycle ops
     /// ([`rebind`](Self::rebind)/[`deactivate`](Self::deactivate)) reuse THIS SAME
@@ -191,6 +193,7 @@ impl EntitlementPlane {
             // under `mesh-mdns` the spawned announce/browse loop folds discovered
             // neighbours into it. Control-plane only (invariant #10).
             mesh: Arc::new(MeshState::new()),
+            lease_writer: Arc::new(std::sync::Mutex::new(())),
             #[cfg(feature = "heartbeat")]
             heartbeat_client: std::sync::OnceLock::new(),
         }
