@@ -28,18 +28,16 @@ it:
   directory refuses the write outright (never memory-only); boot reinstalls
   every stored schedule due in its current slot; an after-rename sync failure
   is reported as *indeterminate*, not silently "saved".
-* **API lease install** (issue #758, branch `ship/758/api-lease-durability`,
-  commit `7459c2ac9`, **not yet merged to `main`** — this is a distinct
-  signed-grant/license-install adapter, not a generic store precedent): its
-  grant verification, authorization and persistence boundary are specific to
-  lease installation. Do not copy its route or adapter for unrelated stores.
-  Consult its actual branch contract before citing it. Its storage-error
-  distinctions may inform discussion of atomic replacement, but do not imply
-  that it proves these routes safe.
+* **API lease install** (issue #758) is a separate signed-grant/license-install
+  adapter. The cited adapter is unmerged and unsafe as a precedent: its
+  `persist_binding` performs rename followed by directory sync in one function,
+  and any post-rename sync error returns `Err` even though the new `.lease` is
+  already visible. Do not copy or cite that adapter as evidence of safe
+  persistence. No atomic-replacement guarantees from this protocol transfer
+  to it, and none of its guarantees transfer to this protocol.
 
-The source snapshot treats these sub-issues as open and unmerged, including
-#758. Re-verify current merge state before citing any as done. This proposal
-does not establish that their designs or implementations are safe.
+The #758 adapter is not a precedent for this proposal. This note does not
+establish that its design or implementation is safe.
 
 None of the remaining thirteen stores (switcher PGM/PVW, keyer on-air, routing
 takes, graphics playout, tally overrides, mesh relay, telemetry consent, alarm
@@ -147,8 +145,8 @@ Boot reads the store's durable record(s), the same way `boot_model` reads
 
 ### 3. Fail-closed on storage failure
 
-* A failure before atomic replacement (`AtomicWriteError::Before`) means the
-  record did not become visible. Refuse the request and do not publish it.
+* `AtomicWriteError::BeforeRename` means the replacement did not become
+  visible. Refuse the request and do not publish it.
 * `AtomicWriteError::AfterRename` means replacement became visible, but the
   directory `fsync` did not confirm crash durability. The outcome is
   indeterminate, not success. Do not assume a later write automatically
@@ -156,10 +154,12 @@ Boot reads the store's durable record(s), the same way `boot_model` reads
   the visible generation, pending idempotency result, and publication. Permit
   a new request only after reconciliation commits a known generation or
   restores known-good data without violating the domain contract.
-* Do not copy #758's lease adapter as a generic implementation pattern. Its
-  signature and grant-validation boundary are specific to lease installation;
-  only atomic-replacement error distinctions may be relevant. Verify #758's
-  actual branch and contract before citing it.
+* The #758 lease adapter is unmerged and unsafe as a precedent: its
+  `persist_binding` renames the `.lease` file and then syncs its directory in
+  one function. A post-rename sync error returns `Err` while the new file is
+  already visible. No atomic-replacement guarantees transfer between that
+  adapter and this protocol; do not use it as an implementation pattern or
+  evidence of safe persistence.
 * A corrupt *existing* store at boot never resets silently to defaults (see
   §2); a storage-unavailable condition at boot for a store that is required
   for safe operation stops that sub-system's restore with a logged error, not
@@ -344,11 +344,9 @@ existing closure fits all.
 
 * Each of the thirteen sub-issues ships independently, as its own PR with its
   own restart test and storage-failure test — this note does not ask for one
-  giant PR. All thirteen, including #758, are open and unmerged as of this
-  proposal (see "Why one protocol" above); a sub-issue's implementer may copy
-  the write/restore skeleton from whichever sibling PR merges first, rather
-  than re-deriving it from this note each time, but must re-check that
-  sibling's actual merge state before citing it as a precedent.
+  giant PR. Implementers should follow this protocol and validate any sibling
+  implementation independently; do not assume that sibling code is a safe
+  precedent or that guarantees transfer between adapters.
 * Rollout order follows the classification doc's existing ranking (operator
   impact): on-air/live state first (#747, #748, #754), then playout and
   overrides (#749, #750), then opt-in/consent/ack stores (#751, #752, #753),
