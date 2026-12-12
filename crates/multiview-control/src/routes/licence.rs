@@ -326,13 +326,13 @@ pub(crate) async fn install_lease(
             multiview_licence::watcher::persist_binding(dir, &binding).map(|_| ())
         }) {
         Err(multiview_licence::store::DurableInstallError::Install(err)) => {
-            return install_error_problem(&err).into_response();
+            install_error_problem(&err).into_response()
         }
         Err(multiview_licence::store::DurableInstallError::Storage(reason)) => {
             tracing::warn!(%reason, "lease install refused: durable write failed");
-            return Problem::new(503, "lease_store_unavailable", "Lease store unavailable")
+            Problem::new(503, "lease_store_unavailable", "Lease store unavailable")
                 .with_detail("the lease could not be persisted; the install was not applied")
-                .into_response();
+                .into_response()
         }
         Ok(lease) => {
             let valid_to = lease.valid_to_rfc3339();
