@@ -166,3 +166,31 @@ The service requires affirmative, durable success evidence for each candidate, e
 11. Windy Premium: a wrong password reports `rejected`, the test account reports `premium`, and the secret appears in no response, audit entry, log or plaintext file (`tests/windy_account.rs`).
 
 No production installation or restart has been performed by this runbook.
+
+## Capture accounting and live admission (issue #797)
+
+Status: measurement protocol and blocker record. No live measurement has been taken, and no runtime behaviour has changed.
+
+### Current bounds (from source)
+
+- `ARTIFACT_STREAMS = 2` (`crates/multiview-control/src/web_capture.rs`) limits concurrent artifact streams and pin requests.
+- `JobQueue::new(capacity, max_concurrent)` (`crates/multiview-webengine/src/job.rs`) bounds tracked and running jobs; `max_concurrent` mirrors `media_jobs.concurrency` (default 1).
+- The browser host sets the spool encoder to `-threads 2` and caps the spool at 512 MiB (`crates/multiview-webengine/src/browser_host.cjs`).
+
+### Measurement protocol (required before any admission change)
+
+Run on mda001 under an active dense Program, with a matching baseline window for each phase:
+
+1. Phases: zero, one and multiple concurrent capture jobs.
+2. Per phase, record: process-tree CPU and PSS (browser, GPU, encoder, verifier), GPU utilisation, spool bytes, elapsed time, and tick latency and misses from two authenticated `/api/v1/metrics/program` snapshots.
+3. Fault injection: hung browser, failed decode, and cancellation. Verify bounded cleanup, no published partial artifact, and an exact conformed frame count.
+4. Paired before/after evidence per #768, with exact output time, isolation, quality and functionality preserved.
+5. For invariant #1/#10 risk: an R3 design note and chaos/soak coverage.
+
+### Blocker
+
+BLOCKED: web capture and verification bursts in live host admission (#797)
+Evidence: this run had no access to mda001 or to a running dense Program. The acceptance requires live process-tree, PSS, GPU, spool and tick measurements, which cannot be produced from this worktree.
+Tried: read the job queue, artifact stream bounds and browser host spool settings; recorded the bounds and the measurement protocol above.
+Unblock: an operator run of steps 1–4 on mda001 under a dense Program, with the results attached to #797.
+Key: 797-live-measurement
