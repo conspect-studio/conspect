@@ -103,47 +103,40 @@ pub enum AlarmKind {
     FormatMismatch,
     /// No usable signal on the input (loss of signal).
     SignalLoss,
-    /// The PTP (or other external) timing reference the receiver disciplines
-    /// to has been lost (AES67-9): the local clock has fallen back to
-    /// holdover or freerun. See `multiview-engine`'s AES67 receive placement
-    /// for the Locked/Holdover/Freerun state machine this alarm pairs with.
+    /// The disciplined timing reference is lost (AES67-9): it has fallen out
+    /// of holdover and the engine has degraded to free-run (ADR-T012 §2). A
+    /// reference that was never selected (bare `Freerun`) raises nothing, and
+    /// the program is never muted or frozen (invariant #1).
     ReferenceLoss,
 }
 
 impl AlarmKind {
-    /// The default [`PerceivedSeverity`] this probe/fault kind raises at.
+    /// The X.733 perceived severity this kind is raised at when the raiser
+    /// supplies no explicit override.
     ///
-    /// This is the **severity contract**: every variant maps to a fixed,
-    /// active (non-[`PerceivedSeverity::Cleared`]) default so a raised alarm
-    /// always carries a meaningful severity. Call sites that need a different
-    /// severity (operator-configured thresholds, escalation) may still
-    /// override it on the resulting [`AlarmRecord`] — this is only the
-    /// baseline every kind agrees on.
+    /// Probe-backed kinds (`Black` … `SignalLoss`) take their severity from
+    /// per-probe configuration, which the engine carries verbatim, and whose
+    /// X.733 default is the "no alarm" [`PerceivedSeverity::Cleared`]. A fault
+    /// that no probe declares carries an intrinsic severity instead:
+    /// [`AlarmKind::ReferenceLoss`] is [`PerceivedSeverity::Major`], a
+    /// service-affecting timing fault that requires urgent attention, but never
+    /// `Critical`, because the program keeps running on the free-run clock
+    /// (invariant #1).
     #[must_use]
     pub const fn default_severity(self) -> PerceivedSeverity {
         match self {
-            // Picture/audio content faults the viewer or listener notices
-            // directly, plus loss of the external timing reference
-            // (AES67-9): the receiver keeps producing output
-            // (last-disciplined origin while Locked/Holdover, wall-clock
-            // placement when Freerun — inv #1 is preserved and the program is
-            // not muted) but the signal is no longer genlocked, which an
-            // operator must act on before it drifts further. All are
-            // service-affecting.
+            Self::ReferenceLoss => PerceivedSeverity::Major,
+            // Listed rather than `_` so that a new kind must choose explicitly.
             Self::Black
             | Self::Freeze
             | Self::Silence
-            | Self::SignalLoss
             | Self::OverLevel
             | Self::Clip
-            | Self::ReferenceLoss => PerceivedSeverity::Major,
-            // Quality/compliance conditions that do not by themselves stop
-            // the program.
-            Self::PhaseInvert | Self::LoudnessViolation | Self::FormatMismatch => {
-                PerceivedSeverity::Minor
-            }
-            // Presence-only faults (the feature is simply absent, not wrong).
-            Self::CaptionLoss => PerceivedSeverity::Warning,
+            | Self::PhaseInvert
+            | Self::LoudnessViolation
+            | Self::CaptionLoss
+            | Self::FormatMismatch
+            | Self::SignalLoss => PerceivedSeverity::Cleared,
         }
     }
 }

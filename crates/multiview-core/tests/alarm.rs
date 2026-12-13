@@ -149,41 +149,33 @@ fn reference_loss_is_a_distinct_alarm_kind_that_round_trips() {
     // AES67-9a: a non-breaking `ReferenceLoss` variant for PTP/word-clock
     // reference-loss detection (see docs/development/aes67-backlog.md).
     let json = serde_json::to_string(&AlarmKind::ReferenceLoss).unwrap();
-    assert!(json.contains("ReferenceLoss"), "json was: {json}");
+    assert_eq!(json, "\"ReferenceLoss\"", "json was: {json}");
     let back: AlarmKind = serde_json::from_str(&json).unwrap();
     assert_eq!(back, AlarmKind::ReferenceLoss);
     assert_ne!(AlarmKind::ReferenceLoss, AlarmKind::SignalLoss);
 }
 
 #[test]
-fn reference_loss_default_severity_is_major_and_in_contract() {
-    // The severity contract (AES67-9a): `ReferenceLoss` defaults to `Major`
-    // (service-affecting but not muting the program — the receiver falls
-    // back to last-disciplined-origin / wall-clock placement rather than
-    // dropping output, see AES67-9b/9c and docs/development/aes67-backlog.md).
-    assert_eq!(
-        AlarmKind::ReferenceLoss.default_severity(),
-        PerceivedSeverity::Major
-    );
-    // Every kind has a defined, active-by-default severity in the contract
-    // (an alarm kind that defaulted to `Cleared` could never actually alarm).
-    for kind in [
-        AlarmKind::Black,
-        AlarmKind::Freeze,
-        AlarmKind::Silence,
-        AlarmKind::OverLevel,
-        AlarmKind::Clip,
-        AlarmKind::PhaseInvert,
-        AlarmKind::LoudnessViolation,
-        AlarmKind::CaptionLoss,
-        AlarmKind::FormatMismatch,
-        AlarmKind::SignalLoss,
-        AlarmKind::ReferenceLoss,
+fn default_severity_is_exact_for_every_alarm_kind() {
+    // The severity contract (AES67-9a, ADR-T012 section 2): probe-backed kinds
+    // take their severity from per-probe configuration, whose X.733 default is
+    // the "no alarm" `Cleared`. `ReferenceLoss` has no declaring probe, so it
+    // carries an intrinsic `Major`: service-affecting, but not `Critical`
+    // because the program keeps running (invariant #1).
+    for (kind, severity) in [
+        (AlarmKind::Black, PerceivedSeverity::Cleared),
+        (AlarmKind::Freeze, PerceivedSeverity::Cleared),
+        (AlarmKind::Silence, PerceivedSeverity::Cleared),
+        (AlarmKind::OverLevel, PerceivedSeverity::Cleared),
+        (AlarmKind::Clip, PerceivedSeverity::Cleared),
+        (AlarmKind::PhaseInvert, PerceivedSeverity::Cleared),
+        (AlarmKind::LoudnessViolation, PerceivedSeverity::Cleared),
+        (AlarmKind::CaptionLoss, PerceivedSeverity::Cleared),
+        (AlarmKind::FormatMismatch, PerceivedSeverity::Cleared),
+        (AlarmKind::SignalLoss, PerceivedSeverity::Cleared),
+        (AlarmKind::ReferenceLoss, PerceivedSeverity::Major),
     ] {
-        assert!(
-            kind.default_severity().is_active(),
-            "{kind:?} default severity must be active"
-        );
+        assert_eq!(kind.default_severity(), severity, "{kind:?}");
     }
 }
 
