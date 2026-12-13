@@ -315,13 +315,15 @@ async function main() {
       shots.push({t, png, hash: crypto.createHash('sha256').update(png).digest('hex')});
     }
     const {kept, dropped} = stepPlan.dedupe(shots);
-    const plan = stepPlan.planFrames({timestamps: kept.map(k => k.t), timing: req.timing,
+    const keptTimestamps = kept.map(k => k.t);
+    const plan = stepPlan.planFrames({timestamps: keptTimestamps, timing: req.timing,
       frameMs: req.frame_ms, endHoldMs: req.end_hold_ms, fps: req.fps});
     for (let i = 0; i < kept.length; i++)
       for (let r = 0; r < plan.counts[i]; r++) { await writeFrame(kept[i].png); written++; }
     report = {capture: 'steps', steps_found: timeline.length, steps_kept: kept.length,
       steps_dropped_duplicate: dropped, timing: req.timing, frame_ms: req.frame_ms,
-      end_hold_ms: req.end_hold_ms, hold_frames: plan.holdFrames};
+      end_hold_ms: req.end_hold_ms, hold_frames: plan.holdFrames,
+      radar_start_ms: keptTimestamps[0], radar_end_ms: keptTimestamps[keptTimestamps.length - 1]};
   } else for (let i = 0; i < req.frames; i++) {
     // Authored templates can expose this hook for deterministic capture.
     if (isWindy) {

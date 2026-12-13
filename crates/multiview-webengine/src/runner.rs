@@ -724,6 +724,7 @@ pub(crate) fn run_capture_with_origin(
         pending.mark_scheduled();
     }
     reserved(pending.id())?;
+    let started_at_ms = epoch_ms();
     let (private, run) = run_host(tools, capture, false, &mut pending, control, observer)?;
     drop(private);
     let (wrote, tail, exit) = (run.wrote, run.sink, run.exit);
@@ -739,15 +740,75 @@ pub(crate) fn run_capture_with_origin(
         return Err(io::Error::other("capture completion invalid"));
     }
     control.check()?;
+    let finished_at_ms = epoch_ms();
     // With no byte written `complete` refuses before touching storage, so only
     // a commit that had content can be uncertain.
-    pending.complete().map_err(|e| {
+    if let Some(view) = &capture.windy {
+        let mode = capture.effective_capture();
+        let input_frames = marker
+            .get("frames")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as u32;
+        let encoded_frames = marker
+            .get("output_frames")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(input_frames as u64) as u32;
+        let cadence = capture
+            .output_cadence
+            .unwrap_or(crate::capture::OutputCadence {
+                num: capture.fps,
+                den: 1,
+            });
+        let facts = crate::artifact::WindyFacts {
+            started_at_ms,
+            finished_at_ms,
+            overlay: view.overlay.clone(),
+            lat: view.lat,
+            lon: view.lon,
+            zoom: view.zoom,
+            width: capture.width,
+            height: capture.height,
+            premium_requested: view.require_premium,
+            mode,
+            input_frames,
+            encoded_frames,
+            output_fps_num: cadence.num,
+            output_fps_den: cadence.den,
+            steps_kept: marker
+                .get("steps_kept")
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v as u8),
+            radar_start_ms: marker
+                .get("radar_start_ms")
+                .and_then(serde_json::Value::as_u64),
+            radar_end_ms: marker
+                .get("radar_end_ms")
+                .and_then(serde_json::Value::as_u64),
+            timing: capture.capture.timing,
+            frame_ms: capture.capture.frame_ms,
+            end_hold_ms: capture.capture.end_hold_ms,
+            hold_frames: marker
+                .get("hold_frames")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32,
+        };
+        pending.set_windy(facts);
+    }
+    let artifact = pending.complete().map_err(|e| {
         if wrote {
             io::Error::new(e.kind(), CommitUncertain)
         } else {
             e
         }
-    })
+    })?;
+    Ok(artifact)
+}
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
 }
 
 /// Whether the producer's `capture_complete` record matches the request.

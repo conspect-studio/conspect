@@ -98,6 +98,61 @@ pub struct Artifact {
     /// and captures from the ordinary submission path are never reclaimable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) scheduled: bool,
+    /// Validated, bounded Windy capture facts. Absent on older manifests and non-Windy captures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windy: Option<WindyFacts>,
+}
+
+/// Non-secret facts recorded only after a Windy producer reports valid completion.
+/// Every numeric field is bounded by capture limits; timestamps are epoch milliseconds.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct WindyFacts {
+    /// Capture start time, Unix epoch milliseconds.
+    pub started_at_ms: u64,
+    /// Validated producer completion time, Unix epoch milliseconds.
+    pub finished_at_ms: u64,
+    /// Requested Windy overlay.
+    pub overlay: String,
+    /// Requested center latitude in degrees.
+    pub lat: f64,
+    /// Requested center longitude in degrees.
+    pub lon: f64,
+    /// Requested integer map zoom.
+    pub zoom: u8,
+    /// Capture width in pixels.
+    pub width: u32,
+    /// Capture height in pixels.
+    pub height: u32,
+    /// Whether Premium authentication was required.
+    pub premium_requested: bool,
+    /// Effective capture mode.
+    pub mode: crate::capture::CaptureMode,
+    /// Screenshot frames written to encoder input.
+    pub input_frames: u32,
+    /// Frames validated in encoded output.
+    pub encoded_frames: u32,
+    /// Exact output frame rate numerator.
+    pub output_fps_num: u32,
+    /// Exact output frame rate denominator.
+    pub output_fps_den: u32,
+    /// Distinct steps retained by the producer in step mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps_kept: Option<u8>,
+    /// Oldest retained Windy radar timestamp, Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radar_start_ms: Option<u64>,
+    /// Newest retained Windy radar timestamp, Unix epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radar_end_ms: Option<u64>,
+    /// Step duration selection rule.
+    pub timing: crate::capture::StepTiming,
+    /// Requested per-step duration in milliseconds.
+    pub frame_ms: u32,
+    /// Requested newest-step hold in milliseconds.
+    pub end_hold_ms: u32,
+    /// Actual newest-step hold frame count.
+    pub hold_frames: u32,
 }
 struct Entry {
     record: Artifact,
@@ -301,6 +356,7 @@ impl ArtifactStore {
             reserved,
             published: false,
             scheduled: false,
+            windy: None,
         })
     }
 
@@ -396,6 +452,15 @@ impl ArtifactStore {
             pins: entry.pins.clone(),
         })
     }
+    /// Clone metadata for one exact artifact after checking its owner. This is an
+    /// in-memory lookup and does not read the manifest or artifact bytes.
+    #[must_use]
+    pub fn get(&self, id: &ArtifactId, owner: &str) -> Option<Artifact> {
+        self.entries
+            .get(id)
+            .filter(|e| e.record.provenance.owner == owner)
+            .map(|e| e.record.clone())
+    }
     /// Read-only metadata snapshot of committed artifacts. `owner_allowed` runs
     /// on each owner before that artifact is considered; no content is read, no
     /// path or URL is returned and nothing is mutated or collected.
@@ -465,6 +530,7 @@ pub struct Pending<'a> {
     reserved: u64,
     published: bool,
     scheduled: bool,
+    windy: Option<WindyFacts>,
 }
 impl Write for Pending<'_> {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
@@ -488,6 +554,10 @@ impl Pending<'_> {
     /// Brand the output of an internally scheduled job before publication.
     pub(crate) fn mark_scheduled(&mut self) {
         self.scheduled = true;
+    }
+    /// Attach validated metadata before publishing the manifest.
+    pub(crate) fn set_windy(&mut self, facts: WindyFacts) {
+        self.windy = Some(facts);
     }
 
     /// Commit only after successful producer completion. An error after
@@ -518,6 +588,7 @@ impl Pending<'_> {
             bytes: self.written,
             sha256: hex_lower(&hash.finalize()),
             scheduled: self.scheduled,
+            windy: self.windy.clone(),
         };
         let json = serde_json::to_vec(&record).map_err(|_| invalid())?;
         if json.len() > 4096 {

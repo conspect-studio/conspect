@@ -363,6 +363,7 @@ struct Entry {
 }
 struct Good {
     artifact: ArtifactId,
+    metadata: Option<Artifact>,
     bytes: u64,
     sha256: String,
     job: JobId,
@@ -547,8 +548,10 @@ impl Service {
                 return Err(bad());
             }
             drop(lease);
+            let metadata = store.get(&r.artifact, &r.owner);
             let entry = Good {
                 artifact: r.artifact,
+                metadata,
                 bytes: r.bytes,
                 sha256: r.sha256,
                 job: r.job,
@@ -1029,6 +1032,18 @@ impl Service {
             resource: e.resource.clone(),
             accounting: Accounting::current(),
         })
+    }
+
+    /// Latest successful Windy artifact metadata, exact owner/fill scoped.
+    /// Reads the in-memory shared latest-good record; it never performs store I/O.
+    #[must_use]
+    pub fn windy_recording(&self, owner: &str, fill: &str) -> Option<Artifact> {
+        let shared = lock(&self.inner);
+        shared
+            .good
+            .get(&(owner.to_owned(), fill.to_owned()))
+            .and_then(|good| good.metadata.clone())
+            .filter(|artifact| artifact.windy.is_some())
     }
 
     /// Latest successful artifact of a fill, which survives later failures.
@@ -1519,6 +1534,7 @@ fn settle(inner: &Inner, id: JobId, flag: &AtomicBool, result: Done) {
                 key,
                 Good {
                     artifact: artifact.id.clone(),
+                    metadata: artifact.windy.as_ref().map(|_| artifact.clone()),
                     bytes: artifact.bytes,
                     sha256: artifact.sha256,
                     job: id,
@@ -1740,10 +1756,14 @@ fn recover(
         good: good
             .into_iter()
             .map(|(k, g)| {
+                let metadata = store
+                    .get(&g.artifact, &k.0)
+                    .filter(|a| a.provenance.fill == k.1 && a.windy.is_some());
                 (
                     k,
                     Good {
-                        artifact: g.artifact,
+                        artifact: g.artifact.clone(),
+                        metadata,
                         bytes: g.bytes,
                         sha256: g.sha256,
                         job: JobId(g.job),

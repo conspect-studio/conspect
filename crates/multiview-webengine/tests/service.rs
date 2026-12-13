@@ -183,6 +183,8 @@ fn success_returns_durable_artifact_and_pins() {
     assert_eq!(good.artifact, *artifact);
     assert_eq!(good.bytes, 15);
     assert_eq!(good.job, id);
+    assert!(e.service.windy_recording("o", "f").is_none());
+    assert!(e.service.windy_recording("other", "f").is_none());
     assert!(e.service.latest_good("o", "other").is_none());
     assert!(e.service.latest_good("x", "f").is_none());
     // No plaintext document anywhere in published metadata.
