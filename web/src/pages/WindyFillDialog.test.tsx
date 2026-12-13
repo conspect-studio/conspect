@@ -139,7 +139,7 @@ describe('WindyFillDialog', () => {
       overlay: 'radar',
       capture: 'steps',
       timing: 'equal',
-      frame_ms: 600,
+      frame_ms: 200,
       end_hold_ms: 1000,
       max_steps: 12,
     });
