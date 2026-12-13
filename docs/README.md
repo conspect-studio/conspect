@@ -117,6 +117,7 @@ Building, deploying, and running Conspect.
 | [containerization.md](operations/containerization.md) | Linux container with NVIDIA Container Toolkit / VAAPI passthrough; image/LGPL notes; macOS native note. |
 | [testing-and-benchmarking.md](operations/testing-and-benchmarking.md) | Unit/integration, synthetic sources, chaos/soak + output-validity SLOs, density benchmarks, and CI-without-GPU. |
 | [observability.md](operations/observability.md) | `tracing`, Prometheus metrics, and health endpoints (`/livez`, `/readyz`). |
+| [per-bus-cost-continuity-evidence.md](operations/per-bus-cost-continuity-evidence.md) | Evidence contract for per-bus cost and continuity (#798); acceptance not yet met. |
 | [devcontainer.md](operations/devcontainer.md) | The dev container (GPU passthrough, 1Password, multi-arch tooling) and its macOS limitations. |
 
 ---
