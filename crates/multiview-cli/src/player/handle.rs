@@ -206,9 +206,9 @@ impl PlayerTelemetry {
         }
         let sequence = self.sequence.fetch_add(1, Ordering::AcqRel);
         debug_assert_eq!(sequence & 1, 0, "PlayerTelemetry requires a single writer");
-        self.position_frames.store(position, Ordering::Relaxed);
-        self.transport.store(transport, Ordering::Relaxed);
-        self.exit_armed.store(exit_armed, Ordering::Relaxed);
+        self.position_frames.store(position, Ordering::Release);
+        self.transport.store(transport, Ordering::Release);
+        self.exit_armed.store(exit_armed, Ordering::Release);
         self.sequence.fetch_add(1, Ordering::Release);
     }
     /// Switch the visible generation and reset stale fields at clip adoption.
@@ -220,13 +220,16 @@ impl PlayerTelemetry {
         }
         let sequence = self.sequence.fetch_add(1, Ordering::AcqRel);
         debug_assert_eq!(sequence & 1, 0, "PlayerTelemetry requires a single writer");
-        self.position_frames.store(position, Ordering::Relaxed);
-        self.transport.store(transport, Ordering::Relaxed);
-        self.exit_armed.store(exit_armed, Ordering::Relaxed);
-        self.generation.store(generation, Ordering::Relaxed);
+        self.position_frames.store(position, Ordering::Release);
+        self.transport.store(transport, Ordering::Release);
+        self.exit_armed.store(exit_armed, Ordering::Release);
+        self.generation.store(generation, Ordering::Release);
         self.sequence.fetch_add(1, Ordering::Release);
     }
-    /// Return a bounded consistent-enough sample only for the requested generation.
+    /// A payload read from a newer write synchronizes its release store with
+    /// the acquire fence. Its preceding odd increment must then be visible to
+    /// the closing sequence read. Never wait for the writer or retry here.
+    #[must_use]
     pub fn sample(&self, generation: u64) -> Option<(u64, u64, bool)> {
         use std::sync::atomic::Ordering;
         let before = self.sequence.load(Ordering::Acquire);
@@ -305,6 +308,29 @@ mod telemetry_tests {
         telemetry.commit(7, 9, 1, false);
         assert_eq!(telemetry.sample(8), Some((40, 5, true)));
         assert_eq!(telemetry.sample(7), None);
+    }
+
+    #[test]
+    fn concurrent_commits_never_cross_clip_boundaries() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        let telemetry = Arc::new(PlayerTelemetry::default());
+        telemetry.commit(1, 1, 1, true);
+        let writer = Arc::clone(&telemetry);
+        let join = std::thread::spawn(move || {
+            for generation in 2..100_000 {
+                writer.commit(generation, generation, generation % 7, generation % 2 == 1);
+            }
+        });
+        while !join.is_finished() {
+            let generation = telemetry.generation.load(Ordering::Acquire);
+            if let Some(snapshot) = telemetry.sample(generation) {
+                assert_eq!(snapshot, (generation, generation % 7, generation % 2 == 1));
+            }
+        }
+        join.join().unwrap();
+        telemetry.sequence.fetch_add(1, Ordering::AcqRel);
+        assert!(telemetry.sample(99_999).is_none());
     }
 
     #[test]

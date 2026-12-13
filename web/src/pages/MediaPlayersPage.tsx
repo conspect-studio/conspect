@@ -670,7 +670,8 @@ export function MediaPlayersPage(): JSX.Element {
   });
   const status = deck.isSuccess ? deck.data : undefined;
   const observed = (player: MediaPlayer): MediaPlayerEvent | undefined => {
-    if (player.id !== focusedId || !status) return liveStates[player.id];
+    if (player.id !== focusedId) return liveStates[player.id];
+    if (!status) return deck.isError && deck.data ? undefined : liveStates[player.id];
     const kind = status.transport;
     if (
       kind !== 'loading' &&
