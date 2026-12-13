@@ -368,14 +368,45 @@ mod tests {
         let provider =
             CliPreviewProvider::new(program_slot(), crate::live_sources::shared_stores(stores))
                 .with_emitted_clock(|| Some(20));
-        let frame = Arc::new(Nv12Image::solid(64, 64, 120, 128, 128, color()).unwrap());
+        // Fresh producer pictures, not heartbeats that reuse a held frame.
         for n in [10, 20, 30] {
-            store.publish_arc(Arc::clone(&frame), MediaTime::from_nanos(n));
+            store.publish(
+                Nv12Image::solid(64, 64, 120, 128, 128, color()).unwrap(),
+                MediaTime::from_nanos(n),
+            );
         }
         let (_, stamp) = provider.input_sample("feed", 70).unwrap();
         assert_eq!(stamp, Some(30));
-        store.publish_arc(frame, MediaTime::from_nanos(40));
+        store.publish(
+            Nv12Image::solid(64, 64, 120, 128, 128, color()).unwrap(),
+            MediaTime::from_nanos(40),
+        );
         assert_eq!(store.retained_frames(), 3, "preserve 20 and 30, release 10");
+    }
+
+    #[test]
+    fn restamped_hold_is_not_evidence_even_after_ring_pruning() {
+        let store = Arc::new(multiview_framestore::TileStore::with_defaults("feed"));
+        let stores = std::collections::HashMap::from([("feed".to_owned(), Arc::clone(&store))]);
+        let provider =
+            CliPreviewProvider::new(program_slot(), crate::live_sources::shared_stores(stores))
+                .with_emitted_clock(|| Some(i64::MAX));
+        let frame = Arc::new(Nv12Image::solid(64, 64, 120, 128, 128, color()).unwrap());
+        store.publish_arc(Arc::clone(&frame), MediaTime::ZERO);
+        assert_eq!(provider.input_sample("feed", 70).unwrap().1, Some(0));
+        for n in 1..=300 {
+            store.publish_arc(Arc::clone(&frame), MediaTime::from_nanos(n));
+            assert_eq!(provider.input_sample("feed", 70).unwrap().1, None);
+        }
+        assert!(store.retained_frames() <= 2);
+        store.publish(
+            Nv12Image::solid(64, 64, 120, 128, 128, color()).unwrap(),
+            MediaTime::from_nanos(301),
+        );
+        assert_eq!(provider.input_sample("feed", 70).unwrap().1, Some(301));
+        drop(frame);
+        store.clear();
+        assert!(provider.input_sample("feed", 70).is_none());
     }
 
     #[test]
