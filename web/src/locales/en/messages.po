@@ -1561,10 +1561,6 @@ msgstr "Applies on the next restart."
 msgid "Apply"
 msgstr "Apply"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Apply confirmed schedule choice"
-msgstr "Apply confirmed schedule choice"
-
 #: src/pages/AuditPage.tsx
 msgid "Apply filter"
 msgstr "Apply filter"
@@ -2707,6 +2703,10 @@ msgstr "Check all token pages"
 #: src/cast/BrowserCastSection.tsx
 msgid "Check that the engine is reachable, then reload this page."
 msgstr "Check that the engine is reachable, then reload this page."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Check the loop and select “Review these captured frames” under the preview to enable loading."
+msgstr "Check the loop and select “Review these captured frames” under the preview to enable loading."
 
 #: src/iptv/SourceLinks.tsx
 msgid "Checked from this server."
@@ -7706,6 +7706,7 @@ msgid "Manage…"
 msgstr "Manage…"
 
 #: src/pages/FillRefreshStatus.tsx
+#: src/pages/WindyFillDialog.tsx
 msgid "Managed by configuration"
 msgstr "Managed by configuration"
 
@@ -8723,6 +8724,10 @@ msgstr "No recording details for this account. Older clips have no metadata."
 msgid "No recovery; loss = glitch"
 msgstr "No recovery; loss = glitch"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "No refresh will be scheduled."
+msgstr "No refresh will be scheduled."
+
 #: src/events/SourceEventsButton.tsx
 msgid "No reliable timing readout."
 msgstr "No reliable timing readout."
@@ -8976,6 +8981,10 @@ msgstr "Not in a sync group."
 #: src/components/SourceDemandBadge.tsx
 msgid "Not in use: this source is not running and costs nothing."
 msgstr "Not in use: this source is not running and costs nothing."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Not kept across a server restart"
+msgstr "Not kept across a server restart"
 
 #: src/pages/FillRefreshStatus.tsx
 msgid "Not kept across a server restart — declare it in [[media_fill]] to make it permanent."
@@ -10642,6 +10651,10 @@ msgstr "Receiver: Conspect ({0})"
 msgid "Recent:"
 msgstr "Recent:"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Recheck job"
+msgstr "Recheck job"
+
 #: src/pages/LicencePage.tsx
 msgid "Reconfiguration allowed"
 msgstr "Reconfiguration allowed"
@@ -11633,6 +11646,10 @@ msgstr "Scan the canvas out to a local HDMI/DisplayPort screen by KMS <0>connect
 #: src/pages/WindyFillDialog.tsx
 msgid "Schedule choice applied."
 msgstr "Schedule choice applied."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Schedule pending until the player confirms the load. Keep this studio open."
+msgstr "Schedule pending until the player confirms the load. Keep this studio open."
 
 #: src/pages/FillRefreshStatus.tsx
 msgid "Schedule status unavailable. Check before replacing the clip."
@@ -13163,6 +13180,11 @@ msgstr "That layout cannot be cast right now."
 msgid "That layout no longer exists."
 msgstr "That layout no longer exists."
 
+#. placeholder {0}: activeSchedule.minutes
+#: src/pages/WindyFillDialog.tsx
+msgid "The {0} min schedule stays active and can replace this clip."
+msgstr "The {0} min schedule stays active and can replace this clip."
+
 #: src/pages/docs/ConfigPage.tsx
 msgid "The <0>[layout]</0> block selects how cells are placed, tagged by <1>kind</1>:"
 msgstr "The <0>[layout]</0> block selects how cells are placed, tagged by <1>kind</1>:"
@@ -13404,10 +13426,6 @@ msgstr "The exact channel id as it appears in the XMLTV feed."
 #: src/pages/AudioPage.tsx
 msgid "The exact program-bus gain for this input (any finite value; the strip fader covers −60…0 dB)."
 msgstr "The exact program-bus gain for this input (any finite value; the strip fader covers −60…0 dB)."
-
-#: src/pages/WindyFillDialog.tsx
-msgid "The existing schedule is unchanged."
-msgstr "The existing schedule is unchanged."
 
 #: src/pages/WindyFillDialog.tsx
 msgid "The existing schedule will stop after load."
@@ -14935,6 +14953,10 @@ msgstr "VRAM: ours / device used / device total"
 #: src/pages/approved/MediaSurface.tsx
 msgid "VT playout"
 msgstr "VT playout"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Wait for the current refresh to finish before loading."
+msgstr "Wait for the current refresh to finish before loading."
 
 #: src/cast/ActiveCastCard.tsx
 #: src/components/broadcast/ProductionDesk.tsx

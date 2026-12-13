@@ -442,3 +442,46 @@
 [data-testid="windy-capture-studio"] aside > section {gap:8px}
 [data-testid="windy-capture-studio"] aside button[aria-pressed]{font-weight:650}
 [data-testid="windy-capture-studio"] aside input[type=checkbox]{width:18px;height:18px;vertical-align:middle;margin-inline-end:4px}
+
+[data-approved-page="media"] .vt-rail > * {align-content:start}
+[data-approved-page="media"] .vt-rail dl {align-content:start}
+@media(max-width:1000px){[data-approved-page="media"] .vt-rail {display:block}}
+[data-testid="windy-capture-studio"] .text-xs {font-size:13px;line-height:1.45}
+[data-testid="windy-capture-studio"] .vt-warning {color:#ffda91;background:#352918;border-radius:6px;padding:10px}
+.windy-confirm {background:#121b28;color:#eef5ff;border:1px solid #526681}
+.windy-confirm [id]:is(p) {color:#c4d4e7}
+/* Bright control-room theme. The monitor itself retains a black surround. */
+html:not(.dark) [data-approved-page="media"] {
+  --vt-bg:#fff;--vt-raised:#f2f6fb;--vt-line:#a5b6c9;--vt-paper:#142437;--vt-muted:#465d73;--vt-blue:#1369a8;
+  color-scheme:light;background:#edf2f8;color:#142437;
+  .vt-screen,.vt-rail,.lib-card {border-color:#b9c8d7}
+  .vt-decks button[aria-pressed=true],.vt-top button[aria-pressed=true] {background:#dcefff;border-color:#2277ae;color:#123e5e}
+  .vt-workspace button:disabled {color:#526277;background:#e4eaf0;border-color:#9eb1c5}
+  .vt-workspace button:is(.vt-primary,.vt-play):enabled {background:#14699f;color:white}
+  .vt-time .vt-remaining {color:#945000}
+  .vt-warning,.vt-rail .vt-warning,.vt-screen .vt-warning {background:#fff1d4;border-color:#b87522;color:#683901}
+  .vt-picture,.vt-picture p {color:#d5e3f1}
+  [data-testid="windy-capture-studio"] {
+    color:#142437;
+    &>section,&>aside,&>section>div:first-child {background:#fff;color:#142437;border-color:#adbdcf}
+    &>section>div:first-child {background:#dce7f5}
+    button:not(.maplibregl-ctrl-attrib-button),input,select {background:#f1f6fc;color:#142437;border-color:#8ca2b9;color-scheme:light}
+    button[aria-pressed=true],button[aria-current=true] {background:#d1eaff;color:#103d66;border-color:#116499}
+    button:disabled {color:#516379;background:#e7eef4;border-color:#a6b3c1}
+    p:not(.rounded),label,.text-xs:not(.rounded),aside span:not(.rounded) {color:#344e67}
+    .text-amber-300 {color:#874609}
+    aside section {border-color:#bcc9d8}
+    aside .grid.rounded {background:#f2f6fb}
+    aside p.rounded {background:#fff2d5;color:#743f05}
+    .windy-landmark {color:white}
+  }
+}
+html:not(.dark) .windy-confirm {color:#132336;background:#fff;border-color:#8ca2b9}
+html:not(.dark) .windy-confirm [id]:is(p){color:#39506a}
+
+html:not(.dark) [data-approved-page="media"] [data-testid="windy-capture-studio"] {
+  aside span.rounded {color:#edf6ff}
+  button.windy-primary:enabled {background:#1369a8;color:white;border:1px solid #125d95}
+  .vt-warning {background:#fff1d4;color:#683901}
+  button:disabled {border:1px dashed #8fa0b4;background:#e8edf4;color:#53687c}
+}

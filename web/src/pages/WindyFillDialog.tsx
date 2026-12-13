@@ -1,5 +1,5 @@
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '../components/ui/dialog';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { JSX } from 'react';
 import { useLingui, Trans } from '@lingui/react/macro';
 import { useQuery } from '@tanstack/react-query';
@@ -65,6 +65,12 @@ interface LoadAttempt {
   readonly key: string;
   readonly artifactRef: ArtifactRef;
   readonly then: LoadThen;
+  readonly schedule: {
+    choice: 'keep' | 'replace' | 'stop';
+    minutes: number;
+    then: LoadThen;
+    capture: CaptureBody;
+  };
 }
 interface PreviewFrame {
   readonly image_base64: string;
@@ -140,15 +146,9 @@ export function WindyFillDialog({
   const [draft, setDraft] = useState<Draft>(INITIAL);
   const [terms, setTerms] = useState(false);
   const [custom, setCustom] = useState(false);
-  const [jobId, setJobId] = useState<number | undefined>(() => {
-    if (!player) return undefined;
-    try {
-      const saved = window.sessionStorage.getItem(`windy.staged.${String(identityEpoch ?? 0)}.${player.id}`);
-      return saved && Number.isSafeInteger(Number(saved)) && Number(saved) > 0 ? Number(saved) : undefined;
-    } catch {
-      return undefined;
-    }
-  });
+  // The identity epoch is deliberately not a persistent key. Never restore a
+  // job without its immutable capture request and authenticated session.
+  const [jobId, setJobId] = useState<number>();
   const [showMap, setShowMap] = useState(false);
   const [width, setWidth] = useState<1280 | 1920>(1920);
   const [attempt, setAttempt] = useState<Attempt>();
@@ -203,14 +203,39 @@ export function WindyFillDialog({
       clearTimeout(intervalRef.current);
     };
   }, [active, playing, frames, frame]);
+  const scheduleStarted = useRef<string | undefined>(undefined);
+  const applySchedule = useCallback((intent: LoadAttempt['schedule']): void => {
+    if (intent.choice === 'keep') return;
+    const callbacks = {
+      onSuccess: () => {
+        setScheduleDone(true);
+        setScheduleError(undefined);
+      },
+      onError: (error: unknown) => {
+        setScheduleError(errorText(error));
+      },
+    };
+    if (intent.choice === 'stop') remove.mutate({ fillId: intent.capture.fill_id }, callbacks);
+    else
+      put.mutate(
+        {
+          fillId: intent.capture.fill_id,
+          body: { minutes: intent.minutes, then: intent.then, capture: intent.capture, start_now: false },
+        },
+        callbacks,
+      );
+  }, [put, remove]);
   useEffect(() => {
-    if (!player || jobId === undefined) return;
-    try {
-      window.sessionStorage.setItem(`windy.staged.${String(identityEpoch ?? 0)}.${player.id}`, String(jobId));
-    } catch {
-      /* Best effort: job ID remains visible in the current session. */
-    }
-  }, [player, jobId, identityEpoch]);
+    if (
+      !loadAttempt ||
+      loadOp.data?.state !== 'completed' ||
+      loadOp.data.operation !== operation ||
+      scheduleStarted.current === loadAttempt.key
+    )
+      return;
+    scheduleStarted.current = loadAttempt.key;
+    applySchedule(loadAttempt.schedule);
+  }, [loadAttempt, loadOp.data, operation, applySchedule]);
   if (!player) return <></>;
   const playerId = player.id;
   const steps = draft.overlay === 'radar' && draft.capture === 'steps';
@@ -257,6 +282,7 @@ export function WindyFillDialog({
     terms &&
     !invalid &&
     !running &&
+    !(operation !== undefined && loadOp.data?.state === 'pending') &&
     !create.isPending &&
     !load.isPending &&
     !put.isPending &&
@@ -332,43 +358,9 @@ export function WindyFillDialog({
       },
     );
   };
-  const applySchedule = (): void => {
-    if (!frozen || scheduleDone || !terms || !scheduleValid || put.isPending || remove.isPending) return;
-    if (scheduleChoice === 'keep') {
-      setScheduleDone(true);
-      return;
-    }
-    if (scheduleChoice === 'stop') {
-      remove.mutate(
-        { fillId: frozen.fill_id },
-        {
-          onSuccess: () => {
-            setScheduleDone(true);
-          },
-          onError: (e) => {
-            setScheduleError(errorText(e));
-          },
-        },
-      );
-      return;
-    }
-    put.mutate(
-      {
-        fillId: frozen.fill_id,
-        body: { minutes, then: scheduleThen ?? activeSchedule?.then ?? 'cue', capture: frozen, start_now: false },
-      },
-      {
-        onSuccess: () => {
-          setScheduleDone(true);
-        },
-        onError: (e) => {
-          setScheduleError(errorText(e));
-        },
-      },
-    );
-  };
   const confirmLoad = (): void => {
     if (
+      !frozen ||
       !confirmation ||
       !reviewReady ||
       !terms ||
@@ -382,6 +374,12 @@ export function WindyFillDialog({
       key: newIdempotencyKey(),
       artifactRef: { captureJobId: jobId, artifactId: job.data.artifact_id },
       then: confirmation,
+      schedule: {
+        choice: scheduleChoice,
+        minutes,
+        then: scheduleThen ?? activeSchedule?.then ?? 'cue',
+        capture: frozen,
+      },
     };
     setLoadAttempt(next);
     setConfirmation(undefined);
@@ -419,8 +417,10 @@ export function WindyFillDialog({
     'min-h-11 rounded-md border border-[#344255] bg-[#192230] px-3 py-2 text-sm font-semibold text-[#f4f7fb] disabled:opacity-50';
   const chosen = `${button} border-[#68bef5] bg-[#133852] text-[#a4dbff]`;
   const scheduleValid =
-    scheduleChoice !== 'replace' ||
-    (Number.isInteger(minutes) && minutes >= MIN_REFRESH_MINUTES && minutes <= MAX_REFRESH_MINUTES);
+    (activeSchedule?.source !== 'config' || scheduleChoice === 'keep') &&
+    (scheduleChoice !== 'stop' || activeSchedule?.source === 'api') &&
+    (scheduleChoice !== 'replace' ||
+      (Number.isInteger(minutes) && minutes >= MIN_REFRESH_MINUTES && minutes <= MAX_REFRESH_MINUTES));
   const draftChanged = stagedDraft !== undefined && stagedDraft !== JSON.stringify({ draft, width });
   const reviewReady =
     active &&
@@ -430,7 +430,10 @@ export function WindyFillDialog({
     !showMap &&
     !draftChanged &&
     !refresh.isError &&
-    !refresh.isPending && !preview.isError && !loadAttempt;
+    !refresh.isPending &&
+    !activeSchedule?.in_flight &&
+    !preview.isError &&
+    !loadAttempt;
   return (
     <div
       className="grid items-start gap-4 text-[#f4f7fb] lg:grid-cols-[minmax(0,2.17fr)_minmax(310px,1fr)]"
@@ -890,7 +893,14 @@ export function WindyFillDialog({
           {jobId !== undefined && (
             <div role="status" className="text-sm">
               <Trans>Capture job</Trans> <code>{jobId}</code>: {status ?? t`Checking…`}
-              {job.isError && <p role="alert">{errorText(job.error)}</p>}
+              {job.isError && (
+                <p role="alert">
+                  {errorText(job.error)}{' '}
+                  <button type="button" onClick={() => void job.refetch()}>
+                    <Trans>Recheck job</Trans>
+                  </button>
+                </p>
+              )}
               {running && (
                 <button
                   type="button"
@@ -933,57 +943,93 @@ export function WindyFillDialog({
                   ? t`Existing ${activeSchedule.minutes} min schedule remains active until you explicitly change it; its next refresh may replace this preview.`
                   : t`No existing refresh schedule.`}
           </p>
-          {activeSchedule?.next_due ? <p className="text-sm text-amber-200"><Trans>Next refresh</Trans> · {activeSchedule.next_due.replace('T',' ').replace('Z',' UTC')}</p> : null}
-          {activeSchedule?.last_error ? <p role="alert"><Trans>Last refresh failed</Trans> · {activeSchedule.last_error}</p> : null}
-          <label className="text-sm">
-            <Trans>Refresh schedule on confirmed load</Trans>
-            <select
-              className={`${button} mt-1 w-full`}
-              value={scheduleChoice}
-              onChange={(e) => {
-                setScheduleChoice(
-                  e.target.value === 'replace' ? 'replace' : e.target.value === 'stop' ? 'stop' : 'keep',
-                );
-              }}
-            >
-              <option value="keep">{activeSchedule ? t`Keep existing schedule` : t`Keep without schedule`}</option>
-              <option value="replace">{t`Replace with new schedule`}</option>
-              {activeSchedule && <option value="stop">{t`Stop existing schedule`}</option>}
-            </select>
-          </label>
-          {scheduleChoice === 'replace' && (
-            <>
-              <label className="text-sm">
-                <Trans>On scheduled refresh</Trans>
-                <select
-                  className={`${button} mt-1 w-full`}
-                  value={scheduleThen ?? ''}
-                  onChange={(e) => {
-                    setScheduleThen(
-                      e.target.value === 'cue' ? 'cue' : e.target.value === 'resume' ? 'resume' : undefined,
-                    );
-                  }}
-                >
-                  <option value="">
-                    {activeSchedule?.then === 'resume'
-                      ? t`Play refreshed clip (current)`
-                      : t`Cue refreshed clip (default)`}
-                  </option>
-                  <option value="cue">{t`Cue refreshed clip`}</option>
-                  <option value="resume">{t`Play refreshed clip`}</option>
-                </select>
-              </label>
-              {field(
-                'windy-minutes',
-                t`Refresh every (minutes)`,
-                minutes,
-                MIN_REFRESH_MINUTES,
-                MAX_REFRESH_MINUTES,
-                1,
-                setMinutes,
-              )}
-            </>
-          )}
+          {activeSchedule?.next_due ? (
+            <p className="text-sm text-amber-200">
+              <Trans>Next refresh</Trans> · {activeSchedule.next_due.replace('T', ' ').replace('Z', ' UTC')}
+            </p>
+          ) : null}
+          {activeSchedule?.last_error ? (
+            <p role="alert">
+              <Trans>Last refresh failed</Trans> · {activeSchedule.last_error}
+            </p>
+          ) : null}
+          {activeSchedule?.source === 'config' ? (
+            <p>
+              <Trans>Managed by configuration</Trans>
+            </p>
+          ) : null}
+          {activeSchedule && !activeSchedule.persistent ? (
+            <p className="text-amber-200">
+              <Trans>Not kept across a server restart</Trans>
+            </p>
+          ) : null}
+          <fieldset disabled={!!loadAttempt || activeSchedule?.source === 'config'} className="grid min-w-0 gap-2">
+            <label className="text-sm">
+              <Trans>Refresh schedule on confirmed load</Trans>
+              <select
+                className={`${button} mt-1 w-full`}
+                value={scheduleChoice}
+                onChange={(e) => {
+                  setScheduleChoice(
+                    e.target.value === 'replace' ? 'replace' : e.target.value === 'stop' ? 'stop' : 'keep',
+                  );
+                }}
+              >
+                <option value="keep">
+                  {activeSchedule ? t`Keep existing schedule` : t`Keep without schedule`}
+                </option>
+                {activeSchedule?.source !== 'config' ? (
+                  <option value="replace">{t`Replace with new schedule`}</option>
+                ) : null}
+                {activeSchedule?.source === 'api' && <option value="stop">{t`Stop existing schedule`}</option>}
+              </select>
+            </label>
+            {scheduleChoice === 'replace' && (
+              <>
+                <label className="text-sm">
+                  <Trans>On scheduled refresh</Trans>
+                  <select
+                    className={`${button} mt-1 w-full`}
+                    value={scheduleThen ?? ''}
+                    onChange={(e) => {
+                      setScheduleThen(
+                        e.target.value === 'cue' ? 'cue' : e.target.value === 'resume' ? 'resume' : undefined,
+                      );
+                    }}
+                  >
+                    <option value="">
+                      {activeSchedule?.then === 'resume'
+                        ? t`Play refreshed clip (current)`
+                        : t`Cue refreshed clip (default)`}
+                    </option>
+                    <option value="cue">{t`Cue refreshed clip`}</option>
+                    <option value="resume">{t`Play refreshed clip`}</option>
+                  </select>
+                </label>
+                {field(
+                  'windy-minutes',
+                  t`Refresh every (minutes)`,
+                  minutes,
+                  MIN_REFRESH_MINUTES,
+                  MAX_REFRESH_MINUTES,
+                  1,
+                  setMinutes,
+                )}
+              </>
+            )}
+          </fieldset>
+          {activeSchedule?.in_flight ? (
+            <p role="status">
+              <Trans>Wait for the current refresh to finish before loading.</Trans>
+            </p>
+          ) : null}
+          {staged && reviewedJob !== jobId ? (
+            <p className="vt-warning">
+              <Trans>
+                Check the loop and select “Review these captured frames” under the preview to enable loading.
+              </Trans>
+            </p>
+          ) : null}
           {scheduleChoice === 'replace' && !scheduleValid && (
             <p role="alert" className="text-amber-300">
               <Trans>Refresh interval must be between 1 and 1440 minutes.</Trans>
@@ -992,7 +1038,7 @@ export function WindyFillDialog({
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              className="min-h-11 rounded bg-[#8cd4ff] px-2 font-bold text-[#092037] disabled:opacity-50"
+              className="windy-primary min-h-11 rounded bg-[#8cd4ff] px-2 font-bold text-[#092037] disabled:opacity-50"
               disabled={!reviewReady || !terms || loaded || load.isPending || !scheduleValid}
               onClick={() => {
                 setConfirmation('cue');
@@ -1018,13 +1064,23 @@ export function WindyFillDialog({
                 if (!open) setConfirmation(undefined);
               }}
             >
-              <DialogContent className="max-h-[90dvh] overflow-y-auto">
+              <DialogContent className="windy-confirm max-h-[90dvh] w-[calc(100vw-2rem)] overflow-y-auto break-words">
                 <DialogTitle>
                   <Trans>Confirm replacement</Trans> · {player.name}
                 </DialogTitle>
                 <DialogDescription>
                   {currentAsset ?? t`Current clip unknown`} → {job.data?.artifact_id}
                 </DialogDescription>
+                {frames?.[frame] ? (
+                  <div className="flex items-center gap-3">
+                    <img
+                      className="w-28 rounded"
+                      src={`data:image/jpeg;base64,${frames[frame].image_base64}`}
+                      alt=""
+                    />
+                    <strong>{(frames.reduce((sum, f) => sum + f.duration_ms, 0) / 1000).toFixed(3)} s</strong>
+                  </div>
+                ) : null}
                 <p>
                   <Trans>
                     Confirm replacing the current clip on {player.name} with staged capture job {jobId}. This is
@@ -1033,7 +1089,9 @@ export function WindyFillDialog({
                 </p>
                 <p className="my-2 rounded bg-[#302619] p-3 text-amber-200">
                   {scheduleChoice === 'keep'
-                    ? t`The existing schedule is unchanged.`
+                    ? activeSchedule
+                      ? t`The ${activeSchedule.minutes} min schedule stays active and can replace this clip.`
+                      : t`No refresh will be scheduled.`
                     : scheduleChoice === 'stop'
                       ? t`The existing schedule will stop after load.`
                       : t`The schedule will be replaced after load.`}
@@ -1048,7 +1106,12 @@ export function WindyFillDialog({
                   >
                     <Trans>Back to review</Trans>
                   </button>
-                  <button className={chosen} type="button" onClick={confirmLoad}>
+                  <button
+                    className="min-h-12 rounded bg-[#8cd4ff] px-3 font-semibold text-[#092037]"
+                    type="button"
+                    disabled={!reviewReady || !terms || !scheduleValid}
+                    onClick={confirmLoad}
+                  >
                     {confirmation === 'cue' ? t`Confirm load & cue` : t`Confirm load & play`}
                   </button>
                 </div>
@@ -1090,15 +1153,10 @@ export function WindyFillDialog({
                   {loadOp.data.native?.height ?? '—'}
                 </p>
               )}
-              {(!operation || loadOp.data?.state === 'completed') && !scheduleDone && (
-                <button
-                  type="button"
-                  className={button}
-                  disabled={put.isPending || remove.isPending || !terms || !scheduleValid}
-                  onClick={applySchedule}
-                >
-                  <Trans>Apply confirmed schedule choice</Trans>
-                </button>
+              {loadAttempt?.schedule.choice !== 'keep' && !scheduleDone && !scheduleError && (
+                <p>
+                  <Trans>Schedule pending until the player confirms the load. Keep this studio open.</Trans>
+                </p>
               )}
               {scheduleDone && (
                 <p>
@@ -1110,7 +1168,14 @@ export function WindyFillDialog({
           {scheduleError && (
             <p role="alert" className="text-amber-300">
               {scheduleError}{' '}
-              <button className={button} type="button" onClick={applySchedule}>
+              <button
+                className={button}
+                type="button"
+                disabled={!loadAttempt || put.isPending || remove.isPending}
+                onClick={() => {
+                  if (loadAttempt) applySchedule(loadAttempt.schedule);
+                }}
+              >
                 <Trans>Retry schedule</Trans>
               </button>
             </p>

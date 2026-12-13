@@ -41,7 +41,7 @@ export function WindyStudioMap({ width, lat, lon, zoom, onChange }: Props): JSX.
     onChangeRef.current = onChange;
   }, [onChange]);
   useEffect(() => {
-    let disposed = false;
+    const lifetime = new AbortController();
     let map: MapLibreMap | null = null;
     let resize: ResizeObserver | undefined;
     const container = element.current;
@@ -53,7 +53,7 @@ export function WindyStudioMap({ width, lat, lon, zoom, onChange }: Props): JSX.
           import('maplibre-gl/dist/maplibre-gl-worker.mjs?url'),
           import('maplibre-gl/dist/maplibre-gl.css'),
         ]);
-        if (disposed) return;
+        if (lifetime.signal.aborted) return;
         // Windy uses a 256px world at z0; MapLibre uses 512px. Keep the
         // same geographic extent at every display width, not the same scale.
         const offset = (): number => Math.log2(Math.max(1, container.clientWidth) / width) - 1;
@@ -80,14 +80,14 @@ export function WindyStudioMap({ width, lat, lon, zoom, onChange }: Props): JSX.
         const mountedMap = map;
         let captureZoom = zoom;
         resize = new ResizeObserver(() => {
-          if (!disposed && container.clientWidth) {
+          if (!lifetime.signal.aborted && container.clientWidth) {
             mountedMap.resize();
             mountedMap.jumpTo({ zoom: captureZoom + offset() });
           }
         });
         resize.observe(container);
         map.on('load', () => {
-          if (disposed) return;
+          if (lifetime.signal.aborted) return;
           mountedMap.addSource('countries', {
             type: 'geojson',
             data: new URL(`${import.meta.env.BASE_URL}maps/countries.geojson`, location.href).href,
@@ -115,12 +115,33 @@ export function WindyStudioMap({ width, lat, lon, zoom, onChange }: Props): JSX.
             minzoom: 1,
             paint: { 'line-color': '#71808b', 'line-width': 0.6 },
           });
-          for (const [name, x, y] of landmarks) {
+          const markers = landmarks.map(([name, x, y]) => {
             const pin = document.createElement('span');
             pin.className = 'windy-landmark';
             pin.textContent = name;
-            new lib.Marker({ element: pin, anchor: 'left', offset: [5, 0] }).setLngLat([x, y]).addTo(mountedMap);
-          }
+            new lib.Marker({ element: pin, anchor: 'left', offset: [9, 0] }).setLngLat([x, y]).addTo(mountedMap);
+            return { pin, x, y };
+          });
+          const arrange = (): void => {
+            const placed: { left: number; top: number; right: number }[] = [];
+            for (const { pin, x, y } of markers) {
+              const pt = mountedMap.project([x, y]);
+              const left = pt.x + 9,
+                top = pt.y - 8,
+                right = left + pin.offsetWidth;
+              const visible =
+                left >= 0 &&
+                top >= 0 &&
+                right < container.clientWidth - 8 &&
+                top < container.clientHeight - 44 &&
+                !placed.some((p) => Math.abs(top - p.top) < 18 && left < p.right + 6 && right + 6 > p.left);
+              pin.style.visibility = visible ? 'visible' : 'hidden';
+              if (visible) placed.push({ left, top, right });
+            }
+          };
+          mountedMap.on('moveend', arrange);
+          mountedMap.on('resize', arrange);
+          arrange();
           mountedMap.addControl(
             new lib.AttributionControl({
               compact: true,
@@ -129,7 +150,7 @@ export function WindyStudioMap({ width, lat, lon, zoom, onChange }: Props): JSX.
           );
         });
         map.on('moveend', () => {
-          if (!map || disposed || !container.clientWidth) return;
+          if (!map || lifetime.signal.aborted || !container.clientWidth) return;
           const center = map.getCenter().wrap();
           captureZoom = Math.min(18, Math.max(1, Math.round(map.getZoom() - offset())));
           onChangeRef.current(Number(center.lat.toFixed(4)), Number(center.lng.toFixed(4)), captureZoom);
@@ -139,7 +160,7 @@ export function WindyStudioMap({ width, lat, lon, zoom, onChange }: Props): JSX.
       }
     })();
     return () => {
-      disposed = true;
+      lifetime.abort();
       resize?.disconnect();
       map?.remove();
       mapRef.current = null;
@@ -172,7 +193,7 @@ export function WindyStudioMap({ width, lat, lon, zoom, onChange }: Props): JSX.
   }, [lat, lon, zoom, width]);
   return (
     <div className="relative aspect-video w-full overflow-hidden bg-[#283744]" aria-label="Geographic framing map">
-      <div ref={element} style={{position:'absolute',inset:0}} />
+      <div ref={element} style={{ position: 'absolute', inset: 0 }} />
       <div
         className="pointer-events-none absolute inset-[5%] border border-dashed border-white/80"
         aria-hidden="true"
