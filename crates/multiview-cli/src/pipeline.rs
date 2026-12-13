@@ -17382,6 +17382,7 @@ fn build_media_player_boot_with_state(
                     recovered_snapshot.clone(),
                 )),
                 native: Arc::new(multiview_framestore::SwapCell::empty()),
+                telemetry: Arc::new(crate::player::PlayerTelemetry::default()),
                 status: Arc::new(multiview_framestore::SwapCell::from_pointee(
                     crate::player::PlayerStatus::default(),
                 )),
@@ -18811,6 +18812,20 @@ fn fail_exhausted_preroll(
 }
 
 #[cfg(feature = "ffmpeg")]
+const fn transport_code(state: crate::player::MediaPlayerState) -> u64 {
+    use crate::player::MediaPlayerState as S;
+    match state {
+        S::Playing => 1,
+        S::Paused => 2,
+        S::Cued => 3,
+        S::Idle => 4,
+        S::Vamping { .. } => 5,
+        S::Ended | S::Holding | S::Black => 6,
+        S::Loading => 7,
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
 #[allow(clippy::too_many_lines)]
 fn player_runtime_body(
     plan: &IngestPlan,
@@ -19361,6 +19376,12 @@ fn player_runtime_body(
                             reference: current.as_ref().and_then(|clip| clip.reference.clone()),
                         };
                         runtime.binding.store(Arc::new(committed.clone()));
+                        runtime.telemetry.commit(
+                            epoch.0,
+                            frame_index.saturating_sub(1),
+                            transport_code(player.state()),
+                            player.exit_armed(),
+                        );
                         crate::player::publish_status(&runtime.status, |status| {
                             status.after_commit(epoch.0)
                         });
@@ -19736,6 +19757,7 @@ fn player_runtime_body(
         } else {
             player.on_heartbeat()
         };
+        let published_source_frame = matches!(action, PlayerAction::Publish { .. });
         let at = match action {
             PlayerAction::Publish { at } | PlayerAction::Hold { at } => at,
             PlayerAction::Ended | PlayerAction::SeekFlushTo { .. } => {
@@ -19758,6 +19780,14 @@ fn player_runtime_body(
         {
             plan.store
                 .publish_arc_with_source_time(Arc::clone(&last), at, None);
+            if current.is_some() && published_source_frame {
+                runtime.telemetry.publish(
+                    runtime.binding.load().generation.0,
+                    frame_index.saturating_sub(1),
+                    transport_code(player.state()),
+                    player.exit_armed(),
+                );
+            }
             #[cfg(test)]
             if let Some(observer) = &runtime.observer {
                 let _ = observer.try_send((at, run_now, Arc::clone(&last)));
@@ -32769,6 +32799,19 @@ loop_default = true
         );
         let more = rig.drive(first + n, 5);
         assert_eq!(more.len(), 5);
+        let telemetry = rig
+            .runtime
+            .telemetry
+            .sample(1)
+            .expect("committed telemetry remains readable");
+        assert_eq!(
+            telemetry.1, 2,
+            "a failed seek leaves the actual applied transport paused"
+        );
+        assert!(
+            telemetry.0 < 30,
+            "position remains within the committed clip"
+        );
         assert!(
             rig.shutdown().is_none(),
             "clean handoff after barrier release"

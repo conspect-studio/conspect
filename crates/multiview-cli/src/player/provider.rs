@@ -7,7 +7,7 @@ use multiview_control::{
     error::{ControlError, ControlResult},
     player_load::{
         ArtifactRef, LoadFailureCode, LoadOperation, LoadThen, PlayerLoadProvider,
-        MAX_LOAD_DETAIL_BYTES,
+        PlayerStatus as WirePlayerStatus, MAX_LOAD_DETAIL_BYTES,
     },
 };
 use std::{
@@ -430,6 +430,52 @@ impl PlayerLoadProvider for RuntimeProvider {
                 id: operation.to_string(),
             })?;
         Ok(Self::reconcile(record, runtime))
+    }
+
+    fn status(&self, player: &str, _principal: &Principal) -> ControlResult<WirePlayerStatus> {
+        let players = self.players.lock().map_err(|_| ControlError::EngineBusy)?;
+        let runtime = players.get(player).ok_or(ControlError::NotFound {
+            kind: "media-player",
+            id: player.to_owned(),
+        })?;
+        let binding = runtime.binding.load();
+        let ack = runtime.native.load();
+        let active = ack
+            .as_ref()
+            .filter(|ack| ack.generation == binding.generation.0);
+        let generation = binding.generation.0;
+        let telemetry = runtime.telemetry.sample(generation);
+        let (position_frames, transport, exit_armed) = telemetry.map_or((0, 0, false), |v| v);
+        let transport = match transport {
+            1 => "playing",
+            2 => "paused",
+            3 => "cued",
+            4 => "stopped",
+            5 => "vamping",
+            6 => "eof",
+            7 => "loading",
+            _ => "unknown",
+        };
+        let fault = runtime.status.load().fault.map(|fault| match fault {
+            super::PlayerFault::SeekFailed { .. } => "seek_failed".to_owned(),
+            super::PlayerFault::LoadReferenceMissing { .. } => "load_reference_missing".to_owned(),
+            super::PlayerFault::LoadJournalFailed { .. } => "load_journal_failed".to_owned(),
+            super::PlayerFault::AudioUnavailable { .. } => "audio_unavailable".to_owned(),
+        });
+        Ok(WirePlayerStatus {
+            generation,
+            source_id: active.map(|ack| ack.source_id.clone()),
+            cadence_num: active.map(|ack| ack.cadence_num),
+            cadence_den: active.map(|ack| ack.cadence_den),
+            width: active.map(|ack| ack.width),
+            height: active.map(|ack| ack.height),
+            has_audio: active.map(|ack| ack.has_audio),
+            duration_frames: active.and_then(|ack| ack.duration_frames),
+            transport: transport.into(),
+            position_frames,
+            fault,
+            exit_armed,
+        })
     }
 }
 

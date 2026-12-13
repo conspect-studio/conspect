@@ -1,0 +1,23 @@
+# VT transport telemetry
+
+## Status
+
+Proposed implementation note for the authorized VT deck status endpoint.
+
+## Design
+
+The ingest thread owns `MediaPlayer`, its source-frame cursor, and applied transport state. The control plane must not read those local values through a lock or a message exchange that can delay output. Publish a compact status snapshot only from the ingest thread, after it applies mailbox verbs and after it advances the actual source frame. Readers use an atomic snapshot and never write to or wait on the ingest thread.
+
+Use fixed-size atomic fields for frame position, transport discriminant, armed-exit bit, and active generation. Do not allocate per frame. The active generation is published with release ordering after the fields; readers acquire it and validate it before and after sampling. Ignore stale updates from a prior generation. On clip adoption, publish the new committed generation and reset the position only at the actual adoption boundary. A seek updates position only when the decoder reaches and publishes its target; a rejected seek must retain the last actual published position and expose its fault.
+
+The request handler first checks read role, authorizes the exact player ID, and confirms that the configured player exists. The runtime provider then reads the current committed binding and bounded snapshots. It returns only the active source identity and native facts for that player. It does not return artifact owner, capture job, filesystem path, URL, or another player's data. Before a media commit, media fields are null; transport and position still reflect the actual player state.
+
+The status endpoint samples state on request. It does not create an event, alter the output clock, or block the output thread. The output tick and existing `stream_player` loop remain the sole data-plane authorities.
+
+## Acceptance / chaos coverage
+
+Add deterministic tests for generation races and status sampling while the player worker is deliberately stalled in a seek/open path. Assert that the output-clock test continues to emit correctly stamped ticks, stale-generation telemetry cannot overwrite a newer commit, and a failed seek leaves the last actual position intact. Route tests must reject unauthorized IDs and must not expose active source identity to an out-of-scope principal.
+
+## Risks
+
+A writer that publishes requested rather than applied state would report false status. Update position only from source-frame facts at the successful publication boundary. Do not derive source frame from wall time, output time, or an interpolated floating cadence. A lock, channel send, heap allocation, or await on the ingest/output path is prohibited.

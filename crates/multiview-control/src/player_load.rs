@@ -93,6 +93,36 @@ pub enum LoadFailureCode {
     Other,
 }
 
+/// Actual current player facts. No provenance beyond the active source identity is included.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PlayerStatus {
+    /// Committed native clip generation, or zero before the first commit.
+    pub generation: u64,
+    /// Active committed source identity; absent when the player has no media.
+    pub source_id: Option<String>,
+    /// Exact probed cadence numerator; absent when no media is committed.
+    pub cadence_num: Option<i64>,
+    /// Exact probed cadence denominator; absent when no media is committed.
+    pub cadence_den: Option<i64>,
+    /// Actual decoded source width; absent when no media is committed.
+    pub width: Option<u32>,
+    /// Actual decoded source height; absent when no media is committed.
+    pub height: Option<u32>,
+    /// Whether the committed clip carries adopted audio.
+    pub has_audio: Option<bool>,
+    /// Actual probed clip length in frames, when known.
+    pub duration_frames: Option<u64>,
+    /// Applied transport state: playing, paused, cued, stopped, vamping, eof, loading, or unknown.
+    pub transport: String,
+    /// Actual source frame cursor, updated after successful ingest decode/publication.
+    pub position_frames: u64,
+    /// Redacted fault associated with the current player generation.
+    pub fault: Option<String>,
+    /// Whether the active vamp exit is armed.
+    pub exit_armed: bool,
+}
+
 /// Upper bound on [`LoadOperation::detail`] in bytes.
 pub const MAX_LOAD_DETAIL_BYTES: usize = 256;
 
@@ -139,6 +169,9 @@ pub trait PlayerLoadProvider: Send + Sync + 'static {
         principal: &Principal,
         operation: u64,
     ) -> ControlResult<LoadOperation>;
+
+    /// Read an authorized snapshot of the currently committed player's status.
+    fn status(&self, player: &str, principal: &Principal) -> ControlResult<PlayerStatus>;
 }
 /// Explicit unavailable result, never an accepted no-op.
 pub struct UnavailablePlayerLoad;
@@ -155,6 +188,9 @@ impl PlayerLoadProvider for UnavailablePlayerLoad {
         Err(ControlError::EngineBusy)
     }
     fn operation(&self, _: &str, _: &Principal, _: u64) -> ControlResult<LoadOperation> {
+        Err(ControlError::EngineBusy)
+    }
+    fn status(&self, _: &str, _: &Principal) -> ControlResult<PlayerStatus> {
         Err(ControlError::EngineBusy)
     }
 }

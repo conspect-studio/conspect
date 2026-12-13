@@ -449,6 +449,48 @@ async fn list_players_is_readable_by_a_viewer() {
     assert_eq!(ids, vec!["vt-1", "vt-2"]);
 }
 
+/// Status endpoint uses per-player authorization before querying native state.
+#[tokio::test]
+async fn status_requires_read_role_object_scope_and_existing_player() {
+    let (h, _) = harness_with_players(&["scoped-layout", "other-player"]);
+    let response = send(
+        &h.router,
+        get("/api/v1/media/players/scoped-layout/status", SCOPED_TOKEN),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "authorized status reaches unavailable runtime provider"
+    );
+    let response = send(
+        &h.router,
+        get("/api/v1/media/players/other-player/status", SCOPED_TOKEN),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "out-of-scope player is rejected before status provider access"
+    );
+    let response = send(
+        &h.router,
+        get("/api/v1/media/players/missing/status", OPERATOR_TOKEN),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = send(
+        &h.router,
+        get("/api/v1/media/players/scoped-layout/status", VIEWER_TOKEN),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "read-only viewer has read access"
+    );
+}
+
 /// A provider whose every operation ended `failed` on a cadence mismatch.
 struct FailedLoads;
 impl multiview_control::player_load::PlayerLoadProvider for FailedLoads {
@@ -480,6 +522,13 @@ impl multiview_control::player_load::PlayerLoadProvider for FailedLoads {
                 "clip frame rate 25/1 does not match the canvas frame rate 30000/1001".into(),
             ),
         })
+    }
+    fn status(
+        &self,
+        _: &str,
+        _: &multiview_control::auth::Principal,
+    ) -> multiview_control::error::ControlResult<multiview_control::player_load::PlayerStatus> {
+        Err(multiview_control::error::ControlError::EngineBusy)
     }
 }
 

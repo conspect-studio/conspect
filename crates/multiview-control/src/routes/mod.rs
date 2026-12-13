@@ -1664,6 +1664,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/media/players", get(media_players::list_players))
         .route("/media/players/{id}", get(media_players::get_player))
+        .route("/media/players/{id}/status", get(media_players::get_player_status))
         .route("/media/players/{id}/load", post(media_players::load_player))
         .route("/media/players/{id}/load-operations/{operation}", get(media_players::load_operation))
         .route("/media/players/{id}/cue", post(media_players::cue_player))
