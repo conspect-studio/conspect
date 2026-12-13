@@ -6650,6 +6650,58 @@
         }
       }
     },
+    "/api/v1/media/fills/{id}/recording": {
+      "get": {
+        "tags": [
+          "media-captures"
+        ],
+        "summary": "Latest successful recording, not a claim about the current player binding.",
+        "operationId": "get_fill_recording",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Fill id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest completed Windy capture owned by this key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordingView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Fill not authorized.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No recording metadata for this owner and fill.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/media/fills/{id}/refresh": {
       "get": {
         "tags": [
@@ -24382,6 +24434,169 @@
             "type": "integer",
             "format": "int32",
             "description": "Backoff ceiling in milliseconds (`initial_ms..=3_600_000`).",
+            "minimum": 0
+          }
+        }
+      },
+      "RecordingView": {
+        "type": "object",
+        "description": "Owner-scoped recording metadata. No path, credentials or owner identity.",
+        "required": [
+          "artifact_id",
+          "bytes",
+          "started_at_ms",
+          "finished_at_ms",
+          "overlay",
+          "lat",
+          "lon",
+          "zoom",
+          "width",
+          "height",
+          "premium_requested",
+          "mode",
+          "input_frames",
+          "encoded_frames",
+          "output_fps_num",
+          "output_fps_den",
+          "timing",
+          "frame_ms",
+          "end_hold_ms",
+          "hold_frames"
+        ],
+        "properties": {
+          "artifact_id": {
+            "type": "string",
+            "description": "Immutable recording identity."
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Encoded file size in bytes.",
+            "minimum": 0
+          },
+          "encoded_frames": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Frames validated in encoded output.",
+            "minimum": 0
+          },
+          "end_hold_ms": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested newest-step hold in milliseconds.",
+            "minimum": 0
+          },
+          "finished_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Validated producer completion time, Unix epoch milliseconds.",
+            "minimum": 0
+          },
+          "frame_ms": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested per-step duration in milliseconds.",
+            "minimum": 0
+          },
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Capture height in pixels.",
+            "minimum": 0
+          },
+          "hold_frames": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Actual newest-step hold frame count.",
+            "minimum": 0
+          },
+          "input_frames": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Screenshot frames written to encoder input.",
+            "minimum": 0
+          },
+          "lat": {
+            "type": "number",
+            "format": "double",
+            "description": "Requested center latitude in degrees."
+          },
+          "lon": {
+            "type": "number",
+            "format": "double",
+            "description": "Requested center longitude in degrees."
+          },
+          "mode": {
+            "type": "string",
+            "description": "Effective capture mode."
+          },
+          "output_fps_den": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Exact output frame rate denominator.",
+            "minimum": 0
+          },
+          "output_fps_num": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Exact output frame rate numerator.",
+            "minimum": 0
+          },
+          "overlay": {
+            "type": "string",
+            "description": "Requested Windy overlay."
+          },
+          "premium_requested": {
+            "type": "boolean",
+            "description": "Whether Premium authentication was required."
+          },
+          "radar_end_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Newest retained Windy radar timestamp, Unix epoch milliseconds.",
+            "minimum": 0
+          },
+          "radar_start_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Oldest retained Windy radar timestamp, Unix epoch milliseconds.",
+            "minimum": 0
+          },
+          "started_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Capture start time, Unix epoch milliseconds.",
+            "minimum": 0
+          },
+          "steps_kept": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Distinct steps retained by the producer in step mode.",
+            "minimum": 0
+          },
+          "timing": {
+            "type": "string",
+            "description": "Step duration selection rule."
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Capture width in pixels.",
+            "minimum": 0
+          },
+          "zoom": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested integer map zoom.",
             "minimum": 0
           }
         }

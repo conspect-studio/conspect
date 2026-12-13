@@ -1654,6 +1654,7 @@ pub fn api_router() -> Router<AppState> {
             "/media/captures/{id}/cancel",
             post(web_capture::cancel),
         )
+        .route("/media/fills/{id}/recording", get(web_capture::recording))
         .route("/media/fills/refresh", get(fill_refresh::list))
         .route(
             "/media/fills/{id}/refresh",

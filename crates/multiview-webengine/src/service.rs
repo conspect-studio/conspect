@@ -547,8 +547,8 @@ impl Service {
             {
                 return Err(bad());
             }
+            let metadata = a.windy.as_ref().map(|_| a.clone());
             drop(lease);
-            let metadata = store.get(&r.artifact, &r.owner);
             let entry = Good {
                 artifact: r.artifact,
                 metadata,
@@ -1762,7 +1762,7 @@ fn recover(
                 (
                     k,
                     Good {
-                        artifact: g.artifact.clone(),
+                        artifact: g.artifact,
                         metadata,
                         bytes: g.bytes,
                         sha256: g.sha256,

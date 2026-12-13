@@ -125,6 +125,57 @@ pub struct Terms {
     /// Must match the built-in template version.
     pub version: String,
 }
+/// Owner-scoped recording metadata. No path, credentials or owner identity.
+#[derive(Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RecordingView {
+    /// Immutable recording identity.
+    pub artifact_id: String,
+    /// Encoded file size in bytes.
+    pub bytes: u64,
+    /// Capture start time, Unix epoch milliseconds.
+    pub started_at_ms: u64,
+    /// Validated producer completion time, Unix epoch milliseconds.
+    pub finished_at_ms: u64,
+    /// Requested Windy overlay.
+    pub overlay: String,
+    /// Requested center latitude in degrees.
+    pub lat: f64,
+    /// Requested center longitude in degrees.
+    pub lon: f64,
+    /// Requested integer map zoom.
+    pub zoom: u8,
+    /// Capture width in pixels.
+    pub width: u32,
+    /// Capture height in pixels.
+    pub height: u32,
+    /// Whether Premium authentication was required.
+    pub premium_requested: bool,
+    /// Effective capture mode.
+    pub mode: String,
+    /// Screenshot frames written to encoder input.
+    pub input_frames: u32,
+    /// Frames validated in encoded output.
+    pub encoded_frames: u32,
+    /// Exact output frame rate numerator.
+    pub output_fps_num: u32,
+    /// Exact output frame rate denominator.
+    pub output_fps_den: u32,
+    /// Distinct steps retained by the producer in step mode.
+    pub steps_kept: Option<u8>,
+    /// Oldest retained Windy radar timestamp, Unix epoch milliseconds.
+    pub radar_start_ms: Option<u64>,
+    /// Newest retained Windy radar timestamp, Unix epoch milliseconds.
+    pub radar_end_ms: Option<u64>,
+    /// Step duration selection rule.
+    pub timing: String,
+    /// Requested per-step duration in milliseconds.
+    pub frame_ms: u32,
+    /// Requested newest-step hold in milliseconds.
+    pub end_hold_ms: u32,
+    /// Actual newest-step hold frame count.
+    pub hold_frames: u32,
+}
 /// Public job status projection with no URL, credentials, document or disk path.
 #[derive(Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

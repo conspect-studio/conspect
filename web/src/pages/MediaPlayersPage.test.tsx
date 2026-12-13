@@ -875,6 +875,32 @@ describe('MediaPlayersPage list honesty (preserved)', () => {
 });
 
 describe('MediaPlayersPage approved VT rack', () => {
+  it('reads only the selected Windy recording on demand and separates radar steps from output frames', async () => {
+    let reads = 0;
+    server.use(http.get('*/api/v1/media/fills/vt-vt-1-windy/recording', () => {
+      reads++;
+      return HttpResponse.json({
+        artifact_id: 'a123', overlay: 'radar', mode: 'steps', premium_requested: true,
+        lat: -33.87, lon: 151.21, zoom: 6, width: 1920, height: 1080, bytes: 1000000,
+        input_frames: 34, encoded_frames: 102, output_fps_num: 30000, output_fps_den: 1001,
+        steps_kept: 12, timing: 'equal', frame_ms: 200, end_hold_ms: 1000,
+        started_at_ms: 1700000000000, finished_at_ms: 1700000040000,
+        radar_start_ms: 1699996400000, radar_end_ms: 1700000000000,
+      });
+    }));
+    renderPage();
+    const slot = within(await screen.findByTestId('vt-slot-vt-1'));
+    expect(reads).toBe(0);
+    await userEvent.click(slot.getByText('Recording details'));
+    expect(await slot.findByText(/102 frames/)).toHaveTextContent('3.403 s');
+    expect(slot.getByText(/12 radar images/)).toHaveTextContent('200 ms');
+    expect(slot.getByText(/-33.87/)).toHaveTextContent('151.21');
+    expect(slot.getByText(/2023-11-14 21:13:20/)).toBeVisible();
+    expect(reads).toBe(1);
+    act(() => { setStoredToken('different-operator'); });
+    expect(screen.queryByText(/102 frames/)).not.toBeInTheDocument();
+  });
+
   it('uses the vt-slot rack and shows timecode/scrub as Unknown (no cadence in the event)', async () => {
     renderPage({
       live: {

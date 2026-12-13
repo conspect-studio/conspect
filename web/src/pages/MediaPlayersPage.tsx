@@ -95,6 +95,7 @@ import {
 } from '../components/ui/dialog';
 import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
+import { WindyRecording } from './WindyRecording';
 import { WindyFillDialog } from './WindyFillDialog';
 import { FillRefreshStatusBadge } from './FillRefreshStatus';
 import { windyFillId } from '../api/web-capture';
@@ -136,6 +137,7 @@ interface MediaPlayerCardProps {
   readonly onFocus: () => void;
   readonly onSubmit: (player: MediaPlayer, vars: TransportVars, label: string) => void;
   readonly onOpenLoad: (player: MediaPlayer) => void;
+  readonly identityEpoch: number;
   readonly onOpenFill: (player: MediaPlayer) => void;
   readonly onDismissOutcome: (playerId: string) => void;
   readonly stateLabel: (kind: StateKind) => string;
@@ -160,6 +162,7 @@ function MediaPlayerCard({
   onFocus,
   onSubmit,
   onOpenLoad,
+  identityEpoch,
   onOpenFill,
   onDismissOutcome,
   stateLabel,
@@ -466,9 +469,10 @@ function MediaPlayerCard({
               }}
             >
               <CloudSun aria-hidden="true" />
-              <Trans>Fill from web…</Trans>
+              <Trans>Record Windy…</Trans>
             </TouchAction>
           </div>
+          <WindyRecording key={identityEpoch} epoch={identityEpoch} playerId={player.id} />
           <div className="mt-2">
             <FillRefreshStatusBadge fillId={windyFillId(player.id)} />
           </div>
@@ -802,6 +806,7 @@ export function MediaPlayersPage(): JSX.Element {
       }}
       onSubmit={submit}
       onOpenLoad={openLoad}
+      identityEpoch={identityEpoch}
       onOpenFill={openFill}
       onDismissOutcome={dismissOutcome}
       stateLabel={stateLabel}

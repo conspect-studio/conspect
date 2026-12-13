@@ -1891,6 +1891,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/media/fills/{id}/recording": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Latest successful recording, not a claim about the current player binding. */
+        get: operations["get_fill_recording"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/media/fills/{id}/refresh": {
         parameters: {
             query?: never;
@@ -8524,6 +8541,109 @@ export interface components {
              * @description Backoff ceiling in milliseconds (`initial_ms..=3_600_000`).
              */
             max_ms: number;
+        };
+        /** @description Owner-scoped recording metadata. No path, credentials or owner identity. */
+        RecordingView: {
+            /** @description Immutable recording identity. */
+            artifact_id: string;
+            /**
+             * Format: int64
+             * @description Encoded file size in bytes.
+             */
+            bytes: number;
+            /**
+             * Format: int32
+             * @description Frames validated in encoded output.
+             */
+            encoded_frames: number;
+            /**
+             * Format: int32
+             * @description Requested newest-step hold in milliseconds.
+             */
+            end_hold_ms: number;
+            /**
+             * Format: int64
+             * @description Validated producer completion time, Unix epoch milliseconds.
+             */
+            finished_at_ms: number;
+            /**
+             * Format: int32
+             * @description Requested per-step duration in milliseconds.
+             */
+            frame_ms: number;
+            /**
+             * Format: int32
+             * @description Capture height in pixels.
+             */
+            height: number;
+            /**
+             * Format: int32
+             * @description Actual newest-step hold frame count.
+             */
+            hold_frames: number;
+            /**
+             * Format: int32
+             * @description Screenshot frames written to encoder input.
+             */
+            input_frames: number;
+            /**
+             * Format: double
+             * @description Requested center latitude in degrees.
+             */
+            lat: number;
+            /**
+             * Format: double
+             * @description Requested center longitude in degrees.
+             */
+            lon: number;
+            /** @description Effective capture mode. */
+            mode: string;
+            /**
+             * Format: int32
+             * @description Exact output frame rate denominator.
+             */
+            output_fps_den: number;
+            /**
+             * Format: int32
+             * @description Exact output frame rate numerator.
+             */
+            output_fps_num: number;
+            /** @description Requested Windy overlay. */
+            overlay: string;
+            /** @description Whether Premium authentication was required. */
+            premium_requested: boolean;
+            /**
+             * Format: int64
+             * @description Newest retained Windy radar timestamp, Unix epoch milliseconds.
+             */
+            radar_end_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Oldest retained Windy radar timestamp, Unix epoch milliseconds.
+             */
+            radar_start_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Capture start time, Unix epoch milliseconds.
+             */
+            started_at_ms: number;
+            /**
+             * Format: int32
+             * @description Distinct steps retained by the producer in step mode.
+             */
+            steps_kept?: number | null;
+            /** @description Step duration selection rule. */
+            timing: string;
+            /**
+             * Format: int32
+             * @description Capture width in pixels.
+             */
+            width: number;
+            /**
+             * Format: int32
+             * @description Requested integer map zoom.
+             */
+            zoom: number;
         };
         /** @description [`NetworkCapability::recv_buffer`]. */
         RecvBufferCapability: {
@@ -16300,6 +16420,47 @@ export interface operations {
             };
             /** @description Not authorized to read. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_fill_recording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Fill id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Latest completed Windy capture owned by this key. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecordingView"];
+                };
+            };
+            /** @description Fill not authorized. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No recording metadata for this owner and fill. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

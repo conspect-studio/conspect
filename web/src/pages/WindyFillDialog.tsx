@@ -98,7 +98,7 @@ const MAX_NOMINAL_FRAMES = 600;
 const FRAME_CAP_ERROR_ID = 'windy-frame-cap-error';
 
 /** Default steps-mode per-step duration, ms (`View.frame_ms`). */
-const DEFAULT_FRAME_MS = 600;
+const DEFAULT_FRAME_MS = 200;
 
 /** Default steps-mode newest-step hold, ms (`View.end_hold_ms`). */
 const DEFAULT_END_HOLD_MS = 1000;
@@ -341,9 +341,12 @@ function isDefiniteRejection(error: unknown): boolean {
  * inputs' own `min`/`max`).
  */
 function isDraftValid(draft: FillDraft, isStepsMode: boolean): boolean {
-  if (!Number.isFinite(draft.fps) || draft.fps < 1 || draft.fps > 30) return false;
-  if (!isStepsMode && (!Number.isFinite(draft.frames) || draft.frames < 2 || draft.frames > 600)) return false;
-  if (!Number.isFinite(draft.zoom) || draft.zoom < 1 || draft.zoom > 18) return false;
+  if (!Number.isInteger(draft.fps) || draft.fps < 1 || draft.fps > 30) return false;
+  if (!isStepsMode && (!Number.isInteger(draft.frames) || draft.frames < 2 || draft.frames > 600)) return false;
+  if (isStepsMode && (!Number.isInteger(draft.frameMs) || draft.frameMs < 100 || draft.frameMs > 5000
+    || !Number.isInteger(draft.endHoldMs) || draft.endHoldMs < 0 || draft.endHoldMs > 10000
+    || !Number.isInteger(draft.maxSteps) || draft.maxSteps < 2 || draft.maxSteps > 48)) return false;
+  if (!Number.isInteger(draft.zoom) || draft.zoom < 1 || draft.zoom > 18) return false;
   if (!Number.isFinite(draft.lat) || draft.lat < -85 || draft.lat > 85) return false;
   if (!Number.isFinite(draft.lon) || draft.lon < -180 || draft.lon > 180) return false;
   return true;
@@ -447,11 +450,11 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
   // resends.
   useEffect(() => {
     if (
-      jobState !== 'succeeded'
-      || job.data?.artifact_id === undefined
-      || job.data.artifact_id === null
-      || jobId === undefined
-      || loadTriggeredRef.current
+      jobState !== 'succeeded' ||
+      job.data?.artifact_id === undefined ||
+      job.data.artifact_id === null ||
+      jobId === undefined ||
+      loadTriggeredRef.current
     ) {
       return;
     }
@@ -505,10 +508,10 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
   // zoom/lat/lon out of the server's documented range) before it ever
   // round-trips to a 422.
   const minutesInvalid =
-    refreshMode === 'every'
-    && (!Number.isInteger(refreshMinutes)
-      || refreshMinutes < MIN_REFRESH_MINUTES
-      || refreshMinutes > MAX_REFRESH_MINUTES);
+    refreshMode === 'every' &&
+    (!Number.isInteger(refreshMinutes) ||
+      refreshMinutes < MIN_REFRESH_MINUTES ||
+      refreshMinutes > MAX_REFRESH_MINUTES);
   const draftInvalid = !isDraftValid(draft, isStepsMode) || minutesInvalid;
   const schedule = refreshStatus.data ?? null;
 
@@ -526,7 +529,12 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
       public: !effectivePremium,
       capture: effectiveCapture,
       ...(isStepsMode
-        ? { timing: draft.timing, frame_ms: draft.frameMs, end_hold_ms: draft.endHoldMs, max_steps: draft.maxSteps }
+        ? {
+            timing: draft.timing,
+            frame_ms: draft.frameMs,
+            end_hold_ms: draft.endHoldMs,
+            max_steps: draft.maxSteps,
+          }
         : {}),
     };
     return {
@@ -718,24 +726,16 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
         if (!next) close();
       }}
     >
-      <DialogContent className="max-h-[90vh] overflow-y-auto">
+      <DialogContent className="flex max-h-[94dvh] w-[96vw] flex-col gap-3 overflow-hidden p-4 sm:max-w-4xl">
         <DialogHeader>
           <DialogTitle>
-            <Trans>Fill from web…</Trans>
+            <Trans>Windy recording</Trans> · {player.name}
           </DialogTitle>
           <DialogDescription>
-            <Trans>
-              Capture a bounded Windy weather view and load it into this
-              player.
-            </Trans>
+            <Trans>Choose the map and playback speed, then capture a clip for {playerId}.</Trans>
           </DialogDescription>
         </DialogHeader>
-
-        <div className="grid gap-4">
-          <p className="text-sm">
-            <Trans>Player</Trans>: <code>{playerId}</code>
-          </p>
-
+        <div className="flex min-h-0 flex-col gap-3 overflow-y-auto px-1 pb-1">
           {capabilities.isPending ? (
             <p role="status" className="text-sm text-muted-foreground">
               <Trans>Checking capture capabilities…</Trans>
@@ -745,494 +745,6 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
               <Trans>Web capture is not provisioned on this server.</Trans>
             </p>
           ) : null}
-
-          <fieldset disabled={!capsAvailable || inFlight} className="grid gap-4">
-            <div className="grid gap-1.5">
-              <Label htmlFor="windy-template">
-                <Trans>Template</Trans>
-              </Label>
-              <Input id="windy-template" value="Windy" disabled readOnly />
-            </div>
-
-            <div className="grid gap-1.5">
-              <Label htmlFor="windy-overlay">
-                <Trans>Overlay</Trans>
-              </Label>
-              <Select
-                value={draft.overlay}
-                onValueChange={(value): void => {
-                  setDraft((d) => ({ ...d, overlay: value === 'wind' ? 'wind' : 'radar' }));
-                }}
-              >
-                <SelectTrigger id="windy-overlay" className="w-56">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="radar">{t`Radar / storm`}</SelectItem>
-                  <SelectItem value="wind">{t`Wind`}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="grid gap-1.5">
-              <Label>
-                <Trans>Location</Trans>
-              </Label>
-              <div className="flex flex-wrap gap-2">
-                {LOCATION_PRESETS.map((preset) => (
-                  <Button
-                    key={preset.label}
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={(): void => {
-                      applyPreset(preset);
-                    }}
-                  >
-                    {preset.label}
-                  </Button>
-                ))}
-              </div>
-              <div className="flex gap-2">
-                <div className="grid gap-1.5">
-                  <Label htmlFor="windy-lat">
-                    <Trans>Latitude</Trans>
-                  </Label>
-                  <Input
-                    id="windy-lat"
-                    type="number"
-                    min={-85}
-                    max={85}
-                    step="0.01"
-                    value={draft.lat}
-                    onChange={(e): void => {
-                      setDraft((d) => ({ ...d, lat: Number(e.target.value) }));
-                    }}
-                  />
-                </div>
-                <div className="grid gap-1.5">
-                  <Label htmlFor="windy-lon">
-                    <Trans>Longitude</Trans>
-                  </Label>
-                  <Input
-                    id="windy-lon"
-                    type="number"
-                    min={-180}
-                    max={180}
-                    step="0.01"
-                    value={draft.lon}
-                    onChange={(e): void => {
-                      setDraft((d) => ({ ...d, lon: Number(e.target.value) }));
-                    }}
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div className="grid gap-1.5">
-              <Label htmlFor="windy-zoom">
-                <Trans>Zoom</Trans>
-              </Label>
-              <Input
-                id="windy-zoom"
-                type="number"
-                min={1}
-                max={18}
-                step={1}
-                value={draft.zoom}
-                onChange={(e): void => {
-                  setDraft((d) => ({ ...d, zoom: Number(e.target.value) }));
-                }}
-              />
-            </div>
-
-            <div className="grid gap-1.5">
-              <Label>
-                <Trans>Size</Trans>
-              </Label>
-              <div className="flex flex-wrap gap-2">
-                {SIZE_PRESETS.map((preset) => (
-                  <Button
-                    key={preset.label}
-                    type="button"
-                    variant={draft.width === preset.width && draft.height === preset.height ? 'default' : 'outline'}
-                    size="sm"
-                    disabled={preset.width < 1024}
-                    onClick={(): void => {
-                      applySize(preset);
-                    }}
-                  >
-                    {preset.label}
-                  </Button>
-                ))}
-              </div>
-              <p className="text-xs text-muted-foreground">
-                <Trans>Windy requires a minimum width of 1024px (desktop geometry).</Trans>
-              </p>
-            </div>
-
-            <div className="flex gap-2">
-              <div className="grid gap-1.5">
-                <Label htmlFor="windy-fps">
-                  <Trans>FPS</Trans>
-                </Label>
-                <Input
-                  id="windy-fps"
-                  type="number"
-                  min={1}
-                  max={30}
-                  step={1}
-                  value={draft.fps}
-                  aria-invalid={frameCapExceeded}
-                  {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
-                  onChange={(e): void => {
-                    setDraft((d) => ({ ...d, fps: Number(e.target.value) }));
-                  }}
-                />
-              </div>
-              {isStepsMode ? null : (
-                <div className="grid gap-1.5">
-                  <Label htmlFor="windy-frames">
-                    <Trans>Frames</Trans>
-                  </Label>
-                  <Input
-                    id="windy-frames"
-                    type="number"
-                    min={2}
-                    max={600}
-                    step={1}
-                    value={draft.frames}
-                    onChange={(e): void => {
-                      setDraft((d) => ({ ...d, frames: Number(e.target.value) }));
-                    }}
-                  />
-                </div>
-              )}
-            </div>
-
-            {premiumAvailable ? (
-              <div className="flex items-center gap-2">
-                <input
-                  id="windy-premium"
-                  type="checkbox"
-                  className="size-4"
-                  checked={draft.premium}
-                  onChange={(e): void => {
-                    setDraft((d) => ({ ...d, premium: e.target.checked }));
-                  }}
-                />
-                <Label htmlFor="windy-premium">
-                  <Trans>Use Premium (authenticated) capture</Trans>
-                </Label>
-              </div>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                <Trans>
-                  Premium Windy capture is not configured on this server; the
-                  public (unauthenticated) view is used. An administrator can
-                  set and test the Windy account under Settings → Integrations.
-                </Trans>
-              </p>
-            )}
-
-            <div className="grid gap-1.5">
-              <Label>
-                <Trans>Refresh</Trans>
-              </Label>
-              <div className="flex items-center gap-2">
-                <input
-                  id="windy-refresh-once"
-                  type="radio"
-                  name="windy-refresh"
-                  checked={refreshMode === 'once'}
-                  onChange={(): void => {
-                    setRefreshMode('once');
-                  }}
-                  className="size-4"
-                />
-                <Label htmlFor="windy-refresh-once">
-                  <Trans>Once</Trans>
-                </Label>
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  id="windy-refresh-scheduled"
-                  type="radio"
-                  name="windy-refresh"
-                  checked={refreshMode === 'every'}
-                  onChange={(): void => {
-                    setRefreshMode('every');
-                  }}
-                  className="size-4"
-                />
-                <Label htmlFor="windy-refresh-scheduled">
-                  <Trans>Every N minutes</Trans>
-                </Label>
-                <Input
-                  id="windy-refresh-minutes"
-                  type="number"
-                  aria-label={t`Refresh interval (minutes)`}
-                  className="w-24"
-                  min={MIN_REFRESH_MINUTES}
-                  max={MAX_REFRESH_MINUTES}
-                  step={1}
-                  disabled={refreshMode !== 'every'}
-                  value={Number.isFinite(refreshMinutes) ? refreshMinutes : ''}
-                  onChange={(e): void => {
-                    setRefreshMinutes(e.target.valueAsNumber);
-                  }}
-                />
-              </div>
-              {minutesInvalid ? (
-                <p role="alert" className="text-xs text-destructive">
-                  <Trans>
-                    The refresh interval must be a whole number of minutes from {MIN_REFRESH_MINUTES} to{' '}
-                    {MAX_REFRESH_MINUTES}.
-                  </Trans>
-                </p>
-              ) : null}
-              {refreshMode === 'every' ? (
-                <p className="text-xs text-muted-foreground">
-                  <Trans>
-                    The server re-captures this view on schedule as your key and reloads the player;
-                    the current clip keeps playing until each new one is ready, and a failed refresh
-                    keeps the previous clip.
-                  </Trans>
-                </p>
-              ) : null}
-              {putRefresh.isError ? (
-                <p role="alert" className="text-xs text-destructive">
-                  <Trans>Schedule not saved</Trans>: {errorText(putRefresh.error)}
-                </p>
-              ) : null}
-              {schedule !== null ? (
-                <div className="grid gap-1">
-                  <FillRefreshSummary status={schedule} />
-                  {schedule.source === 'api' ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="justify-self-start"
-                      disabled={deleteRefresh.isPending}
-                      onClick={(): void => {
-                        deleteRefresh.mutate({ fillId: schedule.fill_id });
-                      }}
-                    >
-                      <Trans>Stop scheduled refresh</Trans>
-                    </Button>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">
-                      <Trans>This schedule is declared in the configuration ([[media_fill]]).</Trans>
-                    </p>
-                  )}
-                </div>
-              ) : null}
-            </div>
-
-            <div className="grid gap-1.5 rounded-md border p-3">
-              <Label>
-                <Trans>Loop</Trans>
-              </Label>
-
-              <div className="grid gap-1.5">
-                <Label>
-                  <Trans>Capture mode</Trans>
-                </Label>
-                <div className="flex items-center gap-2">
-                  <input
-                    id="windy-capture-steps"
-                    type="radio"
-                    name="windy-capture"
-                    className="size-4"
-                    checked={effectiveCapture === 'steps'}
-                    disabled={isWind}
-                    onChange={(): void => {
-                      setDraft((d) => ({ ...d, capture: 'steps' }));
-                    }}
-                  />
-                  <Label htmlFor="windy-capture-steps" className={isWind ? 'text-muted-foreground' : undefined}>
-                    <Trans>Radar steps</Trans>
-                  </Label>
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    id="windy-capture-realtime"
-                    type="radio"
-                    name="windy-capture"
-                    className="size-4"
-                    checked={effectiveCapture === 'realtime'}
-                    disabled={isWind}
-                    onChange={(): void => {
-                      setDraft((d) => ({ ...d, capture: 'realtime' }));
-                    }}
-                  />
-                  <Label htmlFor="windy-capture-realtime">
-                    <Trans>Realtime</Trans>
-                  </Label>
-                </div>
-                {isWind ? (
-                  <p className="text-xs text-muted-foreground">
-                    <Trans>Wind only supports realtime capture.</Trans>
-                  </p>
-                ) : null}
-              </div>
-
-              {isStepsMode ? (
-                <>
-                  <div className="grid gap-1.5">
-                    <Label htmlFor="windy-timing">
-                      <Trans>Timing</Trans>
-                    </Label>
-                    <Select
-                      value={draft.timing}
-                      onValueChange={(value): void => {
-                        setDraft((d) => ({ ...d, timing: value === 'proportional' ? 'proportional' : 'equal' }));
-                      }}
-                    >
-                      <SelectTrigger id="windy-timing" className="w-56">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="equal">{t`Equal`}</SelectItem>
-                        <SelectItem value="proportional">{t`Proportional to radar time`}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-
-                  <div className="flex gap-2">
-                    <div className="grid gap-1.5">
-                      <Label htmlFor="windy-frame-ms">
-                        <Trans>Frame duration (ms)</Trans>
-                      </Label>
-                      <Input
-                        id="windy-frame-ms"
-                        type="number"
-                        min={100}
-                        max={5000}
-                        step={1}
-                        value={draft.frameMs}
-                        aria-invalid={frameCapExceeded}
-                        {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
-                        onChange={(e): void => {
-                          setDraft((d) => ({ ...d, frameMs: Number(e.target.value) }));
-                        }}
-                      />
-                    </div>
-                    <div className="grid gap-1.5">
-                      <Label htmlFor="windy-end-hold-ms">
-                        <Trans>End hold (ms)</Trans>
-                      </Label>
-                      <Input
-                        id="windy-end-hold-ms"
-                        type="number"
-                        min={0}
-                        max={10000}
-                        step={1}
-                        value={draft.endHoldMs}
-                        aria-invalid={frameCapExceeded}
-                        {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
-                        onChange={(e): void => {
-                          setDraft((d) => ({ ...d, endHoldMs: Number(e.target.value) }));
-                        }}
-                      />
-                    </div>
-                    <div className="grid gap-1.5">
-                      <Label htmlFor="windy-max-steps">
-                        <Trans>Max steps</Trans>
-                      </Label>
-                      <Input
-                        id="windy-max-steps"
-                        type="number"
-                        min={2}
-                        max={48}
-                        step={1}
-                        value={draft.maxSteps}
-                        aria-invalid={frameCapExceeded}
-                        {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
-                        onChange={(e): void => {
-                          setDraft((d) => ({ ...d, maxSteps: Number(e.target.value) }));
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  {frameCapExceeded ? (
-                    <p id={FRAME_CAP_ERROR_ID} role="alert" className="text-xs text-destructive">
-                      <Trans>
-                        This would capture {nominalFrames} frames, above the
-                        server's cap of {MAX_NOMINAL_FRAMES}. Lower max
-                        steps, frame duration or end hold.
-                      </Trans>
-                    </p>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">
-                      <Trans>Nominal total frames: {nominalFrames} (cap {MAX_NOMINAL_FRAMES}).</Trans>
-                    </p>
-                  )}
-                </>
-              ) : null}
-            </div>
-
-            <div className="grid gap-1.5">
-              <Label htmlFor="windy-then">
-                <Trans>Then</Trans>
-              </Label>
-              <Select
-                value={draft.then}
-                onValueChange={(value): void => {
-                  setDraft((d) => ({ ...d, then: value === 'cue' ? 'cue' : 'resume' }));
-                }}
-              >
-                <SelectTrigger id="windy-then" className="w-56">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="resume">{t`Play`}</SelectItem>
-                  <SelectItem value="cue">{t`Cue`}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <p className="text-xs text-muted-foreground">
-              <Trans>
-                Current end-of-clip behaviour for this player:{' '}
-              </Trans>
-              <code>{eofPolicy}</code>.{' '}
-              {eofPolicy === 'loop' ? null : (
-                <Trans>
-                  Set this player to loop at end of clip in its configuration
-                  for a continuously-refreshed fill to play seamlessly.
-                </Trans>
-              )}
-            </p>
-
-            <div className="flex items-start gap-2">
-              <input
-                id="windy-terms"
-                type="checkbox"
-                className="mt-1 size-4"
-                checked={termsAccepted}
-                onChange={(e): void => {
-                  setTermsAccepted(e.target.checked);
-                }}
-              />
-              <Label htmlFor="windy-terms" className="font-normal">
-                <Trans>
-                  I accept the{' '}
-                  <a
-                    href="https://account.windy.com/agreements/windy-terms-of-use"
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    className="underline"
-                  >
-                    Windy terms of use
-                  </a>{' '}
-                  ({WINDY_TERMS_VERSION})
-                </Trans>
-              </Label>
-            </div>
-          </fieldset>
 
           {createCapture.isError && jobId === undefined ? (
             <p role="alert" className="text-sm text-destructive">
@@ -1252,8 +764,7 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
                 ) : (
                   <Loader2 className="size-4 animate-spin" aria-hidden="true" />
                 )}
-                <Trans>Capture job</Trans> <code>{jobId}</code>:{' '}
-                {captureJobLabel(jobState)}
+                <Trans>Capture job</Trans> <code>{jobId}</code>: {captureJobLabel(jobState)}
               </p>
               {job.isError ? (
                 <p role="alert" className="mt-1 text-destructive">
@@ -1277,9 +788,7 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
                       )
                     }
                     <Trans>Load</Trans>:{' '}
-                    {loadOperation !== undefined
-                      ? loadOperationLabel(loadOp.data?.state)
-                      : t`Accepted`}
+                    {loadOperation !== undefined ? loadOperationLabel(loadOp.data?.state) : t`Accepted`}
                   </p>
                   {loadError !== undefined ? (
                     <div className="mt-1 flex items-center gap-2">
@@ -1322,8 +831,7 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
                   ) : null}
                   {loadOp.data?.native !== undefined && loadOp.data.native !== null ? (
                     <p className="mt-1 text-xs text-muted-foreground">
-                      <Trans>Duration</Trans>:{' '}
-                      {loadOp.data.native.duration_frames ?? '—'} {t`frames`} ·{' '}
+                      <Trans>Duration</Trans>: {loadOp.data.native.duration_frames ?? '—'} {t`frames`} ·{' '}
                       {loadOp.data.native.width}×{loadOp.data.native.height} ·{' '}
                       {loadOp.data.native.has_audio ? t`audio present` : t`silent`}
                     </p>
@@ -1332,8 +840,565 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
               ) : null}
             </div>
           ) : null}
-        </div>
+          <fieldset disabled={!capsAvailable || inFlight} className="grid min-w-0 shrink-0 gap-3">
+            <div className="grid gap-3 md:grid-cols-2">
+              <section className="grid min-w-0 content-start gap-3 rounded-lg border p-3">
+                <h3 className="font-semibold">
+                  <Trans>Map area</Trans>
+                </h3>
+                <div className="grid gap-1.5">
+                  <Label htmlFor="windy-overlay">
+                    <Trans>Overlay</Trans>
+                  </Label>
+                  <Select
+                    value={draft.overlay}
+                    onValueChange={(value): void => {
+                      setDraft((d) => ({ ...d, overlay: value === 'wind' ? 'wind' : 'radar' }));
+                    }}
+                  >
+                    <SelectTrigger id="windy-overlay" className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="radar">{t`Radar / storm`}</SelectItem>
+                      <SelectItem value="wind">{t`Wind`}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
 
+                <div className="grid gap-1.5">
+                  <Label>
+                    <Trans>Location</Trans>
+                  </Label>
+                  <div className="flex flex-wrap gap-2">
+                    {LOCATION_PRESETS.map((preset) => (
+                      <Button
+                        key={preset.label}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={(): void => {
+                          applyPreset(preset);
+                        }}
+                      >
+                        {preset.label}
+                      </Button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="grid gap-1.5">
+                      <Label htmlFor="windy-lat">
+                        <Trans>Latitude</Trans>
+                      </Label>
+                      <Input
+                        id="windy-lat"
+                        type="number"
+                        min={-85}
+                        max={85}
+                        step="0.01"
+                        value={draft.lat}
+                        onChange={(e): void => {
+                          setDraft((d) => ({ ...d, lat: Number(e.target.value) }));
+                        }}
+                      />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <Label htmlFor="windy-lon">
+                        <Trans>Longitude</Trans>
+                      </Label>
+                      <Input
+                        id="windy-lon"
+                        type="number"
+                        min={-180}
+                        max={180}
+                        step="0.01"
+                        value={draft.lon}
+                        onChange={(e): void => {
+                          setDraft((d) => ({ ...d, lon: Number(e.target.value) }));
+                        }}
+                      />
+                    </div>
+                    <div className="grid gap-1.5">
+                      <Label htmlFor="windy-zoom">
+                        <Trans>Zoom</Trans>
+                      </Label>
+                      <Input
+                        id="windy-zoom"
+                        type="number"
+                        min={1}
+                        max={18}
+                        step={1}
+                        value={draft.zoom}
+                        onChange={(e): void => {
+                          setDraft((d) => ({ ...d, zoom: Number(e.target.value) }));
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div className="grid gap-1.5">
+                  <Label>
+                    <Trans>Size</Trans>
+                  </Label>
+                  <div className="flex flex-wrap gap-2">
+                    {SIZE_PRESETS.map((preset) => (
+                      <Button
+                        key={preset.label}
+                        type="button"
+                        variant={
+                          draft.width === preset.width && draft.height === preset.height ? 'default' : 'outline'
+                        }
+                        size="sm"
+                        disabled={preset.width < 1024}
+                        onClick={(): void => {
+                          applySize(preset);
+                        }}
+                      >
+                        {preset.label}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+                {premiumAvailable ? (
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="windy-premium"
+                      type="checkbox"
+                      className="size-4"
+                      checked={draft.premium}
+                      onChange={(e): void => {
+                        setDraft((d) => ({ ...d, premium: e.target.checked }));
+                      }}
+                    />
+                    <Label htmlFor="windy-premium">
+                      <Trans>Use Premium (authenticated) capture</Trans>
+                    </Label>
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    <Trans>
+                      Premium Windy capture is not configured on this server; the public (unauthenticated) view is
+                      used. An administrator can set and test the Windy account under Settings → Integrations.
+                    </Trans>
+                  </p>
+                )}
+                <div className="grid content-start gap-2 border-t pt-3">
+                  <div className="grid gap-1.5">
+                    <Label htmlFor="windy-then">
+                      <Trans>Then</Trans>{' '}
+                      <span className="text-muted-foreground">
+                        (<Trans>after load</Trans>)
+                      </span>
+                    </Label>
+                    <Select
+                      value={draft.then}
+                      onValueChange={(value): void => {
+                        setDraft((d) => ({ ...d, then: value === 'cue' ? 'cue' : 'resume' }));
+                      }}
+                    >
+                      <SelectTrigger id="windy-then" className="w-full">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="resume">{t`Play`}</SelectItem>
+                        <SelectItem value="cue">{t`Cue`}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  <p className="text-xs text-muted-foreground">
+                    <Trans>At the end of the clip: </Trans>
+                    <code>{eofPolicy}</code>.{' '}
+                    {eofPolicy === 'loop' ? null : (
+                      <Trans>
+                        Set this player to loop at end of clip in its configuration for a continuously-refreshed
+                        fill to play seamlessly.
+                      </Trans>
+                    )}
+                  </p>
+                </div>
+              </section>
+              <section className="grid min-w-0 content-start gap-3 rounded-lg border p-3">
+                <h3 className="font-semibold">
+                  <Trans>Playback</Trans>
+                </h3>
+                <div className="grid gap-1.5">
+                  <Label>
+                    <Trans>Capture mode</Trans>
+                  </Label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="windy-capture-steps"
+                      type="radio"
+                      name="windy-capture"
+                      className="size-4"
+                      checked={effectiveCapture === 'steps'}
+                      disabled={isWind}
+                      onChange={(): void => {
+                        setDraft((d) => ({ ...d, capture: 'steps' }));
+                      }}
+                    />
+                    <Label htmlFor="windy-capture-steps" className={isWind ? 'text-muted-foreground' : undefined}>
+                      <Trans>Radar steps</Trans>
+                    </Label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="windy-capture-realtime"
+                      type="radio"
+                      name="windy-capture"
+                      className="size-4"
+                      checked={effectiveCapture === 'realtime'}
+                      disabled={isWind}
+                      onChange={(): void => {
+                        setDraft((d) => ({ ...d, capture: 'realtime' }));
+                      }}
+                    />
+                    <Label htmlFor="windy-capture-realtime">
+                      <Trans>Realtime</Trans>
+                    </Label>
+                  </div>
+                  {isWind ? (
+                    <p className="text-xs text-muted-foreground">
+                      <Trans>Wind only supports realtime capture.</Trans>
+                    </p>
+                  ) : null}
+                </div>
+
+                {isStepsMode ? (
+                  <div className="grid gap-1.5">
+                    <span className="text-sm font-medium">
+                      <Trans>Radar speed</Trans>
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {(
+                        [
+                          [100, t`Fast`],
+                          [200, t`Normal`],
+                          [600, t`Slow`],
+                        ] as const
+                      ).map(([ms, label]) => (
+                        <Button
+                          key={ms}
+                          type="button"
+                          size="sm"
+                          variant={draft.frameMs === ms ? 'default' : 'outline'}
+                          aria-pressed={draft.frameMs === ms}
+                          onClick={(): void => {
+                            setDraft((d) => ({ ...d, frameMs: ms, fps: Math.max(d.fps, 10) }));
+                          }}
+                        >
+                          {label} · {ms} ms
+                        </Button>
+                      ))}
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      <Trans>Shorter steps move the radar faster. Presets use at least 10 FPS.</Trans>
+                    </p>
+                  </div>
+                ) : null}
+                <details
+                  key={effectiveCapture}
+                  className="grid gap-2"
+                  open={!isStepsMode || frameCapExceeded || !isDraftValid(draft, isStepsMode) || undefined}
+                >
+                  <summary className="cursor-pointer text-sm font-medium">
+                    {isStepsMode ? t`Custom timing and frame limits` : t`Capture rate and length`}
+                  </summary>
+                  <div className="mt-2 grid gap-2">
+                    <div className="grid grid-cols-3 items-end gap-2">
+                      <div className="grid gap-1.5">
+                        <Label htmlFor="windy-fps">
+                          <Trans>FPS</Trans>
+                        </Label>
+                        <Input
+                          id="windy-fps"
+                          type="number"
+                          min={1}
+                          max={30}
+                          step={1}
+                          value={draft.fps}
+                          aria-invalid={frameCapExceeded}
+                          {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
+                          onChange={(e): void => {
+                            setDraft((d) => ({ ...d, fps: Number(e.target.value) }));
+                          }}
+                        />
+                      </div>
+                      {isStepsMode ? null : (
+                        <div className="grid gap-1.5">
+                          <Label htmlFor="windy-frames">
+                            <Trans>Frames</Trans>
+                          </Label>
+                          <Input
+                            id="windy-frames"
+                            type="number"
+                            min={2}
+                            max={600}
+                            step={1}
+                            value={draft.frames}
+                            onChange={(e): void => {
+                              setDraft((d) => ({ ...d, frames: Number(e.target.value) }));
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    {isStepsMode ? (
+                      <>
+                        <div className="grid gap-1.5">
+                          <Label htmlFor="windy-timing">
+                            <Trans>Timing</Trans>
+                          </Label>
+                          <Select
+                            value={draft.timing}
+                            onValueChange={(value): void => {
+                              setDraft((d) => ({
+                                ...d,
+                                timing: value === 'proportional' ? 'proportional' : 'equal',
+                              }));
+                            }}
+                          >
+                            <SelectTrigger id="windy-timing" className="w-full">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="equal">{t`Equal`}</SelectItem>
+                              <SelectItem value="proportional">{t`Proportional to radar time`}</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+
+                        <div className="grid grid-cols-3 items-end gap-2">
+                          <div className="grid gap-1.5">
+                            <Label htmlFor="windy-frame-ms">
+                              <Trans>Frame duration (ms)</Trans>
+                            </Label>
+                            <Input
+                              id="windy-frame-ms"
+                              type="number"
+                              min={100}
+                              max={5000}
+                              step={1}
+                              value={draft.frameMs}
+                              aria-invalid={frameCapExceeded}
+                              {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
+                              onChange={(e): void => {
+                                setDraft((d) => ({ ...d, frameMs: Number(e.target.value) }));
+                              }}
+                            />
+                          </div>
+                          <div className="grid gap-1.5">
+                            <Label htmlFor="windy-end-hold-ms">
+                              <Trans>End hold (ms)</Trans>
+                            </Label>
+                            <Input
+                              id="windy-end-hold-ms"
+                              type="number"
+                              min={0}
+                              max={10000}
+                              step={1}
+                              value={draft.endHoldMs}
+                              aria-invalid={frameCapExceeded}
+                              {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
+                              onChange={(e): void => {
+                                setDraft((d) => ({ ...d, endHoldMs: Number(e.target.value) }));
+                              }}
+                            />
+                          </div>
+                          <div className="grid gap-1.5">
+                            <Label htmlFor="windy-max-steps">
+                              <Trans>Max steps</Trans>
+                            </Label>
+                            <Input
+                              id="windy-max-steps"
+                              type="number"
+                              min={2}
+                              max={48}
+                              step={1}
+                              value={draft.maxSteps}
+                              aria-invalid={frameCapExceeded}
+                              {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
+                              onChange={(e): void => {
+                                setDraft((d) => ({ ...d, maxSteps: Number(e.target.value) }));
+                              }}
+                            />
+                          </div>
+                        </div>
+
+                        {frameCapExceeded ? (
+                          <p id={FRAME_CAP_ERROR_ID} role="alert" className="text-xs text-destructive">
+                            <Trans>
+                              This would capture {nominalFrames} frames, above the server's cap of{' '}
+                              {MAX_NOMINAL_FRAMES}. Lower max steps, frame duration or end hold.
+                            </Trans>
+                          </p>
+                        ) : (
+                          <p className="text-xs text-muted-foreground">
+                            <Trans>
+                              Nominal total frames: {nominalFrames} (cap {MAX_NOMINAL_FRAMES}).
+                            </Trans>
+                          </p>
+                        )}
+                      </>
+                    ) : null}
+                  </div>
+                </details>
+                {!draftInvalid && !frameCapExceeded ? (
+                  <div className="rounded-md bg-muted p-2 text-sm tabular-nums" aria-live="polite">
+                    <strong>
+                      <Trans>{(nominalFrames / draft.fps).toFixed(2)} s per loop</Trans>
+                    </strong>
+                    {isStepsMode ? (
+                      <p className="text-xs">
+                        <Trans>
+                          Estimate at {draft.maxSteps} steps, including the end hold. Duplicate images are removed.
+                          FPS sets timing precision, not broadcast speed.
+                        </Trans>
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+                <div className="grid gap-1.5 border-t pt-3">
+                  <Label>
+                    <Trans>Refresh</Trans>
+                  </Label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="windy-refresh-once"
+                      type="radio"
+                      name="windy-refresh"
+                      checked={refreshMode === 'once'}
+                      onChange={(): void => {
+                        setRefreshMode('once');
+                      }}
+                      className="size-4"
+                    />
+                    <Label htmlFor="windy-refresh-once">
+                      <Trans>Once</Trans>
+                    </Label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="windy-refresh-scheduled"
+                      type="radio"
+                      name="windy-refresh"
+                      checked={refreshMode === 'every'}
+                      onChange={(): void => {
+                        setRefreshMode('every');
+                      }}
+                      className="size-4"
+                    />
+                    <Label htmlFor="windy-refresh-scheduled">
+                      <Trans>Every N minutes</Trans>
+                    </Label>
+                    <Input
+                      id="windy-refresh-minutes"
+                      type="number"
+                      aria-label={t`Refresh interval (minutes)`}
+                      className="w-24"
+                      min={MIN_REFRESH_MINUTES}
+                      max={MAX_REFRESH_MINUTES}
+                      step={1}
+                      disabled={refreshMode !== 'every'}
+                      value={Number.isFinite(refreshMinutes) ? refreshMinutes : ''}
+                      onChange={(e): void => {
+                        setRefreshMinutes(e.target.valueAsNumber);
+                      }}
+                    />
+                  </div>
+                  {schedule !== null && refreshMode === 'once' ? (
+                    <p className="text-xs text-muted-foreground">
+                      <Trans>
+                        Once leaves the current schedule active. The next refresh can replace this clip.
+                      </Trans>
+                    </p>
+                  ) : null}
+                  {minutesInvalid ? (
+                    <p role="alert" className="text-xs text-destructive">
+                      <Trans>
+                        The refresh interval must be a whole number of minutes from {MIN_REFRESH_MINUTES} to{' '}
+                        {MAX_REFRESH_MINUTES}.
+                      </Trans>
+                    </p>
+                  ) : null}
+                  {refreshMode === 'every' ? (
+                    <p className="text-xs text-muted-foreground">
+                      <Trans>
+                        The server re-captures this view on schedule as your key and reloads the player; the
+                        current clip keeps playing until each new one is ready, and a failed refresh keeps the
+                        previous clip.
+                      </Trans>
+                    </p>
+                  ) : null}
+                  {putRefresh.isError ? (
+                    <p role="alert" className="text-xs text-destructive">
+                      <Trans>Schedule not saved</Trans>: {errorText(putRefresh.error)}
+                    </p>
+                  ) : null}
+                  {schedule !== null ? (
+                    <div className="grid gap-1">
+                      <FillRefreshSummary status={schedule} />
+                      {schedule.source === 'api' ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="justify-self-start"
+                          disabled={deleteRefresh.isPending}
+                          onClick={(): void => {
+                            deleteRefresh.mutate({ fillId: schedule.fill_id });
+                          }}
+                        >
+                          <Trans>Stop scheduled refresh</Trans>
+                        </Button>
+                      ) : (
+                        <p className="text-xs text-muted-foreground">
+                          <Trans>This schedule is declared in the configuration ([[media_fill]]).</Trans>
+                        </p>
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              </section>
+            </div>
+            {draftInvalid && !minutesInvalid ? (
+              <p role="alert" className="text-sm text-destructive">
+                <Trans>
+                  Check the map coordinates and playback values. Use whole numbers for zoom, frames, FPS and
+                  milliseconds.
+                </Trans>
+              </p>
+            ) : null}
+          </fieldset>
+        </div>
+        <fieldset disabled={!capsAvailable || inFlight} className="border-t pt-3">
+          <div className="flex items-start gap-2">
+            <input
+              id="windy-terms"
+              type="checkbox"
+              className="mt-1 size-4"
+              checked={termsAccepted}
+              onChange={(e): void => {
+                setTermsAccepted(e.target.checked);
+              }}
+            />
+            <Label htmlFor="windy-terms" className="font-normal">
+              <Trans>
+                I accept the{' '}
+                <a
+                  href="https://account.windy.com/agreements/windy-terms-of-use"
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="underline"
+                >
+                  Windy terms of use
+                </a>{' '}
+                ({WINDY_TERMS_VERSION})
+              </Trans>
+            </Label>
+          </div>
+        </fieldset>
         <DialogFooter>
           {jobId !== undefined && !terminalCaptureState ? (
             <Button
@@ -1366,8 +1431,8 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
               {!isDefiniteRejection(createCapture.error) ? (
                 <p className="text-xs text-muted-foreground">
                   <Trans>
-                    The previous request's outcome may be unknown (a network
-                    error) — "Retry same request" resends it unchanged.
+                    The previous request's outcome may be unknown (a network error) — "Retry same request" resends
+                    it unchanged.
                   </Trans>
                 </p>
               ) : null}

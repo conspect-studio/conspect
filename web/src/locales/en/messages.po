@@ -169,6 +169,12 @@ msgstr "{0} documentation results"
 msgid "{0} failed before save; original slot remains attached."
 msgstr "{0} failed before save; original slot remains attached."
 
+#. placeholder {0}: clip.encoded_frames
+#. placeholder {1}: ((clip.encoded_frames * clip.output_fps_den) / clip.output_fps_num).toFixed(3)
+#: src/pages/WindyRecording.tsx
+msgid "{0} frames · {1} s"
+msgstr "{0} frames · {1} s"
+
 #. placeholder {0}: row.id
 #: src/components/switcher/KeyerPanel.tsx
 msgid "{0} is on air: this fill/key change needs explicit confirmation to allow it."
@@ -189,6 +195,18 @@ msgstr "{0} of {1}"
 #: src/pages/OutputsPage.tsx
 msgid "{0} packets dropped"
 msgstr "{0} packets dropped"
+
+#. placeholder {0}: clip.steps_kept
+#. placeholder {1}: clip.frame_ms
+#. placeholder {2}: clip.end_hold_ms
+#: src/pages/WindyRecording.tsx
+msgid "{0} radar images · {1} ms per step · {2} ms end hold"
+msgstr "{0} radar images · {1} ms per step · {2} ms end hold"
+
+#. placeholder {0}: (nominalFrames / draft.fps).toFixed(2)
+#: src/pages/WindyFillDialog.tsx
+msgid "{0} s per loop"
+msgstr "{0} s per loop"
 
 #. placeholder {0}: pendingOperation.label
 #: src/components/broadcast/library/VTReferenceSummary.tsx
@@ -1226,6 +1244,10 @@ msgstr "Advisories (saving still allowed):"
 msgid "After adoption"
 msgstr "After adoption"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "after load"
+msgstr "after load"
+
 #: src/events/JournalPanel.tsx
 msgid "Airs on program (UTC)"
 msgstr "Airs on program (UTC)"
@@ -1670,6 +1692,10 @@ msgstr "Assigned the selection to area \"{0}\"."
 #: src/components/switcher/ArmStrip.tsx
 msgid "At least one of BKGD or a key must stay armed"
 msgstr "At least one of BKGD or a key must stay armed"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "At the end of the clip: "
+msgstr "At the end of the clip: "
 
 #: src/pages/SourcesPage.tsx
 msgid "At the target"
@@ -2385,9 +2411,9 @@ msgstr "Captions"
 msgid "Capture"
 msgstr "Capture"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Capture a bounded Windy weather view and load it into this player."
-msgstr "Capture a bounded Windy weather view and load it into this player."
+#: src/pages/WindyRecording.tsx
+msgid "Capture (UTC)"
+msgstr "Capture (UTC)"
 
 #: src/pages/approved/MediaSurface.tsx
 msgid "Capture and the clip library listing are unavailable until their backend contracts ship."
@@ -2400,6 +2426,10 @@ msgstr "Capture job"
 #: src/pages/WindyFillDialog.tsx
 msgid "Capture mode"
 msgstr "Capture mode"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Capture rate and length"
+msgstr "Capture rate and length"
 
 #: src/pages/approved/MediaSurface.tsx
 msgid "Capture-to-slot is not available: this control plane exposes no capture endpoint. Nothing is captured, scheduled or stored from this page."
@@ -2676,6 +2706,10 @@ msgstr "Check all token pages"
 msgid "Check that the engine is reachable, then reload this page."
 msgstr "Check that the engine is reachable, then reload this page."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Check the map coordinates and playback values. Use whole numbers for zoom, frames, FPS and milliseconds."
+msgstr "Check the map coordinates and playback values. Use whole numbers for zoom, frames, FPS and milliseconds."
+
 #: src/iptv/SourceLinks.tsx
 msgid "Checked from this server."
 msgstr "Checked from this server."
@@ -2748,6 +2782,10 @@ msgstr "Choose an output or source…"
 #: src/pages/SettingsPage.tsx
 msgid "Choose light, dark, or follow the system."
 msgstr "Choose light, dark, or follow the system."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Choose the map and playback speed, then capture a clip for {playerId}."
+msgstr "Choose the map and playback speed, then capture a clip for {playerId}."
 
 #: src/cast/ActiveCastCard.tsx
 msgid "Choosing a device…"
@@ -3798,6 +3836,10 @@ msgstr "Could not raise the ticket"
 msgid "Could not reach the control plane. Is it running?"
 msgstr "Could not reach the control plane. Is it running?"
 
+#: src/pages/WindyRecording.tsx
+msgid "Could not read recording details."
+msgstr "Could not read recording details."
+
 #: src/pages/DeviceDetailPage.tsx
 msgid "Could not reboot"
 msgstr "Could not reboot"
@@ -4075,10 +4117,6 @@ msgstr "cues"
 msgid "Current"
 msgstr "Current"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Current end-of-clip behaviour for this player: "
-msgstr "Current end-of-clip behaviour for this player: "
-
 #: src/pages/DeviceDetailPage.tsx
 msgid "Current mode: {currentMode}"
 msgstr "Current mode: {currentMode}"
@@ -4090,6 +4128,10 @@ msgstr "Custom codec name"
 #: src/layout/components/FrameRateField.tsx
 msgid "Custom frame rate (num/den)"
 msgstr "Custom frame rate (num/den)"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Custom timing and frame limits"
+msgstr "Custom timing and frame limits"
 
 #: src/layout/components/FrameRateField.tsx
 #: src/pages/OutputsPage.tsx
@@ -4806,6 +4848,7 @@ msgstr "Dual (analogue face + digital readout)"
 #: src/components/broadcast/library/MetadataInspector.tsx
 #: src/events/SourceEventsButton.tsx
 #: src/pages/WindyFillDialog.tsx
+#: src/pages/WindyRecording.tsx
 msgid "Duration"
 msgstr "Duration"
 
@@ -5239,12 +5282,18 @@ msgid "Epoch"
 msgstr "Epoch"
 
 #: src/pages/WindyFillDialog.tsx
+#: src/pages/WindyRecording.tsx
 msgid "Equal"
 msgstr "Equal"
 
 #: src/pages/docs/ApiPage.tsx
 msgid "Errors"
 msgstr "Errors"
+
+#. placeholder {0}: draft.maxSteps
+#: src/pages/WindyFillDialog.tsx
+msgid "Estimate at {0} steps, including the end hold. Duplicate images are removed. FPS sets timing precision, not broadcast speed."
+msgstr "Estimate at {0} steps, including the end hold. Duplicate images are removed. FPS sets timing precision, not broadcast speed."
 
 #: src/components/SourceDemandBadge.tsx
 msgid "event automation"
@@ -5428,6 +5477,10 @@ msgstr "Failures use RFC 9457 problem documents (<0>application/problem+json</0>
 msgid "Fallback — still preview (~1 fps)"
 msgstr "Fallback — still preview (~1 fps)"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Fast"
+msgstr "Fast"
+
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Fast production LAN"
 msgstr "Fast production LAN"
@@ -5496,7 +5549,6 @@ msgid "Fill colour"
 msgstr "Fill colour"
 
 #: src/pages/MediaPlayersPage.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Fill from web…"
 msgstr "Fill from web…"
 
@@ -6859,6 +6911,10 @@ msgstr "Latency profile (optional)"
 msgid "Latency, robustness, and scale pull against each other. Buffering is what absorbs network jitter and gives retransmission time to repair loss — so cutting the buffer cuts your protection with it. A 120 ms SRT window is snappy but fragile on a lossy link; a 2 s window rides out trouble at the cost of 2 s. Plain HTTP segments are the most robust and scalable delivery there is, and also the slowest."
 msgstr "Latency, robustness, and scale pull against each other. Buffering is what absorbs network jitter and gives retransmission time to repair loss — so cutting the buffer cuts your protection with it. A 120 ms SRT window is snappy but fragile on a lossy link; a 2 s window rides out trouble at the cost of 2 s. Plain HTTP segments are the most robust and scalable delivery there is, and also the slowest."
 
+#: src/pages/WindyRecording.tsx
+msgid "Latest Windy recording"
+msgstr "Latest Windy recording"
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Latitude"
 msgstr "Latitude"
@@ -7512,10 +7568,6 @@ msgstr "Longitude"
 msgid "Looking for Cast receivers…"
 msgstr "Looking for Cast receivers…"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Loop"
-msgstr "Loop"
-
 #: src/pages/MediaPlayersPage.tsx
 msgid "Loop default"
 msgstr "Loop default"
@@ -7656,6 +7708,14 @@ msgstr "Manual override: an operator changed a replaced cell; automation will no
 #: src/cast/TransportLadder.tsx
 msgid "Manual rung lock needs the latest TV receiver; the TV chooses automatically."
 msgstr "Manual rung lock needs the latest TV receiver; the TV chooses automatically."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Map area"
+msgstr "Map area"
+
+#: src/pages/WindyRecording.tsx
+msgid "Map centre"
+msgstr "Map centre"
 
 #: src/iptv/Badges.tsx
 msgid "Map rendering by <0>MapLibre GL JS</0> (BSD-3-Clause). No map tiles are fetched from the internet."
@@ -8594,6 +8654,10 @@ msgstr "No published source has an upstream EPG."
 msgid "No readback tick is visible to your role, so the engine cannot be confirmed live. Crosspoints show as unknown; takes stay enabled."
 msgstr "No readback tick is visible to your role, so the engine cannot be confirmed live. Crosspoints show as unknown; takes stay enabled."
 
+#: src/pages/WindyRecording.tsx
+msgid "No recording details for this account. Older clips have no metadata."
+msgstr "No recording details for this account. Older clips have no metadata."
+
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "No recovery; loss = glitch"
 msgstr "No recovery; loss = glitch"
@@ -8793,6 +8857,10 @@ msgstr "none configured"
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "None needed"
 msgstr "None needed"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Normal"
+msgstr "Normal"
 
 #. placeholder {0}: current.gain_db.toFixed(1)
 #: src/pages/LoudnessMeter.tsx
@@ -9147,6 +9215,10 @@ msgstr "on the Licence screen."
 #: src/pages/WindyFillDialog.tsx
 msgid "Once"
 msgstr "Once"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Once leaves the current schedule active. The next refresh can replace this clip."
+msgstr "Once leaves the current schedule active. The next refresh can replace this clip."
 
 #: src/pages/approved/MediaSurface.tsx
 msgid "One-shot capture"
@@ -9783,6 +9855,8 @@ msgid "Play player"
 msgstr "Play player"
 
 #: src/cast/StatsForNerds.tsx
+#: src/pages/WindyFillDialog.tsx
+#: src/pages/WindyRecording.tsx
 msgid "Playback"
 msgstr "Playback"
 
@@ -9804,7 +9878,6 @@ msgid "Playback URLs are unavailable: this server does not provide them yet (bac
 msgstr "Playback URLs are unavailable: this server does not provide them yet (backend not deployed)."
 
 #: src/pages/MediaPlayersPage.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Player"
 msgstr "Player"
 
@@ -9878,6 +9951,10 @@ msgstr "Pre-roll"
 #: src/pages/graphics/DataView.tsx
 msgid "Précis"
 msgstr "Précis"
+
+#: src/pages/WindyRecording.tsx
+msgid "Premium"
+msgstr "Premium"
 
 #: src/pages/SettingsPage.tsx
 msgid "Premium available"
@@ -10185,6 +10262,7 @@ msgid "Promote this ephemeral session to a permanent managed Cast device."
 msgstr "Promote this ephemeral session to a permanent managed Cast device."
 
 #: src/pages/WindyFillDialog.tsx
+#: src/pages/WindyRecording.tsx
 msgid "Proportional to radar time"
 msgstr "Proportional to radar time"
 
@@ -10219,6 +10297,10 @@ msgstr "PTP (Precision Time Protocol)"
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "PTS (Presentation Timestamp)"
 msgstr "PTS (Presentation Timestamp)"
+
+#: src/pages/WindyRecording.tsx
+msgid "Public"
+msgstr "Public"
 
 #: src/pages/IptvPage.tsx
 msgid "Public base URL (optional)"
@@ -10274,9 +10356,21 @@ msgstr "Queued"
 msgid "Queued remote actions you can cancel locally, and the immutable account audit trail."
 msgstr "Queued remote actions you can cancel locally, and the immutable account audit trail."
 
+#: src/pages/WindyRecording.tsx
+msgid "Radar"
+msgstr "Radar"
+
+#: src/pages/WindyRecording.tsx
+msgid "Radar (UTC)"
+msgstr "Radar (UTC)"
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Radar / storm"
 msgstr "Radar / storm"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Radar speed"
+msgstr "Radar speed"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Radar steps"
@@ -10379,6 +10473,10 @@ msgstr "Read-only: your role lacks Write"
 msgid "Readback unavailable"
 msgstr "Readback unavailable"
 
+#: src/pages/WindyRecording.tsx
+msgid "Reading recording details…"
+msgstr "Reading recording details…"
+
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Reading…"
 msgstr "Reading…"
@@ -10389,6 +10487,7 @@ msgid "Ready"
 msgstr "Ready"
 
 #: src/pages/WindyFillDialog.tsx
+#: src/pages/WindyRecording.tsx
 msgid "Realtime"
 msgstr "Realtime"
 
@@ -10482,6 +10581,18 @@ msgstr "Reconnecting"
 msgid "RECONNECTING"
 msgstr "RECONNECTING"
 
+#: src/pages/MediaPlayersPage.tsx
+msgid "Record Windy…"
+msgstr "Record Windy…"
+
+#: src/pages/WindyRecording.tsx
+msgid "Recording details"
+msgstr "Recording details"
+
+#: src/pages/WindyRecording.tsx
+msgid "Recording ID"
+msgstr "Recording ID"
+
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Recovered"
 msgstr "Recovered"
@@ -10531,6 +10642,10 @@ msgstr "Refresh"
 #: src/pages/OutputsPage.tsx
 msgid "Refresh (exact rational)"
 msgstr "Refresh (exact rational)"
+
+#: src/pages/WindyRecording.tsx
+msgid "Refresh details"
+msgstr "Refresh details"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Refresh interval (minutes)"
@@ -11690,6 +11805,10 @@ msgstr "Short-term (3 s)"
 msgid "Shortcuts: F1 = TAKE (preview to air), F2 = CLEAR (off air), Space = NEXT (cue the next rundown item). Click a rundown row to cue it. Drag rows, or press Alt+↑ / Alt+↓ on a row, to reorder."
 msgstr "Shortcuts: F1 = TAKE (preview to air), F2 = CLEAR (off air), Space = NEXT (cue the next rundown item). Click a rundown row to cue it. Drag rows, or press Alt+↑ / Alt+↓ on a row, to reorder."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Shorter steps move the radar faster. Presets use at least 10 FPS."
+msgstr "Shorter steps move the radar faster. Presets use at least 10 FPS."
+
 #: src/components/broadcast/BroadcastShell.tsx
 #: src/events/JournalPanel.tsx
 msgid "Show"
@@ -11814,6 +11933,10 @@ msgstr "slot"
 msgid "Slots"
 msgstr "Slots"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Slow"
+msgstr "Slow"
+
 #: src/layout/components/LayoutEditor.tsx
 msgid "Snap to grid"
 msgstr "Snap to grid"
@@ -11855,6 +11978,7 @@ msgstr "Sort order"
 #: src/pages/IptvPage.tsx
 #: src/pages/OutputFormatFields.tsx
 #: src/pages/SwitcherPage.tsx
+#: src/pages/WindyRecording.tsx
 msgid "Source"
 msgstr "Source"
 
@@ -12784,7 +12908,6 @@ msgstr "Temperature"
 
 #: src/pages/graphics/LibraryView.tsx
 #: src/pages/graphics/PlayoutView.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Template"
 msgstr "Template"
 
@@ -13179,6 +13302,10 @@ msgstr "The last TV report is {ageS} s old: the figures may be out of date."
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "The latency window is the key dial: it is the time budget SRT has to repair loss. A small window (~120 ms) keeps the feed snappy but tolerates little loss; a large window (1–4 s) rides out bad networks at the cost of delay. The payload is an MPEG transport stream, so codec choices follow the MPEG-TS rules."
 msgstr "The latency window is the key dial: it is the time budget SRT has to repair loss. A small window (~120 ms) keeps the feed snappy but tolerates little loss; a large window (1–4 s) rides out bad networks at the cost of delay. The payload is an MPEG transport stream, so codec choices follow the MPEG-TS rules."
+
+#: src/pages/WindyRecording.tsx
+msgid "The latest successful capture may differ from the clip on air."
+msgstr "The latest successful capture may differ from the clip on air."
 
 #: src/components/account/enforcement-copy.ts
 msgid "The lease has lapsed further, so a corner watermark is added to the canvas; the running program stays on air."
@@ -14532,6 +14659,7 @@ msgstr "Very low (~1 frame)"
 #: src/components/broadcast/library/Chips.tsx
 #: src/pages/approved/PatchMatrix.tsx
 #: src/pages/OutputFeedRow.tsx
+#: src/pages/WindyRecording.tsx
 msgid "Video"
 msgstr "Video"
 
@@ -14989,6 +15117,7 @@ msgid "Width and height must both be even numbers from 16 to 8192, at most 3840 
 msgstr "Width and height must both be even numbers from 16 to 8192, at most 3840 × 2160 pixels in area."
 
 #: src/pages/WindyFillDialog.tsx
+#: src/pages/WindyRecording.tsx
 msgid "Wind"
 msgstr "Wind"
 
@@ -15021,8 +15150,8 @@ msgid "Windy password"
 msgstr "Windy password"
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Windy requires a minimum width of 1024px (desktop geometry)."
-msgstr "Windy requires a minimum width of 1024px (desktop geometry)."
+msgid "Windy recording"
+msgstr "Windy recording"
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Wipe border colour"
@@ -15177,6 +15306,11 @@ msgstr "Zone width (0–1)"
 #: src/pages/WindyFillDialog.tsx
 msgid "Zoom"
 msgstr "Zoom"
+
+#. placeholder {0}: clip.zoom
+#: src/pages/WindyRecording.tsx
+msgid "Zoom {0}"
+msgstr "Zoom {0}"
 
 #: src/pages/DevicesPage.tsx
 msgid "ZowieBox-class decoder/encoder (zowietek)"

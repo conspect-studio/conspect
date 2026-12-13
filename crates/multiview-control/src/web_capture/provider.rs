@@ -427,6 +427,45 @@ impl Provider {
             ControlError::Repository("idempotency reservation could not be released".into())
         })
     }
+    /// Authorization of the fill precedes this read. The service also checks ownership.
+    pub(crate) fn recording(&self, owner: &str, fill: &str) -> Option<super::RecordingView> {
+        use multiview_webengine::capture::{CaptureMode, StepTiming};
+        let artifact = self.service.as_ref()?.windy_recording(owner, fill)?;
+        let f = artifact.windy?;
+        Some(super::RecordingView {
+            artifact_id: artifact.id.as_str().to_owned(),
+            bytes: artifact.bytes,
+            mode: match f.mode {
+                CaptureMode::Steps => "steps",
+                CaptureMode::Realtime => "realtime",
+            }
+            .to_owned(),
+            timing: match f.timing {
+                StepTiming::Equal => "equal",
+                StepTiming::Proportional => "proportional",
+            }
+            .to_owned(),
+            started_at_ms: f.started_at_ms,
+            finished_at_ms: f.finished_at_ms,
+            overlay: f.overlay,
+            lat: f.lat,
+            lon: f.lon,
+            zoom: f.zoom,
+            width: f.width,
+            height: f.height,
+            premium_requested: f.premium_requested,
+            input_frames: f.input_frames,
+            encoded_frames: f.encoded_frames,
+            output_fps_num: f.output_fps_num,
+            output_fps_den: f.output_fps_den,
+            steps_kept: f.steps_kept,
+            radar_start_ms: f.radar_start_ms,
+            radar_end_ms: f.radar_end_ms,
+            frame_ms: f.frame_ms,
+            end_hold_ms: f.end_hold_ms,
+            hold_frames: f.hold_frames,
+        })
+    }
     /// Fetch an actor-owned job after object authorization.
     /// # Errors
     /// Another actor's job is indistinguishable from an unknown job.

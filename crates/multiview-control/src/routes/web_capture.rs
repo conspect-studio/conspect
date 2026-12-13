@@ -13,6 +13,34 @@ use axum::{
     response::Response,
     Json,
 };
+/// Latest successful recording, not a claim about the current player binding.
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get, path = "/api/v1/media/fills/{id}/recording", operation_id = "get_fill_recording", tag = "media-captures",
+    params(("id" = String, Path, description = "Fill id.")),
+    responses(
+        (status = 200, description = "Latest completed Windy capture owned by this key.", body = crate::web_capture::RecordingView),
+        (status = 403, description = "Fill not authorized.", body = crate::problem::Problem),
+        (status = 404, description = "No recording metadata for this owner and fill.", body = crate::problem::Problem),
+    )
+))]
+pub(crate) async fn recording(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+) -> ControlResult<Json<crate::web_capture::RecordingView>> {
+    principal.role.require(Action::Read)?;
+    authorize_object(&principal, &id)?;
+    #[cfg(unix)]
+    if let Some(view) = state.web_capture.recording(&principal.key_id, &id) {
+        return Ok(Json(view));
+    }
+    #[cfg(not(unix))]
+    let _ = state;
+    Err(ControlError::NotFound {
+        kind: "recording",
+        id,
+    })
+}
 fn required_key(key: IdempotencyKey) -> ControlResult<String> {
     match key.0 {
         Some(k) if !k.is_empty() && k.len() <= 128 && k.is_ascii() => Ok(k),

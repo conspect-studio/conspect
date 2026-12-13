@@ -94,6 +94,20 @@ describe('WindyFillDialog', () => {
     expect(screen.getByLabelText(/accept the/i)).toBeDisabled();
   });
 
+  it('shows the rounded loop estimate and changes radar speed without changing the hold', async () => {
+    server.use(capabilitiesHandler());
+    renderDialog();
+    await waitFor(() => { expect(screen.getByLabelText(/accept the/i)).toBeEnabled(); });
+    expect(screen.getByText(/3.40 s per loop/)).toBeVisible();
+    await userEvent.click(screen.getByRole('button', { name: 'Fast · 100 ms' }));
+    expect(screen.getByLabelText(/frame duration/i)).toHaveValue(100);
+    expect(screen.getByLabelText(/end hold/i)).toHaveValue(1000);
+    expect(screen.getByText(/2.20 s per loop/)).toBeVisible();
+    await userEvent.click(screen.getByLabelText(/accept the/i));
+    await userEvent.clear(screen.getByLabelText(/max steps/i));
+    expect(screen.getByRole('button', { name: 'Capture' })).toBeDisabled();
+  });
+
   it('keeps Capture disabled until the terms checkbox is ticked', async () => {
     server.use(capabilitiesHandler());
     renderDialog();
