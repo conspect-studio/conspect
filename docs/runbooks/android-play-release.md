@@ -58,6 +58,9 @@ provision and verify an independently scoped credential that cannot write arbitr
   It is reserved before any ledger or Play write. A failed evidence write empties the file.
 - A ledger write that does not verify leaves a `.<package>.<code>.untrusted` marker. Reads of that row are refused.
   The next `check` removes the marker and the unpushed bytes. CLI reads must match the verified commit.
+- A directory cannot prove its own rows: POSIX has no lock or compare-and-swap that stops another writer. Trust is
+  decided on the bytes read. The CLI accepts only bytes of the verified commit, and pushes only the bytes it wrote.
+  A `Ledger` without that commit authority (library and tests) accepts only bytes that the same process wrote.
 - Replacing a row needs Linux (`renameat2`); other systems refuse.
 - `--dry-run` and `--verify` exclude each other.
 
@@ -69,6 +72,8 @@ publisher on a runner that no other job shares. These windows remain open:
   move or replace the evidence file after the command exits.
 - A bind mount of a checkout subdirectory hides it from the evidence location check.
 - `git` resolves paths inside the checkout itself. A change there while the helper runs is outside these checks.
+- A row can be replaced on disk at any time, also after a write succeeds. It is refused at the next read or push.
+  A process that can rewrite `.git` in the checkout, or the memory of the publisher, can defeat this.
 
 Roll back the publisher by disabling the workflow (`gh workflow disable android-release.yml`). A bad build is
 fixed by a higher code; never re-use a code.

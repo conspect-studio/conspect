@@ -198,6 +198,50 @@ class LedgerPaths(Tmp):
         self.refused(lambda: fresh.rows(PKG))
         self.refused(lambda: fresh.put(row(7, "committed")))
 
+    def before_marker_unlink(self, action):
+        """Run `action` once, after every check of the write, just before its marker is removed."""
+        real = os.unlink
+        done = []
+
+        def unlink(path, **kwargs):
+            if not done and str(path).endswith(".untrusted"):
+                done.append(True)
+                action()
+            return real(path, **kwargs)
+
+        patch = mock.patch.object(os, "unlink", unlink)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_row_swapped_before_the_marker_unlink_fails_the_put(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                self.root = self.dir / f"ledger-{existing}"
+                self.path = self.root / PKG / "7.json"
+                ledger = pr.Ledger(self.root)
+                if existing:
+                    ledger.put(row(7))
+                self.before_marker_unlink(self.forge)
+                self.refused(lambda: ledger.put(row(7, "uploaded")))
+                mock.patch.stopall()
+                self.assert_row_not_trusted()
+
+    def test_row_replaced_after_a_successful_put_is_never_trusted(self):
+        ledger = pr.Ledger(self.root)
+        ledger.put(row(7))
+        earlier = self.path.read_bytes()
+        ledger.put(row(7, "uploaded"))
+        for tamper in (self.forge, lambda: self.path.write_bytes(earlier)):  # new bytes, then a rollback
+            with self.subTest():
+                tamper()
+                self.refused(lambda: ledger.get(PKG, 7))
+                self.assert_row_not_trusted()
+
+    def test_row_this_ledger_never_wrote_is_not_trusted(self):
+        self.path.parent.mkdir(parents=True)
+        self.forge()
+        self.assert_row_not_trusted()
+
     def test_new_row_replaced_after_the_link_is_never_trusted(self):
         ledger = pr.Ledger(self.root)
         self.after("link", self.forge)
@@ -714,6 +758,24 @@ class CliReadsAreTheVerifiedCommit(Repo):
         with mock.patch.object(subprocess, "run", swap_then_run), self.assertRaises(pr.Refused):
             self.ledger.get(PKG, self.boot_code)
         self.assertEqual((self.co / "junk").read_text(), "keep")
+
+    def test_row_swapped_before_the_marker_unlink_is_not_pushed_or_read(self):
+        head = self.remote_head()
+        target = self.boot.with_name("7.json")
+        real = os.unlink
+        done = []
+
+        def swap_then_unlink(path, **kwargs):
+            if not done and str(path).endswith(".untrusted"):
+                done.append(True)
+                target.write_bytes(pr.Ledger.encode(row(7, "uploaded", sha256="e" * 64, verified=True)))
+            return real(path, **kwargs)
+
+        with mock.patch.object(os, "unlink", swap_then_unlink), self.assertRaises(pr.Refused):
+            self.ledger.put(row(7))
+        self.assertEqual((done, self.remote_head()), ([True], head))
+        later, _ = pr.open_cli_ledger(self.co / "ledger", HELPER)
+        self.assertIsNone(later.get(PKG, 7))
 
     def test_forged_row(self):
         self.before("read_file", lambda: self.boot.write_bytes(pr.Ledger.encode(row(self.boot_code, "uploaded", verified=True))))

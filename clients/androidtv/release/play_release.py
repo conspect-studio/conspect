@@ -164,6 +164,11 @@ class Manifest:
         )
 
 
+# (root, package, row file name) -> row bytes this process wrote and verified: the authority of a ledger that has
+# no `committed`. It lives in memory, where another process that writes the directory cannot change it.
+_WRITTEN: dict[tuple[str, str, str], bytes] = {}
+
+
 class Ledger:
     """Durable release ledger: one JSON file per package/versionCode (the CI checks out a dedicated branch).
 
@@ -172,9 +177,13 @@ class Ledger:
     and must make the row durable (CLI: commit and push). A failure of either aborts the run, so no remote commit
     happens before its intent is durable. A write never restores earlier bytes: `check` is the only authority.
 
+    The directory is never the authority. POSIX cannot lock a name against another writer, so a row can be replaced
+    after any check of a write. Trust is therefore decided on the bytes a read returns: they must be in the commit
+    that `committed` names, or, without `committed`, be the bytes this process last wrote. A ledger without
+    `committed` refuses every row that another process wrote, and does not detect a removed row.
+
     A write that did not verify leaves a marker in the root, and reads of what it covers are refused. In the CLI,
-    `check` removes the marker and the unpushed row together. This does not authenticate rows: a process that can
-    write the directory outside a publisher write can still forge one in a ledger that has no `check`.
+    `check` removes the marker and the unpushed row together.
     """
 
     def __init__(
@@ -234,8 +243,11 @@ class Ledger:
             return None
 
     def _require_committed(self, package: str, found: dict[str, bytes | None], complete: bool = False) -> None:
-        """The bytes read (None: no row) are those of the verified commit: a change after `check` is refused."""
+        """The bytes read (None: no row) are those of the authority: any other bytes are refused."""
         if self.committed is None:
+            for name, data in found.items():
+                if data is not None and data != _WRITTEN.get((str(self.root), package, name)):
+                    raise Refused(f"ledger row {package}/{name} is not what this process wrote, and no commit proves it")
             return
         want = self.committed(package)
         if complete and set(want) - set(found):
@@ -336,8 +348,14 @@ class Ledger:
                 else:
                     expected = ledger_fs.read_file(fd, name)
                     self._require_committed(package, {name: expected})
+                _WRITTEN.pop((str(self.root), package, name), None)  # nothing is trusted until the write is proven
                 ledger_fs.install(fd, name, data, expected)
                 self._require_current(package, fd)
+            # A swap between the readback in `install` and the marker removal fails the write here. A later swap is
+            # refused by the reader (and by `sync`, which pushes only these bytes).
+            if ledger_fs.read_file(fd, name) != data:
+                raise Refused(f"{name!r} was swapped before the write completed")
+            _WRITTEN[str(self.root), package, name] = data
         finally:
             os.close(fd)
         self._seen[package, code] = data
