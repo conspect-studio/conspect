@@ -18,13 +18,13 @@ The issue's requested CPU/GPU matrix and paired before/after evidence require de
 
 Attribute work to bounded, stable dimensions only:
 
-- `stage`: demand, source, bus, format, encode, subscriber.
+- `stage`: demand, source generation, bus, format, encode, subscriber.
 - `bus`: a configured stable bus class and ID; do not use arbitrary labels or source URLs as metric names.
 - `format`: normalized video/audio format class and rational cadence.
 - `process`: process role and parent relationship; do not expose command lines or credentials.
 - `device`: backend class and stable device index, or `unsupported`.
 
-Record cumulative counts for actual opens, skips, uploads, copies, allocations, queue offers/refusals, and stage durations. Record gauges for queue age and live workers. Report logical retained bytes separately from unique backing allocations. Every gauge and queue must have a documented bound. Count media outcomes as `real`, `repeated`, `slate`, `late`, `shed`, or `lost`; define each transition once and preserve the distinction in reports.
+Record cumulative counts for actual opens, skips, uploads, copies, allocations, queue offers/refusals, and stage durations. Record hold reasons and sample/cue loss. Record gauges for queue age and live workers. Report logical retained bytes separately from unique backing allocations. Every gauge and queue must have a documented bound. Count media outcomes as `real`, `repeated`, `slate`, `late`, `shed`, or `lost`; define each transition once and preserve the distinction in reports.
 
 Instrumentation must use bounded, nonblocking atomic updates on clock-adjacent paths. Format, aggregation, and serialization occur off the output clock. The census must have an explicit instrumentation enable/disable control for paired cost tests. Any new clock-side path that can wait or allocate requires redesign before implementation.
 
@@ -32,7 +32,7 @@ Instrumentation must use bounded, nonblocking atomic updates on clock-adjacent p
 
 Record the full source commit, build profile and feature set, Rust/toolchain versions, OS/kernel, CPU model/core count, RAM, GPU model/driver, device telemetry tools, media fixtures and hashes, config, warm-up, duration, and exact commands. Store raw output plus a machine-readable summary. Never label an unavailable metric as zero.
 
-For each supported host, run 1, 4, 16, and 64 inputs with 1, 4, and 16 outputs. Do not imply a paired input/output matrix: the issue specifies separate cardinality sets, and 64 outputs are not required. For each relevant input/output combination, run identical and distinct keys, CPU-only and available GPU paths, with instrumentation enabled and disabled. Use deterministic synthetic media and known expected stage counts. Preserve the same config, fixtures, quality, output cadence, and functional checks in paired runs.
+For each supported host, run every combination in the Cartesian product `{1, 4, 16, 64}` inputs × `{1, 4, 16}` outputs: all 12 input/output cells. In every cell, run identical keys and distinct keys, CPU-only and available GPU paths, with instrumentation enabled and disabled. Use deterministic synthetic media and known expected stage counts. Preserve the same config, fixtures, quality, output cadence, and functional checks in paired runs.
 
 Measure process-tree CPU time and peak resident memory; allocations when supported; GPU engine utilization, sessions, VRAM and transfer bytes when supported; and per-stage durations, queue ages, logical/unique bytes, and media outcome counts. Capture output PTS/DTS and decoded media continuity. Compare counters to synthetic known counts and independent process/device measurements. Do not substitute aggregate CPU use or `frames == ticks` for useful-media evidence.
 
