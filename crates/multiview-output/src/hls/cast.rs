@@ -436,12 +436,14 @@ fn audio_tag(index: usize) -> String {
 /// `subs<i>.m3u8` (`i` in `0..8`), `seg-v-<gen>-<n>.m4s`,
 /// `seg-a-<gen>-<n>.m4s`, `seg-a<i>-<gen>-<n>.m4s`, `sub<i>-<gen>-<n>.vtt`,
 /// `init-v-<gen>-<k>.mp4`, `init-a-<gen>-<k>.mp4`, `init-a<i>-<gen>-<k>.mp4`,
-/// or one of those with `.tmp` appended (the write-then-rename temporary).
+/// or one of those with `.tmp` or `.<pid>.<sequence>.tmp` appended (a
+/// write-then-rename temporary).
 /// Indices are canonical decimals; audio rendition 0 never carries its index
-/// (`audio0.m3u8` is not a packager name).
+/// (`audio0.m3u8` is not a packager name). Both legacy `.tmp` and unique
+/// `.<pid>.<sequence>.tmp` write temporaries are recognized.
 #[must_use]
 pub fn is_packager_file_name(name: &str) -> bool {
-    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    let name = strip_packager_temp_suffix(name);
     if matches!(name, MASTER_PLAYLIST | VIDEO_PLAYLIST | AUDIO_PLAYLIST) {
         return true;
     }
@@ -476,6 +478,23 @@ pub fn is_packager_file_name(name: &str) -> bool {
     false
 }
 
+/// Remove a legacy `.tmp` or exact `.<pid>.<sequence>.tmp` suffix.
+fn strip_packager_temp_suffix(name: &str) -> &str {
+    let Some(without_tmp) = name.strip_suffix(".tmp") else {
+        return name;
+    };
+    if let Some((base, sequence)) = without_tmp.rsplit_once('.') {
+        if !sequence.is_empty() && sequence.bytes().all(|byte| byte.is_ascii_digit()) {
+            if let Some((base, pid)) = base.rsplit_once('.') {
+                if !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return base;
+                }
+            }
+        }
+    }
+    without_tmp
+}
+
 /// The generation a [`CastPackager`] media file name carries: `<gen>` of
 /// `seg-v-<gen>-<n>.m4s`, `seg-a[<i>]-<gen>-<n>.m4s`,
 /// `sub<i>-<gen>-<n>.vtt`, `init-v-<gen>-<k>.mp4`,
@@ -487,7 +506,7 @@ pub fn packager_file_generation(name: &str) -> Option<u64> {
     if !is_packager_file_name(name) {
         return None;
     }
-    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    let name = strip_packager_temp_suffix(name);
     // Every generation-carrying name ends in `-<gen>-<n>.<ext>` (the
     // packager writes lower-case names only; a playlist carries none).
     let (stem, ext) = name.rsplit_once('.')?;
@@ -2052,6 +2071,7 @@ mod tests {
             ("init-a-42-0.mp4", 42),
             ("init-a15-42-0.mp4", 42),
             ("seg-v-17-0.m4s.tmp", 17),
+            ("seg-v-17-0.m4s.123.456.tmp", 17),
         ] {
             assert_eq!(packager_file_generation(name), Some(generation), "{name}");
         }
