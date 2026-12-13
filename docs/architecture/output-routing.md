@@ -150,7 +150,7 @@ That reuse is what makes it decode-once-use-many: a routed feed never opens a de
 | --- | --- | --- | --- |
 | Program | The Program canvas (unchanged) | Output clock | none |
 | Clean | The Program canvas **before** the overlay bake (`item.canvas`, `crates/multiview-cli/src/pipeline.rs:7172`) | Bake consumer | none |
-| Preview | A one-cell aux canvas bound to the PVW source | `routing-aux` | one 1-cell (identity or CPU blit in slice 1) |
+| Preview (planned) | A one-cell aux canvas bound to the PVW source | `routing-aux` (planned) | one 1-cell (identity or CPU blit in slice 1) |
 | Source / VT / generator | A one-cell aux canvas, `fit = contain` | `routing-aux` | one 1-cell (often identity, §2.4) |
 | Layout | An aux canvas of that layout's cells | `routing-aux` | one N-cell |
 
@@ -373,19 +373,38 @@ source and the same source on a full-canvas Program cell give byte-identical fra
 
 ### 2.5 Preview and Clean
 
-- **Preview is not composed today.** The switcher's PVW "bus" is a raw sample of the PVW source's
-  tile `Arc`, at tile size, for the monitor (`crates/multiview-engine/src/switcher_hook.rs:110-126`). Nothing composes or encodes
-  it. In this design, **Preview** is a one-cell aux canvas whose cell follows the M/E's PVW selection. The switcher hook
-  already knows the selection every tick (`crates/multiview-engine/src/switcher_hook.rs:61`). It publishes it into a wait-free
-  `SwapCell`, written only when it changes (the ADR-0104 §4 pattern). The aux thread rebinds its cell
-  when the cell changes (`CompositorDrive::rebind_cell`, `crates/multiview-engine/src/drive.rs:480`). This is the "own admitted
-  compositor/rendition" that `crates/multiview-engine/src/switcher_hook.rs:113-115` calls for.
+#### Effective sink tap matrix (issue #795)
+
+The following matrix distinguishes implemented taps from planned routed buses. “On-air” is the baked Program path; it does not mean every raw sink receives the encoded Program picture. The existing live-preview picture slot is a pre-bake copy of the Program canvas, not a separately routed Preview bus or the M/E's PVW source. Video tick identity follows the Program tick unless a bounded latest-frame boundary drops or holds a frame. Audio is independently paced by its sample clock and can have bounded queue loss.
+
+| Destination | Effective video tap | Key / overlay / subtitle behavior | Audio tap | Time, latency, and loss behavior |
+| --- | --- | --- | --- | --- |
+| Encoded Program outputs | `overlaid`, after Program composition and `baker.bake` | Program keys are already in the composed canvas; bake overlays are present. Subtitle slots follow each output's declared subtitle medium and route; they are not implied by the picture tap. | Program mix after loudness processing, unless output routing selects another supported feed | Video is offered at tick T with tick-derived PTS. Base workers use bounded offers; stalls beyond the admitted horizon fail explicitly. |
+| Encoded Clean outputs | `item.canvas`, before the monitoring bake | Program composition and keys are present; monitoring bake overlays are absent. Subtitle handling is still output-slot-specific. | `follow` resolves to Program mix, post-loudness | Published for T before router tick T; a bake-consumer gap substitutes Clean's own last pre-bake frame for missed ticks. |
+| Latest live-preview picture slot | Compositor `frame.canvas`, before bake | Contains the compositor's Program canvas; monitoring bake is absent. | Post-loudness Program PCM tap; bake consumer pushes when WHEP egress is wired | Latest-wins `SwapCell`; readers may skip intermediate pictures. PCM queue is bounded/drop-oldest. |
+| Display picture | Same pre-bake `frame.canvas` Arc | Monitoring bake overlays are absent; it shares the Program composition and key content. | Post-loudness Program PCM via bounded drop-oldest feed when program audio exists; video-only runs use a paced silence bus | Wait-free latest-frame mailbox; display can miss frames. Audio device stalls shed queued blocks; neither sink paces the output clock. |
+| NDI picture | Same pre-bake `frame.canvas` Arc, converted on the NDI sink thread | Monitoring bake overlays are absent; it shares the Program composition and key content. | No routed Program audio path is established by this tap | Wait-free newest-wins mailbox; slow SDK send cannot block the engine. |
+| Routed picture outputs (including Cast) | **Current:** selected `program`, `clean`, source, or layout picture bus. **Planned:** a routed `preview` picture bus | Current Program/Clean follow the taps above; source/layout content follows its own composition. A distinct Preview bus is not implemented. Subtitle slots remain independently declared per output. | `follow` is feed-specific; explicit supported feeds can select Program, source, tracks, or none | Bus moves occur at encoded rendition boundaries; implemented aux buses hold last-good and expose degradation/fallback. Bounded queues drop rather than grow. |
+
+This matrix describes declared behavior, not a claim of marker-based end-to-end measurement. In particular, tick/key/caption/meter marker and PCM-impulse comparisons across physical sinks, bake stalls, and reconnects remain unverified. Do not infer equal A/V phase across sinks from shared tick names: output audio and raw display audio have separate downstream queues and device clocks. No sink tap may add work to or wait on the fixed output clock.
+
+- **The live-preview picture slot is not the routed Preview bus.** The existing slot receives
+  the composited Program canvas `frame.canvas` before the monitoring bake (as in the matrix above); it is
+  not a separately composed picture and does not follow the M/E's PVW selection. The switcher's PVW
+  "bus" remains a raw sample of the PVW source's tile `Arc`, at tile size, for the monitor
+  (`crates/multiview-engine/src/switcher_hook.rs:110-126`); nothing composes or encodes it. The distinct
+  routed **Preview** bus described here is proposed, not implemented: it would be a one-cell aux canvas
+  whose cell follows the M/E's PVW selection. The switcher hook already knows the selection every tick
+  (`crates/multiview-engine/src/switcher_hook.rs:61`). It would publish it into a wait-free `SwapCell`,
+  written only when it changes (the ADR-0104 §4 pattern). The aux thread would rebind its cell when the
+  cell changes (`CompositorDrive::rebind_cell`, `crates/multiview-engine/src/drive.rs:480`). This is the
+  "own admitted compositor/rendition" that `crates/multiview-engine/src/switcher_hook.rs:113-115` calls for.
 - **Clean** = the Program canvas without the monitoring overlay bake (labels, tally borders, clocks,
   watermark: `BakeContext`, `crates/multiview-cli/src/pipeline.rs:5146-5195`). The bake consumer offers `item.canvas` instead
   of `overlaid` to the Clean encoder. It costs no compose, only one encoder while selected. When a DSK
   stage exists (ADR-0054), Clean is the tap before the DSK. The routing contract does not change.
-- **Clean as built (slice 2, #305).** `{"bus":"clean"}` is a routed picture bus like Preview and
-  needs an M/E (`switcher-required` otherwise). The bake consumer publishes `item.canvas` (the
+- **Clean as built (slice 2, #305).** `{"bus":"clean"}` is the implemented routed picture bus; unlike the
+  proposed Preview bus, it is available today and needs an M/E (`switcher-required` otherwise). The bake consumer publishes `item.canvas` (the
   Program canvas before `baker.bake`) into the Clean slot with `OutputRouter::publish_clean`, just
   before the router's tick, so the Clean encoder gets frame T in tick T. It is one `Arc` clone into
   a wait-free `SwapCell`, no copy, and a single cached-bool check when nothing selects Clean. The
@@ -2069,6 +2088,7 @@ border, the clock, and optional safe-area markers.
   `try_send` in `after_compose`. It moves with the clock unchanged. The aux thread is already an OS
   thread.
 - **Not resolved:**
+  - Issue #795 marker-based validation is still required: compare tick, key, caption, meter and PCM impulse markers across Program, Clean, preview, NDI, display, routed and Cast outputs during take, bake stall and reconnect. Record content, per-tap A/V skew, duplicate subtitle burn, clock waits, and paired resource/continuity measurements against the same fixture and host. No such measurements are claimed by this matrix.
   - The GPU cost of an aux canvas beside Program on the RTX 4060 is unmeasured. Slice 3 has a hard
     acceptance gate: Program lateness p99 is not worse.
   - Multiple M/Es and outputs at a different cadence or size remain ADR-0030 work.
