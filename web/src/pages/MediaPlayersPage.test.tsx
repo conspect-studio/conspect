@@ -149,6 +149,28 @@ function regionOf(text: RegExp | string): HTMLElement {
 }
 
 describe('MediaPlayersPage loaded-asset honesty (preserved)', () => {
+  it('does not invite playout without live status and keeps preparation available', async () => {
+    renderPage();
+    await screen.findByTestId('player-console-vt-1');
+    expect(screen.getByRole('button', {name: 'Play player: vt-1'})).toBeDisabled();
+    expect(screen.getByRole('button', {name: 'Record Windy…: vt-1'})).toBeEnabled();
+  });
+
+  it('shows the actual deck position and sends one explicit frame jog to the selected player', async () => {
+    const frames: number[] = [];
+    server.use(http.get('*/api/v1/media/players/vt-1/status', () => HttpResponse.json({generation:1, sourceId:'weather', transport:'paused', cadenceNum:30000, cadenceDen:1001, positionFrames:41, durationFrames:102, width:1920, height:1080, hasAudio:false, exitArmed:false})),
+      http.post('*/api/v1/media/players/vt-1/seek', async ({request}) => {
+        frames.push((await request.json() as {frame:number}).frame);
+        return HttpResponse.json({operation_id:'op-seek',kind:'media_seek'});
+      }));
+    renderPage();
+    expect(await screen.findByText('00:01.368')).toBeVisible();
+    expect(screen.getByText('00:02.035')).toBeVisible();
+    expect(screen.getByRole('slider',{name:'Seek vt-1'})).toHaveValue('41');
+    await userEvent.click(screen.getByRole('button',{name:'Next frame: vt-1'}));
+    await waitFor(()=>{expect(frames).toEqual([42]);});
+  });
+
   it('shows a boot-idle player with a configured default as NOT LOADED, not "loaded <default>"', async () => {
     renderPage();
     await screen.findByTestId('player-console-vt-1');
@@ -177,12 +199,12 @@ describe('MediaPlayersPage responsive slot fold', () => {
     await screen.findByTestId('player-console-vt-1');
     // The first configured player is focused by default; its console shows.
     expect(consoleOf('vt-1').className).toMatch(/(^| )block( |$)/);
-    // The other slot collapses on the phone and is in flow from md: up.
+    // Only the selected deck has a monitor and active control surface.
     expect(consoleOf('vt-2').className).toMatch(/(^| )hidden( |$)/);
-    expect(consoleOf('vt-2').className).toMatch(/\bmd:block\b/);
+    expect(consoleOf('vt-2')).not.toBeVisible();
     // The compact switch row exists only on narrow viewports.
     const focusRow = screen.getByRole('button', { name: 'Focus player transport: vt-2' });
-    expect(focusRow.className).toMatch(/\bmd:hidden\b/);
+    expect(focusRow).toBeVisible();
     // The focused slot offers no switch row for itself.
     expect(screen.queryByRole('button', { name: 'Focus player transport: vt-1' })).toBeNull();
   });
@@ -300,6 +322,10 @@ describe('MediaPlayersPage touch targets', () => {
   });
 });
 
+// Transport is now available only with observed state. Preserve every command
+// and correlation assertion against an explicitly cued player, not an unknown one.
+const cued = Object.fromEntries(PLAYERS.map(({id}) => [id, {player:id, asset:'test-clip', position_frames:0, state:{kind:'cued' as const}}]));
+
 describe('MediaPlayersPage operation feedback', () => {
   it('says only "sending" while the POST is in flight — the accepted wording waits for the real 202', async () => {
     server.use(
@@ -310,7 +336,7 @@ describe('MediaPlayersPage operation feedback', () => {
         return HttpResponse.json({ operation_id: 'op-9001', kind: 'media_play' });
       }),
     );
-    renderPage();
+    renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     // The pressed key spins in its own box; the player's other keys are
@@ -321,7 +347,9 @@ describe('MediaPlayersPage operation feedback', () => {
     expect(screen.getByRole('button', { name: 'Pause player: vt-1' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Cue player to in-point: vt-1' })).toBeDisabled();
     // The other slot's transport stays usable (per-slot gating, not global).
+    await userEvent.click(screen.getByRole('button', { name: 'Focus player transport: vt-2' }));
     expect(screen.getByRole('button', { name: 'Play player: vt-2' })).toBeEnabled();
+    await userEvent.click(screen.getByRole('button', { name: 'Focus player transport: vt-1' }));
     // A separate local sending status — never the accepted wording.
     expect(consoleOf('vt-1')).toHaveTextContent(/Sending Play VT 1…/);
     expect(consoleOf('vt-1').textContent).not.toMatch(/accepted/i);
@@ -338,7 +366,7 @@ describe('MediaPlayersPage operation feedback', () => {
         HttpResponse.json({ operation_id: 'op-9001', kind: 'media_play' }),
       ),
     );
-    renderPage();
+    renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     const line = await screen.findByText(/Play VT 1 accepted — waiting for the applied event\./);
@@ -368,7 +396,7 @@ describe('MediaPlayersPage operation feedback', () => {
         ),
       ),
     );
-    renderPage();
+    renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     const line = await screen.findByText(/Play VT 1 failed\./);
@@ -385,7 +413,7 @@ describe('MediaPlayersPage operation feedback', () => {
     server.use(
       http.post('*/api/v1/media/players/vt-1/play', () => HttpResponse.error()),
     );
-    renderPage();
+    renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     const line = await screen.findByText(/Play VT 1 outcome unknown\./);
@@ -419,7 +447,7 @@ describe('MediaPlayersPage unresolved registry and principal partition', () => {
         ? HttpResponse.json({ operation_id: 'op-pause', kind: 'media_pause' })
         : HttpResponse.json({ status: 409, title: 'busy' }, { status: 409 })),
     );
-    const { client } = renderPage();
+    const { client } = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     await screen.findByText(/Play VT 1 outcome unknown/);
@@ -443,7 +471,7 @@ describe('MediaPlayersPage unresolved registry and principal partition', () => {
       http.post('*/api/v1/media/players/vt-1/play', () => HttpResponse.json({ operation_id: 'op-play', kind: 'media_play' })),
       http.post('*/api/v1/media/players/vt-1/load', () => HttpResponse.json({ operation_id: 'op-load', kind: 'media_load' })),
     );
-    const { client } = renderPage();
+    const { client } = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     await screen.findByText(/Play VT 1 accepted/);
@@ -462,7 +490,7 @@ describe('MediaPlayersPage unresolved registry and principal partition', () => {
 
   it('guards the first remount commit before credential cleanup, but preserves same-token navigation', async () => {
     setStoredToken('actor-a');
-    const first = renderPage();
+    const first = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     act(() => {
       updateMediaPlayerOperation(first.client, 'vt-1', () => ({
@@ -488,7 +516,7 @@ describe('MediaPlayersPage unresolved registry and principal partition', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity, refetchOnWindowFocus: false } },
     });
-    renderPage({ client });
+    renderPage({ client, live: cued });
     await screen.findByTestId('player-console-vt-1');
     act(() => {
       updateMediaPlayerOperation(client, 'vt-1', () => ({
@@ -515,7 +543,7 @@ describe('MediaPlayersPage unresolved registry and principal partition', () => {
     setStoredToken('actor-a');
     server.use(http.post('*/api/v1/media/players/vt-1/play', () =>
       HttpResponse.json({ operation_id: 'op-actor-a', kind: 'media_play' })));
-    const { client } = renderPage();
+    const { client } = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     await screen.findByText(/Play VT 1 accepted/);
@@ -534,7 +562,7 @@ describe('MediaPlayersPage unresolved registry and principal partition', () => {
     setStoredToken('actor-a');
     let release: (response: Response) => void = () => undefined;
     server.use(http.post('*/api/v1/media/players/vt-1/play', () => new Promise<Response>((resolve) => { release = resolve; })));
-    const first = renderPage();
+    const first = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     expect(readMediaPlayerOperations(first.client)['vt-1']?.phase).toBe('sending');
@@ -562,7 +590,7 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
         HttpResponse.json({ operation_id: 'op-9001', kind: 'media_play' }),
       ),
     );
-    const { client } = renderPage();
+    const { client } = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     const line = await screen.findByText(/Play VT 1 accepted — waiting for the applied event\./);
@@ -591,7 +619,7 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
         return HttpResponse.json({ operation_id: 'op-9001', kind: 'media_play' });
       }),
     );
-    renderPage({ client });
+    renderPage({ client, live: cued });
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     // The operation id still comes from the actual 202 body, and the early
@@ -607,7 +635,7 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
         HttpResponse.json({ operation_id: 'op-9001', kind: 'media_play' }),
       ),
     );
-    const { client } = renderPage();
+    const { client } = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     await screen.findByText(/Play VT 1 accepted — waiting for the applied event\./);
@@ -663,7 +691,7 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
         HttpResponse.json({ operation_id: 'op-77', kind: 'load' }),
       ),
     );
-    const { client } = renderPage();
+    const { client } = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Load asset into player: vt-1' }));
     const input = screen.getByLabelText('Asset id');
@@ -691,7 +719,7 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
         HttpResponse.json({ operation_id: 'op-9001', kind: 'media_play' }),
       ),
     );
-    const { client } = renderPage();
+    const { client } = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     await screen.findByText(/Play VT 1 accepted — waiting for the applied event\./);
@@ -718,7 +746,7 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
         HttpResponse.json({ operation_id: 'op-9001', kind: 'media_play' }),
       ),
     );
-    const first = renderPage();
+    const first = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     await screen.findByText(/Play VT 1 accepted — waiting for the applied event\./);
@@ -742,7 +770,7 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
         return HttpResponse.json({ operation_id: 'op-9002', kind: 'media_play' });
       }),
     );
-    const { client, unmount } = renderPage();
+    const { client, unmount } = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     expect(consoleOf('vt-1')).toHaveTextContent(/Sending Play VT 1…/);
@@ -752,7 +780,7 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
     await waitFor(() => {
       expect(getOperationTracker(client).snapshot().records.has('op-9002')).toBe(true);
     });
-    renderPage({ client });
+    renderPage({ client, live: cued });
     expect(
       await screen.findByText(/Play VT 1 accepted — waiting for the applied event\./),
     ).toBeInTheDocument();
@@ -763,14 +791,14 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
     server.use(
       http.post('*/api/v1/media/players/vt-1/play', () => HttpResponse.error()),
     );
-    const { client, unmount } = renderPage();
+    const { client, unmount } = renderPage({live: cued});
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     await screen.findByText(/Play VT 1 outcome unknown\./);
     unmount();
     // The anonymous seat stays in the tracker and the page's own record
     // survives navigation: the unresolved command is not silently dropped.
-    renderPage({ client });
+    renderPage({ client, live: cued });
     expect(await screen.findByText(/Play VT 1 outcome unknown\./)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Play player: vt-1' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Pause player: vt-1' })).toBeEnabled();
@@ -800,7 +828,7 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
         return HttpResponse.json({ operation_id: 'op-x', kind: 'play' });
       }),
     );
-    renderPage({ client });
+    renderPage({ client, live: cued });
     await screen.findByTestId('player-console-vt-1');
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     // The actionable, localized message — never the raw exception text.
