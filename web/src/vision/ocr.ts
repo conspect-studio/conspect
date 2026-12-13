@@ -24,6 +24,7 @@ export async function createReader(signal: AbortSignal): Promise<Reader> {
     pending = { resolve, reject };
     timer = window.setTimeout(close, timeout);
   });
+  const ready = receive(20000);
   worker.onmessage = ({ data }: MessageEvent<unknown>) => {
     if (typeof data !== 'string' || !pending) { close(); return; }
     window.clearTimeout(timer);
@@ -32,13 +33,14 @@ export async function createReader(signal: AbortSignal): Promise<Reader> {
   };
   worker.onerror = worker.onmessageerror = close;
   signal.addEventListener('abort', close, { once: true });
-  if (await receive(20000) !== 'ready') { close(); throw new Error('OCR unavailable'); }
+  if (await ready !== 'ready') { close(); throw new Error('OCR unavailable'); }
   return {
     close,
     read(jpeg, top, height) {
       if (closed || pending) return Promise.reject(new Error('OCR reader closed or busy'));
-      worker.postMessage({ jpeg, top, height });
-      return receive(4000);
+      const result = receive(4000);
+      try { worker.postMessage({ jpeg, top, height }); } catch { close(); }
+      return result;
     },
   };
 }

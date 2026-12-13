@@ -638,7 +638,7 @@ impl<T> TileStore<T> {
 
     /// Observe the producer tail without latching ahead of the output. Only
     /// the last *emitted* tick can prune history, including preview-only tiles.
-    /// Prefer original picture PTS so paused clips cannot qualify by restamping.
+    /// Prefer original picture PTS to detect repeats when producers supply it.
     #[must_use]
     pub fn latest_preview(&self, emitted: Option<MediaTime>) -> Option<(Arc<T>, MediaTime)> {
         let ring = self.ring.load();

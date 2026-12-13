@@ -70,8 +70,7 @@ export async function watch(rule: Rule, signal: AbortSignal, report: (item: Obse
         input.previous = still?.frame;
         input.sampled = start;
         let text = '';
-        if (late) history.interrupt();
-        if (still && !stalled) {
+        if (still && !stalled && !late) {
           try {
             text = await reader.read(still.jpeg, rule.top, rule.height);
           } catch (error) {
@@ -87,9 +86,9 @@ export async function watch(rule: Rule, signal: AbortSignal, report: (item: Obse
         }
         check();
         const took = performance.now() - start;
-        if (!still || stalled || took > maxGap) {
+        if (!still || stalled || late || took > maxGap) {
           history.interrupt();
-          report({ source, text: '', state: took > maxGap ? 'slow' : 'unavailable', elapsed: 0 });
+          report({ source, text: '', state: late || took > maxGap ? 'slow' : 'unavailable', elapsed: 0 });
         } else {
           const match = containsPhrase(text, rule.phrase);
           const qualified = history.observe(start, still.frame, match);
@@ -97,7 +96,7 @@ export async function watch(rule: Rule, signal: AbortSignal, report: (item: Obse
             await routeMatch(client, rule.destination, source, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
             check();
           }
-          const state = late ? 'slow' : qualified ? (rule.live ? 'submitted' : 'qualified') : (match ? 'matching' : 'absent');
+          const state = qualified ? (rule.live ? 'submitted' : 'qualified') : (match ? 'matching' : 'absent');
           report({ source, text: text.trim().slice(0, 160), state, elapsed: match ? history.elapsed : 0 });
         }
         const remaining = 1000 / inputs.length - (performance.now() - start);

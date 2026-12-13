@@ -362,6 +362,23 @@ mod tests {
     }
 
     #[test]
+    fn observation_prunes_at_emitted_time_not_the_latest_picture() {
+        let store = Arc::new(multiview_framestore::TileStore::with_defaults("feed"));
+        let stores = std::collections::HashMap::from([("feed".to_owned(), Arc::clone(&store))]);
+        let provider =
+            CliPreviewProvider::new(program_slot(), crate::live_sources::shared_stores(stores))
+                .with_emitted_clock(|| Some(20));
+        let frame = Arc::new(Nv12Image::solid(64, 64, 120, 128, 128, color()).unwrap());
+        for n in [10, 20, 30] {
+            store.publish_arc(Arc::clone(&frame), MediaTime::from_nanos(n));
+        }
+        let (_, stamp) = provider.input_sample("feed", 70).unwrap();
+        assert_eq!(stamp, Some(30));
+        store.publish_arc(frame, MediaTime::from_nanos(40));
+        assert_eq!(store.retained_frames(), 3, "preserve 20 and 30, release 10");
+    }
+
+    #[test]
     fn input_ids_are_sorted_and_unknown_input_is_none() {
         let mut stores = std::collections::HashMap::new();
         for id in ["zeta", "alpha"] {

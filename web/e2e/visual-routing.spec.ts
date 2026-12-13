@@ -14,6 +14,20 @@ test('a sustained banner promotes a source once; observe mode never writes', asy
   await page.route('**/api/v1/auth/status*', route => route.fulfill({ json: { auth_required: false, authenticated: true } }));
   await page.route('**/api/v1/preview/inputs', route => route.fulfill({ json: ['feed-c'] }));
   await page.route('**/api/v1/preview/capabilities', route => route.fulfill({ json: { webrtc: false, fallback: 'jpeg', scopes: { program: { whep: false }, inputs: { whep: false }, outputs: { whep: false } } } }));
+  // Deliver a real worker failure on the observer's first read. The replacement
+  // must complete its own handshake, then answer real reads with the same data.
+  await page.addInitScript(() => {
+    const send = Worker.prototype.postMessage;
+    let fault = true;
+    Worker.prototype.postMessage = function (message, options) {
+      if (fault && message?.jpeg instanceof Blob) {
+        fault = false;
+        this.dispatchEvent(new MessageEvent('message', { data: null }));
+        return;
+      }
+      Reflect.apply(send, this, [message, options]);
+    };
+  });
   await page.goto('/monitoring');
   const image = await page.evaluate(() => {
     const canvas = document.createElement('canvas');
