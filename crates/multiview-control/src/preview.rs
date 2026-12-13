@@ -26,6 +26,12 @@ pub trait PreviewProvider: Send + Sync {
     /// unknown or has produced no frame.
     fn input_jpeg(&self, id: &str, quality: u8) -> Option<Vec<u8>>;
 
+    /// Pair the latest producer still with its media timestamp in nanoseconds.
+    /// Require strictly increasing stamps across the dwell; a stamp alone is not freshness.
+    fn input_sample(&self, id: &str, quality: u8) -> Option<(Vec<u8>, Option<i64>)> {
+        self.input_jpeg(id, quality).map(|jpeg| (jpeg, None))
+    }
+
     /// The ids of the inputs that can be previewed (for the UI to enumerate
     /// thumbnails). May be empty.
     fn input_ids(&self) -> Vec<String>;
