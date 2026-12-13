@@ -492,6 +492,36 @@ impl Provider {
             resources: s.resource.and_then(|r| serde_json::to_value(r).ok()),
         })
     }
+    /// Get an exact job's transient preview after owner and fill authorization.
+    pub fn preview(
+        &self,
+        p: &Principal,
+        id: u64,
+    ) -> ControlResult<crate::web_capture::CapturePreview> {
+        let job = self.status(p, id)?;
+        if job.state != "succeeded" {
+            return Err(missing(id));
+        }
+        let frames = self
+            .service
+            .as_ref()
+            .and_then(|s| s.preview(&p.key_id, JobId::from_raw(id)))
+            .ok_or_else(|| missing(id))?;
+        Ok(crate::web_capture::CapturePreview {
+            job_id: id,
+            fill_id: job.fill_id,
+            frames: frames
+                .frames
+                .iter()
+                .map(|f| crate::web_capture::PreviewFrame {
+                    image_base64: f.image_base64.clone(),
+                    duration_ms: f.duration_ms,
+                    radar_timestamp_ms: f.radar_timestamp_ms,
+                })
+                .collect(),
+        })
+    }
+
     /// Obtain an immutable artifact lease after authenticating the owning job.
     /// The returned permit bounds concurrent streams and must live as long as the reader.
     /// Blocking hash verification belongs on a management blocking worker.

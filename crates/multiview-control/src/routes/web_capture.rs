@@ -13,6 +13,31 @@ use axum::{
     response::Response,
     Json,
 };
+/// Preview frames from one exact successful capture, before any player load.
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get, path = "/api/v1/media/captures/{id}/preview", operation_id = "capture_preview", tag = "media-captures",
+    params(("id" = u64, Path, description = "Capture job id.")),
+    responses(
+        (status = 200, description = "Bounded preview frames from this capture.", body = crate::web_capture::CapturePreview),
+        (status = 404, description = "Unknown, unauthorized or no preview.", body = crate::problem::Problem),
+    )
+))]
+pub(crate) async fn preview(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<u64>,
+) -> ControlResult<Response> {
+    let view = state.web_capture.preview(&principal, id)?;
+    let body = serde_json::to_vec(&view)
+        .map_err(|_| ControlError::Repository("preview serialization failed".into()))?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .map_err(|_| ControlError::Repository("preview response failed".into()))?)
+}
+
 /// Latest successful recording, not a claim about the current player binding.
 #[cfg_attr(feature = "openapi", utoipa::path(
     get, path = "/api/v1/media/fills/{id}/recording", operation_id = "get_fill_recording", tag = "media-captures",

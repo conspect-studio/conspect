@@ -125,6 +125,29 @@ pub struct Terms {
     /// Must match the built-in template version.
     pub version: String,
 }
+/// One base64 JPEG preview frame from the capture's existing screenshots.
+#[derive(Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PreviewFrame {
+    /// Base64-encoded JPEG image bytes.
+    pub image_base64: String,
+    /// Duration represented by this thumbnail, in milliseconds.
+    pub duration_ms: u32,
+    /// Radar step timestamp, when applicable.
+    pub radar_timestamp_ms: Option<u64>,
+}
+/// Owner-scoped transient preview. Never persisted with artifact metadata.
+#[derive(Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CapturePreview {
+    /// Exact capture job identity.
+    pub job_id: u64,
+    /// Authorized fill identity.
+    pub fill_id: String,
+    /// Ordered, sampled frames from the completed capture.
+    pub frames: Vec<PreviewFrame>,
+}
+
 /// Owner-scoped recording metadata. No path, credentials or owner identity.
 #[derive(Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

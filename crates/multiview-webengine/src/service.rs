@@ -356,6 +356,7 @@ struct Entry {
     progress: Option<FetchProgress>,
     resource: Option<ResourceSample>,
     meta: Option<FetchMeta>,
+    preview: Option<Arc<crate::preview::Preview>>,
     correlation: Option<String>,
     /// Credential-free digest of the queued request; only an identical request
     /// may coalesce onto this job (a public job never answers a Premium one).
@@ -992,6 +993,7 @@ impl Service {
                 progress: None,
                 resource: None,
                 meta: None,
+                preview: None,
                 correlation,
                 digest,
             },
@@ -1032,6 +1034,18 @@ impl Service {
             resource: e.resource.clone(),
             accounting: Accounting::current(),
         })
+    }
+
+    /// Transient preview for the exact successful manual capture job.
+    #[must_use]
+    pub fn preview(&self, owner: &str, id: JobId) -> Option<Arc<crate::preview::Preview>> {
+        let shared = lock(&self.inner);
+        shared
+            .jobs
+            .get(&id)
+            .filter(|e| e.owner == owner && matches!(e.state, State::Succeeded { .. }))?
+            .preview
+            .clone()
     }
 
     /// Latest successful Windy artifact metadata, exact owner/fill scoped.
@@ -1284,6 +1298,7 @@ fn worker(inner: &Inner, mut store: ArtifactStore, tools: &Tools, fetch: Option<
                     })
                 };
                 let mut meta = None;
+                let mut preview = None;
                 let mut observe = |sample: ResourceSample| {
                     if let Some(e) = lock(inner).jobs.get_mut(&id) {
                         e.resource = Some(sample);
@@ -1308,6 +1323,10 @@ fn worker(inner: &Inner, mut store: ArtifactStore, tools: &Tools, fetch: Option<
                             &mut observe,
                             *scheduled,
                         )
+                        .map(|(artifact, frames)| {
+                            preview = frames;
+                            artifact
+                        })
                     })(),
                     (Ok(()), Payload::Fetch(r)) => match fetch {
                         None => Err(io::Error::other("fetch tools not configured")),
@@ -1343,7 +1362,7 @@ fn worker(inner: &Inner, mut store: ArtifactStore, tools: &Tools, fetch: Option<
                     Ok(a) => Done::Committed(a),
                     Err(e) => reconcile(&store, &provenance, e),
                 };
-                settle(inner, id, &flag, result);
+                settle(inner, id, &flag, result, preview);
             }
         }
     }
@@ -1486,7 +1505,13 @@ fn reclaim_for_schedule(
 }
 
 /// Persist then record the runner outcome.
-fn settle(inner: &Inner, id: JobId, flag: &AtomicBool, result: Done) {
+fn settle(
+    inner: &Inner,
+    id: JobId,
+    flag: &AtomicBool,
+    result: Done,
+    preview: Option<Arc<crate::preview::Preview>>,
+) {
     // A committed artifact wins over a racing cancel (see module docs).
     let history = inner.config.history;
     match result {
@@ -1528,6 +1553,7 @@ fn settle(inner: &Inner, id: JobId, flag: &AtomicBool, result: Done) {
                     d.settled_scheduled.insert(artifact.id.clone());
                 });
             }
+            let replaces_preview = preview.is_some();
             let mut shared = lock(inner);
             shared.running = None;
             shared.good.insert(
@@ -1541,6 +1567,18 @@ fn settle(inner: &Inner, id: JobId, flag: &AtomicBool, result: Done) {
                     at: Instant::now(),
                 },
             );
+            if let Some(entry) = shared.jobs.get_mut(&id) {
+                entry.preview = preview;
+            }
+            // The cache lifetime follows bounded job history; the newest manual
+            // capture per fill supersedes earlier preview payloads.
+            if replaces_preview {
+                for (other_id, entry) in &mut shared.jobs {
+                    if entry.owner == rec.owner && entry.fill == rec.fill && *other_id != id {
+                        entry.preview = None;
+                    }
+                }
+            }
             shared.finish(
                 id,
                 State::Succeeded {
@@ -1798,6 +1836,7 @@ fn recover(
                 progress: None,
                 resource: None,
                 meta: None,
+                preview: None,
                 correlation: j.correlation.clone(),
                 digest: None,
             },

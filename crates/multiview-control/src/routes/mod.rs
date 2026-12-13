@@ -1646,6 +1646,7 @@ pub fn api_router() -> Router<AppState> {
             post(web_capture::verify_windy_account),
         )
         .route("/media/captures/{id}", get(web_capture::get))
+        .route("/media/captures/{id}/preview", get(web_capture::preview))
         .route(
             "/media/captures/{id}/artifact",
             get(web_capture::artifact),

@@ -261,6 +261,39 @@ async function main() {
   };
   let written = 0;
   let report = {capture: req.capture};
+  const previewPath = req.preview_path;
+  const previewEnabled = isWindy && req.preview === true && typeof previewPath === 'string';
+  const previewFrames = [];
+  const PREVIEW_MAX_FRAMES = 24, PREVIEW_MAX_BYTES = 1536 * 1024;
+  let previewBytes = 0, previewSession, previewFailed = false;
+  const keepPreview = async (png, timestamp, duration) => {
+    if (!previewEnabled || previewFailed || previewFrames.length >= PREVIEW_MAX_FRAMES || Date.now() >= HOST_START + HOST_DEADLINE_MS - 5000) return;
+    try {
+      const remaining = HOST_START + HOST_DEADLINE_MS - 5000 - Date.now();
+      if (remaining <= 0) throw new Error('preview deadline');
+      const bounded = p => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error('preview deadline')), remaining))]);
+      if (!previewSession) {
+        const {targetId: previewTarget} = await bounded(cdp.send('Target.createTarget', {url:'about:blank'}));
+        previewSession = (await bounded(cdp.send('Target.attachToTarget', {targetId:previewTarget, flatten:true}))).sessionId;
+        await bounded(cdp.send('Page.enable', {}, previewSession));
+      }
+      const dataUrl = 'data:image/png;base64,' + png.toString('base64');
+      const expression = `(async()=>{const i=new Image();i.src=${JSON.stringify(dataUrl)};await i.decode();const c=document.createElement('canvas');c.width=480;c.height=270;const x=c.getContext('2d',{alpha:false});x.drawImage(i,0,0,480,270);return c.toDataURL('image/jpeg',0.62).split(',')[1]})()`;
+      const left = HOST_START + HOST_DEADLINE_MS - 5000 - Date.now();
+      if (left <= 0) throw new Error('preview deadline');
+      const result = await Promise.race([
+        cdp.send('Runtime.evaluate', {expression, awaitPromise:true, returnByValue:true}, previewSession),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('preview deadline')), left)),
+      ]);
+      const encoded = result.result?.value;
+      if (typeof encoded !== 'string' || encoded.length > 350 * 1024) { previewFailed = true; previewFrames.length = 0; return; }
+      const jpeg = Buffer.from(encoded, 'base64');
+      if (!jpeg.length || jpeg.length > 256 * 1024 || previewBytes + jpeg.length > PREVIEW_MAX_BYTES) { previewFailed = true; previewFrames.length = 0; return; }
+      previewBytes += jpeg.length;
+      previewFrames.push({image_base64: jpeg.toString('base64'), duration_ms: duration,
+        ...(timestamp === null ? {} : {radar_timestamp_ms: timestamp})});
+    } catch { previewFailed = true; previewFrames.length = 0; /* Preview is best effort; never fail the capture. */ }
+  };
   if (steps) {
     // Radar STEP loop: drive the page's own timeline, never wall-clock recording.
     if (isWindy) {
@@ -318,6 +351,18 @@ async function main() {
     const keptTimestamps = kept.map(k => k.t);
     const plan = stepPlan.planFrames({timestamps: keptTimestamps, timing: req.timing,
       frameMs: req.frame_ms, endHoldMs: req.end_hold_ms, fps: req.fps});
+    if (previewEnabled) {
+      const selected = [];
+      const stride = Math.max(1, Math.ceil(kept.length / PREVIEW_MAX_FRAMES));
+      for (let i = 0; i < kept.length; i += stride) selected.push(i);
+      if (selected.length && selected[selected.length - 1] !== kept.length - 1 && selected.length < PREVIEW_MAX_FRAMES) selected.push(kept.length - 1);
+      for (let j = 0; j < selected.length; j++) {
+        const idx = selected[j], end = selected[j + 1] ?? kept.length;
+        const count = plan.counts.slice(idx, end).reduce((a, b) => a + b, 0);
+        await keepPreview(kept[idx].png, kept[idx].t, Math.round(count * 1000 / req.fps));
+      }
+      if (previewFailed || previewFrames.length !== selected.length) { previewFailed = true; previewFrames.length = 0; }
+    }
     for (let i = 0; i < kept.length; i++)
       for (let r = 0; r < plan.counts[i]; r++) { await writeFrame(kept[i].png); written++; }
     report = {capture: 'steps', steps_found: timeline.length, steps_kept: kept.length,
@@ -340,7 +385,13 @@ async function main() {
       awaitPromise: true, returnByValue: true});
     if (tick.exceptionDetails) throw new Error('template frame hook failed');
     await assertClean();
-    await writeFrame(await screenshot());
+    const framePng = await screenshot();
+    const previewStride = Math.max(1, Math.ceil(req.frames / PREVIEW_MAX_FRAMES));
+    if (previewEnabled && i % previewStride === 0) {
+      const count = Math.min(previewStride, req.frames - i);
+      await keepPreview(framePng, null, Math.round(count * 1000 / req.fps));
+    }
+    await writeFrame(framePng);
     written++;
   }
   if (written < 2 || written > stepPlan.LIMITS.maxFrames) throw new Error('invalid capture limits');
@@ -371,6 +422,15 @@ async function main() {
     rs.pipe(process.stdout, {end: false});
   });
   try { fs.unlinkSync(spool); } catch {}
+  if (previewEnabled && previewFrames.length) {
+    try {
+      const payload = Buffer.from(JSON.stringify({frames: previewFrames}));
+      if (payload.length <= PREVIEW_MAX_BYTES * 2) {
+        const fd = fs.openSync(previewPath, 'wx', 0o600);
+        try { fs.writeFileSync(fd, payload); } finally { fs.closeSync(fd); }
+      }
+    } catch { try { fs.unlinkSync(previewPath); } catch {} }
+  }
   process.stderr.write(JSON.stringify({event: 'capture_complete', frames: written, output_frames: expected,
     ...(conform === null ? {} : {output_cadence: conform}), ...report,
     fps: req.fps, width: req.width, height: req.height, codec: 'ffv1', alpha,
