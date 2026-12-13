@@ -45,6 +45,20 @@ provision and verify an independently scoped credential that cannot write arbitr
    signing/publishing and ledger synchronization described in ADR-0115 is hypothetical until an isolated durable
    ledger credential and a further reviewed enabling change exist.
 
+### Ledger and evidence safety contract
+
+- `publish` and `seed-ledger` need `--ledger-sync` with the absolute path of the `ledger-sync.sh` beside
+  `play_release.py`. Any other command is refused. `ledger-status` uses the same helper.
+- `--ledger` is the `ledger/` directory of a dedicated checkout of `android-release-ledger` (branch checked out,
+  remote `origin`, no symlink anywhere in the path). **Every ledger command resets that checkout to the remote and
+  deletes all other files in it**, including ignored files and unpushed commits. Do not keep work there.
+- The helper checks the checkout before every read and write, commits exactly one row, and accepts a push only
+  when a new fetch shows the remote at that commit. A moved ledger or an unknown result stops the run. Run again.
+- `--evidence` names a new file, outside the ledger checkout, in an existing directory with no symlink in its path.
+  It is reserved before any ledger or Play write.
+- Replacing a row needs Linux (`renameat2`); other systems refuse.
+- `--dry-run` and `--verify` exclude each other.
+
 Roll back the publisher by disabling the workflow (`gh workflow disable android-release.yml`). A bad build is
 fixed by a higher code; never re-use a code.
 
@@ -85,12 +99,13 @@ create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the o
 
    ```sh
    python3 clients/androidtv/release/play_release.py seed-ledger --ledger <ledger checkout>/ledger \
+     --ledger-sync "$PWD/clients/androidtv/release/ledger-sync.sh" \
      --package studio.conspect.cast.tv --tag android/v0.1.0 --sha256 <signed aab sha256> \
      --unsigned-sha256 <unsigned sha256> --signer-sha256 24:D2:...:1B:73 --tracks qa,tv:qa \
      --console-state "<observed state>" --tv-same-code accepted
    ```
 
-   Commit and push to `android-release-ledger`.
+   `seed-ledger` commits and pushes the row to `android-release-ledger`.
 6. **Google Cloud Console**: choose the release project, enable **Google Play Android Developer API**,
    create service account `conspect-play-publisher`, create a JSON key, store it in 1Password `Aperim` /
    `Conspect Play Developer API Service Account` field `credentials_json`, then
