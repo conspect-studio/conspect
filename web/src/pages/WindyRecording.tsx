@@ -10,13 +10,22 @@ function utc(ms: number): string {
   return Number.isFinite(date.valueOf()) ? date.toISOString().slice(0, 19).replace('T', ' ') : '—';
 }
 
-/** Read only on explicit inspection. Never download the clip or poll per player. */
-export function WindyRecording({ playerId, epoch }: { playerId: string; epoch: number }): JSX.Element {
+/** Read once when a loaded clip changes or the operator requests details. Never download the clip or poll per player. */
+export function WindyRecording({
+  playerId,
+  epoch,
+  loaded,
+}: {
+  playerId: string;
+  epoch: number;
+  loaded?: string | undefined;
+}): JSX.Element {
   const { t } = useLingui();
-  const [open, setOpen] = useState(false);
+  const [requested, setOpen] = useState<boolean>();
+  const open = requested ?? Boolean(loaded);
   const id = windyFillId(playerId);
   const query = useQuery({
-    queryKey: ['windy-recording', id, epoch],
+    queryKey: ['windy-recording', id, epoch, loaded],
     enabled: open,
     gcTime: 0,
     retry: false,
@@ -43,13 +52,17 @@ export function WindyRecording({ playerId, epoch }: { playerId: string; epoch: n
           setOpen(!open);
         }}
       >
-        <Trans>Recording details</Trans>
+        {open ? t`Hide recording details` : t`Recording details`}
       </Button>
       {open ? (
-        <section className="mt-2 grid gap-2 rounded-lg border p-3 text-xs tabular-nums">
-          <div className="flex items-center justify-between gap-2">
+        <section className="grid gap-2 text-xs tabular-nums">
+          <div className="vt-line">
             <h4 className="font-semibold">
-              <Trans>Latest Windy recording</Trans>
+              {clip && loaded === clip.artifact_id ? (
+                <Trans>Loaded Windy recording</Trans>
+              ) : (
+                <Trans>Latest Windy recording</Trans>
+              )}
             </h4>
             <Button
               type="button"
@@ -78,7 +91,9 @@ export function WindyRecording({ playerId, epoch }: { playerId: string; epoch: n
           ) : (
             <>
               <p className="text-muted-foreground">
-                <Trans>The latest successful capture may differ from the clip on air.</Trans>
+                {loaded !== clip.artifact_id ? (
+                  <Trans>Capture history only. This is not a confirmed match for the loaded clip.</Trans>
+                ) : null}
               </p>
               <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 break-words">
                 <dt>

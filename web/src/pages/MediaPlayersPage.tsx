@@ -1,52 +1,3 @@
-// Media players — the VT (video-tape) transport panel (ADR-0057 + ADR-0097).
-//
-// Each configured media player is a pre-declared, bus-selectable channel that
-// rolls an asset with VT-style transport. This page lists the players
-// (`GET /api/v1/media/players`) as compact broadcast cards (TaskWorkspace):
-// the title, an always-visible status line and the 48px transport keys stay
-// in the phone fold; the vamp-exit triad and the configured-default facts sit
-// behind the per-card Details disclosure. On the phone ONE focused slot shows
-// its console while the other slots collapse to a 48px switch row (broadcast
-// design round 3); from `md:` up every console is in flow.
-//
-// Every command is submitted through the shared QueryClient operation tracker
-// (`useSubmitTrackedOperation`, fed by the ONE shell-owned WebSocket
-// subscription) with the existing transport hook as its real POST:
-//   * tracker capacity is reserved BEFORE the POST. A capacity refusal shows
-//     the localized actionable message and nothing is ever sent;
-//   * the real 202's operation id — minted by the server, never here — binds
-//     the tracker record. Correlated verbs (play/pause/stop/cue and the
-//     vamp-exit triad, mirroring `CorrKey::for_command`) resolve
-//     pending→applied ONLY on exact terminal evidence (corr + topic +
-//     resource + event + the verb's own expected terminal state). Uncorrelated
-//     verbs (load/seek — ambiguous outcome server-side) stay
-//     accepted-unobserved: no applied event exists for them, so no expected
-//     media state is ever guessed;
-//   * a definitive HTTP 4xx/5xx rejection is `failed` (dismissable); anything
-//     unverifiable — a transport error after send, a realtime gap or the
-//     tracker deadline — is `unknown`, never a failure or a rollback claim.
-//     Only the duplicate of the possibly-in-flight verb is blocked; every
-//     other verb stays usable — no deadlock;
-//   * the per-player latest feedback and earlier unresolved commands persist
-//     in a credential-partitioned QueryClient store across navigation; a
-//     changed identity drops the prior store and its in-flight callbacks. The transport
-//     result may carry a completion promise; it is deliberately ignored — no
-//     second feedback channel and no premature success claim.
-//
-// The player's live transport state, playhead and loaded asset arrive ONLY on
-// the realtime `media.player_state` stream (engine isolation, inv #10): a
-// stale or absent stream shows "no live state" and never blocks, and a
-// missing observation never infers a state (a silent player is not "stopped";
-// a boot-idle player with a configured default has loaded nothing — the
-// configured default is shown as its own separate fact). The playhead renders
-// as raw integer frames: the event carries no cadence, so no timecode is
-// invented here.
-//
-// Trim (in/out/vamp frames) is a property of the referenced ASSET, not the
-// player, so it is not shown per-player here — the live playhead + transport
-// state is the authoritative VT readout. The load dialog takes an asset id
-// only (the shipped backend): no asset inventory exists to browse, which the
-// dialog says honestly; save/unload verbs land with ML4 and are absent here.
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { JSX } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -64,19 +15,13 @@ import {
   XCircle,
 } from 'lucide-react';
 
-import {
-  useMediaPlayerTransport,
-  useMediaPlayers,
-} from '../api/media-playersQueries';
-import type {
-  MediaPlayer,
-  TransportAction,
-  TransportVars,
-} from '../api/media-playersQueries';
+import { useMediaPlayerTransport, useMediaPlayers } from '../api/media-playersQueries';
+import type { MediaPlayer, TransportAction, TransportVars } from '../api/media-playersQueries';
 import { useMediaPlayerStates } from '../realtime/useEngineEvents';
 import type { MediaPlayerEvent } from '../realtime/generated-types';
 import { OperationFeedback, TouchAction } from '../components/broadcast';
-import { AssetDurationLabel } from '../components/broadcast/AssetDurationLabel';
+import { VtMonitor, Playhead, type DeckStatus } from './VtMonitor';
+import { createApiClient } from '../api/client';
 import { useSubmitTrackedOperation } from '../components/broadcast/useOperationFeedback';
 import { getOperationTracker, OPERATION_TRACKER_QUERY_KEY } from '../components/broadcast/operationTracker';
 import { createOperationOutcomeState } from '../components/broadcast/operationOutcomes';
@@ -128,13 +73,13 @@ import type {
 interface MediaPlayerCardProps {
   readonly player: MediaPlayer;
   readonly live: MediaPlayerEvent | undefined;
+  readonly status: DeckStatus | undefined;
   /** Latest feedback and preserved earlier command evidence. */
   readonly op: MediaPlayerOperation | undefined;
   readonly tracker: OperationOutcomeState;
   readonly focused: boolean;
   readonly detailsOpen: boolean;
   readonly onDetailsToggle: (open: boolean) => void;
-  readonly onFocus: () => void;
   readonly onSubmit: (player: MediaPlayer, vars: TransportVars, label: string) => void;
   readonly onOpenLoad: (player: MediaPlayer) => void;
   readonly identityEpoch: number;
@@ -154,12 +99,12 @@ interface MediaPlayerCardProps {
 function MediaPlayerCard({
   player,
   live,
+  status,
   op,
   tracker,
   focused,
   detailsOpen,
   onDetailsToggle,
-  onFocus,
   onSubmit,
   onOpenLoad,
   identityEpoch,
@@ -171,8 +116,7 @@ function MediaPlayerCard({
   const { t } = useLingui();
   // Shared tracker records are read for both the latest feedback and all
   // earlier uncertain outcomes; load/seek have no correlated tracker record.
-  const tracked = op?.phase === 'accepted' && !op.uncorrelated
-    ? tracker.records.get(op.operationId) : undefined;
+  const tracked = op?.phase === 'accepted' && !op.uncorrelated ? tracker.records.get(op.operationId) : undefined;
   const unresolved = unresolvedMediaPlayerOperations(op, (id) => tracker.records.get(id));
   const feedback = operationFeedbackView(
     op,
@@ -187,9 +131,9 @@ function MediaPlayerCard({
     cancel: vampGate(live, 'cancel'),
   };
   const keyBlocked = (verb: TransportAction): boolean =>
-    verbBlockedByOperation(op, verb, tracked) || unresolved.some((entry) => 'verb' in entry && entry.verb === verb);
-  const keyPending = (verb: TransportAction): boolean =>
-    op?.phase === 'sending' && op.verb === verb;
+    verbBlockedByOperation(op, verb, tracked) ||
+    unresolved.some((entry) => 'verb' in entry && entry.verb === verb);
+  const keyPending = (verb: TransportAction): boolean => op?.phase === 'sending' && op.verb === verb;
   const duplicateReason = (verb: TransportAction): string | undefined =>
     unresolved.some((entry) => 'verb' in entry && entry.verb === verb)
       ? t`The previous command's outcome is unknown — repeating it could duplicate the command.`
@@ -220,9 +164,7 @@ function MediaPlayerCard({
     (gates.cancel === undefined && !keyBlocked('cancel-exit'));
   const vampReasons = [
     ...new Set(
-      [gates.arm, gates.take, gates.cancel]
-        .map((g) => gateReason(g))
-        .filter((r): r is string => r !== undefined),
+      [gates.arm, gates.take, gates.cancel].map((g) => gateReason(g)).filter((r): r is string => r !== undefined),
     ),
   ];
   const vampSummary = vampAnyEnabled
@@ -231,120 +173,88 @@ function MediaPlayerCard({
       ? vampReasons.join(' · ')
       : t`Exit keys unavailable`;
 
-  const titleNode = (
-        <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 break-words">
-          <span lang="" dir="auto" className="font-medium">
-            {player.name}
-          </span>
-          <code className="text-xs text-muted-foreground">{player.id}</code>
-        </span>
-  );
-  const statusNode = (
-        <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 break-words">
-          {kind !== undefined ? (
-            <span className={`vt-chip vt-chip-${kind}`} data-testid={`vt-chip-${player.id}`}>
-              {stateLabel(kind)}
-              {isExitArmed(live) ? ` · ${t`exit armed`}` : ''}
-            </span>
-          ) : (
-            <span>
-              <Trans>No live state</Trans>
-            </span>
-          )}
-          <span className="min-w-0">
-            <Trans>Loaded</Trans>:{' '}
-            {live?.asset !== undefined && live.asset !== '' ? (
-              <code className="break-all rounded bg-muted px-1 py-0.5 font-mono">
-                {live.asset}
-              </code>
-            ) : (
-              <span>
-                <Trans>Not loaded</Trans>
-              </span>
-            )}
-          </span>
-          <span className="tabular-nums">
-            <Trans>Position</Trans>:{' '}
-            {live !== undefined ? `${String(live.position_frames)} ${t`frames`}` : '—'}
-          </span>
-        </span>
-  );
+  const unavailable = !live || kind === 'loading' || (!live.asset && kind !== 'playing' && kind !== 'vamping');
+  const position = live?.position_frames;
+  const duration = status?.duration_frames ?? 0;
+  const canSeek = !unavailable && (kind === 'paused' || kind === 'cued') && duration > 0 && !keyBlocked('seek');
+  const seek = (frame: number): void => {
+    if (canSeek && Number.isSafeInteger(frame) && frame >= 0 && frame < duration)
+      onSubmit(player, { id: player.id, action: 'seek', frame }, operationLabel('seek', player));
+  };
   const detailsNode = (
-        <div className="grid gap-3">
-          <details
-            className="vt-vamp-disclosure"
-            data-testid={`vamp-disclosure-${player.id}`}
-            open={vampAnyEnabled ? true : undefined}
+    <div className="grid gap-3">
+      <details
+        className="vt-vamp-disclosure"
+        data-testid={`vamp-disclosure-${player.id}`}
+        open={vampAnyEnabled ? true : undefined}
+      >
+        <summary className="vt-vamp-summary">
+          <span className="vt-vamp-title">
+            <Trans>Vamp exit</Trans>
+          </span>
+          <span className="vt-vamp-why" data-testid={`vamp-why-${player.id}`}>
+            {vampSummary}
+          </span>
+        </summary>
+        <div className="vt-transport vt-vamp">
+          <TouchAction
+            variant="outline"
+            disabled={gates.arm !== undefined || keyBlocked('arm-exit')}
+            pending={keyPending('arm-exit')}
+            disabledReason={gateReason(gates.arm) ?? duplicateReason('arm-exit')}
+            aria-label={`${t`Arm vamp exit`}: ${player.id}`}
+            onPress={(): void => {
+              runVerb('arm-exit');
+            }}
           >
-            <summary className="vt-vamp-summary">
-              <span className="vt-vamp-title">
-                <Trans>Vamp exit</Trans>
-              </span>
-              <span className="vt-vamp-why" data-testid={`vamp-why-${player.id}`}>
-                {vampSummary}
-              </span>
-            </summary>
-          <div className="vt-transport vt-vamp">
-            <TouchAction
-              variant="outline"
-              disabled={gates.arm !== undefined || keyBlocked('arm-exit')}
-              pending={keyPending('arm-exit')}
-              disabledReason={gateReason(gates.arm) ?? duplicateReason('arm-exit')}
-              aria-label={`${t`Arm vamp exit`}: ${player.id}`}
-              onPress={(): void => {
-                runVerb('arm-exit');
-              }}
-            >
-              <FlagTriangleRight aria-hidden="true" />
-              <Trans>Arm exit</Trans>
-            </TouchAction>
-            <TouchAction
-              variant="outline"
-              disabled={gates.take !== undefined || keyBlocked('take-exit')}
-              pending={keyPending('take-exit')}
-              disabledReason={gateReason(gates.take) ?? duplicateReason('take-exit')}
-              aria-label={`${t`Take vamp exit`}: ${player.id}`}
-              onPress={(): void => {
-                runVerb('take-exit');
-              }}
-            >
-              <Play aria-hidden="true" />
-              <Trans>Take exit</Trans>
-            </TouchAction>
-            <TouchAction
-              variant="ghost"
-              disabled={gates.cancel !== undefined || keyBlocked('cancel-exit')}
-              pending={keyPending('cancel-exit')}
-              disabledReason={gateReason(gates.cancel) ?? duplicateReason('cancel-exit')}
-              aria-label={`${t`Cancel vamp exit`}: ${player.id}`}
-              onPress={(): void => {
-                runVerb('cancel-exit');
-              }}
-            >
-              <XCircle aria-hidden="true" />
-              <Trans>Cancel exit</Trans>
-            </TouchAction>
-          </div>
-          </details>
-          <div className="grid gap-1.5 text-xs text-muted-foreground">
-            <p className="flex min-w-0 flex-wrap break-words">
-              <Trans>Configured default</Trans>:{' '}
-              {configuredDefault !== undefined && configuredDefault !== '' ? (
-                <code className="break-all rounded bg-muted px-1 py-0.5 font-mono">
-                  {configuredDefault}
-                </code>
-              ) : (
-                <Trans>None</Trans>
-              )}
-            </p>
-            {configuredLoop(player) ? (
-              <Badge variant="secondary" className="gap-1 self-start">
-                <Repeat aria-hidden="true" className="size-3" />
-                <Trans>Loop default</Trans>
-              </Badge>
-            ) : null}
-          </div>
+            <FlagTriangleRight aria-hidden="true" />
+            <Trans>Arm exit</Trans>
+          </TouchAction>
+          <TouchAction
+            variant="outline"
+            disabled={gates.take !== undefined || keyBlocked('take-exit')}
+            pending={keyPending('take-exit')}
+            disabledReason={gateReason(gates.take) ?? duplicateReason('take-exit')}
+            aria-label={`${t`Take vamp exit`}: ${player.id}`}
+            onPress={(): void => {
+              runVerb('take-exit');
+            }}
+          >
+            <Play aria-hidden="true" />
+            <Trans>Take exit</Trans>
+          </TouchAction>
+          <TouchAction
+            variant="ghost"
+            disabled={gates.cancel !== undefined || keyBlocked('cancel-exit')}
+            pending={keyPending('cancel-exit')}
+            disabledReason={gateReason(gates.cancel) ?? duplicateReason('cancel-exit')}
+            aria-label={`${t`Cancel vamp exit`}: ${player.id}`}
+            onPress={(): void => {
+              runVerb('cancel-exit');
+            }}
+          >
+            <XCircle aria-hidden="true" />
+            <Trans>Cancel exit</Trans>
+          </TouchAction>
         </div>
+      </details>
+      <div className="grid gap-1.5 text-xs text-muted-foreground">
+        <p className="flex min-w-0 flex-wrap break-words">
+          <Trans>Configured default</Trans>:{' '}
+          {configuredDefault !== undefined && configuredDefault !== '' ? (
+            <code className="break-all rounded bg-muted px-1 py-0.5 font-mono">{configuredDefault}</code>
+          ) : (
+            <Trans>None</Trans>
+          )}
+        </p>
+        {configuredLoop(player) ? (
+          <Badge variant="secondary" className="gap-1 self-start">
+            <Repeat aria-hidden="true" className="size-3" />
+            <Trans>Loop default</Trans>
+          </Badge>
+        ) : null}
+      </div>
+    </div>
   );
   const playing = kind === 'playing' || kind === 'vamping';
   const detailsId = `vt-details-${player.id}`;
@@ -353,226 +263,307 @@ function MediaPlayerCard({
     <section
       data-testid={`vt-slot-${player.id}`}
       data-state={kind ?? 'unknown'}
+      hidden={!focused}
       className={`vt-slot${focused ? ' focused' : ''}${playing ? ' on' : ''}`}
       aria-label={player.name}
     >
-      <div className="vt-head">
-        <h3>
-          {titleNode}
-        </h3>
-        <span className="vt-tc mono" data-testid={`vt-tc-${player.id}`}>
-          {live !== undefined ? `${String(live.position_frames)} ${t`frames`}` : t`Unknown`}
-        </span>
-      </div>
-      <div data-testid="task-workspace-status" className="vt-status">{statusNode}</div>
-      <div className="vt-scrub" data-testid={`vt-scrub-${player.id}`} role="img"
-        aria-label={t`Scrub position: unknown`}>
-        <span className="vt-scrub-note">
-          <AssetDurationLabel asset={{}} />
-          {' · '}
-          <Trans>Timecode and scrub are unknown: the player event carries no cadence or asset duration.</Trans>
-        </span>
-      </div>
-      {configuredLoop(player) ? (
-        <p className="vt-loop">
-          <Repeat aria-hidden="true" className="size-3" />
-          <Trans>Loop default</Trans>
-        </p>
-      ) : null}
-      {!focused ? (
-        <TouchAction
-          variant="outline"
-          className="md:hidden"
-          aria-label={`${t`Focus player transport`}: ${player.id}`}
-          onPress={onFocus}
-        >
-          <Trans>Focus transport</Trans>
-        </TouchAction>
-      ) : null}
-      <div
-        data-testid={`player-console-${player.id}`}
-        className={focused ? 'block' : 'hidden md:block'}
-      >
-          <div className="vt-transport">
-            <TouchAction
-              variant="outline"
-              disabled={keyBlocked('cue')}
-              pending={keyPending('cue')}
-              disabledReason={duplicateReason('cue')}
-              aria-label={`${t`Cue player to in-point`}: ${player.id}`}
-              onPress={(): void => {
-                onSubmit(player, { id: player.id, action: 'cue' }, operationLabel('cue', player));
-              }}
-            >
-              <SkipBack aria-hidden="true" />
-              <Trans>Cue</Trans>
-            </TouchAction>
-            <TouchAction
-              variant="outline"
-              className="vt-play"
-              disabled={keyBlocked('play')}
-              pending={keyPending('play')}
-              disabledReason={duplicateReason('play')}
-              aria-label={`${t`Play player`}: ${player.id}`}
-              onPress={(): void => {
-                runVerb('play');
-              }}
-            >
-              <Play aria-hidden="true" />
-              <Trans>Play</Trans>
-            </TouchAction>
-            <TouchAction
-              variant="outline"
-              disabled={keyBlocked('pause')}
-              pending={keyPending('pause')}
-              disabledReason={duplicateReason('pause')}
-              aria-label={`${t`Pause player`}: ${player.id}`}
-              onPress={(): void => {
-                runVerb('pause');
-              }}
-            >
-              <Pause aria-hidden="true" />
-              <Trans>Pause</Trans>
-            </TouchAction>
-            <TouchAction
-              variant="outline"
-              className="vt-stop"
-              disabled={keyBlocked('stop')}
-              pending={keyPending('stop')}
-              disabledReason={duplicateReason('stop')}
-              aria-label={`${t`Stop player`}: ${player.id}`}
-              onPress={(): void => {
-                runVerb('stop');
-              }}
-            >
-              <CircleStop aria-hidden="true" />
-              <Trans>Stop</Trans>
-            </TouchAction>
-            <TouchAction
-              variant="outline"
-              disabled={keyBlocked('load')}
-              pending={keyPending('load')}
-              disabledReason={duplicateReason('load')}
-              aria-label={`${t`Load asset into player`}: ${player.id}`}
-              onPress={(): void => {
-                onOpenLoad(player);
-              }}
-            >
-              <FolderInput aria-hidden="true" />
-              <Trans>Load</Trans>
-            </TouchAction>
-            <TouchAction
-              variant="outline"
-              aria-label={`${t`Record Windy…`}: ${player.id}`}
-              onPress={(): void => {
-                onOpenFill(player);
-              }}
-            >
-              <CloudSun aria-hidden="true" />
-              <Trans>Record Windy…</Trans>
-            </TouchAction>
-          </div>
-          <WindyRecording key={identityEpoch} epoch={identityEpoch} playerId={player.id} />
-          <div className="mt-2">
-            <FillRefreshStatusBadge fillId={windyFillId(player.id)} />
-          </div>
-          {unresolved.filter((entry) => entry !== op).length > 0 ? (
-            <div role="status" className="mt-2 rounded-md border border-amber-500/50 p-2 text-xs break-words">
-              <Trans>Earlier unresolved commands</Trans>:
-              <ul className="list-inside list-disc">
-                {unresolved.filter((entry) => entry !== op).map((entry, index) => (
-                  <li key={`${String(entry.requestId ?? index)}-${'verb' in entry ? entry.verb : ''}`}>
-                    {entry.label} — <Trans>outcome unknown; do not repeat</Trans>
-                    {entry.phase === 'accepted' ? <code className="ml-1 break-all">{entry.operationId}</code> : null}
-                    {entry.phase === 'unknown' ? <span className="ml-1">{entry.reason}</span> : null}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
-          {op?.phase === 'sending' ? (
-            // A separate local submitting status: before the real 202 nothing
-            // says accepted (the OperationFeedback pending wording is only
-            // honest once the server's 202 body has arrived).
-            <p role="status" className="mt-2 text-xs text-muted-foreground">
-              {t`Sending ${op.label}…`}
-            </p>
-          ) : null}
-          {op?.phase === 'refused' ? (
-            // The tracker refused BEFORE any POST: an actionable, localized
-            // message — never a raw exception, and never a failed/unknown
-            // command outcome (nothing was sent).
-            <p role="alert" className="mt-2 text-sm text-destructive">
-              {op.reason}
-            </p>
-          ) : null}
-          {op !== undefined && feedback !== undefined ? (
-            feedback.phase === 'accepted-unobserved' ? (
-              // Uncorrelated verb (load/seek): accepted, but the control
-              // plane correlates no outcome for it, so honestly no applied
-              // event will ever arrive — the "waiting for the applied event"
-              // wording would be a lie here.
-              <div
-                role="status"
-                aria-live="polite"
-                data-phase="accepted-unobserved"
-                className="mt-2 flex min-w-0 flex-col gap-1 break-words rounded-md border bg-muted/40 p-2"
+      <div data-testid={`player-console-${player.id}`} hidden={!focused} className={focused ? 'block' : 'hidden'}>
+        <div className="vt-workspace">
+          <div className="vt-screen">
+            {focused ? (
+              <VtMonitor key={`${String(identityEpoch)}:${player.id}`} id={player.id} epoch={identityEpoch} />
+            ) : null}
+            <Playhead
+              key={`${player.id}:${String(status?.generation ?? 'unknown')}:${String(canSeek)}`}
+              id={player.id}
+              status={status}
+              position={position}
+              disabled={!canSeek}
+              seek={seek}
+            />
+            <div className="vt-transport">
+              <TouchAction
+                variant="outline"
+                disabled={unavailable || keyBlocked('cue')}
+                pending={keyPending('cue')}
+                disabledReason={duplicateReason('cue')}
+                aria-label={`${t`Cue player to in-point`}: ${player.id}`}
+                onPress={(): void => {
+                  onSubmit(player, { id: player.id, action: 'cue' }, operationLabel('cue', player));
+                }}
               >
-                <p className="flex min-w-0 items-center gap-2 text-sm [&>span]:min-w-0 [&>span]:break-all">
-                  <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
-                  <span>
-                    <Trans>{op.label} accepted.</Trans>
-                  </span>
-                </p>
-                <p className="text-sm text-muted-foreground">
-                  <Trans>
-                    The control plane does not correlate this command's
-                    outcome, so no applied event will arrive.
-                  </Trans>
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  <Trans>Correlation</Trans>{' '}
-                  <code className="break-all rounded bg-muted px-1 py-0.5 font-mono">
-                    {feedback.correlationId}
-                  </code>
-                </p>
+                <SkipBack aria-hidden="true" />
+                <Trans>Cue</Trans>
+              </TouchAction>
+              <TouchAction
+                variant="outline"
+                disabled={!canSeek || !position}
+                aria-label={t`Previous frame: ${player.id}`}
+                onPress={() => {
+                  seek((position ?? 0) - 1);
+                }}
+              >
+                <Trans>−1 frame</Trans>
+              </TouchAction>
+              <TouchAction
+                variant="outline"
+                className="vt-play"
+                disabled={unavailable || playing || keyBlocked('play')}
+                pending={keyPending('play')}
+                disabledReason={duplicateReason('play')}
+                aria-label={`${t`Play player`}: ${player.id}`}
+                onPress={(): void => {
+                  runVerb('play');
+                }}
+              >
+                <Play aria-hidden="true" />
+                <Trans>Play</Trans>
+              </TouchAction>
+              <TouchAction
+                variant="outline"
+                className={playing ? 'vt-primary' : ''}
+                disabled={unavailable || keyBlocked('pause')}
+                pending={keyPending('pause')}
+                disabledReason={duplicateReason('pause')}
+                aria-label={`${t`Pause player`}: ${player.id}`}
+                onPress={(): void => {
+                  runVerb('pause');
+                }}
+              >
+                <Pause aria-hidden="true" />
+                <Trans>Pause</Trans>
+              </TouchAction>
+              <TouchAction
+                variant="outline"
+                disabled={!canSeek || (position ?? 0) + 1 >= duration}
+                aria-label={t`Next frame: ${player.id}`}
+                onPress={() => {
+                  seek((position ?? 0) + 1);
+                }}
+              >
+                <Trans>+1 frame</Trans>
+              </TouchAction>
+              <TouchAction
+                variant="outline"
+                className="vt-stop"
+                disabled={!live || keyBlocked('stop')}
+                pending={keyPending('stop')}
+                disabledReason={duplicateReason('stop')}
+                aria-label={`${t`Stop player`}: ${player.id}`}
+                onPress={(): void => {
+                  runVerb('stop');
+                }}
+              >
+                <CircleStop aria-hidden="true" />
+                <Trans>Stop</Trans>
+              </TouchAction>
+            </div>
+            {!live ? (
+              <p className="vt-warning">
+                <Trans>Waiting for player status. Verify the destination before you load a clip.</Trans>
+              </p>
+            ) : null}
+            {status?.fault ? (
+              <p role="alert" className="vt-warning">
+                {status.fault}
+              </p>
+            ) : null}
+            {unresolved.filter((entry) => entry !== op).length > 0 ? (
+              <div role="status" className="mt-2 rounded-md border border-amber-500/50 p-2 text-xs break-words">
+                <Trans>Earlier unresolved commands</Trans>:
+                <ul className="list-inside list-disc">
+                  {unresolved
+                    .filter((entry) => entry !== op)
+                    .map((entry, index) => (
+                      <li key={`${String(entry.requestId ?? index)}-${'verb' in entry ? entry.verb : ''}`}>
+                        {entry.label} — <Trans>outcome unknown; do not repeat</Trans>
+                        {entry.phase === 'accepted' ? (
+                          <code className="ml-1 break-all">{entry.operationId}</code>
+                        ) : null}
+                        {entry.phase === 'unknown' ? <span className="ml-1">{entry.reason}</span> : null}
+                      </li>
+                    ))}
+                </ul>
               </div>
-            ) : (
-              <div className="mt-2">
-                <OperationFeedback
-                  phase={feedback.phase}
-                  operationLabel={op.label}
-                  correlationId={feedback.correlationId}
-                  failureReason={
-                    feedback.phase === 'failed' ? feedback.failureReason : undefined
-                  }
-                  unknownReason={
-                    feedback.phase === 'unknown' ? feedback.unknownReason : undefined
-                  }
-                  onDismiss={
-                    op.phase === 'failed' && feedback.phase === 'failed'
-                      ? (): void => {
-                          onDismissOutcome(player.id);
-                        }
-                      : undefined
-                  }
-                />
+            ) : null}
+            {op?.phase === 'sending' ? (
+              // A separate local submitting status: before the real 202 nothing
+              // says accepted (the OperationFeedback pending wording is only
+              // honest once the server's 202 body has arrived).
+              <p role="status" className="mt-2 text-xs text-muted-foreground">
+                {t`Sending ${op.label}…`}
+              </p>
+            ) : null}
+            {op?.phase === 'refused' ? (
+              // The tracker refused BEFORE any POST: an actionable, localized
+              // message — never a raw exception, and never a failed/unknown
+              // command outcome (nothing was sent).
+              <p role="alert" className="mt-2 text-sm text-destructive">
+                {op.reason}
+              </p>
+            ) : null}
+            {op !== undefined && feedback !== undefined ? (
+              feedback.phase === 'accepted-unobserved' ? (
+                // Uncorrelated verb (load/seek): accepted, but the control
+                // plane correlates no outcome for it, so honestly no applied
+                // event will ever arrive — the "waiting for the applied event"
+                // wording would be a lie here.
+                <div
+                  role="status"
+                  aria-live="polite"
+                  data-phase="accepted-unobserved"
+                  className="mt-2 flex min-w-0 flex-col gap-1 break-words rounded-md border bg-muted/40 p-2"
+                >
+                  <p className="flex min-w-0 items-center gap-2 text-sm [&>span]:min-w-0 [&>span]:break-all">
+                    <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      <Trans>{op.label} accepted.</Trans>
+                    </span>
+                  </p>
+                  <p className="text-sm text-muted-foreground">
+                    <Trans>
+                      The control plane does not correlate this command's outcome, so no applied event will arrive.
+                    </Trans>
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    <Trans>Correlation</Trans>{' '}
+                    <code className="break-all rounded bg-muted px-1 py-0.5 font-mono">
+                      {feedback.correlationId}
+                    </code>
+                  </p>
+                </div>
+              ) : (
+                <div className="mt-2">
+                  <OperationFeedback
+                    phase={feedback.phase}
+                    operationLabel={op.label}
+                    correlationId={feedback.correlationId}
+                    failureReason={feedback.phase === 'failed' ? feedback.failureReason : undefined}
+                    unknownReason={feedback.phase === 'unknown' ? feedback.unknownReason : undefined}
+                    onDismiss={
+                      op.phase === 'failed' && feedback.phase === 'failed'
+                        ? (): void => {
+                            onDismissOutcome(player.id);
+                          }
+                        : undefined
+                    }
+                  />
+                </div>
+              )
+            ) : null}
+            <TouchAction
+              variant="outline"
+              className="mt-2 md:hidden"
+              aria-expanded={detailsOpen}
+              aria-controls={detailsId}
+              aria-label={t`Details: ${player.name}`}
+              onPress={(): void => {
+                onDetailsToggle(!detailsOpen);
+              }}
+            >
+              <Trans>Details</Trans>
+            </TouchAction>
+            <div id={detailsId} className={`vt-details ${detailsOpen ? 'block' : 'hidden md:block'}`}>
+              {detailsNode}
+            </div>
+          </div>
+          <aside className="vt-rail">
+            <section data-testid="task-workspace-status" className="vt-head">
+              <div className="vt-line">
+                <span className="vt-kicker">
+                  <Trans>Loaded on {player.name}</Trans>
+                </span>
+                <span className={`vt-chip vt-chip-${kind ?? 'unknown'}`} data-testid={`vt-chip-${player.id}`}>
+                  {kind ? stateLabel(kind) : t`No live state`}
+                  {isExitArmed(live) ? ` · ${t`exit armed`}` : ''}
+                </span>
               </div>
-            )
-          ) : null}
+              <h3>{live?.asset?.trim() ? live.asset : <Trans>Not loaded</Trans>}</h3>
+              <dl>
+                <dt>
+                  <Trans>Position</Trans>
+                </dt>
+                <dd>{position !== undefined ? `${String(position)} ${t`frames`}` : '—'}</dd>
+                {status?.width && status.height ? (
+                  <>
+                    <dt>
+                      <Trans>Video</Trans>
+                    </dt>
+                    <dd>
+                      {status.width} × {status.height}
+                    </dd>
+                  </>
+                ) : null}
+                {status?.cadence_num && status.cadence_den ? (
+                  <>
+                    <dt>
+                      <Trans>Frame rate</Trans>
+                    </dt>
+                    <dd>
+                      {status.cadence_num}/{status.cadence_den} fps
+                    </dd>
+                  </>
+                ) : null}
+                {status?.has_audio != null ? (
+                  <>
+                    <dt>
+                      <Trans>Audio</Trans>
+                    </dt>
+                    <dd>{status.has_audio ? t`Present` : t`Silent`}</dd>
+                  </>
+                ) : null}
+              </dl>
+            </section>
+            {focused ? (
+              <WindyRecording
+                key={`${String(identityEpoch)}:${live?.asset??'empty'}`}
+                epoch={identityEpoch}
+                playerId={player.id}
+                loaded={live?.asset}
+              />
+            ) : null}
+            {focused ? (
+              <FillRefreshStatusBadge
+                identityEpoch={identityEpoch}
+                fillId={windyFillId(player.id)}
+                onManage={() => {
+                  onOpenFill(player);
+                }}
+              />
+            ) : null}
+            <section>
+              <h3>{playing ? t`Replace playing clip` : t`Prepare a clip`}</h3>
+              <p>
+                <Trans>Review the replacement before you confirm.</Trans>
+              </p>
+              <div className="vt-prepare">
+                <TouchAction
+                  variant="outline"
+                  disabled={keyBlocked('load')}
+                  pending={keyPending('load')}
+                  disabledReason={duplicateReason('load')}
+                  aria-label={`${t`Load asset into player`}: ${player.id}`}
+                  onPress={(): void => {
+                    onOpenLoad(player);
+                  }}
+                >
+                  <FolderInput aria-hidden="true" />
+                  <Trans>Load</Trans>
+                </TouchAction>
+                <TouchAction
+                  variant="outline"
+                  aria-label={`${t`Record Windy…`}: ${player.id}`}
+                  onPress={(): void => {
+                    onOpenFill(player);
+                  }}
+                >
+                  <CloudSun aria-hidden="true" />
+                  <Trans>Record Windy…</Trans>
+                </TouchAction>
+              </div>
+            </section>
+          </aside>
         </div>
-      <TouchAction
-        variant="outline"
-        className="mt-2 md:hidden"
-        aria-expanded={detailsOpen}
-        aria-controls={detailsId}
-        aria-label={t`Details: ${player.name}`}
-        onPress={(): void => { onDetailsToggle(!detailsOpen); }}
-      >
-        <Trans>Details</Trans>
-      </TouchAction>
-      <div id={detailsId} className={`vt-details ${detailsOpen ? 'block' : 'hidden md:block'}`}>
-        {detailsNode}
       </div>
     </section>
   );
@@ -591,7 +582,7 @@ export function MediaPlayersPage(): JSX.Element {
 
   const [mediaTab, setMediaTab] = useState<MediaTab>('transport');
   const [loadFor, setLoadFor] = useState<MediaPlayer | null>(null);
-  const [fillFor, setFillFor] = useState<MediaPlayer | null>(null);
+  const [studioId, setStudioId] = useState<string | null>(null);
   const [assetDraft, setAssetDraft] = useState('');
   const [assetMissing, setAssetMissing] = useState(false);
   // The focused slot and each card's Details disclosure are caller-owned
@@ -603,7 +594,9 @@ export function MediaPlayersPage(): JSX.Element {
   // callbacks from another epoch cannot publish into the new operator view.
   const identityEpoch = useSyncExternalStore(
     (notify) => {
-      const listener = (): void => { notify(); };
+      const listener = (): void => {
+        notify();
+      };
       window.addEventListener('storage', listener);
       const unsubscribeToken = subscribeStoredToken(listener);
       // Query creation/observer attachment can occur during render. Those
@@ -644,11 +637,50 @@ export function MediaPlayersPage(): JSX.Element {
   });
   // snapshot() also resets tracker identity and publishes; never call it in
   // render. Old records cannot be joined because ops is credential-guarded.
-  const tracker = queryClient.getQueryData<OperationOutcomeState>(OPERATION_TRACKER_QUERY_KEY)
-    ?? createOperationOutcomeState();
+  const tracker =
+    queryClient.getQueryData<OperationOutcomeState>(OPERATION_TRACKER_QUERY_KEY) ?? createOperationOutcomeState();
 
   const data = useMemo<MediaPlayer[]>(() => players.data ?? [], [players.data]);
   const focusedId = effectiveSelectedPlayerId(selectedId, data);
+
+  const focusedPlayer = data.find((p) => p.id === focusedId);
+  const deck = useQuery<DeckStatus>({
+    queryKey: ['vt-status', identityEpoch, focusedId],
+    enabled: !!focusedId && mediaTab !== 'library',
+    retry: false,
+    gcTime: 0,
+    refetchInterval: (query) => (query.state.status === 'error' ? 5000 : mediaTab === 'transport' && ['playing','vamping'].includes(query.state.data?.transport??'') ? 500 : 2000),
+    queryFn: async ({ signal }) => {
+      if (!focusedId) throw new Error('No deck');
+      const { data: snapshot, error } = await createApiClient().GET('/api/v1/media/players/{id}/status', {
+        params: { path: { id: focusedId } },
+        signal,
+      });
+      if (error !== undefined || typeof snapshot.transport !== 'string') throw new Error('No player telemetry');
+      return snapshot;
+    },
+  });
+  const status = deck.isSuccess ? deck.data : undefined;
+  const observed = (player: MediaPlayer): MediaPlayerEvent | undefined => {
+    if (player.id !== focusedId || !status) return liveStates[player.id];
+    const kind = status.transport;
+    if (
+      kind !== 'loading' &&
+      kind !== 'cued' &&
+      kind !== 'playing' &&
+      kind !== 'paused' &&
+      kind !== 'stopped' &&
+      kind !== 'vamping' &&
+      kind !== 'eof'
+    )
+      return undefined;
+    return {
+      player: player.id,
+      position_frames: status.position_frames,
+      ...(status.source_id ? { asset: status.source_id } : {}),
+      state: kind === 'vamping' ? { kind, exit_armed: status.exit_armed } : { kind },
+    };
+  };
 
   /** Localized, human-readable label for a transport-state kind. */
   const stateLabel = (kind: StateKind): string => {
@@ -715,23 +747,33 @@ export function MediaPlayersPage(): JSX.Element {
       return same;
     };
     const prior = readMediaPlayerOperations(queryClient)[player.id];
-    if (prior?.phase === 'sending' || unresolvedMediaPlayerOperations(
-      prior, (id) => getOperationTracker(queryClient).snapshot().records.get(id),
-    ).some((entry) => 'verb' in entry && entry.verb === verb)) return;
+    if (
+      prior?.phase === 'sending' ||
+      unresolvedMediaPlayerOperations(prior, (id) =>
+        getOperationTracker(queryClient).snapshot().records.get(id),
+      ).some((entry) => 'verb' in entry && entry.verb === verb)
+    )
+      return;
     updateMediaPlayerOperation(queryClient, player.id, (previous) =>
-      replaceMediaPlayerOperation(previous, { phase: 'sending', verb, label, requestId },
-        (id) => getOperationTracker(queryClient).snapshot().records.get(id)));
-    void submitTracked(
-      () => transport.mutateAsync(vars),
-      transportExpectation(player.id, verb),
-    ).then(
+      replaceMediaPlayerOperation(previous, { phase: 'sending', verb, label, requestId }, (id) =>
+        getOperationTracker(queryClient).snapshot().records.get(id),
+      ),
+    );
+    void submitTracked(() => transport.mutateAsync(vars), transportExpectation(player.id, verb)).then(
       (result): void => {
         if (!currentIdentity()) return;
         updateMediaPlayerOperation(queryClient, player.id, (previous) =>
           previous?.requestId === requestId
-            ? { ...previous, phase: 'accepted', operationId: result.operationId,
-                verb, label, uncorrelated: result.kind === 'accepted-unobserved' }
-            : previous);
+            ? {
+                ...previous,
+                phase: 'accepted',
+                operationId: result.operationId,
+                verb,
+                label,
+                uncorrelated: result.kind === 'accepted-unobserved',
+              }
+            : previous,
+        );
       },
       (error: unknown): void => {
         // A definitive HTTP rejection failed. A capacity refusal (before any
@@ -741,10 +783,16 @@ export function MediaPlayersPage(): JSX.Element {
         if (!currentIdentity()) return;
         updateMediaPlayerOperation(queryClient, player.id, (previous) =>
           previous?.requestId === requestId
-            ? { ...classifySubmissionError(
-                error, verb, label,
-                t`The control plane did not answer. The command may or may not have been applied.`,
-              ), requestId, prior: previous.prior }
+            ? {
+                ...classifySubmissionError(
+                  error,
+                  verb,
+                  label,
+                  t`The control plane did not answer. The command may or may not have been applied.`,
+                ),
+                requestId,
+                prior: previous.prior,
+              }
             : previous,
         );
       },
@@ -767,7 +815,9 @@ export function MediaPlayersPage(): JSX.Element {
   };
 
   const openFill = (player: MediaPlayer): void => {
-    setFillFor(player);
+    setSelectedId(player.id);
+    setStudioId(player.id);
+    setMediaTab('capture');
   };
 
   const loadOp = loadFor !== null ? ops[loadFor.id] : undefined;
@@ -793,16 +843,14 @@ export function MediaPlayersPage(): JSX.Element {
     <MediaPlayerCard
       key={player.id}
       player={player}
-      live={liveStates[player.id]}
+      live={observed(player)}
+      status={focusedId === player.id ? status : undefined}
       op={ops[player.id]}
       tracker={tracker}
       focused={focusedId === player.id}
       detailsOpen={detailsOpen[player.id] === true}
       onDetailsToggle={(open: boolean): void => {
         setDetailsOpen((prev) => ({ ...prev, [player.id]: open }));
-      }}
-      onFocus={(): void => {
-        setSelectedId(player.id);
       }}
       onSubmit={submit}
       onOpenLoad={openLoad}
@@ -818,40 +866,82 @@ export function MediaPlayersPage(): JSX.Element {
     <>
       <MediaSurface
         tab={mediaTab}
-        onTabChange={setMediaTab}
-        transport={<>
-      {players.isPending ? (
-        <p
-          role="status"
-          aria-live="polite"
-          className="text-sm text-muted-foreground"
-        >
-          <Trans>Loading media players…</Trans>
-        </p>
-      ) : players.isError ? (
-        <p role="alert" className="text-sm text-destructive">
-          <Trans>Could not load media players:</Trans> {players.error.message}
-        </p>
-      ) : data.length === 0 ? (
-        <div className="rounded-md border border-dashed p-8 text-center">
-          <p className="text-sm text-muted-foreground">
-            <Trans>
-              No media players are configured. Declare them under
-              <code className="mx-1">media_players</code> in the config.
-            </Trans>
-          </p>
-        </div>
-      ) : (
-        <div>
-          <p className="mb-3 text-xs text-muted-foreground">
-            <Trans>All configured media players.</Trans>
-          </p>
-          <div className="vt-rack">
-            {data.map((player) => renderPlayer(player))}
-          </div>
-        </div>
-      )}
-        </>}
+        onTabChange={(tab) => {
+          if (tab === 'capture' && focusedPlayer) openFill(focusedPlayer);
+          else setMediaTab(tab);
+        }}
+        selector={
+          data.length > 0 ? (
+            <div className="vt-decks">
+              {data.map((player) => {
+                const current = observed(player);
+                const active = player.id === focusedId;
+                return (
+                  <TouchAction
+                    key={player.id}
+                    variant="outline"
+                    aria-pressed={active}
+                    aria-label={
+                      active ? t`Selected player: ${player.id}` : t`Focus player transport: ${player.id}`
+                    }
+                    onPress={() => {
+                      setSelectedId(player.id);
+                      if (mediaTab === 'capture') setStudioId(player.id);
+                    }}
+                  >
+                    <strong>{player.name}</strong>
+                    {current?.asset?<span>{current.asset}</span>:null}
+                    <b className={`vt-chip-${current?.state.kind??'unknown'}`}>{current ? stateLabel(current.state.kind) : t`No live state`}</b>
+                  </TouchAction>
+                );
+              })}
+            </div>
+          ) : null
+        }
+        capture={
+          studioId && focusedPlayer?.id === studioId ? (
+            <WindyFillDialog
+              key={`${String(identityEpoch)}:${studioId}`}
+              player={focusedPlayer}
+              identityEpoch={identityEpoch}
+              active={mediaTab === 'capture'}
+              currentAsset={observed(focusedPlayer)?.asset}
+              onOpenChange={(open) => {
+                if (!open) setMediaTab('transport');
+              }}
+            />
+          ) : (
+            <p>
+              <Trans>Select a configured player to prepare a Windy recording.</Trans>
+            </p>
+          )
+        }
+        transport={
+          <>
+            {players.isPending ? (
+              <p role="status" aria-live="polite" className="text-sm text-muted-foreground">
+                <Trans>Loading media players…</Trans>
+              </p>
+            ) : players.isError ? (
+              <p role="alert" className="text-sm text-destructive">
+                <Trans>Could not load media players:</Trans> {players.error.message}
+              </p>
+            ) : data.length === 0 ? (
+              <div className="rounded-md border border-dashed p-8 text-center">
+                <p className="text-sm text-muted-foreground">
+                  <Trans>
+                    No media players are configured. Declare them under
+                    <code className="mx-1">media_players</code> in the config.
+                  </Trans>
+                </p>
+              </div>
+            ) : (
+              <div>
+                <div className="vt-rack">{data.map((player) => renderPlayer(player))}</div>
+              </div>
+            )}
+          </>
+        }
       />
 
       <Dialog
@@ -869,8 +959,7 @@ export function MediaPlayersPage(): JSX.Element {
             </DialogTitle>
             <DialogDescription>
               <Trans>
-                Load a media-library asset into this player. It cues to the
-                asset's in-point, ready to take.
+                Load a media-library asset into this player. It cues to the asset's in-point, ready to take.
               </Trans>
             </DialogDescription>
           </DialogHeader>
@@ -880,6 +969,10 @@ export function MediaPlayersPage(): JSX.Element {
                 <Trans>Player</Trans>: <code>{loadFor.id}</code>
               </p>
               <div className="grid gap-1.5">
+                <p className="vt-warning">
+                  <Trans>Replace the clip on {loadFor.name} and cue the new asset.</Trans>{' '}
+                  {observed(loadFor)?.asset ?? t`Current clip unknown`}
+                </p>
                 <Label htmlFor="media-player-asset">
                   <Trans>Asset id</Trans>
                 </Label>
@@ -900,9 +993,8 @@ export function MediaPlayersPage(): JSX.Element {
                   affordances exist here (save/unload land with ML4). */}
               <p className="text-xs text-muted-foreground">
                 <Trans>
-                  No asset browser is available here yet: this control plane
-                  has no library listing to pick from, so the asset id must be
-                  typed exactly as the media library defines it.
+                  No asset browser is available here yet: this control plane has no library listing to pick from,
+                  so the asset id must be typed exactly as the media library defines it.
                 </Trans>
               </p>
               {assetMissing ? (
@@ -933,19 +1025,6 @@ export function MediaPlayersPage(): JSX.Element {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      <WindyFillDialog
-        // Keyed by player id: a fresh mount for each player resets all the
-        // dialog's draft/job/load state cleanly instead of an effect that
-        // would set state synchronously during render.
-        key={fillFor?.id ?? 'none'}
-        player={fillFor}
-        onOpenChange={(open: boolean): void => {
-          if (!open) {
-            setFillFor(null);
-          }
-        }}
-      />
     </>
   );
 }

@@ -51,6 +51,10 @@ const PLAYERS = [
 
 const server = setupServer(
   http.get('*/api/v1/media/players', () => HttpResponse.json(PLAYERS)),
+  http.get('*/api/v1/media/players/:id/status', () => HttpResponse.json({title:'No runtime'}, {status:404})),
+  http.get('*/api/v1/sources', () => HttpResponse.json([])),
+  http.get('*/api/v1/media/fills/:fill/refresh', () => HttpResponse.json({title:'No schedule'}, {status:404})),
+  http.get('*/api/v1/media/fills/:fill/recording', () => HttpResponse.json({title:'No capture'}, {status:404})),
 );
 
 beforeAll(() => {
@@ -158,7 +162,7 @@ describe('MediaPlayersPage loaded-asset honesty (preserved)', () => {
 
   it('shows the actual deck position and sends one explicit frame jog to the selected player', async () => {
     const frames: number[] = [];
-    server.use(http.get('*/api/v1/media/players/vt-1/status', () => HttpResponse.json({generation:1, sourceId:'weather', transport:'paused', cadenceNum:30000, cadenceDen:1001, positionFrames:41, durationFrames:102, width:1920, height:1080, hasAudio:false, exitArmed:false})),
+    server.use(http.get('*/api/v1/media/players/vt-1/status', () => HttpResponse.json({generation:1, source_id:'weather', transport:'paused', cadence_num:30000, cadence_den:1001, position_frames:41, duration_frames:102, width:1920, height:1080, has_audio:false, exit_armed:false})),
       http.post('*/api/v1/media/players/vt-1/seek', async ({request}) => {
         frames.push((await request.json() as {frame:number}).frame);
         return HttpResponse.json({operation_id:'op-seek',kind:'media_seek'});
@@ -313,7 +317,7 @@ describe('MediaPlayersPage touch targets', () => {
       expect(key.className).toMatch(/\bmin-w-12\b/);
     }
     // The per-card Details disclosure is a 48px TouchAction too.
-    const detailsKeys = screen.getAllByRole('button', { name: /^Details:/ });
+    const detailsKeys = screen.getAllByRole('button', { name: /^Details:/, hidden:true });
     expect(detailsKeys).toHaveLength(2);
     expect(detailsKeys.map((key) => key.getAttribute('aria-label'))).toEqual(['Details: VT 1', 'Details: VT 2']);
     for (const key of detailsKeys) {
@@ -328,11 +332,11 @@ const cued = Object.fromEntries(PLAYERS.map(({id}) => [id, {player:id, asset:'te
 
 describe('MediaPlayersPage operation feedback', () => {
   it('says only "sending" while the POST is in flight — the accepted wording waits for the real 202', async () => {
+    let reply!: () => void;
+    const release = new Promise<void>((resolve)=>{reply=resolve;});
     server.use(
       http.post('*/api/v1/media/players/vt-1/play', async () => {
-        await new Promise((resolve) => {
-          setTimeout(resolve, 80);
-        });
+        await release;
         return HttpResponse.json({ operation_id: 'op-9001', kind: 'media_play' });
       }),
     );
@@ -353,6 +357,7 @@ describe('MediaPlayersPage operation feedback', () => {
     // A separate local sending status — never the accepted wording.
     expect(consoleOf('vt-1')).toHaveTextContent(/Sending Play VT 1…/);
     expect(consoleOf('vt-1').textContent).not.toMatch(/accepted/i);
+    reply();
     // The real 202 is the only thing that earns the accepted wording.
     expect(
       await screen.findByText(/Play VT 1 accepted — waiting for the applied event\./),
@@ -762,11 +767,11 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
   });
 
   it('settles an in-flight submission while the page is unmounted', async () => {
+    let reply!: () => void;
+    const release = new Promise<void>((resolve)=>{reply=resolve;});
     server.use(
       http.post('*/api/v1/media/players/vt-1/play', async () => {
-        await new Promise((resolve) => {
-          setTimeout(resolve, 80);
-        });
+        await release;
         return HttpResponse.json({ operation_id: 'op-9002', kind: 'media_play' });
       }),
     );
@@ -775,6 +780,7 @@ describe('MediaPlayersPage tracker join — shared QueryClient tracker, real MSW
     await userEvent.click(screen.getByRole('button', { name: 'Play player: vt-1' }));
     expect(consoleOf('vt-1')).toHaveTextContent(/Sending Play VT 1…/);
     unmount();
+    reply();
     // The 202 lands while the page is away; the QueryClient-backed record
     // (not component state) carries it.
     await waitFor(() => {
