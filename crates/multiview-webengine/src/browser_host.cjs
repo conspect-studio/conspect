@@ -266,6 +266,10 @@ async function main() {
   const previewFrames = [];
   const PREVIEW_MAX_FRAMES = 24, PREVIEW_MAX_BYTES = 1536 * 1024;
   let previewBytes = 0, previewSession, previewFailed = false;
+  // Retain sampled compressed frames only through encoding. Never put a CDP
+  // conversion between real-time samples. If full, discard the whole proxy.
+  let sampleBytes = 0;
+  const samples = [];
   const keepPreview = async (png, timestamp, duration) => {
     if (!previewEnabled || previewFailed || previewFrames.length >= PREVIEW_MAX_FRAMES) return;
     try {
@@ -385,7 +389,9 @@ async function main() {
     const previewStride = Math.max(1, Math.ceil(req.frames / PREVIEW_MAX_FRAMES));
     if (previewEnabled && i % previewStride === 0) {
       const count = Math.min(previewStride, req.frames - i);
-      await keepPreview(framePng, null, Math.round(count * 1000 / req.fps));
+      sampleBytes += framePng.length;
+      if (sampleBytes > 32 * 1024 * 1024) { previewFailed = true; samples.length = 0; }
+      if (!previewFailed) samples.push({png:framePng, duration:Math.round((i+count)*1000/req.fps)-Math.round(i*1000/req.fps)});
     }
     await writeFrame(framePng);
     written++;
@@ -394,6 +400,8 @@ async function main() {
   encoder.stdin.end();
   await inputComplete;
   await encoderExit;
+  for (const sample of samples) await keepPreview(sample.png, null, sample.duration);
+  samples.length = 0;
   movColor.tagLimitedSrgb(spool);
   // Actually written frames must equal encoded frames, with real alpha.
   if (fs.statSync(spool).size >= SPOOL_MAX) throw new Error('encoded size limit');

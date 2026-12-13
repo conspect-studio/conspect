@@ -1573,9 +1573,17 @@ fn settle(
             // The cache lifetime follows bounded job history; the newest manual
             // capture per fill supersedes earlier preview payloads.
             if replaces_preview {
-                for (other_id, entry) in &mut shared.jobs {
-                    if entry.owner == rec.owner && entry.fill == rec.fill && *other_id != id {
+                // At most eight previews globally, including the new one. Retain
+                // the seven newest other fills, independent of job history size.
+                let mut retained = 0;
+                for (other_id, entry) in shared.jobs.iter_mut().rev() {
+                    if *other_id == id || entry.preview.is_none() {
+                        continue;
+                    }
+                    if (entry.owner == rec.owner && entry.fill == rec.fill) || retained >= 7 {
                         entry.preview = None;
+                    } else {
+                        retained += 1;
                     }
                 }
             }

@@ -16521,6 +16521,15 @@ export interface operations {
                     "application/json": components["schemas"]["CapturePreview"];
                 };
             };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
             /** @description Unknown, unauthorized or no preview. */
             404: {
                 headers: {
@@ -16589,6 +16598,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RecordingView"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
             /** @description Fill not authorized. */

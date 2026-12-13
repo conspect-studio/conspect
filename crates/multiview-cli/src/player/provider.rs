@@ -456,12 +456,18 @@ impl PlayerLoadProvider for RuntimeProvider {
             7 => "loading",
             _ => "unknown",
         };
-        let fault = runtime.status.load().fault.map(|fault| match fault {
-            super::PlayerFault::SeekFailed { .. } => "seek_failed".to_owned(),
-            super::PlayerFault::LoadReferenceMissing { .. } => "load_reference_missing".to_owned(),
-            super::PlayerFault::LoadJournalFailed { .. } => "load_journal_failed".to_owned(),
-            super::PlayerFault::AudioUnavailable { .. } => "audio_unavailable".to_owned(),
-        });
+        let status = runtime.status.load();
+        let fault = status
+            .fault
+            .filter(|_| status.clip_epoch == generation)
+            .map(|fault| match fault {
+                super::PlayerFault::SeekFailed { .. } => "seek_failed".to_owned(),
+                super::PlayerFault::LoadReferenceMissing { .. } => {
+                    "load_reference_missing".to_owned()
+                }
+                super::PlayerFault::LoadJournalFailed { .. } => "load_journal_failed".to_owned(),
+                super::PlayerFault::AudioUnavailable { .. } => "audio_unavailable".to_owned(),
+            });
         Ok(WirePlayerStatus {
             generation,
             source_id: active.map(|ack| ack.source_id.clone()),

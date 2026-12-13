@@ -205,11 +205,6 @@ impl Provider {
         Err(ControlError::EngineBusy)
     }
 
-    pub(crate) fn preview(&self, p: &Principal, _id: u64) -> ControlResult<super::CapturePreview> {
-        p.role.require(Action::Read)?;
-        Err(ControlError::EngineBusy)
-    }
-
     /// No jobs exist.
     /// # Errors
     /// Always: as [`status`](Self::status).

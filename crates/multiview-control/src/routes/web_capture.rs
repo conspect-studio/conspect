@@ -17,7 +17,9 @@ use axum::{
 #[cfg_attr(feature = "openapi", utoipa::path(
     get, path = "/api/v1/media/captures/{id}/preview", operation_id = "capture_preview", tag = "media-captures",
     params(("id" = u64, Path, description = "Capture job id.")),
+    security(("bearer_auth" = [])),
     responses(
+        (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
         (status = 200, description = "Bounded preview frames from this capture.", body = crate::web_capture::CapturePreview),
         (status = 404, description = "Unknown, unauthorized or no preview.", body = crate::problem::Problem),
     )
@@ -27,6 +29,9 @@ pub(crate) async fn preview(
     principal: Principal,
     Path(id): Path<u64>,
 ) -> ControlResult<Response> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    principal.role.require(Action::Read)?;
+    let permit = SLOTS.try_acquire().map_err(|_| ControlError::EngineBusy)?;
     let view = state.web_capture.preview(&principal, id)?;
     let body = serde_json::to_vec(&view)
         .map_err(|_| ControlError::Repository("preview serialization failed".into()))?;
@@ -34,7 +39,12 @@ pub(crate) async fn preview(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from(body))
+        .body(Body::from_stream(async_stream::stream! {
+            let _permit = permit;
+            for chunk in body.chunks(64 * 1024) {
+                yield Ok::<_, std::convert::Infallible>(axum::body::Bytes::copy_from_slice(chunk));
+            }
+        }))
         .map_err(|_| ControlError::Repository("preview response failed".into()))
 }
 
@@ -42,7 +52,9 @@ pub(crate) async fn preview(
 #[cfg_attr(feature = "openapi", utoipa::path(
     get, path = "/api/v1/media/fills/{id}/recording", operation_id = "get_fill_recording", tag = "media-captures",
     params(("id" = String, Path, description = "Fill id.")),
+    security(("bearer_auth" = [])),
     responses(
+        (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
         (status = 200, description = "Latest completed Windy capture owned by this key.", body = crate::web_capture::RecordingView),
         (status = 403, description = "Fill not authorized.", body = crate::problem::Problem),
         (status = 404, description = "No recording metadata for this owner and fill.", body = crate::problem::Problem),

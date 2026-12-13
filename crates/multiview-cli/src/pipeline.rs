@@ -19030,6 +19030,12 @@ fn player_runtime_body(
                 TransportVerb::CancelExit => player.cancel_exit(),
                 TransportVerb::Cue { frame } => {
                     let target = frame.unwrap_or(player.geometry().in_point());
+                    if !(player.geometry().in_point()..player.geometry().out_point())
+                        .contains(&target)
+                    {
+                        continue;
+                    }
+                    held_target = None;
                     if let Some(clip) = current.as_mut() {
                         #[cfg(test)]
                         seek_barrier::pause_before_seek(runtime);
@@ -19057,6 +19063,19 @@ fn player_runtime_body(
                     }
                 }
                 TransportVerb::Seek { frame } => {
+                    if !(player.geometry().in_point()..player.geometry().out_point())
+                        .contains(&frame)
+                        || !matches!(
+                            player.state(),
+                            crate::player::MediaPlayerState::Paused
+                                | crate::player::MediaPlayerState::Cued
+                                | crate::player::MediaPlayerState::Playing
+                                | crate::player::MediaPlayerState::Vamping { .. }
+                        )
+                    {
+                        continue;
+                    }
+                    held_target = None;
                     if let Some(clip) = current.as_mut() {
                         #[cfg(test)]
                         seek_barrier::pause_before_seek(runtime);
