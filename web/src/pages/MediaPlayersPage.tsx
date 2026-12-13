@@ -463,7 +463,7 @@ function MediaPlayerCard({
             </TouchAction>
             <TouchAction
               variant="outline"
-              aria-label={`${t`Fill from web…`}: ${player.id}`}
+              aria-label={`${t`Record Windy…`}: ${player.id}`}
               onPress={(): void => {
                 onOpenFill(player);
               }}

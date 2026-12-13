@@ -16,7 +16,7 @@ export function WindyRecording({ playerId, epoch }: { playerId: string; epoch: n
   const [open, setOpen] = useState(false);
   const id = windyFillId(playerId);
   const query = useQuery({
-    queryKey: ['windy-recording', epoch, id],
+    queryKey: ['windy-recording', id, epoch],
     enabled: open,
     gcTime: 0,
     retry: false,

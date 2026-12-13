@@ -39,6 +39,7 @@
 // across two different jobs would send two different `artifactRef`s under
 // one key, which the server refuses with "load key reused with different
 // request" (`crates/multiview-cli/src/player/provider.rs`).
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import type { JSX } from 'react';
 import { Trans, useLingui } from '@lingui/react/macro';
@@ -358,6 +359,7 @@ function isDraftValid(draft: FillDraft, isStepsMode: boolean): boolean {
  */
 export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps): JSX.Element {
   const { t } = useLingui();
+  const queryClient = useQueryClient();
   const capabilities = useCaptureCapabilities();
   const createCapture = useCreateCapture();
   const cancelCapture = useCancelCapture();
@@ -459,6 +461,7 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
       return;
     }
     loadTriggeredRef.current = true;
+    void queryClient.invalidateQueries({ queryKey: ['windy-recording', job.data.fill_id] });
     const attempt: LoadAttempt = {
       key: newIdempotencyKey(),
       artifactRef: { captureJobId: jobId, artifactId: job.data.artifact_id },

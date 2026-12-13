@@ -5548,10 +5548,6 @@ msgstr "Fill (stretch)"
 msgid "Fill colour"
 msgstr "Fill colour"
 
-#: src/pages/MediaPlayersPage.tsx
-msgid "Fill from web…"
-msgstr "Fill from web…"
-
 #: src/pages/SystemActionsPage.tsx
 msgid "Filter by kind"
 msgstr "Filter by kind"

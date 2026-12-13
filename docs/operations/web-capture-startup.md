@@ -2,6 +2,14 @@
 
 This candidate starts a real background capture service only when explicitly configured. It does not load the result into a player automatically. Premium capture and URL downloads are unavailable until their separate capability gates pass.
 
+## Record and inspect a Windy loop
+
+In **Media players**, select **Record Windy…** on the destination. Select the overlay, centre and zoom. For radar, select **Radar steps** to advance one distinct image at a time. **Normal** requests 200 ms per image for new console drafts. **Fast** requests 100 ms and **Slow** requests 600 ms. Saved drafts and schedules retain their settings. Under **Custom timing and frame limits**, adjust the end hold, step limit and timing rule. The estimate assumes all requested steps survive deduplication. At 10 FPS, 12 equal steps of 200 ms plus a 1 s hold give 3.4 s before rounding to the output cadence. The capture FPS is not the broadcast clock. Wind uses realtime capture.
+
+Choose **Play** or **Cue** after load. **Once** does not replace a schedule. To change a scheduled loop, select **Every N minutes**, check the interval and map settings, accept the current terms and select **Capture**. The next scheduled capture can replace a one-off clip.
+
+Select **Recording details** on the player for the latest successful capture under your key. **Refresh details** reads metadata only. The UTC capture interval covers the producer job; the radar interval covers the oldest and newest retained weather images. The map centre, zoom and dimensions describe the requested view, not a measured geographic boundary. The output count includes repeated frames and the hold. Compare the recording ID with the scheduled load status: a capture can succeed even when the load fails or another clip replaces it. Old recordings have no retroactive metadata. Config-declared fills run as a separate service owner, not the interactive key. `GET /api/v1/media/fills/{id}/recording` requires read permission for the fill and returns 404 if this key has no latest recording with metadata.
+
 ## Provisioning
 
 The service account must own a private capture directory beneath a service-controlled parent. Do not choose a user-writable or symlinked parent. Browser profiles, temporary media and credentials must never enter support bundles.

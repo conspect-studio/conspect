@@ -761,6 +761,20 @@ pub(crate) fn run_capture_with_origin(
                 num: capture.fps,
                 den: 1,
             });
+        let radar_range = marker
+            .get("radar_start_ms")
+            .and_then(serde_json::Value::as_u64)
+            .zip(
+                marker
+                    .get("radar_end_ms")
+                    .and_then(serde_json::Value::as_u64),
+            )
+            .filter(|&(start, end)| {
+                mode == crate::capture::CaptureMode::Steps
+                    && start > 0
+                    && start < end
+                    && end <= 8_640_000_000_000_000
+            });
         let facts = crate::artifact::WindyFacts {
             started_at_ms,
             finished_at_ms: epoch_ms(),
@@ -781,18 +795,21 @@ pub(crate) fn run_capture_with_origin(
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|v| u8::try_from(v).ok())
                 .filter(|&v| (2..=capture.capture.max_steps).contains(&u32::from(v))),
-            radar_start_ms: marker
-                .get("radar_start_ms")
-                .and_then(serde_json::Value::as_u64),
-            radar_end_ms: marker
-                .get("radar_end_ms")
-                .and_then(serde_json::Value::as_u64),
+            radar_start_ms: radar_range.map(|r| r.0),
+            radar_end_ms: radar_range.map(|r| r.1),
             timing: capture.capture.timing,
             frame_ms: capture.capture.frame_ms,
             end_hold_ms: capture.capture.end_hold_ms,
-            hold_frames: count("hold_frames")
-                .filter(|&n| n <= input_frames)
-                .unwrap_or(0),
+            hold_frames: if mode == crate::capture::CaptureMode::Steps {
+                u32::try_from(crate::capture::frames_for_ms(
+                    capture.capture.end_hold_ms,
+                    capture.fps,
+                ))
+                .unwrap_or_default()
+                .min(input_frames)
+            } else {
+                0
+            },
         };
         pending.set_windy(facts);
     }

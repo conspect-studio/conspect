@@ -100,13 +100,12 @@ pub struct Artifact {
     pub(crate) scheduled: bool,
     /// Validated, bounded Windy capture facts. Absent on older manifests and non-Windy captures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub windy: Option<WindyFacts>,
+    pub windy: Option<Box<WindyFacts>>,
 }
 
 /// Non-secret facts recorded only after a Windy producer reports valid completion.
 /// Every numeric field is bounded by capture limits; timestamps are epoch milliseconds.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct WindyFacts {
     /// Capture start time, Unix epoch milliseconds.
     pub started_at_ms: u64,
@@ -530,7 +529,7 @@ pub struct Pending<'a> {
     reserved: u64,
     published: bool,
     scheduled: bool,
-    windy: Option<WindyFacts>,
+    windy: Option<Box<WindyFacts>>,
 }
 impl Write for Pending<'_> {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
@@ -557,7 +556,7 @@ impl Pending<'_> {
     }
     /// Attach validated metadata before publishing the manifest.
     pub(crate) fn set_windy(&mut self, facts: WindyFacts) {
-        self.windy = Some(facts);
+        self.windy = Some(Box::new(facts));
     }
 
     /// Commit only after successful producer completion. An error after
@@ -588,7 +587,7 @@ impl Pending<'_> {
             bytes: self.written,
             sha256: hex_lower(&hash.finalize()),
             scheduled: self.scheduled,
-            windy: self.windy.clone(),
+            windy: self.windy.take(),
         };
         let json = serde_json::to_vec(&record).map_err(|_| invalid())?;
         if json.len() > 4096 {
