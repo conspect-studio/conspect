@@ -373,6 +373,21 @@ source and the same source on a full-canvas Program cell give byte-identical fra
 
 ### 2.5 Preview and Clean
 
+#### Effective sink tap matrix (issue #795)
+
+The following matrix describes the current implementation. “On-air” is the baked Program path; it does not mean every raw sink receives the encoded Program picture. Video tick identity follows the Program tick unless a bounded latest-frame boundary drops or holds a frame. Audio is independently paced by its sample clock and can have bounded queue loss.
+
+| Destination | Effective video tap | Key / overlay / subtitle behavior | Audio tap | Time, latency, and loss behavior |
+| --- | --- | --- | --- | --- |
+| Encoded Program outputs | `overlaid`, after Program composition and `baker.bake` | Program keys are already in the composed canvas; bake overlays are present. Subtitle slots follow each output's declared subtitle medium and route; they are not implied by the picture tap. | Program mix after loudness processing, unless output routing selects another supported feed | Video is offered at tick T with tick-derived PTS. Base workers use bounded offers; stalls beyond the admitted horizon fail explicitly. |
+| Encoded Clean outputs | `item.canvas`, before the monitoring bake | Program composition and keys are present; monitoring bake overlays are absent. Subtitle handling is still output-slot-specific. | `follow` resolves to Program mix, post-loudness | Published for T before router tick T; a bake-consumer gap substitutes Clean's own last pre-bake frame for missed ticks. |
+| Latest live-preview picture slot | Compositor `frame.canvas`, before bake | Contains the compositor's Program canvas; monitoring bake is absent. | Separate WHEP preview audio slot receives post-loudness Program PCM when wired | Latest-wins `SwapCell`; readers may skip intermediate pictures. PCM queue is bounded/drop-oldest. |
+| Display picture | Same pre-bake `frame.canvas` Arc | Monitoring bake overlays are absent; it shares the Program composition and key content. | Post-loudness Program PCM via bounded drop-oldest display feed | Wait-free latest-frame mailbox; display can miss frames. Audio device stalls shed queued blocks; neither sink paces the output clock. |
+| NDI picture | Same pre-bake `frame.canvas` Arc, converted on the NDI sink thread | Monitoring bake overlays are absent; it shares the Program composition and key content. | No routed Program audio path is established by this tap | Wait-free newest-wins mailbox; slow SDK send cannot block the engine. |
+| Routed picture outputs (including Cast) | Selected `program`, `clean`, `preview`, source, or layout picture bus | Program/clean follow the taps above; source/layout content follows its own composition. Subtitle slots remain independently declared per output. | `follow` is feed-specific; explicit supported feeds can select Program, source, tracks, or none | Bus moves occur at encoded rendition boundaries; aux buses hold last-good and expose degradation/fallback. Bounded queues drop rather than grow. |
+
+This matrix describes declared behavior, not a claim of marker-based end-to-end measurement. In particular, tick/key/caption/meter marker and PCM-impulse comparisons across physical sinks, bake stalls, and reconnects remain unverified. Do not infer equal A/V phase across sinks from shared tick names: output audio and raw display audio have separate downstream queues and device clocks. No sink tap may add work to or wait on the fixed output clock.
+
 - **Preview is not composed today.** The switcher's PVW "bus" is a raw sample of the PVW source's
   tile `Arc`, at tile size, for the monitor (`crates/multiview-engine/src/switcher_hook.rs:110-126`). Nothing composes or encodes
   it. In this design, **Preview** is a one-cell aux canvas whose cell follows the M/E's PVW selection. The switcher hook
@@ -2069,6 +2084,7 @@ border, the clock, and optional safe-area markers.
   `try_send` in `after_compose`. It moves with the clock unchanged. The aux thread is already an OS
   thread.
 - **Not resolved:**
+  - Issue #795 marker-based validation is still required: compare tick, key, caption, meter and PCM impulse markers across Program, Clean, preview, NDI, display, routed and Cast outputs during take, bake stall and reconnect. Record content, per-tap A/V skew, duplicate subtitle burn, clock waits, and paired resource/continuity measurements against the same fixture and host. No such measurements are claimed by this matrix.
   - The GPU cost of an aux canvas beside Program on the RTX 4060 is unmeasured. Slice 3 has a hard
     acceptance gate: Program lateness p99 is not worse.
   - Multiple M/Es and outputs at a different cadence or size remain ADR-0030 work.
