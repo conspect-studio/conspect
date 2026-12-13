@@ -1023,14 +1023,15 @@ describe('WindyFillDialog', () => {
     expect(schedule).toBeUndefined(); // Capture cannot register a schedule.
     await confirmCue();
     await waitFor(() => { expect(screen.getAllByRole('status').some((node) => /Load accepted/i.test(node.textContent))).toBe(true); });
-    await userEvent.click(await screen.findByRole('button', { name: /Apply confirmed schedule choice/i }));
+    expect(scheduled).toBeDisabled();
     await waitFor(() => { expect(schedule).toBeDefined(); });
     expect(schedule).toMatchObject({ minutes: 15, then: 'cue', start_now: false });
     expect(schedule?.capture?.fill_id).toBe('vt-vt-1-windy');
-    expect(screen.getByText(/Schedule choice applied/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Schedule choice applied/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Not kept across a server restart/i)).toBeInTheDocument();
   });
 
-  it('blocks Capture for an out-of-range interval', async () => {
+  it('permits preview but blocks scheduled load for an out-of-range interval', async () => {
     server.use(capabilitiesHandler());
     renderDialog();
     await waitFor(() => {
@@ -1109,7 +1110,10 @@ describe('WindyFillDialog', () => {
       expect(screen.getByText(/Existing 5 min schedule remains active/i)).toBeInTheDocument();
     });
     expect(screen.getByRole('option', { name: 'Keep existing schedule' })).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: 'Stop existing schedule' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Stop existing schedule' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Replace with new schedule' })).not.toBeInTheDocument();
+    expect(screen.getByText(/Managed by configuration/)).toBeInTheDocument();
+    expect(screen.getByText(/capture failed/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Load & cue/i })).toBeDisabled();
   });
 });
