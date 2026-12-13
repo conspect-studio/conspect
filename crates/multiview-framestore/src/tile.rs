@@ -636,6 +636,35 @@ impl<T> TileStore<T> {
         (read, source_time)
     }
 
+    /// Observe the producer tail without latching ahead of the output. Only
+    /// the last *emitted* tick can prune history, including preview-only tiles.
+    /// Prefer original picture PTS to detect repeats when producers supply it.
+    #[must_use]
+    pub fn latest_preview(&self, emitted: Option<MediaTime>) -> Option<(Arc<T>, MediaTime)> {
+        let ring = self.ring.load();
+        if let Some(pts) = emitted {
+            let _ = self.latch_and_advance(&ring, pts);
+        }
+        let entry = ring.last()?;
+        Some((
+            Arc::clone(&entry.frame),
+            entry.source_time.map_or(entry.at, |source| source.pts),
+        ))
+    }
+
+    /// Ordinary preview preserves the held/slate policy without advancing time
+    /// on behalf of the compositor.
+    #[must_use]
+    pub fn peek_picture(&self, now: MediaTime) -> Option<Arc<T>> {
+        let ring = self.ring.load();
+        let (entry, state) = latch_and_classify(&ring, now, self.thresholds)?;
+        (matches!(
+            state,
+            SourceState::Live | SourceState::Stale | SourceState::Reconnecting
+        ) || matches!(self.policy, NoSignalPolicy::HoldForever))
+        .then(|| Arc::clone(&entry.frame))
+    }
+
     /// The source timestamp of the frame [`read_at_with_source_time`] would
     /// latch at `now`, **without** advancing the prune watermark (slice F
     /// #345: an off-clock subtitle sampler must observe the selection the
@@ -689,6 +718,57 @@ impl<T> TileStore<T> {
 #[cfg(test)]
 mod event_clock_tests {
     use super::*;
+
+    #[test]
+    fn preview_only_prunes_to_emitted_time_and_rejects_retimed_progress() {
+        let store = TileStore::with_defaults("late");
+        let paused = SourceFrameTime {
+            pts: MediaTime::from_nanos(123),
+            generation: 1,
+            event_clock: None,
+        };
+        for n in 1..=10_000_i64 {
+            let now = MediaTime::from_nanos(n * 40_000_000);
+            store.publish_arc_with_source_time(Arc::new(n), now, Some(paused));
+            // 25 fps source, one observation each second, no other consumer.
+            if n % 25 == 0 {
+                assert_eq!(
+                    store.latest_preview(Some(now)),
+                    Some((Arc::new(n), paused.pts))
+                );
+            }
+            assert!(store.retained_frames() <= 26);
+        }
+    }
+
+    #[test]
+    fn preview_stamp_soak_preserves_the_engine_latch_across_stalls_and_late_sources() {
+        let store = TileStore::with_defaults("camera");
+        let reference = TileStore::with_defaults("reference");
+        let mut latest = None;
+        for n in 1..=10_000_i64 {
+            let now = MediaTime::from_nanos(n * 20_000_000);
+            if n % 500 < 250 {
+                let stamp = MediaTime::from_nanos(n * 20_000_000 + 200_000_000);
+                store.publish(n, stamp);
+                reference.publish(n, stamp);
+                latest = Some((Arc::new(n), stamp));
+            }
+            let before = store.latch_watermark_seq.load(Ordering::Relaxed);
+            assert_eq!(store.latest_preview(None), latest);
+            let _ = store.peek_picture(MediaTime::from_nanos(now.as_nanos() + 30_000_000_000));
+            assert_eq!(store.latch_watermark_seq.load(Ordering::Relaxed), before);
+            assert_eq!(store.read_at(now).frame(), reference.read_at(now).frame());
+            assert!(store.retained_frames() <= TileStore::<i64>::RING_CAPACITY);
+        }
+        store.clear();
+        assert!(store.latest_preview(None).is_none());
+        store.publish(7, MediaTime::ZERO);
+        assert_eq!(
+            store.latest_preview(None),
+            Some((Arc::new(7), MediaTime::ZERO))
+        );
+    }
 
     #[test]
     fn selected_frame_retains_event_identity_across_mapping_change_and_reconnect() {

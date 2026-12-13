@@ -13,6 +13,8 @@
 import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { HlsPlayer } from '../preview/HlsPlayer';
+import { useSharedPicture } from '../vision/thumbnails';
+import { VisualRouting } from '../vision/VisualRouting';
 import { hlsPlaybackPaths } from '../preview/outputPlayback';
 import { whepAvailable } from '../preview/capabilities';
 import type { JSX } from 'react';
@@ -204,6 +206,7 @@ export function MonitoringPage(): JSX.Element {
         actions={<ConnectionStatus status={status} />}
       />
 
+      <VisualRouting inputs={inputIds} />
       <section aria-labelledby="program-heading">
         <div className="mb-3 flex items-center justify-between gap-2">
           <h2 id="program-heading" className="text-lg font-semibold">
@@ -321,18 +324,19 @@ function InputThumbnail(props: {
   const running =
     !props.demandKnown ||
     (props.demand !== undefined && props.demand.video_running && props.demand.consumers.length > 0);
+  const shared = useSharedPicture(props.id);
   const src = useJpegPreview(
     `/api/v1/preview/inputs/${encodeURIComponent(props.id)}.jpg`,
     1000,
-    !props.open && running,
+    !props.open && running && shared === undefined,
   );
   return (
     <li>
       <Card className="overflow-hidden">
         <div className="relative">
-          {running ? (
+          {running || shared !== undefined ? (
             <PreviewImage
-              src={src}
+              src={shared ?? src}
               alt={t`Preview of input ${props.id}`}
               className="aspect-video w-full bg-black object-contain"
             />

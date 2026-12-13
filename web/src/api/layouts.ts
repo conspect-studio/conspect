@@ -84,6 +84,7 @@ export async function updateLayout(
   id: string,
   input: LayoutInput,
   ifMatch?: string,
+  signal?: AbortSignal,
 ): Promise<LayoutWriteResult> {
   const extraHeaders: Record<string, string> = {};
   if (ifMatch !== undefined && ifMatch !== '') {
@@ -93,6 +94,7 @@ export async function updateLayout(
     params: { path: { id } },
     body: input,
     headers: extraHeaders,
+    ...(signal === undefined ? {} : { signal }),
   });
   if (error !== undefined) {
     throw new LayoutApiError(error.title, error.status, error.detail ?? undefined);
@@ -142,9 +144,11 @@ export interface LayoutWithEtag {
 export async function fetchLayoutWithEtag(
   client: MultiviewApiClient,
   id: string,
+  signal?: AbortSignal,
 ): Promise<LayoutWithEtag> {
   const { data, error, response } = await client.GET('/api/v1/layouts/{id}', {
     params: { path: { id } },
+    ...(signal === undefined ? {} : { signal }),
   });
   if (error !== undefined) {
     throw new LayoutApiError(error.title, error.status, error.detail ?? undefined);

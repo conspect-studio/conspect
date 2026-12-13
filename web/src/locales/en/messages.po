@@ -1589,6 +1589,15 @@ msgstr "Areas & cells"
 msgid "Arm"
 msgstr "Arm"
 
+#: src/vision/VisualRouting.tsx
+msgid "Arm automatic routing"
+msgstr "Arm automatic routing"
+
+#. placeholder {0}: destination.id
+#: src/vision/VisualRouting.tsx
+msgid "Arm automatic routing to {kind} {0}? This can change live output. Only use trusted inputs."
+msgstr "Arm automatic routing to {kind} {0}? This can change live output. Only use trusted inputs."
+
 #: src/events/AutomationPanel.tsx
 msgid "Arm automation? Confirmed ad breaks on this source will switch program output automatically."
 msgstr "Arm automation? Confirmed ad breaks on this source will switch program output automatically."
@@ -1615,6 +1624,7 @@ msgid "Arm vamp exit on {0}"
 msgstr "Arm vamp exit on {0}"
 
 #: src/components/switcher/KeyerStrip.tsx
+#: src/vision/VisualRouting.tsx
 msgid "Armed"
 msgstr "Armed"
 
@@ -1944,6 +1954,10 @@ msgstr "Background fill as a hex color (e.g. #101014)."
 #: src/layout/components/CellsForm.tsx
 msgid "Backward"
 msgstr "Backward"
+
+#: src/vision/VisualRouting.tsx
+msgid "Band height (%)"
+msgstr "Band height (%)"
 
 #: src/events/AutomationPanel.tsx
 msgid "Bars"
@@ -2550,6 +2564,10 @@ msgstr "CDN edge"
 #: src/pages/ProbesPage.tsx
 msgid "Cell"
 msgstr "Cell"
+
+#: src/vision/VisualRouting.tsx
+msgid "Cell (starts at 1)"
+msgstr "Cell (starts at 1)"
 
 #. placeholder {0}: index + 1
 #: src/pages/RoutingPage.tsx
@@ -4409,6 +4427,7 @@ msgid "Desk"
 msgstr "Desk"
 
 #: src/pages/OutputsPage.tsx
+#: src/vision/VisualRouting.tsx
 msgid "Destination"
 msgstr "Destination"
 
@@ -6163,6 +6182,10 @@ msgstr "HLS stream"
 msgid "HLS video (buffered)"
 msgstr "HLS video (buffered)"
 
+#: src/vision/VisualRouting.tsx
+msgid "Hold (3–60 seconds)"
+msgstr "Hold (3–60 seconds)"
+
 #: src/pages/SourcesPage.tsx
 msgid "Hold at 00:00:00"
 msgstr "Hold at 00:00:00"
@@ -6767,6 +6790,10 @@ msgstr "Last contact"
 msgid "Last fetched"
 msgstr "Last fetched"
 
+#: src/vision/VisualRouting.tsx
+msgid "Last qualifying source: {last}. No change sent."
+msgstr "Last qualifying source: {last}. No change sent."
+
 #: src/pages/SwitcherPage.tsx
 msgid "Last received image — live video cannot be verified"
 msgstr "Last received image — live video cannot be verified"
@@ -6778,6 +6805,10 @@ msgstr "Last refresh failed (previous clip kept)"
 #: src/pages/SettingsPage.tsx
 msgid "Last rejected:"
 msgstr "Last rejected:"
+
+#: src/vision/VisualRouting.tsx
+msgid "Last request: {last}. Check the destination for the result."
+msgstr "Last request: {last}. Check the destination for the result."
 
 #: src/pages/DeviceDetailPage.tsx
 #: src/pages/DevicesPage.tsx
@@ -6880,6 +6911,10 @@ msgstr "Layers saved"
 msgid "Layout"
 msgstr "Layout"
 
+#: src/vision/VisualRouting.tsx
+msgid "Layout · insert and shift"
+msgstr "Layout · insert and shift"
+
 #: src/pages/LayoutsPage.tsx
 msgid "Layout applied live"
 msgstr "Layout applied live"
@@ -6891,6 +6926,10 @@ msgstr "layout cell"
 #: src/pages/LayoutsPage.tsx
 msgid "Layout deleted"
 msgstr "Layout deleted"
+
+#: src/vision/VisualRouting.tsx
+msgid "Layout ID"
+msgstr "Layout ID"
 
 #: src/layout/components/GridLayoutEditor.tsx
 #: src/layout/components/LayoutEditor.tsx
@@ -7560,6 +7599,14 @@ msgstr "Luma threshold (0–255)"
 msgid "M/E 1 — Switcher"
 msgstr "M/E 1 — Switcher"
 
+#: src/vision/VisualRouting.tsx
+msgid "M/E 1 · Preview"
+msgstr "M/E 1 · Preview"
+
+#: src/vision/VisualRouting.tsx
+msgid "M/E 1 · Program (live)"
+msgstr "M/E 1 · Program (live)"
+
 #: src/pages/MeshPage.tsx
 msgid "Machines discovered on the local network. This inventory is untrusted and read-only — a peer is never auto-trusted."
 msgstr "Machines discovered on the local network. This inventory is untrusted and read-only — a peer is never auto-trusted."
@@ -7690,6 +7737,10 @@ msgstr "Master gain/mute unavailable: control plane exposes only per-input gain 
 #: src/pages/approved/AudioSurface.tsx
 msgid "master mute unavailable"
 msgstr "master mute unavailable"
+
+#: src/vision/VisualRouting.tsx
+msgid "Match"
+msgstr "Match"
 
 #: src/iptv/Controls.tsx
 msgid "Matching places"
@@ -8514,6 +8565,10 @@ msgstr "No locator configured"
 msgid "No log records match the filter."
 msgstr "No log records match the filter."
 
+#: src/vision/VisualRouting.tsx
+msgid "No match"
+msgstr "No match"
+
 #: src/iptv/Controls.tsx
 msgid "No matching place."
 msgstr "No matching place."
@@ -8577,6 +8632,10 @@ msgstr "No pending change"
 #: src/pages/approved/ShowPage.tsx
 msgid "No planned cue."
 msgstr "No planned cue."
+
+#: src/vision/VisualRouting.tsx
+msgid "No preview inputs available."
+msgstr "No preview inputs available."
 
 #: src/pages/ProbesPage.tsx
 msgid "No probes configured."
@@ -9008,6 +9067,14 @@ msgstr "Observation disabled for this source (events.observe = false in its conf
 #: src/pages/graphics/DataView.tsx
 msgid "Observation product (optional)"
 msgstr "Observation product (optional)"
+
+#: src/vision/VisualRouting.tsx
+msgid "Observe only"
+msgstr "Observe only"
+
+#: src/vision/VisualRouting.tsx
+msgid "Observe only · no changes"
+msgstr "Observe only · no changes"
 
 #: src/events/SourceEventsButton.tsx
 msgid "Observed"
@@ -9629,6 +9696,10 @@ msgstr "PGM: not this source"
 #: src/pages/approved/RoutingSurface.tsx
 msgid "PGM: unconfirmed"
 msgstr "PGM: unconfirmed"
+
+#: src/vision/VisualRouting.tsx
+msgid "Phrase (letters and digits)"
+msgstr "Phrase (letters and digits)"
 
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Pick a destination and a source (or type them below) to plan a take. Plan and Take stay disabled until both are set."
@@ -10758,6 +10829,10 @@ msgstr "Reply"
 msgid "Request headers"
 msgstr "Request headers"
 
+#: src/vision/VisualRouting.tsx
+msgid "Request submitted"
+msgstr "Request submitted"
+
 #: src/pages/OutputsPage.tsx
 msgid "Requested (config)"
 msgstr "Requested (config)"
@@ -11131,6 +11206,10 @@ msgstr "RTT"
 msgid "Rule"
 msgstr "Rule"
 
+#: src/vision/VisualRouting.tsx
+msgid "Rule stopped. Check OCR availability, permissions, input and destination. Verify the route before restarting."
+msgstr "Rule stopped. Check OCR availability, permissions, input and destination. Verify the route before restarting."
+
 #: src/pages/SettingsPage.tsx
 msgid "Run \"Test login\" to enable Premium capture."
 msgstr "Run \"Test login\" to enable Premium capture."
@@ -11230,6 +11309,10 @@ msgstr "Sample rate"
 #: src/pages/AudioPage.tsx
 msgid "Sample rate (Hz)"
 msgstr "Sample rate (Hz)"
+
+#: src/vision/VisualRouting.tsx
+msgid "Samples too slow. Watch fewer inputs."
+msgstr "Samples too slow. Watch fewer inputs."
 
 #: src/components/broadcast/library/VTReferenceSummary.tsx
 #: src/pages/CastPage.tsx
@@ -11353,6 +11436,10 @@ msgstr "Scaler"
 #: src/pages/DevicesPage.tsx
 msgid "Scan for devices"
 msgstr "Scan for devices"
+
+#: src/vision/VisualRouting.tsx
+msgid "Scan from top (%)"
+msgstr "Scan from top (%)"
 
 #: src/pages/DevicesPage.tsx
 msgid "Scan running"
@@ -12087,6 +12174,10 @@ msgstr "started by an operator"
 msgid "Starting"
 msgstr "Starting"
 
+#: src/vision/VisualRouting.tsx
+msgid "Starting local OCR…"
+msgstr "Starting local OCR…"
+
 #: src/preview/SourceStartingNotice.tsx
 msgid "Starting the source… it was idle because nothing was using it."
 msgstr "Starting the source… it was idle because nothing was using it."
@@ -12236,6 +12327,10 @@ msgstr "Stop live item"
 #: src/pages/MediaPlayersPage.tsx
 msgid "Stop player"
 msgstr "Stop player"
+
+#: src/vision/VisualRouting.tsx
+msgid "Stop rule"
+msgstr "Stop rule"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Stop scheduled refresh"
@@ -13215,6 +13310,10 @@ msgstr "The management API, its conventions, the realtime event streams, and whe
 #: src/iptv/MapView.tsx
 msgid "The map could not start on this device. Use the place search and the list instead — they offer everything the map does."
 msgstr "The map could not start on this device. Use the place search and the list instead — they offer everything the map does."
+
+#: src/vision/VisualRouting.tsx
+msgid "The matching source must be available on a mixer input. A Program selection can go straight to air."
+msgstr "The matching source must be available on a mixer input. A Program selection can go straight to air."
 
 #: src/pages/DataPage.tsx
 msgid "The minimum monthly contact that keeps your entitlement live. This is the licensing keep-alive — not analytics — so it carries only what licensing needs."
@@ -14394,6 +14493,10 @@ msgstr "Updated schedule applies after the current refresh finishes."
 msgid "Updated upstream"
 msgstr "Updated upstream"
 
+#: src/vision/VisualRouting.tsx
+msgid "Updates the stored layout and all outputs that follow it. Later sources shift one cell. A new source displaces the last one. Check live destinations before arming."
+msgstr "Updates the stored layout and all outputs that follow it. Later sources shift one cell. A new source displaces the last one. Check live destinations before arming."
+
 #: src/events/SourceEventsButton.tsx
 msgid "UPID"
 msgstr "UPID"
@@ -14605,6 +14708,10 @@ msgstr "Visibility"
 msgid "Visible"
 msgstr "Visible"
 
+#: src/vision/VisualRouting.tsx
+msgid "Visual routing"
+msgstr "Visual routing"
+
 #: src/pages/CastPage.tsx
 msgid "Volume"
 msgstr "Volume"
@@ -14656,6 +14763,10 @@ msgstr "VT transport, graphics, capture and the clip library."
 #: src/preview/PreviewSurface.tsx
 msgid "Waiting for a frame…"
 msgstr "Waiting for a frame…"
+
+#: src/vision/VisualRouting.tsx
+msgid "Waiting for a fresh frame"
+msgstr "Waiting for a fresh frame"
 
 #: src/pages/SwitcherPage.tsx
 msgid "Waiting for a real frame"
@@ -14724,9 +14835,17 @@ msgstr "Warning"
 msgid "Watch / live / channel URL"
 msgstr "Watch / live / channel URL"
 
+#: src/vision/VisualRouting.tsx
+msgid "Watch inputs"
+msgstr "Watch inputs"
+
 #: src/pages/OutputsPage.tsx
 msgid "Watch program"
 msgstr "Watch program"
+
+#: src/vision/VisualRouting.tsx
+msgid "Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule. Stop cannot undo a request already sent."
+msgstr "Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule. Stop cannot undo a request already sent."
 
 #: src/events/AutomationPanel.tsx
 msgid "Watchdog: restore after (seconds)"
@@ -15047,6 +15166,10 @@ msgstr "Working pixel format: <0>nv12</0> (8-bit) or <1>p010</1> (10-bit)."
 #: src/pages/approved/PatchMatrix.tsx
 msgid "would cycle"
 msgstr "would cycle"
+
+#: src/vision/VisualRouting.tsx
+msgid "Would route"
+msgstr "Would route"
 
 #: src/pages/docs/ConfigPage.tsx
 msgid "Writes an HLS playlist and segments to <0>path</0> with a <1>codec</1> and a <2>segment_ms</2> duration."

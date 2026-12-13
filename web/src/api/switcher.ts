@@ -60,11 +60,12 @@ export async function planSwitcher(request: SwitcherRequest, options: RequestOpt
 export async function commandSwitcher(
   action: SwitcherAction,
   request: SwitcherRequest,
-  options: RequestOptions = {},
+  options: RequestOptions & { readonly signal?: AbortSignal } = {},
 ): Promise<SwitcherAccepted> {
   const requestOptions = { ...options, idempotencyKey: options.idempotencyKey ?? newIdempotencyKey() };
   const response = await fetch(apiUrl(requestOptions, `/api/v1/switcher/commands/${action}`), {
     method: 'POST', headers: buildHeaders(requestOptions, true), body: JSON.stringify(request),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
   if (!response.ok) throw await readPendingProblem(response);
   if (response.status !== 202) throw new OperationApiError('Switcher command was not accepted', response.status);
