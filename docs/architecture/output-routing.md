@@ -1,5 +1,13 @@
 # Output routing: route anything to any output
 
+## Monitor wall failed-factory fence (#799)
+
+Risk class: R3. The wall's optional rendition worker shares source frame stores but runs its own cadence, compositor, and encoder. A failed open or encode must disable only that wall factory generation. On every later tick for that same generation, the worker must check the failure fence before composition; it must not spend compose CPU or allocations on discarded pictures. A newly published factory generation may retry. Cell edits within the failed generation do not retry it. Cell-set changes on a healthy session retire its registration and leases before the next generation publishes its dependencies.
+
+This fence does not change the wall clock, source demand, program output, cadence, PTS, or viewer policy. The wall remains warm at cadence while healthy, including with no viewers; this preserves current readiness and is not an idle-viewer power optimization. Viewer-dependent duty, buffer reuse, and unchanged-cell skipping require separate design and measurement. Do not infer cost or continuity from unit tests.
+
+Required evidence before full acceptance: inject open and midstream failures and count subsequent compositions; prove zero compositions after disable and retry on a new factory generation; exercise held picture slots, cell edits, retirement, and authorized dependencies; compare CPU, allocations, sessions, and first-IDR at zero, one, and many viewers; run invariant #1/#10 chaos and soak; preserve paired before/after continuity and resource evidence. No such full evidence is claimed by this change. Production deployment requires the exact reviewed build on mda001 plus the deploy runbook's live service, UI, health, and media checks.
+
 Design note for [ADR-0108](../decisions/ADR-0108-output-routing-matrix.md). Risk class R3: the change
 touches invariants #1 (output clock) and #10 (isolation). Every claim about today's code cites
 `file:line` on `main` at f5f2230e. Every claim about cost cites a command and a number. The spike

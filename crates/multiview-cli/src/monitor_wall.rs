@@ -373,7 +373,12 @@ impl Run {
             if self.refresh_cells() && session.take().is_some() {
                 self.geometry.store(None);
                 self.picture.store(None);
-                failed_for = None;
+                // The failed key is the factory identity, not the layout. Only
+                // a different factory generation may retry after an open/encode
+                // failure; editing cells must not restart known-failed work.
+            }
+            if session.is_none() && failed_for == Some(Arc::as_ptr(factory).addr()) {
+                continue;
             }
             let Some(picture) = compose(&self.config, &self.cells, &self.stores) else {
                 continue;
