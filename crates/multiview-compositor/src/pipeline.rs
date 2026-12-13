@@ -1194,12 +1194,29 @@ pub fn composite_with(
 }
 
 /// The number of worker threads to fan the composite across: the machine's
-/// available parallelism, clamped to `[1, 64]`. Falls back to 1 when the count
-/// is unavailable (the serial path).
+/// available parallelism minus two, clamped to `[1, 8]`. Falls back to 1
+/// when the count is unavailable (the serial path).
 pub(crate) fn auto_thread_count() -> usize {
+    // Each composite call creates scoped threads, so do not fan out across all
+    // quota-visible CPUs: leave two CPUs for the fixed-cadence clock, control,
+    // audio, and codec work that share this process. This is a local cap, not a
+    // host-wide reservation; a shared budget is required before raising it.
     std::thread::available_parallelism()
         .map_or(1, std::num::NonZero::get)
-        .min(64)
+        .saturating_sub(2)
+        .clamp(1, 8)
+}
+
+#[cfg(test)]
+mod cpu_budget_tests {
+    use super::auto_thread_count;
+
+    #[test]
+    fn compositor_workers_leave_headroom_and_have_a_fixed_bound() {
+        // available_parallelism is a process-wide observation and cannot be
+        // changed safely per test; assert the guaranteed policy envelope.
+        assert!((1..=8).contains(&auto_thread_count()));
+    }
 }
 
 /// Below this many canvas pixels the thread-spawn overhead outweighs the win,
