@@ -1193,18 +1193,18 @@ pub fn composite_with(
     )
 }
 
-/// The automatic worker count is `available_parallelism - 2`, saturating at
-/// zero and then clamped to `[1, 8]`. If the count is unavailable, it defaults
-/// to 1. The explicit [`composite_with_threads`] argument has a separate
-/// `[1, 64]` clamp.
+/// The automatic worker count is `available_parallelism` clamped to `[1, 8]`.
+/// If the count is unavailable, it defaults to 1. The explicit
+/// [`composite_with_threads`] argument has a separate `[1, 64]` clamp.
+///
+/// This is a local worker cap, not a reservation of CPUs for other pipeline
+/// work: subtracting two penalizes small hosts and can impair CPU fallback.
 pub(crate) fn auto_thread_count() -> usize {
     auto_thread_count_for(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
 }
 
 fn auto_thread_count_for(available: usize) -> usize {
-    // This is only a local worker cap, not host reservation: at reported counts
-    // 1–2, saturating subtraction and the minimum clamp still yield one worker.
-    available.saturating_sub(2).clamp(1, 8)
+    available.clamp(1, 8)
 }
 
 #[cfg(test)]
@@ -1212,8 +1212,8 @@ mod cpu_budget_tests {
     use super::auto_thread_count_for;
 
     #[test]
-    fn automatic_worker_count_saturates_then_clamps() {
-        for (available, expected) in [(1, 1), (2, 1), (3, 1), (4, 2), (10, 8)] {
+    fn automatic_worker_count_clamps_to_supported_range() {
+        for (available, expected) in [(1, 1), (2, 2), (3, 3), (4, 4), (10, 8), (11, 8), (64, 8)] {
             assert_eq!(
                 auto_thread_count_for(available),
                 expected,
