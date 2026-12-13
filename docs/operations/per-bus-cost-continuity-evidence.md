@@ -32,7 +32,7 @@ Instrumentation must use bounded, nonblocking atomic updates on clock-adjacent p
 
 Record the full source commit, build profile and feature set, Rust/toolchain versions, OS/kernel, CPU model/core count, RAM, GPU model/driver, device telemetry tools, media fixtures and hashes, config, warm-up, duration, and exact commands. Store raw output plus a machine-readable summary. Never label an unavailable metric as zero.
 
-For each supported host, run these input/output cardinalities: 1/1, 4/4, 16/16, 64/64. For each cardinality, run identical and distinct keys, CPU-only and available GPU paths, with instrumentation enabled and disabled. Use deterministic synthetic media and known expected stage counts. Preserve the same config, fixtures, quality, output cadence, and functional checks in paired runs.
+For each supported host, run 1, 4, 16, and 64 inputs with 1, 4, and 16 outputs. Do not imply a paired input/output matrix: the issue specifies separate cardinality sets, and 64 outputs are not required. For each relevant input/output combination, run identical and distinct keys, CPU-only and available GPU paths, with instrumentation enabled and disabled. Use deterministic synthetic media and known expected stage counts. Preserve the same config, fixtures, quality, output cadence, and functional checks in paired runs.
 
 Measure process-tree CPU time and peak resident memory; allocations when supported; GPU engine utilization, sessions, VRAM and transfer bytes when supported; and per-stage durations, queue ages, logical/unique bytes, and media outcome counts. Capture output PTS/DTS and decoded media continuity. Compare counters to synthetic known counts and independent process/device measurements. Do not substitute aggregate CPU use or `frames == ticks` for useful-media evidence.
 
@@ -58,7 +58,7 @@ This probe records what the unmodified binary did on the development build host.
 | 16 | 0 | 5.64 | 23.12 | 0.84 | 313296 | 150 frames, never faltered |
 | 64 | 1 | 27.30 | 38.23 | 1.94 | 334648 | none: `output bake-consumer: encoder consumer failed to stop within bounded teardown` |
 
-The 64-input failure is one observation on an overloaded host. Its cause is not established; reproduce it on an idle host before you treat it as a product defect. CPU time differs between rows by host contention as much as by cardinality, so no per-input cost follows from this table.
+The 64-input failure is one observation on an overloaded host. Its cause is not established; reproduce it on an idle host before you treat it as a product defect. CPU time differs between rows, but this single run/configuration cannot separate the effects of host contention from input cardinality. No per-input cost or contribution from either factor follows from this table.
 
 Not measured: 4 or 16 outputs, distinct keys, GPU paths, instrumentation on/off (no census exists), per-bus counters, allocations, retained bytes, queue age, decoded continuity, PTS/DTS, and paired before/after results.
 
