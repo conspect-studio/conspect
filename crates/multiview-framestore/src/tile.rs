@@ -638,18 +638,24 @@ impl<T> TileStore<T> {
 
     /// Observe the producer tail without latching ahead of the output. Only
     /// the last *emitted* tick can prune history, including preview-only tiles.
-    /// Prefer original picture PTS to detect repeats when producers supply it.
+    /// A heartbeat that republishes the same allocation is not a new picture.
+    /// The preceding tail is retained across normal prune (including when
+    /// the output has already latched it). No hash, allocation or producer work.
     #[must_use]
-    pub fn latest_preview(&self, emitted: Option<MediaTime>) -> Option<(Arc<T>, MediaTime)> {
+    pub fn latest_preview(
+        &self,
+        emitted: Option<MediaTime>,
+    ) -> Option<(Arc<T>, Option<MediaTime>)> {
         let ring = self.ring.load();
         if let Some(pts) = emitted {
             let _ = self.latch_and_advance(&ring, pts);
         }
-        let entry = ring.last()?;
-        Some((
-            Arc::clone(&entry.frame),
-            entry.source_time.map_or(entry.at, |source| source.pts),
-        ))
+        let (entry, earlier) = ring.split_last()?;
+        let held = earlier
+            .last()
+            .is_some_and(|prev| Arc::ptr_eq(&prev.frame, &entry.frame));
+        let stamp = (!held).then(|| entry.source_time.map_or(entry.at, |source| source.pts));
+        Some((Arc::clone(&entry.frame), stamp))
     }
 
     /// Ordinary preview preserves the held/slate policy without advancing time
@@ -734,7 +740,7 @@ mod event_clock_tests {
             if n % 25 == 0 {
                 assert_eq!(
                     store.latest_preview(Some(now)),
-                    Some((Arc::new(n), paused.pts))
+                    Some((Arc::new(n), Some(paused.pts)))
                 );
             }
             assert!(store.retained_frames() <= 26);
@@ -752,7 +758,7 @@ mod event_clock_tests {
                 let stamp = MediaTime::from_nanos(n * 20_000_000 + 200_000_000);
                 store.publish(n, stamp);
                 reference.publish(n, stamp);
-                latest = Some((Arc::new(n), stamp));
+                latest = Some((Arc::new(n), Some(stamp)));
             }
             let before = store.latch_watermark_seq.load(Ordering::Relaxed);
             assert_eq!(store.latest_preview(None), latest);
@@ -766,7 +772,7 @@ mod event_clock_tests {
         store.publish(7, MediaTime::ZERO);
         assert_eq!(
             store.latest_preview(None),
-            Some((Arc::new(7), MediaTime::ZERO))
+            Some((Arc::new(7), Some(MediaTime::ZERO)))
         );
     }
 

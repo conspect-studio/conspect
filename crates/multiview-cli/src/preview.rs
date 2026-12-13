@@ -254,7 +254,10 @@ impl PreviewProvider for CliPreviewProvider {
         let stores = self.stores.load();
         let store = stores.get(id)?;
         let (frame, stamp) = store.latest_preview(self.emitted_pts())?;
-        Some((self.encode(&frame, quality)?, Some(stamp.as_nanos())))
+        Some((
+            self.encode(&frame, quality)?,
+            stamp.map(MediaTime::as_nanos),
+        ))
     }
 
     fn wall(&self) -> Option<multiview_control::preview::WallGeometry> {
