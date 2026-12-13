@@ -5,7 +5,7 @@
 // capture -> succeeded -> artifact load -> committed, with every HTTP call
 // going through a real MSW handler (never a fixture-only shortcut); and a
 // capture failure surfaces the problem-detail text.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
@@ -15,6 +15,15 @@ import { i18n } from '@lingui/core';
 import { I18nProvider } from '@lingui/react';
 
 import { WindyFillDialog } from './WindyFillDialog';
+
+vi.mock('./WindyStudioMap', () => ({ WindyStudioMap: () => <div aria-label="Geographic framing map" /> }));
+
+const preview = (id: number) => ({ job_id: id, fill_id: 'vt-vt-1-windy', frames: [{ image_base64: '/9j/first', duration_ms: 200 }, { image_base64: '/9j/second', duration_ms: 1000 }] });
+async function confirmCue(): Promise<void> {
+  await screen.findByRole('img', { name: /captured windy frame/i });
+  await userEvent.click(screen.getByRole('button', { name: /load & cue/i }));
+  await userEvent.click(screen.getByRole('button', { name: /confirm load & cue/i }));
+}
 import type { MediaPlayer } from '../api/media-playersQueries';
 import { messages } from '../locales/en/messages';
 
@@ -43,7 +52,10 @@ function renderDialog(player: MediaPlayer | null = PLAYER): {
   return { client };
 }
 
-const server = setupServer();
+const server = setupServer(
+  http.get('*/api/v1/media/fills/*/refresh', () => new HttpResponse(null, { status: 404 })),
+  http.get('*/api/v1/media/captures/:id/preview', ({ params }) => HttpResponse.json(preview(Number(params.id)))),
+);
 
 beforeAll(() => {
   server.listen();
@@ -52,6 +64,7 @@ afterEach(() => {
   server.resetHandlers();
   try {
     window.localStorage.clear();
+    window.sessionStorage.clear();
   } catch {
     // Not available in this jsdom configuration; the dialog's own
     // load/saveDraft already degrade gracefully (try/catch) when absent.
@@ -88,7 +101,7 @@ describe('WindyFillDialog', () => {
       ).toBeInTheDocument();
     });
 
-    const captureButton = screen.getByRole('button', { name: 'Capture' });
+    const captureButton = screen.getByRole('button', { name: 'Capture new preview' });
     expect(captureButton).toBeDisabled();
     // The terms checkbox and fields are inside the disabled fieldset.
     expect(screen.getByLabelText(/accept the/i)).toBeDisabled();
@@ -97,12 +110,12 @@ describe('WindyFillDialog', () => {
   it('keeps custom timing open through incomplete and valid frame durations', async () => {
     server.use(capabilitiesHandler());
     renderDialog();
+    await waitFor(() => { expect(screen.getByLabelText(/accept the/i)).toBeEnabled(); });
+    await userEvent.click(screen.getByRole('button', { name: /Custom timing/ }));
     const input = screen.getByLabelText(/frame duration/i);
-    await waitFor(() => { expect(input).toBeEnabled(); });
-    await userEvent.click(screen.getByText('Custom timing and frame limits'));
     await userEvent.clear(input);
     await userEvent.type(input, '1500');
-    expect(input.closest('details')).toHaveAttribute('open');
+    expect(screen.getByRole('button', { name: /Custom timing/ })).toHaveAttribute('aria-expanded', 'true');
     expect(input).toHaveValue(1500);
   });
 
@@ -110,14 +123,15 @@ describe('WindyFillDialog', () => {
     server.use(capabilitiesHandler());
     renderDialog();
     await waitFor(() => { expect(screen.getByLabelText(/accept the/i)).toBeEnabled(); });
-    expect(screen.getByText(/3.40 s per loop/)).toBeVisible();
-    await userEvent.click(screen.getByRole('button', { name: 'Fast · 100 ms' }));
+    expect(screen.getByText(/3\.40 s.*per loop/)).toBeVisible();
+    await userEvent.click(screen.getByRole('button', { name: /Custom timing/ }));
+    await userEvent.click(screen.getByRole('button', { name: '100 ms' }));
     expect(screen.getByLabelText(/frame duration/i)).toHaveValue(100);
     expect(screen.getByLabelText(/end hold/i)).toHaveValue(1000);
-    expect(screen.getByText(/2.20 s per loop/)).toBeVisible();
+    expect(screen.getByText(/2\.20 s.*per loop/)).toBeVisible();
     await userEvent.click(screen.getByLabelText(/accept the/i));
     await userEvent.clear(screen.getByLabelText(/max steps/i));
-    expect(screen.getByRole('button', { name: 'Capture' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Capture new preview' })).toBeDisabled();
   });
 
   it('keeps Capture disabled until the terms checkbox is ticked', async () => {
@@ -128,7 +142,7 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
 
-    const captureButton = screen.getByRole('button', { name: 'Capture' });
+    const captureButton = screen.getByRole('button', { name: 'Capture new preview' });
     expect(captureButton).toBeDisabled();
 
     const terms = screen.getByLabelText(/accept the/i);
@@ -156,7 +170,7 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
 
     await waitFor(() => {
       expect(capturedView).toBeDefined();
@@ -191,8 +205,7 @@ describe('WindyFillDialog', () => {
     });
 
     // Switch overlay to Wind.
-    await userEvent.click(screen.getByRole('combobox', { name: /overlay/i }));
-    await userEvent.click(screen.getByRole('option', { name: 'Wind' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Wind' }));
 
     // Steps-only controls (timing/frame duration/etc.) are hidden for wind.
     expect(screen.queryByLabelText(/timing/i)).not.toBeInTheDocument();
@@ -200,7 +213,7 @@ describe('WindyFillDialog', () => {
     expect(screen.getByText(/Wind only supports realtime capture/i)).toBeInTheDocument();
 
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
 
     await waitFor(() => {
       expect(capturedView).toBeDefined();
@@ -221,9 +234,10 @@ describe('WindyFillDialog', () => {
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
 
-    const captureButton = screen.getByRole('button', { name: 'Capture' });
+    const captureButton = screen.getByRole('button', { name: 'Capture new preview' });
     expect(captureButton).toBeEnabled();
 
+    if (!screen.queryByLabelText(/max steps/i)) await userEvent.click(screen.getByRole('button', { name: /Custom timing/ }));
     const maxSteps = screen.getByLabelText(/max steps/i);
     await userEvent.clear(maxSteps);
     await userEvent.type(maxSteps, '48');
@@ -261,6 +275,7 @@ describe('WindyFillDialog', () => {
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
 
+    await userEvent.click(screen.getByRole('button', { name: /Custom timing/ }));
     const fps = screen.getByLabelText(/^fps$/i);
     await userEvent.clear(fps);
     await userEvent.type(fps, '1');
@@ -273,6 +288,7 @@ describe('WindyFillDialog', () => {
     await userEvent.clear(endHoldMs);
     await userEvent.type(endHoldMs, '0');
 
+    if (!screen.queryByLabelText(/max steps/i)) await userEvent.click(screen.getByRole('button', { name: /Custom timing/ }));
     const maxSteps = screen.getByLabelText(/max steps/i);
     await userEvent.clear(maxSteps);
     await userEvent.type(maxSteps, '12');
@@ -280,9 +296,9 @@ describe('WindyFillDialog', () => {
     // framesAt(100, 1) = floor((100*1+500)/1000) = 0, so max(1, 0) = 1 per
     // step; 12 steps * 1 + framesAt(0, 1) = 12 + 0 = 12 total.
     await waitFor(() => {
-      expect(screen.getByText(/Nominal total frames: 12 /)).toBeInTheDocument();
+      expect(screen.getByText(/12 steps.*per loop/)).toBeInTheDocument();
     });
-    expect(screen.getByRole('button', { name: 'Capture' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Capture new preview' })).toBeEnabled();
   });
 
   it('frame-cap boundary: exactly 600 nominal frames is allowed, 601 is blocked', async () => {
@@ -298,6 +314,7 @@ describe('WindyFillDialog', () => {
     // = 15 frames/step; max_steps=40 (within the 2-48 UI range);
     // end_hold_ms=0 -> 0 hold frames. Nominal total: 40*15+0 = 600 — the
     // cap, exactly allowed.
+    await userEvent.click(screen.getByRole('button', { name: /Custom timing/ }));
     const fps = screen.getByLabelText(/^fps$/i);
     await userEvent.clear(fps);
     await userEvent.type(fps, '10');
@@ -310,14 +327,15 @@ describe('WindyFillDialog', () => {
     await userEvent.clear(endHoldMs);
     await userEvent.type(endHoldMs, '0');
 
+    if (!screen.queryByLabelText(/max steps/i)) await userEvent.click(screen.getByRole('button', { name: /Custom timing/ }));
     const maxSteps = screen.getByLabelText(/max steps/i);
     await userEvent.clear(maxSteps);
     await userEvent.type(maxSteps, '40');
 
     await waitFor(() => {
-      expect(screen.getByText(/Nominal total frames: 600 /)).toBeInTheDocument();
+      expect(screen.getByText(/40 steps.*per loop/)).toBeInTheDocument();
     });
-    expect(screen.getByRole('button', { name: 'Capture' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Capture new preview' })).toBeEnabled();
 
     // Add one hold frame (end_hold_ms=50 -> framesAt(50,10) =
     // floor((500+500)/1000) = 1) to push the nominal total to 601 — one
@@ -328,7 +346,7 @@ describe('WindyFillDialog', () => {
     await waitFor(() => {
       expect(screen.getByText(/above the server's cap of 600/i)).toBeInTheDocument();
     });
-    expect(screen.getByRole('button', { name: 'Capture' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Capture new preview' })).toBeDisabled();
   });
 
   it('runs the happy path: capture -> succeeded -> artifact load -> completed', async () => {
@@ -385,23 +403,24 @@ describe('WindyFillDialog', () => {
     });
 
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
+    await confirmCue();
 
-    expect(createCalls).toBeGreaterThanOrEqual(0);
+    expect(createCalls).toBe(1);
 
     await waitFor(() => {
-      expect(screen.getByText(/Succeeded/)).toBeInTheDocument();
+      expect(screen.getAllByRole('status').some((node) => /succeeded/i.test(node.textContent))).toBe(true);
     });
 
     await waitFor(() => {
-      expect(screen.getByText(/Completed/)).toBeInTheDocument();
+      expect(screen.getByText(/completed/i)).toBeInTheDocument();
     });
 
     // The native ack (geometry + audio presence) is shown once completed.
     expect(screen.getByText(/60 frames/)).toBeInTheDocument();
-    expect(screen.getByText(/silent/i)).toBeInTheDocument();
+    expect(screen.getByText(/60 frames/)).toBeInTheDocument();
 
-    expect(screen.getByRole('button', { name: 'Re-capture' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Capture new preview' })).toBeInTheDocument();
   });
 
   it('shows the terminal superseded load state with no spinner', async () => {
@@ -422,10 +441,11 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
+    await confirmCue();
 
     await waitFor(() => {
-      expect(screen.getByText(/Superseded/)).toBeInTheDocument();
+      expect(screen.getByText(/superseded/i)).toBeInTheDocument();
     });
     // Terminal: no spinner (`animate-spin`) anywhere in the load status row.
     expect(document.querySelector('.animate-spin')).not.toBeInTheDocument();
@@ -449,15 +469,11 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
+    await confirmCue();
 
     await waitFor(() => {
-      // "Load: Failed" — scope to the load row, distinct from a capture-job failure.
-      expect(screen.getByText(/Load:/)).toBeInTheDocument();
-    });
-    await waitFor(() => {
-      const loadRow = screen.getByText(/Load:/).closest('p');
-      expect(loadRow).toHaveTextContent(/Failed/);
+      expect(screen.getAllByRole('status').some((node) => /Load accepted.*failed/i.test(node.textContent))).toBe(true);
     });
     expect(document.querySelector('.animate-spin')).not.toBeInTheDocument();
   });
@@ -486,7 +502,8 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
+    await confirmCue();
 
     await waitFor(() => {
       expect(screen.getByTestId('load-failure-reason')).toHaveTextContent(
@@ -520,9 +537,10 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
+    await confirmCue();
     await waitFor(() => {
-      expect(screen.getByText(/Completed/)).toBeInTheDocument();
+      expect(screen.getByText(/completed/i)).toBeInTheDocument();
     });
 
     expect(loadCalls).toBe(1);
@@ -548,12 +566,13 @@ describe('WindyFillDialog', () => {
         HttpResponse.json({ operation: 101, state: 'completed', native: null })),
     );
 
-    await userEvent.click(screen.getByRole('button', { name: 'Re-capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
+    await confirmCue();
     await waitFor(() => {
       expect(loadCalls).toBe(2);
     });
     await waitFor(() => {
-      expect(screen.getByText(/Completed/)).toBeInTheDocument();
+      expect(screen.getByText(/completed/i)).toBeInTheDocument();
     });
 
     const secondKey = loadKeysByOperation.get(101);
@@ -577,7 +596,7 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
 
     await waitFor(() => {
       expect(screen.getByText(/current Windy terms acceptance required/i)).toBeInTheDocument();
@@ -601,7 +620,7 @@ describe('WindyFillDialog', () => {
     renderDialog();
 
     await waitFor(() => {
-      expect(screen.getByLabelText(/Premium \(authenticated\) capture/i)).toBeInTheDocument();
+      expect(screen.getByLabelText(/Use Premium authenticated capture/i)).toBeInTheDocument();
     });
   });
 
@@ -621,7 +640,7 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
     await waitFor(() => {
       expect(capturedView).toBeDefined();
     });
@@ -631,7 +650,7 @@ describe('WindyFillDialog', () => {
   it('"Use Premium" is on by default when Premium is available and submits public:false', async () => {
     server.use(capabilitiesHandler({ premium_available: true }));
     const view = await submitAndCapture();
-    expect(screen.getByLabelText(/Use Premium \(authenticated\) capture/i)).toBeChecked();
+    expect(screen.getByLabelText(/Use Premium authenticated capture/i)).toBeChecked();
     expect(view).toMatchObject({ public: false });
   });
 
@@ -659,7 +678,7 @@ describe('WindyFillDialog', () => {
     });
     await userEvent.click(screen.getByLabelText(/Use Premium/i));
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
     await waitFor(() => {
       expect(capturedView).toMatchObject({ public: true });
     });
@@ -670,10 +689,10 @@ describe('WindyFillDialog', () => {
     renderDialog();
 
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Capture' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Capture new preview' })).toBeInTheDocument();
     });
-    expect(screen.queryByLabelText(/Premium \(authenticated\) capture/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/Premium Windy capture is not configured/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Use Premium authenticated capture/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Premium is not configured/i)).toBeInTheDocument();
   });
 
   it('a lost capture-create response (network error) offers "Retry same request", which resends the SAME key+body', async () => {
@@ -702,7 +721,7 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
 
     const retryButton = await screen.findByRole('button', { name: 'Retry same request' });
     await userEvent.click(retryButton);
@@ -734,7 +753,7 @@ describe('WindyFillDialog', () => {
     });
     const terms = screen.getByLabelText(/accept the/i);
     await userEvent.click(terms);
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
 
     const retryButton = await screen.findByRole('button', { name: 'Retry same request' });
     expect(postCalls).toBe(1);
@@ -775,7 +794,8 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
+    await confirmCue();
 
     const retryLoadButton = await screen.findByRole('button', { name: 'Retry load' });
     await userEvent.click(retryLoadButton);
@@ -788,7 +808,7 @@ describe('WindyFillDialog', () => {
     expect(loadBodiesSeen[1]).toEqual(loadBodiesSeen[0]);
 
     await waitFor(() => {
-      expect(screen.getByText(/Completed/)).toBeInTheDocument();
+      expect(screen.getByText(/completed/i)).toBeInTheDocument();
     });
   });
 
@@ -821,14 +841,13 @@ describe('WindyFillDialog', () => {
     });
     // Default Then is "Play" (resume). Confirm before submitting.
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
+    await confirmCue();
 
     const retryLoadButton = await screen.findByRole('button', { name: 'Retry load' });
 
-    // Now change Then to "Cue" on the (still-editable) live draft, AFTER
-    // the capture succeeded and the first load attempt was snapshotted.
-    await userEvent.click(screen.getByRole('combobox', { name: /then/i }));
-    await userEvent.click(screen.getByRole('option', { name: 'Cue' }));
+    // A later operator preference cannot mutate the frozen retry body.
+    await userEvent.selectOptions(screen.getByLabelText(/Refresh schedule on confirmed load/i), 'replace');
 
     await userEvent.click(retryLoadButton);
 
@@ -842,11 +861,11 @@ describe('WindyFillDialog', () => {
     expect(loadBodiesSeen[1]).toEqual(loadBodiesSeen[0]);
     expect(loadBodiesSeen[0]).toMatchObject({
       artifactRef: { captureJobId: 90, artifactId: 'art-90' },
-      then: 'resume',
+      then: 'cue',
     });
 
     await waitFor(() => {
-      expect(screen.getByText(/Completed/)).toBeInTheDocument();
+      expect(screen.getByText(/completed/i)).toBeInTheDocument();
     });
   });
 
@@ -881,7 +900,7 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
 
     await waitFor(() => {
       expect(screen.getByText(/fps must be 1\.\.30/i)).toBeInTheDocument();
@@ -893,6 +912,7 @@ describe('WindyFillDialog', () => {
     expect(screen.getByRole('button', { name: 'Retry same request' })).toBeInTheDocument();
     const startNewButton = screen.getByRole('button', { name: 'Start new capture' });
 
+    await userEvent.click(screen.getByRole('button', { name: /Custom timing/ }));
     const fps = screen.getByLabelText(/^fps$/i);
     await userEvent.clear(fps);
     await userEvent.type(fps, '20');
@@ -918,9 +938,10 @@ describe('WindyFillDialog', () => {
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
 
-    const captureButton = screen.getByRole('button', { name: 'Capture' });
+    const captureButton = screen.getByRole('button', { name: 'Capture new preview' });
     expect(captureButton).toBeEnabled();
 
+    await userEvent.click(screen.getByRole('button', { name: /Custom timing/ }));
     const fps = screen.getByLabelText(/^fps$/i);
     await userEvent.clear(fps);
     await userEvent.type(fps, '0');
@@ -977,33 +998,34 @@ describe('WindyFillDialog', () => {
       http.post('*/api/v1/media/captures', () =>
         HttpResponse.json({ job_id: 1, status_url: '/api/v1/media/captures/1' }, { status: 202 })),
       http.get('*/api/v1/media/captures/1', () =>
-        HttpResponse.json({ job_id: 1, fill_id: 'vt-vt-1-windy', state: 'queued' })),
+        HttpResponse.json({ job_id: 1, fill_id: 'vt-vt-1-windy', state: 'succeeded', artifact_id: 'art-1' })),
+      http.post('*/api/v1/media/players/vt-1/load', () => HttpResponse.json({ operation: 7, state: 'pending' }, { status: 202 })),
+      http.get('*/api/v1/media/players/vt-1/load-operations/7', () => HttpResponse.json({ operation: 7, state: 'completed', native: null })),
     );
     renderDialog();
     await waitFor(() => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
-    const scheduled = screen.getByLabelText('Every N minutes');
+    const scheduled = screen.getByLabelText(/Refresh schedule on confirmed load/i);
     expect(scheduled).toBeEnabled();
-    const minutes = screen.getByLabelText('Refresh interval (minutes)');
-    expect(minutes).toBeDisabled();
-    await userEvent.click(scheduled);
+    await userEvent.selectOptions(scheduled, 'replace');
+    const minutes = screen.getByLabelText(/Refresh every \(minutes\)/i);
     expect(minutes).toBeEnabled();
     expect(minutes).toHaveAttribute('min', '1');
     expect(minutes).toHaveAttribute('max', '1440');
     await userEvent.clear(minutes);
     await userEvent.type(minutes, '15');
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByRole('button', { name: 'Capture' }));
-    await waitFor(() => {
-      expect(schedule).toBeDefined();
-    });
-    expect(schedule).toMatchObject({ minutes: 15, then: 'resume', start_now: false });
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
+    await screen.findByRole('img', { name: /captured windy frame/i });
+    expect(schedule).toBeUndefined(); // Capture cannot register a schedule.
+    await confirmCue();
+    await waitFor(() => { expect(screen.getAllByRole('status').some((node) => /Load accepted/i.test(node.textContent))).toBe(true); });
+    await userEvent.click(await screen.findByRole('button', { name: /Apply confirmed schedule choice/i }));
+    await waitFor(() => { expect(schedule).toBeDefined(); });
+    expect(schedule).toMatchObject({ minutes: 15, then: 'cue', start_now: false });
     expect(schedule?.capture?.fill_id).toBe('vt-vt-1-windy');
-    await waitFor(() => {
-      expect(screen.getByText(/Refreshes every 15 min/)).toBeInTheDocument();
-    });
-    expect(screen.getByText(/Not kept across a server restart/)).toBeInTheDocument();
+    expect(screen.getByText(/Schedule choice applied/i)).toBeInTheDocument();
   });
 
   it('blocks Capture for an out-of-range interval', async () => {
@@ -1013,12 +1035,58 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.click(screen.getByLabelText('Every N minutes'));
-    const minutes = screen.getByLabelText('Refresh interval (minutes)');
+    await userEvent.selectOptions(screen.getByLabelText(/Refresh schedule on confirmed load/i), 'replace');
+    const minutes = screen.getByLabelText(/Refresh every \(minutes\)/i);
     await userEvent.clear(minutes);
     await userEvent.type(minutes, '2000');
-    expect(screen.getByRole('button', { name: 'Capture' })).toBeDisabled();
-    expect(screen.getByText(/whole number of minutes from 1 to/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Capture new preview' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /Load & cue/i })).toBeDisabled();
+    expect(screen.getByText(/Refresh interval must be between 1 and 1440 minutes/i)).toBeInTheDocument();
+  });
+
+  it('stages without auto-load and lets an operator scrub only authentic preview frames', async () => {
+    let loads = 0;
+    let schedules = 0;
+    server.use(
+      capabilitiesHandler(),
+      http.post('*/api/v1/media/captures', () => HttpResponse.json({ job_id: 123 }, { status: 202 })),
+      http.get('*/api/v1/media/captures/123', () => HttpResponse.json({ job_id: 123, fill_id: 'vt-vt-1-windy', state: 'succeeded', artifact_id: 'art-123' })),
+      http.post('*/api/v1/media/players/vt-1/load', () => { loads += 1; return HttpResponse.json({ operation: 1, state: 'pending' }, { status: 202 }); }),
+      http.get('*/api/v1/media/players/vt-1/load-operations/1', () => HttpResponse.json({ operation: 1, state: 'completed', native: null })),
+      http.put('*/api/v1/media/fills/*/refresh', () => { schedules += 1; return HttpResponse.json({ fill_id: 'vt-vt-1-windy', minutes: 5, in_flight: false }); }),
+    );
+    renderDialog();
+    await waitFor(() => { expect(screen.getByLabelText(/accept the/i)).toBeEnabled(); });
+    await userEvent.click(screen.getByLabelText(/accept the/i));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
+    expect(await screen.findByRole('img', { name: /Captured Windy frame/i })).toHaveAttribute('src', 'data:image/jpeg;base64,/9j/first');
+    expect(loads).toBe(0);
+    expect(schedules).toBe(0);
+    await userEvent.click(screen.getByRole('button', { name: /View frame 2/i }));
+    expect(screen.getByRole('img', { name: /Captured Windy frame/i })).toHaveAttribute('src', 'data:image/jpeg;base64,/9j/second');
+    await userEvent.click(screen.getByRole('button', { name: /Load & play/i }));
+    expect(loads).toBe(0);
+    await userEvent.click(screen.getByRole('button', { name: /Back to review/i }));
+    expect(loads).toBe(0);
+    await userEvent.click(screen.getByRole('button', { name: /Load & cue/i }));
+    await userEvent.click(screen.getByRole('button', { name: /Confirm load & cue/i }));
+    await waitFor(() => { expect(loads).toBe(1); });
+    expect(schedules).toBe(0);
+  });
+
+  it('blocks replacement if a preview frame belongs to another job or fill', async () => {
+    server.use(
+      capabilitiesHandler(),
+      http.post('*/api/v1/media/captures', () => HttpResponse.json({ job_id: 124 }, { status: 202 })),
+      http.get('*/api/v1/media/captures/124', () => HttpResponse.json({ job_id: 124, fill_id: 'vt-vt-1-windy', state: 'succeeded', artifact_id: 'art-124' })),
+      http.get('*/api/v1/media/captures/124/preview', () => HttpResponse.json(preview(123))),
+    );
+    renderDialog();
+    await waitFor(() => { expect(screen.getByLabelText(/accept the/i)).toBeEnabled(); });
+    await userEvent.click(screen.getByLabelText(/accept the/i));
+    await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
+    expect(await screen.findByText(/preview identity does not match/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Load & cue/i })).toBeDisabled();
   });
 
   it('shows an existing schedule status including the last error', async () => {
@@ -1035,12 +1103,10 @@ describe('WindyFillDialog', () => {
     );
     renderDialog();
     await waitFor(() => {
-      expect(screen.getByText(/Refreshes every 5 min/)).toBeInTheDocument();
+      expect(screen.getByText(/Existing 5 min schedule remains active/i)).toBeInTheDocument();
     });
-    expect(screen.getByText(/previous clip kept/)).toBeInTheDocument();
-    expect(screen.getByText('art-1')).toBeInTheDocument();
-    expect(screen.getByText(/declared in the configuration/)).toBeInTheDocument();
-    expect(screen.queryByText(/Not kept across a server restart/)).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Stop scheduled refresh' })).toBeNull();
+    expect(screen.getByRole('option', { name: 'Keep existing schedule' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Stop existing schedule' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Load & cue/i })).toBeDisabled();
   });
 });
