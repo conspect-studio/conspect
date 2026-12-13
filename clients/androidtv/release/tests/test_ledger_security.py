@@ -7,6 +7,8 @@ import hashlib
 import io
 import json
 import os
+import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -167,15 +169,125 @@ class LedgerPaths(Tmp):
         self.refused(lambda: ledger.put(row(8)))
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def forge(self):
+        """Replace the row name with an uploaded, verified row that this publisher never wrote."""
+        other = self.dir / "forged"
+        other.write_bytes(pr.Ledger.encode(row(7, "uploaded", sha256="e" * 64, verified=True)))
+        other.replace(self.path)
+
+    def after(self, name: str, action):
+        """Run `action` once, just after the first call of `os.<name>`."""
+        real = getattr(os, name) if hasattr(os, name) else getattr(ledger_fs, name)
+        owner = os if hasattr(os, name) else ledger_fs
+        done = []
+
+        def wrapper(*args, **kwargs):
+            result = real(*args, **kwargs)
+            if not done:
+                done.append(True)
+                action()
+            return result
+
+        patch = mock.patch.object(owner, name, wrapper)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def assert_row_not_trusted(self):
+        fresh = pr.Ledger(self.root)  # a later run, with no state from the failed one
+        self.refused(lambda: fresh.get(PKG, 7))
+        self.refused(lambda: fresh.rows(PKG))
+        self.refused(lambda: fresh.put(row(7, "committed")))
+
+    def test_new_row_replaced_after_the_link_is_never_trusted(self):
+        ledger = pr.Ledger(self.root)
+        self.after("link", self.forge)
+        self.refused(lambda: ledger.put(row(7)))
+        self.assert_row_not_trusted()
+
+    def test_row_replaced_after_the_exchange_is_never_trusted(self):
+        ledger = pr.Ledger(self.root)
+        ledger.put(row(7))
+        self.after("_rename_exchange", self.forge)
+        self.refused(lambda: ledger.put(row(7, "uploaded")))
+        self.assert_row_not_trusted()
+
+    def test_row_forged_before_the_link_or_exchange_is_never_trusted(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                self.root = self.dir / f"ledger-{existing}"
+                self.path = self.root / PKG / "7.json"
+                ledger = pr.Ledger(self.root)
+                if existing:
+                    ledger.put(row(7))
+                else:
+                    self.path.parent.mkdir(parents=True)
+                with mock.patch.object(ledger_fs, "_write_all", lambda fd, data: self.forge()):
+                    self.refused(lambda: ledger.put(row(7, "uploaded")))
+                self.assert_row_not_trusted()
+
+    def test_interrupted_write_is_never_trusted(self):
+        def die():
+            raise KeyboardInterrupt
+
+        ledger = pr.Ledger(self.root)
+        self.after("link", die)
+        with self.assertRaises(KeyboardInterrupt):
+            ledger.put(row(7))
+        self.assert_row_not_trusted()
+
+    def test_successful_writes_leave_no_marker(self):
+        ledger = pr.Ledger(self.root)
+        ledger.put(row(7))
+        ledger.put(row(7, "uploaded"))
+        self.assertEqual(os.listdir(self.root), [PKG])
+        self.assertEqual(pr.Ledger(self.root).get(PKG, 7)["state"], "uploaded")
+
+    def test_temporary_row_is_private(self):
+        modes = []
+        real = os.link
+
+        def link(src, dst, **kwargs):
+            modes.append(os.stat(src, dir_fd=kwargs["src_dir_fd"]).st_mode & 0o777)
+            return real(src, dst, **kwargs)
+
+        previous = os.umask(0)
+        self.addCleanup(os.umask, previous)
+        with mock.patch.object(os, "link", link):
+            pr.Ledger(self.root).put(row(7))
+        self.assertEqual(modes, [0o600])
+
     def test_sync_failures_leave_no_temporary_files(self):
         ledger = pr.Ledger(self.root)
         ledger.put(row(7))
-        with mock.patch.object(os, "fsync", side_effect=OSError("disk")):
+        real = os.fsync
+
+        def fail_on_files(fd):  # directories sync, so the failure lands on the temporary row itself
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("disk")
+            real(fd)
+
+        with mock.patch.object(os, "fsync", fail_on_files):
             for code, state in ((7, "uploaded"), (8, "uploading")):
                 with self.assertRaises(OSError):
                     ledger.put(row(code, state))
         self.assertEqual(os.listdir(self.path.parent), ["7.json"])
         self.assertEqual(json.loads(self.path.read_text())["state"], "uploading")
+
+    def test_directory_sync_failure_leaves_the_write_untrusted(self):
+        ledger = pr.Ledger(self.root)
+        ledger.put(row(7))
+        real, calls = ledger_fs.sync_dir, []
+
+        def fail_after_the_install(fd):  # call 1 makes the marker durable, call 2 the installed row
+            calls.append(fd)
+            if len(calls) == 2:
+                raise OSError("disk")
+            real(fd)
+
+        with mock.patch.object(ledger_fs, "sync_dir", fail_after_the_install), self.assertRaises(OSError):
+            ledger.put(row(7, "uploaded"))
+        self.assertEqual(json.loads(self.path.read_text())["state"], "uploaded")  # installed, not proven durable
+        self.assert_row_not_trusted()
 
 
 class EvidencePaths(Tmp):
@@ -264,6 +376,39 @@ class EvidencePaths(Tmp):
             ev.write(b"x")
         ev.close()
         self.assertEqual(self.path.read_text(), "foreign")
+
+    def test_parent_moved_into_the_checkout_during_reservation(self):
+        real = ledger_fs.Evidence._require_outside
+        done = []
+
+        def move_after_the_check(ev):
+            real(ev)
+            if not done:
+                done.append(True)
+                self.parent.rename(self.checkout / "moved")
+
+        with mock.patch.object(ledger_fs.Evidence, "_require_outside", move_after_the_check):
+            with self.assertRaises(pr.Refused):
+                self.reserve()
+        self.assertEqual(os.listdir(self.checkout / "moved"), [])
+
+    def test_file_renamed_during_the_write_keeps_no_bytes(self):
+        ev = self.reserve()
+        moved = self.checkout / "ledger" / "moved"
+        self.before("_write_all", lambda: self.path.rename(moved))
+        with self.assertRaises(pr.Refused):
+            ev.write(b"secret\n")
+        ev.close()
+        self.assertEqual(moved.read_bytes(), b"")
+
+    def test_hard_linked_evidence_holds_no_bytes(self):
+        ev = self.reserve()
+        copy = self.checkout / "ledger" / "copy"
+        os.link(self.path, copy)
+        with self.assertRaises(pr.Refused):
+            ev.write(b"secret\n")
+        ev.close()
+        self.assertEqual(copy.read_bytes(), b"")
 
     def test_sync_failure_removes_the_reservation(self):
         ev = self.reserve()
@@ -485,6 +630,29 @@ class CliContract(Repo):
             rc, _, err = self.run_publish("--evidence", str(path))
             self.assertEqual((rc, self.play.calls, self.remote_head()), (pr.EXIT_REFUSED, [], before), err)
 
+    def test_row_forged_during_a_run_is_discarded_by_the_next_run(self):
+        code, _ = pr.version_for_tag("android/v0.1.1")
+        path = self.co / "ledger" / PKG / f"{code}.json"
+        real = ledger_fs._rename_exchange
+        done = []
+
+        def exchange_then_forge(*args):
+            real(*args)
+            if not done:
+                done.append(True)
+                forged = self.dir / "forged"
+                forged.write_bytes(pr.Ledger.encode(row(code, "uploaded", sha256="e" * 64, verified=True)))
+                forged.replace(path)
+
+        with mock.patch.object(ledger_fs, "_rename_exchange", exchange_then_forge):
+            rc, _, err = self.run_publish("--unsigned-sha256", "1" * 64)
+        self.assertEqual((rc, self.play.writes()), (pr.EXIT_REFUSED, ["upload"]), err)
+        rc, out, err = self.run_publish("--unsigned-sha256", "1" * 64)
+        self.assertEqual(rc, pr.EXIT_OK, err)
+        held = self.git(self.remote, "show", f"{BRANCH}:ledger/{PKG}/{code}.json")
+        self.assertNotIn("e" * 64, held)
+        self.assertEqual(json.loads(held)["state"], "committed")
+
     def test_stale_checkout_is_refreshed_before_reads(self):
         code, _ = pr.version_for_tag("android/v0.1.1")
         other = self.clone("other")
@@ -508,6 +676,75 @@ class CliContract(Repo):
         self.assertEqual(self.main(*args)[0], pr.EXIT_OK)
         head = self.remote_head()
         self.assertEqual(self.main(*args)[0], pr.EXIT_REFUSED)
+        self.assertEqual(self.remote_head(), head)
+
+
+class CliReadsAreTheVerifiedCommit(Repo):
+    """The worktree is changed after `check` reset it and before the row is read."""
+
+    def setUp(self):
+        super().setUp()
+        self.ledger, _ = pr.open_cli_ledger(self.co / "ledger", HELPER)
+        self.boot = self.co / "ledger" / PKG / f"{self.boot_code}.json"
+        self.planted = self.boot.with_name("9999999.json")
+
+    def assert_refused(self, fn):
+        with self.assertRaisesRegex(pr.Refused, "verified commit"):
+            fn()
+
+    def test_unchanged_rows_are_read(self):
+        self.assertEqual(self.ledger.get(PKG, self.boot_code)["state"], "committed")
+        self.assertIsNone(self.ledger.get(PKG, 7))
+        self.assertEqual(len(self.ledger.rows(PKG)), 1)
+        self.assertEqual(self.ledger.rows("studio.other.app"), [])
+
+    def test_checkout_swapped_at_the_helper_start_is_not_cleaned(self):
+        other = self.clone("other")
+        (other / "junk").write_text("keep")
+        real = subprocess.run
+        done = []
+
+        def swap_then_run(cmd, **kwargs):
+            if cmd[0] == HELPER and not done:
+                done.append(True)
+                self.co.rename(self.dir / "held")
+                other.rename(self.co)
+            return real(cmd, **kwargs)
+
+        with mock.patch.object(subprocess, "run", swap_then_run), self.assertRaises(pr.Refused):
+            self.ledger.get(PKG, self.boot_code)
+        self.assertEqual((self.co / "junk").read_text(), "keep")
+
+    def test_forged_row(self):
+        self.before("read_file", lambda: self.boot.write_bytes(pr.Ledger.encode(row(self.boot_code, "uploaded", verified=True))))
+        self.assert_refused(lambda: self.ledger.get(PKG, self.boot_code))
+
+    def test_planted_row(self):
+        self.before("read_file", lambda: self.planted.write_bytes(pr.Ledger.encode(row(9999999, "uploaded"))))
+        self.assert_refused(lambda: self.ledger.get(PKG, 9999999))
+
+    def test_deleted_row_and_directory(self):
+        check = self.ledger.check
+        for remove in (lambda: self.boot.unlink(), lambda: shutil.rmtree(self.boot.parent)):
+            for read in (lambda: self.ledger.get(PKG, self.boot_code), lambda: self.ledger.rows(PKG)):
+                with self.subTest(), mock.patch.object(self.ledger, "check", lambda: (check(), remove())):
+                    self.assert_refused(read)
+
+    def test_replace_ref_does_not_change_the_verified_commit(self):
+        forged = pr.Ledger.encode(row(self.boot_code, "uploaded", verified=True))
+        (self.dir / "forged").write_bytes(forged)
+        oid = self.git(self.co, "hash-object", "-w", str(self.dir / "forged"))
+        self.git(self.co, "replace", self.git(self.co, "rev-parse", f"HEAD:ledger/{PKG}/{self.boot_code}.json"), oid)
+        try:
+            state = self.ledger.get(PKG, self.boot_code)["state"]
+        except pr.Refused:
+            return
+        self.assertEqual(state, "committed")
+
+    def test_put_does_not_adopt_a_planted_row(self):
+        self.before("read_file", lambda: self.planted.write_bytes(b"{}"))
+        head = self.remote_head()
+        self.assert_refused(lambda: self.ledger.put(row(9999999)))
         self.assertEqual(self.remote_head(), head)
 
 

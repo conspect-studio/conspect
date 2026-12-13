@@ -171,12 +171,23 @@ class Ledger:
     runs before every read and write (CLI: the checkout equals the remote branch). `sync` runs after every write
     and must make the row durable (CLI: commit and push). A failure of either aborts the run, so no remote commit
     happens before its intent is durable. A write never restores earlier bytes: `check` is the only authority.
+
+    A write that did not verify leaves a marker in the root, and reads of what it covers are refused. In the CLI,
+    `check` removes the marker and the unpushed row together. This does not authenticate rows: a process that can
+    write the directory outside a publisher write can still forge one in a ledger that has no `check`.
     """
 
-    def __init__(self, root: Path, sync: Callable[[dict[str, Any]], Any] | None = None, check: Callable[[], Any] | None = None):
+    def __init__(
+        self,
+        root: Path,
+        sync: Callable[[dict[str, Any]], Any] | None = None,
+        check: Callable[[], Any] | None = None,
+        committed: Callable[[str], dict[str, str]] | None = None,
+    ):
         self.root = Path(ledger_fs.absolute(root))
         self.sync = sync
         self.check = check
+        self.committed = committed  # package -> {row file name: git blob id} in the commit `check` verified
         self._fd: int | None = None
         self._seen: dict[tuple[str, int], bytes | None] = {}  # row bytes as last read or written
 
@@ -222,6 +233,21 @@ class Ledger:
         except FileNotFoundError:
             return None
 
+    def _require_committed(self, package: str, found: dict[str, bytes | None], complete: bool = False) -> None:
+        """The bytes read (None: no row) are those of the verified commit: a change after `check` is refused."""
+        if self.committed is None:
+            return
+        want = self.committed(package)
+        if complete and set(want) - set(found):
+            raise Refused(f"ledger rows of {package} differ from the verified commit: missing {sorted(set(want) - set(found))}")
+        for name, data in found.items():
+            oid = None
+            if data is not None:
+                algorithm = hashlib.sha256 if len(want.get(name, "")) == 64 else hashlib.sha1
+                oid = algorithm(b"blob %d\0" % len(data) + data).hexdigest()
+            if oid != want.get(name):
+                raise Refused(f"ledger row {package}/{name} differs from the verified commit")
+
     def _require_current(self, package: str, fd: int) -> None:
         now = self._package_fd(package)
         try:
@@ -230,6 +256,25 @@ class Ledger:
         finally:
             if now is not None:
                 os.close(now)
+
+    @staticmethod
+    def _marker(package: str, code: int) -> str:
+        return f".{package}.{code}.untrusted"
+
+    def _require_verified(self, package: str, code: int | None = None) -> None:
+        """Call after reading: a marker outlives every failed write, so a later check cannot miss one."""
+        root = self._root_fd()
+        if root is None:
+            return
+        which = "[0-9]+" if code is None else str(code)
+        pattern = re.compile(rf"\.{re.escape(package)}\.{which}\.untrusted")
+        fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=root)
+        try:
+            found = sorted(n for n in os.listdir(fd) if pattern.fullmatch(n))
+        finally:
+            os.close(fd)
+        if found:
+            raise Refused(f"ledger write was not verified ({found[0]}); reconcile with the remote ledger")
 
     def get(self, package: str, code: int) -> dict[str, Any] | None:
         name = self._path(package, code).name
@@ -243,6 +288,8 @@ class Ledger:
                 self._require_current(package, fd)
             finally:
                 os.close(fd)
+        self._require_verified(package, code)
+        self._require_committed(package, {name: data})
         self._seen[package, code] = data
         return None if data is None else self._decode(data, name)
 
@@ -253,15 +300,21 @@ class Ledger:
             self.check()
         fd = self._package_fd(package)
         if fd is None:
+            self._require_verified(package)
+            self._require_committed(package, {}, complete=True)
             return []
         try:
             rows = []
+            found: dict[str, bytes | None] = {}
             for name in sorted(n for n in os.listdir(fd) if n.endswith(".json")):
                 data = ledger_fs.read_file(fd, name)
                 if data is None:
                     raise Refused(f"ledger row {name} disappeared while in use")
+                found[name] = data
                 rows.append(self._decode(data, name))
             self._require_current(package, fd)
+            self._require_verified(package)
+            self._require_committed(package, found, complete=True)
             return rows
         finally:
             os.close(fd)
@@ -276,10 +329,15 @@ class Ledger:
         if fd is None:
             raise Refused(f"ledger directory for {package} cannot be created")
         try:
-            # Compare with what this run last read, so a row that changed in between is never overwritten.
-            expected = self._seen[package, code] if (package, code) in self._seen else ledger_fs.read_file(fd, name)
-            ledger_fs.install(fd, name, data, expected)
-            self._require_current(package, fd)
+            with ledger_fs.unverified(self._root_fd(), self._marker(package, code)):
+                # Compare with what this run last read, so a row that changed in between is never overwritten.
+                if (package, code) in self._seen:
+                    expected = self._seen[package, code]
+                else:
+                    expected = ledger_fs.read_file(fd, name)
+                    self._require_committed(package, {name: expected})
+                ledger_fs.install(fd, name, data, expected)
+                self._require_current(package, fd)
         finally:
             os.close(fd)
         self._seen[package, code] = data
@@ -755,7 +813,8 @@ def open_cli_ledger(ledger_dir: Path, helper: str) -> tuple[Ledger, str]:
 
     def run(*args: str) -> str:
         ledger_fs.require_same(root, root_fd)
-        done = subprocess.run([helper, *args], cwd=root, capture_output=True, text=True)
+        # Enter the held descriptor, not the path: a swap after the check must not redirect `reset` and `clean`.
+        done = subprocess.run([helper, *args], preexec_fn=lambda: os.fchdir(root_fd), capture_output=True, text=True)
         sys.stderr.write(done.stderr)  # stdout stays machine-readable
         if done.returncode != 0:
             raise Refused(f"ledger {args[0]} failed: {done.stderr.strip()}")
@@ -774,7 +833,15 @@ def open_cli_ledger(ledger_dir: Path, helper: str) -> tuple[Ledger, str]:
         digest = hashlib.sha256(Ledger.encode(row)).hexdigest()
         head = run("sync", f"{row['package']}/{row['versionCode']} {row['state']}", digest)
 
-    return Ledger(Path(path), sync, check), root
+    def committed(package: str) -> dict[str, str]:
+        rows = {}
+        for line in run("list", head, package).splitlines():
+            meta, _, file = line.partition("\t")
+            if file.endswith(".json"):
+                rows[file.rpartition("/")[2]] = meta.split()[2]
+        return rows
+
+    return Ledger(Path(path), sync, check, committed), root
 
 
 def main(argv: list[str] | None = None) -> int:

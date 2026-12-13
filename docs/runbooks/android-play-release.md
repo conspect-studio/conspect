@@ -55,9 +55,20 @@ provision and verify an independently scoped credential that cannot write arbitr
 - The helper checks the checkout before every read and write, commits exactly one row, and accepts a push only
   when a new fetch shows the remote at that commit. A moved ledger or an unknown result stops the run. Run again.
 - `--evidence` names a new file, outside the ledger checkout, in an existing directory with no symlink in its path.
-  It is reserved before any ledger or Play write.
+  It is reserved before any ledger or Play write. A failed evidence write empties the file.
+- A ledger write that does not verify leaves a `.<package>.<code>.untrusted` marker. Reads of that row are refused.
+  The next `check` removes the marker and the unpushed bytes. CLI reads must match the verified commit.
 - Replacing a row needs Linux (`renameat2`); other systems refuse.
 - `--dry-run` and `--verify` exclude each other.
+
+These checks do not protect against another process that runs as the publisher's user during a command. Run the
+publisher on a runner that no other job shares. These windows remain open:
+
+- A file placed at a temporary row name or at the evidence name between the identity check and the unlink is removed.
+- An evidence parent that moves into the ledger checkout and back between two checks is not detected. Any process can
+  move or replace the evidence file after the command exits.
+- A bind mount of a checkout subdirectory hides it from the evidence location check.
+- `git` resolves paths inside the checkout itself. A change there while the helper runs is outside these checks.
 
 Roll back the publisher by disabling the workflow (`gh workflow disable android-release.yml`). A bad build is
 fixed by a higher code; never re-use a code.

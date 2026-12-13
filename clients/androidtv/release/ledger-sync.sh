@@ -2,6 +2,7 @@
 # Keep the android-release-ledger checkout authoritative (cwd = its repository root).
 #
 #   ledger-sync.sh check                        make the checkout equal to the remote branch, or fail
+#   ledger-sync.sh list <commit> <pkg>          the `ls-tree` entries of that package's rows in that commit
 #   ledger-sync.sh sync "<pkg>/<code> <state>" <sha256>
 #                                               commit and push exactly that row, holding exactly those bytes
 #
@@ -20,6 +21,7 @@ g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.autocrlf=f
 local_vars="$(git rev-parse --local-env-vars)" || die "cannot list git environment variables"
 # shellcheck disable=SC2086
 unset $local_vars
+export GIT_NO_REPLACE_OBJECTS=1  # a local replace ref must not change what a verified commit holds
 
 # The destructive commands below run only in the root of a checkout of the ledger branch.
 top="$(g rev-parse --show-toplevel)" || die "not a git checkout"
@@ -100,6 +102,12 @@ sync_row() {
   die "push not confirmed (push exit $pushed): the remote branch is not at this commit"
 }
 
+list_rows() {
+  [[ "$1" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || die "unexpected commit: $1"
+  [[ "$2" =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]] || die "unexpected package: $2"
+  g ls-tree "$1" -- "ledger/$2/" || die "ls-tree failed"
+}
+
 blob_sha() {
   local out
   out="$(g cat-file blob "$1:$2" | sha256sum)" || die "cannot read $2"
@@ -109,5 +117,6 @@ blob_sha() {
 case "${1:-}" in
   check) [[ $# -eq 1 ]] || die "usage: check"; check ;;
   sync) [[ $# -eq 3 ]] || die "usage: sync '<pkg>/<code> <state>' <sha256>"; sync_row "$2" "$3" ;;
-  *) die "usage: ledger-sync.sh check | sync" ;;
+  list) [[ $# -eq 3 ]] || die "usage: list <commit> <pkg>"; list_rows "$2" "$3" ;;
+  *) die "usage: ledger-sync.sh check | list | sync" ;;
 esac
