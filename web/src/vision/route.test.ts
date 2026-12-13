@@ -42,7 +42,7 @@ describe('routeMatch', () => {
     expect(client.PUT).not.toHaveBeenCalled();
     await routeMatch(client, { kind: 'layout', id: 'wall', cell: 1 }, 'new', signal);
     expect(calls[0]?.args[1]).toMatchObject({ body: { body: { cells: [
-      { source: { input_id: 'new' } }, { source: { input_id: 'cam-a' } },
+      { id: 'one', source: { input_id: 'new' } }, { id: 'two', source: { input_id: 'cam-a' } },
     ] } } });
   });
 
@@ -59,7 +59,7 @@ describe('routeMatch', () => {
     vi.mocked(client.PUT).mockClear();
     etag = '';
     await expect(routeMatch(client, { kind: 'layout', id: 'wall', cell: 1 }, 'cam-z', new AbortController().signal)).rejects.toThrow(/ETag/i);
-    etag = 'v1'; current.body = { cells: [{ source: { input_id: 'a' }, rect: { x: NaN, y: 0, w: 1, h: 1 } }] };
+    etag = 'v1'; current.body = { cells: [{ id: 'one', source: { input_id: 'a' }, rect: { x: NaN, y: 0, w: 1, h: 1 } }] };
     await expect(routeMatch(client, { kind: 'layout', id: 'wall', cell: 1 }, 'cam-z', new AbortController().signal)).rejects.toThrow();
     current = structuredClone(layout);
     await expect(routeMatch(client, { kind: 'layout', id: 'wall', cell: 0 }, 'cam-z', new AbortController().signal)).rejects.toThrow();

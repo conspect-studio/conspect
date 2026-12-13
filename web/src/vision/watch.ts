@@ -24,7 +24,7 @@ export interface Observation {
 
 async function sample(client: MultiviewApiClient, source: string, signal: AbortSignal): Promise<{ jpeg: Blob; frame: number } | undefined> {
   const { data, response } = await client.GET('/api/v1/preview/inputs/{id}', {
-    params: { path: { id: `${source}.jpg` } }, parseAs: 'blob', signal, cache: 'no-store',
+    params: { path: { id: `${source}.jpg` } }, headers: { 'X-Multiview-Observe': '1' }, parseAs: 'blob', signal, cache: 'no-store',
   });
   signal.throwIfAborted();
   if (response.status === 503) { sharePicture(source, null); return undefined; }
@@ -46,24 +46,34 @@ export async function watch(rule: Rule, signal: AbortSignal, report: (item: Obse
   const { createReader } = await import('./ocr');
   check();
   const reader = await createReader(signal);
-  const inputs = rule.sources.map(source => ({ source, history: new Evidence(rule.seconds * 1000) }));
+  const inputs = rule.sources.map(source => ({ source, previous: undefined as number | undefined, sampled: undefined as number | undefined, history: new Evidence(rule.seconds * 1000) }));
   const clear = (): void => { for (const { source } of inputs) sharePicture(source, undefined); };
   try {
     check();
     for (const { source } of inputs) sharePicture(source, null);
     signal.addEventListener('abort', clear, { once: true });
     while (!signal.aborted) {
-      for (const { source, history } of inputs) {
+      for (const input of inputs) {
+        const { source, history } = input;
         check();
         const start = performance.now();
-        const still = await sample(client, source, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+        const timeout = AbortSignal.timeout(maxGap);
+        const still = await sample(client, source, AbortSignal.any([signal, timeout])).catch((error: unknown) => {
+          if (!timeout.aborted) throw error;
+          sharePicture(source, null);
+          return undefined;
+        });
         check();
-        const text = still ? await reader.read(still.jpeg, rule.top, rule.height) : '';
+        const late = input.sampled !== undefined && start - input.sampled > maxGap;
+        const stalled = still && input.previous !== undefined && still.frame <= input.previous;
+        input.previous = still?.frame;
+        input.sampled = start;
+        const text = still && !stalled ? await reader.read(still.jpeg, rule.top, rule.height) : '';
         check();
         const took = performance.now() - start;
-        if (!still || took > maxGap) {
+        if (!still || stalled || took > maxGap) {
           history.interrupt();
-          report({ source, text: '', state: still ? 'slow' : 'unavailable', elapsed: 0 });
+          report({ source, text: '', state: took > maxGap ? 'slow' : 'unavailable', elapsed: 0 });
         } else {
           const match = containsPhrase(text, rule.phrase);
           const qualified = history.observe(start, still.frame, match);
@@ -71,7 +81,7 @@ export async function watch(rule: Rule, signal: AbortSignal, report: (item: Obse
             await routeMatch(client, rule.destination, source, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
             check();
           }
-          const state = qualified ? (rule.live ? 'submitted' : 'qualified') : (match ? 'matching' : 'absent');
+          const state = late ? 'slow' : qualified ? (rule.live ? 'submitted' : 'qualified') : (match ? 'matching' : 'absent');
           report({ source, text: text.trim().slice(0, 160), state, elapsed: match ? history.elapsed : 0 });
         }
         const remaining = 1000 / inputs.length - (performance.now() - start);

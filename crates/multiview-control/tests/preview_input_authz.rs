@@ -79,7 +79,11 @@ async fn preview_only_attests_to_fresh_pictures() {
     let h = harness_with(|s| s.with_preview(SpyPreview::with_ids(&["fresh", "held"])));
     for (id, expected) in [("fresh", Some("123")), ("held", None)] {
         let path = format!("/api/v1/preview/inputs/{id}.jpg");
-        let response = send(&h.router, get(&path, OPERATOR_TOKEN)).await;
+        let mut request = get(&path, OPERATOR_TOKEN);
+        request
+            .headers_mut()
+            .insert("x-multiview-observe", "1".parse().unwrap());
+        let response = send(&h.router, request).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response

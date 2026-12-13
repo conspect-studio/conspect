@@ -11310,6 +11310,10 @@ msgstr "Sample rate"
 msgid "Sample rate (Hz)"
 msgstr "Sample rate (Hz)"
 
+#: src/vision/VisualRouting.tsx
+msgid "Samples too slow. Watch fewer inputs."
+msgstr "Samples too slow. Watch fewer inputs."
+
 #: src/components/broadcast/library/VTReferenceSummary.tsx
 #: src/pages/CastPage.tsx
 #: src/pages/IptvPage.tsx
@@ -11896,10 +11900,6 @@ msgstr "slot"
 #: src/pages/OutputFormatFields.tsx
 msgid "Slots"
 msgstr "Slots"
-
-#: src/vision/VisualRouting.tsx
-msgid "Slow sample discarded"
-msgstr "Slow sample discarded"
 
 #: src/layout/components/LayoutEditor.tsx
 msgid "Snap to grid"
@@ -14494,8 +14494,8 @@ msgid "Updated upstream"
 msgstr "Updated upstream"
 
 #: src/vision/VisualRouting.tsx
-msgid "Updates the stored layout. Later sources shift one cell. A new source displaces the last one. Check live destinations before arming."
-msgstr "Updates the stored layout. Later sources shift one cell. A new source displaces the last one. Check live destinations before arming."
+msgid "Updates the stored layout and all outputs that follow it. Later sources shift one cell. A new source displaces the last one. Check live destinations before arming."
+msgstr "Updates the stored layout and all outputs that follow it. Later sources shift one cell. A new source displaces the last one. Check live destinations before arming."
 
 #: src/events/SourceEventsButton.tsx
 msgid "UPID"
@@ -14844,8 +14844,8 @@ msgid "Watch program"
 msgstr "Watch program"
 
 #: src/vision/VisualRouting.tsx
-msgid "Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule."
-msgstr "Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule."
+msgid "Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule. Stop cannot undo a request already sent."
+msgstr "Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule. Stop cannot undo a request already sent."
 
 #: src/events/AutomationPanel.tsx
 msgid "Watchdog: restore after (seconds)"

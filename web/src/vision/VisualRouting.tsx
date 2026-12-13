@@ -24,7 +24,8 @@ export function VisualRouting({ inputs }: { inputs: readonly string[] }): JSX.El
   const [last, setLast] = useState('');
   const active = useRef<AbortController | undefined>(undefined);
   const stop = (): void => {
-    active.current?.abort();
+    if (!active.current) return;
+    active.current.abort();
     active.current = undefined;
     setMode(undefined);
     setSamples(new Map());
@@ -68,11 +69,11 @@ export function VisualRouting({ inputs }: { inputs: readonly string[] }): JSX.El
   };
   const status = {
     unavailable: t`Waiting for a fresh frame`, absent: t`No match`, matching: t`Match`,
-    qualified: t`Would route`, submitted: t`Request submitted`, slow: t`Slow sample discarded`,
+    qualified: t`Would route`, submitted: t`Request submitted`, slow: t`Samples too slow. Watch fewer inputs.`,
   };
   return <details className="rounded-lg border p-4" onToggle={e => { if (!e.currentTarget.open) stop(); }}>
     <summary className="cursor-pointer font-semibold"><Trans>Visual routing</Trans></summary>
-    <p className="my-3 text-sm text-muted-foreground"><Trans>Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule.</Trans></p>
+    <p className="my-3 text-sm text-muted-foreground"><Trans>Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule. Stop cannot undo a request already sent.</Trans></p>
     <fieldset disabled={mode !== undefined} className="space-y-4 disabled:opacity-70">
       <legend className="text-sm font-medium"><Trans>Watch inputs</Trans></legend>
       <div className="flex max-h-32 flex-wrap gap-3 overflow-auto">
@@ -93,7 +94,7 @@ export function VisualRouting({ inputs }: { inputs: readonly string[] }): JSX.El
           <label htmlFor="vision-cell"><Trans>Cell (starts at 1)</Trans><Input id="vision-cell" type="number" min={1} value={cell} onChange={e => { setCell(e.target.valueAsNumber); }} /></label></>}
       </div>
     </fieldset>
-    <p className="my-3 text-sm">{kind === 'layout' ? <Trans>Updates the stored layout. Later sources shift one cell. A new source displaces the last one. Check live destinations before arming.</Trans> : <Trans>The matching source must be available on a mixer input. A Program selection can go straight to air.</Trans>}</p>
+    <p className="my-3 text-sm">{kind === 'layout' ? <Trans>Updates the stored layout and all outputs that follow it. Later sources shift one cell. A new source displaces the last one. Check live destinations before arming.</Trans> : <Trans>The matching source must be available on a mixer input. A Program selection can go straight to air.</Trans>}</p>
     {mode === undefined ? <div className="flex gap-2">
       <Button disabled={!valid} onClick={() => { start(false); }}><Trans>Observe only</Trans></Button>
       <Button variant="destructive" disabled={!valid} onClick={() => { start(true); }}><Trans>Arm automatic routing</Trans></Button>

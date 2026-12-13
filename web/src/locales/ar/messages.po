@@ -11310,6 +11310,10 @@ msgstr ""
 msgid "Sample rate (Hz)"
 msgstr ""
 
+#: src/vision/VisualRouting.tsx
+msgid "Samples too slow. Watch fewer inputs."
+msgstr ""
+
 #: src/components/broadcast/library/VTReferenceSummary.tsx
 #: src/pages/CastPage.tsx
 #: src/pages/IptvPage.tsx
@@ -11895,10 +11899,6 @@ msgstr ""
 
 #: src/pages/OutputFormatFields.tsx
 msgid "Slots"
-msgstr ""
-
-#: src/vision/VisualRouting.tsx
-msgid "Slow sample discarded"
 msgstr ""
 
 #: src/layout/components/LayoutEditor.tsx
@@ -14494,7 +14494,7 @@ msgid "Updated upstream"
 msgstr ""
 
 #: src/vision/VisualRouting.tsx
-msgid "Updates the stored layout. Later sources shift one cell. A new source displaces the last one. Check live destinations before arming."
+msgid "Updates the stored layout and all outputs that follow it. Later sources shift one cell. A new source displaces the last one. Check live destinations before arming."
 msgstr ""
 
 #: src/events/SourceEventsButton.tsx
@@ -14844,7 +14844,7 @@ msgid "Watch program"
 msgstr ""
 
 #: src/vision/VisualRouting.tsx
-msgid "Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule."
+msgid "Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule. Stop cannot undo a request already sent."
 msgstr ""
 
 #: src/events/AutomationPanel.tsx

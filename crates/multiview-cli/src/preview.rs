@@ -223,16 +223,17 @@ impl PreviewProvider for CliPreviewProvider {
     }
 
     fn input_jpeg(&self, id: &str, quality: u8) -> Option<Vec<u8>> {
-        self.input_sample(id, quality).map(|(jpeg, _)| jpeg)
+        let stores = self.stores.load();
+        let now = MediaTime::from_nanos(self.clock.now_nanos());
+        let frame = stores.get(id)?.peek_picture(now)?;
+        self.encode(&frame, quality)
     }
 
     fn input_sample(&self, id: &str, quality: u8) -> Option<(Vec<u8>, Option<i64>)> {
         let stores = self.stores.load();
         let store = stores.get(id)?;
-        let now = MediaTime::from_nanos(self.clock.now_nanos());
-        let (read, stamp) = store.read_at_with_preview_stamp(now);
-        let jpeg = self.encode(read.frame()?, quality)?;
-        Some((jpeg, stamp.map(MediaTime::as_nanos)))
+        let (frame, stamp) = store.latest_preview()?;
+        Some((self.encode(&frame, quality)?, Some(stamp.as_nanos())))
     }
 
     fn wall(&self) -> Option<multiview_control::preview::WallGeometry> {

@@ -24,7 +24,7 @@ test('a sustained banner promotes a source once; observe mode never writes', asy
     ctx.fillText('BREAKING NEWS', 90, 470);
     return canvas.toDataURL('image/jpeg').split(',')[1]!;
   });
-  const cells = ['feed-a', 'feed-b', 'feed-c'].map((input_id, x) => ({ source: { input_id }, rect: { x, y: 0, w: 1, h: 1 } }));
+  const cells = ['feed-a', 'feed-b', 'feed-c'].map((input_id, x) => ({ id: `cell-${x + 1}`, source: { input_id }, rect: { x, y: 0, w: 1, h: 1 } }));
   await page.route('**/api/v1/layouts/NewsOne', route => {
     if (route.request().method() === 'PUT') {
       expect(route.request().headers()['if-match']).toBe('"5"');
@@ -33,7 +33,7 @@ test('a sustained banner promotes a source once; observe mode never writes', asy
     return route.fulfill({ headers: { ETag: '"5"' }, json: { id: 'NewsOne', name: 'News One', body: { cells } } });
   });
   await page.route('**/api/v1/preview/inputs/feed-c.jpg', route => route.fulfill({
-    contentType: 'image/jpeg', body: Buffer.from(image, 'base64'), headers: { 'x-multiview-frame-ns': String(Date.now() * 1e6) },
+    contentType: 'image/jpeg', body: Buffer.from(image, 'base64'), headers: route.request().headers()['x-multiview-observe'] ? { 'x-multiview-frame-ns': String(Date.now() * 1e6) } : {},
   }));
   await page.getByText('Visual routing', { exact: true }).click();
   await page.getByRole('checkbox', { name: 'feed-c' }).check();
@@ -46,7 +46,7 @@ test('a sustained banner promotes a source once; observe mode never writes', asy
   await page.getByRole('button', { name: 'Arm automatic routing' }).click();
   await expect.poll(() => writes.length, { timeout: 20000 }).toBe(1);
   expect(Date.now() - armedAt).toBeGreaterThanOrEqual(3000);
-  expect(writes[0]).toMatchObject({ body: { cells: ['feed-c', 'feed-a', 'feed-b'].map((input_id, x) => ({ source: { input_id }, rect: { x } })) } });
+  expect(writes[0]).toMatchObject({ body: { cells: ['feed-c', 'feed-a', 'feed-b'].map((input_id, x) => ({ id: `cell-${x + 1}`, source: { input_id }, rect: { x } })) } });
   await page.getByRole('button', { name: 'Stop rule' }).click();
   expect(external).toEqual([]);
 });

@@ -26,8 +26,8 @@ pub trait PreviewProvider: Send + Sync {
     /// unknown or has produced no frame.
     fn input_jpeg(&self, id: &str, quality: u8) -> Option<Vec<u8>>;
 
-    /// Pair an input still with its fresh media timestamp in nanoseconds.
-    /// Unstamped and held pictures remain viewable but cannot trigger a rule.
+    /// Pair the latest producer still with its media timestamp in nanoseconds.
+    /// Require strictly increasing stamps across the dwell; a stamp alone is not freshness.
     fn input_sample(&self, id: &str, quality: u8) -> Option<(Vec<u8>, Option<i64>)> {
         self.input_jpeg(id, quality).map(|jpeg| (jpeg, None))
     }

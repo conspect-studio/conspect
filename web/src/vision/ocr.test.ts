@@ -6,7 +6,7 @@ class FakeWorker {
   constructor(readonly url: string) { FakeWorker.latest = this; }
   terminate = vi.fn();
   postMessage = vi.fn();
-  onmessage?: (event: { data: string }) => void;
+  onmessage?: (event: { data: string | null }) => void;
 }
 
 describe('createReader', () => {
@@ -44,6 +44,15 @@ describe('createReader', () => {
     await expect(reading).rejects.toThrow(/closed/u);
     expect(worker.postMessage).toHaveBeenCalledOnce();
     expect(worker.terminate).toHaveBeenCalledOnce();
+  });
+  it('rejects a null result instead of passing a failed read to matching', async () => {
+    const ready = createReader(new AbortController().signal);
+    FakeWorker.latest.onmessage?.({ data: 'ready' });
+    const reader = await ready;
+    const result = reader.read(new Blob(), 0, 100);
+    FakeWorker.latest.onmessage?.({ data: null });
+    await expect(result).rejects.toThrow(/closed/u);
+    expect(FakeWorker.latest.terminate).toHaveBeenCalledOnce();
   });
   it('terminates an unresponsive recogniser', async () => {
     vi.useFakeTimers();

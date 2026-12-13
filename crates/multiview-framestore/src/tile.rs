@@ -600,22 +600,6 @@ impl<T> TileStore<T> {
         &self,
         now: MediaTime,
     ) -> (TileRead<T>, Option<SourceFrameTime>) {
-        let (picture, source, _) = self.read_stamped(now);
-        (picture, source)
-    }
-
-    /// Same preview selection and prune behaviour as `read_at`. Only a live
-    /// picture carries its ring timestamp; held stills cannot advance a rule.
-    #[must_use]
-    pub fn read_at_with_preview_stamp(&self, now: MediaTime) -> (TileRead<T>, Option<MediaTime>) {
-        let (picture, _, stamp) = self.read_stamped(now);
-        (picture, stamp)
-    }
-
-    fn read_stamped(
-        &self,
-        now: MediaTime,
-    ) -> (TileRead<T>, Option<SourceFrameTime>, Option<MediaTime>) {
         let ring = self.ring.load();
         // Selecting the latched frame also advances the prune watermark (see
         // `latch_and_advance`), so the producer's next publish can drop consumed
@@ -623,7 +607,7 @@ impl<T> TileStore<T> {
         // per-tick cost on the read path is that one relaxed-atomic `fetch_max` —
         // no lock, no allocation.
         let Some((selected, state)) = self.latch_and_advance(&ring, now) else {
-            return (TileRead::NoSignal, None, None);
+            return (TileRead::NoSignal, None);
         };
         let frame = Arc::clone(&selected.frame);
         let source_time = selected.source_time;
@@ -649,8 +633,30 @@ impl<T> TileStore<T> {
         } else {
             None
         };
-        let stamp = matches!(read, TileRead::Fresh { .. }).then_some(selected.at);
-        (read, source_time, stamp)
+        (read, source_time)
+    }
+
+    /// Observe the latest producer sample, not an output latch. Input preview
+    /// and OCR must not move the compositor's prune watermark. A timestamp
+    /// identifies a picture, not proof of freshness: consumers require progress.
+    #[must_use]
+    pub fn latest_preview(&self) -> Option<(Arc<T>, MediaTime)> {
+        let ring = self.ring.load();
+        let entry = ring.last()?;
+        Some((Arc::clone(&entry.frame), entry.at))
+    }
+
+    /// Ordinary preview preserves the held/slate policy without advancing time
+    /// on behalf of the compositor.
+    #[must_use]
+    pub fn peek_picture(&self, now: MediaTime) -> Option<Arc<T>> {
+        let ring = self.ring.load();
+        let (entry, state) = latch_and_classify(&ring, now, self.thresholds)?;
+        (matches!(
+            state,
+            SourceState::Live | SourceState::Stale | SourceState::Reconnecting
+        ) || matches!(self.policy, NoSignalPolicy::HoldForever))
+        .then(|| Arc::clone(&entry.frame))
     }
 
     /// The source timestamp of the frame [`read_at_with_source_time`] would
@@ -708,25 +714,29 @@ mod event_clock_tests {
     use super::*;
 
     #[test]
-    fn preview_stamp_soak_rejects_held_frames_and_tracks_the_selected_picture() {
+    fn preview_stamp_soak_preserves_the_engine_latch_across_stalls_and_late_sources() {
         let store = TileStore::with_defaults("camera");
+        let reference = TileStore::with_defaults("reference");
+        let mut latest = None;
         for n in 1..=10_000_i64 {
             let now = MediaTime::from_nanos(n * 20_000_000);
             if n % 500 < 250 {
-                store.publish(n, now);
+                let stamp = MediaTime::from_nanos(n * 20_000_000 + 200_000_000);
+                store.publish(n, stamp);
+                reference.publish(n, stamp);
+                latest = Some((Arc::new(n), stamp));
             }
-            let (read, stamp) = store.read_at_with_preview_stamp(now);
-            match read {
-                TileRead::Fresh { frame } => {
-                    assert_eq!(stamp, Some(MediaTime::from_nanos(*frame * 20_000_000)));
-                }
-                _ => assert!(stamp.is_none()),
-            }
-            if n % 500 == 499 {
-                assert!(stamp.is_none());
-            }
+            let before = store.latch_watermark_seq.load(Ordering::Relaxed);
+            assert_eq!(store.latest_preview(), latest);
+            let _ = store.peek_picture(MediaTime::from_nanos(now.as_nanos() + 30_000_000_000));
+            assert_eq!(store.latch_watermark_seq.load(Ordering::Relaxed), before);
+            assert_eq!(store.read_at(now).frame(), reference.read_at(now).frame());
             assert!(store.retained_frames() <= TileStore::<i64>::RING_CAPACITY);
         }
+        store.clear();
+        assert!(store.latest_preview().is_none());
+        store.publish(7, MediaTime::ZERO);
+        assert_eq!(store.latest_preview(), Some((Arc::new(7), MediaTime::ZERO)));
     }
 
     #[test]

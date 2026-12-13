@@ -15,13 +15,13 @@ declare function TesseractCore(options: {
   instantiateWasm(imports: WebAssembly.Imports, ready: (instance: WebAssembly.Instance, module: WebAssembly.Module) => void): WebAssembly.Exports;
 }): Promise<Tess>;
 declare function importScripts(url: string): void;
-const base = '/assets/ocr-7-v1/';
+const base = '/assets/ocr-7.0.0-eng-1.0.0/';
 importScripts(base + 'tesseract-core-simd-lstm.js');
 
 async function prepare(): Promise<(crop: Crop) => Promise<string>> {
   let memory: WebAssembly.Memory | undefined;
   const wasm = WebAssembly.compileStreaming(fetch(base + 'tesseract-core-simd-lstm.wasm'));
-  const language = fetch(base + 'eng.traineddata.gz').then(response => {
+  const language = fetch(base + 'eng.traineddata.bin').then(response => {
     if (!response.ok || !response.body) throw new Error('Missing OCR language');
     return new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
   });

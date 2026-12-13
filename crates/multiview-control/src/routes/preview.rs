@@ -200,6 +200,7 @@ pub(crate) async fn switcher_preview_jpeg(
 pub(crate) async fn input_jpeg(
     State(state): State<AppState>,
     principal: Principal,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if let Err(err) = principal.role.require(Action::Read) {
@@ -222,7 +223,15 @@ pub(crate) async fn input_jpeg(
         .as_ref()
         .and_then(|demand| demand.touch_preview(id));
     // A source that holds a frame keeps serving it whatever its phase says.
-    if let Some((bytes, stamp)) = state.preview.input_sample(id, PREVIEW_QUALITY) {
+    let sample = if headers.contains_key("x-multiview-observe") {
+        state.preview.input_sample(id, PREVIEW_QUALITY)
+    } else {
+        state
+            .preview
+            .input_jpeg(id, PREVIEW_QUALITY)
+            .map(|jpeg| (jpeg, None))
+    };
+    if let Some((bytes, stamp)) = sample {
         let mut response = jpeg_response(bytes);
         if let Some(ns) = stamp {
             response

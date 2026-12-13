@@ -22,7 +22,7 @@ export async function routeMatch(
   signal: AbortSignal,
 ): Promise<void> {
   abortIfNeeded(signal);
-  if (!source) throw new Error('A source id is required');
+  if (!source || /^(?:layout|bus):/u.test(source)) throw new Error('A source id is required');
   if (destination.kind !== 'layout') {
     if (destination.id !== 'me1') throw new Error('This runtime supports mixer me1 only');
     abortIfNeeded(signal);
@@ -50,8 +50,9 @@ export async function routeMatch(
   const bindings: Record<string, unknown>[] = [];
   let current = -1;
   for (const cell of cells) {
-    if (!record(cell) || !record(cell.source)) throw new Error('Missing source');
+    if (!record(cell) || typeof cell.id !== 'string' || !cell.id || !record(cell.source)) throw new Error('Missing source');
     const binding = cell.source;
+    if (typeof binding.input_id === 'string' && /^(?:layout|bus):/u.test(binding.input_id)) throw new Error('Nested routing is not supported');
     const managed = typeof binding.input_id === 'string' && binding.input_id.length > 0;
     const inline = typeof binding.kind === 'string' && binding.kind.length > 0;
     if (!managed && !inline) throw new Error('Unknown binding');
