@@ -600,6 +600,22 @@ impl<T> TileStore<T> {
         &self,
         now: MediaTime,
     ) -> (TileRead<T>, Option<SourceFrameTime>) {
+        let (picture, source, _) = self.read_stamped(now);
+        (picture, source)
+    }
+
+    /// Same preview selection and prune behaviour as `read_at`. Only a live
+    /// picture carries its ring timestamp; held stills cannot advance a rule.
+    #[must_use]
+    pub fn read_at_with_preview_stamp(&self, now: MediaTime) -> (TileRead<T>, Option<MediaTime>) {
+        let (picture, _, stamp) = self.read_stamped(now);
+        (picture, stamp)
+    }
+
+    fn read_stamped(
+        &self,
+        now: MediaTime,
+    ) -> (TileRead<T>, Option<SourceFrameTime>, Option<MediaTime>) {
         let ring = self.ring.load();
         // Selecting the latched frame also advances the prune watermark (see
         // `latch_and_advance`), so the producer's next publish can drop consumed
@@ -607,7 +623,7 @@ impl<T> TileStore<T> {
         // per-tick cost on the read path is that one relaxed-atomic `fetch_max` —
         // no lock, no allocation.
         let Some((selected, state)) = self.latch_and_advance(&ring, now) else {
-            return (TileRead::NoSignal, None);
+            return (TileRead::NoSignal, None, None);
         };
         let frame = Arc::clone(&selected.frame);
         let source_time = selected.source_time;
@@ -633,7 +649,8 @@ impl<T> TileStore<T> {
         } else {
             None
         };
-        (read, source_time)
+        let stamp = matches!(read, TileRead::Fresh { .. }).then_some(selected.at);
+        (read, source_time, stamp)
     }
 
     /// The source timestamp of the frame [`read_at_with_source_time`] would
@@ -689,6 +706,28 @@ impl<T> TileStore<T> {
 #[cfg(test)]
 mod event_clock_tests {
     use super::*;
+
+    #[test]
+    fn preview_stamp_soak_rejects_held_frames_and_tracks_the_selected_picture() {
+        let store = TileStore::with_defaults("camera");
+        for n in 1..=10_000_i64 {
+            let now = MediaTime::from_nanos(n * 20_000_000);
+            if n % 500 < 250 {
+                store.publish(n, now);
+            }
+            let (read, stamp) = store.read_at_with_preview_stamp(now);
+            match read {
+                TileRead::Fresh { frame } => {
+                    assert_eq!(stamp, Some(MediaTime::from_nanos(*frame * 20_000_000)));
+                }
+                _ => assert!(stamp.is_none()),
+            }
+            if n % 500 == 499 {
+                assert!(stamp.is_none());
+            }
+            assert!(store.retained_frames() <= TileStore::<i64>::RING_CAPACITY);
+        }
+    }
 
     #[test]
     fn selected_frame_retains_event_identity_across_mapping_change_and_reconnect() {

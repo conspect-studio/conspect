@@ -222,8 +222,14 @@ pub(crate) async fn input_jpeg(
         .as_ref()
         .and_then(|demand| demand.touch_preview(id));
     // A source that holds a frame keeps serving it whatever its phase says.
-    if let Some(bytes) = state.preview.input_jpeg(id, PREVIEW_QUALITY) {
-        return jpeg_response(bytes);
+    if let Some((bytes, stamp)) = state.preview.input_sample(id, PREVIEW_QUALITY) {
+        let mut response = jpeg_response(bytes);
+        if let Some(ns) = stamp {
+            response
+                .headers_mut()
+                .insert("x-multiview-frame-ns", ns.into());
+        }
+        return response;
     }
     // No picture: say why. The phase and detail are read only AFTER the
     // per-object authorization above, so a caller without access to this source
