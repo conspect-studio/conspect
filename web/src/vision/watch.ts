@@ -45,7 +45,8 @@ export async function watch(rule: Rule, signal: AbortSignal, report: (item: Obse
   };
   const { createReader } = await import('./ocr');
   check();
-  const reader = await createReader(signal);
+  let reader = await createReader(signal);
+  let restarted = false;
   const inputs = rule.sources.map(source => ({ source, previous: undefined as number | undefined, sampled: undefined as number | undefined, history: new Evidence(rule.seconds * 1000) }));
   const clear = (): void => { for (const { source } of inputs) sharePicture(source, undefined); };
   try {
@@ -59,7 +60,7 @@ export async function watch(rule: Rule, signal: AbortSignal, report: (item: Obse
         const start = performance.now();
         const timeout = AbortSignal.timeout(maxGap);
         const still = await sample(client, source, AbortSignal.any([signal, timeout])).catch((error: unknown) => {
-          if (!timeout.aborted) throw error;
+          if (signal.aborted || !timeout.aborted) throw error;
           sharePicture(source, null);
           return undefined;
         });
@@ -68,7 +69,22 @@ export async function watch(rule: Rule, signal: AbortSignal, report: (item: Obse
         const stalled = still && input.previous !== undefined && still.frame <= input.previous;
         input.previous = still?.frame;
         input.sampled = start;
-        const text = still && !stalled ? await reader.read(still.jpeg, rule.top, rule.height) : '';
+        let text = '';
+        if (late) history.interrupt();
+        if (still && !stalled) {
+          try {
+            text = await reader.read(still.jpeg, rule.top, rule.height);
+          } catch (error) {
+            check();
+            if (restarted) throw error;
+            restarted = true;
+            for (const item of inputs) item.history.interrupt();
+            report({ source, text: '', state: 'unavailable', elapsed: 0 });
+            reader.close();
+            reader = await createReader(signal);
+            continue;
+          }
+        }
         check();
         const took = performance.now() - start;
         if (!still || stalled || took > maxGap) {

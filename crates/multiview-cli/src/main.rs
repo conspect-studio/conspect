@@ -923,7 +923,9 @@ async fn serve_control_plane(
     let whep_output: Option<multiview_control::SharedWhepOutput> = None;
     // The live-preview provider reads the program slot the run loop fills + the
     // shared per-input store map — read-only for control (invariant #10).
-    let mut provider = multiview_cli::preview::CliPreviewProvider::new(program_slot, shared_stores);
+    let emitted = Arc::clone(publisher);
+    let mut provider = multiview_cli::preview::CliPreviewProvider::new(program_slot, shared_stores)
+        .with_emitted_clock(move || emitted.state.latest()?.get("pts_ns")?.as_i64());
     if let Some(preview) = switcher_preview {
         provider = provider.with_switcher_preview(preview);
     }

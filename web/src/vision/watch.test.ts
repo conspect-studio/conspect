@@ -50,3 +50,20 @@ it('stops after the first write refusal without a replay or second input take', 
   expect(fakes.route).toHaveBeenCalledOnce();
   expect(fakes.close).toHaveBeenCalledOnce();
 });
+
+it('interrupts all evidence and restarts a wedged worker at most once', async () => {
+  fakes.read.mockResolvedValueOnce('Breaking News').mockRejectedValue(new Error('worker timeout'));
+  await expect(watch(rule, controller.signal, vi.fn())).rejects.toThrow('worker timeout');
+  expect(fakes.route).not.toHaveBeenCalled();
+  expect(fakes.close).toHaveBeenCalledTimes(2);
+});
+
+it('discards repeated picture timestamps before OCR even when requests succeed', async () => {
+  fakes.get.mockImplementation(() => {
+    time += 500;
+    return { data: new Blob(), response: new Response(null, { headers: { 'x-multiview-frame-ns': '1000' } }) };
+  });
+  await watch(rule, controller.signal, () => { if (time >= 6000) controller.abort(); });
+  expect(fakes.read).toHaveBeenCalledTimes(2);
+  expect(fakes.route).not.toHaveBeenCalled();
+});

@@ -148,6 +148,7 @@ pub struct CliPreviewProvider {
     stores: SharedStores,
     encoder: Nv12JpegEncoder,
     clock: MonotonicTimeSource,
+    emitted: Option<Box<dyn Fn() -> Option<MediaTime> + Send + Sync>>,
     wall: Option<WallSlot>,
     /// Keeps the wall worker running for the control plane's lifetime.
     #[allow(dead_code)] // Owned only to keep the wall worker alive.
@@ -165,6 +166,7 @@ impl CliPreviewProvider {
             stores,
             encoder: Nv12JpegEncoder::new(),
             clock: MonotonicTimeSource::new(),
+            emitted: None,
             wall: None,
             wall_owner: None,
         }
@@ -187,6 +189,21 @@ impl CliPreviewProvider {
     #[must_use]
     pub fn stores(&self) -> SharedStores {
         Arc::clone(&self.stores)
+    }
+
+    /// The control snapshot is written after composition. Only this output
+    /// timestamp may release obsolete history on a preview-only input.
+    #[must_use]
+    pub fn with_emitted_clock(
+        mut self,
+        clock: impl Fn() -> Option<i64> + Send + Sync + 'static,
+    ) -> Self {
+        self.emitted = Some(Box::new(move || clock().map(MediaTime::from_nanos)));
+        self
+    }
+
+    fn emitted_pts(&self) -> Option<MediaTime> {
+        self.emitted.as_ref().and_then(|clock| clock())
     }
 
     /// Attach a genuinely separate preview bus tap; no tap means PVW is
@@ -224,15 +241,19 @@ impl PreviewProvider for CliPreviewProvider {
 
     fn input_jpeg(&self, id: &str, quality: u8) -> Option<Vec<u8>> {
         let stores = self.stores.load();
-        let now = MediaTime::from_nanos(self.clock.now_nanos());
-        let frame = stores.get(id)?.peek_picture(now)?;
+        let store = stores.get(id)?;
+        let frame = if let Some(pts) = self.emitted_pts() {
+            Arc::clone(store.read_at(pts).frame()?)
+        } else {
+            store.peek_picture(MediaTime::from_nanos(self.clock.now_nanos()))?
+        };
         self.encode(&frame, quality)
     }
 
     fn input_sample(&self, id: &str, quality: u8) -> Option<(Vec<u8>, Option<i64>)> {
         let stores = self.stores.load();
         let store = stores.get(id)?;
-        let (frame, stamp) = store.latest_preview()?;
+        let (frame, stamp) = store.latest_preview(self.emitted_pts())?;
         Some((self.encode(&frame, quality)?, Some(stamp.as_nanos())))
     }
 
