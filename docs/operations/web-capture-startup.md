@@ -174,15 +174,16 @@ Status: measurement protocol and blocker record. No live measurement has been ta
 ### Current bounds (from source)
 
 - `ARTIFACT_STREAMS = 2` (`crates/multiview-control/src/web_capture.rs`) limits concurrent artifact streams and pin requests.
-- `JobQueue::new(capacity, max_concurrent)` (`crates/multiview-webengine/src/job.rs`) bounds tracked jobs and running jobs; zero values for either argument are normalized to 1.
+- The production capture service uses one management worker thread for captures and fetches (`crates/multiview-webengine/src/service.rs`). Its production configuration (`crates/multiview-control/src/web_capture_startup.rs`) retains at most 4 queued (not running) jobs, 64 finished jobs for status, and 32 fills with retained latest-good artifacts. These are service bounds, not a guarantee of four simultaneous browser jobs: one job runs at a time and accepted work waits in the bounded queue. `JobQueue` in `crates/multiview-webengine/src/job.rs` is not used by this production service and is not a production admission bound.
+- Each provider capture request is capped at 64 MiB and 120 seconds (`crates/multiview-control/src/web_capture/provider.rs`).
 - The browser host sets the spool encoder to `-threads 2` and caps the spool at 512 MiB (`crates/multiview-webengine/src/browser_host.cjs`).
 
 ### Measurement protocol (required before any admission change)
 
 Run on mda001 under an active dense Program, with a matching baseline window for each phase:
 
-1. Phases: zero, one and multiple concurrent capture jobs.
-2. Per phase, record: process-tree CPU and PSS (browser, GPU, encoder, verifier), GPU utilisation, spool bytes, elapsed time, and tick latency and misses from two authenticated `/api/v1/metrics/program` snapshots.
+1. Phases: zero jobs; one submitted job; and several submitted jobs. In the multi-job phase, confirm one capture runs while remaining accepted jobs wait in the service queue (capacity 4). Measure `browser_verifier` separately if exercising the Premium account verification route; it is not a capture-service queue worker.
+2. Per phase, record: process-tree CPU and PSS (browser, GPU, encoder; include verifier only in its separate phase), GPU utilisation, spool bytes, elapsed time, and tick latency and misses from two authenticated `/api/v1/metrics/program` snapshots.
 3. Fault injection: hung browser, failed decode, and cancellation. Verify bounded cleanup, no published partial artifact, and an exact conformed frame count.
 4. Paired before/after evidence per #768, with exact output time, isolation, quality and functionality preserved.
 5. For invariant #1/#10 risk: an R3 design note and chaos/soak coverage.
