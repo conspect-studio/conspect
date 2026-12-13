@@ -334,10 +334,18 @@ fn io_error(what: &str, path: &Path, error: &std::io::Error) -> Error {
 /// disk contention, so its packet handoff backed up and whole windows were
 /// dropped (#691).
 fn write_renamed(path: &Path, bytes: &[u8]) -> Result<()> {
+    // A fixed `.tmp` lets an old, slow writer overwrite a newer writer's temp
+    // after a rapid restart. Unique same-directory temps preserve atomic rename
+    // while ensuring each attempt can clean up only its own unpublished bytes.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = path.as_os_str().to_owned();
-    name.push(".tmp");
+    name.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp = PathBuf::from(name);
-    std::fs::write(&tmp, bytes).map_err(|e| io_error("writing", &tmp, &e))?;
+    if let Err(error) = std::fs::write(&tmp, bytes) {
+        remove_quietly(&tmp);
+        return Err(io_error("writing", &tmp, &error));
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         remove_quietly(&tmp);
         io_error("renaming into", path, &e)
@@ -2072,6 +2080,29 @@ mod tests {
         assert!(time_ge(60, video, 96_096, audio));
         assert!(!time_ge(60, video, 96_097, audio));
         assert_eq!(to_ns(60, video), 2_002_000_000);
+    }
+
+    #[test]
+    fn cast_write_attempts_use_private_temps_and_never_clobber_a_foreign_temp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("video.m3u8");
+        let mut foreign_name = path.as_os_str().to_owned();
+        foreign_name.push(".tmp");
+        let foreign = PathBuf::from(foreign_name);
+        std::fs::write(&foreign, b"another writer's temp").expect("foreign temp");
+
+        write_renamed(&path, b"#EXTM3U\nnew\n").expect("atomic publish");
+
+        assert_eq!(std::fs::read(&path).expect("published"), b"#EXTM3U\nnew\n");
+        assert_eq!(
+            std::fs::read(&foreign).expect("foreign temp survives"),
+            b"another writer's temp"
+        );
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("directory")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "only final output and foreign temp remain");
     }
 
     #[test]
