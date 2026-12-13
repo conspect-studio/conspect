@@ -1193,29 +1193,33 @@ pub fn composite_with(
     )
 }
 
-/// The number of worker threads to fan the composite across: the machine's
-/// available parallelism minus two, clamped to `[1, 8]`. Falls back to 1
-/// when the count is unavailable (the serial path).
+/// The automatic worker count is `available_parallelism - 2`, saturating at
+/// zero and then clamped to `[1, 8]`. If the count is unavailable, it defaults
+/// to 1. The explicit [`composite_with_threads`] argument has a separate
+/// `[1, 64]` clamp.
 pub(crate) fn auto_thread_count() -> usize {
-    // Each composite call creates scoped threads, so do not fan out across all
-    // quota-visible CPUs: leave two CPUs for the fixed-cadence clock, control,
-    // audio, and codec work that share this process. This is a local cap, not a
-    // host-wide reservation; a shared budget is required before raising it.
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .saturating_sub(2)
-        .clamp(1, 8)
+    auto_thread_count_for(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+}
+
+fn auto_thread_count_for(available: usize) -> usize {
+    // This is only a local worker cap, not host reservation: at reported counts
+    // 1–2, saturating subtraction and the minimum clamp still yield one worker.
+    available.saturating_sub(2).clamp(1, 8)
 }
 
 #[cfg(test)]
 mod cpu_budget_tests {
-    use super::auto_thread_count;
+    use super::auto_thread_count_for;
 
     #[test]
-    fn compositor_workers_leave_headroom_and_have_a_fixed_bound() {
-        // available_parallelism is a process-wide observation and cannot be
-        // changed safely per test; assert the guaranteed policy envelope.
-        assert!((1..=8).contains(&auto_thread_count()));
+    fn automatic_worker_count_saturates_then_clamps() {
+        for (available, expected) in [(1, 1), (2, 1), (3, 1), (4, 2), (10, 8)] {
+            assert_eq!(
+                auto_thread_count_for(available),
+                expected,
+                "available={available}"
+            );
+        }
     }
 }
 
