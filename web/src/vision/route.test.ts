@@ -2,24 +2,27 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { MultiviewApiClient } from '../api/client';
 import { routeMatch } from './route';
 
-const calls: Array<{ method: string; args: unknown[] }> = [];
+const calls: { method: string; args: unknown[] }[] = [];
 const layout = { id: 'wall', name: 'Wall', body: { canvas: { width: 1920, height: 1080 }, cells: [
   { id: 'one', rect: { x: 0, y: 0, w: 960, h: 1080 }, source: { input_id: 'cam-a' } },
   { id: 'two', rect: { x: 960, y: 0, w: 960, h: 1080 }, source: { input_id: 'cam-b' } },
 ] } };
 let etag = 'v1';
-let current: any;
+let current: { id: string; name: string; body: unknown };
+let duringRead: (() => void) | undefined;
 const client = {
-  GET: vi.fn(async () => ({ data: { ...current, body: structuredClone(current.body) }, error: undefined, response: new Response(null, { headers: { ETag: etag } }) })),
-  PUT: vi.fn(async (...args: unknown[]) => { calls.push({ method: 'PUT', args }); return { data: layout, error: undefined, response: new Response(null) }; }),
-  POST: vi.fn(async (...args: unknown[]) => { calls.push({ method: 'POST', args }); return { data: { operation_id: 'op', kind: 'apply-layout' }, error: undefined, response: new Response(null) }; }),
+  GET: vi.fn(() => {
+    duringRead?.();
+    return Promise.resolve({ data: structuredClone(current), error: undefined, response: new Response(null, { headers: { ETag: etag } }) });
+  }),
+  PUT: vi.fn((...args: unknown[]) => { calls.push({ method: 'PUT', args }); return Promise.resolve({ data: layout, error: undefined, response: new Response(null) }); }),
 } as unknown as MultiviewApiClient;
 
-vi.mock('../api/switcher', () => ({ commandSwitcher: vi.fn(async (...args: unknown[]) => { calls.push({ method: 'switch', args }); return { kind: 'accepted', operation_id: 'op' }; }) }));
+vi.mock('../api/switcher', () => ({ commandSwitcher: vi.fn((...args: unknown[]) => { calls.push({ method: 'switch', args }); return Promise.resolve({ kind: 'accepted', operation_id: 'op' }); }) }));
 import { commandSwitcher } from '../api/switcher';
 
 beforeEach(() => {
-  calls.length = 0; etag = 'v1'; current = structuredClone(layout);
+  duringRead = undefined; calls.length = 0; etag = 'v1'; current = structuredClone(layout);
   vi.mocked(client.GET).mockClear(); vi.mocked(client.PUT).mockClear(); vi.mocked(commandSwitcher).mockClear();
 });
 
@@ -27,11 +30,20 @@ describe('routeMatch', () => {
   it('moves source bindings to a 1-based position, preserves geometry, and writes with ETag', async () => {
     await routeMatch(client, { kind: 'layout', id: 'wall', cell: 2 }, 'cam-a', new AbortController().signal);
     expect(calls.map((x) => x.method)).toEqual(['PUT']);
-    const [path, options] = calls[0]!.args as [string, any];
-    expect(path).toBe('/api/v1/layouts/{id}');
-    expect(options.headers['If-Match']).toBe('v1');
-    expect(options.body.body.cells.map((c: any) => c.source.input_id)).toEqual(['cam-b', 'cam-a']);
-    expect(options.body.body.cells.map((c: any) => c.rect)).toEqual(layout.body.cells.map((c) => c.rect));
+    expect(calls[0]?.args[0]).toBe('/api/v1/layouts/{id}');
+    expect(calls[0]?.args[1]).toMatchObject({ headers: { 'If-Match': 'v1' }, body: { body: {
+      cells: layout.body.cells.map((cell, i) => ({ ...cell, source: { input_id: i === 0 ? 'cam-b' : 'cam-a' } })),
+    } } });
+  });
+
+  it('drops only the tail on insert and skips the PUT for a no-op', async () => {
+    const signal = new AbortController().signal;
+    await routeMatch(client, { kind: 'layout', id: 'wall', cell: 1 }, 'cam-a', signal);
+    expect(client.PUT).not.toHaveBeenCalled();
+    await routeMatch(client, { kind: 'layout', id: 'wall', cell: 1 }, 'new', signal);
+    expect(calls[0]?.args[1]).toMatchObject({ body: { body: { cells: [
+      { source: { input_id: 'new' } }, { source: { input_id: 'cam-a' } },
+    ] } } });
   });
 
   it('selects preview/program using authorised switcher action and M/E identity', async () => {
@@ -47,7 +59,7 @@ describe('routeMatch', () => {
     vi.mocked(client.PUT).mockClear();
     etag = '';
     await expect(routeMatch(client, { kind: 'layout', id: 'wall', cell: 1 }, 'cam-z', new AbortController().signal)).rejects.toThrow(/ETag/i);
-    etag = 'v1'; current.body.cells[0].rect.x = NaN;
+    etag = 'v1'; current.body = { cells: [{ source: { input_id: 'a' }, rect: { x: NaN, y: 0, w: 1, h: 1 } }] };
     await expect(routeMatch(client, { kind: 'layout', id: 'wall', cell: 1 }, 'cam-z', new AbortController().signal)).rejects.toThrow();
     current = structuredClone(layout);
     await expect(routeMatch(client, { kind: 'layout', id: 'wall', cell: 0 }, 'cam-z', new AbortController().signal)).rejects.toThrow();
@@ -60,17 +72,14 @@ describe('routeMatch', () => {
       { id: 'b', area: 'b', source: { input_id: 'cam-b' } },
     ] } };
     await routeMatch(client, { kind: 'layout', id: 'wall', cell: 2 }, 'cam-a', new AbortController().signal);
-    const options = calls[0]!.args[1] as any;
-    expect(options.body.body.cells.map((c: any) => c.source.input_id)).toEqual(['cam-b', 'cam-a']);
-    expect(options.body.body.cells.map((c: any) => c.area)).toEqual(['a', 'b']);
+    expect(calls[0]?.args[1]).toMatchObject({ body: { body: { cells: [
+      { area: 'a', source: { input_id: 'cam-b' } }, { area: 'b', source: { input_id: 'cam-a' } },
+    ] } } });
   });
 
   it('does not issue a mutation if aborted during fresh read', async () => {
     const controller = new AbortController();
-    vi.mocked(client.GET).mockImplementationOnce(async () => {
-      controller.abort();
-      return { data: current, error: undefined, response: new Response(null, { headers: { ETag: etag } }) } as any;
-    });
+    duringRead = () => { controller.abort(); };
     await expect(routeMatch(client, { kind: 'layout', id: 'wall', cell: 1 }, 'cam-z', controller.signal)).rejects.toThrow(/abort/i);
     expect(client.PUT).toHaveBeenCalledTimes(0);
   });

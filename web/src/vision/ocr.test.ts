@@ -1,63 +1,58 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createReader } from './ocr';
 
-const { createWorker } = vi.hoisted(() => ({ createWorker: vi.fn() }));
-vi.mock("tesseract.js", () => ({ createWorker, PSM: { SINGLE_LINE: "7" } }));
+class FakeWorker {
+  static latest: FakeWorker;
+  constructor(readonly url: string) { FakeWorker.latest = this; }
+  terminate = vi.fn();
+  postMessage = vi.fn();
+  onmessage?: (event: { data: string }) => void;
+}
 
-const languageDirectory = "/ocr";
-const core = "tesseract-core.wasm.js";
-const workerScript = "http://localhost:3000/worker.js";
-
-import { createReader } from "./ocr";
-
-describe("createReader", () => {
-  afterEach(() => { createWorker.mockReset(); });
-
-  it("starts one self-hosted English worker, configures fast line OCR, and reads sequentially", async () => {
-    const recognize = vi.fn().mockResolvedValue({ data: { text: "BREAKING NEWS" } });
-    const terminate = vi.fn();
-    const setParameters = vi.fn().mockResolvedValue(undefined);
-    createWorker.mockResolvedValue({ recognize, terminate, setParameters });
-
-    const reader = await createReader(new AbortController().signal);
-    expect(createWorker).toHaveBeenCalledTimes(1);
-    expect(createWorker).toHaveBeenCalledWith("eng", 1, expect.objectContaining({
-      workerPath: workerScript, corePath: expect.stringContaining(core), langPath: expect.stringContaining(languageDirectory),
-      workerBlobURL: false, gzip: true,
-    }));
-    expect(setParameters).toHaveBeenCalledWith(expect.objectContaining({
-      tessedit_pageseg_mode: "7", preserve_interword_spaces: "1",
-    }));
-    const canvas = document.createElement("canvas");
-    await expect(reader.read(canvas)).resolves.toBe("BREAKING NEWS");
-    expect(recognize).toHaveBeenCalledWith(canvas);
-    reader.close();
-    expect(terminate).toHaveBeenCalledOnce();
+describe('createReader', () => {
+  beforeEach(() => { vi.stubGlobal('Worker', FakeWorker); });
+  afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+  it('uses one local worker and sends the original compressed picture, not a re-encoded canvas', async () => {
+    const ready = createReader(new AbortController().signal);
+    const worker = FakeWorker.latest;
+    expect(worker.url).toMatch(/^\/.*tesseract-worker/u);
+    worker.onmessage?.({ data: 'ready' });
+    const reader = await ready;
+    const jpeg = new Blob();
+    const reading = reader.read(jpeg, 60, 25);
+    expect(worker.postMessage).toHaveBeenCalledWith({ jpeg, top: 60, height: 25 });
+    worker.onmessage?.({ data: 'BREAKING NEWS' });
+    await expect(reading).resolves.toBe('BREAKING NEWS');
+    reader.close(); reader.close();
+    expect(worker.terminate).toHaveBeenCalledOnce();
   });
-
-  it("rejects aborted creation and terminates worker", async () => {
-    const terminate = vi.fn();
-    createWorker.mockResolvedValue({ terminate, setParameters: vi.fn().mockResolvedValue(undefined) });
+  it('terminates an initialising worker immediately on abort', async () => {
     const controller = new AbortController();
-    const creation = createReader(controller.signal);
+    const ready = createReader(controller.signal);
     controller.abort();
-    await expect(creation).rejects.toThrow(/abort/i);
-    expect(terminate).toHaveBeenCalledOnce();
+    await expect(ready).rejects.toThrow(/abort/iu);
+    expect(FakeWorker.latest.terminate).toHaveBeenCalledOnce();
   });
-
-  it("rejects queued reads after close", async () => {
-    const recognize = vi.fn().mockResolvedValue({ data: { text: "NEWS" } });
-    const terminate = vi.fn();
-    createWorker.mockResolvedValue({ recognize, terminate, setParameters: vi.fn().mockResolvedValue(undefined) });
-    const reader = await createReader(new AbortController().signal);
-    const canvas = document.createElement("canvas");
-    const first = reader.read(canvas);
-    await Promise.resolve();
-    const second = reader.read(canvas);
+  it('refuses concurrent reads and rejects the active read on close', async () => {
+    const ready = createReader(new AbortController().signal);
+    const worker = FakeWorker.latest;
+    worker.onmessage?.({ data: 'ready' });
+    const reader = await ready;
+    const reading = reader.read(new Blob(), 0, 100);
+    await expect(reader.read(new Blob(), 0, 100)).rejects.toThrow(/busy/u);
     reader.close();
-    await expect(second).rejects.toThrow(/closed/i);
-    expect(recognize).toHaveBeenCalledOnce();
-    await expect(first).rejects.toThrow(/closed/i);
-    // The active worker call is bounded by Tesseract's own termination on close.
-    void first;
+    await expect(reading).rejects.toThrow(/closed/u);
+    expect(worker.postMessage).toHaveBeenCalledOnce();
+    expect(worker.terminate).toHaveBeenCalledOnce();
+  });
+  it('terminates an unresponsive recogniser', async () => {
+    vi.useFakeTimers();
+    const ready = createReader(new AbortController().signal);
+    FakeWorker.latest.onmessage?.({ data: 'ready' });
+    const reader = await ready;
+    const reading = reader.read(new Blob(), 0, 100);
+    vi.advanceTimersByTime(4000);
+    await expect(reading).rejects.toThrow(/closed/u);
+    expect(FakeWorker.latest.terminate).toHaveBeenCalledOnce();
   });
 });

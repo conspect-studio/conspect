@@ -23,7 +23,7 @@ export async function routeMatch(
 ): Promise<void> {
   abortIfNeeded(signal);
   if (!source) throw new Error('A source id is required');
-  if (destination.kind === 'preview' || destination.kind === 'program') {
+  if (destination.kind !== 'layout') {
     if (destination.id !== 'me1') throw new Error('This runtime supports mixer me1 only');
     abortIfNeeded(signal);
     await commandSwitcher(destination.kind === 'preview' ? 'select_preview' : 'select_program', {
@@ -35,7 +35,6 @@ export async function routeMatch(
     return;
   }
 
-  if (destination.kind !== 'layout') throw new Error('Unsupported destination');
   if (!destination.id || !Number.isSafeInteger(destination.cell) || destination.cell < 1) {
     throw new Error('Layout id and a positive 1-based cell position are required');
   }
@@ -45,48 +44,41 @@ export async function routeMatch(
   if (!record(layout.body) || !Array.isArray(layout.body.cells) || layout.body.cells.length === 0) {
     throw new Error('Unsafe layout shape: expected a non-empty cells array');
   }
-  const cells = layout.body.cells;
-  if (destination.cell > cells.length) throw new Error('Destination cell is outside layout capacity');
-  if (cells.some((cell) => {
-    if (!record(cell) || !record(cell.source)) return true;
+  const cells: unknown[] = layout.body.cells;
+  const target = destination.cell - 1;
+  if (target >= cells.length) throw new Error('Destination cell is outside layout capacity');
+  const bindings: Record<string, unknown>[] = [];
+  let current = -1;
+  for (const cell of cells) {
+    if (!record(cell) || !record(cell.source)) throw new Error('Missing source');
     const binding = cell.source;
-    const hasManagedId = typeof binding.input_id === 'string' && binding.input_id.length > 0;
-    const hasInlineKind = typeof binding.kind === 'string' && binding.kind.length > 0;
-    if (!hasManagedId && !hasInlineKind) return true;
+    const managed = typeof binding.input_id === 'string' && binding.input_id.length > 0;
+    const inline = typeof binding.kind === 'string' && binding.kind.length > 0;
+    if (!managed && !inline) throw new Error('Unknown binding');
+    const rect = cell.rect;
     const area = typeof cell.area === 'string' && cell.area.length > 0;
-    if (area === record(cell.rect)) return true; // exactly one placement shape
-    if (!area) {
-      const rect = cell.rect as Record<string, unknown>;
-      if (!['x', 'y', 'w', 'h'].every((key) => typeof rect[key] === 'number' && Number.isFinite(rect[key]))) return true;
+    if (area === record(rect) || (record(rect) && !['x', 'y', 'w', 'h'].every(key => Number.isFinite(rect[key])))) {
+      throw new Error('Invalid cell placement');
     }
-    return false;
-  })) throw new Error('Unsafe layout shape: expected valid source bindings and exactly one valid cell placement');
-  const sourceIndices = cells.flatMap((cell, index) => {
-    const binding = (cell as Record<string, unknown>).source as Record<string, unknown>;
-    return binding.input_id === source ? [index] : [];
-  });
-  if (sourceIndices.length > 1) throw new Error('Unsafe layout shape: source is duplicated');
-
-  // Reorder only source-binding records, leaving each cell's geometry and other
-  // properties attached to that cell. A new binding carries only the requested id.
-  const bindings = cells.map((cell) => ({ ...((cell as Record<string, unknown>).source as Record<string, unknown>) }));
-  const currentIndex = sourceIndices[0];
-  const requestedBinding = currentIndex === undefined ? { input_id: source } : bindings[currentIndex]!;
-  if (currentIndex !== undefined) bindings.splice(currentIndex, 1);
-  bindings.splice(destination.cell - 1, 0, requestedBinding);
-  const reorderedBindings = bindings.slice(0, cells.length);
-  const changed = reorderedBindings.some((binding, index) => {
-    const old = (cells[index] as Record<string, unknown>).source as Record<string, unknown>;
-    return Object.keys(binding).length !== Object.keys(old).length
-      || Object.keys(binding).some((key) => binding[key] !== old[key]);
-  });
-  if (!changed) return;
-  const reordered = cells.map((cell, index) => ({ ...(cell as Record<string, unknown>), source: reorderedBindings[index] }));
-  const input: LayoutInput = { name: layout.name, body: { ...layout.body, cells: reordered } };
-  abortIfNeeded(signal);
+    if (binding.input_id === source) {
+      if (current >= 0) throw new Error('Ambiguous duplicate source');
+      current = bindings.length;
+    }
+    bindings.push(binding);
+  }
+  if (current === target) return;
+  const promoted = current < 0 ? { input_id: source } : bindings.splice(current, 1)[0];
+  if (!promoted) throw new Error('Missing binding');
+  bindings.splice(target, 0, promoted);
+  // This is a private GET result, never the editor cache. Reuse the document
+  // and update only the affected bindings, never changing capacity or geometry.
+  const end = current < 0 ? cells.length - 1 : Math.max(current, target);
+  for (let i = current < 0 ? target : Math.min(current, target); i <= end; i++) {
+    const cell = cells[i];
+    if (!record(cell)) throw new Error('Invalid cell');
+    cell.source = bindings[i];
+  }
+  const input: LayoutInput = { name: layout.name, body: layout.body };
+  // Do not issue apply-layout: that switches the shared Program canvas.
   await updateLayout(client, destination.id, input, etag, signal);
-  abortIfNeeded(signal);
-  // The persisted resource is the routed state for layout destinations; do not
-  // issue apply-layout here because that switches the shared Program canvas.
-  abortIfNeeded(signal);
 }

@@ -38,10 +38,10 @@ export default defineConfig({
       apply: "build",
       buildStart() {
         for (const [fileName, source] of [
-          ["ocr/worker.js", "src/vision/tesseract-worker.js"],
-          ["ocr/tesseract-core.wasm.js", "node_modules/tesseract.js-core/tesseract-core-lstm.wasm.js"],
-          ["ocr/eng.traineddata.gz", "node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz"],
-        ]) this.emitFile({ type: "asset", fileName, source: readFileSync(resolve(__dirname, source)) });
+          ["assets/ocr-7-v1/tesseract-core-simd-lstm.js", "node_modules/tesseract.js-core/tesseract-core-simd-lstm.js"],
+          ["assets/ocr-7-v1/tesseract-core-simd-lstm.wasm", "node_modules/tesseract.js-core/tesseract-core-simd-lstm.wasm"],
+          ["assets/ocr-7-v1/eng.traineddata.gz", "node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz"],
+        ] as const) this.emitFile({ type: "asset", fileName, source: readFileSync(resolve(__dirname, source)) });
       },
     },
     react({
