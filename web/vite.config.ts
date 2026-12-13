@@ -1,7 +1,13 @@
 import { defineConfig } from "vite";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { lingui } from "@lingui/vite-plugin";
+
+const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
 // During development the SPA proxies the API; in production it is embedded into
 // the `multiview` binary via rust-embed (see docs/web/management-app.md).
@@ -25,6 +31,17 @@ export default defineConfig({
             throw new Error('Native-only distribution must not include libav decoder modules');
           }
         }
+      },
+    },
+    {
+      name: "tesseract-offline-assets",
+      apply: "build",
+      buildStart() {
+        for (const [fileName, source] of [
+          ["ocr/worker.js", "src/vision/tesseract-worker.js"],
+          ["ocr/tesseract-core.wasm.js", "node_modules/tesseract.js-core/tesseract-core-lstm.wasm.js"],
+          ["ocr/eng.traineddata.gz", "node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz"],
+        ]) this.emitFile({ type: "asset", fileName, source: readFileSync(resolve(__dirname, source)) });
       },
     },
     react({
