@@ -445,7 +445,7 @@ impl PlayerLoadProvider for RuntimeProvider {
             .filter(|ack| ack.generation == binding.generation.0);
         let generation = binding.generation.0;
         let telemetry = runtime.telemetry.sample(generation);
-        let (position_frames, transport, exit_armed) = telemetry.map_or((0, 0, false), |v| v);
+        let (position_frames, transport, exit_armed) = telemetry.unwrap_or((0, 0, false));
         let transport = match transport {
             1 => "playing",
             2 => "paused",

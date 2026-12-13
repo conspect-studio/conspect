@@ -267,24 +267,19 @@ async function main() {
   const PREVIEW_MAX_FRAMES = 24, PREVIEW_MAX_BYTES = 1536 * 1024;
   let previewBytes = 0, previewSession, previewFailed = false;
   const keepPreview = async (png, timestamp, duration) => {
-    if (!previewEnabled || previewFailed || previewFrames.length >= PREVIEW_MAX_FRAMES || Date.now() >= HOST_START + HOST_DEADLINE_MS - 5000) return;
+    if (!previewEnabled || previewFailed || previewFrames.length >= PREVIEW_MAX_FRAMES) return;
     try {
-      const remaining = HOST_START + HOST_DEADLINE_MS - 5000 - Date.now();
-      if (remaining <= 0) throw new Error('preview deadline');
-      const bounded = p => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error('preview deadline')), remaining))]);
+      const deadline = Math.min(Date.now() + 1500, HOST_START + HOST_DEADLINE_MS - 10000);
+      stepPlan.checkDeadline(Date.now(), deadline);
+      const bounded = p => stepPlan.withinDeadline(p, deadline);
       if (!previewSession) {
-        const {targetId: previewTarget} = await bounded(cdp.send('Target.createTarget', {url:'about:blank'}));
+        const {targetId: previewTarget} = await bounded(cdp.send('Target.createTarget', {url:'about:blank', background:true}));
         previewSession = (await bounded(cdp.send('Target.attachToTarget', {targetId:previewTarget, flatten:true}))).sessionId;
         await bounded(cdp.send('Page.enable', {}, previewSession));
       }
       const dataUrl = 'data:image/png;base64,' + png.toString('base64');
       const expression = `(async()=>{const i=new Image();i.src=${JSON.stringify(dataUrl)};await i.decode();const c=document.createElement('canvas');c.width=480;c.height=270;const x=c.getContext('2d',{alpha:false});x.drawImage(i,0,0,480,270);return c.toDataURL('image/jpeg',0.62).split(',')[1]})()`;
-      const left = HOST_START + HOST_DEADLINE_MS - 5000 - Date.now();
-      if (left <= 0) throw new Error('preview deadline');
-      const result = await Promise.race([
-        cdp.send('Runtime.evaluate', {expression, awaitPromise:true, returnByValue:true}, previewSession),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('preview deadline')), left)),
-      ]);
+      const result = await bounded(cdp.send('Runtime.evaluate', {expression, awaitPromise:true, returnByValue:true}, previewSession));
       const encoded = result.result?.value;
       if (typeof encoded !== 'string' || encoded.length > 350 * 1024) { previewFailed = true; previewFrames.length = 0; return; }
       const jpeg = Buffer.from(encoded, 'base64');
@@ -352,10 +347,10 @@ async function main() {
     const plan = stepPlan.planFrames({timestamps: keptTimestamps, timing: req.timing,
       frameMs: req.frame_ms, endHoldMs: req.end_hold_ms, fps: req.fps});
     if (previewEnabled) {
-      const selected = [];
-      const stride = Math.max(1, Math.ceil(kept.length / PREVIEW_MAX_FRAMES));
-      for (let i = 0; i < kept.length; i += stride) selected.push(i);
-      if (selected.length && selected[selected.length - 1] !== kept.length - 1 && selected.length < PREVIEW_MAX_FRAMES) selected.push(kept.length - 1);
+      // Include both ends even for the 48-step maximum. Sum the encoded
+      // repeats, not the radar wall-clock intervals, for sampled playback.
+      const size = Math.min(kept.length, PREVIEW_MAX_FRAMES);
+      const selected = Array.from({length:size}, (_,i)=>Math.round(i*(kept.length-1)/(size-1)));
       for (let j = 0; j < selected.length; j++) {
         const idx = selected[j], end = selected[j + 1] ?? kept.length;
         const count = plan.counts.slice(idx, end).reduce((a, b) => a + b, 0);
@@ -369,10 +364,11 @@ async function main() {
       steps_dropped_duplicate: dropped, timing: req.timing, frame_ms: req.frame_ms,
       end_hold_ms: req.end_hold_ms, hold_frames: plan.holdFrames,
       radar_start_ms: keptTimestamps[0], radar_end_ms: keptTimestamps[keptTimestamps.length - 1]};
-  } else for (let i = 0; i < req.frames; i++) {
+  } else for (let i = 0, start = performance.now(); i < req.frames; i++) {
     // Authored templates can expose this hook for deterministic capture.
     if (isWindy) {
-      await sleep(Math.round(1000 / req.fps));
+      const remaining = start + i * 1000 / req.fps - performance.now();
+      if (remaining > 0) await sleep(remaining);
       const check = await send('Runtime.evaluate', {expression:windyTemplate.statusExpression(req.source.view.overlay),returnByValue:true});
       const state = JSON.parse(check.result?.value || '{}');
       if (state.noData || state.overlay !== req.source.view.overlay || state.tilesPending !== 0)
@@ -429,7 +425,7 @@ async function main() {
         const fd = fs.openSync(previewPath, 'wx', 0o600);
         try { fs.writeFileSync(fd, payload); } finally { fs.closeSync(fd); }
       }
-    } catch { try { fs.unlinkSync(previewPath); } catch {} }
+    } catch { /* The private workspace owns cleanup. */ }
   }
   process.stderr.write(JSON.stringify({event: 'capture_complete', frames: written, output_frames: expected,
     ...(conform === null ? {} : {output_cadence: conform}), ...report,

@@ -1,4 +1,5 @@
 //! Bounded, transient previews for successful manual Windy captures.
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Read, path::Path, sync::Arc};
 
@@ -28,14 +29,25 @@ pub struct Preview {
 
 impl Preview {
     /// Load one untrusted host-produced file with strict type and size checks.
+    #[must_use]
     pub fn read(path: &Path) -> Option<Arc<Self>> {
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        if !meta.file_type().is_file() || meta.len() as usize > MAX_PREVIEW_BYTES * 2 {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::os::unix::fs::MetadataExt;
+        let file = File::from(
+            open(
+                path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .ok()?,
+        );
+        let meta = file.metadata().ok()?;
+        let len = usize::try_from(meta.len()).ok()?;
+        if !meta.is_file() || meta.nlink() != 1 || len > MAX_PREVIEW_BYTES * 2 {
             return None;
         }
-        let file = File::open(path).ok()?;
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take((MAX_PREVIEW_BYTES * 2 + 1) as u64)
+        let mut bytes = Vec::with_capacity(len);
+        file.take(u64::try_from(MAX_PREVIEW_BYTES * 2 + 1).ok()?)
             .read_to_end(&mut bytes)
             .ok()?;
         if bytes.len() > MAX_PREVIEW_BYTES * 2 {
@@ -50,7 +62,7 @@ impl Preview {
             if frame.duration_ms == 0 || frame.image_base64.len() > 350 * 1024 {
                 return None;
             }
-            let data = base64_decode(&frame.image_base64)?;
+            let data = STANDARD.decode(&frame.image_base64).ok()?;
             if data.len() < 4
                 || data.len() > 256 * 1024
                 || !data.starts_with(&[0xff, 0xd8])
@@ -67,43 +79,9 @@ impl Preview {
     }
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    if s.len() % 4 != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    for q in s.as_bytes().chunks_exact(4) {
-        let a = val(q[0])? as u32;
-        let b = val(q[1])? as u32;
-        let c = if q[2] == b'=' { 0 } else { val(q[2])? as u32 };
-        let d = if q[3] == b'=' { 0 } else { val(q[3])? as u32 };
-        if q[2] == b'=' && q[3] != b'=' {
-            return None;
-        }
-        let n = (a << 18) | (b << 12) | (c << 6) | d;
-        out.push((n >> 16) as u8);
-        if q[2] != b'=' {
-            out.push((n >> 8) as u8);
-        }
-        if q[3] != b'=' {
-            out.push(n as u8);
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     #[test]
     fn validates_jpeg_and_caps_preview_payload() {

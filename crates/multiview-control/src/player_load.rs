@@ -171,6 +171,8 @@ pub trait PlayerLoadProvider: Send + Sync + 'static {
     ) -> ControlResult<LoadOperation>;
 
     /// Read an authorized snapshot of the currently committed player's status.
+    /// # Errors
+    /// Returns an error if the runtime has no observation for this player.
     fn status(&self, player: &str, principal: &Principal) -> ControlResult<PlayerStatus>;
 }
 /// Explicit unavailable result, never an accepted no-op.

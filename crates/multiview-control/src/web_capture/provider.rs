@@ -493,7 +493,7 @@ impl Provider {
         })
     }
     /// Get an exact job's transient preview after owner and fill authorization.
-    pub fn preview(
+    pub(crate) fn preview(
         &self,
         p: &Principal,
         id: u64,

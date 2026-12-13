@@ -14,6 +14,10 @@ The request handler first checks read role, authorizes the exact player ID, and 
 
 The status endpoint samples state on request. It does not create an event, alter the output clock, or block the output thread. The output tick and existing `stream_player` loop remain the sole data-plane authorities.
 
+## Held seek and jog (R3)
+
+A paused or cued seek must display the selected frame without starting playback. Arm the existing bounded seek preroll on the ingest worker only. While held, consume packets only for that pending target. Once admitted, publish a single picture at the ordinary heartbeat stamp, then hold it. Never toggle playback or start audio for a jog. A failed seek, exhausted preroll or missing target retains the last picture and clears the one-shot request. The clock never waits for this work. Use the existing seek barrier to prove uninterrupted clock output and the GOP fixture to check exact held images. Revert the held-seek branch if the barrier, held-frame or sequential-playback tests fail.
+
 ## Acceptance / chaos coverage
 
 Add deterministic tests for generation races and status sampling while the player worker is deliberately stalled in a seek/open path. Assert that the output-clock test continues to emit correctly stamped ticks, stale-generation telemetry cannot overwrite a newer commit, and a failed seek leaves the last actual position intact. Route tests must reject unauthorized IDs and must not expose active source identity to an out-of-scope principal.

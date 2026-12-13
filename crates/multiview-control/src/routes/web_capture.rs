@@ -30,12 +30,12 @@ pub(crate) async fn preview(
     let view = state.web_capture.preview(&principal, id)?;
     let body = serde_json::to_vec(&view)
         .map_err(|_| ControlError::Repository("preview serialization failed".into()))?;
-    Ok(Response::builder()
+    Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(body))
-        .map_err(|_| ControlError::Repository("preview response failed".into()))?)
+        .map_err(|_| ControlError::Repository("preview response failed".into()))
 }
 
 /// Latest successful recording, not a claim about the current player binding.

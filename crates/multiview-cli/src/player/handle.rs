@@ -236,52 +236,11 @@ impl PlayerTelemetry {
         let position = self.position_frames.load(Ordering::Relaxed);
         let transport = self.transport.load(Ordering::Relaxed);
         let exit_armed = self.exit_armed.load(Ordering::Relaxed);
-        (self.sequence.load(Ordering::Acquire) == before
+        // Keep every field read before the closing sequence check, even on ARM.
+        std::sync::atomic::fence(Ordering::Acquire);
+        (self.sequence.load(Ordering::Relaxed) == before
             && self.generation.load(Ordering::Relaxed) == generation)
             .then_some((position, transport, exit_armed))
-    }
-}
-
-#[cfg(all(test, feature = "ffmpeg"))]
-mod telemetry_tests {
-    use super::PlayerTelemetry;
-
-    #[test]
-    fn a_late_old_generation_cannot_replace_committed_telemetry() {
-        let telemetry = PlayerTelemetry::default();
-        telemetry.commit(8, 40, 5, true);
-        telemetry.commit(7, 9, 1, false);
-        assert_eq!(telemetry.sample(8), Some((40, 5, true)));
-        assert_eq!(telemetry.sample(7), None);
-    }
-
-    #[test]
-    fn concurrent_samples_never_mix_generation_fields() {
-        use std::sync::Arc;
-        let telemetry = Arc::new(PlayerTelemetry::default());
-        telemetry.commit(1, 0, 1, false);
-        let writer = Arc::clone(&telemetry);
-        let join = std::thread::spawn(move || {
-            for frame in 1..100_000 {
-                writer.publish(1, frame, 1, false);
-            }
-        });
-        while !join.is_finished() {
-            if let Some((position, transport, exit)) = telemetry.sample(1) {
-                assert_eq!(transport, 1);
-                assert!(!exit);
-                assert!(position < 100_000);
-            }
-        }
-        join.join().unwrap();
-    }
-
-    #[test]
-    fn new_generation_does_not_inherit_old_transport_or_exit() {
-        let telemetry = PlayerTelemetry::default();
-        telemetry.commit(8, 40, 5, true);
-        telemetry.commit(9, 2, 1, false);
-        assert_eq!(telemetry.sample(9), Some((2, 1, false)));
     }
 }
 
@@ -333,4 +292,47 @@ pub struct PlayerRuntime {
     #[cfg(test)]
     pub trace:
         Option<std::sync::mpsc::SyncSender<(multiview_core::time::MediaTime, i64, bool, bool)>>,
+}
+
+#[cfg(all(test, feature = "ffmpeg"))]
+mod telemetry_tests {
+    use super::PlayerTelemetry;
+
+    #[test]
+    fn a_late_old_generation_cannot_replace_committed_telemetry() {
+        let telemetry = PlayerTelemetry::default();
+        telemetry.commit(8, 40, 5, true);
+        telemetry.commit(7, 9, 1, false);
+        assert_eq!(telemetry.sample(8), Some((40, 5, true)));
+        assert_eq!(telemetry.sample(7), None);
+    }
+
+    #[test]
+    fn concurrent_samples_never_mix_generation_fields() {
+        use std::sync::Arc;
+        let telemetry = Arc::new(PlayerTelemetry::default());
+        telemetry.commit(1, 0, 1, false);
+        let writer = Arc::clone(&telemetry);
+        let join = std::thread::spawn(move || {
+            for frame in 1..100_000 {
+                writer.publish(1, frame, 1 + frame % 2, frame % 3 == 1);
+            }
+        });
+        while !join.is_finished() {
+            if let Some((position, transport, exit)) = telemetry.sample(1) {
+                assert_eq!(transport, 1 + position % 2);
+                assert_eq!(exit, position % 3 == 1);
+                assert!(position < 100_000);
+            }
+        }
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn new_generation_does_not_inherit_old_transport_or_exit() {
+        let telemetry = PlayerTelemetry::default();
+        telemetry.commit(8, 40, 5, true);
+        telemetry.commit(9, 2, 1, false);
+        assert_eq!(telemetry.sample(9), Some((2, 1, false)));
+    }
 }

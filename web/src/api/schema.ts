@@ -1875,6 +1875,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/media/captures/{id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview frames from one exact successful capture, before any player load. */
+        get: operations["capture_preview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/media/fills/refresh": {
         parameters: {
             query?: never;
@@ -2117,6 +2134,23 @@ export interface paths {
         put?: never;
         /** `POST /api/v1/media/players/{id}/seek` — seek to a frame (role: write; 202). */
         post: operations["seek_player"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/media/players/{id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/media/players/{id}/status` — read actual player telemetry. */
+        get: operations["get_player_status"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4724,6 +4758,18 @@ export interface components {
          * @enum {string}
          */
         CaptureMode: "steps" | "realtime";
+        /** @description Owner-scoped transient preview. Never persisted with artifact metadata. */
+        CapturePreview: {
+            /** @description Authorized fill identity. */
+            fill_id: string;
+            /** @description Ordered, sampled frames from the completed capture. */
+            frames: components["schemas"]["PreviewFrame"][];
+            /**
+             * Format: int64
+             * @description Exact capture job identity.
+             */
+            job_id: number;
+        };
         /** @description `GET /api/v1/cast/config`. */
         CastConfigDoc: {
             /**
@@ -8116,6 +8162,54 @@ export interface components {
              */
             vlc_command?: string | null;
         };
+        /** @description Actual current player facts. No provenance beyond the active source identity is included. */
+        PlayerStatus: {
+            /**
+             * Format: int64
+             * @description Exact probed cadence denominator; absent when no media is committed.
+             */
+            cadence_den?: number | null;
+            /**
+             * Format: int64
+             * @description Exact probed cadence numerator; absent when no media is committed.
+             */
+            cadence_num?: number | null;
+            /**
+             * Format: int64
+             * @description Actual probed clip length in frames, when known.
+             */
+            duration_frames?: number | null;
+            /** @description Whether the active vamp exit is armed. */
+            exit_armed: boolean;
+            /** @description Redacted fault associated with the current player generation. */
+            fault?: string | null;
+            /**
+             * Format: int64
+             * @description Committed native clip generation, or zero before the first commit.
+             */
+            generation: number;
+            /** @description Whether the committed clip carries adopted audio. */
+            has_audio?: boolean | null;
+            /**
+             * Format: int32
+             * @description Actual decoded source height; absent when no media is committed.
+             */
+            height?: number | null;
+            /**
+             * Format: int64
+             * @description Actual source frame cursor, updated after successful ingest decode/publication.
+             */
+            position_frames: number;
+            /** @description Active committed source identity; absent when the player has no media. */
+            source_id?: string | null;
+            /** @description Applied transport state: playing, paused, cued, stopped, vamping, eof, loading, or unknown. */
+            transport: string;
+            /**
+             * Format: int32
+             * @description Actual decoded source width; absent when no media is committed.
+             */
+            width?: number | null;
+        };
         /**
          * @description `OpenAPI` mirror of `multiview_config::PlaylistMetadata` (epg-playlist):
          *     optional IPTV playlist presentation metadata for a source.
@@ -8155,6 +8249,21 @@ export interface components {
              *     wired). `false` on a pure / negotiation-only build.
              */
             webrtc: boolean;
+        };
+        /** @description One base64 JPEG preview frame from the capture's existing screenshots. */
+        PreviewFrame: {
+            /**
+             * Format: int32
+             * @description Duration represented by this thumbnail, in milliseconds.
+             */
+            duration_ms: number;
+            /** @description Base64-encoded JPEG image bytes. */
+            image_base64: string;
+            /**
+             * Format: int64
+             * @description Radar step timestamp, when applicable.
+             */
+            radar_timestamp_ms?: number | null;
         };
         /**
          * @description Request body of `POST .../probes` (the web contract's `ProbeRequest`).
@@ -16391,6 +16500,38 @@ export interface operations {
             };
         };
     };
+    capture_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Capture job id. */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bounded preview frames from this capture. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CapturePreview"];
+                };
+            };
+            /** @description Unknown, unauthorized or no preview. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_fill_refresh: {
         parameters: {
             query?: never;
@@ -17294,6 +17435,56 @@ export interface operations {
             };
             /** @description Engine command bus at capacity; shed. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_player_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media-player id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current actual player status. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlayerStatus"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not authorized to read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No media player with that id. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
