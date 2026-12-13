@@ -174,7 +174,7 @@ Status: measurement protocol and blocker record. No live measurement has been ta
 ### Current bounds (from source)
 
 - `ARTIFACT_STREAMS = 2` (`crates/multiview-control/src/web_capture.rs`) limits concurrent artifact streams and pin requests.
-- `JobQueue::new(capacity, max_concurrent)` (`crates/multiview-webengine/src/job.rs`) bounds tracked and running jobs; `max_concurrent` mirrors `media_jobs.concurrency` (default 1).
+- `JobQueue::new(capacity, max_concurrent)` (`crates/multiview-webengine/src/job.rs`) bounds tracked jobs and running jobs; zero values for either argument are normalized to 1.
 - The browser host sets the spool encoder to `-threads 2` and caps the spool at 512 MiB (`crates/multiview-webengine/src/browser_host.cjs`).
 
 ### Measurement protocol (required before any admission change)
