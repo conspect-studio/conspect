@@ -9,6 +9,14 @@ import { watch } from './watch';
 import type { Observation } from './watch';
 
 export function VisualRouting({ inputs }: { inputs: readonly string[] }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  return <details className="rounded-lg border p-4" onToggle={e => { setOpen(e.currentTarget.open); }}>
+    <summary className="cursor-pointer font-semibold"><Trans>Visual routing</Trans></summary>
+    {open && <RulePanel inputs={inputs} />}
+  </details>;
+}
+
+function RulePanel({ inputs }: { inputs: readonly string[] }): JSX.Element {
   const { t } = useLingui();
   const [sources, setSources] = useState<string[]>([]);
   const [phrase, setPhrase] = useState('Breaking News');
@@ -71,8 +79,7 @@ export function VisualRouting({ inputs }: { inputs: readonly string[] }): JSX.El
     unavailable: t`Waiting for a fresh frame`, absent: t`No match`, matching: t`Match`,
     qualified: t`Would route`, submitted: t`Request submitted`, slow: t`Samples too slow. Watch fewer inputs.`,
   };
-  return <details className="rounded-lg border p-4" onToggle={e => { if (!e.currentTarget.open) stop(); }}>
-    <summary className="cursor-pointer font-semibold"><Trans>Visual routing</Trans></summary>
+  return <>
     <p className="my-3 text-sm text-muted-foreground"><Trans>Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule. Stop cannot undo a request already sent.</Trans></p>
     <fieldset disabled={mode !== undefined} className="space-y-4 disabled:opacity-70">
       <legend className="text-sm font-medium"><Trans>Watch inputs</Trans></legend>
@@ -106,5 +113,5 @@ export function VisualRouting({ inputs }: { inputs: readonly string[] }): JSX.El
       {last && <p role="status">{mode === 'armed' ? <Trans>Last request: {last}. Check the destination for the result.</Trans> : <Trans>Last qualifying source: {last}. No change sent.</Trans>}</p>}
     </div>}
     {error && <p role="alert"><Trans>Rule stopped. Check OCR availability, permissions, input and destination. Verify the route before restarting.</Trans></p>}
-  </details>;
+  </>;
 }
