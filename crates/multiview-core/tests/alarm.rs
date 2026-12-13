@@ -145,6 +145,71 @@ fn alarm_kind_serializes_tagged_not_untagged() {
 }
 
 #[test]
+fn reference_loss_is_a_distinct_alarm_kind_that_round_trips() {
+    // AES67-9a: a non-breaking `ReferenceLoss` variant for PTP/word-clock
+    // reference-loss detection (see docs/development/aes67-backlog.md).
+    let json = serde_json::to_string(&AlarmKind::ReferenceLoss).unwrap();
+    assert!(json.contains("ReferenceLoss"), "json was: {json}");
+    let back: AlarmKind = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, AlarmKind::ReferenceLoss);
+    assert_ne!(AlarmKind::ReferenceLoss, AlarmKind::SignalLoss);
+}
+
+#[test]
+fn reference_loss_default_severity_is_major_and_in_contract() {
+    // The severity contract (AES67-9a): `ReferenceLoss` defaults to `Major`
+    // (service-affecting but not muting the program — the receiver falls
+    // back to last-disciplined-origin / wall-clock placement rather than
+    // dropping output, see AES67-9b/9c and docs/development/aes67-backlog.md).
+    assert_eq!(
+        AlarmKind::ReferenceLoss.default_severity(),
+        PerceivedSeverity::Major
+    );
+    // Every kind has a defined, active-by-default severity in the contract
+    // (an alarm kind that defaulted to `Cleared` could never actually alarm).
+    for kind in [
+        AlarmKind::Black,
+        AlarmKind::Freeze,
+        AlarmKind::Silence,
+        AlarmKind::OverLevel,
+        AlarmKind::Clip,
+        AlarmKind::PhaseInvert,
+        AlarmKind::LoudnessViolation,
+        AlarmKind::CaptionLoss,
+        AlarmKind::FormatMismatch,
+        AlarmKind::SignalLoss,
+        AlarmKind::ReferenceLoss,
+    ] {
+        assert!(
+            kind.default_severity().is_active(),
+            "{kind:?} default severity must be active"
+        );
+    }
+}
+
+#[test]
+fn reference_loss_alarm_record_raises_and_clears() {
+    let raised = AlarmRecord::new(
+        AlarmId::new("ref-1"),
+        AlarmKind::ReferenceLoss,
+        PerceivedSeverity::Major,
+        AlarmScope::System,
+        MediaTime::from_nanos(5_000),
+    );
+    assert!(raised.is_active());
+    assert_eq!(raised.kind, AlarmKind::ReferenceLoss);
+
+    let cleared = AlarmRecord::new(
+        AlarmId::new("ref-1"),
+        AlarmKind::ReferenceLoss,
+        PerceivedSeverity::Cleared,
+        AlarmScope::System,
+        MediaTime::from_nanos(6_000),
+    );
+    assert!(!cleared.is_active());
+}
+
+#[test]
 fn alarm_scope_round_trips_each_variant() {
     for scope in [
         AlarmScope::Probe { id: "p".to_owned() },

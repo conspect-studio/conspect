@@ -603,6 +603,7 @@ fn alarm_kind_label(kind: multiview_core::alarm::AlarmKind) -> &'static str {
         AlarmKind::CaptionLoss => "caption_loss",
         AlarmKind::FormatMismatch => "format_mismatch",
         AlarmKind::SignalLoss => "signal_loss",
+        AlarmKind::ReferenceLoss => "reference_loss",
         // `AlarmKind` is `#[non_exhaustive]`: a future probe class maps to a
         // safe placeholder rather than failing to build.
         _ => "unknown",

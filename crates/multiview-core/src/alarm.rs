@@ -103,6 +103,49 @@ pub enum AlarmKind {
     FormatMismatch,
     /// No usable signal on the input (loss of signal).
     SignalLoss,
+    /// The PTP (or other external) timing reference the receiver disciplines
+    /// to has been lost (AES67-9): the local clock has fallen back to
+    /// holdover or freerun. See `multiview-engine`'s AES67 receive placement
+    /// for the Locked/Holdover/Freerun state machine this alarm pairs with.
+    ReferenceLoss,
+}
+
+impl AlarmKind {
+    /// The default [`PerceivedSeverity`] this probe/fault kind raises at.
+    ///
+    /// This is the **severity contract**: every variant maps to a fixed,
+    /// active (non-[`PerceivedSeverity::Cleared`]) default so a raised alarm
+    /// always carries a meaningful severity. Call sites that need a different
+    /// severity (operator-configured thresholds, escalation) may still
+    /// override it on the resulting [`AlarmRecord`] — this is only the
+    /// baseline every kind agrees on.
+    #[must_use]
+    pub const fn default_severity(self) -> PerceivedSeverity {
+        match self {
+            // Picture/audio content faults the viewer or listener notices
+            // directly, plus loss of the external timing reference
+            // (AES67-9): the receiver keeps producing output
+            // (last-disciplined origin while Locked/Holdover, wall-clock
+            // placement when Freerun — inv #1 is preserved and the program is
+            // not muted) but the signal is no longer genlocked, which an
+            // operator must act on before it drifts further. All are
+            // service-affecting.
+            Self::Black
+            | Self::Freeze
+            | Self::Silence
+            | Self::SignalLoss
+            | Self::OverLevel
+            | Self::Clip
+            | Self::ReferenceLoss => PerceivedSeverity::Major,
+            // Quality/compliance conditions that do not by themselves stop
+            // the program.
+            Self::PhaseInvert | Self::LoudnessViolation | Self::FormatMismatch => {
+                PerceivedSeverity::Minor
+            }
+            // Presence-only faults (the feature is simply absent, not wrong).
+            Self::CaptionLoss => PerceivedSeverity::Warning,
+        }
+    }
 }
 
 /// A stable identifier for an alarm instance.
