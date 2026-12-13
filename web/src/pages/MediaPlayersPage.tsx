@@ -582,7 +582,10 @@ export function MediaPlayersPage(): JSX.Element {
 
   const [mediaTab, setMediaTab] = useState<MediaTab>('transport');
   const [loadFor, setLoadFor] = useState<MediaPlayer | null>(null);
-  const [studioId, setStudioId] = useState<string | null>(null);
+  // Keep an admitted transaction mounted until its exact native result arrives,
+  // independently of which transport the operator monitors.
+  const [studios, setStudios] = useState<readonly string[]>([]);
+  const rememberStudio = (id:string):void=>{setStudios(ids=>ids.includes(id)?ids:[...ids,id]);};
   const [assetDraft, setAssetDraft] = useState('');
   const [assetMissing, setAssetMissing] = useState(false);
   // The focused slot and each card's Details disclosure are caller-owned
@@ -821,7 +824,7 @@ export function MediaPlayersPage(): JSX.Element {
 
   const openFill = (player: MediaPlayer): void => {
     setSelectedId(player.id);
-    setStudioId(player.id);
+    rememberStudio(player.id);
     setMediaTab('capture');
   };
 
@@ -891,7 +894,7 @@ export function MediaPlayersPage(): JSX.Element {
                     }
                     onPress={() => {
                       setSelectedId(player.id);
-                      if (mediaTab === 'capture') setStudioId(player.id);
+                      if (mediaTab === 'capture') rememberStudio(player.id);
                     }}
                   >
                     <strong>{player.name}</strong>
@@ -905,24 +908,16 @@ export function MediaPlayersPage(): JSX.Element {
             </div>
           ) : null
         }
-        capture={
-          studioId && focusedPlayer?.id === studioId ? (
-            <WindyFillDialog
-              key={`${String(identityEpoch)}:${studioId}`}
-              player={focusedPlayer}
-              identityEpoch={identityEpoch}
-              active={mediaTab === 'capture'}
-              currentAsset={observed(focusedPlayer)?.asset}
-              onOpenChange={(open) => {
-                if (!open) setMediaTab('transport');
-              }}
-            />
-          ) : (
-            <p>
-              <Trans>Select a configured player to prepare a Windy recording.</Trans>
-            </p>
-          )
-        }
+        capture={<>
+          {data.filter(player=>studios.includes(player.id)).map(player=>{
+            const shown=mediaTab==='capture' && focusedId===player.id;
+            return <div key={`${String(identityEpoch)}:${player.id}`} hidden={!shown}>
+              <WindyFillDialog player={player} identityEpoch={identityEpoch} active={shown} currentAsset={observed(player)?.asset}
+                onOpenChange={open=>{if(!open)setMediaTab('transport');}} />
+            </div>;
+          })}
+          {!focusedPlayer && <p><Trans>Select a configured player to prepare a Windy recording.</Trans></p>}
+        </>}
         transport={
           <>
             {players.isPending ? (

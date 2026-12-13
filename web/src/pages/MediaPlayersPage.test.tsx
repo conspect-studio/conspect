@@ -153,6 +153,35 @@ function regionOf(text: RegExp | string): HTMLElement {
 }
 
 describe('MediaPlayersPage loaded-asset honesty (preserved)', () => {
+  it('preserves the confirmed VT 1 schedule while the operator monitors VT 2', async () => {
+    let complete!: () => void;
+    const pending = new Promise<void>(resolve=>{complete=resolve;});
+    const changes: string[] = [];
+    server.use(
+      http.get('*/api/v1/media/captures/capabilities',()=>HttpResponse.json({capture_available:true,premium_available:true,url_fetch_available:false})),
+      http.post('*/api/v1/media/captures',()=>HttpResponse.json({job_id:57},{status:202})),
+      http.get('*/api/v1/media/captures/57',()=>HttpResponse.json({job_id:57,fill_id:'vt-vt-1-windy',state:'succeeded',artifact_id:'a57'})),
+      http.get('*/api/v1/media/captures/57/preview',()=>HttpResponse.json({job_id:57,fill_id:'vt-vt-1-windy',frames:[{image_base64:'/9j/2Q==',duration_ms:200}]})),
+      http.post('*/api/v1/media/players/vt-1/load',()=>HttpResponse.json({operation:15,state:'pending'},{status:202})),
+      http.get('*/api/v1/media/players/vt-1/load-operations/15',async()=>{await pending;return HttpResponse.json({operation:15,state:'completed',native:null});}),
+      http.put('*/api/v1/media/fills/:fill/refresh',({params})=>{changes.push(String(params.fill));return HttpResponse.json({fill_id:params.fill,minutes:5,in_flight:false});}),
+    );
+    renderPage();
+    await userEvent.click(await screen.findByRole('button',{name:'Record Windy…: vt-1'}));
+    await waitFor(()=>{expect(screen.getByLabelText(/I accept the/i)).toBeEnabled();});
+    await userEvent.selectOptions(screen.getByLabelText(/Refresh schedule on confirmed load/i),'replace');
+    await userEvent.click(screen.getByLabelText(/I accept the/i));
+    await userEvent.click(screen.getByRole('button',{name:'Capture new preview'}));
+    await userEvent.click(await screen.findByRole('button',{name:'Review these captured frames'}));
+    await userEvent.click(screen.getByRole('button',{name:'Load & cue…'}));
+    await userEvent.click(screen.getByRole('button',{name:'Confirm load & cue'}));
+    await screen.findByText(/Load accepted/);
+    await userEvent.click(screen.getByRole('button',{name:'Transport'}));
+    await userEvent.click(screen.getByRole('button',{name:'Focus player transport: vt-2'}));
+    expect(changes).toEqual([]);complete();
+    await waitFor(()=>{expect(changes).toEqual(['vt-vt-1-windy']);});
+  });
+
   it('does not invite playout without live status and keeps preparation available', async () => {
     renderPage();
     await screen.findByTestId('player-console-vt-1');

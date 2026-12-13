@@ -175,7 +175,7 @@ export function WindyFillDialog({
   const remove = useDeleteFillRefresh({ identityEpoch });
   const job = useCaptureJob(jobId, { identityEpoch });
   const loadOp = useMediaPlayerLoadOperation(player?.id, operation);
-  const refresh = useFillRefresh(player ? windyFillId(player.id) : undefined, { identityEpoch });
+  const refresh = useFillRefresh(player && active ? windyFillId(player.id) : undefined, { identityEpoch });
   const status = job.data?.state;
   const staged = status === 'succeeded' && !!job.data?.artifact_id && jobId !== undefined;
   const preview = useQuery({
@@ -282,7 +282,8 @@ export function WindyFillDialog({
     terms &&
     !invalid &&
     !running &&
-    !(operation !== undefined && loadOp.data?.state === 'pending') &&
+    !scheduleError &&
+    !(operation !== undefined && (!loadOp.data || loadOp.data.state === 'pending')) &&
     !create.isPending &&
     !load.isPending &&
     !put.isPending &&
@@ -457,7 +458,7 @@ export function WindyFillDialog({
                 alt={t`Captured Windy frame`}
               />
             ) : (
-              <WindyStudioMap
+              active && <WindyStudioMap
                 width={width}
                 lat={draft.lat}
                 lon={draft.lon}
@@ -1153,7 +1154,7 @@ export function WindyFillDialog({
                   {loadOp.data.native?.height ?? '—'}
                 </p>
               )}
-              {loadAttempt?.schedule.choice !== 'keep' && !scheduleDone && !scheduleError && (
+              {loadAttempt?.schedule.choice !== 'keep' && !scheduleDone && !scheduleError && operation !== undefined && (
                 <p>
                   <Trans>Schedule pending until the player confirms the load. Keep this studio open.</Trans>
                 </p>
