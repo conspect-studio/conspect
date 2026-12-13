@@ -94,6 +94,18 @@ describe('WindyFillDialog', () => {
     expect(screen.getByLabelText(/accept the/i)).toBeDisabled();
   });
 
+  it('keeps custom timing open through incomplete and valid frame durations', async () => {
+    server.use(capabilitiesHandler());
+    renderDialog();
+    const input = screen.getByLabelText(/frame duration/i);
+    await waitFor(() => { expect(input).toBeEnabled(); });
+    await userEvent.click(screen.getByText('Custom timing and frame limits'));
+    await userEvent.clear(input);
+    await userEvent.type(input, '1500');
+    expect(input.closest('details')).toHaveAttribute('open');
+    expect(input).toHaveValue(1500);
+  });
+
   it('shows the rounded loop estimate and changes radar speed without changing the hold', async () => {
     server.use(capabilitiesHandler());
     renderDialog();

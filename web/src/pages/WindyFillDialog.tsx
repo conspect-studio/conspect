@@ -379,6 +379,7 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
   // state when the player prop changes (there is exactly one player per
   // mount's lifetime).
   const [draft, setDraft] = useState<FillDraft>(() => (player !== null ? loadDraft(player.id) : DEFAULT_DRAFT));
+  const [timingOpen, setTimingOpen] = useState(false);
   const [termsAccepted, setTermsAccepted] = useState(false);
   const [jobId, setJobId] = useState<number | undefined>(undefined);
   // The immutable {key, body} of the current capture attempt (finding 2):
@@ -1103,7 +1104,10 @@ export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps):
                 <details
                   key={effectiveCapture}
                   className="grid gap-2"
-                  open={!isStepsMode || frameCapExceeded || !isDraftValid(draft, isStepsMode) || undefined}
+                  open={!isStepsMode || timingOpen || frameCapExceeded || !isDraftValid(draft, isStepsMode)}
+                  onToggle={(event): void => {
+                    if (isStepsMode) setTimingOpen(event.currentTarget.open);
+                  }}
                 >
                   <summary className="cursor-pointer text-sm font-medium">
                     {isStepsMode ? t`Custom timing and frame limits` : t`Capture rate and length`}
