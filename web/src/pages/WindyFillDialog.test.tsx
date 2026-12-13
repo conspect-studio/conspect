@@ -21,6 +21,7 @@ vi.mock('./WindyStudioMap', () => ({ WindyStudioMap: () => <div aria-label="Geog
 const preview = (id: number) => ({ job_id: id, fill_id: 'vt-vt-1-windy', frames: [{ image_base64: '/9j/first', duration_ms: 200 }, { image_base64: '/9j/second', duration_ms: 1000 }] });
 async function confirmCue(): Promise<void> {
   await screen.findByRole('img', { name: /captured windy frame/i });
+  await userEvent.click(screen.getByRole('button', { name: /Review these captured frames/i }));
   await userEvent.click(screen.getByRole('button', { name: /load & cue/i }));
   await userEvent.click(screen.getByRole('button', { name: /confirm load & cue/i }));
 }
@@ -1015,6 +1016,7 @@ describe('WindyFillDialog', () => {
     expect(minutes).toHaveAttribute('max', '1440');
     await userEvent.clear(minutes);
     await userEvent.type(minutes, '15');
+    await userEvent.selectOptions(screen.getByLabelText(/On scheduled refresh/i), 'cue');
     await userEvent.click(screen.getByLabelText(/accept the/i));
     await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
     await screen.findByRole('img', { name: /captured windy frame/i });
@@ -1064,6 +1066,7 @@ describe('WindyFillDialog', () => {
     expect(schedules).toBe(0);
     await userEvent.click(screen.getByRole('button', { name: /View frame 2/i }));
     expect(screen.getByRole('img', { name: /Captured Windy frame/i })).toHaveAttribute('src', 'data:image/jpeg;base64,/9j/second');
+    await userEvent.click(screen.getByRole('button', { name: /Review these captured frames/i }));
     await userEvent.click(screen.getByRole('button', { name: /Load & play/i }));
     expect(loads).toBe(0);
     await userEvent.click(screen.getByRole('button', { name: /Back to review/i }));

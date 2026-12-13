@@ -203,11 +203,6 @@ msgstr "{0} packets dropped"
 msgid "{0} radar images · {1} ms per step · {2} ms end hold"
 msgstr "{0} radar images · {1} ms per step · {2} ms end hold"
 
-#. placeholder {0}: (nominalFrames / draft.fps).toFixed(2)
-#: src/pages/WindyFillDialog.tsx
-msgid "{0} s per loop"
-msgstr "{0} s per loop"
-
 #. placeholder {0}: pendingOperation.label
 #: src/components/broadcast/library/VTReferenceSummary.tsx
 msgid "{0} saved; detach pending. Keep the slot until authoritative acknowledgement; retry the same operation."
@@ -406,6 +401,10 @@ msgstr "+1 encoder"
 msgid "+1 encoder, +1 layout canvas"
 msgstr "+1 encoder, +1 layout canvas"
 
+#: src/pages/MediaPlayersPage.tsx
+msgid "+1 frame"
+msgstr "+1 frame"
+
 #. placeholder {0}: record.repeated
 #: src/pages/LogsPage.tsx
 msgid "×{0}"
@@ -522,6 +521,10 @@ msgstr "<0>Wikidata</0> city coordinates — CC0."
 #: src/pages/SourcesPage.tsx
 msgid "<0>YouTube restream:</0> the inbound ingest and the outbound destination publishing (Routing) are separate paths — one failing never means the other is broken."
 msgstr "<0>YouTube restream:</0> the inbound ingest and the outbound destination publishing (Routing) are separate paths — one failing never means the other is broken."
+
+#: src/pages/MediaPlayersPage.tsx
+msgid "−1 frame"
+msgstr "−1 frame"
 
 #: src/pages/OutputsPage.tsx
 msgid "⊘ Not available"
@@ -935,8 +938,8 @@ msgid "Accept the publisher's audio (Opus)"
 msgstr "Accept the publisher's audio (Opus)"
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Accepted"
-msgstr "Accepted"
+msgid "Accept the Windy terms to enable capture."
+msgstr "Accept the Windy terms to enable capture."
 
 #: src/pages/LayoutsPage.tsx
 msgid "Accessible editing path: Cells form + Inspector in the editor"
@@ -1244,10 +1247,6 @@ msgstr "Advisories (saving still allowed):"
 msgid "After adoption"
 msgstr "After adoption"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "after load"
-msgstr "after load"
-
 #: src/events/JournalPanel.tsx
 msgid "Airs on program (UTC)"
 msgstr "Airs on program (UTC)"
@@ -1319,10 +1318,6 @@ msgstr "All cells showing this source"
 #: src/pages/LayoutsPage.tsx
 msgid "All configured layouts."
 msgstr "All configured layouts."
-
-#: src/pages/MediaPlayersPage.tsx
-msgid "All configured media players."
-msgstr "All configured media players."
 
 #: src/pages/SalvosPage.tsx
 msgid "All configured salvos."
@@ -1566,6 +1561,10 @@ msgstr "Applies on the next restart."
 msgid "Apply"
 msgstr "Apply"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Apply confirmed schedule choice"
+msgstr "Apply confirmed schedule choice"
+
 #: src/pages/AuditPage.tsx
 msgid "Apply filter"
 msgstr "Apply filter"
@@ -1693,10 +1692,6 @@ msgstr "Assigned the selection to area \"{0}\"."
 msgid "At least one of BKGD or a key must stay armed"
 msgstr "At least one of BKGD or a key must stay armed"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "At the end of the clip: "
-msgstr "At the end of the clip: "
-
 #: src/pages/SourcesPage.tsx
 msgid "At the target"
 msgstr "At the target"
@@ -1715,6 +1710,7 @@ msgstr "Attached automatically"
 #: src/components/broadcast/BroadcastShell.tsx
 #: src/components/broadcast/library/Chips.tsx
 #: src/pages/approved/PatchMatrix.tsx
+#: src/pages/MediaPlayersPage.tsx
 #: src/pages/OutputAudioRow.tsx
 #: src/pages/OutputFeedRow.tsx
 #: src/pages/OutputsPage.tsx
@@ -1780,10 +1776,6 @@ msgstr "Audio meters unavailable — no measured level telemetry"
 #: src/pages/approved/AudioSurface.tsx
 msgid "Audio mixer"
 msgstr "Audio mixer"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "audio present"
-msgstr "audio present"
 
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Audio program / tracks"
@@ -1941,6 +1933,10 @@ msgstr "Avoiding for now:"
 #: src/pages/NotFoundPage.tsx
 msgid "Back to dashboard"
 msgstr "Back to dashboard"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Back to review"
+msgstr "Back to review"
 
 #: src/iptv/IptvOrgPage.tsx
 msgid "Back to Sources"
@@ -2272,6 +2268,7 @@ msgstr "Can take."
 #: src/pages/approved/PatchMatrix.tsx
 #: src/pages/CastPage.tsx
 #: src/pages/DeviceDetailPage.tsx
+#: src/pages/FillRefreshStatus.tsx
 #: src/pages/graphics/DataView.tsx
 #: src/pages/graphics/LibraryView.tsx
 #: src/pages/LayoutsPage.tsx
@@ -2283,7 +2280,6 @@ msgstr "Can take."
 #: src/pages/SalvosPage.tsx
 #: src/pages/SystemActionsPage.tsx
 #: src/pages/TallyPage.tsx
-#: src/pages/WindyFillDialog.tsx
 #: src/resources/CrudPage.tsx
 msgid "Cancel"
 msgstr "Cancel"
@@ -2291,6 +2287,10 @@ msgstr "Cancel"
 #: src/pages/MediaPlayersPage.tsx
 msgid "Cancel exit"
 msgstr "Cancel exit"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Cancel job"
+msgstr "Cancel job"
 
 #: src/pages/SalvosPage.tsx
 msgid "Cancel salvo"
@@ -2310,7 +2310,6 @@ msgid "Cancel vamp exit on {0}"
 msgstr "Cancel vamp exit on {0}"
 
 #: src/events/SourceEventsButton.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Cancelled"
 msgstr "Cancelled"
 
@@ -2406,18 +2405,13 @@ msgstr "Caption field / service"
 msgid "Captions"
 msgstr "Captions"
 
-#: src/pages/approved/MediaSurface.tsx
-#: src/pages/WindyFillDialog.tsx
-msgid "Capture"
-msgstr "Capture"
-
 #: src/pages/WindyRecording.tsx
 msgid "Capture (UTC)"
 msgstr "Capture (UTC)"
 
-#: src/pages/approved/MediaSurface.tsx
-msgid "Capture and the clip library listing are unavailable until their backend contracts ship."
-msgstr "Capture and the clip library listing are unavailable until their backend contracts ship."
+#: src/pages/WindyRecording.tsx
+msgid "Capture history only. This is not a confirmed match for the loaded clip."
+msgstr "Capture history only. This is not a confirmed match for the loaded clip."
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Capture job"
@@ -2428,16 +2422,24 @@ msgid "Capture mode"
 msgstr "Capture mode"
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Capture rate and length"
-msgstr "Capture rate and length"
+msgid "Capture new preview"
+msgstr "Capture new preview"
 
-#: src/pages/approved/MediaSurface.tsx
-msgid "Capture-to-slot is not available: this control plane exposes no capture endpoint. Nothing is captured, scheduled or stored from this page."
-msgstr "Capture-to-slot is not available: this control plane exposes no capture endpoint. Nothing is captured, scheduled or stored from this page."
+#: src/pages/WindyFillDialog.tsx
+msgid "Capture size"
+msgstr "Capture size"
 
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Captured"
 msgstr "Captured"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Captured preview"
+msgstr "Captured preview"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Captured Windy frame"
+msgstr "Captured Windy frame"
 
 #: src/pages/FillRefreshStatus.tsx
 msgid "capturing"
@@ -2706,17 +2708,13 @@ msgstr "Check all token pages"
 msgid "Check that the engine is reachable, then reload this page."
 msgstr "Check that the engine is reachable, then reload this page."
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Check the map coordinates and playback values. Use whole numbers for zoom, frames, FPS and milliseconds."
-msgstr "Check the map coordinates and playback values. Use whole numbers for zoom, frames, FPS and milliseconds."
-
 #: src/iptv/SourceLinks.tsx
 msgid "Checked from this server."
 msgstr "Checked from this server."
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Checking capture capabilities…"
-msgstr "Checking capture capabilities…"
+msgid "Checking existing refresh schedule…"
+msgstr "Checking existing refresh schedule…"
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Checking permission…"
@@ -2727,6 +2725,7 @@ msgid "Checking switcher engine…"
 msgstr "Checking switcher engine…"
 
 #: src/auth/LoginPage.tsx
+#: src/pages/WindyFillDialog.tsx
 msgid "Checking…"
 msgstr "Checking…"
 
@@ -2783,10 +2782,6 @@ msgstr "Choose an output or source…"
 msgid "Choose light, dark, or follow the system."
 msgstr "Choose light, dark, or follow the system."
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Choose the map and playback speed, then capture a clip for {playerId}."
-msgstr "Choose the map and playback speed, then capture a clip for {playerId}."
-
 #: src/cast/ActiveCastCard.tsx
 msgid "Choosing a device…"
 msgstr "Choosing a device…"
@@ -2821,6 +2816,10 @@ msgstr "Circle wipe"
 #: src/iptv/Controls.tsx
 msgid "City"
 msgstr "City"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "City preset"
+msgstr "City preset"
 
 #: src/iptv/Controls.tsx
 msgid "City, state, country or region"
@@ -2969,32 +2968,8 @@ msgid "Clip"
 msgstr "Clip"
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Clip carries an alpha plane"
-msgstr "Clip carries an alpha plane"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Clip could not be parsed"
-msgstr "Clip could not be parsed"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Clip declares no frame rate"
-msgstr "Clip declares no frame rate"
-
-#: src/pages/WindyFillDialog.tsx
 msgid "Clip frame rate does not match the canvas"
 msgstr "Clip frame rate does not match the canvas"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Clip has no video stream"
-msgstr "Clip has no video stream"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Clip is variable frame rate"
-msgstr "Clip is variable frame rate"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Clip length is unknown"
-msgstr "Clip length is unknown"
 
 #: src/pages/approved/MediaSurface.tsx
 msgid "Clip library"
@@ -3003,18 +2978,6 @@ msgstr "Clip library"
 #: src/components/switcher/KeyerPanel.tsx
 msgid "Clip must be a number from 0 to 1"
 msgstr "Clip must be a number from 0 to 1"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Clip not found"
-msgstr "Clip not found"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Clip open timed out"
-msgstr "Clip open timed out"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Clip playout window is invalid"
-msgstr "Clip playout window is invalid"
 
 #: src/components/broadcast/library/TranscriptRangeEditor.tsx
 msgid "Clip-ready selection"
@@ -3040,13 +3003,16 @@ msgstr "Clock source: receive time"
 
 #: src/iptv/BulkAddDialog.tsx
 #: src/iptv/SourceLinks.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Close"
 msgstr "Close"
 
 #: src/iptv/IptvOrgPage.tsx
 msgid "Close details"
 msgstr "Close details"
+
+#: src/pages/VtMonitor.tsx
+msgid "Close preview"
+msgstr "Close preview"
 
 #: src/iptv/Badges.tsx
 msgid "Closed"
@@ -3159,10 +3125,6 @@ msgstr "Compiled features"
 #: src/pages/RelayManagementPage.tsx
 msgid "Complete token count: {0}"
 msgstr "Complete token count: {0}"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Completed"
-msgstr "Completed"
 
 #: src/pages/ProbesPage.tsx
 msgid "Compliance standard"
@@ -3297,6 +3259,14 @@ msgstr "Confirm a program-affecting take?"
 msgid "Confirm a take on a Program output?"
 msgstr "Confirm a take on a Program output?"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Confirm load & cue"
+msgstr "Confirm load & cue"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Confirm load & play"
+msgstr "Confirm load & play"
+
 #: src/components/switcher/KeyerPanel.tsx
 msgid "Confirm on-air keyer change"
 msgstr "Confirm on-air keyer change"
@@ -3308,6 +3278,15 @@ msgstr "Confirm on-air re-patch"
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Confirm program change"
 msgstr "Confirm program change"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Confirm replacement"
+msgstr "Confirm replacement"
+
+#. placeholder {0}: player.name
+#: src/pages/WindyFillDialog.tsx
+msgid "Confirm replacing the current clip on {0} with staged capture job {jobId}. This is the first action that loads the capture."
+msgstr "Confirm replacing the current clip on {0} with staged capture job {jobId}. This is the first action that loads the capture."
 
 #: src/components/broadcast/ProductionDesk.tsx
 #: src/pages/approved/PatchMatrix.tsx
@@ -3840,6 +3819,10 @@ msgstr "Could not reach the control plane. Is it running?"
 msgid "Could not read recording details."
 msgstr "Could not read recording details."
 
+#: src/pages/VtMonitor.tsx
+msgid "Could not read source assignments."
+msgstr "Could not read source assignments."
+
 #: src/pages/DeviceDetailPage.tsx
 msgid "Could not reboot"
 msgstr "Could not reboot"
@@ -3909,6 +3892,10 @@ msgstr "Could not start the scan"
 #: src/pages/CastPage.tsx
 msgid "Could not stop the cast session"
 msgstr "Could not stop the cast session"
+
+#: src/pages/FillRefreshStatus.tsx
+msgid "Could not stop the schedule."
+msgstr "Could not stop the schedule."
 
 #: src/pages/RoutingPage.tsx
 msgid "Could not take"
@@ -4083,7 +4070,6 @@ msgid "CUDA-enabled image (NVDEC / NVENC plus a wgpu compositor) for NVIDIA GPUs
 msgstr "CUDA-enabled image (NVDEC / NVENC plus a wgpu compositor) for NVIDIA GPUs."
 
 #: src/pages/MediaPlayersPage.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Cue"
 msgstr "Cue"
 
@@ -4099,6 +4085,14 @@ msgstr "Cue card — next"
 #: src/pages/MediaPlayersPage.tsx
 msgid "Cue player to in-point"
 msgstr "Cue player to in-point"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Cue refreshed clip"
+msgstr "Cue refreshed clip"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Cue refreshed clip (default)"
+msgstr "Cue refreshed clip (default)"
 
 #: src/pages/MediaPlayersPage.tsx
 msgid "Cued"
@@ -4117,6 +4111,11 @@ msgstr "cues"
 msgid "Current"
 msgstr "Current"
 
+#: src/pages/MediaPlayersPage.tsx
+#: src/pages/WindyFillDialog.tsx
+msgid "Current clip unknown"
+msgstr "Current clip unknown"
+
 #: src/pages/DeviceDetailPage.tsx
 msgid "Current mode: {currentMode}"
 msgstr "Current mode: {currentMode}"
@@ -4130,8 +4129,12 @@ msgid "Custom frame rate (num/den)"
 msgstr "Custom frame rate (num/den)"
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Custom timing and frame limits"
-msgstr "Custom timing and frame limits"
+msgid "Custom location"
+msgstr "Custom location"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Custom timing"
+msgstr "Custom timing"
 
 #: src/layout/components/FrameRateField.tsx
 #: src/pages/OutputsPage.tsx
@@ -4263,10 +4266,6 @@ msgstr "Decoded"
 #: src/events/SourceEventsButton.tsx
 msgid "Decoded markers"
 msgstr "Decoded markers"
-
-#: src/pages/approved/MediaSurface.tsx
-msgid "Decoded-memory budget"
-msgstr "Decoded-memory budget"
 
 #: src/pages/SystemPage.tsx
 msgid "Decoder"
@@ -4769,6 +4768,10 @@ msgstr "draft mix membership; not on-air tally"
 msgid "Drag cancelled."
 msgstr "Drag cancelled."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Drag the map or use keyboard arrows and zoom controls to reframe. Capture again to check the new area. The dashed inset marks safe label framing; the entire 16:9 map is captured."
+msgstr "Drag the map or use keyboard arrows and zoom controls to reframe. Capture again to check the new area. The dashed inset marks safe label framing; the entire 16:9 map is captured."
+
 #: src/layout/components/LayoutEditor.tsx
 msgid "Drag, resize and rotate cells on the canvas, or drop a source from the palette. The same cells are fully editable on the Cells tab without a pointer."
 msgstr "Drag, resize and rotate cells on the canvas, or drop a source from the palette. The same cells are fully editable on the Cells tab without a pointer."
@@ -4847,7 +4850,7 @@ msgstr "Dual (analogue face + digital readout)"
 
 #: src/components/broadcast/library/MetadataInspector.tsx
 #: src/events/SourceEventsButton.tsx
-#: src/pages/WindyFillDialog.tsx
+#: src/pages/VtMonitor.tsx
 #: src/pages/WindyRecording.tsx
 msgid "Duration"
 msgstr "Duration"
@@ -4867,6 +4870,7 @@ msgstr "Duration not measured"
 
 #: src/components/broadcast/AssetDurationLabel.tsx
 #: src/components/broadcast/library/MetadataInspector.tsx
+#: src/pages/VtMonitor.tsx
 msgid "Duration unknown"
 msgstr "Duration unknown"
 
@@ -5102,6 +5106,7 @@ msgid "Effective transport"
 msgstr "Effective transport"
 
 #: src/events/SourceEventsButton.tsx
+#: src/pages/VtMonitor.tsx
 msgid "Elapsed"
 msgstr "Elapsed"
 
@@ -5260,6 +5265,10 @@ msgstr "Enter an API key."
 msgid "Enter an exact rational rate like 60000/1001, or a whole number like 50 — never a decimal."
 msgstr "Enter an exact rational rate like 60000/1001, or a whole number like 50 — never a decimal."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Enter valid coordinates, zoom and bounded timing before capturing."
+msgstr "Enter valid coordinates, zoom and bounded timing before capturing."
+
 #: src/pages/LicencePage.tsx
 msgid "Entitlement"
 msgstr "Entitlement"
@@ -5289,11 +5298,6 @@ msgstr "Equal"
 #: src/pages/docs/ApiPage.tsx
 msgid "Errors"
 msgstr "Errors"
-
-#. placeholder {0}: draft.maxSteps
-#: src/pages/WindyFillDialog.tsx
-msgid "Estimate at {0} steps, including the end hold. Duplicate images are removed. FPS sets timing precision, not broadcast speed."
-msgstr "Estimate at {0} steps, including the end hold. Duplicate images are removed. FPS sets timing precision, not broadcast speed."
 
 #: src/components/SourceDemandBadge.tsx
 msgid "event automation"
@@ -5336,10 +5340,6 @@ msgstr "Every document starts with a <0>schema_version</0> and then declares the
 msgid "Every input on the program mix is muted. Unmute at least one, or take them all off the mix."
 msgstr "Every input on the program mix is muted. Unmute at least one, or take them all off the mix."
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Every N minutes"
-msgstr "Every N minutes"
-
 #: src/layout/components/validationMessages.tsx
 msgid "Every named area must form a contiguous rectangle."
 msgstr "Every named area must form a contiguous rectangle."
@@ -5372,9 +5372,18 @@ msgstr "Example sync group"
 msgid "Exceptions (failed / starting) sort first"
 msgstr "Exceptions (failed / starting) sort first"
 
+#. placeholder {0}: activeSchedule.minutes
+#: src/pages/WindyFillDialog.tsx
+msgid "Existing {0} min schedule remains active until you explicitly change it; its next refresh may replace this preview."
+msgstr "Existing {0} min schedule remains active until you explicitly change it; its next refresh may replace this preview."
+
 #: src/pages/RelayManagementPage.tsx
 msgid "Existing relay ID"
 msgstr "Existing relay ID"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Existing schedule could not be checked. Do not load until this is resolved."
+msgstr "Existing schedule could not be checked. Do not load until this is resolved."
 
 #: src/pages/MediaPlayersPage.tsx
 msgid "exit armed"
@@ -5450,7 +5459,6 @@ msgstr "Face"
 
 #: src/components/broadcast/ProducerStatus.tsx
 #: src/pages/approved/SourcesSurface.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Failed"
 msgstr "Failed"
 
@@ -5476,10 +5484,6 @@ msgstr "Failures use RFC 9457 problem documents (<0>application/problem+json</0>
 #: src/preview/PreviewSurface.tsx
 msgid "Fallback — still preview (~1 fps)"
 msgstr "Fallback — still preview (~1 fps)"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Fast"
-msgstr "Fast"
 
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Fast production LAN"
@@ -5651,13 +5655,10 @@ msgstr "Fly to the top right corner"
 msgid "Fly x/y must be whole numbers of 0 or more and width/height at least 1"
 msgstr "Fly x/y must be whole numbers of 0 or more and width/height at least 1"
 
+#. placeholder {0}: player.id
 #: src/pages/MediaPlayersPage.tsx
-msgid "Focus player transport"
-msgstr "Focus player transport"
-
-#: src/pages/MediaPlayersPage.tsx
-msgid "Focus transport"
-msgstr "Focus transport"
+msgid "Focus player transport: {0}"
+msgstr "Focus player transport: {0}"
 
 #: src/pages/approved/PatchMatrix.tsx
 #: src/pages/OutputAudioRow.tsx
@@ -5725,18 +5726,27 @@ msgstr "FPS"
 msgid "Fractions of the tile, so a static logo or lower-third cannot mask a black or frozen background."
 msgstr "Fractions of the tile, so a static logo or lower-third cannot mask a black or frozen background."
 
+#: src/pages/VtMonitor.tsx
+msgid "Frame"
+msgstr "Frame"
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Frame duration (ms)"
 msgstr "Frame duration (ms)"
 
 #: src/layout/components/FrameRateField.tsx
 #: src/pages/DashboardPage.tsx
+#: src/pages/MediaPlayersPage.tsx
 msgid "Frame rate"
 msgstr "Frame rate"
 
 #: src/layout/components/validationMessages.tsx
 msgid "Frame rate must be an exact rational like 30000/1001 — not a decimal."
 msgstr "Frame rate must be an exact rational like 30000/1001 — not a decimal."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Frame the map"
+msgstr "Frame the map"
 
 #: src/pages/SyncGroupsPage.tsx
 msgid "Frame-accurate"
@@ -5755,6 +5765,7 @@ msgid "Frame-accurate: every node presents the same frame index, with at most a 
 msgstr "Frame-accurate: every node presents the same frame index, with at most a fraction of one refresh of phase residual. This is the tier for video walls."
 
 #: src/pages/MediaPlayersPage.tsx
+#: src/pages/VtMonitor.tsx
 #: src/pages/WindyFillDialog.tsx
 msgid "frames"
 msgstr "frames"
@@ -5766,6 +5777,10 @@ msgstr "Frames"
 #: src/cast/StatsForNerds.tsx
 msgid "Frames (decoded / dropped / stalls)"
 msgstr "Frames (decoded / dropped / stalls)"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Framing or capture settings changed since this preview. Capture again before loading."
+msgstr "Framing or capture settings changed since this preview. Capture again before loading."
 
 #: src/pages/docs/concepts/ResiliencePage.tsx
 msgid "Fresh frames are arriving; the tile shows the newest one. This is the normal state."
@@ -5853,6 +5868,10 @@ msgstr "Geo-blocked"
 #: src/iptv/Badges.tsx
 msgid "Geo-blocked from here"
 msgstr "Geo-blocked from here"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Geographic framing map only — not Windy footage. Capture a preview to review actual frames before loading."
+msgstr "Geographic framing map only — not Windy footage. Capture a preview to review actual frames before loading."
 
 #: src/docs/registry.ts
 #: src/pages/docs/OverviewPage.tsx
@@ -5972,13 +5991,13 @@ msgstr "Gradient (opaque)"
 msgid "Graphics"
 msgstr "Graphics"
 
-#: src/pages/approved/MediaSurface.tsx
-msgid "Graphics (CG) playout is a separate workflow: prepare items, cue them on preview and take them to air on a graphics channel. Open it here; nothing is cued or taken from this tab."
-msgstr "Graphics (CG) playout is a separate workflow: prepare items, cue them on preview and take them to air on a graphics channel. Open it here; nothing is cued or taken from this tab."
-
 #: src/pages/graphics/PlayoutView.tsx
 msgid "Graphics are unavailable: this server does not provide them yet (backend not deployed)."
 msgstr "Graphics are unavailable: this server does not provide them yet (backend not deployed)."
+
+#: src/pages/approved/MediaSurface.tsx
+msgid "Graphics library"
+msgstr "Graphics library"
 
 #: src/pages/GraphicsPage.tsx
 msgid "Graphics playout (CG): prepare items from templates and live data, cue them on preview, and take them to air on a graphics channel the switcher layers over video."
@@ -5987,6 +6006,10 @@ msgstr "Graphics playout (CG): prepare items from templates and live data, cue t
 #: src/pages/GraphicsPage.tsx
 msgid "Graphics views"
 msgstr "Graphics views"
+
+#: src/pages/approved/MediaSurface.tsx
+msgid "Graphics workflow"
+msgstr "Graphics workflow"
 
 #: src/pages/approved/ShowPage.tsx
 msgid "Graphics-channel rundowns and Salvos are real workflows, but they are not a production rundown."
@@ -6130,7 +6153,6 @@ msgid "Height (px)"
 msgstr "Height (px)"
 
 #: src/components/broadcast/ProductionDesk.tsx
-#: src/pages/approved/MediaSurface.tsx
 #: src/pages/approved/RoutingSurface.tsx
 #: src/pages/approved/ShowPage.tsx
 #: src/pages/SourcesPage.tsx
@@ -6165,6 +6187,10 @@ msgstr "Hide"
 #: src/resources/FormControls.tsx
 msgid "Hide {label}"
 msgstr "Hide {label}"
+
+#: src/pages/WindyRecording.tsx
+msgid "Hide recording details"
+msgstr "Hide recording details"
 
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "High (6–30 s) / medium (2–5 s)"
@@ -6210,6 +6236,10 @@ msgstr "HLS stream"
 #: src/pages/MonitoringPage.tsx
 msgid "HLS video (buffered)"
 msgstr "HLS video (buffered)"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "hold"
+msgstr "hold"
 
 #: src/pages/SourcesPage.tsx
 msgid "Hold at 00:00:00"
@@ -6309,8 +6339,8 @@ msgid "HTTP(S) management endpoint. Wrap IPv6 literals in brackets."
 msgstr "HTTP(S) management endpoint. Wrap IPv6 literals in brackets."
 
 #: src/pages/WindyFillDialog.tsx
-msgid "I accept the <0>Windy terms of use</0> ({WINDY_TERMS_VERSION})"
-msgstr "I accept the <0>Windy terms of use</0> ({WINDY_TERMS_VERSION})"
+msgid "I accept the"
+msgstr "I accept the"
 
 #: src/docs/registry.ts
 #: src/pages/docs/concepts/GlossaryPage.tsx
@@ -6604,10 +6634,6 @@ msgstr "Internet (TCP)"
 msgid "Internet / unmanaged links"
 msgstr "Internet / unmanaged links"
 
-#: src/pages/approved/MediaSurface.tsx
-msgid "Interval capture"
-msgstr "Interval capture"
-
 #: src/pages/AudioPage.tsx
 msgid "invalid gain"
 msgstr "invalid gain"
@@ -6689,6 +6715,14 @@ msgstr "Jitter buffer"
 #: src/events/SourceEventsButton.tsx
 msgid "Journal"
 msgstr "Journal"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Keep existing schedule"
+msgstr "Keep existing schedule"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Keep without schedule"
+msgstr "Keep without schedule"
 
 #: src/components/switcher/KeyerPanel.tsx
 msgid "Key"
@@ -6818,6 +6852,10 @@ msgstr "Last fetched"
 #: src/pages/SwitcherPage.tsx
 msgid "Last received image — live video cannot be verified"
 msgstr "Last received image — live video cannot be verified"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Last refresh failed"
+msgstr "Last refresh failed"
 
 #: src/pages/FillRefreshStatus.tsx
 msgid "Last refresh failed (previous clip kept)"
@@ -7053,7 +7091,6 @@ msgid "Level: {name}"
 msgstr "Level: {name}"
 
 #: src/components/broadcast/library/LibraryBrowser.tsx
-#: src/pages/approved/MediaSurface.tsx
 #: src/pages/GraphicsPage.tsx
 msgid "Library"
 msgstr "Library"
@@ -7245,7 +7282,6 @@ msgid "LL-HLS (Low-Latency HLS)"
 msgstr "LL-HLS (Low-Latency HLS)"
 
 #: src/pages/MediaPlayersPage.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Load"
 msgstr "Load"
 
@@ -7254,9 +7290,21 @@ msgstr "Load"
 msgid "Load {0}"
 msgstr "Load {0}"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Load & cue…"
+msgstr "Load & cue…"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Load & play…"
+msgstr "Load & play…"
+
 #: src/pages/MediaPlayersPage.tsx
 msgid "Load a media-library asset into this player. It cues to the asset's in-point, ready to take."
 msgstr "Load a media-library asset into this player. It cues to the asset's in-point, ready to take."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Load accepted"
+msgstr "Load accepted"
 
 #: src/pages/MediaPlayersPage.tsx
 msgid "Load asset"
@@ -7278,17 +7326,18 @@ msgstr "Load failed"
 msgid "Load from library…"
 msgstr "Load from library…"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Load has no durable identity"
-msgstr "Load has no durable identity"
-
 #: src/events/JournalPanel.tsx
 msgid "Load older records"
 msgstr "Load older records"
 
+#. placeholder {0}: player.name
 #: src/pages/MediaPlayersPage.tsx
-msgid "Loaded"
-msgstr "Loaded"
+msgid "Loaded on {0}"
+msgstr "Loaded on {0}"
+
+#: src/pages/WindyRecording.tsx
+msgid "Loaded Windy recording"
+msgstr "Loaded Windy recording"
 
 #: src/pages/approved/PatchMatrix.tsx
 #: src/pages/MediaPlayersPage.tsx
@@ -7408,6 +7457,10 @@ msgstr "Loading probes…"
 msgid "Loading profiles…"
 msgstr "Loading profiles…"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Loading replaces this player's current clip."
+msgstr "Loading replaces this player's current clip."
+
 #: src/pages/SalvosPage.tsx
 msgid "Loading salvos…"
 msgstr "Loading salvos…"
@@ -7498,7 +7551,6 @@ msgstr "Locale"
 
 #: src/iptv/Controls.tsx
 #: src/pages/graphics/DataView.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Location"
 msgstr "Location"
 
@@ -7564,9 +7616,17 @@ msgstr "Longitude"
 msgid "Looking for Cast receivers…"
 msgstr "Looking for Cast receivers…"
 
+#: src/pages/VtMonitor.tsx
+msgid "Looking up the player source…"
+msgstr "Looking up the player source…"
+
 #: src/pages/MediaPlayersPage.tsx
 msgid "Loop default"
 msgstr "Loop default"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Loop timing"
+msgstr "Loop timing"
 
 #: src/components/switcher/KeyerPanel.tsx
 msgid "Loss policy"
@@ -7641,6 +7701,14 @@ msgstr "Manage sources"
 msgid "Manage sync groups"
 msgstr "Manage sync groups"
 
+#: src/pages/FillRefreshStatus.tsx
+msgid "Manage…"
+msgstr "Manage…"
+
+#: src/pages/FillRefreshStatus.tsx
+msgid "Managed by configuration"
+msgstr "Managed by configuration"
+
 #: src/docs/registry.ts
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "Managed device"
@@ -7705,13 +7773,13 @@ msgstr "Manual override: an operator changed a replaced cell; automation will no
 msgid "Manual rung lock needs the latest TV receiver; the TV chooses automatically."
 msgstr "Manual rung lock needs the latest TV receiver; the TV chooses automatically."
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Map area"
-msgstr "Map area"
-
 #: src/pages/WindyRecording.tsx
 msgid "Map centre"
 msgstr "Map centre"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Map framing"
+msgstr "Map framing"
 
 #: src/iptv/Badges.tsx
 msgid "Map rendering by <0>MapLibre GL JS</0> (BSD-3-Clause). No map tiles are fetched from the internet."
@@ -7818,10 +7886,6 @@ msgstr "Measurement running"
 #: src/components/broadcast/BroadcastShell.tsx
 msgid "Media"
 msgstr "Media"
-
-#: src/pages/approved/MediaSurface.tsx
-msgid "Media · VT & graphics"
-msgstr "Media · VT & graphics"
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Media player"
@@ -8311,9 +8375,18 @@ msgstr "Next — cue"
 msgid "Next due"
 msgstr "Next due"
 
+#. placeholder {0}: player.id
+#: src/pages/MediaPlayersPage.tsx
+msgid "Next frame: {0}"
+msgstr "Next frame: {0}"
+
 #: src/pages/SystemActionsPage.tsx
 msgid "Next page"
 msgstr "Next page"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Next refresh"
+msgstr "Next refresh"
 
 #: src/components/switcher/ArmStrip.tsx
 msgid "Next transition"
@@ -8332,6 +8405,10 @@ msgstr "No"
 #: src/iptv/NetworkDialog.tsx
 msgid "No {0} address"
 msgstr "No {0} address"
+
+#: src/pages/VtMonitor.tsx
+msgid "No accessible input is assigned to {id}."
+msgstr "No accessible input is assigned to {id}."
 
 #: src/pages/SettingsPage.tsx
 msgid "No account"
@@ -8382,14 +8459,6 @@ msgstr "No automation actions yet."
 msgid "No Bars source is configured yet — this rule will refuse to act until you add one."
 msgstr "No Bars source is configured yet — this rule will refuse to act until you add one."
 
-#: src/pages/approved/MediaSurface.tsx
-msgid "No capture job API exists yet."
-msgstr "No capture job API exists yet."
-
-#: src/pages/approved/MediaSurface.tsx
-msgid "No capture scheduling API exists yet."
-msgstr "No capture scheduling API exists yet."
-
 #: src/cast/BrowserCastSection.tsx
 msgid "No cast output is configured. Browser casting plays from a cast output: add one to the engine configuration and restart the engine."
 msgstr "No cast output is configured. Browser casting plays from a cast output: add one to the engine configuration and restart the engine."
@@ -8426,10 +8495,6 @@ msgstr "No confirmed frame"
 msgid "No crosspoint grid: it needs both configured sources and known destinations (layout cells, audio discrete tracks). Use the typed selectors below."
 msgstr "No crosspoint grid: it needs both configured sources and known destinations (layout cells, audio discrete tracks). Use the typed selectors below."
 
-#: src/pages/WindyFillDialog.tsx
-msgid "No decodable frame"
-msgstr "No decodable frame"
-
 #: src/pages/approved/RoutingSurface.tsx
 msgid "No destinations known (no layout cells or discrete audio tracks). Use the typed selectors."
 msgstr "No destinations known (no layout cells or discrete audio tracks). Use the typed selectors."
@@ -8445,6 +8510,10 @@ msgstr "No devices adopted."
 #: src/layout/components/SourcePalette.tsx
 msgid "No drop target."
 msgstr "No drop target."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "No existing refresh schedule."
+msgstr "No existing refresh schedule."
 
 #: src/pages/MediaPlayersPage.tsx
 msgid "No exit is armed."
@@ -8585,10 +8654,6 @@ msgstr "No media players are configured. Declare them under<0>media_players</0> 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "No media players configured"
 msgstr "No media players configured"
-
-#: src/pages/approved/MediaSurface.tsx
-msgid "No memory-budget report is exposed, so no usage figure is shown."
-msgstr "No memory-budget report is exposed, so no usage figure is shown."
 
 #: src/iptv/Badges.tsx
 msgid "No metadata"
@@ -8818,8 +8883,8 @@ msgid "Nodes enrol with a keypair identity: the node proves itself with its key,
 msgstr "Nodes enrol with a keypair identity: the node proves itself with its key, not with a network address, so a node keeps its identity across DHCP changes and re-images. That is why the management address is optional for the <0>displaynode</0> driver — an enrolled node finds the controller and authenticates itself. After a network loss the node reconnects with its enrolled identity, re-pulls its stream, and re-converges its sync offset before un-muting its output."
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Nominal total frames: {nominalFrames} (cap {MAX_NOMINAL_FRAMES})."
-msgstr "Nominal total frames: {nominalFrames} (cap {MAX_NOMINAL_FRAMES})."
+msgid "Nominal total frames: {nominal} — above the server's cap of 600."
+msgstr "Nominal total frames: {nominal} — above the server's cap of 600."
 
 #: src/components/routing/SubtitlePatchPanel.tsx
 msgid "none"
@@ -8853,10 +8918,6 @@ msgstr "none configured"
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "None needed"
 msgstr "None needed"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Normal"
-msgstr "Normal"
 
 #. placeholder {0}: current.gain_db.toFixed(1)
 #: src/pages/LoudnessMeter.tsx
@@ -8952,6 +9013,10 @@ msgstr "Not routed"
 #: src/pages/AudioPage.tsx
 msgid "not saved yet"
 msgstr "not saved yet"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "NOT STAGED"
+msgstr "NOT STAGED"
 
 #: src/layout/components/CellPropertiesPanel.tsx
 msgid "Not static"
@@ -9133,6 +9198,10 @@ msgstr "Offline claim"
 msgid "Offline exchange"
 msgstr "Offline exchange"
 
+#: src/pages/WindyStudioMap.tsx
+msgid "Offline map unavailable. Enter coordinates to frame the capture."
+msgstr "Offline map unavailable. Enter coordinates to frame the capture."
+
 #: src/pages/SyncGroupsPage.tsx
 msgid "Offset trim (ms)"
 msgstr "Offset trim (ms)"
@@ -9200,6 +9269,10 @@ msgstr "On Preview"
 msgid "On Program"
 msgstr "On Program"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "On scheduled refresh"
+msgstr "On scheduled refresh"
+
 #: src/layout/components/CellPropertiesPanel.tsx
 msgid "On signal loss"
 msgstr "On signal loss"
@@ -9207,18 +9280,6 @@ msgstr "On signal loss"
 #: src/pages/AccountPage.tsx
 msgid "on the Licence screen."
 msgstr "on the Licence screen."
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Once"
-msgstr "Once"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Once leaves the current schedule active. The next refresh can replace this clip."
-msgstr "Once leaves the current schedule active. The next refresh can replace this clip."
-
-#: src/pages/approved/MediaSurface.tsx
-msgid "One-shot capture"
-msgstr "One-shot capture"
 
 #: src/devices/DeviceStateBadge.tsx
 msgid "Online"
@@ -9279,6 +9340,10 @@ msgstr "Open live monitoring"
 #: src/components/broadcast/BroadcastShell.tsx
 msgid "Open navigation"
 msgstr "Open navigation"
+
+#: src/pages/VtMonitor.tsx
+msgid "Open preview"
+msgstr "Open preview"
 
 #. placeholder {0}: props.id
 #: src/pages/MonitoringPage.tsx
@@ -9500,10 +9565,6 @@ msgstr "Over ceiling"
 msgid "Over the layout drop zone."
 msgstr "Over the layout drop zone."
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Overlay"
-msgstr "Overlay"
-
 #: src/app/navigation.tsx
 #: src/docs/registry.ts
 #: src/layout/components/SourcePalette.tsx
@@ -9628,6 +9689,14 @@ msgstr "Pause {0}"
 msgid "Pause player"
 msgstr "Pause player"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Pause preview"
+msgstr "Pause preview"
+
+#: src/pages/VtMonitor.tsx
+msgid "Pause to jog or seek"
+msgstr "Pause to jog or seek"
+
 #: src/pages/MediaPlayersPage.tsx
 msgid "Paused"
 msgstr "Paused"
@@ -9661,6 +9730,10 @@ msgstr "pending ({0} of 50 ticks)"
 #: src/pages/SystemActionsPage.tsx
 msgid "Pending actions"
 msgstr "Pending actions"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "per loop"
+msgstr "per loop"
 
 #: src/pages/LayoutsPage.tsx
 msgid "Per-cell audio level meters."
@@ -9837,7 +9910,6 @@ msgstr "Planning…"
 
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 #: src/pages/MediaPlayersPage.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Play"
 msgstr "Play"
 
@@ -9850,8 +9922,19 @@ msgstr "Play {0}"
 msgid "Play player"
 msgstr "Play player"
 
-#: src/cast/StatsForNerds.tsx
 #: src/pages/WindyFillDialog.tsx
+msgid "Play preview"
+msgstr "Play preview"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Play refreshed clip"
+msgstr "Play refreshed clip"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Play refreshed clip (current)"
+msgstr "Play refreshed clip (current)"
+
+#: src/cast/StatsForNerds.tsx
 #: src/pages/WindyRecording.tsx
 msgid "Playback"
 msgstr "Playback"
@@ -9877,14 +9960,6 @@ msgstr "Playback URLs are unavailable: this server does not provide them yet (ba
 msgid "Player"
 msgstr "Player"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Player audio rail unavailable"
-msgstr "Player audio rail unavailable"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Player journal refused the load"
-msgstr "Player journal refused the load"
-
 #: src/cast/StatsForNerds.tsx
 msgid "Player resets"
 msgstr "Player resets"
@@ -9908,7 +9983,6 @@ msgstr "playing now"
 msgid "Playlist URL"
 msgstr "Playlist URL"
 
-#: src/pages/approved/MediaSurface.tsx
 #: src/pages/GraphicsPage.tsx
 msgid "Playout"
 msgstr "Playout"
@@ -9952,17 +10026,29 @@ msgstr "Précis"
 msgid "Premium"
 msgstr "Premium"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "PREMIUM"
+msgstr "PREMIUM"
+
 #: src/pages/SettingsPage.tsx
 msgid "Premium available"
 msgstr "Premium available"
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Premium Windy capture is not configured on this server; the public (unauthenticated) view is used. An administrator can set and test the Windy account under Settings → Integrations."
-msgstr "Premium Windy capture is not configured on this server; the public (unauthenticated) view is used. An administrator can set and test the Windy account under Settings → Integrations."
+msgid "Premium is not configured; public capture will be used."
+msgstr "Premium is not configured; public capture will be used."
+
+#: src/pages/MediaPlayersPage.tsx
+msgid "Prepare a clip"
+msgstr "Prepare a clip"
 
 #: src/cast/castLabels.ts
 msgid "Preparing the stream…"
 msgstr "Preparing the stream…"
+
+#: src/pages/MediaPlayersPage.tsx
+msgid "Present"
+msgstr "Present"
 
 #: src/pages/docs/DevicesHelpPage.tsx
 msgid "Present only in the untrusted discovery inventory — not a device yet. Adoption is always an explicit operator action."
@@ -10008,9 +10094,17 @@ msgstr "Preview and Clean need a switcher in this run. Cast Program or a source 
 msgid "Preview and Program carry the same source"
 msgstr "Preview and Program carry the same source"
 
+#: src/pages/VtMonitor.tsx
+msgid "Preview closed"
+msgstr "Preview closed"
+
 #: src/preview/PreviewDiagnostics.tsx
 msgid "Preview diagnostics"
 msgstr "Preview diagnostics"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Preview frame"
+msgstr "Preview frame"
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Preview monitor"
@@ -10030,6 +10124,11 @@ msgstr "Preview of {0} at 50%"
 msgid "Preview of input {0}"
 msgstr "Preview of input {0}"
 
+#. placeholder {0}: player.name
+#: src/pages/WindyFillDialog.tsx
+msgid "Preview plays here only. {0} continues to play its current clip."
+msgstr "Preview plays here only. {0} continues to play its current clip."
+
 #: src/components/broadcast/ProductionDesk.tsx
 #: src/pages/SwitcherPage.tsx
 msgid "Preview request failed — retrying"
@@ -10046,6 +10145,11 @@ msgstr "Preview unavailable — switcher backend not deployed"
 #: src/preview/SourcePreviewButton.tsx
 msgid "Preview: {name}"
 msgstr "Preview: {name}"
+
+#. placeholder {0}: player.id
+#: src/pages/MediaPlayersPage.tsx
+msgid "Previous frame: {0}"
+msgstr "Previous frame: {0}"
 
 #: src/pages/SourcesPage.tsx
 msgid "Primaries"
@@ -10298,6 +10402,10 @@ msgstr "PTS (Presentation Timestamp)"
 msgid "Public"
 msgstr "Public"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "PUBLIC"
+msgstr "PUBLIC"
+
 #: src/pages/IptvPage.tsx
 msgid "Public base URL (optional)"
 msgstr "Public base URL (optional)"
@@ -10344,14 +10452,11 @@ msgstr "Quality"
 msgid "Question"
 msgstr "Question"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Queued"
-msgstr "Queued"
-
 #: src/pages/SystemActionsPage.tsx
 msgid "Queued remote actions you can cancel locally, and the immutable account audit trail."
 msgstr "Queued remote actions you can cancel locally, and the immutable account audit trail."
 
+#: src/pages/WindyFillDialog.tsx
 #: src/pages/WindyRecording.tsx
 msgid "Radar"
 msgstr "Radar"
@@ -10359,14 +10464,6 @@ msgstr "Radar"
 #: src/pages/WindyRecording.tsx
 msgid "Radar (UTC)"
 msgstr "Radar (UTC)"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Radar / storm"
-msgstr "Radar / storm"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Radar speed"
-msgstr "Radar speed"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Radar steps"
@@ -10432,10 +10529,6 @@ msgstr "Raw"
 #: src/pages/SourcesPage.tsx
 msgid "Re-arm to the next occurrence (recurring daily)"
 msgstr "Re-arm to the next occurrence (recurring daily)"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Re-capture"
-msgstr "Re-capture"
 
 #: src/components/switcher/MixerInputBank.tsx
 msgid "Re-patch…"
@@ -10630,8 +10723,11 @@ msgstr "Referer"
 msgid "Referer header (optional)"
 msgstr "Referer header (optional)"
 
-#: src/events/JournalPanel.tsx
 #: src/pages/WindyFillDialog.tsx
+msgid "Reframe on geographic map"
+msgstr "Reframe on geographic map"
+
+#: src/events/JournalPanel.tsx
 msgid "Refresh"
 msgstr "Refresh"
 
@@ -10644,12 +10740,20 @@ msgid "Refresh details"
 msgstr "Refresh details"
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Refresh interval (minutes)"
-msgstr "Refresh interval (minutes)"
+msgid "Refresh every (minutes)"
+msgstr "Refresh every (minutes)"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Refresh interval must be between 1 and 1440 minutes."
+msgstr "Refresh interval must be between 1 and 1440 minutes."
 
 #: src/pages/RelayManagementPage.tsx
 msgid "Refresh relay status"
 msgstr "Refresh relay status"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Refresh schedule on confirmed load"
+msgstr "Refresh schedule on confirmed load"
 
 #. placeholder {0}: status.minutes
 #: src/pages/FillRefreshStatus.tsx
@@ -10728,9 +10832,17 @@ msgstr "Relaying for us"
 msgid "Release this machine from its owner and return its lease. Program output is never interrupted by deactivation."
 msgstr "Release this machine from its owner and return its lease. Program output is never interrupted by deactivation."
 
+#: src/pages/VtMonitor.tsx
+msgid "Release to seek"
+msgstr "Release to seek"
+
 #: src/pages/AudioPage.tsx
 msgid "Reload latest routing (discard draft)"
 msgstr "Reload latest routing (discard draft)"
+
+#: src/pages/VtMonitor.tsx
+msgid "Remaining"
+msgstr "Remaining"
 
 #: src/pages/SystemActionsPage.tsx
 msgid "Remote actions queued for this machine. You can cancel one locally before it runs — a local cancel always wins before execution."
@@ -10841,9 +10953,22 @@ msgstr "Renews on"
 msgid "Replace cells"
 msgstr "Replace cells"
 
+#: src/pages/MediaPlayersPage.tsx
+msgid "Replace playing clip"
+msgstr "Replace playing clip"
+
+#. placeholder {0}: loadFor.name
+#: src/pages/MediaPlayersPage.tsx
+msgid "Replace the clip on {0} and cue the new asset."
+msgstr "Replace the clip on {0} and cue the new asset."
+
 #: src/layout/components/LayoutEditor.tsx
 msgid "Replace the current cells?"
 msgstr "Replace the current cells?"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Replace with new schedule"
+msgstr "Replace with new schedule"
 
 #: src/events/AutomationPanel.tsx
 msgid "Replacement"
@@ -10852,6 +10977,18 @@ msgstr "Replacement"
 #: src/events/AutomationPanel.tsx
 msgid "Replacement is another source id, or \"bars\" / \"bars_tone\". Bars uses your first configured Bars source; \"bars_tone\" also routes its 1 kHz line-up tone onto this source's program audio. Add a Bars source on the Sources page first if you have none."
 msgstr "Replacement is another source id, or \"bars\" / \"bars_tone\". Bars uses your first configured Bars source; \"bars_tone\" also routes its 1 kHz line-up tone onto this source's program audio. Add a Bars source on the Sources page first if you have none."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Replaces {currentAsset}."
+msgstr "Replaces {currentAsset}."
+
+#: src/pages/FillRefreshStatus.tsx
+msgid "Replaces the clip and cues it."
+msgstr "Replaces the clip and cues it."
+
+#: src/pages/FillRefreshStatus.tsx
+msgid "Replaces the clip and starts playback."
+msgstr "Replaces the clip and starts playback."
 
 #: src/cast/CastButton.tsx
 msgid "replaces the current browser cast"
@@ -11033,6 +11170,10 @@ msgstr "Retry load"
 msgid "Retry plan"
 msgstr "Retry plan"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Retry preview"
+msgstr "Retry preview"
+
 #: src/pages/SwitcherPage.tsx
 msgid "Retry reading the switcher state"
 msgstr "Retry reading the switcher state"
@@ -11040,6 +11181,10 @@ msgstr "Retry reading the switcher state"
 #: src/pages/WindyFillDialog.tsx
 msgid "Retry same request"
 msgstr "Retry same request"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Retry schedule"
+msgstr "Retry schedule"
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Retry status"
@@ -11069,9 +11214,25 @@ msgstr "Review changes"
 msgid "Review changes: {sourceName}"
 msgstr "Review changes: {sourceName}"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Review loop"
+msgstr "Review loop"
+
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Review selected routes"
 msgstr "Review selected routes"
+
+#: src/pages/MediaPlayersPage.tsx
+msgid "Review the replacement before you confirm."
+msgstr "Review the replacement before you confirm."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Review the replacement before you confirm. Capture alone never loads or schedules a clip."
+msgstr "Review the replacement before you confirm. Capture alone never loads or schedules a clip."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Review these captured frames"
+msgstr "Review these captured frames"
 
 #: src/components/switcher/KeyerPanel.tsx
 msgid "Review this change first"
@@ -11265,10 +11426,6 @@ msgstr "Rung"
 #: src/pages/OutputsPage.tsx
 msgid "Runnable"
 msgstr "Runnable"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Running"
-msgstr "Running"
 
 #: src/docs/registry.ts
 #: src/pages/docs/ContainerPage.tsx
@@ -11474,8 +11631,12 @@ msgid "Scan the canvas out to a local HDMI/DisplayPort screen by KMS <0>connecto
 msgstr "Scan the canvas out to a local HDMI/DisplayPort screen by KMS <0>connector</0> (a <1>display-kms</1> build), with an optional exact <2>mode</2> override or a <3>forced_mode</3> for screens that report no EDID. The refresh is an exact rational like <4>\"60000/1001\"</4>, never a decimal."
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Schedule not saved"
-msgstr "Schedule not saved"
+msgid "Schedule choice applied."
+msgstr "Schedule choice applied."
+
+#: src/pages/FillRefreshStatus.tsx
+msgid "Schedule status unavailable. Check before replacing the clip."
+msgstr "Schedule status unavailable. Check before replacing the clip."
 
 #: src/pages/FillRefreshStatus.tsx
 msgid "Scheduled refresh"
@@ -11492,10 +11653,6 @@ msgstr "Scoped API token"
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Scroll sideways for more destinations →"
 msgstr "Scroll sideways for more destinations →"
-
-#: src/pages/MediaPlayersPage.tsx
-msgid "Scrub position: unknown"
-msgstr "Scrub position: unknown"
 
 #: src/events/SourceEventsButton.tsx
 msgid "SCTE-35 signalling"
@@ -11563,6 +11720,10 @@ msgstr "Seeding from a preset replaces every cell in this draft. Nothing is save
 msgid "Seek {0}"
 msgstr "Seek {0}"
 
+#: src/pages/VtMonitor.tsx
+msgid "Seek {id}"
+msgstr "Seek {id}"
+
 #: src/devices/lastSeen.tsx
 msgid "seen (age unknown)"
 msgstr "seen (age unknown)"
@@ -11608,6 +11769,10 @@ msgstr "Select {0} to {1}; selected; current route unknown"
 #: src/iptv/IptvOrgPage.tsx
 msgid "Select {name} for bulk add"
 msgstr "Select {name} for bulk add"
+
+#: src/pages/MediaPlayersPage.tsx
+msgid "Select a configured player to prepare a Windy recording."
+msgstr "Select a configured player to prepare a Windy recording."
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Select a DIP for the next AUTO"
@@ -11683,6 +11848,11 @@ msgstr "Selected"
 msgid "Selected item"
 msgstr "Selected item"
 
+#. placeholder {0}: player.id
+#: src/pages/MediaPlayersPage.tsx
+msgid "Selected player: {0}"
+msgstr "Selected player: {0}"
+
 #. placeholder {0}: String(selection.top + 1)
 #. placeholder {1}: String(selection.bottom + 1)
 #. placeholder {2}: String(selection.left + 1)
@@ -11718,6 +11888,10 @@ msgstr "Send reply"
 #: src/pages/SwitcherPage.tsx
 msgid "Send selected source to air"
 msgstr "Send selected source to air"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Send to"
+msgstr "Send to"
 
 #. placeholder {0}: op.label
 #: src/pages/MediaPlayersPage.tsx
@@ -11766,10 +11940,6 @@ msgstr "Set at start"
 msgid "Set the receiver volume"
 msgstr "Set the receiver volume"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Set this player to loop at end of clip in its configuration for a continuously-refreshed fill to play seamlessly."
-msgstr "Set this player to loop at end of clip in its configuration for a continuously-refreshed fill to play seamlessly."
-
 #: src/pages/CastPage.tsx
 msgid "Set volume"
 msgstr "Set volume"
@@ -11801,10 +11971,6 @@ msgstr "Short-term (3 s)"
 msgid "Shortcuts: F1 = TAKE (preview to air), F2 = CLEAR (off air), Space = NEXT (cue the next rundown item). Click a rundown row to cue it. Drag rows, or press Alt+↑ / Alt+↓ on a row, to reorder."
 msgstr "Shortcuts: F1 = TAKE (preview to air), F2 = CLEAR (off air), Space = NEXT (cue the next rundown item). Click a rundown row to cue it. Drag rows, or press Alt+↑ / Alt+↓ on a row, to reorder."
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Shorter steps move the radar faster. Presets use at least 10 FPS."
-msgstr "Shorter steps move the radar faster. Presets use at least 10 FPS."
-
 #: src/components/broadcast/BroadcastShell.tsx
 #: src/events/JournalPanel.tsx
 msgid "Show"
@@ -11822,6 +11988,10 @@ msgstr "Show all {0}"
 #: src/pages/AudioPage.tsx
 msgid "Show all channels"
 msgstr "Show all channels"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Show captured footage"
+msgstr "Show captured footage"
 
 #: src/iptv/Controls.tsx
 msgid "Show fewer"
@@ -11896,9 +12066,9 @@ msgstr "Silence"
 msgid "Silence level (dBFS)"
 msgstr "Silence level (dBFS)"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "silent"
-msgstr "silent"
+#: src/pages/MediaPlayersPage.tsx
+msgid "Silent"
+msgstr "Silent"
 
 #: src/pages/LoudnessMeter.tsx
 msgid "Silent (gated)"
@@ -11909,7 +12079,6 @@ msgid "Since"
 msgstr "Since"
 
 #: src/components/broadcast/library/MetadataInspector.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Size"
 msgstr "Size"
 
@@ -11928,10 +12097,6 @@ msgstr "slot"
 #: src/pages/OutputFormatFields.tsx
 msgid "Slots"
 msgstr "Slots"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Slow"
-msgstr "Slow"
 
 #: src/layout/components/LayoutEditor.tsx
 msgid "Snap to grid"
@@ -12031,6 +12196,7 @@ msgstr "Source live preview"
 msgid "Source names"
 msgstr "Source names"
 
+#: src/pages/VtMonitor.tsx
 #: src/preview/SourcePreviewButton.tsx
 msgid "Source preview"
 msgstr "Source preview"
@@ -12133,6 +12299,10 @@ msgstr "Stacking order"
 #: src/pages/CapabilitiesPage.tsx
 msgid "Stage"
 msgstr "Stage"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "STAGED"
+msgstr "STAGED"
 
 #: src/components/broadcast/ProductionDesk.tsx
 #: src/components/switcher/KeyerStrip.tsx
@@ -12275,9 +12445,17 @@ msgstr "Step {label} forward one grid unit"
 msgid "Step {label} forward one word"
 msgstr "Step {label} forward one word"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Step timing"
+msgstr "Step timing"
+
 #: src/cast/StatsForNerds.tsx
 msgid "Step-down history"
 msgstr "Step-down history"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "steps"
+msgstr "steps"
 
 #: src/pages/AudioPage.tsx
 msgid "Stereo"
@@ -12349,6 +12527,10 @@ msgstr "Stop {name}"
 msgid "Stop casting"
 msgstr "Stop casting"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Stop existing schedule"
+msgstr "Stop existing schedule"
+
 #: src/pages/approved/ShowPage.tsx
 msgid "Stop live item"
 msgstr "Stop live item"
@@ -12357,9 +12539,18 @@ msgstr "Stop live item"
 msgid "Stop player"
 msgstr "Stop player"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Stop scheduled refresh"
-msgstr "Stop scheduled refresh"
+#: src/pages/FillRefreshStatus.tsx
+msgid "Stop refresh…"
+msgstr "Stop refresh…"
+
+#: src/pages/FillRefreshStatus.tsx
+msgid "Stop schedule"
+msgstr "Stop schedule"
+
+#. placeholder {0}: schedule.player
+#: src/pages/FillRefreshStatus.tsx
+msgid "Stop scheduled updates on {0}? This does not stop playback."
+msgstr "Stop scheduled updates on {0}? This does not stop playback."
 
 #: src/pages/CastPage.tsx
 msgid "Stop session"
@@ -12530,10 +12721,6 @@ msgstr "Subtitle track (id / language)"
 msgid "Subtitles"
 msgstr "Subtitles"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Succeeded"
-msgstr "Succeeded"
-
 #: src/pages/ProbesPage.tsx
 msgid "Successive frames differing by less than this per-mille of full-scale luma count as frozen."
 msgstr "Successive frames differing by less than this per-mille of full-scale luma count as frozen."
@@ -12543,7 +12730,6 @@ msgid "Summary"
 msgstr "Summary"
 
 #: src/events/SourceEventsButton.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Superseded"
 msgstr "Superseded"
 
@@ -13219,6 +13405,14 @@ msgstr "The exact channel id as it appears in the XMLTV feed."
 msgid "The exact program-bus gain for this input (any finite value; the strip fader covers −60…0 dB)."
 msgstr "The exact program-bus gain for this input (any finite value; the strip fader covers −60…0 dB)."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "The existing schedule is unchanged."
+msgstr "The existing schedule is unchanged."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "The existing schedule will stop after load."
+msgstr "The existing schedule will stop after load."
+
 #: src/pages/OverlaysPage.tsx
 msgid "The external tally state that drives this border."
 msgstr "The external tally state that drives this border."
@@ -13298,10 +13492,6 @@ msgstr "The last TV report is {ageS} s old: the figures may be out of date."
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "The latency window is the key dial: it is the time budget SRT has to repair loss. A small window (~120 ms) keeps the feed snappy but tolerates little loss; a large window (1–4 s) rides out bad networks at the cost of delay. The payload is an MPEG transport stream, so codec choices follow the MPEG-TS rules."
 msgstr "The latency window is the key dial: it is the time budget SRT has to repair loss. A small window (~120 ms) keeps the feed snappy but tolerates little loss; a large window (1–4 s) rides out bad networks at the cost of delay. The payload is an MPEG transport stream, so codec choices follow the MPEG-TS rules."
-
-#: src/pages/WindyRecording.tsx
-msgid "The latest successful capture may differ from the clip on air."
-msgstr "The latest successful capture may differ from the clip on air."
 
 #: src/components/account/enforcement-copy.ts
 msgid "The lease has lapsed further, so a corner watermark is added to the canvas; the running program stays on air."
@@ -13428,10 +13618,6 @@ msgstr "The plan refuses this take"
 msgid "The previous command's outcome is unknown — repeating it could duplicate the command."
 msgstr "The previous command's outcome is unknown — repeating it could duplicate the command."
 
-#: src/pages/WindyFillDialog.tsx
-msgid "The previous request's outcome may be unknown (a network error) — \"Retry same request\" resends it unchanged."
-msgstr "The previous request's outcome may be unknown (a network error) — \"Retry same request\" resends it unchanged."
-
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "The procedure WebRTC peers use to find a working network path between them. Each side gathers candidate addresses — its own local address, its public address as seen through NAT (via a STUN server), and, when a direct path is impossible, a relayed address from a TURN server — and the pair probes them to pick one. A TURN relay is what lets WebRTC work across strict firewalls; it is configured on the server, never in the browser."
 msgstr "The procedure WebRTC peers use to find a working network path between them. Each side gathers candidate addresses — its own local address, its public address as seen through NAT (via a STUN server), and, when a direct path is impossible, a relayed address from a TURN server — and the pair probes them to pick one. A TURN relay is what lets WebRTC work across strict firewalls; it is configured on the server, never in the browser."
@@ -13467,10 +13653,6 @@ msgstr "The recent buffered structured log tail — engine and libav records wit
 #: src/pages/docs/DevicesHelpPage.tsx
 msgid "The record was created and the first probe is in flight."
 msgstr "The record was created and the first probe is in flight."
-
-#: src/pages/WindyFillDialog.tsx
-msgid "The refresh interval must be a whole number of minutes from {MIN_REFRESH_MINUTES} to {MAX_REFRESH_MINUTES}."
-msgstr "The refresh interval must be a whole number of minutes from {MIN_REFRESH_MINUTES} to {MAX_REFRESH_MINUTES}."
 
 #: src/pages/OutputsPage.tsx
 msgid "The remote origin's WHIP ingest URL. Use https — the client follows only https redirects and aborts on a plaintext downgrade."
@@ -13518,8 +13700,8 @@ msgid "The same 8-bit pixel can use two different scales. <0>Limited (\"TV\") ra
 msgstr "The same 8-bit pixel can use two different scales. <0>Limited (\"TV\") range</0> puts black at code 16 and white at 235 — the broadcast convention virtually all video uses. <1>Full (\"PC\") range</1> uses the whole 0–255 scale — common for computer graphics, screen captures, and some webcams."
 
 #: src/pages/WindyFillDialog.tsx
-msgid "The server re-captures this view on schedule as your key and reloads the player; the current clip keeps playing until each new one is ready, and a failed refresh keeps the previous clip."
-msgstr "The server re-captures this view on schedule as your key and reloads the player; the current clip keeps playing until each new one is ready, and a failed refresh keeps the previous clip."
+msgid "The schedule will be replaced after load."
+msgstr "The schedule will be replaced after load."
 
 #: src/api/keyers.ts
 msgid "The server returned an invalid keyer operation id"
@@ -13684,10 +13866,6 @@ msgstr "Theme: light. Switch to dark."
 #: src/components/ThemeToggle.tsx
 msgid "Theme: system. Switch to light."
 msgstr "Theme: system. Switch to light."
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Then"
-msgstr "Then"
 
 #: src/pages/docs/concepts/LatencyPage.tsx
 msgid "These are classes, not promises — encoder settings (especially keyframe interval), network conditions, and the viewer's player all move the number."
@@ -13875,10 +14053,6 @@ msgstr "This salvo protects on-air crosspoints (stored on-air: protect); a recal
 msgid "This save will update the following outputs"
 msgstr "This save will update the following outputs"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "This schedule is declared in the configuration ([[media_fill]])."
-msgstr "This schedule is declared in the configuration ([[media_fill]])."
-
 #: src/pages/PlaceholderPage.tsx
 msgid "This screen is part of an upcoming milestone."
 msgstr "This screen is part of an upcoming milestone."
@@ -13943,10 +14117,6 @@ msgstr "This TV runs Google's default receiver, which reports nothing. Only engi
 msgid "This URL must start with http:// or https://."
 msgstr "This URL must start with http:// or https://."
 
-#: src/pages/WindyFillDialog.tsx
-msgid "This would capture {nominalFrames} frames, above the server's cap of {MAX_NOMINAL_FRAMES}. Lower max steps, frame duration or end hold."
-msgstr "This would capture {nominalFrames} frames, above the server's cap of {MAX_NOMINAL_FRAMES}. Lower max steps, frame duration or end hold."
-
 #: src/pages/SwitcherPage.tsx
 msgid "Tick"
 msgstr "Tick"
@@ -13993,9 +14163,9 @@ msgstr "Time not known."
 msgid "Time of day (recurring)"
 msgstr "Time of day (recurring)"
 
-#: src/pages/MediaPlayersPage.tsx
-msgid "Timecode and scrub are unknown: the player event carries no cadence or asset duration."
-msgstr "Timecode and scrub are unknown: the player event carries no cadence or asset duration."
+#: src/pages/VtMonitor.tsx
+msgid "Timecode unavailable"
+msgstr "Timecode unavailable"
 
 #: src/components/broadcast/library/TranscriptRangeEditor.tsx
 msgid "timecodes not aligned"
@@ -14024,10 +14194,6 @@ msgstr "Timezone offset (minutes from UTC, optional)"
 #: src/pages/SourcesPage.tsx
 msgid "Timezone offset (minutes from UTC)"
 msgstr "Timezone offset (minutes from UTC)"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Timing"
-msgstr "Timing"
 
 #: src/docs/registry.ts
 #: src/pages/docs/concepts/TimingSyncPage.tsx
@@ -14196,6 +14362,7 @@ msgstr "Transparent (key over video)"
 
 #: src/cast/StatsForNerds.tsx
 #: src/cast/TransportLadder.tsx
+#: src/pages/approved/MediaSurface.tsx
 #: src/pages/DataPage.tsx
 #: src/pages/docs/concepts/TransportsPage.tsx
 #: src/pages/LicencePage.tsx
@@ -14296,7 +14463,6 @@ msgid "unavailable"
 msgstr "unavailable"
 
 #: src/components/broadcast/ProductionDesk.tsx
-#: src/pages/approved/MediaSurface.tsx
 msgid "Unavailable"
 msgstr "Unavailable"
 
@@ -14317,7 +14483,6 @@ msgid "Unavailable: there is no cue list, so cue actions cannot run."
 msgstr "Unavailable: there is no cue list, so cue actions cannot run."
 
 #: src/events/SourceEventsButton.tsx
-#: src/pages/WindyFillDialog.tsx
 msgid "Uncertain"
 msgstr "Uncertain"
 
@@ -14358,9 +14523,8 @@ msgstr "unknown"
 #: src/components/broadcast/ProductionDesk.tsx
 #: src/pages/approved/RoutingSurface.tsx
 #: src/pages/approved/SourcesSurface.tsx
-#: src/pages/MediaPlayersPage.tsx
 #: src/pages/OutputFeedRow.tsx
-#: src/pages/WindyFillDialog.tsx
+#: src/pages/VtMonitor.tsx
 msgid "Unknown"
 msgstr "Unknown"
 
@@ -14574,8 +14738,12 @@ msgid "Use decode target"
 msgstr "Use decode target"
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Use Premium (authenticated) capture"
-msgstr "Use Premium (authenticated) capture"
+msgid "Use Premium authenticated capture"
+msgstr "Use Premium authenticated capture"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Use radar steps instead"
+msgstr "Use radar steps instead"
 
 #: src/devices/FromDevice.tsx
 msgid "Use stream"
@@ -14654,6 +14822,7 @@ msgstr "Very low (~1 frame)"
 #: src/cast/StatsForNerds.tsx
 #: src/components/broadcast/library/Chips.tsx
 #: src/pages/approved/PatchMatrix.tsx
+#: src/pages/MediaPlayersPage.tsx
 #: src/pages/OutputFeedRow.tsx
 #: src/pages/WindyRecording.tsx
 msgid "Video"
@@ -14670,10 +14839,6 @@ msgstr "Video cells"
 #: src/cast/StatsForNerds.tsx
 msgid "Video decode (any / hardware)"
 msgstr "Video decode (any / hardware)"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Video decoder could not be opened"
-msgstr "Video decoder could not be opened"
 
 #: src/pages/OutputFeedRow.tsx
 msgid "Video feed for {outputName}"
@@ -14704,6 +14869,11 @@ msgstr "Video using a brightness curve (PQ or HLG) and usually the BT.2020 gamut
 #: src/pages/LayoutsPage.tsx
 msgid "View current engine program"
 msgstr "View current engine program"
+
+#. placeholder {0}: index + 1
+#: src/pages/WindyFillDialog.tsx
+msgid "View frame {0}"
+msgstr "View frame {0}"
 
 #: src/pages/WelcomePage.tsx
 msgid "View licence details"
@@ -14763,16 +14933,8 @@ msgid "VRAM: ours / device used / device total"
 msgstr "VRAM: ours / device used / device total"
 
 #: src/pages/approved/MediaSurface.tsx
-msgid "VT slots are transport channels. Each command is accepted asynchronously; live state and playhead arrive on the realtime stream. A missing observation is shown as unknown."
-msgstr "VT slots are transport channels. Each command is accepted asynchronously; live state and playhead arrive on the realtime stream. A missing observation is shown as unknown."
-
-#: src/pages/approved/MediaSurface.tsx
-msgid "VT transport"
-msgstr "VT transport"
-
-#: src/pages/approved/MediaSurface.tsx
-msgid "VT transport, graphics, capture and the clip library."
-msgstr "VT transport, graphics, capture and the clip library."
+msgid "VT playout"
+msgstr "VT playout"
 
 #: src/cast/ActiveCastCard.tsx
 #: src/components/broadcast/ProductionDesk.tsx
@@ -14804,6 +14966,10 @@ msgstr "Waiting for loudness telemetry (realtime offline)…"
 #: src/pages/approved/AudioSurface.tsx
 msgid "Waiting for loudness telemetry…"
 msgstr "Waiting for loudness telemetry…"
+
+#: src/pages/MediaPlayersPage.tsx
+msgid "Waiting for player status. Verify the destination before you load a clip."
+msgstr "Waiting for player status. Verify the destination before you load a clip."
 
 #: src/cast/StatsForNerds.tsx
 msgid "Waiting for the engine to describe this stream…"
@@ -15145,9 +15311,13 @@ msgstr "Windy email"
 msgid "Windy password"
 msgstr "Windy password"
 
+#: src/pages/approved/MediaSurface.tsx
+msgid "Windy studio"
+msgstr "Windy studio"
+
 #: src/pages/WindyFillDialog.tsx
-msgid "Windy recording"
-msgstr "Windy recording"
+msgid "Windy terms"
+msgstr "Windy terms"
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Wipe border colour"

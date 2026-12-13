@@ -423,3 +423,22 @@
   .vt-rail [role="status"] code {white-space:nowrap;display:inline-block}
   @media(max-width:680px){.vt-decks button > span {flex-direction:column;align-items:start;gap:5px}.vt-decks button > span span{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}}
 }
+
+[data-testid="windy-capture-studio"] {
+  .windy-landmark {pointer-events:none;color:#fff;font:600 12px system-ui;text-shadow:0 1px 3px #000,0 -1px 3px #000;}
+  button[aria-pressed="true"] {background:#133852;color:#beebff;border-color:#68bef5}
+  button[aria-pressed="true"]::before {content:'✓ ';}
+  button:disabled{color:#acbbcd;background:#182334;opacity:1;border-color:#374a60;cursor:not-allowed}
+  button:not(:disabled),select{cursor:pointer}
+  select,input[type=number]{min-height:44px;color-scheme:dark;}
+  .maplibregl-ctrl-attrib {color:#182334;}
+  button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #89d3ff;outline-offset:2px}
+  aside>section{gap:9px;padding:14px}
+  @media(min-width:1024px){aside>section{padding:12px 14px;gap:8px}}
+}
+
+[data-approved-page="media"] .vt-picture > * { width:min(100%, clamp(380px, calc((100dvh - 510px)*1.77778), 90vh)) }
+[data-approved-page="media"] .vt-picture img,[data-approved-page="media"] .vt-picture video {max-height:50vh}
+[data-testid="windy-capture-studio"] aside > section {gap:8px}
+[data-testid="windy-capture-studio"] aside button[aria-pressed]{font-weight:650}
+[data-testid="windy-capture-studio"] aside input[type=checkbox]{width:18px;height:18px;vertical-align:middle;margin-inline-end:4px}

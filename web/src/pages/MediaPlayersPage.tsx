@@ -516,7 +516,7 @@ function MediaPlayerCard({
             </section>
             {focused ? (
               <WindyRecording
-                key={`${String(identityEpoch)}:${live?.asset??'empty'}`}
+                key={`${String(identityEpoch)}:${live?.asset ?? 'empty'}`}
                 epoch={identityEpoch}
                 playerId={player.id}
                 loaded={live?.asset}
@@ -649,7 +649,12 @@ export function MediaPlayersPage(): JSX.Element {
     enabled: !!focusedId && mediaTab !== 'library',
     retry: false,
     gcTime: 0,
-    refetchInterval: (query) => (query.state.status === 'error' ? 5000 : mediaTab === 'transport' && ['playing','vamping'].includes(query.state.data?.transport??'') ? 500 : 2000),
+    refetchInterval: (query) =>
+      query.state.status === 'error'
+        ? 5000
+        : mediaTab === 'transport' && ['playing', 'vamping'].includes(query.state.data?.transport ?? '')
+          ? 500
+          : 2000,
     queryFn: async ({ signal }) => {
       if (!focusedId) throw new Error('No deck');
       const { data: snapshot, error } = await createApiClient().GET('/api/v1/media/players/{id}/status', {
@@ -890,8 +895,10 @@ export function MediaPlayersPage(): JSX.Element {
                     }}
                   >
                     <strong>{player.name}</strong>
-                    {current?.asset?<span>{current.asset}</span>:null}
-                    <b className={`vt-chip-${current?.state.kind??'unknown'}`}>{current ? stateLabel(current.state.kind) : t`No live state`}</b>
+                    {current?.asset ? <span>{current.asset}</span> : null}
+                    <b className={`vt-chip-${current?.state.kind ?? 'unknown'}`}>
+                      {current ? stateLabel(current.state.kind) : t`No live state`}
+                    </b>
                   </TouchAction>
                 );
               })}
