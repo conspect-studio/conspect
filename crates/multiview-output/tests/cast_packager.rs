@@ -346,6 +346,7 @@ fn purge_dir_removes_only_files_the_packager_writes() {
         "init-v-3-0.mp4",
         "init-a-3-0.mp4",
         "seg-v-3-13.m4s.tmp",
+        "seg-v-3-14.m4s.123.456.tmp",
         "video.m3u8.tmp",
     ] {
         std::fs::write(dir.path().join(name), b"stale").unwrap();
@@ -393,6 +394,9 @@ fn purge_dir_removes_only_files_the_packager_writes() {
         "init-v-1-0.m4s",
         "seg-v-1-0-0.m4s",
         "seg-v-1-0.m4s.tmp.tmp",
+        "seg-v-1-0.m4s.123..tmp",
+        "seg-v-1-0.m4s..456.tmp",
+        "seg-v-1-0.m4s.123.x.tmp",
         "Master.m3u8",
         "",
     ] {

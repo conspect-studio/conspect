@@ -54,7 +54,8 @@ successful publish, never unlink a segment any on-disk manifest still lists), bu
    (`<name>.<pid>.<seq>.tmp`) and removes only its own temp, so two runs never share a temp
    inode; a failed write or fsync removes its own temp. Temps left by a process that crashed
    mid-write are not garbage-collected automatically (deleting another process's temp is
-   unsafe when two processes share a directory); they are bounded by one per crash. `Drop` can wait for one in-flight `rename` (a
+   unsafe when two processes share a directory); a later Cast purge recognizes and removes
+   those exact uniquely named temps. `Drop` can wait for one in-flight `rename` (a
    metadata operation, not an fsync) — usually microseconds, but not time-bounded on a
    pathologically slow filesystem.
 7. A surfaced publish error re-queues the committed (failed) manifest and does not commit
@@ -63,6 +64,18 @@ successful publish, never unlink a segment any on-disk manifest still lists), bu
 
 The synchronous mode (the default) is unchanged and keeps its existing tests: publish
 failure returns `Err` from the same call and leaves committed state untouched.
+
+## Cast publication temp ownership (#796)
+
+Cast keeps its current synchronous write model and no `fsync`: same-directory
+`rename` gives atomic reader visibility, while volatile publication does not require
+archive durability. Each Cast write now uses a unique `<name>.<pid>.<sequence>.tmp`
+path. This prevents concurrent generations or rapid restarts from sharing or
+clobbering the fixed `<name>.tmp` inode; failed writes remove only their own temp.
+Startup/failure cleanup recognizes both this exact suffix and the older `<name>.tmp` form.
+This does not add publisher threads, queue work, alter the output clock, or change
+segment-before-manifest ordering. Subtitle publication remains atomic via same-dir
+temp plus rename and retains the same synchronous ordering.
 
 ## Evidence required
 

@@ -334,10 +334,18 @@ fn io_error(what: &str, path: &Path, error: &std::io::Error) -> Error {
 /// disk contention, so its packet handoff backed up and whole windows were
 /// dropped (#691).
 fn write_renamed(path: &Path, bytes: &[u8]) -> Result<()> {
+    // A fixed `.tmp` lets an old, slow writer overwrite a newer writer's temp
+    // after a rapid restart. Unique same-directory temps preserve atomic rename
+    // while ensuring each attempt can clean up only its own unpublished bytes.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = path.as_os_str().to_owned();
-    name.push(".tmp");
+    name.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp = PathBuf::from(name);
-    std::fs::write(&tmp, bytes).map_err(|e| io_error("writing", &tmp, &e))?;
+    if let Err(error) = std::fs::write(&tmp, bytes) {
+        remove_quietly(&tmp);
+        return Err(io_error("writing", &tmp, &error));
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         remove_quietly(&tmp);
         io_error("renaming into", path, &e)
@@ -428,12 +436,14 @@ fn audio_tag(index: usize) -> String {
 /// `subs<i>.m3u8` (`i` in `0..8`), `seg-v-<gen>-<n>.m4s`,
 /// `seg-a-<gen>-<n>.m4s`, `seg-a<i>-<gen>-<n>.m4s`, `sub<i>-<gen>-<n>.vtt`,
 /// `init-v-<gen>-<k>.mp4`, `init-a-<gen>-<k>.mp4`, `init-a<i>-<gen>-<k>.mp4`,
-/// or one of those with `.tmp` appended (the write-then-rename temporary).
+/// or one of those with `.tmp` or `.<pid>.<sequence>.tmp` appended (a
+/// write-then-rename temporary).
 /// Indices are canonical decimals; audio rendition 0 never carries its index
-/// (`audio0.m3u8` is not a packager name).
+/// (`audio0.m3u8` is not a packager name). Both legacy `.tmp` and unique
+/// `.<pid>.<sequence>.tmp` write temporaries are recognized.
 #[must_use]
 pub fn is_packager_file_name(name: &str) -> bool {
-    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    let name = strip_packager_temp_suffix(name);
     if matches!(name, MASTER_PLAYLIST | VIDEO_PLAYLIST | AUDIO_PLAYLIST) {
         return true;
     }
@@ -468,6 +478,23 @@ pub fn is_packager_file_name(name: &str) -> bool {
     false
 }
 
+/// Remove a legacy `.tmp` or exact `.<pid>.<sequence>.tmp` suffix.
+fn strip_packager_temp_suffix(name: &str) -> &str {
+    let Some(without_tmp) = name.strip_suffix(".tmp") else {
+        return name;
+    };
+    if let Some((base, sequence)) = without_tmp.rsplit_once('.') {
+        if !sequence.is_empty() && sequence.bytes().all(|byte| byte.is_ascii_digit()) {
+            if let Some((base, pid)) = base.rsplit_once('.') {
+                if !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return base;
+                }
+            }
+        }
+    }
+    without_tmp
+}
+
 /// The generation a [`CastPackager`] media file name carries: `<gen>` of
 /// `seg-v-<gen>-<n>.m4s`, `seg-a[<i>]-<gen>-<n>.m4s`,
 /// `sub<i>-<gen>-<n>.vtt`, `init-v-<gen>-<k>.mp4`,
@@ -479,7 +506,7 @@ pub fn packager_file_generation(name: &str) -> Option<u64> {
     if !is_packager_file_name(name) {
         return None;
     }
-    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    let name = strip_packager_temp_suffix(name);
     // Every generation-carrying name ends in `-<gen>-<n>.<ext>` (the
     // packager writes lower-case names only; a playlist carries none).
     let (stem, ext) = name.rsplit_once('.')?;
@@ -2044,6 +2071,7 @@ mod tests {
             ("init-a-42-0.mp4", 42),
             ("init-a15-42-0.mp4", 42),
             ("seg-v-17-0.m4s.tmp", 17),
+            ("seg-v-17-0.m4s.123.456.tmp", 17),
         ] {
             assert_eq!(packager_file_generation(name), Some(generation), "{name}");
         }
@@ -2072,6 +2100,29 @@ mod tests {
         assert!(time_ge(60, video, 96_096, audio));
         assert!(!time_ge(60, video, 96_097, audio));
         assert_eq!(to_ns(60, video), 2_002_000_000);
+    }
+
+    #[test]
+    fn cast_write_attempts_use_private_temps_and_never_clobber_a_foreign_temp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("video.m3u8");
+        let mut foreign_name = path.as_os_str().to_owned();
+        foreign_name.push(".tmp");
+        let foreign = PathBuf::from(foreign_name);
+        std::fs::write(&foreign, b"another writer's temp").expect("foreign temp");
+
+        write_renamed(&path, b"#EXTM3U\nnew\n").expect("atomic publish");
+
+        assert_eq!(std::fs::read(&path).expect("published"), b"#EXTM3U\nnew\n");
+        assert_eq!(
+            std::fs::read(&foreign).expect("foreign temp survives"),
+            b"another writer's temp"
+        );
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("directory")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "only final output and foreign temp remain");
     }
 
     #[test]
