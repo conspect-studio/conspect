@@ -18917,12 +18917,19 @@ fn player_runtime_body(
             sleep_interruptible(period, stop);
             continue;
         };
-        let run_now = MediaTime::from_nanos(
-            origin
-                .time()
-                .now_nanos()
-                .saturating_sub(origin.seed_nanos()),
-        );
+        let clock_now = || {
+            MediaTime::from_nanos(
+                origin
+                    .time()
+                    .now_nanos()
+                    .saturating_sub(origin.seed_nanos()),
+            )
+        };
+        let wait_for_release = |tick, now| {
+            let remaining = pacer.wait_ns(tick, now);
+            sleep_interruptible(Duration::from_nanos(remaining.unsigned_abs()), stop);
+        };
+        let run_now = clock_now();
         if first {
             player.start_at(pacer.min_tick(run_now));
             first = false;
@@ -19478,7 +19485,7 @@ fn player_runtime_body(
         // source frame forever and can leave an idle/held tile frozen while the
         // decoder races arbitrarily far into the future of a paused run clock.
         if !pacer.may_release(player.next_stamp_tick(), run_now) {
-            sleep_interruptible(period, stop);
+            wait_for_release(player.next_stamp_tick(), clock_now());
             continue;
         }
         if player.is_playing_state() || current.is_none() {
@@ -19868,7 +19875,13 @@ fn player_runtime_body(
             armed_anchor.unwrap_or(last_stamp),
             &mut last_audio_control,
         );
-        sleep_interruptible(period, stop);
+        // Decode and scale consume part of the period. Sleeping a full frame
+        // here made a 33 ms cadence plus 12 ms work run at ~22 fps (#811).
+        if current.is_some() {
+            wait_for_release(player.next_stamp_tick(), clock_now());
+        } else {
+            sleep_interruptible(period, stop);
+        }
     }
 }
 
