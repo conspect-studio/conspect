@@ -463,7 +463,8 @@ fn run_host(
     pending: &mut impl Write,
     control: Control<'_>,
     observer: &mut dyn FnMut(ResourceSample),
-) -> io::Result<(tempfile::TempDir, ProducerRun<LineTail>)> {
+    preview: bool,
+) -> io::Result<(tempfile::TempDir, ProducerRun<LineTail>, std::path::PathBuf)> {
     // Declared before the guard: dropped after every child has been reaped.
     let private = tempfile::Builder::new().prefix("conspect-web-").tempdir()?;
     let mut dirs = std::fs::DirBuilder::new();
@@ -481,6 +482,7 @@ fn run_host(
         || serde_json::json!({"kind":"html","document":capture.document}),
         |view| serde_json::json!({"kind":"windy","view":view}),
     );
+    let preview_path = private.path().join("windy-preview.json");
     // May carry a resolved credential: it only ever goes to the child's stdin.
     let request = serde_json::to_vec(&serde_json::json!({
         "browser":tools.browser, "ffmpeg":tools.ffmpeg, "profile":profile,
@@ -492,7 +494,7 @@ fn run_host(
         "timing": capture.capture.timing, "frame_ms": capture.capture.frame_ms,
         "end_hold_ms": capture.capture.end_hold_ms, "max_steps": capture.capture.max_steps,
         "output_cadence": capture.output_cadence,
-        "verify": verify,
+        "verify": verify, "preview": preview && capture.windy.is_some(), "preview_path": preview_path,
     }))?;
     let mut command = Command::new(&tools.node);
     command
@@ -518,7 +520,7 @@ fn run_host(
         control,
         observer,
     )?;
-    Ok((private, run))
+    Ok((private, run, preview_path))
 }
 
 /// Outcome of a bounded Windy Premium login check ([`verify_premium`]).
@@ -602,7 +604,15 @@ pub fn verify_premium(
     tools.validate()?;
     control.check()?;
     let mut sink = io::sink();
-    let (private, run) = run_host(tools, &capture, true, &mut sink, control, &mut |_| {})?;
+    let (private, run, _) = run_host(
+        tools,
+        &capture,
+        true,
+        &mut sink,
+        control,
+        &mut |_| {},
+        false,
+    )?;
     drop(private);
     control.check()?;
     let line = run.sink.finish();
@@ -701,6 +711,7 @@ pub fn run_capture_observed(
         observer,
         false,
     )
+    .map(|(artifact, _)| artifact)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -715,7 +726,7 @@ pub(crate) fn run_capture_with_origin(
     mut reserved: impl FnMut(&ArtifactId) -> io::Result<()>,
     observer: &mut dyn FnMut(ResourceSample),
     scheduled: bool,
-) -> io::Result<Artifact> {
+) -> io::Result<(Artifact, Option<std::sync::Arc<crate::preview::Preview>>)> {
     capture.validate()?;
     tools.validate()?;
     control.check()?;
@@ -724,8 +735,16 @@ pub(crate) fn run_capture_with_origin(
         pending.mark_scheduled();
     }
     reserved(pending.id())?;
-    let (private, run) = run_host(tools, capture, false, &mut pending, control, observer)?;
-    drop(private);
+    let started_at_ms = epoch_ms();
+    let (private, run, preview_path) = run_host(
+        tools,
+        capture,
+        false,
+        &mut pending,
+        control,
+        observer,
+        !scheduled,
+    )?;
     let (wrote, tail, exit) = (run.wrote, run.sink, run.exit);
     if !exit.success() {
         return Err(io::Error::other("capture producer failed"));
@@ -739,15 +758,114 @@ pub(crate) fn run_capture_with_origin(
         return Err(io::Error::other("capture completion invalid"));
     }
     control.check()?;
-    // With no byte written `complete` refuses before touching storage, so only
-    // a commit that had content can be uncertain.
-    pending.complete().map_err(|e| {
+    if let Some(view) = &capture.windy {
+        pending.set_windy(windy_facts(capture, view, &marker, started_at_ms)?);
+    }
+    // Only a commit that had content can be uncertain.
+    let artifact = pending.complete().map_err(|e| {
         if wrote {
             io::Error::new(e.kind(), CommitUncertain)
         } else {
             e
         }
-    })
+    })?;
+    let preview = if !scheduled && capture.windy.is_some() {
+        let parsed = crate::preview::Preview::read(&preview_path);
+        let _ = std::fs::remove_file(&preview_path);
+        parsed
+    } else {
+        None
+    };
+    drop(private);
+    Ok((artifact, preview))
+}
+
+fn windy_facts(
+    capture: &Capture,
+    view: &crate::capture::WindyView,
+    marker: &serde_json::Value,
+    started_at_ms: u64,
+) -> io::Result<crate::artifact::WindyFacts> {
+    let mode = capture.effective_capture();
+    let count = |key: &str| {
+        marker
+            .get(key)?
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    let input_frames = count("frames").ok_or_else(|| io::Error::other("invalid frame count"))?;
+    let encoded_frames = if capture.output_cadence.is_some() {
+        count("output_frames").ok_or_else(|| io::Error::other("invalid output frame count"))?
+    } else {
+        input_frames
+    };
+    let cadence = capture
+        .output_cadence
+        .unwrap_or(crate::capture::OutputCadence {
+            num: capture.fps,
+            den: 1,
+        });
+    let radar_range = marker
+        .get("radar_start_ms")
+        .and_then(serde_json::Value::as_u64)
+        .zip(
+            marker
+                .get("radar_end_ms")
+                .and_then(serde_json::Value::as_u64),
+        )
+        .filter(|&(start, end)| {
+            mode == crate::capture::CaptureMode::Steps
+                && start > 0
+                && start < end
+                && end <= 8_640_000_000_000_000
+        });
+    let facts = crate::artifact::WindyFacts {
+        started_at_ms,
+        finished_at_ms: epoch_ms(),
+        overlay: view.overlay.clone(),
+        lat: view.lat,
+        lon: view.lon,
+        zoom: view.zoom,
+        width: capture.width,
+        height: capture.height,
+        premium_requested: view.require_premium,
+        mode,
+        input_frames,
+        encoded_frames,
+        output_fps_num: cadence.num,
+        output_fps_den: cadence.den,
+        steps_kept: marker
+            .get("steps_kept")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&v| (2..=capture.capture.max_steps).contains(&u32::from(v))),
+        radar_start_ms: radar_range.map(|r| r.0),
+        radar_end_ms: radar_range.map(|r| r.1),
+        timing: capture.capture.timing,
+        frame_ms: capture.capture.frame_ms,
+        end_hold_ms: capture.capture.end_hold_ms,
+        hold_frames: if mode == crate::capture::CaptureMode::Steps {
+            u32::try_from(crate::capture::frames_for_ms(
+                capture.capture.end_hold_ms,
+                capture.fps,
+            ))
+            .unwrap_or_default()
+            .min(input_frames)
+        } else {
+            0
+        },
+    };
+    Ok(facts)
+}
+
+fn epoch_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
 }
 
 /// Whether the producer's `capture_complete` record matches the request.

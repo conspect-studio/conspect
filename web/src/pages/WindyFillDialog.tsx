@@ -1,51 +1,11 @@
-// "Fill from web…" — the Windy VT-fill dialog (one bounded UI slice on top of
-// PR 286's artifactRef player loads).
-//
-// Flow: capture capabilities gate the dialog honestly (an unprovisioned
-// server shows a clear disabled message instead of a doomed submit); the
-// operator picks overlay/location/zoom/size/frames/then and MUST tick the
-// Windy terms checkbox; submit POSTs one bounded `CaptureBody`
-// (`POST /api/v1/media/captures`) and polls its `JobView` every ~2s
-// (`useCaptureJob`) until terminal; on `succeeded` it POSTs the artifact load
-// (`POST /api/v1/media/players/{id}/load`, body `{ artifactRef, then }`) with
-// a fresh `Idempotency-Key` per ATTEMPT (reused on a retry of that same
-// attempt, never on a brand-new fill) and polls the native load operation
-// (`useMediaPlayerLoadOperation`) to its terminal state, showing the native
-// ack (duration/geometry/audio) once committed.
-//
-// `fill_id` is `vt-<playerId>-windy`: authorize_object (auth.rs) allow-lists
-// by exact object id per scoped principal, and the unscoped (default)
-// principal permits any id — a stable, player-derived id that an operator
-// could also explicitly allow-list per player, same as any other object id.
-//
-// LOOP (capture mode / timing): optional `View` fields (`capture:
-// 'steps'|'realtime'`, `timing: 'equal'|'proportional'`, `frame_ms`,
-// `end_hold_ms`, `max_steps`). Radar defaults to steps-mode (a short loop of
-// the most recent radar steps); Wind only supports realtime (the server
-// refuses `steps` capture combined with the wind overlay) so the UI hides
-// and forces realtime for Wind. In steps mode `frames` is ignored
-// server-side, so the frames field is hidden; the nominal total frame count
-// (`max_steps * max(1, framesAt(frame_ms, fps)) + framesAt(end_hold_ms,
-// fps)`, half-up integer rounding exactly like the server) must stay <= 600
-// (the server's hard cap), validated client-side below.
-//
-// IDENTITY (capture attempt / load key): one capture ATTEMPT is an immutable
-// {Idempotency-Key, CaptureBody} pair, minted fresh only on an explicit new
-// attempt (first submit, Re-capture, or a changed parameter) and otherwise
-// kept verbatim so a lost-response Retry resends the identical pair — the
-// server replays the same job rather than starting a second one. Likewise
-// the artifact-load Idempotency-Key is minted fresh once per NEW succeeded
-// capture job and reused only for a retry of that same load; reusing it
-// across two different jobs would send two different `artifactRef`s under
-// one key, which the server refuses with "load key reused with different
-// request" (`crates/multiview-cli/src/player/provider.rs`).
-import { useEffect, useRef, useState } from 'react';
+import { Dialog, DialogContent, DialogTitle, DialogDescription } from '../components/ui/dialog';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { JSX } from 'react';
-import { Trans, useLingui } from '@lingui/react/macro';
-import { CheckCircle2, Loader2, XCircle } from 'lucide-react';
-
-import type { ArtifactRef, LoadFailureCode, LoadThen, MediaPlayer } from '../api/media-playersQueries';
+import { useLingui, Trans } from '@lingui/react/macro';
+import { useQuery } from '@tanstack/react-query';
+import type { ArtifactRef, LoadThen, MediaPlayer } from '../api/media-playersQueries';
 import { useLoadMediaPlayerArtifact, useMediaPlayerLoadOperation } from '../api/media-playersQueries';
+import { createApiClient } from '../api/client';
 import { newIdempotencyKey, OperationApiError } from '../api/operations';
 import {
   MAX_REFRESH_MINUTES,
@@ -58,1353 +18,1176 @@ import {
   useFillRefresh,
   usePutFillRefresh,
 } from '../api/web-captureQueries';
-import type { CaptureBody, CaptureView } from '../api/web-captureQueries';
+import type { CaptureBody } from '../api/web-captureQueries';
 import { WINDY_TERMS_VERSION, windyFillId } from '../api/web-capture';
-import { FillRefreshSummary } from './FillRefreshStatus';
-import { Button } from '../components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '../components/ui/dialog';
-import { Input } from '../components/ui/input';
-import { Label } from '../components/ui/label';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '../components/ui/select';
+import { WindyStudioMap } from './WindyStudioMap';
 
-/** `View.capture` — steps-mode (radar) or realtime (wind, or operator choice). */
-type CaptureMode = NonNullable<CaptureView['capture']>;
-
-/** `View.timing` — steps-mode per-step duration rule. */
-type StepTiming = NonNullable<CaptureView['timing']>;
-
-/** The server's hard cap on nominal total frames for any one capture. */
-const MAX_NOMINAL_FRAMES = 600;
-
-/**
- * Stable id of the frame-cap error, linked from every contributing input's
- * `aria-describedby` (fps, frame duration, end hold, max steps) while it is
- * `aria-invalid` (finding 5), so a screen reader announces the one error at
- * each field it is caused by.
- */
-const FRAME_CAP_ERROR_ID = 'windy-frame-cap-error';
-
-/** Default steps-mode per-step duration, ms (`View.frame_ms`). */
-const DEFAULT_FRAME_MS = 600;
-
-/** Default steps-mode newest-step hold, ms (`View.end_hold_ms`). */
-const DEFAULT_END_HOLD_MS = 1000;
-
-/** Default steps-mode step count (`View.max_steps`). */
-const DEFAULT_MAX_STEPS = 12;
-
-/**
- * Half-up integer frame count for a duration at `fps`, bit-for-bit identical
- * to the server's `frames_for_ms` (`crates/multiview-webengine/src/capture.rs`)
- * and its JS mirror `framesAt` (`crates/multiview-webengine/src/step_plan.cjs`):
- * `floor((ms * fps + 500) / 1000)`. Every input here is a small safe integer
- * (`frame_ms` <= 5000, `fps` <= 30, `end_hold_ms` <= 10000), so this integer
- * formula is exact — never `Math.round`, which is float-based and not what
- * either server implementation computes.
- */
-function framesAtHalfUp(ms: number, fps: number): number {
-  return Math.floor((ms * fps + 500) / 1000);
+const CAP = 600;
+const CITIES = [
+  { label: 'Sydney, Australia', lat: -33.87, lon: 151.21, zoom: 6 },
+  { label: 'London, UK', lat: 51.51, lon: -0.13, zoom: 6 },
+  { label: 'New York, USA', lat: 40.71, lon: -74.01, zoom: 6 },
+  { label: 'Tokyo, Japan', lat: 35.68, lon: 139.69, zoom: 6 },
+] as const;
+interface Draft {
+  overlay: 'radar' | 'wind';
+  lat: number;
+  lon: number;
+  zoom: number;
+  fps: number;
+  frames: number;
+  capture: 'steps' | 'realtime';
+  timing: 'equal' | 'proportional';
+  frameMs: number;
+  endHoldMs: number;
+  maxSteps: number;
+  premium: boolean;
 }
-
-/**
- * The nominal total frame count the server computes for a steps-mode
- * capture: `max_steps * max(1, framesAt(frame_ms, fps)) + framesAt(end_hold_ms,
- * fps)` (`capture.rs` ~226, `step_plan.cjs` `validateOptions`). The `max(1,
- * …)` matters: a short `frame_ms` at a low `fps` can round to zero steps,
- * which the server still counts as one. Mirrors the server-side cap check so
- * the client can refuse a doomed submit before it round-trips.
- */
-function nominalStepsFrames(fps: number, frameMs: number, endHoldMs: number, maxSteps: number): number {
-  const perStep = Math.max(1, framesAtHalfUp(frameMs, fps));
-  const hold = framesAtHalfUp(endHoldMs, fps);
-  return maxSteps * perStep + hold;
-}
-
-/** A named preset location (lat/lon) offered as a shortcut. */
-interface LocationPreset {
-  readonly label: string;
-  readonly lat: number;
-  readonly lon: number;
-}
-
-const LOCATION_PRESETS: readonly LocationPreset[] = [
-  { label: 'Sydney', lat: -33.87, lon: 151.21 },
-  { label: 'London', lat: 51.51, lon: -0.13 },
-  { label: 'New York', lat: 40.71, lon: -74.01 },
-  { label: 'Tokyo', lat: 35.68, lon: 139.69 },
-];
-
-/** A width×height preset. Windy requires `width >= 1024` (desktop geometry). */
-interface SizePreset {
-  readonly label: string;
-  readonly width: number;
-  readonly height: number;
-}
-
-const SIZE_PRESETS: readonly SizePreset[] = [
-  { label: '1920×1080', width: 1920, height: 1080 },
-  { label: '1280×720', width: 1280, height: 720 },
-];
-
-/** Persisted per-player draft so a re-capture is one click. */
-interface FillDraft {
-  readonly overlay: 'radar' | 'wind';
-  readonly lat: number;
-  readonly lon: number;
-  readonly zoom: number;
-  readonly width: number;
-  readonly height: number;
-  readonly fps: number;
-  readonly frames: number;
-  readonly then: 'cue' | 'resume';
-  readonly premium: boolean;
-  /** Steps (radar default) or realtime (forced for wind). */
-  readonly capture: CaptureMode;
-  readonly timing: StepTiming;
-  readonly frameMs: number;
-  readonly endHoldMs: number;
-  readonly maxSteps: number;
-}
-
-const DEFAULT_DRAFT: FillDraft = {
+const INITIAL: Draft = {
   overlay: 'radar',
   lat: -33.87,
   lon: 151.21,
-  zoom: 10,
-  width: 1920,
-  height: 1080,
+  zoom: 6,
   fps: 10,
   frames: 60,
-  then: 'resume',
-  // "Use Premium" defaults on; it only takes effect when the server reports
-  // premium_available (a verified Windy account), else the public view is used.
-  premium: true,
   capture: 'steps',
   timing: 'equal',
-  frameMs: DEFAULT_FRAME_MS,
-  endHoldMs: DEFAULT_END_HOLD_MS,
-  maxSteps: DEFAULT_MAX_STEPS,
+  frameMs: 200,
+  endHoldMs: 1000,
+  maxSteps: 12,
+  premium: true,
 };
-
-function draftStorageKey(playerId: string): string {
-  return `conspect.vtfill.${playerId}`;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
-/** The base (pre-loop) draft fields; a draft saved before the loop fields landed still matches this. */
-type BaseFillDraft = Pick<
-  FillDraft,
-  'overlay' | 'lat' | 'lon' | 'zoom' | 'width' | 'height' | 'fps' | 'frames' | 'then' | 'premium'
->;
-
-function isBaseFillDraft(value: unknown): value is BaseFillDraft {
-  if (!isRecord(value)) return false;
-  const v = value;
-  return (
-    (v.overlay === 'radar' || v.overlay === 'wind') &&
-    typeof v.lat === 'number' &&
-    typeof v.lon === 'number' &&
-    typeof v.zoom === 'number' &&
-    typeof v.width === 'number' &&
-    typeof v.height === 'number' &&
-    typeof v.fps === 'number' &&
-    typeof v.frames === 'number' &&
-    (v.then === 'cue' || v.then === 'resume') &&
-    typeof v.premium === 'boolean'
-  );
-}
-
-/** Fills in the loop fields from `DEFAULT_DRAFT` when a stored draft predates them. */
-function withLoopDefaults(base: BaseFillDraft, loose: Record<string, unknown>): FillDraft {
-  const capture: CaptureMode =
-    loose.capture === 'steps' || loose.capture === 'realtime' ? loose.capture : DEFAULT_DRAFT.capture;
-  const timing: StepTiming =
-    loose.timing === 'equal' || loose.timing === 'proportional' ? loose.timing : DEFAULT_DRAFT.timing;
-  const frameMs = typeof loose.frameMs === 'number' ? loose.frameMs : DEFAULT_DRAFT.frameMs;
-  const endHoldMs = typeof loose.endHoldMs === 'number' ? loose.endHoldMs : DEFAULT_DRAFT.endHoldMs;
-  const maxSteps = typeof loose.maxSteps === 'number' ? loose.maxSteps : DEFAULT_DRAFT.maxSteps;
-  // Drafts saved before Premium existed carry a never-chosen `premium: false`;
-  // only an explicit `usePremium` choice overrides the default-on.
-  const premium = typeof loose.usePremium === 'boolean' ? loose.usePremium : DEFAULT_DRAFT.premium;
-  return { ...base, premium, capture, timing, frameMs, endHoldMs, maxSteps };
-}
-
-/** Read a player's last fill draft from `localStorage`, or the default. */
-function loadDraft(playerId: string): FillDraft {
-  try {
-    const raw = window.localStorage.getItem(draftStorageKey(playerId));
-    if (raw === null) return DEFAULT_DRAFT;
-    const parsed: unknown = JSON.parse(raw);
-    return isBaseFillDraft(parsed) ? withLoopDefaults(parsed, parsed) : DEFAULT_DRAFT;
-  } catch {
-    // localStorage can throw (disabled / private mode); fall back silently.
-    return DEFAULT_DRAFT;
-  }
-}
-
-/** Persist a player's fill draft so the next fill (or re-capture) prefills it. */
-function saveDraft(playerId: string, draft: FillDraft): void {
-  try {
-    window.localStorage.setItem(
-      draftStorageKey(playerId),
-      JSON.stringify({ ...draft, usePremium: draft.premium }),
-    );
-  } catch {
-    // Best-effort only; a failed write never blocks the fill itself.
-  }
-}
-
-/** Problem detail (or message) text from a thrown API error, for display. */
-function errorText(error: unknown): string {
-  if (error instanceof Error) {
-    const detail: unknown = 'detail' in error ? error.detail : undefined;
-    if (typeof detail === 'string' && detail !== '') return detail;
-    return error.message;
-  }
-  return String(error);
-}
-
-/** Props for {@link WindyFillDialog}. */
-export interface WindyFillDialogProps {
-  readonly player: MediaPlayer | null;
-  readonly onOpenChange: (open: boolean) => void;
-}
-
-/**
- * One immutable capture attempt: the `Idempotency-Key` minted for it and the
- * exact `CaptureBody` sent with that key. Kept until a brand-new attempt
- * (submit from scratch, or Re-capture) replaces it — never discarded on a
- * failed/unknown POST outcome, so "Retry" can resend the IDENTICAL key+body
- * and let the server replay the same job rather than starting a second one
- * (`crates/multiview-control/src/routes/web_capture.rs`: "same key and body
- * replays the same job").
- */
-interface CaptureAttempt {
+interface Attempt {
   readonly key: string;
   readonly body: CaptureBody;
 }
-
-/**
- * One immutable artifact-load attempt: the `Idempotency-Key` minted for it
- * and the EXACT body (`artifactRef` + `then`) sent with that key. "Retry
- * load" must resend this snapshot verbatim — never rebuild `then` from the
- * live draft, which stays editable after a succeeded capture. The server's
- * load-key reuse check compares the stored `then` too
- * (`crates/multiview-cli/src/player/provider.rs`: `old.then != then` ->
- * "load key reused with different request"), so a Then changed after
- * capture but before Retry load would otherwise be rejected.
- */
 interface LoadAttempt {
   readonly key: string;
   readonly artifactRef: ArtifactRef;
-  readonly then: LoadThen | undefined;
+  readonly then: LoadThen;
+  readonly schedule: {
+    choice: 'keep' | 'replace' | 'stop';
+    minutes: number;
+    then: LoadThen;
+    capture: CaptureBody;
+  };
 }
-
-/**
- * True for a definite (non-network) rejection: the server answered with a
- * structured 4xx and did NOT admit the job, so a retry of the identical
- * body cannot succeed — only a corrected "Start new capture" can (finding
- * 3). A network error (lost response) carries no such status: the prior
- * POST's outcome is genuinely unknown, so "Retry same request" (same
- * key+body) remains the safe default.
- */
-function isDefiniteRejection(error: unknown): boolean {
+interface PreviewFrame {
+  readonly image_base64: string;
+  readonly duration_ms: number;
+  readonly radar_timestamp_ms?: number | null;
+}
+interface Preview {
+  readonly frames: readonly PreviewFrame[];
+  readonly fill_id: string;
+  readonly job_id: number;
+}
+function errorText(error: unknown): string {
+  if (error instanceof Error) {
+    const detail: unknown = 'detail' in error ? error.detail : undefined;
+    return typeof detail === 'string' && detail ? detail : error.message;
+  }
+  return String(error);
+}
+function rejected(error: unknown): boolean {
   return (
-    error instanceof OperationApiError
-    && error.status !== undefined
-    && error.status >= 400
-    && error.status < 500
+    error instanceof OperationApiError && error.status !== undefined && error.status >= 400 && error.status < 500
   );
 }
-
-/**
- * Client-side mirror of the server's `View` bounds (schema.ts) so an
- * obviously invalid value never round-trips to a 422 (finding 3): fps
- * 1..30, frames 2..600 (realtime mode only — steps mode ignores `frames`),
- * zoom 1..18, lat -85..85, lon -180..180 (matching the Latitude/Longitude
- * inputs' own `min`/`max`).
- */
-function isDraftValid(draft: FillDraft, isStepsMode: boolean): boolean {
-  if (!Number.isFinite(draft.fps) || draft.fps < 1 || draft.fps > 30) return false;
-  if (!isStepsMode && (!Number.isFinite(draft.frames) || draft.frames < 2 || draft.frames > 600)) return false;
-  if (!Number.isFinite(draft.zoom) || draft.zoom < 1 || draft.zoom > 18) return false;
-  if (!Number.isFinite(draft.lat) || draft.lat < -85 || draft.lat > 85) return false;
-  if (!Number.isFinite(draft.lon) || draft.lon < -180 || draft.lon > 180) return false;
-  return true;
+const framesAt = (ms: number, fps: number): number => Math.floor((ms * fps + 500) / 1000);
+function validatePreview(value: unknown, jobId: number, fillId: string): Preview {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    !('frames' in value) ||
+    !Array.isArray(value.frames) ||
+    value.frames.length < 1 ||
+    value.frames.length > 24 ||
+    !value.frames.every(
+      (f: unknown) =>
+        f &&
+        typeof f === 'object' &&
+        'image_base64' in f &&
+        typeof f.image_base64 === 'string' &&
+        /^\/?[A-Za-z0-9+/]*={0,2}$/.test(f.image_base64) &&
+        f.image_base64.length > 0 &&
+        'duration_ms' in f &&
+        typeof f.duration_ms === 'number' &&
+        Number.isFinite(f.duration_ms) &&
+        f.duration_ms > 0 &&
+        f.duration_ms <= 10000,
+    )
+  )
+    throw new Error('The capture preview is unavailable or invalid. Nothing was loaded.');
+  if (!('job_id' in value) || value.job_id !== jobId || !('fill_id' in value) || value.fill_id !== fillId)
+    throw new Error('The preview identity does not match the staged capture. Nothing was loaded.');
+  const frames: PreviewFrame[] = value.frames.map((f: Record<string, unknown>) => ({
+    image_base64: String(f.image_base64),
+    duration_ms: Number(f.duration_ms),
+    ...(typeof f.radar_timestamp_ms === 'number' ? { radar_timestamp_ms: f.radar_timestamp_ms } : {}),
+  }));
+  return { frames, job_id: jobId, fill_id: fillId };
 }
-
-/**
- * The "Fill from web…" dialog for one player: capture a bounded Windy view,
- * then load the finished artifact into that player.
- */
-export function WindyFillDialog({ player, onOpenChange }: WindyFillDialogProps): JSX.Element {
+export interface WindyFillDialogProps {
+  readonly player: MediaPlayer | null;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly currentAsset?: string | undefined;
+  readonly identityEpoch?: number;
+  readonly active?: boolean;
+}
+/** Inline capture studio. Recording is never loaded or scheduled until a separate confirmation. */
+export function WindyFillDialog({
+  player,
+  currentAsset,
+  identityEpoch,
+  active = true,
+}: WindyFillDialogProps): JSX.Element {
   const { t } = useLingui();
-  const capabilities = useCaptureCapabilities();
-  const createCapture = useCreateCapture();
-  const cancelCapture = useCancelCapture();
-  const loadArtifact = useLoadMediaPlayerArtifact();
-  const refreshStatus = useFillRefresh(player !== null ? windyFillId(player.id) : undefined);
-  const putRefresh = usePutFillRefresh();
-  const deleteRefresh = useDeleteFillRefresh();
-  // Scheduled refresh (issue #472): "once" is the plain capture+load; "every"
-  // additionally registers a server-side schedule that re-captures this same
-  // view every N minutes and reloads the player (keeping the last good clip
-  // on air until each new one is natively adopted).
-  const [refreshMode, setRefreshMode] = useState<'once' | 'every'>('once');
-  const [refreshMinutes, setRefreshMinutes] = useState(5);
-
-  // The parent mounts this component with `key={player.id}`, so a fresh
-  // mount per player is the reset mechanism — no effect needs to clear
-  // state when the player prop changes (there is exactly one player per
-  // mount's lifetime).
-  const [draft, setDraft] = useState<FillDraft>(() => (player !== null ? loadDraft(player.id) : DEFAULT_DRAFT));
-  const [termsAccepted, setTermsAccepted] = useState(false);
-  const [jobId, setJobId] = useState<number | undefined>(undefined);
-  // The immutable {key, body} of the current capture attempt (finding 2):
-  // kept across a lost-response retry, replaced only by a brand-new attempt.
-  const [captureAttempt, setCaptureAttempt] = useState<CaptureAttempt | undefined>(undefined);
-  // The immutable {key, artifactRef, then} snapshot for THIS capture
-  // attempt's artifact load (finding 1): minted once per jobId (i.e. once
-  // per new succeeded capture) by snapshotting `draft.then` at that instant,
-  // then kept verbatim — "Retry load" resends this exact snapshot, never a
-  // `then` rebuilt from the live (still-editable) draft. A brand-new capture
-  // (Re-capture, or a changed-params submit) always gets a brand-new jobId
-  // and therefore a brand-new load attempt.
-  const [loadAttempt, setLoadAttempt] = useState<LoadAttempt | undefined>(undefined);
-  const [loadOperation, setLoadOperation] = useState<number | undefined>(undefined);
-  const [loadError, setLoadError] = useState<string | undefined>(undefined);
-  const [loadStarted, setLoadStarted] = useState(false);
-  // Avoids re-triggering the artifact load on every re-render once the job
-  // has succeeded for THIS attempt; reset whenever a new fill starts.
-  const loadTriggeredRef = useRef(false);
-
-  const job = useCaptureJob(jobId);
-  const loadOp = useMediaPlayerLoadOperation(player?.id, loadOperation);
-
-  const jobState = job.data?.state;
-  const terminalCaptureState =
-    jobState === 'succeeded' || jobState === 'failed' || jobState === 'cancelled' || jobState === 'uncertain';
-
-  /**
-   * POST the artifact load for an EXPLICIT, already-snapshotted attempt
-   * (finding 1): the caller decides the key/artifactRef/then and this
-   * function never rebuilds any of them from the live draft. Used both by
-   * the one-shot auto-trigger below and by "Retry load" — both pass the
-   * SAME `LoadAttempt` object, so a retry resends the identical body.
-   */
-  const submitLoad = (attempt: LoadAttempt): void => {
-    if (player === null) return;
-    setLoadStarted(true);
-    setLoadError(undefined);
-    loadArtifact.mutate(
-      {
-        id: player.id,
-        artifactRef: attempt.artifactRef,
-        ...(attempt.then !== undefined ? { then: attempt.then } : {}),
-        idempotencyKey: attempt.key,
+  const [draft, setDraft] = useState<Draft>(INITIAL);
+  const [terms, setTerms] = useState(false);
+  const [custom, setCustom] = useState(false);
+  // The identity epoch is deliberately not a persistent key. Never restore a
+  // job without its immutable capture request and authenticated session.
+  const [jobId, setJobId] = useState<number>();
+  const [showMap, setShowMap] = useState(false);
+  const [width, setWidth] = useState<1280 | 1920>(1920);
+  const [attempt, setAttempt] = useState<Attempt>();
+  const [loadAttempt, setLoadAttempt] = useState<LoadAttempt>();
+  const [operation, setOperation] = useState<number>();
+  const [loadError, setLoadError] = useState<string>();
+  const [confirmation, setConfirmation] = useState<'cue' | 'resume'>();
+  const [scheduleChoice, setScheduleChoice] = useState<'keep' | 'replace' | 'stop'>('keep');
+  const [minutes, setMinutes] = useState(5);
+  const [scheduleError, setScheduleError] = useState<string>();
+  const [scheduleThen, setScheduleThen] = useState<LoadThen>();
+  const [frame, setFrame] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [scheduleDone, setScheduleDone] = useState(false);
+  const [cancelError, setCancelError] = useState<string>();
+  const [stagedDraft, setStagedDraft] = useState<string>();
+  const [reviewedJob, setReviewedJob] = useState<number>();
+  const caps = useCaptureCapabilities();
+  const create = useCreateCapture();
+  const cancel = useCancelCapture();
+  const load = useLoadMediaPlayerArtifact();
+  const put = usePutFillRefresh({ identityEpoch });
+  const remove = useDeleteFillRefresh({ identityEpoch });
+  const job = useCaptureJob(jobId, { identityEpoch });
+  const loadOp = useMediaPlayerLoadOperation(player?.id, operation);
+  const refresh = useFillRefresh(player && active ? windyFillId(player.id) : undefined, { identityEpoch });
+  const status = job.data?.state;
+  const staged = status === 'succeeded' && !!job.data?.artifact_id && jobId !== undefined;
+  const preview = useQuery({
+    queryKey: ['windy-capture-preview', identityEpoch, player?.id, jobId],
+    enabled: staged && active,
+    gcTime: 0,
+    queryFn: async (): Promise<Preview> => {
+      if (jobId === undefined) throw new Error('Missing capture job');
+      const result = await createApiClient().GET('/api/v1/media/captures/{id}/preview', {
+        params: { path: { id: jobId } },
+      });
+      if (result.error) throw new Error(errorText(result.error));
+      return validatePreview(result.data, jobId, windyFillId(player?.id ?? ''));
+    },
+    retry: false,
+  });
+  const frames = preview.data?.frames;
+  const intervalRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => {
+    if (!active || !playing || !frames?.length) return;
+    intervalRef.current = setTimeout(() => {
+      setFrame((index) => (index + 1) % frames.length);
+    }, frames[frame]?.duration_ms ?? 200);
+    return () => {
+      clearTimeout(intervalRef.current);
+    };
+  }, [active, playing, frames, frame]);
+  const scheduleStarted = useRef<string | undefined>(undefined);
+  const applySchedule = useCallback((intent: LoadAttempt['schedule']): void => {
+    if (intent.choice === 'keep') return;
+    const callbacks = {
+      onSuccess: () => {
+        setScheduleDone(true);
+        setScheduleError(undefined);
       },
-      {
-        onSuccess: (response): void => {
-          if ('operation' in response) {
-            setLoadOperation(response.operation);
-          } else {
-            // Legacy `AcceptedBody`: no native-load operation to poll;
-            // nothing more to observe here.
-            setLoadOperation(undefined);
-          }
+      onError: (error: unknown) => {
+        setScheduleError(errorText(error));
+      },
+    };
+    if (intent.choice === 'stop') remove.mutate({ fillId: intent.capture.fill_id }, callbacks);
+    else
+      put.mutate(
+        {
+          fillId: intent.capture.fill_id,
+          body: { minutes: intent.minutes, then: intent.then, capture: intent.capture, start_now: false },
         },
-        onError: (error): void => {
+        callbacks,
+      );
+  }, [put, remove]);
+  useEffect(() => {
+    if (
+      !loadAttempt ||
+      loadOp.data?.state !== 'completed' ||
+      loadOp.data.operation !== operation ||
+      scheduleStarted.current === loadAttempt.key
+    )
+      return;
+    scheduleStarted.current = loadAttempt.key;
+    applySchedule(loadAttempt.schedule);
+  }, [loadAttempt, loadOp.data, operation, applySchedule]);
+  if (!player) return <></>;
+  const playerId = player.id;
+  const steps = draft.overlay === 'radar' && draft.capture === 'steps';
+  const nominal = steps
+    ? draft.maxSteps * Math.max(1, framesAt(draft.frameMs, draft.fps)) + framesAt(draft.endHoldMs, draft.fps)
+    : draft.frames;
+  const capExceeded = nominal > CAP;
+  const invalid =
+    !Number.isInteger(draft.fps) ||
+    draft.fps < 1 ||
+    draft.fps > 30 ||
+    !Number.isFinite(draft.lat) ||
+    draft.lat < -85 ||
+    draft.lat > 85 ||
+    !Number.isFinite(draft.lon) ||
+    draft.lon < -180 ||
+    draft.lon > 180 ||
+    !Number.isInteger(draft.zoom) ||
+    draft.zoom < 1 ||
+    draft.zoom > 18 ||
+    (!steps && (!Number.isInteger(draft.frames) || draft.frames < 2 || draft.frames > 600)) ||
+    (steps &&
+      (!Number.isInteger(draft.frameMs) ||
+        draft.frameMs < 100 ||
+        draft.frameMs > 5000 ||
+        !Number.isInteger(draft.endHoldMs) ||
+        draft.endHoldMs < 0 ||
+        draft.endHoldMs > 10000 ||
+        !Number.isInteger(draft.maxSteps) ||
+        draft.maxSteps < 2 ||
+        draft.maxSteps > 48)) ||
+    capExceeded;
+  const available = caps.data?.capture_available === true;
+  const running =
+    jobId !== undefined &&
+    !job.isError &&
+    status !== 'succeeded' &&
+    status !== 'failed' &&
+    status !== 'cancelled' &&
+    status !== 'uncertain';
+  const canCapture =
+    active &&
+    available &&
+    terms &&
+    !invalid &&
+    !running &&
+    !scheduleError &&
+    !(operation !== undefined && (!loadOp.data || loadOp.data.state === 'pending')) &&
+    !create.isPending &&
+    !load.isPending &&
+    !put.isPending &&
+    !remove.isPending;
+  const activeSchedule = refresh.data ?? null;
+  const frozen = attempt?.body;
+  const captureBody = (): CaptureBody => ({
+    fill_id: windyFillId(playerId),
+    target_player: playerId,
+    terms: { accepted: true, version: WINDY_TERMS_VERSION },
+    view: {
+      lat: draft.lat,
+      lon: draft.lon,
+      zoom: draft.zoom,
+      overlay: draft.overlay,
+      width,
+      height: width === 1920 ? 1080 : 720,
+      fps: draft.fps,
+      frames: draft.frames,
+      public: !(draft.premium && caps.data?.premium_available),
+      capture: steps ? 'steps' : 'realtime',
+      ...(steps
+        ? {
+            timing: draft.timing,
+            frame_ms: draft.frameMs,
+            end_hold_ms: draft.endHoldMs,
+            max_steps: draft.maxSteps,
+          }
+        : {}),
+    },
+  });
+  const sendCapture = (next: Attempt): void => {
+    create.mutate(
+      { body: next.body, idempotencyKey: next.key },
+      {
+        onSuccess: (result) => {
+          setJobId(result.job_id);
+        },
+      },
+    );
+  };
+  const newCapture = (): void => {
+    if (!canCapture) return;
+    const next = { key: newIdempotencyKey(), body: captureBody() };
+    setAttempt(next);
+    setStagedDraft(JSON.stringify({ draft, width }));
+    setJobId(undefined);
+    setReviewedJob(undefined);
+    setPlaying(false);
+    setFrame(0);
+    setShowMap(false);
+    setLoadAttempt(undefined);
+    setOperation(undefined);
+    setLoadError(undefined);
+    setLoaded(false);
+    setScheduleDone(false);
+    setScheduleError(undefined);
+    setConfirmation(undefined);
+    sendCapture(next);
+  };
+  const sendLoad = (next: LoadAttempt): void => {
+    load.mutate(
+      { id: playerId, artifactRef: next.artifactRef, then: next.then, idempotencyKey: next.key },
+      {
+        onSuccess: (result) => {
+          setLoaded(true);
+          setLoadError(undefined);
+          if ('operation' in result) setOperation(result.operation);
+        },
+        onError: (error) => {
           setLoadError(errorText(error));
         },
       },
     );
   };
-
-  // On a fresh success, submit the artifact load exactly once per attempt,
-  // snapshotting a BRAND-NEW {key, artifactRef, then} for this (job,
-  // artifact) pair — never the previous attempt's snapshot, which was bound
-  // to a different artifactRef and would be refused by the server ("load
-  // key reused with different request", finding 1). `draft.then` is read
-  // HERE, at the instant the capture succeeds, and frozen into the
-  // snapshot: later edits to the Then selector (still possible while the
-  // load is pending/failed) never change what a subsequent "Retry load"
-  // resends.
-  useEffect(() => {
+  const confirmLoad = (): void => {
     if (
-      jobState !== 'succeeded'
-      || job.data?.artifact_id === undefined
-      || job.data.artifact_id === null
-      || jobId === undefined
-      || loadTriggeredRef.current
-    ) {
+      !frozen ||
+      !confirmation ||
+      !reviewReady ||
+      !terms ||
+      load.isPending ||
+      loaded ||
+      !job.data?.artifact_id ||
+      !scheduleValid
+    )
       return;
-    }
-    loadTriggeredRef.current = true;
-    const attempt: LoadAttempt = {
+    const next: LoadAttempt = {
       key: newIdempotencyKey(),
       artifactRef: { captureJobId: jobId, artifactId: job.data.artifact_id },
-      then: draft.then,
-    };
-    setLoadAttempt(attempt);
-    submitLoad(attempt);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadTriggeredRef gates re-entry; draft.then is intentionally snapshotted once per succeeded job, not re-read on every draft change.
-  }, [jobState, job.data, jobId]);
-
-  if (player === null) {
-    return <></>;
-  }
-
-  const playerId = player.id;
-  const open = true;
-
-  const close = (): void => {
-    onOpenChange(false);
-  };
-
-  const submitting = createCapture.isPending;
-  const inFlight = jobId !== undefined && !terminalCaptureState;
-  const capsAvailable = capabilities.data?.capture_available === true;
-  const premiumAvailable = capabilities.data?.premium_available === true;
-  // Premium is on by default when the server reports a verified Windy account;
-  // otherwise the public view is used (the server refuses Premium with 409).
-  const effectivePremium = draft.premium && premiumAvailable;
-
-  const applyPreset = (preset: LocationPreset): void => {
-    setDraft((d) => ({ ...d, lat: preset.lat, lon: preset.lon }));
-  };
-  const applySize = (preset: SizePreset): void => {
-    setDraft((d) => ({ ...d, width: preset.width, height: preset.height }));
-  };
-
-  // Wind only supports realtime capture (the server refuses `steps` +
-  // `wind`); radar defaults to — and may choose — steps.
-  const isWind = draft.overlay === 'wind';
-  const effectiveCapture: CaptureMode = isWind ? 'realtime' : draft.capture;
-  const isStepsMode = effectiveCapture === 'steps';
-  const nominalFrames = isStepsMode
-    ? nominalStepsFrames(draft.fps, draft.frameMs, draft.endHoldMs, draft.maxSteps)
-    : draft.frames;
-  const frameCapExceeded = isStepsMode && nominalFrames > MAX_NOMINAL_FRAMES;
-  // Finding 3: block submit on an obviously invalid field (fps/frames/
-  // zoom/lat/lon out of the server's documented range) before it ever
-  // round-trips to a 422.
-  const minutesInvalid =
-    refreshMode === 'every'
-    && (!Number.isInteger(refreshMinutes)
-      || refreshMinutes < MIN_REFRESH_MINUTES
-      || refreshMinutes > MAX_REFRESH_MINUTES);
-  const draftInvalid = !isDraftValid(draft, isStepsMode) || minutesInvalid;
-  const schedule = refreshStatus.data ?? null;
-
-  /** Build the current draft's `CaptureBody` (never submits by itself). */
-  const buildCaptureBody = (): CaptureBody => {
-    const view: CaptureView = {
-      lat: draft.lat,
-      lon: draft.lon,
-      zoom: draft.zoom,
-      overlay: draft.overlay,
-      width: draft.width,
-      height: draft.height,
-      fps: draft.fps,
-      frames: draft.frames,
-      public: !effectivePremium,
-      capture: effectiveCapture,
-      ...(isStepsMode
-        ? { timing: draft.timing, frame_ms: draft.frameMs, end_hold_ms: draft.endHoldMs, max_steps: draft.maxSteps }
-        : {}),
-    };
-    return {
-      fill_id: windyFillId(playerId),
-      target_player: playerId,
-      view,
-      terms: { accepted: true, version: WINDY_TERMS_VERSION },
-    };
-  };
-
-  /**
-   * POST one capture attempt's {key, body} — never mints a new pair itself.
-   * Both a definite server error AND a lost response (network error: the
-   * `fetch` in `createCapture` throws, which `useMutation` surfaces as this
-   * same `onError`) land here with NO new key minted (finding 2): the
-   * attempt's key+body survive untouched in `captureAttempt`, so "Retry"
-   * resends the identical pair and the server either replays the admitted
-   * job or runs it for the first time — never a second, differently-keyed
-   * capture of the same operator intent.
-   */
-  const submitAttempt = (attempt: CaptureAttempt): void => {
-    createCapture.mutate(
-      { body: attempt.body, idempotencyKey: attempt.key },
-      {
-        onSuccess: (accepted): void => {
-          // A NEW succeeded job always gets a NEW load attempt (finding 1):
-          // the artifact differs from any prior attempt's, so the previous
-          // load snapshot — bound to a different artifactRef — must never
-          // be reused.
-          setLoadAttempt(undefined);
-          setJobId(accepted.job_id);
-        },
+      then: confirmation,
+      schedule: {
+        choice: scheduleChoice,
+        minutes,
+        then: scheduleThen ?? activeSchedule?.then ?? 'cue',
+        capture: frozen,
       },
-    );
+    };
+    setLoadAttempt(next);
+    setConfirmation(undefined);
+    sendLoad(next);
   };
-
-  /** A brand-new capture attempt: mint a fresh key+body pair and submit it. */
-  const submit = (): void => {
-    if (!termsAccepted || !capsAvailable || frameCapExceeded || draftInvalid) return;
-    saveDraft(playerId, draft);
-    const attempt: CaptureAttempt = { key: newIdempotencyKey(), body: buildCaptureBody() };
-    setCaptureAttempt(attempt);
-    setJobId(undefined);
-    setLoadOperation(undefined);
-    setLoadError(undefined);
-    setLoadStarted(false);
-    loadTriggeredRef.current = false;
-    submitAttempt(attempt);
-    if (refreshMode === 'every') {
-      // The schedule starts at the NEXT slot: this capture is the first clip.
-      putRefresh.mutate({
-        fillId: attempt.body.fill_id,
-        body: { minutes: refreshMinutes, then: draft.then, capture: attempt.body, start_now: false },
-      });
-    }
-  };
-
-  /** Re-capture: always a brand-new attempt (new key, new body, new job). */
-  const recapture = (): void => {
-    submit();
-  };
-
-  /**
-   * Retry the CURRENT attempt's POST with its IDENTICAL key+body (finding
-   * 2): used only when the previous POST's outcome is unknown or failed —
-   * never mints a new idempotency key, so an admitted-but-lost first attempt
-   * replays the same job rather than starting a second capture. Gated on
-   * terms still being accepted RIGHT NOW (finding 2): the stored attempt
-   * body always carries `terms.accepted: true` from when it was built, so
-   * unchecking the box after an error and then hitting Retry must not
-   * silently resend that stale acceptance — it is a no-op instead.
-   */
-  const retrySubmit = (): void => {
-    if (captureAttempt === undefined || !termsAccepted) return;
-    submitAttempt(captureAttempt);
-  };
-
-  /**
-   * "Start new capture" (finding 3): mints a brand-new key+body pair from
-   * the CURRENT (possibly just-corrected) draft, for use after a definite
-   * 4xx rejection where resending the same invalid body cannot succeed.
-   * Identical to `submit`, kept as a distinct named action so the two
-   * footer buttons read as separate operator intents.
-   */
-  const startNewCapture = (): void => {
-    submit();
-  };
-
-  const captureJobLabel = (state: string | undefined): string => {
-    switch (state) {
-      case 'queued':
-        return t`Queued`;
-      case 'running':
-        return t`Running`;
-      case 'succeeded':
-        return t`Succeeded`;
-      case 'failed':
-        return t`Failed`;
-      case 'cancelled':
-        return t`Cancelled`;
-      case 'uncertain':
-        return t`Uncertain`;
-      default:
-        return t`Unknown`;
-    }
-  };
-
-  /**
-   * Labels for the native load operation's ACTUAL state set — `pending`
-   * (in flight), `completed`, `failed`, `superseded`
-   * (`crates/multiview-cli/src/player/provider.rs::classify`; finding 3). No
-   * other provider state (`queued`/`in_progress`/`committed`) is ever
-   * reported by this server; an unrecognised value still renders (its raw
-   * name) rather than silently becoming "Unknown".
-   */
-  const loadOperationLabel = (state: string | undefined): string => {
-    switch (state) {
-      case 'pending':
-        return t`Committing`;
-      case 'completed':
-        return t`Completed`;
-      case 'failed':
-        return t`Failed`;
-      case 'superseded':
-        return t`Superseded`;
-      default:
-        return state ?? t`Unknown`;
-    }
-  };
-
-  /**
-   * Operator labels for the typed load failure reason (issue #474). An
-   * unrecognised code still renders its raw name rather than disappearing.
-   */
-  const loadFailureLabel = (reason: LoadFailureCode | null | undefined): string => {
-    switch (reason) {
-      case 'wrong_cadence':
-        return t`Clip frame rate does not match the canvas`;
-      case 'vfr':
-        return t`Clip is variable frame rate`;
-      case 'no_cadence':
-        return t`Clip declares no frame rate`;
-      case 'alpha':
-        return t`Clip carries an alpha plane`;
-      case 'not_found':
-        return t`Clip not found`;
-      case 'invalid_data':
-        return t`Clip could not be parsed`;
-      case 'timeout':
-        return t`Clip open timed out`;
-      case 'no_video_stream':
-        return t`Clip has no video stream`;
-      case 'unknown_length':
-        return t`Clip length is unknown`;
-      case 'invalid_window':
-        return t`Clip playout window is invalid`;
-      case 'decoder_open':
-        return t`Video decoder could not be opened`;
-      case 'no_frames':
-        return t`No decodable frame`;
-      case 'audio_unavailable':
-        return t`Player audio rail unavailable`;
-      case 'journal_failed':
-        return t`Player journal refused the load`;
-      case 'reference_missing':
-        return t`Load has no durable identity`;
-      case 'other':
-      case null:
-      case undefined:
-        return t`Load failed`;
-      default:
-        return String(reason);
-    }
-  };
-
-  const eofPolicy = (() => {
-    const body: unknown = player.body;
-    if (typeof body === 'object' && body !== null && 'eof_policy' in body) {
-      const value = (body as Record<string, unknown>).eof_policy;
-      if (typeof value === 'string') return value;
-    }
-    return 'hold_last_frame';
-  })();
-
+  const field = (
+    id: string,
+    label: string,
+    value: number,
+    min: number,
+    max: number,
+    step: number,
+    change: (v: number) => void,
+    capField = false,
+  ) => (
+    <label className="grid min-w-0 gap-1 text-xs text-[#b7c8dc]" htmlFor={id}>
+      {label}
+      <input
+        id={id}
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        aria-invalid={capField && capExceeded ? true : undefined}
+        aria-describedby={capField && capExceeded ? 'windy-frame-cap-error' : undefined}
+        onChange={(e) => {
+          change(Number(e.target.value));
+        }}
+        className="w-full min-w-0 rounded border border-[#344255] bg-[#0c141f] px-2 py-2 font-mono text-sm text-[#e7f0ff]"
+      />
+    </label>
+  );
+  const button =
+    'min-h-11 rounded-md border border-[#344255] bg-[#192230] px-3 py-2 text-sm font-semibold text-[#f4f7fb] disabled:opacity-50';
+  const chosen = `${button} border-[#68bef5] bg-[#133852] text-[#a4dbff]`;
+  const scheduleValid =
+    (activeSchedule?.source !== 'config' || scheduleChoice === 'keep') &&
+    (scheduleChoice !== 'stop' || activeSchedule?.source === 'api') &&
+    (scheduleChoice !== 'replace' ||
+      (Number.isInteger(minutes) && minutes >= MIN_REFRESH_MINUTES && minutes <= MAX_REFRESH_MINUTES));
+  const draftChanged = stagedDraft !== undefined && stagedDraft !== JSON.stringify({ draft, width });
+  const reviewReady =
+    active &&
+    staged &&
+    reviewedJob === jobId &&
+    !!frames?.length &&
+    !showMap &&
+    !draftChanged &&
+    !refresh.isError &&
+    !refresh.isPending &&
+    !activeSchedule?.in_flight &&
+    !preview.isError &&
+    !loadAttempt;
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next: boolean): void => {
-        if (!next) close();
-      }}
+    <div
+      className="grid items-start gap-4 text-[#f4f7fb] lg:grid-cols-[minmax(0,2.17fr)_minmax(310px,1fr)]"
+      data-testid="windy-capture-studio"
     >
-      <DialogContent className="max-h-[90vh] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle>
-            <Trans>Fill from web…</Trans>
-          </DialogTitle>
-          <DialogDescription>
-            <Trans>
-              Capture a bounded Windy weather view and load it into this
-              player.
-            </Trans>
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="grid gap-4">
-          <p className="text-sm">
-            <Trans>Player</Trans>: <code>{playerId}</code>
-          </p>
-
-          {capabilities.isPending ? (
-            <p role="status" className="text-sm text-muted-foreground">
-              <Trans>Checking capture capabilities…</Trans>
-            </p>
-          ) : !capsAvailable ? (
-            <p role="alert" className="text-sm text-destructive">
-              <Trans>Web capture is not provisioned on this server.</Trans>
-            </p>
-          ) : null}
-
-          <fieldset disabled={!capsAvailable || inFlight} className="grid gap-4">
-            <div className="grid gap-1.5">
-              <Label htmlFor="windy-template">
-                <Trans>Template</Trans>
-              </Label>
-              <Input id="windy-template" value="Windy" disabled readOnly />
-            </div>
-
-            <div className="grid gap-1.5">
-              <Label htmlFor="windy-overlay">
-                <Trans>Overlay</Trans>
-              </Label>
-              <Select
-                value={draft.overlay}
-                onValueChange={(value): void => {
-                  setDraft((d) => ({ ...d, overlay: value === 'wind' ? 'wind' : 'radar' }));
-                }}
-              >
-                <SelectTrigger id="windy-overlay" className="w-56">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="radar">{t`Radar / storm`}</SelectItem>
-                  <SelectItem value="wind">{t`Wind`}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="grid gap-1.5">
-              <Label>
-                <Trans>Location</Trans>
-              </Label>
-              <div className="flex flex-wrap gap-2">
-                {LOCATION_PRESETS.map((preset) => (
-                  <Button
-                    key={preset.label}
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={(): void => {
-                      applyPreset(preset);
-                    }}
-                  >
-                    {preset.label}
-                  </Button>
-                ))}
-              </div>
-              <div className="flex gap-2">
-                <div className="grid gap-1.5">
-                  <Label htmlFor="windy-lat">
-                    <Trans>Latitude</Trans>
-                  </Label>
-                  <Input
-                    id="windy-lat"
-                    type="number"
-                    min={-85}
-                    max={85}
-                    step="0.01"
-                    value={draft.lat}
-                    onChange={(e): void => {
-                      setDraft((d) => ({ ...d, lat: Number(e.target.value) }));
-                    }}
-                  />
-                </div>
-                <div className="grid gap-1.5">
-                  <Label htmlFor="windy-lon">
-                    <Trans>Longitude</Trans>
-                  </Label>
-                  <Input
-                    id="windy-lon"
-                    type="number"
-                    min={-180}
-                    max={180}
-                    step="0.01"
-                    value={draft.lon}
-                    onChange={(e): void => {
-                      setDraft((d) => ({ ...d, lon: Number(e.target.value) }));
-                    }}
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div className="grid gap-1.5">
-              <Label htmlFor="windy-zoom">
-                <Trans>Zoom</Trans>
-              </Label>
-              <Input
-                id="windy-zoom"
-                type="number"
-                min={1}
-                max={18}
-                step={1}
-                value={draft.zoom}
-                onChange={(e): void => {
-                  setDraft((d) => ({ ...d, zoom: Number(e.target.value) }));
-                }}
-              />
-            </div>
-
-            <div className="grid gap-1.5">
-              <Label>
-                <Trans>Size</Trans>
-              </Label>
-              <div className="flex flex-wrap gap-2">
-                {SIZE_PRESETS.map((preset) => (
-                  <Button
-                    key={preset.label}
-                    type="button"
-                    variant={draft.width === preset.width && draft.height === preset.height ? 'default' : 'outline'}
-                    size="sm"
-                    disabled={preset.width < 1024}
-                    onClick={(): void => {
-                      applySize(preset);
-                    }}
-                  >
-                    {preset.label}
-                  </Button>
-                ))}
-              </div>
-              <p className="text-xs text-muted-foreground">
-                <Trans>Windy requires a minimum width of 1024px (desktop geometry).</Trans>
-              </p>
-            </div>
-
-            <div className="flex gap-2">
-              <div className="grid gap-1.5">
-                <Label htmlFor="windy-fps">
-                  <Trans>FPS</Trans>
-                </Label>
-                <Input
-                  id="windy-fps"
-                  type="number"
-                  min={1}
-                  max={30}
-                  step={1}
-                  value={draft.fps}
-                  aria-invalid={frameCapExceeded}
-                  {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
-                  onChange={(e): void => {
-                    setDraft((d) => ({ ...d, fps: Number(e.target.value) }));
-                  }}
-                />
-              </div>
-              {isStepsMode ? null : (
-                <div className="grid gap-1.5">
-                  <Label htmlFor="windy-frames">
-                    <Trans>Frames</Trans>
-                  </Label>
-                  <Input
-                    id="windy-frames"
-                    type="number"
-                    min={2}
-                    max={600}
-                    step={1}
-                    value={draft.frames}
-                    onChange={(e): void => {
-                      setDraft((d) => ({ ...d, frames: Number(e.target.value) }));
-                    }}
-                  />
-                </div>
-              )}
-            </div>
-
-            {premiumAvailable ? (
-              <div className="flex items-center gap-2">
-                <input
-                  id="windy-premium"
-                  type="checkbox"
-                  className="size-4"
-                  checked={draft.premium}
-                  onChange={(e): void => {
-                    setDraft((d) => ({ ...d, premium: e.target.checked }));
-                  }}
-                />
-                <Label htmlFor="windy-premium">
-                  <Trans>Use Premium (authenticated) capture</Trans>
-                </Label>
-              </div>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                <Trans>
-                  Premium Windy capture is not configured on this server; the
-                  public (unauthenticated) view is used. An administrator can
-                  set and test the Windy account under Settings → Integrations.
-                </Trans>
-              </p>
-            )}
-
-            <div className="grid gap-1.5">
-              <Label>
-                <Trans>Refresh</Trans>
-              </Label>
-              <div className="flex items-center gap-2">
-                <input
-                  id="windy-refresh-once"
-                  type="radio"
-                  name="windy-refresh"
-                  checked={refreshMode === 'once'}
-                  onChange={(): void => {
-                    setRefreshMode('once');
-                  }}
-                  className="size-4"
-                />
-                <Label htmlFor="windy-refresh-once">
-                  <Trans>Once</Trans>
-                </Label>
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  id="windy-refresh-scheduled"
-                  type="radio"
-                  name="windy-refresh"
-                  checked={refreshMode === 'every'}
-                  onChange={(): void => {
-                    setRefreshMode('every');
-                  }}
-                  className="size-4"
-                />
-                <Label htmlFor="windy-refresh-scheduled">
-                  <Trans>Every N minutes</Trans>
-                </Label>
-                <Input
-                  id="windy-refresh-minutes"
-                  type="number"
-                  aria-label={t`Refresh interval (minutes)`}
-                  className="w-24"
-                  min={MIN_REFRESH_MINUTES}
-                  max={MAX_REFRESH_MINUTES}
-                  step={1}
-                  disabled={refreshMode !== 'every'}
-                  value={Number.isFinite(refreshMinutes) ? refreshMinutes : ''}
-                  onChange={(e): void => {
-                    setRefreshMinutes(e.target.valueAsNumber);
-                  }}
-                />
-              </div>
-              {minutesInvalid ? (
-                <p role="alert" className="text-xs text-destructive">
-                  <Trans>
-                    The refresh interval must be a whole number of minutes from {MIN_REFRESH_MINUTES} to{' '}
-                    {MAX_REFRESH_MINUTES}.
-                  </Trans>
-                </p>
-              ) : null}
-              {refreshMode === 'every' ? (
-                <p className="text-xs text-muted-foreground">
-                  <Trans>
-                    The server re-captures this view on schedule as your key and reloads the player;
-                    the current clip keeps playing until each new one is ready, and a failed refresh
-                    keeps the previous clip.
-                  </Trans>
-                </p>
-              ) : null}
-              {putRefresh.isError ? (
-                <p role="alert" className="text-xs text-destructive">
-                  <Trans>Schedule not saved</Trans>: {errorText(putRefresh.error)}
-                </p>
-              ) : null}
-              {schedule !== null ? (
-                <div className="grid gap-1">
-                  <FillRefreshSummary status={schedule} />
-                  {schedule.source === 'api' ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="justify-self-start"
-                      disabled={deleteRefresh.isPending}
-                      onClick={(): void => {
-                        deleteRefresh.mutate({ fillId: schedule.fill_id });
-                      }}
-                    >
-                      <Trans>Stop scheduled refresh</Trans>
-                    </Button>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">
-                      <Trans>This schedule is declared in the configuration ([[media_fill]]).</Trans>
-                    </p>
-                  )}
-                </div>
-              ) : null}
-            </div>
-
-            <div className="grid gap-1.5 rounded-md border p-3">
-              <Label>
-                <Trans>Loop</Trans>
-              </Label>
-
-              <div className="grid gap-1.5">
-                <Label>
-                  <Trans>Capture mode</Trans>
-                </Label>
-                <div className="flex items-center gap-2">
-                  <input
-                    id="windy-capture-steps"
-                    type="radio"
-                    name="windy-capture"
-                    className="size-4"
-                    checked={effectiveCapture === 'steps'}
-                    disabled={isWind}
-                    onChange={(): void => {
-                      setDraft((d) => ({ ...d, capture: 'steps' }));
-                    }}
-                  />
-                  <Label htmlFor="windy-capture-steps" className={isWind ? 'text-muted-foreground' : undefined}>
-                    <Trans>Radar steps</Trans>
-                  </Label>
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    id="windy-capture-realtime"
-                    type="radio"
-                    name="windy-capture"
-                    className="size-4"
-                    checked={effectiveCapture === 'realtime'}
-                    disabled={isWind}
-                    onChange={(): void => {
-                      setDraft((d) => ({ ...d, capture: 'realtime' }));
-                    }}
-                  />
-                  <Label htmlFor="windy-capture-realtime">
-                    <Trans>Realtime</Trans>
-                  </Label>
-                </div>
-                {isWind ? (
-                  <p className="text-xs text-muted-foreground">
-                    <Trans>Wind only supports realtime capture.</Trans>
-                  </p>
-                ) : null}
-              </div>
-
-              {isStepsMode ? (
-                <>
-                  <div className="grid gap-1.5">
-                    <Label htmlFor="windy-timing">
-                      <Trans>Timing</Trans>
-                    </Label>
-                    <Select
-                      value={draft.timing}
-                      onValueChange={(value): void => {
-                        setDraft((d) => ({ ...d, timing: value === 'proportional' ? 'proportional' : 'equal' }));
-                      }}
-                    >
-                      <SelectTrigger id="windy-timing" className="w-56">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="equal">{t`Equal`}</SelectItem>
-                        <SelectItem value="proportional">{t`Proportional to radar time`}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-
-                  <div className="flex gap-2">
-                    <div className="grid gap-1.5">
-                      <Label htmlFor="windy-frame-ms">
-                        <Trans>Frame duration (ms)</Trans>
-                      </Label>
-                      <Input
-                        id="windy-frame-ms"
-                        type="number"
-                        min={100}
-                        max={5000}
-                        step={1}
-                        value={draft.frameMs}
-                        aria-invalid={frameCapExceeded}
-                        {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
-                        onChange={(e): void => {
-                          setDraft((d) => ({ ...d, frameMs: Number(e.target.value) }));
-                        }}
-                      />
-                    </div>
-                    <div className="grid gap-1.5">
-                      <Label htmlFor="windy-end-hold-ms">
-                        <Trans>End hold (ms)</Trans>
-                      </Label>
-                      <Input
-                        id="windy-end-hold-ms"
-                        type="number"
-                        min={0}
-                        max={10000}
-                        step={1}
-                        value={draft.endHoldMs}
-                        aria-invalid={frameCapExceeded}
-                        {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
-                        onChange={(e): void => {
-                          setDraft((d) => ({ ...d, endHoldMs: Number(e.target.value) }));
-                        }}
-                      />
-                    </div>
-                    <div className="grid gap-1.5">
-                      <Label htmlFor="windy-max-steps">
-                        <Trans>Max steps</Trans>
-                      </Label>
-                      <Input
-                        id="windy-max-steps"
-                        type="number"
-                        min={2}
-                        max={48}
-                        step={1}
-                        value={draft.maxSteps}
-                        aria-invalid={frameCapExceeded}
-                        {...(frameCapExceeded ? { 'aria-describedby': FRAME_CAP_ERROR_ID } : {})}
-                        onChange={(e): void => {
-                          setDraft((d) => ({ ...d, maxSteps: Number(e.target.value) }));
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  {frameCapExceeded ? (
-                    <p id={FRAME_CAP_ERROR_ID} role="alert" className="text-xs text-destructive">
-                      <Trans>
-                        This would capture {nominalFrames} frames, above the
-                        server's cap of {MAX_NOMINAL_FRAMES}. Lower max
-                        steps, frame duration or end hold.
-                      </Trans>
-                    </p>
-                  ) : (
-                    <p className="text-xs text-muted-foreground">
-                      <Trans>Nominal total frames: {nominalFrames} (cap {MAX_NOMINAL_FRAMES}).</Trans>
-                    </p>
-                  )}
-                </>
-              ) : null}
-            </div>
-
-            <div className="grid gap-1.5">
-              <Label htmlFor="windy-then">
-                <Trans>Then</Trans>
-              </Label>
-              <Select
-                value={draft.then}
-                onValueChange={(value): void => {
-                  setDraft((d) => ({ ...d, then: value === 'cue' ? 'cue' : 'resume' }));
-                }}
-              >
-                <SelectTrigger id="windy-then" className="w-56">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="resume">{t`Play`}</SelectItem>
-                  <SelectItem value="cue">{t`Cue`}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <p className="text-xs text-muted-foreground">
-              <Trans>
-                Current end-of-clip behaviour for this player:{' '}
-              </Trans>
-              <code>{eofPolicy}</code>.{' '}
-              {eofPolicy === 'loop' ? null : (
-                <Trans>
-                  Set this player to loop at end of clip in its configuration
-                  for a continuously-refreshed fill to play seamlessly.
-                </Trans>
-              )}
-            </p>
-
-            <div className="flex items-start gap-2">
-              <input
-                id="windy-terms"
-                type="checkbox"
-                className="mt-1 size-4"
-                checked={termsAccepted}
-                onChange={(e): void => {
-                  setTermsAccepted(e.target.checked);
-                }}
-              />
-              <Label htmlFor="windy-terms" className="font-normal">
-                <Trans>
-                  I accept the{' '}
-                  <a
-                    href="https://account.windy.com/agreements/windy-terms-of-use"
-                    target="_blank"
-                    rel="noreferrer noopener"
-                    className="underline"
-                  >
-                    Windy terms of use
-                  </a>{' '}
-                  ({WINDY_TERMS_VERSION})
-                </Trans>
-              </Label>
-            </div>
-          </fieldset>
-
-          {createCapture.isError && jobId === undefined ? (
-            <p role="alert" className="text-sm text-destructive">
-              {errorText(createCapture.error)}
-            </p>
-          ) : null}
-
-          {jobId !== undefined ? (
-            <div role="status" className="rounded-md border p-3 text-sm">
-              <p className="flex items-center gap-2">
-                {terminalCaptureState ? (
-                  jobState === 'succeeded' ? (
-                    <CheckCircle2 className="size-4 text-green-600" aria-hidden="true" />
-                  ) : (
-                    <XCircle className="size-4 text-destructive" aria-hidden="true" />
-                  )
-                ) : (
-                  <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-                )}
-                <Trans>Capture job</Trans> <code>{jobId}</code>:{' '}
-                {captureJobLabel(jobState)}
-              </p>
-              {job.isError ? (
-                <p role="alert" className="mt-1 text-destructive">
-                  {errorText(job.error)}
-                </p>
-              ) : null}
-
-              {loadStarted ? (
-                <div className="mt-2 border-t pt-2">
-                  <p className="flex items-center gap-2">
-                    {
-                      // The real terminal states this provider reports are
-                      // `completed`/`failed`/`superseded` — never `committed`
-                      // (finding 3). No state renders a spinner once terminal.
-                      loadOp.data?.state === 'completed' ? (
-                        <CheckCircle2 className="size-4 text-green-600" aria-hidden="true" />
-                      ) : loadOp.data?.state === 'failed' || loadOp.data?.state === 'superseded' ? (
-                        <XCircle className="size-4 text-destructive" aria-hidden="true" />
-                      ) : (
-                        <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-                      )
-                    }
-                    <Trans>Load</Trans>:{' '}
-                    {loadOperation !== undefined
-                      ? loadOperationLabel(loadOp.data?.state)
-                      : t`Accepted`}
-                  </p>
-                  {loadError !== undefined ? (
-                    <div className="mt-1 flex items-center gap-2">
-                      <p role="alert" className="text-destructive">
-                        {loadError}
-                      </p>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={loadArtifact.isPending}
-                        onClick={(): void => {
-                          // Resend this SAME {key, artifactRef, then}
-                          // snapshot verbatim (never rebuilt from the live
-                          // draft): the server replays the same operation
-                          // rather than starting a second commit, and never
-                          // rejects it for a `then` that no longer matches
-                          // (finding 1).
-                          if (loadAttempt !== undefined) {
-                            submitLoad(loadAttempt);
-                          }
-                        }}
-                      >
-                        <Trans>Retry load</Trans>
-                      </Button>
-                    </div>
-                  ) : null}
-                  {loadOp.isError ? (
-                    <p role="alert" className="mt-1 text-destructive">
-                      {errorText(loadOp.error)}
-                    </p>
-                  ) : null}
-                  {loadOp.data?.state === 'failed' ? (
-                    <p role="alert" className="mt-1 text-destructive" data-testid="load-failure-reason">
-                      {loadFailureLabel(loadOp.data.reason)}
-                      {loadOp.data.detail !== undefined && loadOp.data.detail !== null
-                        ? ` — ${loadOp.data.detail}`
-                        : ''}
-                    </p>
-                  ) : null}
-                  {loadOp.data?.native !== undefined && loadOp.data.native !== null ? (
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      <Trans>Duration</Trans>:{' '}
-                      {loadOp.data.native.duration_frames ?? '—'} {t`frames`} ·{' '}
-                      {loadOp.data.native.width}×{loadOp.data.native.height} ·{' '}
-                      {loadOp.data.native.has_audio ? t`audio present` : t`silent`}
-                    </p>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
+      <section className="min-w-0 overflow-hidden rounded-lg border border-[#2b3747] bg-[#101722] lg:sticky lg:top-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-[#141e2d] px-4 py-2">
+          <h2 className="text-lg font-bold">
+            {frames?.length && !showMap ? t`Captured preview` : t`Map framing`} · {player.name}
+          </h2>
+          <span className="text-xs text-[#abb8cb]">
+            {width} × {width === 1920 ? 1080 : 720}
+          </span>
         </div>
-
-        <DialogFooter>
-          {jobId !== undefined && !terminalCaptureState ? (
-            <Button
+        <div className="p-4">
+          <div className="mx-auto w-full max-w-[min(100%,78vh)]">
+            {frames?.length && !showMap ? (
+              <img
+                className="aspect-video w-full object-contain"
+                src={`data:image/jpeg;base64,${frames[frame]?.image_base64 ?? ''}`}
+                alt={t`Captured Windy frame`}
+              />
+            ) : (
+              active && <WindyStudioMap
+                width={width}
+                lat={draft.lat}
+                lon={draft.lon}
+                zoom={draft.zoom}
+                onChange={(lat, lon, zoom) => {
+                  setDraft((d) => ({ ...d, lat, lon, zoom }));
+                }}
+              />
+            )}
+          </div>
+          {frames?.length && !showMap && reviewedJob !== jobId && (
+            <button
               type="button"
-              variant="outline"
-              disabled={cancelCapture.isPending}
-              onClick={(): void => {
-                cancelCapture.mutate({ jobId, idempotencyKey: newIdempotencyKey() });
+              className="mt-2 rounded border border-[#8cd4ff] bg-[#133852] px-3 py-2 text-sm"
+              onClick={() => {
+                setReviewedJob(jobId);
               }}
             >
-              <Trans>Cancel</Trans>
-            </Button>
-          ) : null}
-          <Button type="button" variant="outline" onClick={close}>
-            <Trans>Close</Trans>
-          </Button>
-          {jobId === undefined && createCapture.isError ? (
-            // The POST failed or its response was lost (finding 2 & 3): a
-            // definite 4xx (e.g. a 422 on an invalid field) means the
-            // server did NOT admit the job, so resending the identical
-            // body can only fail again — "Start new capture" with the
-            // corrected draft is the one that can succeed, and is offered
-            // first/emphasised for that case. "Retry same request" resends
-            // the IDENTICAL {key, body} pair (never a fresh key, which
-            // would risk a duplicate job for a lost-but-admitted POST) and
-            // is gated on terms still being accepted right now (finding 2:
-            // unchecking terms after the error must not let a stale
-            // `terms.accepted: true` go out via Retry).
+              <Trans>Review these captured frames</Trans>
+            </button>
+          )}
+          {frames?.length && (
+            <button
+              type="button"
+              className="mt-2 ms-2 rounded border border-[#344255] px-3 py-2 text-sm"
+              onClick={() => {
+                setShowMap((v) => !v);
+                setPlaying(false);
+              }}
+            >
+              {showMap ? t`Show captured footage` : t`Reframe on geographic map`}
+            </button>
+          )}
+          {frames?.length && !showMap ? (
+            <div className="mt-3 grid gap-2">
+              <div className="flex items-center justify-between">
+                <strong>
+                  <Trans>Review loop</Trans>
+                </strong>
+                <span className="font-mono text-xs text-[#abb8cb]">
+                  {frames[frame]?.radar_timestamp_ms
+                    ? new Date(frames[frame].radar_timestamp_ms).toISOString().slice(11, 16)
+                    : ''}{' '}
+                  UTC
+                </span>
+              </div>
+              <div className="flex overflow-x-auto">
+                {frames.map((f, index) => (
+                  <button
+                    key={index}
+                    type="button"
+                    aria-label={t`View frame ${index + 1}`}
+                    aria-current={frame === index ? 'true' : undefined}
+                    onClick={() => {
+                      setPlaying(false);
+                      setFrame(index);
+                    }}
+                    className="min-w-12 flex-1 border-2 border-transparent aria-[current=true]:border-[#8cd4ff]"
+                  >
+                    <img
+                      src={`data:image/jpeg;base64,${f.image_base64}`}
+                      alt=""
+                      className="aspect-video w-full object-cover"
+                    />
+                  </button>
+                ))}
+              </div>
+              <input
+                type="range"
+                aria-label={t`Preview frame`}
+                min={0}
+                max={frames.length - 1}
+                value={frame}
+                onChange={(e) => {
+                  setPlaying(false);
+                  setFrame(Number(e.target.value));
+                }}
+                className="w-full accent-sky-300"
+              />
+              <div className="flex items-center gap-3">
+                <button
+                  className={button}
+                  type="button"
+                  onClick={() => {
+                    setPlaying((p) => !p);
+                  }}
+                >
+                  {playing ? t`Pause preview` : t`Play preview`}
+                </button>
+                <span className="font-mono text-sm">
+                  {frame + 1} / {frames.length}
+                </span>
+                <span className="ml-auto font-mono text-sm">
+                  {(frames.reduce((sum, f) => sum + f.duration_ms, 0) / 1000).toFixed(3)} s
+                </span>
+              </div>
+              <p className="text-xs text-[#abb8cb]">
+                <Trans>Preview plays here only. {player.name} continues to play its current clip.</Trans>
+              </p>
+            </div>
+          ) : (
+            <p className="mt-3 text-sm text-[#abb8cb]">
+              <Trans>
+                Geographic framing map only — not Windy footage. Capture a preview to review actual frames before
+                loading.
+              </Trans>
+            </p>
+          )}
+          {draftChanged && (
+            <p role="alert" className="mt-2 text-amber-300">
+              <Trans>Framing or capture settings changed since this preview. Capture again before loading.</Trans>
+            </p>
+          )}
+          {preview.isError && (
+            <p role="alert" className="mt-2 text-amber-300">
+              {errorText(preview.error)}{' '}
+              <button type="button" className="underline" onClick={() => void preview.refetch()}>
+                <Trans>Retry preview</Trans>
+              </button>
+            </p>
+          )}
+        </div>
+      </section>
+      <aside className="min-w-0 overflow-hidden rounded-lg border border-[#2b3747] bg-[#121b28]">
+        <section className="grid gap-3 p-4">
+          <div className="flex justify-between">
+            <h2 className="text-lg font-bold">
+              <Trans>Frame the map</Trans>
+            </h2>
+            <span className="rounded bg-[#153e58] px-2 py-1 text-xs font-bold text-[#8addff]">
+              {caps.data?.premium_available ? t`PREMIUM` : t`PUBLIC`}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              className={draft.overlay === 'radar' ? chosen : button}
+              aria-pressed={draft.overlay === 'radar'}
+              onClick={() => {
+                setDraft((d) => ({ ...d, overlay: 'radar' }));
+              }}
+            >
+              <Trans>Radar</Trans>
+            </button>
+            <button
+              type="button"
+              className={draft.overlay === 'wind' ? chosen : button}
+              aria-pressed={draft.overlay === 'wind'}
+              onClick={() => {
+                setDraft((d) => ({ ...d, overlay: 'wind' }));
+              }}
+            >
+              <Trans>Wind</Trans>
+            </button>
+          </div>
+          <label className="sr-only" htmlFor="windy-city">
+            <Trans>City preset</Trans>
+          </label>
+          <select
+            id="windy-city"
+            className={`${button} w-full text-left`}
+            value={CITIES.find((c) => c.lat === draft.lat && c.lon === draft.lon)?.label ?? ''}
+            onChange={(e) => {
+              const city = CITIES.find((c) => c.label === e.target.value);
+              if (city) setDraft((d) => ({ ...d, lat: city.lat, lon: city.lon, zoom: city.zoom }));
+            }}
+          >
+            <option value="">{t`Custom location`}</option>
+            {CITIES.map((c) => (
+              <option key={c.label} value={c.label}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+          <div className="grid grid-cols-[1fr_1fr_.65fr] gap-2">
+            {field('windy-lat', t`Latitude`, draft.lat, -85, 85, 0.01, (lat) => {
+              setDraft((d) => ({ ...d, lat }));
+            })}
+            {field('windy-lon', t`Longitude`, draft.lon, -180, 180, 0.01, (lon) => {
+              setDraft((d) => ({ ...d, lon }));
+            })}
+            {field('windy-zoom', t`Zoom`, draft.zoom, 1, 18, 1, (zoom) => {
+              setDraft((d) => ({ ...d, zoom }));
+            })}
+          </div>
+          <label className="text-sm">
+            <Trans>Capture size</Trans>
+            <select
+              className={`${button} mt-1 w-full`}
+              value={width}
+              onChange={(e) => {
+                setWidth(e.target.value === '1280' ? 1280 : 1920);
+              }}
+            >
+              <option value={1920}>1920 × 1080</option>
+              <option value={1280}>1280 × 720</option>
+            </select>
+          </label>
+          <p className="text-xs text-[#abb8cb]">
+            <Trans>
+              Drag the map or use keyboard arrows and zoom controls to reframe. Capture again to check the new
+              area. The dashed inset marks safe label framing; the entire 16:9 map is captured.
+            </Trans>
+          </p>
+          {caps.data?.premium_available ? (
+            <label className="text-sm">
+              <input
+                type="checkbox"
+                checked={draft.premium}
+                onChange={(e) => {
+                  setDraft((d) => ({ ...d, premium: e.target.checked }));
+                }}
+              />{' '}
+              <Trans>Use Premium authenticated capture</Trans>
+            </label>
+          ) : (
+            <p className="text-xs text-[#abb8cb]">
+              <Trans>Premium is not configured; public capture will be used.</Trans>
+            </p>
+          )}
+        </section>
+        <section className="grid gap-3 border-t border-[#303b4d] p-4">
+          <h3 className="font-bold">
+            <Trans>Loop timing</Trans>
+          </h3>
+          {steps ? (
             <>
-              {!isDefiniteRejection(createCapture.error) ? (
-                <p className="text-xs text-muted-foreground">
+              <div className="grid grid-cols-3 gap-2">
+                {[100, 200, 600].map((ms) => (
+                  <button
+                    type="button"
+                    key={ms}
+                    aria-pressed={draft.frameMs === ms}
+                    className={draft.frameMs === ms ? chosen : button}
+                    onClick={() => {
+                      setDraft((d) => ({ ...d, frameMs: ms, fps: Math.max(10, d.fps) }));
+                    }}
+                  >
+                    {ms} ms
+                  </button>
+                ))}
+              </div>
+              <div className="flex justify-between text-sm">
+                <span>
+                  {draft.maxSteps} {t`steps`} · {draft.endHoldMs / 1000} s {t`hold`} ·{' '}
+                  {(nominal / draft.fps).toFixed(2)} s {t`per loop`}
+                </span>
+                <button
+                  type="button"
+                  aria-expanded={custom}
+                  className="text-[#8cd4ff]"
+                  onClick={() => {
+                    setCustom((v) => !v);
+                  }}
+                >
+                  <Trans>Custom timing</Trans> ▾
+                </button>
+              </div>
+            </>
+          ) : (
+            <p className="text-sm text-[#abb8cb]">
+              <Trans>Wind only supports realtime capture.</Trans>
+            </p>
+          )}
+          {(custom || !steps || invalid) && (
+            <div className="grid gap-2 rounded border border-[#344255] p-2">
+              <div className="grid grid-cols-2 gap-2">
+                {field(
+                  'windy-fps',
+                  t`FPS`,
+                  draft.fps,
+                  1,
+                  30,
+                  1,
+                  (fps) => {
+                    setDraft((d) => ({ ...d, fps }));
+                  },
+                  true,
+                )}
+                {!steps &&
+                  field('windy-frames', t`Frames`, draft.frames, 2, 600, 1, (framesValue) => {
+                    setDraft((d) => ({ ...d, frames: framesValue }));
+                  })}
+              </div>
+              {steps && (
+                <>
+                  <label className="text-sm">
+                    <Trans>Capture mode</Trans>
+                    <select
+                      className={`${button} mt-1 w-full`}
+                      value={draft.capture}
+                      onChange={(e) => {
+                        setDraft((d) => ({ ...d, capture: e.target.value === 'realtime' ? 'realtime' : 'steps' }));
+                      }}
+                    >
+                      <option value="steps">{t`Radar steps`}</option>
+                      <option value="realtime">{t`Realtime`}</option>
+                    </select>
+                  </label>
+                  <label className="text-sm">
+                    <Trans>Step timing</Trans>
+                    <select
+                      className={`${button} mt-1 w-full`}
+                      value={draft.timing}
+                      onChange={(e) => {
+                        setDraft((d) => ({
+                          ...d,
+                          timing: e.target.value === 'proportional' ? 'proportional' : 'equal',
+                        }));
+                      }}
+                    >
+                      <option value="equal">{t`Equal`}</option>
+                      <option value="proportional">{t`Proportional to radar time`}</option>
+                    </select>
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {field(
+                      'windy-frame-ms',
+                      t`Frame duration (ms)`,
+                      draft.frameMs,
+                      100,
+                      5000,
+                      1,
+                      (frameMs) => {
+                        setDraft((d) => ({ ...d, frameMs }));
+                      },
+                      true,
+                    )}
+                    {field(
+                      'windy-end-hold-ms',
+                      t`End hold (ms)`,
+                      draft.endHoldMs,
+                      0,
+                      10000,
+                      1,
+                      (endHoldMs) => {
+                        setDraft((d) => ({ ...d, endHoldMs }));
+                      },
+                      true,
+                    )}
+                    {field(
+                      'windy-max-steps',
+                      t`Max steps`,
+                      draft.maxSteps,
+                      2,
+                      48,
+                      1,
+                      (maxSteps) => {
+                        setDraft((d) => ({ ...d, maxSteps }));
+                      },
+                      true,
+                    )}
+                  </div>
+                </>
+              )}
+              {!steps && draft.overlay === 'radar' && (
+                <button
+                  type="button"
+                  className={button}
+                  onClick={() => {
+                    setDraft((d) => ({ ...d, capture: 'steps' }));
+                  }}
+                >
+                  <Trans>Use radar steps instead</Trans>
+                </button>
+              )}
+            </div>
+          )}
+          {capExceeded && (
+            <p role="alert" id="windy-frame-cap-error" className="text-amber-300">
+              <Trans>Nominal total frames: {nominal} — above the server's cap of 600.</Trans>
+            </p>
+          )}
+          {invalid && !capExceeded && (
+            <p role="alert" className="text-amber-300">
+              <Trans>Enter valid coordinates, zoom and bounded timing before capturing.</Trans>
+            </p>
+          )}
+          <label className="text-sm">
+            <input
+              type="checkbox"
+              checked={terms}
+              disabled={!available}
+              onChange={(e) => {
+                setTerms(e.target.checked);
+              }}
+            />{' '}
+            <Trans>I accept the</Trans>{' '}
+            <a
+              className="underline"
+              href="https://account.windy.com/agreements/windy-terms-of-use"
+              target="_blank"
+              rel="noreferrer"
+            >
+              <Trans>Windy terms</Trans>
+            </a>
+          </label>
+          {!available && (
+            <p role="alert" className="text-amber-300">
+              <Trans>Web capture is not provisioned on this server.</Trans>
+            </p>
+          )}
+          {create.isError && !jobId && (
+            <p role="alert" className="text-amber-300">
+              {errorText(create.error)}
+            </p>
+          )}
+          {create.isError && !jobId && attempt && (
+            <div className="flex gap-2">
+              <button
+                type="button"
+                className={button}
+                disabled={!terms || create.isPending || rejected(create.error)}
+                onClick={() => {
+                  sendCapture(attempt);
+                }}
+              >
+                <Trans>Retry same request</Trans>
+              </button>
+              <button type="button" className={button} disabled={!canCapture} onClick={newCapture}>
+                <Trans>Start new capture</Trans>
+              </button>
+            </div>
+          )}
+          <button type="button" className={`${button} w-full`} disabled={!canCapture} onClick={newCapture}>
+            <Trans>Capture new preview</Trans>
+          </button>
+          {!terms && available ? (
+            <p className="text-sm text-[#ffda91]">
+              <Trans>Accept the Windy terms to enable capture.</Trans>
+            </p>
+          ) : null}
+          {jobId !== undefined && (
+            <div role="status" className="text-sm">
+              <Trans>Capture job</Trans> <code>{jobId}</code>: {status ?? t`Checking…`}
+              {job.isError && (
+                <p role="alert">
+                  {errorText(job.error)}{' '}
+                  <button type="button" onClick={() => void job.refetch()}>
+                    <Trans>Recheck job</Trans>
+                  </button>
+                </p>
+              )}
+              {running && (
+                <button
+                  type="button"
+                  className={`${button} ml-2`}
+                  disabled={cancel.isPending}
+                  onClick={() => {
+                    cancel.mutate(
+                      { jobId, idempotencyKey: newIdempotencyKey() },
+                      {
+                        onError: (e) => {
+                          setCancelError(errorText(e));
+                        },
+                      },
+                    );
+                  }}
+                >
+                  <Trans>Cancel job</Trans>
+                </button>
+              )}
+              {cancelError && <p role="alert">{cancelError}</p>}
+            </div>
+          )}
+        </section>
+        <section className="grid gap-3 border-t border-[#303b4d] p-4">
+          <div className="flex items-center justify-between">
+            <h3 className="text-lg font-bold">
+              <Trans>Send to</Trans> {player.name}
+            </h3>
+            <span className="rounded bg-[#243040] px-2 py-1 text-xs font-bold">
+              {staged ? t`STAGED` : t`NOT STAGED`}
+            </span>
+          </div>
+          <p className="rounded border border-amber-800 bg-[#302619] p-3 text-sm text-amber-200">
+            {currentAsset ? t`Replaces ${currentAsset}.` : t`Loading replaces this player's current clip.`}{' '}
+            {refresh.isError
+              ? t`Existing schedule could not be checked. Do not load until this is resolved.`
+              : refresh.isPending
+                ? t`Checking existing refresh schedule…`
+                : activeSchedule
+                  ? t`Existing ${activeSchedule.minutes} min schedule remains active until you explicitly change it; its next refresh may replace this preview.`
+                  : t`No existing refresh schedule.`}
+          </p>
+          {activeSchedule?.next_due ? (
+            <p className="text-sm text-amber-200">
+              <Trans>Next refresh</Trans> · {activeSchedule.next_due.replace('T', ' ').replace('Z', ' UTC')}
+            </p>
+          ) : null}
+          {activeSchedule?.last_error ? (
+            <p role="alert">
+              <Trans>Last refresh failed</Trans> · {activeSchedule.last_error}
+            </p>
+          ) : null}
+          {activeSchedule?.source === 'config' ? (
+            <p>
+              <Trans>Managed by configuration</Trans>
+            </p>
+          ) : null}
+          {activeSchedule && !activeSchedule.persistent ? (
+            <p className="text-amber-200">
+              <Trans>Not kept across a server restart</Trans>
+            </p>
+          ) : null}
+          <fieldset disabled={!!loadAttempt || activeSchedule?.source === 'config'} className="grid min-w-0 gap-2">
+            <label className="text-sm">
+              <Trans>Refresh schedule on confirmed load</Trans>
+              <select
+                className={`${button} mt-1 w-full`}
+                value={scheduleChoice}
+                onChange={(e) => {
+                  setScheduleChoice(
+                    e.target.value === 'replace' ? 'replace' : e.target.value === 'stop' ? 'stop' : 'keep',
+                  );
+                }}
+              >
+                <option value="keep">
+                  {activeSchedule ? t`Keep existing schedule` : t`Keep without schedule`}
+                </option>
+                {activeSchedule?.source !== 'config' ? (
+                  <option value="replace">{t`Replace with new schedule`}</option>
+                ) : null}
+                {activeSchedule?.source === 'api' && <option value="stop">{t`Stop existing schedule`}</option>}
+              </select>
+            </label>
+            {scheduleChoice === 'replace' && (
+              <>
+                <label className="text-sm">
+                  <Trans>On scheduled refresh</Trans>
+                  <select
+                    className={`${button} mt-1 w-full`}
+                    value={scheduleThen ?? ''}
+                    onChange={(e) => {
+                      setScheduleThen(
+                        e.target.value === 'cue' ? 'cue' : e.target.value === 'resume' ? 'resume' : undefined,
+                      );
+                    }}
+                  >
+                    <option value="">
+                      {activeSchedule?.then === 'resume'
+                        ? t`Play refreshed clip (current)`
+                        : t`Cue refreshed clip (default)`}
+                    </option>
+                    <option value="cue">{t`Cue refreshed clip`}</option>
+                    <option value="resume">{t`Play refreshed clip`}</option>
+                  </select>
+                </label>
+                {field(
+                  'windy-minutes',
+                  t`Refresh every (minutes)`,
+                  minutes,
+                  MIN_REFRESH_MINUTES,
+                  MAX_REFRESH_MINUTES,
+                  1,
+                  setMinutes,
+                )}
+              </>
+            )}
+          </fieldset>
+          {activeSchedule?.in_flight ? (
+            <p role="status">
+              <Trans>Wait for the current refresh to finish before loading.</Trans>
+            </p>
+          ) : null}
+          {staged && reviewedJob !== jobId ? (
+            <p className="vt-warning">
+              <Trans>
+                Check the loop and select “Review these captured frames” under the preview to enable loading.
+              </Trans>
+            </p>
+          ) : null}
+          {scheduleChoice === 'replace' && !scheduleValid && (
+            <p role="alert" className="text-amber-300">
+              <Trans>Refresh interval must be between 1 and 1440 minutes.</Trans>
+            </p>
+          )}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              className="windy-primary min-h-11 rounded bg-[#8cd4ff] px-2 font-bold text-[#092037] disabled:opacity-50"
+              disabled={!reviewReady || !terms || loaded || load.isPending || !scheduleValid}
+              onClick={() => {
+                setConfirmation('cue');
+              }}
+            >
+              <Trans>Load & cue…</Trans>
+            </button>
+            <button
+              type="button"
+              className={button}
+              disabled={!reviewReady || !terms || loaded || load.isPending || !scheduleValid}
+              onClick={() => {
+                setConfirmation('resume');
+              }}
+            >
+              <Trans>Load & play…</Trans>
+            </button>
+          </div>
+          {confirmation && active && (
+            <Dialog
+              open
+              onOpenChange={(open) => {
+                if (!open) setConfirmation(undefined);
+              }}
+            >
+              <DialogContent className="windy-confirm max-h-[90dvh] w-[calc(100vw-2rem)] overflow-y-auto break-words">
+                <DialogTitle>
+                  <Trans>Confirm replacement</Trans> · {player.name}
+                </DialogTitle>
+                <DialogDescription>
+                  {currentAsset ?? t`Current clip unknown`} → {job.data?.artifact_id}
+                </DialogDescription>
+                {frames?.[frame] ? (
+                  <div className="flex items-center gap-3">
+                    <img
+                      className="w-28 rounded"
+                      src={`data:image/jpeg;base64,${frames[frame].image_base64}`}
+                      alt=""
+                    />
+                    <strong>{(frames.reduce((sum, f) => sum + f.duration_ms, 0) / 1000).toFixed(3)} s</strong>
+                  </div>
+                ) : null}
+                <p>
                   <Trans>
-                    The previous request's outcome may be unknown (a network
-                    error) — "Retry same request" resends it unchanged.
+                    Confirm replacing the current clip on {player.name} with staged capture job {jobId}. This is
+                    the first action that loads the capture.
                   </Trans>
                 </p>
-              ) : null}
-              <Button
+                <p className="my-2 rounded bg-[#302619] p-3 text-amber-200">
+                  {scheduleChoice === 'keep'
+                    ? activeSchedule
+                      ? t`The ${activeSchedule.minutes} min schedule stays active and can replace this clip.`
+                      : t`No refresh will be scheduled.`
+                    : scheduleChoice === 'stop'
+                      ? t`The existing schedule will stop after load.`
+                      : t`The schedule will be replaced after load.`}
+                </p>
+                <div className="flex gap-2">
+                  <button
+                    className={button}
+                    type="button"
+                    onClick={() => {
+                      setConfirmation(undefined);
+                    }}
+                  >
+                    <Trans>Back to review</Trans>
+                  </button>
+                  <button
+                    className="min-h-12 rounded bg-[#8cd4ff] px-3 font-semibold text-[#092037]"
+                    type="button"
+                    disabled={!reviewReady || !terms || !scheduleValid}
+                    onClick={confirmLoad}
+                  >
+                    {confirmation === 'cue' ? t`Confirm load & cue` : t`Confirm load & play`}
+                  </button>
+                </div>
+              </DialogContent>
+            </Dialog>
+          )}
+          {loadError && (
+            <p role="alert" className="text-amber-300">
+              {loadError}{' '}
+              {loadAttempt && (
+                <button
+                  className={button}
+                  type="button"
+                  onClick={() => {
+                    sendLoad(loadAttempt);
+                  }}
+                  disabled={load.isPending}
+                >
+                  <Trans>Retry load</Trans>
+                </button>
+              )}
+            </p>
+          )}
+          {loaded && (
+            <div role="status" className="text-sm">
+              <Trans>Load accepted</Trans>
+              {operation !== undefined && <> · {loadOp.data?.state ?? t`Committing`}</>}
+              {loadOp.data?.state === 'failed' && (
+                <p role="alert" data-testid="load-failure-reason">
+                  {loadOp.data.reason === 'wrong_cadence'
+                    ? t`Clip frame rate does not match the canvas`
+                    : (loadOp.data.reason ?? t`Load failed`)}
+                  {loadOp.data.detail ? ` — ${loadOp.data.detail}` : ''}
+                </p>
+              )}
+              {loadOp.data?.state === 'completed' && (
+                <p>
+                  {loadOp.data.native?.duration_frames ?? '—'} {t`frames`} · {loadOp.data.native?.width ?? '—'} ×{' '}
+                  {loadOp.data.native?.height ?? '—'}
+                </p>
+              )}
+              {loadAttempt?.schedule.choice !== 'keep' && !scheduleDone && !scheduleError && operation !== undefined && (
+                <p>
+                  <Trans>Schedule pending until the player confirms the load. Keep this studio open.</Trans>
+                </p>
+              )}
+              {scheduleDone && (
+                <p>
+                  <Trans>Schedule choice applied.</Trans>
+                </p>
+              )}
+            </div>
+          )}
+          {scheduleError && (
+            <p role="alert" className="text-amber-300">
+              {scheduleError}{' '}
+              <button
+                className={button}
                 type="button"
-                variant="outline"
-                disabled={submitting || !termsAccepted}
-                onClick={retrySubmit}
+                disabled={!loadAttempt || put.isPending || remove.isPending}
+                onClick={() => {
+                  if (loadAttempt) applySchedule(loadAttempt.schedule);
+                }}
               >
-                {submitting ? <Loader2 className="mr-2 size-4 animate-spin" aria-hidden="true" /> : null}
-                <Trans>Retry same request</Trans>
-              </Button>
-              <Button
-                type="button"
-                disabled={!termsAccepted || !capsAvailable || submitting || frameCapExceeded || draftInvalid}
-                onClick={startNewCapture}
-              >
-                {submitting ? <Loader2 className="mr-2 size-4 animate-spin" aria-hidden="true" /> : null}
-                <Trans>Start new capture</Trans>
-              </Button>
-            </>
-          ) : jobId === undefined || (terminalCaptureState && jobState !== 'succeeded') ? (
-            <Button
-              type="button"
-              disabled={!termsAccepted || !capsAvailable || submitting || frameCapExceeded || draftInvalid}
-              onClick={jobId === undefined ? submit : recapture}
-            >
-              {submitting ? <Loader2 className="mr-2 size-4 animate-spin" aria-hidden="true" /> : null}
-              <Trans>Capture</Trans>
-            </Button>
-          ) : terminalCaptureState ? (
-            <Button type="button" onClick={recapture}>
-              <Trans>Re-capture</Trans>
-            </Button>
-          ) : null}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+                <Trans>Retry schedule</Trans>
+              </button>
+            </p>
+          )}
+          <p className="text-xs text-[#abb8cb]">
+            <Trans>
+              Review the replacement before you confirm. Capture alone never loads or schedules a clip.
+            </Trans>
+          </p>
+        </section>
+      </aside>
+    </div>
   );
 }

@@ -2,6 +2,18 @@
 
 This candidate starts a real background capture service only when explicitly configured. It does not load the result into a player automatically. Premium capture and URL downloads are unavailable until their separate capability gates pass.
 
+## Record and inspect a Windy loop
+
+In **Media players**, select a VT. The source monitor uses the input whose `kind` is `media_player` and whose `player` matches the VT. Only the selected deck requests a preview. Close the monitor to release it. A still is a fallback, not proof of playback speed. The deck reads the committed clip and observed position from `GET /api/v1/media/players/{id}/status`. Playing is not a program tally. Pause before frame jog or seek; Cue returns to the in-point. Time is relative to the clip, not source SMPTE timecode.
+
+Select **Windy studio**. Set the centre, zoom and overlay on the geographic framing map. This map is not a weather feed. For radar, 100, 200 and 600 ms select the time per image. New console drafts request 200 ms. Config-declared fills still default to 600 ms if omitted. The estimate assumes all requested steps survive deduplication. At 10 FPS, 12 equal steps of 200 ms plus a 1 s hold give 3.4 s before output cadence rounding. Capture FPS is not the broadcast clock. Wind uses realtime capture.
+
+Accept the terms and select **Capture new preview**. Review the sampled frames before replacing a clip. The manual job alone never loads or schedules the result. `GET /api/v1/media/captures/{id}/preview` returns up to 24 small JPEGs for the authorized owner. This transient proxy is not the broadcast master: a restart, later capture or bounded history eviction can remove it. Capture again if unavailable. Scheduled jobs do not create proxies.
+
+Select **Load & cue…** or **Load & play…**. Verify the destination and the existing schedule before confirmation. Keep, replace or stop the schedule explicitly. An unchanged schedule can replace the one-off clip at its next refresh. Verify native adoption separately from request acceptance.
+
+Select **Recording details** on the player for the latest successful capture under your key. **Refresh details** reads metadata only. The UTC capture interval covers the producer job; the radar interval covers the oldest and newest retained weather images. The map centre, zoom and dimensions describe the requested view, not a measured geographic boundary. The output count includes repeated frames and the hold. Compare the recording ID with the scheduled load status: a capture can succeed even when the load fails or another clip replaces it. Old recordings have no retroactive metadata. Config-declared fills run as a separate service owner, not the interactive key. `GET /api/v1/media/fills/{id}/recording` requires read permission for the fill and returns 404 if this key has no latest recording with metadata.
+
 ## Provisioning
 
 The service account must own a private capture directory beneath a service-controlled parent. Do not choose a user-writable or symlinked parent. Browser profiles, temporary media and credentials must never enter support bundles.

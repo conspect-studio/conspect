@@ -183,6 +183,8 @@ fn success_returns_durable_artifact_and_pins() {
     assert_eq!(good.artifact, *artifact);
     assert_eq!(good.bytes, 15);
     assert_eq!(good.job, id);
+    assert!(e.service.windy_recording("o", "f").is_none());
+    assert!(e.service.windy_recording("other", "f").is_none());
     assert!(e.service.latest_good("o", "other").is_none());
     assert!(e.service.latest_good("x", "f").is_none());
     // No plaintext document anywhere in published metadata.
@@ -700,6 +702,61 @@ impl Durable {
             let _ = std::fs::remove_file(f);
         }
     }
+}
+
+#[test]
+fn radar_recording_is_owner_scoped_and_survives_restart() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    exe(
+        &d.node,
+        r#"#!/bin/sh
+cat >/dev/null
+printf 'recorded-clip'
+printf '%s\n' '{"event":"capture_complete","frames":34,"output_frames":102,"steps_kept":12,"hold_frames":10,"radar_start_ms":1700000000000,"radar_end_ms":1700003600000}' >&2
+"#,
+    );
+    let service = d.start().unwrap();
+    let mut req = request("radar");
+    let c = &mut req.capture;
+    c.width = 1280;
+    c.height = 720;
+    c.fps = 10;
+    c.capture.frame_ms = 200;
+    c.document.clear();
+    c.output_cadence = Some(multiview_webengine::capture::OutputCadence {
+        num: 30000,
+        den: 1001,
+    });
+    c.windy = Some(multiview_webengine::capture::WindyView {
+        lat: -33.87,
+        lon: 151.21,
+        zoom: 6,
+        overlay: "radar".into(),
+        terms_accepted: true,
+        require_premium: false,
+        credentials: None,
+    });
+    let id = accepted(service.submit(req).unwrap());
+    assert!(matches!(
+        wait(&service, id, terminal).state,
+        State::Succeeded { .. }
+    ));
+    let check = |s: &Service| {
+        assert!(s.windy_recording("other", "radar").is_none());
+        assert!(s.windy_recording("o", "different").is_none());
+        let a = s.windy_recording("o", "radar").unwrap();
+        let facts = a.windy.unwrap();
+        assert_eq!(facts.encoded_frames, 102);
+        assert_eq!(facts.steps_kept, Some(12));
+        assert_eq!(facts.radar_start_ms, Some(1_700_000_000_000));
+        assert_eq!(facts.radar_end_ms, Some(1_700_003_600_000));
+        a.id
+    };
+    let artifact = check(&service);
+    service.shutdown();
+    drop(service);
+    assert_eq!(check(&d.start().unwrap()), artifact);
 }
 
 #[test]

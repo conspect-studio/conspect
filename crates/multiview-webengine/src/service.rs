@@ -356,6 +356,7 @@ struct Entry {
     progress: Option<FetchProgress>,
     resource: Option<ResourceSample>,
     meta: Option<FetchMeta>,
+    preview: Option<Arc<crate::preview::Preview>>,
     correlation: Option<String>,
     /// Credential-free digest of the queued request; only an identical request
     /// may coalesce onto this job (a public job never answers a Premium one).
@@ -363,6 +364,7 @@ struct Entry {
 }
 struct Good {
     artifact: ArtifactId,
+    metadata: Option<Artifact>,
     bytes: u64,
     sha256: String,
     job: JobId,
@@ -546,9 +548,11 @@ impl Service {
             {
                 return Err(bad());
             }
+            let metadata = a.windy.as_ref().map(|_| a.clone());
             drop(lease);
             let entry = Good {
                 artifact: r.artifact,
+                metadata,
                 bytes: r.bytes,
                 sha256: r.sha256,
                 job: r.job,
@@ -989,6 +993,7 @@ impl Service {
                 progress: None,
                 resource: None,
                 meta: None,
+                preview: None,
                 correlation,
                 digest,
             },
@@ -1029,6 +1034,30 @@ impl Service {
             resource: e.resource.clone(),
             accounting: Accounting::current(),
         })
+    }
+
+    /// Transient preview for the exact successful manual capture job.
+    #[must_use]
+    pub fn preview(&self, owner: &str, id: JobId) -> Option<Arc<crate::preview::Preview>> {
+        let shared = lock(&self.inner);
+        shared
+            .jobs
+            .get(&id)
+            .filter(|e| e.owner == owner && matches!(e.state, State::Succeeded { .. }))?
+            .preview
+            .clone()
+    }
+
+    /// Latest successful Windy artifact metadata, exact owner/fill scoped.
+    /// Reads the in-memory shared latest-good record; it never performs store I/O.
+    #[must_use]
+    pub fn windy_recording(&self, owner: &str, fill: &str) -> Option<Artifact> {
+        let shared = lock(&self.inner);
+        shared
+            .good
+            .get(&(owner.to_owned(), fill.to_owned()))
+            .and_then(|good| good.metadata.clone())
+            .filter(|artifact| artifact.windy.is_some())
     }
 
     /// Latest successful artifact of a fill, which survives later failures.
@@ -1269,6 +1298,7 @@ fn worker(inner: &Inner, mut store: ArtifactStore, tools: &Tools, fetch: Option<
                     })
                 };
                 let mut meta = None;
+                let mut preview = None;
                 let mut observe = |sample: ResourceSample| {
                     if let Some(e) = lock(inner).jobs.get_mut(&id) {
                         e.resource = Some(sample);
@@ -1293,6 +1323,10 @@ fn worker(inner: &Inner, mut store: ArtifactStore, tools: &Tools, fetch: Option<
                             &mut observe,
                             *scheduled,
                         )
+                        .map(|(artifact, frames)| {
+                            preview = frames;
+                            artifact
+                        })
                     })(),
                     (Ok(()), Payload::Fetch(r)) => match fetch {
                         None => Err(io::Error::other("fetch tools not configured")),
@@ -1328,7 +1362,7 @@ fn worker(inner: &Inner, mut store: ArtifactStore, tools: &Tools, fetch: Option<
                     Ok(a) => Done::Committed(a),
                     Err(e) => reconcile(&store, &provenance, e),
                 };
-                settle(inner, id, &flag, result);
+                settle(inner, id, &flag, result, preview);
             }
         }
     }
@@ -1471,7 +1505,13 @@ fn reclaim_for_schedule(
 }
 
 /// Persist then record the runner outcome.
-fn settle(inner: &Inner, id: JobId, flag: &AtomicBool, result: Done) {
+fn settle(
+    inner: &Inner,
+    id: JobId,
+    flag: &AtomicBool,
+    result: Done,
+    preview: Option<Arc<crate::preview::Preview>>,
+) {
     // A committed artifact wins over a racing cancel (see module docs).
     let history = inner.config.history;
     match result {
@@ -1513,18 +1553,40 @@ fn settle(inner: &Inner, id: JobId, flag: &AtomicBool, result: Done) {
                     d.settled_scheduled.insert(artifact.id.clone());
                 });
             }
+            let replaces_preview = preview.is_some();
             let mut shared = lock(inner);
             shared.running = None;
             shared.good.insert(
                 key,
                 Good {
                     artifact: artifact.id.clone(),
+                    metadata: artifact.windy.as_ref().map(|_| artifact.clone()),
                     bytes: artifact.bytes,
                     sha256: artifact.sha256,
                     job: id,
                     at: Instant::now(),
                 },
             );
+            if let Some(entry) = shared.jobs.get_mut(&id) {
+                entry.preview = preview;
+            }
+            // The cache lifetime follows bounded job history; the newest manual
+            // capture per fill supersedes earlier preview payloads.
+            if replaces_preview {
+                // At most eight previews globally, including the new one. Retain
+                // the seven newest other fills, independent of job history size.
+                let mut retained = 0;
+                for (other_id, entry) in shared.jobs.iter_mut().rev() {
+                    if *other_id == id || entry.preview.is_none() {
+                        continue;
+                    }
+                    if (entry.owner == rec.owner && entry.fill == rec.fill) || retained >= 7 {
+                        entry.preview = None;
+                    } else {
+                        retained += 1;
+                    }
+                }
+            }
             shared.finish(
                 id,
                 State::Succeeded {
@@ -1740,10 +1802,14 @@ fn recover(
         good: good
             .into_iter()
             .map(|(k, g)| {
+                let metadata = store
+                    .get(&g.artifact, &k.0)
+                    .filter(|a| a.provenance.fill == k.1 && a.windy.is_some());
                 (
                     k,
                     Good {
                         artifact: g.artifact,
+                        metadata,
                         bytes: g.bytes,
                         sha256: g.sha256,
                         job: JobId(g.job),
@@ -1778,6 +1844,7 @@ fn recover(
                 progress: None,
                 resource: None,
                 meta: None,
+                preview: None,
                 correlation: j.correlation.clone(),
                 digest: None,
             },

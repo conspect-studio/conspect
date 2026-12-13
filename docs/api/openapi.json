@@ -6607,6 +6607,65 @@
         }
       }
     },
+    "/api/v1/media/captures/{id}/preview": {
+      "get": {
+        "tags": [
+          "media-captures"
+        ],
+        "summary": "Preview frames from one exact successful capture, before any player load.",
+        "operationId": "capture_preview",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Capture job id.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded preview frames from this capture.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CapturePreview"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown, unauthorized or no preview.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/api/v1/media/fills/refresh": {
       "get": {
         "tags": [
@@ -6648,6 +6707,73 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/media/fills/{id}/recording": {
+      "get": {
+        "tags": [
+          "media-captures"
+        ],
+        "summary": "Latest successful recording, not a claim about the current player binding.",
+        "operationId": "get_fill_recording",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Fill id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest completed Windy capture owned by this key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordingView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Fill not authorized.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No recording metadata for this owner and fill.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/media/fills/{id}/refresh": {
@@ -7684,6 +7810,73 @@
             }
           }
         }
+      }
+    },
+    "/api/v1/media/players/{id}/status": {
+      "get": {
+        "tags": [
+          "media-players"
+        ],
+        "summary": "`GET /api/v1/media/players/{id}/status` — read actual player telemetry.",
+        "operationId": "get_player_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Media-player id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current actual player status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlayerStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not authorized to read.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No media player with that id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/media/players/{id}/stop": {
@@ -16591,6 +16784,34 @@
           "realtime"
         ]
       },
+      "CapturePreview": {
+        "type": "object",
+        "description": "Owner-scoped transient preview. Never persisted with artifact metadata.",
+        "required": [
+          "job_id",
+          "fill_id",
+          "frames"
+        ],
+        "properties": {
+          "fill_id": {
+            "type": "string",
+            "description": "Authorized fill identity."
+          },
+          "frames": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreviewFrame"
+            },
+            "description": "Ordered, sampled frames from the completed capture."
+          },
+          "job_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Exact capture job identity.",
+            "minimum": 0
+          }
+        }
+      },
       "CastConfigDoc": {
         "type": "object",
         "description": "`GET /api/v1/cast/config`.",
@@ -23483,6 +23704,102 @@
           }
         }
       },
+      "PlayerStatus": {
+        "type": "object",
+        "description": "Actual current player facts. No provenance beyond the active source identity is included.",
+        "required": [
+          "generation",
+          "transport",
+          "position_frames",
+          "exit_armed"
+        ],
+        "properties": {
+          "cadence_den": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Exact probed cadence denominator; absent when no media is committed."
+          },
+          "cadence_num": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Exact probed cadence numerator; absent when no media is committed."
+          },
+          "duration_frames": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Actual probed clip length in frames, when known.",
+            "minimum": 0
+          },
+          "exit_armed": {
+            "type": "boolean",
+            "description": "Whether the active vamp exit is armed."
+          },
+          "fault": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Redacted fault associated with the current player generation."
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Committed native clip generation, or zero before the first commit.",
+            "minimum": 0
+          },
+          "has_audio": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the committed clip carries adopted audio."
+          },
+          "height": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Actual decoded source height; absent when no media is committed.",
+            "minimum": 0
+          },
+          "position_frames": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Actual source frame cursor, updated after successful ingest decode/publication.",
+            "minimum": 0
+          },
+          "source_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Active committed source identity; absent when the player has no media."
+          },
+          "transport": {
+            "type": "string",
+            "description": "Applied transport state: playing, paused, cued, stopped, vamping, eof, loading, or unknown."
+          },
+          "width": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Actual decoded source width; absent when no media is committed.",
+            "minimum": 0
+          }
+        }
+      },
       "PlaylistMetadataDoc": {
         "type": "object",
         "description": "`OpenAPI` mirror of `multiview_config::PlaylistMetadata` (epg-playlist):\noptional IPTV playlist presentation metadata for a source.",
@@ -23572,6 +23889,35 @@
           "webrtc": {
             "type": "boolean",
             "description": "Whether this build can serve WHEP/WebRTC at all (a native transport is\nwired). `false` on a pure / negotiation-only build."
+          }
+        }
+      },
+      "PreviewFrame": {
+        "type": "object",
+        "description": "One base64 JPEG preview frame from the capture's existing screenshots.",
+        "required": [
+          "image_base64",
+          "duration_ms"
+        ],
+        "properties": {
+          "duration_ms": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Duration represented by this thumbnail, in milliseconds.",
+            "minimum": 0
+          },
+          "image_base64": {
+            "type": "string",
+            "description": "Base64-encoded JPEG image bytes."
+          },
+          "radar_timestamp_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Radar step timestamp, when applicable.",
+            "minimum": 0
           }
         }
       },
@@ -24382,6 +24728,169 @@
             "type": "integer",
             "format": "int32",
             "description": "Backoff ceiling in milliseconds (`initial_ms..=3_600_000`).",
+            "minimum": 0
+          }
+        }
+      },
+      "RecordingView": {
+        "type": "object",
+        "description": "Owner-scoped recording metadata. No path, credentials or owner identity.",
+        "required": [
+          "artifact_id",
+          "bytes",
+          "started_at_ms",
+          "finished_at_ms",
+          "overlay",
+          "lat",
+          "lon",
+          "zoom",
+          "width",
+          "height",
+          "premium_requested",
+          "mode",
+          "input_frames",
+          "encoded_frames",
+          "output_fps_num",
+          "output_fps_den",
+          "timing",
+          "frame_ms",
+          "end_hold_ms",
+          "hold_frames"
+        ],
+        "properties": {
+          "artifact_id": {
+            "type": "string",
+            "description": "Immutable recording identity."
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Encoded file size in bytes.",
+            "minimum": 0
+          },
+          "encoded_frames": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Frames validated in encoded output.",
+            "minimum": 0
+          },
+          "end_hold_ms": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested newest-step hold in milliseconds.",
+            "minimum": 0
+          },
+          "finished_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Validated producer completion time, Unix epoch milliseconds.",
+            "minimum": 0
+          },
+          "frame_ms": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested per-step duration in milliseconds.",
+            "minimum": 0
+          },
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Capture height in pixels.",
+            "minimum": 0
+          },
+          "hold_frames": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Actual newest-step hold frame count.",
+            "minimum": 0
+          },
+          "input_frames": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Screenshot frames written to encoder input.",
+            "minimum": 0
+          },
+          "lat": {
+            "type": "number",
+            "format": "double",
+            "description": "Requested center latitude in degrees."
+          },
+          "lon": {
+            "type": "number",
+            "format": "double",
+            "description": "Requested center longitude in degrees."
+          },
+          "mode": {
+            "type": "string",
+            "description": "Effective capture mode."
+          },
+          "output_fps_den": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Exact output frame rate denominator.",
+            "minimum": 0
+          },
+          "output_fps_num": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Exact output frame rate numerator.",
+            "minimum": 0
+          },
+          "overlay": {
+            "type": "string",
+            "description": "Requested Windy overlay."
+          },
+          "premium_requested": {
+            "type": "boolean",
+            "description": "Whether Premium authentication was required."
+          },
+          "radar_end_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Newest retained Windy radar timestamp, Unix epoch milliseconds.",
+            "minimum": 0
+          },
+          "radar_start_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Oldest retained Windy radar timestamp, Unix epoch milliseconds.",
+            "minimum": 0
+          },
+          "started_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Capture start time, Unix epoch milliseconds.",
+            "minimum": 0
+          },
+          "steps_kept": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Distinct steps retained by the producer in step mode.",
+            "minimum": 0
+          },
+          "timing": {
+            "type": "string",
+            "description": "Step duration selection rule."
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Capture width in pixels.",
+            "minimum": 0
+          },
+          "zoom": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested integer map zoom.",
             "minimum": 0
           }
         }

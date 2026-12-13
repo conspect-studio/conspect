@@ -84,6 +84,8 @@ pub mod cdp_wire;
 #[cfg(unix)]
 pub mod fetch;
 #[cfg(unix)]
+pub mod preview;
+#[cfg(unix)]
 pub mod resource;
 #[cfg(unix)]
 pub mod runner;

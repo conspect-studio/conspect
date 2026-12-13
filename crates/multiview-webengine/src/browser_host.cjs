@@ -261,6 +261,38 @@ async function main() {
   };
   let written = 0;
   let report = {capture: req.capture};
+  const previewPath = req.preview_path;
+  const previewEnabled = isWindy && req.preview === true && typeof previewPath === 'string';
+  const previewFrames = [];
+  const PREVIEW_MAX_FRAMES = 24, PREVIEW_MAX_BYTES = 1536 * 1024;
+  let previewBytes = 0, previewSession, previewFailed = false;
+  // Retain sampled compressed frames only through encoding. Never put a CDP
+  // conversion between real-time samples. If full, discard the whole proxy.
+  let sampleBytes = 0;
+  const samples = [];
+  const keepPreview = async (png, timestamp, duration) => {
+    if (!previewEnabled || previewFailed || previewFrames.length >= PREVIEW_MAX_FRAMES) return;
+    try {
+      const deadline = Math.min(Date.now() + 1500, HOST_START + HOST_DEADLINE_MS - 10000);
+      stepPlan.checkDeadline(Date.now(), deadline);
+      const bounded = p => stepPlan.withinDeadline(p, deadline);
+      if (!previewSession) {
+        const {targetId: previewTarget} = await bounded(cdp.send('Target.createTarget', {url:'about:blank', background:true}));
+        previewSession = (await bounded(cdp.send('Target.attachToTarget', {targetId:previewTarget, flatten:true}))).sessionId;
+        await bounded(cdp.send('Page.enable', {}, previewSession));
+      }
+      const dataUrl = 'data:image/png;base64,' + png.toString('base64');
+      const expression = `(async()=>{const i=new Image();i.src=${JSON.stringify(dataUrl)};await i.decode();const c=document.createElement('canvas');c.width=480;c.height=270;const x=c.getContext('2d',{alpha:false});x.drawImage(i,0,0,480,270);return c.toDataURL('image/jpeg',0.62).split(',')[1]})()`;
+      const result = await bounded(cdp.send('Runtime.evaluate', {expression, awaitPromise:true, returnByValue:true}, previewSession));
+      const encoded = result.result?.value;
+      if (typeof encoded !== 'string' || encoded.length > 350 * 1024) { previewFailed = true; previewFrames.length = 0; return; }
+      const jpeg = Buffer.from(encoded, 'base64');
+      if (!jpeg.length || jpeg.length > 256 * 1024 || previewBytes + jpeg.length > PREVIEW_MAX_BYTES) { previewFailed = true; previewFrames.length = 0; return; }
+      previewBytes += jpeg.length;
+      previewFrames.push({image_base64: jpeg.toString('base64'), duration_ms: duration,
+        ...(timestamp === null ? {} : {radar_timestamp_ms: timestamp})});
+    } catch { previewFailed = true; previewFrames.length = 0; /* Preview is best effort; never fail the capture. */ }
+  };
   if (steps) {
     // Radar STEP loop: drive the page's own timeline, never wall-clock recording.
     if (isWindy) {
@@ -315,17 +347,32 @@ async function main() {
       shots.push({t, png, hash: crypto.createHash('sha256').update(png).digest('hex')});
     }
     const {kept, dropped} = stepPlan.dedupe(shots);
-    const plan = stepPlan.planFrames({timestamps: kept.map(k => k.t), timing: req.timing,
+    const keptTimestamps = kept.map(k => k.t);
+    const plan = stepPlan.planFrames({timestamps: keptTimestamps, timing: req.timing,
       frameMs: req.frame_ms, endHoldMs: req.end_hold_ms, fps: req.fps});
+    if (previewEnabled) {
+      // Include both ends even for the 48-step maximum. Sum the encoded
+      // repeats, not the radar wall-clock intervals, for sampled playback.
+      const size = Math.min(kept.length, PREVIEW_MAX_FRAMES);
+      const selected = Array.from({length:size}, (_,i)=>Math.round(i*(kept.length-1)/(size-1)));
+      for (let j = 0; j < selected.length; j++) {
+        const idx = selected[j], end = selected[j + 1] ?? kept.length;
+        const count = plan.counts.slice(idx, end).reduce((a, b) => a + b, 0);
+        await keepPreview(kept[idx].png, kept[idx].t, Math.round(count * 1000 / req.fps));
+      }
+      if (previewFailed || previewFrames.length !== selected.length) { previewFailed = true; previewFrames.length = 0; }
+    }
     for (let i = 0; i < kept.length; i++)
       for (let r = 0; r < plan.counts[i]; r++) { await writeFrame(kept[i].png); written++; }
     report = {capture: 'steps', steps_found: timeline.length, steps_kept: kept.length,
       steps_dropped_duplicate: dropped, timing: req.timing, frame_ms: req.frame_ms,
-      end_hold_ms: req.end_hold_ms, hold_frames: plan.holdFrames};
-  } else for (let i = 0; i < req.frames; i++) {
+      end_hold_ms: req.end_hold_ms, hold_frames: plan.holdFrames,
+      radar_start_ms: keptTimestamps[0], radar_end_ms: keptTimestamps[keptTimestamps.length - 1]};
+  } else for (let i = 0, start = performance.now(); i < req.frames; i++) {
     // Authored templates can expose this hook for deterministic capture.
     if (isWindy) {
-      await sleep(Math.round(1000 / req.fps));
+      const remaining = start + i * 1000 / req.fps - performance.now();
+      if (remaining > 0) await sleep(remaining);
       const check = await send('Runtime.evaluate', {expression:windyTemplate.statusExpression(req.source.view.overlay),returnByValue:true});
       const state = JSON.parse(check.result?.value || '{}');
       if (state.noData || state.overlay !== req.source.view.overlay || state.tilesPending !== 0)
@@ -338,13 +385,23 @@ async function main() {
       awaitPromise: true, returnByValue: true});
     if (tick.exceptionDetails) throw new Error('template frame hook failed');
     await assertClean();
-    await writeFrame(await screenshot());
+    const framePng = await screenshot();
+    const previewStride = Math.max(1, Math.ceil(req.frames / PREVIEW_MAX_FRAMES));
+    if (previewEnabled && i % previewStride === 0) {
+      const count = Math.min(previewStride, req.frames - i);
+      sampleBytes += framePng.length;
+      if (sampleBytes > 32 * 1024 * 1024) { previewFailed = true; samples.length = 0; }
+      if (!previewFailed) samples.push({png:framePng, duration:Math.round((i+count)*1000/req.fps)-Math.round(i*1000/req.fps)});
+    }
+    await writeFrame(framePng);
     written++;
   }
   if (written < 2 || written > stepPlan.LIMITS.maxFrames) throw new Error('invalid capture limits');
   encoder.stdin.end();
   await inputComplete;
   await encoderExit;
+  for (const sample of samples) await keepPreview(sample.png, null, sample.duration);
+  samples.length = 0;
   movColor.tagLimitedSrgb(spool);
   // Actually written frames must equal encoded frames, with real alpha.
   if (fs.statSync(spool).size >= SPOOL_MAX) throw new Error('encoded size limit');
@@ -369,6 +426,15 @@ async function main() {
     rs.pipe(process.stdout, {end: false});
   });
   try { fs.unlinkSync(spool); } catch {}
+  if (previewEnabled && previewFrames.length) {
+    try {
+      const payload = Buffer.from(JSON.stringify({frames: previewFrames}));
+      if (payload.length <= PREVIEW_MAX_BYTES * 2) {
+        const fd = fs.openSync(previewPath, 'wx', 0o600);
+        try { fs.writeFileSync(fd, payload); } finally { fs.closeSync(fd); }
+      }
+    } catch { /* The private workspace owns cleanup. */ }
+  }
   process.stderr.write(JSON.stringify({event: 'capture_complete', frames: written, output_frames: expected,
     ...(conform === null ? {} : {output_cadence: conform}), ...report,
     fps: req.fps, width: req.width, height: req.height, codec: 'ffv1', alpha,

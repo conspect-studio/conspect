@@ -9,7 +9,7 @@
 )]
 use multiview_webengine::{
     artifact::{ArtifactStore, Limits, Provenance},
-    capture::{Background, Capture, Tools},
+    capture::{Background, Capture, Tools, WindyView},
     runner::{run_capture, Control},
 };
 use std::{
@@ -37,7 +37,7 @@ const ESCAPE: &str = r#"escape() {
   fi
   exec perl -MPOSIX -e 'my $m = shift; my $s = POSIX::setsid(); die "setsid: $!" if !defined $s || $s < 0; open(my $f, ">", "$m.tmp") or die; print $f "$$\n"; close($f) or die; rename("$m.tmp", $m) or die; exec(@ARGV) or die' "$m" "$@"
 }"#;
-const DONE: &str = r#"printf '{"event":"capture_complete","frames":5}\n' >&2"#;
+const DONE: &str = r#"printf '{"event":"capture_complete","frames":5,"output_frames":5}\n' >&2"#;
 
 struct Env {
     dir: tempfile::TempDir,
@@ -177,6 +177,65 @@ fn leaked_private_dirs() -> usize {
                 .starts_with("conspect-web-")
         })
         .count()
+}
+
+#[test]
+fn valid_completion_persists_only_nonsecret_windy_facts() {
+    let _g = serial();
+    let mut e = env(&format!(
+        "{ESCAPE}\ncat >/dev/null\nprintf ftyp-moov-bytes\n{DONE}"
+    ));
+    let capture = Capture {
+        width: 1280,
+        height: 720,
+        fps: 5,
+        frames: 5,
+        document: String::new(),
+        windy: Some(WindyView {
+            lat: 12.5,
+            lon: -33.0,
+            zoom: 6,
+            overlay: "wind".into(),
+            terms_accepted: true,
+            require_premium: true,
+            credentials: None,
+        }),
+        background: Background::Opaque,
+        capture: multiview_webengine::capture::CaptureOptions::default(),
+        output_cadence: None,
+    };
+    let artifact = run_capture(
+        &mut e.store,
+        prov(),
+        1000,
+        &e.tools,
+        &capture,
+        Control {
+            cancelled: &AtomicBool::new(false),
+            deadline: Instant::now() + Duration::from_secs(10),
+        },
+        |_| true,
+    )
+    .unwrap();
+    let facts = artifact.windy.unwrap();
+    assert_eq!(
+        (facts.overlay.as_str(), facts.lat, facts.lon, facts.zoom),
+        ("wind", 12.5, -33.0, 6)
+    );
+    assert_eq!(
+        (facts.width, facts.height, facts.premium_requested),
+        (1280, 720, true)
+    );
+    assert_eq!(
+        (
+            facts.input_frames,
+            facts.encoded_frames,
+            facts.output_fps_num,
+            facts.output_fps_den
+        ),
+        (5, 5, 5, 1)
+    );
+    assert!(facts.started_at_ms > 0 && facts.finished_at_ms >= facts.started_at_ms);
 }
 
 #[test]

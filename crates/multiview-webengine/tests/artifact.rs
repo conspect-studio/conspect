@@ -22,6 +22,29 @@ fn commit(store: &mut ArtifactStore, generation: u64) -> Artifact {
     pending.complete().unwrap()
 }
 #[test]
+fn artifact_lookup_is_exact_and_owner_scoped() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = &mut ArtifactStore::open(dir.path(), limits()).unwrap();
+    let artifact = commit(store, 1);
+    let found = store.get(&artifact.id, "owner").unwrap();
+    assert_eq!(found.id, artifact.id);
+    assert_eq!(found.provenance.owner, "owner");
+    assert!(store.get(&artifact.id, "other-owner").is_none());
+}
+
+#[test]
+fn old_manifest_without_windy_facts_remains_compatible() {
+    let mut value = serde_json::to_value(commit(
+        &mut ArtifactStore::open(tempfile::tempdir().unwrap().path(), limits()).unwrap(),
+        1,
+    ))
+    .unwrap();
+    value.as_object_mut().unwrap().remove("windy");
+    let restored: Artifact = serde_json::from_value(value).unwrap();
+    assert!(restored.windy.is_none());
+}
+
+#[test]
 fn disk_restart_refresh_and_pin() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = ArtifactStore::open(dir.path(), limits()).unwrap();
