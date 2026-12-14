@@ -91,7 +91,7 @@ never run it.
 
 ```sh
 # setup (operator): start the owned adb server and the dedicated AVD with the official tools
-adb -L tcp:127.0.0.1:5037 nodaemon server   # or your usual adb server; keep it running
+adb -L tcp:localhost:5037 nodaemon server   # or your usual adb server; keep it running
 emulator -avd <your-tv-avd> -port 5554      # or start it from Android Studio's Device Manager
 adb devices                                  # confirm the emulator-<port> serial is listed
 
