@@ -4,7 +4,7 @@ Status: **design and evidence contract; no benchmark results claimed**. This doc
 
 ## Production point
 
-A runtime change for this issue ships only when the exact reviewed commit runs on mda001 and passes the live service, UI, health and media checks in the [deploy and rollback runbook](../runbooks/production-deploy-and-rollback.md). A documentation-only change does not alter the running service.
+A runtime change for this issue ships only after the reviewed change is merged and the merged commit containing it is deployed on mda001, then passes the live service, UI, health and media checks in the [deploy and rollback runbook](../runbooks/production-deploy-and-rollback.md). With a squash merge, the deployed SHA will differ from the reviewed source commit; record the deployed SHA and verify that it is an ancestor of `main`. A documentation-only change does not alter the running service.
 
 ## Existing evidence and limits
 
@@ -48,7 +48,7 @@ This probe records what the unmodified binary did on the development build host.
 
 - Source `1ade3f280`; `cargo build --locked --release -p multiview-cli --features ffmpeg,overlay`; rustc 1.99.1; binary SHA-256 `11910bd343881de35162d6779d0621a80f43b1d0d52263d9cd08a18a2e870f85`.
 - Host: shared build container, Intel Xeon Gold 6132, 56 logical CPUs, 251 GiB RAM, kernel 6.12.121+deb13-amd64, FFmpeg 7.1.5, no `/dev/dri` or `/dev/nvidia*`. One-minute load average was 82 to 87 from unrelated work.
-- Config per run: N `bars` sources in a square grid, 1280x720 at 30000/1001, one `mpeg2video` HLS output, `multiview run --ticks 150`. Every source uses the same synthetic pattern.
+- Config per run: N `bars` sources in a square grid, 1280x720 at 30000/1001, one `mpeg2video` HLS output, `multiview run --ticks 150`. `--ticks` uses `BlockForExact`: it blocks for each requested tick and cannot drop frames. Thus `faltered=dropped>0` being false in the report is not continuity evidence; these probes must not be presented as continuity passes. Every source uses the same synthetic pattern.
 - One run per row. CPU time and peak RSS are `wait4` values for the single process.
 
 | Inputs | Exit | Wall s | User CPU s | System CPU s | Peak RSS KiB | Program report |
@@ -60,7 +60,7 @@ This probe records what the unmodified binary did on the development build host.
 
 The 64-input failure is one observation on an overloaded host. Its cause is not established; reproduce it on an idle host before you treat it as a product defect. CPU time differs between rows, but this single run/configuration cannot separate the effects of host contention from input cardinality. No per-input cost or contribution from either factor follows from this table.
 
-Not measured: 4 or 16 outputs, distinct keys, GPU paths, instrumentation on/off (no census exists), per-bus counters, allocations, retained bytes, queue age, decoded continuity, PTS/DTS, and paired before/after results.
+Reproducibility artifacts unavailable: the exact generated config, raw command output, raw `wait4` records, and machine-readable summary were not preserved. They cannot be reconstructed reliably from this narrative, and none are supplied or inferred here. Not measured: 4 or 16 outputs, distinct keys, GPU paths, instrumentation on/off (no census exists), per-bus counters, allocations, retained bytes, queue age, decoded continuity, PTS/DTS, and paired before/after results.
 
 ## Current status
 
