@@ -12113,6 +12113,10 @@ msgstr "Sample rate (Hz)"
 msgid "Samples too slow. Watch fewer inputs."
 msgstr "Samples too slow. Watch fewer inputs."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Satellite history requires Premium. Turn History off to capture the current image or a nowcast."
+msgstr "Satellite history requires Premium. Turn History off to capture the current image or a nowcast."
+
 #: src/pages/WindyWeather.tsx
 msgid "Satellite prediction"
 msgstr "Satellite prediction"

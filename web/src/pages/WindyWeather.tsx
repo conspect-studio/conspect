@@ -246,7 +246,7 @@ export function WeatherTime({ draft: d, onChange }: { draft: Draft; onChange: (d
           <span>
             <Trans>History</Trans>
           </span>
-          {options([0, 60, 120, 360, 720, 1440], true)}
+          {options([0,  60, 120, 360, 720, 1440], true)}
           <span>{d.overlay === 'radar' ? t`Radar prediction` : t`Satellite prediction`}</span>
           {options([0, 15, 30, 60], false)}
           <small>

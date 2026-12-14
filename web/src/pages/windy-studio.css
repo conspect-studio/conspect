@@ -316,3 +316,17 @@ html:not(.dark) :is([data-testid='windy-capture-studio'], .wx-picker, .wx-sessio
     grid-column: 1/-1;
   }
 }
+
+@media (max-width: 900px) {
+  .wx-session-bar > input {
+    flex-basis: 100%;
+  }
+}
+html:not(.dark) [data-approved-page='media'] .wx-delivery > div:first-child > span.rounded {
+  color: white;
+  background: #163c59;
+}
+html:not(.dark) [data-approved-page='media'] .wx-delivery > p.rounded {
+  color: #673800;
+  background: #fff1d7;
+}

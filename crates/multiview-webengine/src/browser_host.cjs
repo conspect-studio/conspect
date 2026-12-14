@@ -331,9 +331,7 @@ async function main() {
     const shots = [];
     const phaseDeadline = HOST_START + HOST_DEADLINE_MS - 10000;
     const statusExpr = windyTemplate.statusExpression(expectedOverlay ?? 'radar',isWindy);
-    let previousClock;
     for (const t of timeline) {
-      let displayedClock;
       // Every awaited call of this step races min(step budget, phase cutoff), so a
       // stalled page fails the job instead of overrunning on per-command timeouts.
       const deadline = stepPlan.stepDeadline(Date.now(), phaseDeadline, STEP_DEADLINE_MS);
@@ -345,10 +343,7 @@ async function main() {
           throw new Error('Windy Premium session lost');
         // Request state alone does not prove the displayed map advanced. The
         // visible clock remains in the DOM beneath the capture-only style.
-        if (weatherKind === 'observed') {
-          displayedClock = state?.time?.split(' - ')[0]?.trim();
-          if (!displayedClock || displayedClock === previousClock) return false;
-        }
+        if (weatherKind === 'observed' && !stepPlan.clockMatches(state?.time, t)) return false;
         return stepPlan.stepQuiet(state, t, expectedOverlay, inflight.size, expectedModel);
       };
       // The settling window starts at the set: a previous step's network activity
@@ -379,7 +374,6 @@ async function main() {
         }
         await bounded(sleep(50));
       }
-      previousClock = displayedClock;
       shots.push({t, png, hash: crypto.createHash('sha256').update(png).digest('hex')});
     }
     const {kept, dropped} = stepPlan.dedupe(shots);

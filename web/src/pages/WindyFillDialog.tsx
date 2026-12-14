@@ -413,7 +413,9 @@ export function WindyFillDialog({
     : draft.frames;
   const capExceeded = nominal > CAP;
   const needsPremium =
-    kind === 'observed' && draft.history > 60 && !(draft.premium && caps.data?.premium_available);
+    kind === 'observed' &&
+    draft.history > (draft.overlay === 'satellite' ? 0 : 60) &&
+    !(draft.premium && caps.data?.premium_available);
   const invalid =
     !weatherValid(draft) ||
     !Number.isInteger(draft.fps) ||
@@ -1051,7 +1053,16 @@ export function WindyFillDialog({
               {caps.data?.premium_available && draft.premium ? t`PREMIUM` : t`PUBLIC`}
             </span>
           </div>
-          <WeatherPicker draft={draft} onChange={setDraft} />
+          <WeatherPicker
+            draft={draft}
+            onChange={(next) => {
+              setDraft(
+                next.overlay === 'satellite' && !(next.premium && caps.data?.premium_available)
+                  ? { ...next, history: 0, forecast: 0, capture: 'realtime' }
+                  : next,
+              );
+            }}
+          />
           <LocationSearch
             choose={(lat, lon) => {
               setDraft((d) => ({ ...d, lat, lon }));
@@ -1134,7 +1145,11 @@ export function WindyFillDialog({
           <WeatherTime draft={draft} onChange={setDraft} />
           {needsPremium ? (
             <p className="vt-warning" role="alert">
-              <Trans>History beyond 1 hour needs Windy Premium. Enable Premium or choose 1 hour or less.</Trans>
+              {draft.overlay === 'satellite' ? (
+                t`Satellite history requires Premium. Turn History off to capture the current image or a nowcast.`
+              ) : (
+                <Trans>History beyond 1 hour needs Windy Premium. Enable Premium or choose 1 hour or less.</Trans>
+              )}
             </p>
           ) : kind === 'observed' && !(draft.premium && caps.data?.premium_available) ? (
             <p className="text-xs">
@@ -1527,8 +1542,8 @@ export function WindyFillDialog({
                 {t`Every ${minutes} min`}
               </DialogDescription>
               <p>
-                {layerOf(draft.overlay)?.name} · {productOf(draft.model)?.name} · {draft.lat}, {draft.lon} ·{' '}
-                {t`Zoom ${draft.zoom}`} · {width} × {width === 1920 ? 1080 : 720}
+                {layerOf(draft.overlay)?.name} · {draft.model ? (productOf(draft.model)?.name ?? draft.model) + ' · ' : ''}
+                {draft.lat}, {draft.lon} · {t`Zoom ${draft.zoom}`} · {width} × {width === 1920 ? 1080 : 720}
               </p>
               <p>{weatherSummary}</p>
               <p className="rounded bg-[#302619] p-3 text-amber-200">

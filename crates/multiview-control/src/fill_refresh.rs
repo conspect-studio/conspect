@@ -1092,8 +1092,8 @@ pub fn spec_from_config(fill: &multiview_config::MediaFill) -> Result<FillSpec, 
         Some(mf::ParamValue::Bool(premium)) => !premium,
         _ => return Err("view.params.premium must be a boolean".into()),
     };
-    if public && history_minutes.is_some_and(|m| m > 60) {
-        return Err("Windy history longer than one hour requires premium = true".into());
+    if public && history_minutes.is_some_and(|m| m > if overlay == "satellite" { 0 } else { 60 }) {
+        return Err("This Windy history requires premium = true".into());
     }
     let forecast_minutes =
         weather_minutes(view.params.get("forecast_minutes"), "forecast_minutes")?;

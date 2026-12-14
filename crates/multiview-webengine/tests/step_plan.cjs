@@ -182,3 +182,20 @@ test('a requested short forecast never silently produces observations only',()=>
  const sparse={timestamps:[...calendar.dataTsArray,NOW+60*MIN],dataTsArray:calendar.dataTsArray};
  assert.throws(()=>sp.weatherSteps(sparse,{max_steps:12,history_minutes:60,forecast_minutes:15},'observed',NOW),/range unavailable/);
 });
+
+test('observed clock must match the actual requested local minute not just change',()=>{
+ const t = new Date(2026,11,14,15,7,53).getTime();
+ assert.ok(sp.clockMatches('3:07 PM - 12m ago', t));
+ assert.ok(sp.clockMatches('15:07 - in 30m', t));
+ assert.ok(sp.clockMatches('15:07', t+500));
+ for(const label of ['3:08 PM','3:07 AM','15:06',null,''])assert.ok(!sp.clockMatches(label,t));
+});
+test('public satellite excludes hatched archive, even inside the provider history cutoff',()=>{
+ const c={...calendar,premiumEnd:NOW-60*MIN};
+ const req={max_steps:6,overlay:'satellite',history_minutes:60,forecast_minutes:60,require_premium:false};
+ assert.throws(()=>sp.weatherSteps(c,req,'observed',NOW),/Premium/);
+ assert.throws(()=>sp.weatherSteps(c,{...req,history_minutes:20},'observed',NOW),/Premium/);
+ const shots=sp.weatherSteps(c,{...req,history_minutes:0},'observed',NOW);
+ assert.equal(shots[0],NOW);
+ assert.equal(shots.at(-1),NOW+60*MIN);
+});

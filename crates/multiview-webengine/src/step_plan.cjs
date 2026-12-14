@@ -61,7 +61,10 @@ function weatherSteps(calendar, options, kind, now = Date.now()) {
   // Public radar imagery older than the provider cutoff is a hatched
   // Premium placeholder. Never publish it, including the oldest partial slot.
   const limited = kind === 'observed' && options.require_premium === false;
-  if (limited && (history > 60 || !Number.isSafeInteger(calendar.premiumEnd)))
+  // Public satellite imagery can show hatching before the generic one-hour
+  // boundary. Only use the latest public satellite observation. Historical satellite needs Premium.
+  const publicMinutes = options.overlay === 'satellite' ? 0 : 60;
+  if (limited && (history > publicMinutes || !Number.isSafeInteger(calendar.premiumEnd)))
     throw new Error('Windy history requires Premium');
   const window = available.filter(t => t >= start && t <= end && (!limited || t > calendar.premiumEnd));
   if ((forecast && !window.some(t => t > anchor)) || (history && !window.some(t => t < anchor)))
@@ -148,6 +151,15 @@ function withinDeadline(promise, deadline, now = Date.now()) {
 }
 // The page is quiescent for step `t`: timestamp applied, no pending tile, no
 // "No data", the expected overlay, and no tracked tile request in flight.
+// Windy formats time in the local zone of its isolated browser process,
+// which inherits the same time zone as this host. Never parse the relative text.
+function clockMatches(text,t) {
+  const m = typeof text === 'string' && /^(\d{1,2}):(\d{2})(?:\s*([AP]M))?(?:\s*-|$)/i.exec(text.trim());
+  if (!m) return false;
+  const local = new Date(t);
+  const hour = m[3] ? Number(m[1]) % 12 + (m[3].toUpperCase()==='PM'?12:0) : Number(m[1]);
+  return hour === local.getHours() && Number(m[2]) === local.getMinutes();
+}
 function stepQuiet(state, t, overlay, inflight, model = null) {
   return !!state && state.timestamp === t && state.tilesPending === 0 && !state.noData
     && (overlay === null || state.overlay === overlay) && (model === null || state.model === model) && inflight === 0;
@@ -168,5 +180,5 @@ function settleTracker(settleMs) {
   };
 }
 
-module.exports = {LIMITS, validateOptions, selectSteps, weatherSteps, currentWeather, dedupe, durations, planFrames, framesAt,
+module.exports = {clockMatches, LIMITS, validateOptions, selectSteps, weatherSteps, currentWeather, dedupe, durations, planFrames, framesAt,
   STEP_TIMEOUT, stepDeadline, checkDeadline, withinDeadline, stepQuiet, settleTracker};
