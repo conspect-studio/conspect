@@ -73,6 +73,16 @@ test('proportional timing follows real gaps, mean frame_ms, clamped', () => {
   assert.deepStrictEqual(sp.durations(ts, 'equal', 600), [600, 600, 600, 600]);
 });
 
+test('preview durations sum actual planned duration, including end hold', () => {
+  const timestamps = Array.from({length: 12}, (_, i) => 1000 + i * 60000);
+  const p = sp.planFrames({timestamps, timing: 'equal', frameMs: 200, endHoldMs: 1000, fps: 10});
+  const stride = Math.ceil(timestamps.length / 24);
+  const selected = [];
+  for (let i=0; i<timestamps.length; i+=stride) selected.push(i);
+  const durations = selected.map((i,j) => p.counts.slice(i, selected[j+1] ?? timestamps.length).reduce((a,b)=>a+b,0) * 1000 / 10);
+  assert.strictEqual(durations.reduce((a,b)=>a+b,0), 3400);
+});
+
 test('a plan over the 600-frame cap is refused', () => {
   const ts = Array.from({length: 48}, (_, i) => i + 1);
   assert.throws(() => sp.planFrames({timestamps: ts, timing: 'equal', frameMs: 5000, endHoldMs: 0, fps: 30}),

@@ -17382,6 +17382,7 @@ fn build_media_player_boot_with_state(
                     recovered_snapshot.clone(),
                 )),
                 native: Arc::new(multiview_framestore::SwapCell::empty()),
+                telemetry: Arc::new(crate::player::PlayerTelemetry::default()),
                 status: Arc::new(multiview_framestore::SwapCell::from_pointee(
                     crate::player::PlayerStatus::default(),
                 )),
@@ -18810,6 +18811,38 @@ fn fail_exhausted_preroll(
     });
 }
 
+/// A held seek publishes once at the next heartbeat, without changing audio or
+/// opening a play interval. Cued and paused keep their original state.
+#[cfg(feature = "ffmpeg")]
+fn held_frame_action(
+    player: &mut crate::player::MediaPlayer,
+    index: u64,
+    held: bool,
+) -> crate::player::PlayerAction {
+    use crate::player::PlayerAction;
+    if held {
+        if let PlayerAction::Hold { at } = player.on_heartbeat() {
+            return PlayerAction::Publish { at };
+        }
+        return PlayerAction::Ended;
+    }
+    player.on_decoded(index)
+}
+
+#[cfg(feature = "ffmpeg")]
+const fn transport_code(state: crate::player::MediaPlayerState) -> u64 {
+    use crate::player::MediaPlayerState as S;
+    match state {
+        S::Playing => 1,
+        S::Paused => 2,
+        S::Cued => 3,
+        S::Idle => 4,
+        S::Vamping { .. } => 5,
+        S::Ended | S::Holding | S::Black => 6,
+        S::Loading => 7,
+    }
+}
+
 #[cfg(feature = "ffmpeg")]
 #[allow(clippy::too_many_lines)]
 fn player_runtime_body(
@@ -18847,6 +18880,11 @@ fn player_runtime_body(
     };
     let mut last: Arc<Nv12Image> = Arc::clone(na);
     let mut frame_index = 0_u64;
+    // The decoder cursor can point past a seek or a dropped frame. Only a
+    // successfully converted picture may change the deck's observed position.
+    let mut displayed = 0_u64;
+    let mut held_target = None;
+    let mut active_generation = 0_u64;
     // Pending frame-accurate seek target (decode-and-discard after a seek).
     let mut preroll = SeekPreroll::default();
     let mut eof_draining = false;
@@ -18879,12 +18917,19 @@ fn player_runtime_body(
             sleep_interruptible(period, stop);
             continue;
         };
-        let run_now = MediaTime::from_nanos(
-            origin
-                .time()
-                .now_nanos()
-                .saturating_sub(origin.seed_nanos()),
-        );
+        let clock_now = || {
+            MediaTime::from_nanos(
+                origin
+                    .time()
+                    .now_nanos()
+                    .saturating_sub(origin.seed_nanos()),
+            )
+        };
+        let wait_for_release = |tick, now| {
+            let remaining = pacer.wait_ns(tick, now);
+            sleep_interruptible(Duration::from_nanos(remaining.unsigned_abs()), stop);
+        };
+        let run_now = clock_now();
         if first {
             player.start_at(pacer.min_tick(run_now));
             first = false;
@@ -18984,11 +19029,20 @@ fn player_runtime_body(
                 TransportVerb::Play => player.play(last_stamp),
                 TransportVerb::Vamp => player.vamp(last_stamp),
                 TransportVerb::Pause => player.pause(),
-                TransportVerb::Stop => player.stop(),
+                TransportVerb::Stop => {
+                    held_target = None;
+                    player.stop();
+                }
                 TransportVerb::ArmExit | TransportVerb::TakeExit => player.arm_exit(),
                 TransportVerb::CancelExit => player.cancel_exit(),
                 TransportVerb::Cue { frame } => {
                     let target = frame.unwrap_or(player.geometry().in_point());
+                    if !(player.geometry().in_point()..player.geometry().out_point())
+                        .contains(&target)
+                    {
+                        continue;
+                    }
+                    held_target = None;
                     if let Some(clip) = current.as_mut() {
                         #[cfg(test)]
                         seek_barrier::pause_before_seek(runtime);
@@ -19002,6 +19056,8 @@ fn player_runtime_body(
                             warmup_packets = 0;
                             warmup_started = None;
                             frame_index = target;
+                            player.stop();
+                            held_target = Some(target);
                             preroll.arm(target, preroll_budget(runtime, clip.geometry.out_point()));
                         } else {
                             tracing::warn!(player = %plan.id, target, "player cue seek failed; held until next load");
@@ -19014,6 +19070,19 @@ fn player_runtime_body(
                     }
                 }
                 TransportVerb::Seek { frame } => {
+                    if !(player.geometry().in_point()..player.geometry().out_point())
+                        .contains(&frame)
+                        || !matches!(
+                            player.state(),
+                            crate::player::MediaPlayerState::Paused
+                                | crate::player::MediaPlayerState::Cued
+                                | crate::player::MediaPlayerState::Playing
+                                | crate::player::MediaPlayerState::Vamping { .. }
+                        )
+                    {
+                        continue;
+                    }
+                    held_target = None;
                     if let Some(clip) = current.as_mut() {
                         #[cfg(test)]
                         seek_barrier::pause_before_seek(runtime);
@@ -19027,6 +19096,7 @@ fn player_runtime_body(
                             warmup_packets = 0;
                             warmup_started = None;
                             frame_index = frame;
+                            held_target = (!player.is_playing_state()).then_some(frame);
                             preroll.arm(frame, preroll_budget(runtime, clip.geometry.out_point()));
                         } else {
                             tracing::warn!(player = %plan.id, frame, "player seek failed; held until next load");
@@ -19361,6 +19431,15 @@ fn player_runtime_body(
                             reference: current.as_ref().and_then(|clip| clip.reference.clone()),
                         };
                         runtime.binding.store(Arc::new(committed.clone()));
+                        held_target = None;
+                        active_generation = epoch.0;
+                        displayed = frame_index.saturating_sub(1);
+                        runtime.telemetry.commit(
+                            active_generation,
+                            displayed,
+                            transport_code(player.state()),
+                            player.exit_armed(),
+                        );
                         crate::player::publish_status(&runtime.status, |status| {
                             status.after_commit(epoch.0)
                         });
@@ -19406,12 +19485,16 @@ fn player_runtime_body(
         // source frame forever and can leave an idle/held tile frozen while the
         // decoder races arbitrarily far into the future of a paused run clock.
         if !pacer.may_release(player.next_stamp_tick(), run_now) {
-            sleep_interruptible(period, stop);
+            wait_for_release(player.next_stamp_tick(), clock_now());
             continue;
         }
+        if player.is_playing_state() || current.is_none() {
+            held_target = None;
+        }
+        let held_seek = held_target.is_some();
         let action = if current.is_none() {
             player.on_heartbeat_n(na_n)
-        } else if player.is_playing_state() {
+        } else if player.is_playing_state() || held_seek {
             if let Some(clip) = current.as_mut() {
                 let remaining = warmup_started.map_or(
                     crate::player::OpenerConfig::READ_TIMEOUT,
@@ -19461,7 +19544,7 @@ fn player_runtime_body(
                                         }
                                         PrerollAdmit::Publish(index) => {
                                             frame_index = index.saturating_add(1);
-                                            match player.on_decoded(index) {
+                                            match held_frame_action(&mut player, index, held_seek) {
                                                 PlayerAction::Publish { at } => {
                                                     if let Ok(image) = tile_image_with_alpha(
                                                         &mut clip.scaler,
@@ -19469,6 +19552,7 @@ fn player_runtime_body(
                                                         &decoded,
                                                         plan.canvas_color.output_tag(),
                                                     ) {
+                                                        displayed = index;
                                                         last = Arc::new(image);
                                                     }
                                                     PlayerAction::Publish { at }
@@ -19514,6 +19598,7 @@ fn player_runtime_body(
                                     {
                                         tracing::warn!(player = %plan.id, "player decoder warm-up budget exhausted; paused");
                                         player.pause();
+                                        held_target = None;
                                     }
                                     // No output frame means no stamp advance or stale republish.
                                     continue;
@@ -19543,7 +19628,7 @@ fn player_runtime_body(
                             player.pause();
                         }
                         match clip.decoder.receive_frame() {
-                            Ok(Some(decoded)) if player.is_playing_state() => {
+                            Ok(Some(decoded)) if player.is_playing_state() || held_seek => {
                                 eof_drained_frames = eof_drained_frames.saturating_add(1);
                                 let actual = frame_index_of(
                                     &decoded,
@@ -19569,7 +19654,7 @@ fn player_runtime_body(
                                     }
                                     PrerollAdmit::Publish(index) => {
                                         frame_index = index.saturating_add(1);
-                                        match player.on_decoded(index) {
+                                        match held_frame_action(&mut player, index, held_seek) {
                                             PlayerAction::Publish { at } => {
                                                 if let Ok(image) = tile_image_with_alpha(
                                                     &mut clip.scaler,
@@ -19577,6 +19662,7 @@ fn player_runtime_body(
                                                     &decoded,
                                                     plan.canvas_color.output_tag(),
                                                 ) {
+                                                    displayed = index;
                                                     last = Arc::new(image);
                                                 }
                                                 PlayerAction::Publish { at }
@@ -19698,6 +19784,7 @@ fn player_runtime_body(
                                                             &decoded,
                                                             plan.canvas_color.output_tag(),
                                                         ) {
+                                                            displayed = index;
                                                             last = Arc::new(image);
                                                         }
                                                         PlayerAction::Publish { at }
@@ -19736,6 +19823,12 @@ fn player_runtime_body(
         } else {
             player.on_heartbeat()
         };
+        // Preroll discards and decoder warm-up continue above. On the first
+        // completed attempt (success or failure) return to heartbeat-only hold.
+        if held_seek {
+            held_target = None;
+            preroll.clear();
+        }
         let at = match action {
             PlayerAction::Publish { at } | PlayerAction::Hold { at } => at,
             PlayerAction::Ended | PlayerAction::SeekFlushTo { .. } => {
@@ -19758,6 +19851,14 @@ fn player_runtime_body(
         {
             plan.store
                 .publish_arc_with_source_time(Arc::clone(&last), at, None);
+            if current.is_some() {
+                runtime.telemetry.publish(
+                    active_generation,
+                    displayed,
+                    transport_code(player.state()),
+                    player.exit_armed(),
+                );
+            }
             #[cfg(test)]
             if let Some(observer) = &runtime.observer {
                 let _ = observer.try_send((at, run_now, Arc::clone(&last)));
@@ -19774,7 +19875,13 @@ fn player_runtime_body(
             armed_anchor.unwrap_or(last_stamp),
             &mut last_audio_control,
         );
-        sleep_interruptible(period, stop);
+        // Decode and scale consume part of the period. Sleeping a full frame
+        // here made a 33 ms cadence plus 12 ms work run at ~22 fps (#811).
+        if current.is_some() {
+            wait_for_release(player.next_stamp_tick(), clock_now());
+        } else {
+            sleep_interruptible(period, stop);
+        }
     }
 }
 
@@ -32769,6 +32876,19 @@ loop_default = true
         );
         let more = rig.drive(first + n, 5);
         assert_eq!(more.len(), 5);
+        let telemetry = rig
+            .runtime
+            .telemetry
+            .sample(1)
+            .expect("committed telemetry remains readable");
+        assert_eq!(
+            telemetry.1, 3,
+            "a successful held seek must never start playback"
+        );
+        assert!(
+            telemetry.0 < 30,
+            "position remains within the committed clip"
+        );
         assert!(
             rig.shutdown().is_none(),
             "clean handoff after barrier release"
@@ -33017,6 +33137,24 @@ loop_default = true
             rig.handle.control_bus.load().clip_epoch.0 >= 1 && rig.runtime.native.load().is_some()
         });
         (rig, rx)
+    }
+
+    #[test]
+    fn held_jog_shows_target_without_starting_playback() {
+        let _budget = crate::player::budget_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let (path, spec) = gop_clip(dir.path(), "held.mov", 10, 0);
+        let (rig, rx) = start_with_clip(ClipSpec::new(&path, LoadThen::Cue));
+        rig.handle.mailbox.submit(TransportVerb::Seek { frame: 13 });
+        let pictures = lumas_for_ticks(&rig, &rx, 60);
+        let landed = pictures
+            .iter()
+            .position(|&y| y == spec.luma_of(13))
+            .expect("jog displays exact frame");
+        assert!(pictures.len() > landed + 1);
+        assert!(pictures[landed..].iter().all(|&y| y == spec.luma_of(13)));
+        assert_eq!(rig.runtime.telemetry.sample(1), Some((13, 3, false)));
+        assert!(rig.shutdown().is_none());
     }
 
     /// Finding A: a runtime-path seek to a NON-keyframe (13; keyframes every

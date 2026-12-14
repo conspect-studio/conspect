@@ -52,6 +52,18 @@ impl OriginPacer {
         run_now.map(|now| self.min_tick(now))
     }
 
+    /// Remaining delay to the next release, never more than one period. A
+    /// stopped origin must remain responsive to mailbox and shutdown requests.
+    #[must_use]
+    pub fn wait_ns(&self, tick: i64, now: MediaTime) -> i64 {
+        let boundary = MediaTime::from_tick(tick.saturating_sub(self.lead), self.cadence);
+        let period = MediaTime::from_tick(1, self.cadence).as_nanos().max(1);
+        boundary
+            .as_nanos()
+            .saturating_sub(now.as_nanos())
+            .clamp(0, period)
+    }
+
     /// Whether a frame stamped at `tick` may be released at `run_now`: true
     /// once `run_now >= from_tick(tick - LEAD)`.
     #[must_use]
@@ -63,6 +75,38 @@ impl OriginPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_is_inside_each_rational_period_not_added_to_it() {
+        let cadence = Rational::new(30_000, 1_001);
+        let pacer = OriginPacer::new(cadence);
+        let mut now = MediaTime::ZERO;
+        for frame in 0..30_000 {
+            let tick = pacer.min_tick(now);
+            assert_eq!(tick, frame + STAMP_LEAD_TICKS);
+            let after_work = MediaTime::from_nanos(now.as_nanos() + 12_000_000);
+            let delay = pacer.wait_ns(tick + 1, after_work);
+            assert!((21_366_666..=21_366_667).contains(&delay));
+            now = MediaTime::from_nanos(after_work.as_nanos() + delay);
+            assert!(pacer.may_release(tick + 1, now));
+        }
+        assert_eq!(now.as_nanos(), 1_001_000_000_000);
+    }
+
+    #[test]
+    fn stalled_clock_stays_bounded_and_overruns_never_accumulate_sleep() {
+        let cadence = Rational::new(25, 1);
+        let pacer = OriginPacer::new(cadence);
+        let next = pacer.min_tick(MediaTime::ZERO) + 1;
+        assert_eq!(pacer.wait_ns(next, MediaTime::ZERO), 40_000_000);
+        assert_eq!(pacer.wait_ns(next + 100, MediaTime::ZERO), 40_000_000);
+        assert_eq!(
+            pacer.wait_ns(next, MediaTime::from_nanos(39_000_000)),
+            1_000_000
+        );
+        assert_eq!(pacer.wait_ns(next, MediaTime::from_nanos(99_000_000)), 0);
+        assert!(!pacer.may_release(next, MediaTime::ZERO));
+    }
 
     #[test]
     fn catch_up_tick_is_releasable_between_clock_boundaries() {

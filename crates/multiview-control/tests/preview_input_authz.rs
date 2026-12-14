@@ -64,8 +64,34 @@ impl PreviewProvider for SpyPreview {
         Some(vec![0xff, 0xd8, 0xff])
     }
 
+    fn input_sample(&self, id: &str, quality: u8) -> Option<(Vec<u8>, Option<i64>)> {
+        self.input_jpeg(id, quality)
+            .map(|jpeg| (jpeg, (id == "fresh").then_some(123)))
+    }
+
     fn input_ids(&self) -> Vec<String> {
         self.ids.clone()
+    }
+}
+
+#[tokio::test]
+async fn preview_only_attests_to_fresh_pictures() {
+    let h = harness_with(|s| s.with_preview(SpyPreview::with_ids(&["fresh", "held"])));
+    for (id, expected) in [("fresh", Some("123")), ("held", None)] {
+        let path = format!("/api/v1/preview/inputs/{id}.jpg");
+        let mut request = get(&path, OPERATOR_TOKEN);
+        request
+            .headers_mut()
+            .insert("x-multiview-observe", "1".parse().unwrap());
+        let response = send(&h.router, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-multiview-frame-ns")
+                .map(|v| v.to_str().unwrap()),
+            expected
+        );
     }
 }
 

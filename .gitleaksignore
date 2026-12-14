@@ -61,3 +61,7 @@ e48e977b52c1fc143072ee06d63a95614093c264:docs/contracts/android-app/v1/dpop-proo
 69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:generic-api-key:99
 69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:generic-api-key:112
 69591731a5c5b214a428722837eb810e9c496529:docs/contracts/android-app/v1/dpop-proofs.json:generic-api-key:125
+
+# Issue #797 BLOCKED note: literal 797-live-measurement is a work item label, not a credential.
+# One specific historical line on the #803 branch; no new occurrence is exempt.
+c3ea0c1d97af82cd2432950d6d0d0a5221960e76:docs/operations/web-capture-startup.md:generic-api-key:196

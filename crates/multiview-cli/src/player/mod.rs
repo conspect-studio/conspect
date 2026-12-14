@@ -74,7 +74,7 @@ pub use transport::{
 };
 
 #[cfg(feature = "ffmpeg")]
-pub use handle::{publish_status, PlayerRuntime};
+pub use handle::{publish_status, PlayerRuntime, PlayerTelemetry};
 #[cfg(feature = "ffmpeg")]
 pub use journal::BindingJournal;
 #[cfg(all(test, feature = "ffmpeg"))]
