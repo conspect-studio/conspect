@@ -62,6 +62,8 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       # 'true' when a file the cast playback proof covers changed (job cast-proof).
       cast: ${{ steps.filter.outputs.cast }}
+      # 'true' when monitor-wall worker inputs changed (job monitor-wall).
+      monitorwall: ${{ steps.filter.outputs.monitorwall }}
       # 'true' when the Android TV receiver app changed (job android-tv).
       androidtv: ${{ steps.filter.outputs.androidtv }}
     steps:
@@ -137,6 +139,8 @@ jobs:
             # filter, so several positive patterns would have to ALL match.
             cast:
               - '{crates/multiview-output/src/hls/**,crates/multiview-output/examples/cast_*,crates/multiview-cli/src/cast_output*,crates/multiview-cli/src/cast_output/**,crates/multiview-control/src/cast*,crates/multiview-control/src/cast*/**,crates/multiview-control/src/routes/cast*,tools/cast-proof/**,web/src/cast/**,.github/workflows/ci.yml}'
+            monitorwall:
+              - '{crates/multiview-cli/src/monitor_wall.rs,crates/multiview-cli/src/output_window_registry.rs,.github/workflows/ci.yml}'
             androidtv:
               - '{clients/androidtv/**,docs/contracts/android-app/**,.github/workflows/ci.yml,.github/workflows/android-release.yml}'
 
@@ -800,6 +804,26 @@ jobs:
             2>&1 | tee native-avc-metadata.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' native-avc-metadata.log
           TRIXIE
+
+  # Monitor-wall worker regressions are isolated from the GPL cast proof so
+  # monitor-wall-only changes still run their feature-gated tests.
+  monitor-wall:
+    name: Monitor wall worker tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: changes
+    if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.monitorwall == 'true' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: monitor-wall
+      - name: Test monitor-wall worker with real encoder features
+        run: |
+          set -euo pipefail
+          cargo test --locked -p multiview-cli --features gpl-codecs,moq-output --lib monitor_wall:: 2>&1 | tee monitor-wall-tests.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' monitor-wall-tests.log
 
   # Cast playback proof (ADR-0111, tools/cast-proof/README.md): the REAL engine
   # (libx264 + AAC, 30000/1001) feeds its cast output; headless Chrome plays it
