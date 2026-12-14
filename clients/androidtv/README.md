@@ -73,21 +73,43 @@ dependency list above as its input.
 
 ## Local emulator smoke (opt-in, #830)
 
-`scripts/emulator-smoke.sh` drives a local Android TV (Google APIs x86_64) emulator for the connected tests and an
-install-and-launch smoke. It is not run by CI or Gradle sync. Commands:
+`scripts/emulator-smoke.sh` runs an Android TV emulator smoke for the connected test and a Leanback launch. It is opt-in;
+CI and Gradle sync never run it. The flow is two-sided and no ADB or emulator port crosses the host boundary:
+
+1. **Container** builds the two debug APKs (`build`) and packs only them, with `SHA256SUMS`, into a transfer directory (`pack`).
+2. **Transfer**: copy that directory to the native host over an authenticated, explicit channel. Do not expose ADB.
+3. **Native host** verifies the checksums (`unpack`), checks acceleration and SDK prerequisites (`doctor`), then runs
+   `run <dir>`: an isolated AVD, a fresh emulator home, a private port pair, install, a Leanback launch and the
+   instrumented test, then teardown.
 
 ```sh
-scripts/emulator-smoke.sh doctor   # prerequisites only; safe on any host
-scripts/emulator-smoke.sh build    # assembleDebug + assembleDebugAndroidTest
-scripts/emulator-smoke.sh boot     # start the AVD headless; waits for sys.boot_completed=1
-scripts/emulator-smoke.sh smoke    # adb install both APKs, launch MainActivity, connectedDebugAndroidTest
+# container
+scripts/emulator-smoke.sh build
+scripts/emulator-smoke.sh pack /path/to/transfer
+# native host (after authenticated copy of /path/to/transfer)
+scripts/emulator-smoke.sh doctor
+scripts/emulator-smoke.sh run /path/to/transfer
 ```
 
-Requirements: `/dev/kvm` (hardware acceleration), an emulator package for the host (Linux x86_64 only in the official
-SDK), `adb` runnable on the host, and the SDK in `.sdk/`. ADB and the emulator console stay bound to loopback; do not
-expose them. The harness uses no sudo and no privileged container.
+Images: the official Android TV arm64 image `system-images;android-36;android-tv;arm64-v8a` on an Apple Silicon host
+(macOS) and `system-images;android-36;android-tv;x86_64` on an x86_64 Linux host with KVM. Linux arm64 has no official emulator
+package for this harness and is reported unsupported, not attempted.
 
-Host limits (verified on 2026-12-14, aarch64 dev container, no KVM): the official emulator archive is linux_x64 only and
-`platform-tools` `adb` is x86_64, so `doctor` reports NOT ready and `boot`/`smoke` cannot run there. `build` still works:
-the Gradle debug and androidTest APKs compile on aarch64 with the SDK in `.sdk/`. Run `boot` and `smoke` on an x86_64
-Linux host with KVM or on a Mac with an arm64 Android emulator image.
+Isolation and safety: a fresh `ANDROID_AVD_HOME` and `ANDROID_EMULATOR_HOME` per run (never the shared AVD store); a
+private console/ADB port pair chosen by a bind probe; every `adb` call uses `-s <owned serial>`; inherited ADB routing
+variables (`ADB_SERVER_SOCKET`, `ANDROID_SERIAL`, `ANDROID_ADB_SERVER_PORT`) are ignored. Teardown stops only the emulator
+the run started (SIGTERM, then SIGKILL after a bounded wait) and removes its private state. `avdmanager` gets a finite
+stdin answer. SDK licences must be accepted by an account owner through the official `sdkmanager`; this harness never
+accepts them.
+
+Pass criteria: `sys.boot_completed=1` on the owned serial, ABI matching the image, `am start -W` reporting `Status: ok`
+for `MAIN`+`LEANBACK_LAUNCHER`, the launched activity resumed, and `am instrument -w` reporting `OK` with at least two tests
+from `TsExtractorInstrumentedTest`. Any other result fails with a specific message.
+
+Fake-tool tests (no SDK, emulator or device): `scripts/emulator-smoke.test.sh` covers the good path and the wrong image,
+startup death, a zombie emulator, boot timeout, missing acceleration, unsupported host, failed launch, test failure, zero
+tests, tampered APK and teardown.
+
+Status: the emulator boot, install and instrumented run are **not yet proven live** in this repository. The harness and its
+fake-tool tests are verified; the live proof needs an Apple Silicon macOS host or an x86_64 Linux KVM host with an
+account-owner accepted SDK licence.
