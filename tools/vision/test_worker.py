@@ -10,7 +10,7 @@ from tools.vision.worker import Service
 class Fixture:
     VERSION = 'test'
 
-    def describe(self, jpeg, labels):
+    def describe(self, jpeg, labels, **options):
         assert jpeg == b'pixels'
         return {'summary': 'A green field', 'objects': []}
 

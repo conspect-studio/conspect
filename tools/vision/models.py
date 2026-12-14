@@ -125,7 +125,7 @@ class Models:
         fetch._artifact = offline
         fetch._register_download = offline
 
-    def describe(self, jpeg: bytes, labels: list[str]) -> dict[str, Any]:
+    def describe(self, jpeg: bytes, labels: list[str], *, fields=False, language="en") -> dict[str, Any]:
         if not isinstance(jpeg, bytes) or not jpeg or len(jpeg) > MAX_JPEG_BYTES:
             raise ValueError(f"jpeg must be nonempty bytes no larger than {MAX_JPEG_BYTES}")
         if not isinstance(labels, list) or len(labels) > MAX_LABELS or any(
@@ -141,14 +141,21 @@ class Models:
                 image = ImageOps.exif_transpose(im).convert("RGB")
         except (UnidentifiedImageError, OSError) as exc:
             raise ValueError("invalid JPEG image") from exc
-        raw = self._mirage.describe(image, max_objects=24, max_text_lines=24, max_tokens=320, mask_format="polygons")
+        raw = self._mirage.describe(image, max_objects=24, max_text_lines=24, max_tokens=512, mask_format="polygons", language=language)
         if not isinstance(raw, dict):
             raw = {}
         classification = None
+        form = {}
+        schema = {}
         if labels:
-            choices = self._mirage.extract(image, {"classification": {
-                "type": "string", "enum": labels}})
+            schema["classification"] = {"enum": labels}
+        if fields:
+            schema["headline"] = {"type": "string"}
+            schema["people"] = {"type": "integer", "minimum": 0, "maximum": 32}
+        if schema:
+            choices = self._mirage.extract(image, schema)
             form = choices.get("form", {}) if isinstance(choices, dict) else {}
+        if labels:
             picked = form.get("classification", {}) if isinstance(form, dict) else {}
             if isinstance(picked, str):
                 picked = {"value": picked}
@@ -206,7 +213,18 @@ class Models:
         if relations:
             names = {obj["id"]: obj["name"] for obj in objects}
             summary_parts.append("; ".join(f"{names[r['subject']]} {r['predicate']} {names[r['object']]}" for r in relations))
-        return {"scene": scene, "objects": objects, "text": text, "relations": relations,
+        extra = {}
+        if fields:
+            for key in ("headline", "people"):
+                choice = form.get(key)
+                value = choice.get("value") if isinstance(choice, dict) else None
+                if key == "people":
+                    extra[key] = str(value) if type(value) is int and 0 <= value <= 32 else None
+                else:
+                    extra[key] = _text(value, 256) or None
+                if extra[key] is not None:
+                    summary_parts.append(f"{key}: {extra[key]}")
+        return {**({"fields": extra} if fields else {}), "scene": scene, "objects": objects, "text": text, "relations": relations,
                 "events": events, "classification": classification,
                 "summary": _text(". ".join(part for part in summary_parts if part), 4000)}
 

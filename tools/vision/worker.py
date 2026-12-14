@@ -38,7 +38,9 @@ class Service:
             epoch = data['epoch']
             if options.get('save') and self.store.contains(source, epoch, stamp):
                 return {'error': 'expired'}
-            result = self.models.describe(jpeg, options.get('labels', []))
+            result = self.models.describe(jpeg, options.get('labels', []),
+                                          fields=options.get('fields', False),
+                                          language=options.get('language') or 'en')
             item = dict(source=source, epoch=epoch, pts_ns=stamp, utc_ms=data['utc_ms'], record=result)
             if options.get('save'):
                 return dict(item, id=self.save(item), token='')

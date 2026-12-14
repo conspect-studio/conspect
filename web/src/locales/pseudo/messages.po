@@ -1309,6 +1309,16 @@ msgstr ""
 msgid "Alarms matching the current filter."
 msgstr ""
 
+#. placeholder {0}: date(a.utc)
+#. placeholder {1}: a.message
+#: src/vision/Inspector.tsx
+msgid "Alert · {0} UTC · {1} detected"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Alert phrase (optional)"
+msgstr ""
+
 #: src/layout/components/CellPropertiesPanel.tsx
 msgid "Align"
 msgstr ""
@@ -1329,6 +1339,10 @@ msgstr ""
 
 #: src/pages/SalvosPage.tsx
 msgid "All configured salvos."
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "All dates"
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
@@ -1458,6 +1472,10 @@ msgstr ""
 msgid "Analog clock overlays apply to the running engine immediately when saved or deleted — the face appears, moves, or disappears at the next frame. Other overlay kinds are stored losslessly and go live via config export + restart (this build draws no renderer for them). Each save response declares which applied (X-Multiview-Apply: live or restart)."
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Analysing the frozen frame on this server…"
+msgstr ""
+
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "Analysis unavailable — stale, unbound or invalid measured data."
 msgstr ""
@@ -1472,6 +1490,10 @@ msgstr ""
 
 #: src/pages/DataPage.tsx
 msgid "Anonymised daily product analytics. Opt-in, off by default, and revocable at any time. Separate from the licensing heartbeat — a different pipe, different consent, different data."
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Another analysis is running. Retry shortly."
 msgstr ""
 
 #: src/resources/FormControls.tsx
@@ -2146,6 +2168,10 @@ msgstr ""
 msgid "Box wipe"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Boxes"
+msgstr ""
+
 #: src/components/switcher/KeyerPanel.tsx
 msgid "BR"
 msgstr ""
@@ -2304,6 +2330,7 @@ msgstr ""
 #: src/pages/TallyPage.tsx
 #: src/pages/WindyFillDialog.tsx
 #: src/resources/CrudPage.tsx
+#: src/vision/SearchMetadata.tsx
 msgid "Cancel"
 msgstr ""
 
@@ -2739,6 +2766,10 @@ msgstr ""
 msgid "Check all token pages"
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "Check server availability."
+msgstr ""
+
 #: src/cast/BrowserCastSection.tsx
 msgid "Check that the engine is reachable, then reload this page."
 msgstr ""
@@ -2809,6 +2840,10 @@ msgstr ""
 msgid "Choose an audio feed…"
 msgstr ""
 
+#: src/vision/VisionPanel.tsx
+msgid "Choose an available input."
+msgstr ""
+
 #: src/pages/AudioPage.tsx
 msgid "Choose an input"
 msgstr ""
@@ -2819,6 +2854,10 @@ msgstr ""
 
 #: src/pages/IptvPage.tsx
 msgid "Choose an output or source…"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Choose at most eight short class names, up to 48 bytes each."
 msgstr ""
 
 #: src/pages/SettingsPage.tsx
@@ -2898,6 +2937,7 @@ msgid "Claiming with a code requires licence-server connectivity (not yet wired 
 msgstr ""
 
 #: src/pages/CapabilitiesPage.tsx
+#: src/vision/RecordView.tsx
 msgid "Class"
 msgstr ""
 
@@ -2917,12 +2957,24 @@ msgstr ""
 msgid "Class 2 (controlled reset)"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Class choices"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Class choices (optional)"
+msgstr ""
+
 #: src/pages/RoutingPage.tsx
 msgid "Class-1 — hot, seamless at a frame boundary"
 msgstr ""
 
 #: src/pages/RoutingPage.tsx
 msgid "Class-2 — make-before-break migration (asynchronous)"
+msgstr ""
+
+#: src/vision/RecordView.tsx
+msgid "Classification probabilities"
 msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
@@ -3657,6 +3709,10 @@ msgstr ""
 msgid "Could not delete location"
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "Could not delete metadata for this source."
+msgstr ""
+
 #: src/pages/TallyPage.tsx
 msgid "Could not delete profile"
 msgstr ""
@@ -3827,6 +3883,10 @@ msgstr ""
 
 #: src/pages/LayoutsPage.tsx
 msgid "Could not load this layout's current layers. Close and try again."
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Could not load this metadata record."
 msgstr ""
 
 #: src/pages/SupportPage.tsx
@@ -4075,6 +4135,10 @@ msgstr ""
 
 #: src/pages/docs/ConfigPage.tsx
 msgid "Credentials are referenced, never inlined: <0>auth</0> holds a <1>secret_ref</1> pointer, not a plaintext secret."
+msgstr ""
+
+#: src/vision/VisionPanel.tsx
+msgid "Credentials changed. Reload Monitoring to inspect inputs."
 msgstr ""
 
 #: src/pages/DevicesPage.tsx
@@ -4409,12 +4473,24 @@ msgstr ""
 msgid "Delete {0}? If it is on air it is cut off air."
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "Delete {source} metadata…"
+msgstr ""
+
 #: src/pages/LayoutsPage.tsx
 msgid "Delete layout"
 msgstr ""
 
 #: src/pages/LayoutsPage.tsx
 msgid "Delete layout?"
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Delete metadata"
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Delete metadata for {source}?"
 msgstr ""
 
 #: src/pages/OutputsPage.tsx
@@ -4467,6 +4543,11 @@ msgstr ""
 msgid "Deleted"
 msgstr ""
 
+#. placeholder {0}: String(count)
+#: src/vision/SearchMetadata.tsx
+msgid "Deleted {0} metadata entries for {source}."
+msgstr ""
+
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Derived clip"
 msgstr ""
@@ -4477,6 +4558,10 @@ msgstr ""
 
 #: src/pages/SupportPage.tsx
 msgid "Description"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Description language"
 msgstr ""
 
 #: src/components/broadcast/library/LibraryBrowser.tsx
@@ -5322,6 +5407,10 @@ msgstr ""
 msgid "Enter valid coordinates, zoom and bounded timing before capturing."
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "Enter valid dates. The start date must not be after the end date."
+msgstr ""
+
 #: src/pages/LicencePage.tsx
 msgid "Entitlement"
 msgstr ""
@@ -5340,6 +5429,7 @@ msgid "EPG: {0}"
 msgstr ""
 
 #: src/events/SourceEventsButton.tsx
+#: src/vision/SearchMetadata.tsx
 msgid "Epoch"
 msgstr ""
 
@@ -5497,6 +5587,10 @@ msgstr ""
 msgid "Export configuration"
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "Export JSON metadata"
+msgstr ""
+
 #: src/resources/FormControls.tsx
 msgid "Export not available"
 msgstr ""
@@ -5512,6 +5606,10 @@ msgstr ""
 
 #: src/events/SourceEventsButton.tsx
 msgid "External evidence (test injection or authenticated hook)"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Extract headline and people count"
 msgstr ""
 
 #: src/pages/OverlaysPage.tsx
@@ -5792,6 +5890,10 @@ msgstr ""
 msgid "Frame"
 msgstr ""
 
+#: src/vision/Overlay.tsx
+msgid "Frame annotations"
+msgstr ""
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Frame duration (ms)"
 msgstr ""
@@ -5852,12 +5954,27 @@ msgstr ""
 msgid "From"
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "From · UTC"
+msgstr ""
+
 #: src/devices/FromDevice.tsx
 msgid "From a managed device"
 msgstr ""
 
+#. placeholder {0}: frame.source
+#. placeholder {1}: date(frame.utc_ms)
+#. placeholder {2}: frame.pts_ns
+#: src/vision/Inspector.tsx
+msgid "Frozen · {0} · Captured {1} UTC · Media time {2} ns"
+msgstr ""
+
 #: src/components/broadcast/ProducerStatus.tsx
 msgid "Frozen / stale"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Frozen inspection frame"
 msgstr ""
 
 #: src/pages/ProbesPage.tsx
@@ -6189,6 +6306,10 @@ msgstr ""
 msgid "HDR (high dynamic range) streams use a different brightness curve — PQ or HLG instead of the SDR gamma — and usually the BT.2020 gamut, letting them represent far brighter highlights and deeper shadow detail. An HDR tile dropped onto an SDR canvas without conversion looks dim and grey (its values are being read with the wrong curve), and an SDR tile pushed through an HDR curve blows out."
 msgstr ""
 
+#: src/vision/RecordView.tsx
+msgid "Headline"
+msgstr ""
+
 #: src/docs/registry.ts
 #: src/pages/docs/ContainerPage.tsx
 msgid "Healthcheck"
@@ -6248,6 +6369,10 @@ msgstr ""
 
 #: src/resources/FormControls.tsx
 msgid "Hide {label}"
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Hide details"
 msgstr ""
 
 #: src/pages/WindyRecording.tsx
@@ -6648,12 +6773,24 @@ msgstr ""
 msgid "Inside a production network that already speaks it: NDI."
 msgstr ""
 
+#: src/vision/VisionPanel.tsx
+msgid "Inspect"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Inspect frame"
+msgstr ""
+
 #: src/pages/DeviceDetailPage.tsx
 msgid "Inspect the cached elementary-stream inventory of a configured input (read-only). A bindable stream above becomes an input id once you bind it as a source."
 msgstr ""
 
 #: src/iptv/NetworkDialog.tsx
 msgid "Inspecting the network path…"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Inspection failed. No stale frame is shown."
 msgstr ""
 
 #: src/pages/LicencePage.tsx
@@ -6698,6 +6835,10 @@ msgstr ""
 
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Internet / unmanaged links"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Interval (10–300 seconds)"
 msgstr ""
 
 #: src/pages/AudioPage.tsx
@@ -6937,6 +7078,11 @@ msgstr ""
 
 #: src/vision/VisualRouting.tsx
 msgid "Last request: {last}. Check the destination for the result."
+msgstr ""
+
+#. placeholder {0}: date(lastTime)
+#: src/vision/Inspector.tsx
+msgid "Last sample {0} UTC"
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
@@ -7264,6 +7410,10 @@ msgstr ""
 msgid "Listening, no caller attached"
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "Literal text"
+msgstr ""
+
 #: src/components/routing/SubtitlePatchPanel.tsx
 msgid "live"
 msgstr ""
@@ -7467,6 +7617,10 @@ msgstr ""
 msgid "Loading devices…"
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "Loading full metadata record…"
+msgstr ""
+
 #: src/pages/DataPage.tsx
 msgid "Loading heartbeat status…"
 msgstr ""
@@ -7604,6 +7758,10 @@ msgstr ""
 msgid "Loading tickets…"
 msgstr ""
 
+#: src/vision/VisionPanel.tsx
+msgid "Loading vision tools…"
+msgstr ""
+
 #: src/pages/DashboardPage.tsx
 #: src/pages/graphics/DataView.tsx
 #: src/pages/graphics/PlayoutView.tsx
@@ -7615,12 +7773,20 @@ msgstr ""
 msgid "Local (this city)"
 msgstr ""
 
+#: src/vision/VisionPanel.tsx
+msgid "Local AI predictions · Metadata only. No recording or Program changes."
+msgstr ""
+
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "Local audition — not a program path"
 msgstr ""
 
 #: src/pages/approved/ShowPage.tsx
 msgid "Local clock"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Local vision is unavailable. Check the worker with your administrator."
 msgstr ""
 
 #: src/pages/SourcesPage.tsx
@@ -7893,6 +8059,10 @@ msgstr ""
 msgid "Mask x/y must be whole numbers of 0 or more and width/height at least 1"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Masks"
+msgstr ""
+
 #: src/pages/LoudnessMeter.tsx
 #: src/pages/ProgramMeters.tsx
 msgid "Master gain and mute unavailable. Program metering and loudness appear here once audio telemetry arrives."
@@ -8006,6 +8176,7 @@ msgstr ""
 
 #: src/pages/AuditPage.tsx
 #: src/pages/SystemActionsPage.tsx
+#: src/vision/SearchMetadata.tsx
 msgid "Media time"
 msgstr ""
 
@@ -8049,6 +8220,10 @@ msgstr ""
 
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Metadata for one library asset."
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "metadata results"
 msgstr ""
 
 #: src/pages/RoutingPage.tsx
@@ -8118,6 +8293,7 @@ msgstr ""
 #: src/pages/DeviceDetailPage.tsx
 #: src/pages/DevicesPage.tsx
 #: src/pages/OutputsPage.tsx
+#: src/vision/SearchMetadata.tsx
 msgid "Mode"
 msgstr ""
 
@@ -8738,6 +8914,10 @@ msgstr ""
 msgid "No match"
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "No matches."
+msgstr ""
+
 #: src/iptv/Controls.tsx
 msgid "No matching place."
 msgstr ""
@@ -8764,6 +8944,10 @@ msgstr ""
 
 #: src/pages/graphics/PlayoutView.tsx
 msgid "No monitor source yet — use “Create PVW/PGM sources” below."
+msgstr ""
+
+#: src/vision/RecordView.tsx
+msgid "No objects detected."
 msgstr ""
 
 #: src/pages/DevicesPage.tsx
@@ -8828,6 +9012,10 @@ msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
 msgid "No refresh will be scheduled."
+msgstr ""
+
+#: src/vision/RecordView.tsx
+msgid "No relationships or events."
 msgstr ""
 
 #: src/events/SourceEventsButton.tsx
@@ -8959,6 +9147,10 @@ msgstr ""
 
 #: src/pages/DevicesPage.tsx
 msgid "No temperature reported."
+msgstr ""
+
+#: src/vision/RecordView.tsx
+msgid "No text detected."
 msgstr ""
 
 #: src/pages/SupportPage.tsx
@@ -9243,6 +9435,14 @@ msgstr ""
 
 #: src/pages/AuditPage.tsx
 msgid "Object"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Object selection"
+msgstr ""
+
+#: src/vision/RecordView.tsx
+msgid "Objects"
 msgstr ""
 
 #: src/events/SourceEventsButton.tsx
@@ -9854,6 +10054,10 @@ msgstr ""
 msgid "Pending actions"
 msgstr ""
 
+#: src/vision/RecordView.tsx
+msgid "People"
+msgstr ""
+
 #: src/pages/WindyFillDialog.tsx
 msgid "per loop"
 msgstr ""
@@ -9941,6 +10145,10 @@ msgstr ""
 
 #: src/pages/OutputFormatFields.tsx
 msgid "Picture format and slots"
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Picture PTS"
 msgstr ""
 
 #: src/pages/SourcesPage.tsx
@@ -10147,6 +10355,10 @@ msgstr ""
 
 #: src/pages/graphics/DataView.tsx
 msgid "Précis"
+msgstr ""
+
+#: src/vision/RecordView.tsx
+msgid "Predicted fields"
 msgstr ""
 
 #: src/pages/WindyRecording.tsx
@@ -10640,6 +10852,10 @@ msgstr ""
 msgid "Ranked by probe verdict, quality and flags."
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "Ranked by relevance, not confidence · No recordings attached"
+msgstr ""
+
 #. placeholder {0}: row.id
 #: src/components/switcher/KeyerStrip.tsx
 msgid "Rate in frames for {0}"
@@ -10921,6 +11137,10 @@ msgstr ""
 
 #: src/pages/docs/DocsLayout.tsx
 msgid "Related"
+msgstr ""
+
+#: src/vision/RecordView.tsx
+msgid "Relationships and events"
 msgstr ""
 
 #: src/pages/MeshPage.tsx
@@ -11282,6 +11502,7 @@ msgstr ""
 
 #: src/cast/CastButton.tsx
 #: src/pages/approved/SourcesSurface.tsx
+#: src/vision/Inspector.tsx
 msgid "Retry"
 msgstr ""
 
@@ -11327,6 +11548,10 @@ msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Retry schedule"
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Retry search"
 msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
@@ -11703,6 +11928,10 @@ msgstr ""
 msgid "Save location"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Save metadata"
+msgstr ""
+
 #: src/events/AutomationPanel.tsx
 msgid "Save rule"
 msgstr ""
@@ -11727,6 +11956,7 @@ msgstr ""
 #: src/pages/AudioPage.tsx
 #: src/pages/OutputsPage.tsx
 #: src/resources/CrudPage.tsx
+#: src/vision/Inspector.tsx
 msgid "Saved"
 msgstr ""
 
@@ -11801,6 +12031,10 @@ msgstr ""
 msgid "Scan the canvas out to a local HDMI/DisplayPort screen by KMS <0>connector</0> (a <1>display-kms</1> build), with an optional exact <2>mode</2> override or a <3>forced_mode</3> for screens that report no EDID. The refresh is an exact rational like <4>\"60000/1001\"</4>, never a decimal."
 msgstr ""
 
+#: src/vision/RecordView.tsx
+msgid "Scene"
+msgstr ""
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Schedule choice applied."
 msgstr ""
@@ -11842,8 +12076,16 @@ msgstr ""
 msgid "SDP (Session Description Protocol)"
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "Search"
+msgstr ""
+
 #: src/iptv/IptvOrgPage.tsx
 msgid "Search channels"
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Search descriptions and text"
 msgstr ""
 
 #: src/pages/docs/DocsSearch.tsx
@@ -11852,6 +12094,10 @@ msgstr ""
 
 #: src/pages/docs/DocsSearch.tsx
 msgid "Search documentation"
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Search failed."
 msgstr ""
 
 #: src/cast/CastFeedPicker.tsx
@@ -11866,6 +12112,11 @@ msgstr ""
 msgid "Search library assets"
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+#: src/vision/VisionPanel.tsx
+msgid "Search metadata"
+msgstr ""
+
 #: src/pages/docs/DocsSearch.tsx
 msgid "Search results"
 msgstr ""
@@ -11876,6 +12127,10 @@ msgstr ""
 
 #: src/pages/approved/SourcesSurface.tsx
 msgid "Search sources…"
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Searching metadata…"
 msgstr ""
 
 #: src/pages/docs/concepts/GlossaryPage.tsx
@@ -12031,6 +12286,10 @@ msgstr ""
 msgid "Selected item"
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "Selected metadata"
+msgstr ""
+
 #. placeholder {0}: player.id
 #: src/pages/MediaPlayersPage.tsx
 msgid "Selected player: {0}"
@@ -12054,6 +12313,10 @@ msgstr ""
 
 #: src/components/switcher/KeyerPanel.tsx
 msgid "Self key (fill alpha)"
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Semantic + text"
 msgstr ""
 
 #: src/layout/components/CellsForm.tsx
@@ -12093,6 +12356,10 @@ msgstr ""
 
 #: src/pages/IptvPage.tsx
 msgid "Serve the playlist and guide"
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Server-wide · Oldest metadata expires at 2,048 entries or 64 MiB · No frames saved"
 msgstr ""
 
 #: src/pages/docs/ConfigPage.tsx
@@ -12182,6 +12449,10 @@ msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Show captured footage to review this clip."
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Show details"
 msgstr ""
 
 #: src/iptv/Controls.tsx
@@ -12463,6 +12734,10 @@ msgstr ""
 msgid "Splice PTS"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Sports, Studio, Graphic"
+msgstr ""
+
 #: src/docs/registry.ts
 #: src/pages/docs/concepts/GlossaryPage.tsx
 #: src/pages/docs/concepts/TransportsPage.tsx
@@ -12552,6 +12827,10 @@ msgstr ""
 
 #: src/pages/WelcomePage.tsx
 msgid "Start the offline exchange"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Start watch"
 msgstr ""
 
 #: src/pages/docs/ApiPage.tsx
@@ -12757,6 +13036,10 @@ msgstr ""
 
 #: src/pages/CastPage.tsx
 msgid "Stop this cast session?"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Stop watch"
 msgstr ""
 
 #: src/components/broadcast/ProducerStatus.tsx
@@ -13344,6 +13627,14 @@ msgstr ""
 
 #: src/pages/SettingsPage.tsx
 msgid "Testing…"
+msgstr ""
+
+#: src/vision/RecordView.tsx
+msgid "Text"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Text regions"
 msgstr ""
 
 #: src/components/broadcast/library/TranscriptRangeEditor.tsx
@@ -14135,6 +14426,10 @@ msgstr ""
 msgid "This control plane does not serve config export yet. Update the server to use it."
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "This deletes metadata for this source only. It does not delete recordings or frames."
+msgstr ""
+
 #: src/cast/CastButton.tsx
 msgid "this device"
 msgstr ""
@@ -14639,6 +14934,10 @@ msgstr ""
 msgid "True peak"
 msgstr ""
 
+#: src/vision/SearchMetadata.tsx
+msgid "Try a broader phrase or select All dates."
+msgstr ""
+
 #: src/pages/docs/ConfigPage.tsx
 msgid "TURN credentials are server-side configuration: they live in the config file (or a <0>secret_ref</0> indirection) and are used by the server when it gathers connection candidates. They are <1>never sent to the browser</1> — the client offers a plain connection and the server returns the negotiated path — so no relay password is exposed to a viewer. URLs are IPv6-first and bracket literal IPv6 addresses."
 msgstr ""
@@ -14753,6 +15052,7 @@ msgstr ""
 #: src/pages/approved/SourcesSurface.tsx
 #: src/pages/OutputFeedRow.tsx
 #: src/pages/VtMonitor.tsx
+#: src/vision/RecordView.tsx
 msgid "Unknown"
 msgstr ""
 
@@ -14867,6 +15167,10 @@ msgstr ""
 
 #: src/iptv/Badges.tsx
 msgid "Unsupported"
+msgstr ""
+
+#: src/vision/SearchMetadata.tsx
+msgid "Until · UTC"
 msgstr ""
 
 #: src/events/SourceEventsButton.tsx
@@ -15131,6 +15435,14 @@ msgstr ""
 msgid "Visible"
 msgstr ""
 
+#: src/vision/VisionPanel.tsx
+msgid "Vision · Inspect and search"
+msgstr ""
+
+#: src/vision/VisionPanel.tsx
+msgid "Vision input"
+msgstr ""
+
 #: src/vision/VisualRouting.tsx
 msgid "Visual routing"
 msgstr ""
@@ -15193,6 +15505,10 @@ msgstr ""
 
 #: src/vision/VisualRouting.tsx
 msgid "Waiting for a fresh frame"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Waiting for a fresh frame. Check the input and retry."
 msgstr ""
 
 #: src/pages/SwitcherPage.tsx
@@ -15266,6 +15582,10 @@ msgstr ""
 msgid "Warning"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Watch"
+msgstr ""
+
 #: src/pages/SourcesPage.tsx
 msgid "Watch / live / channel URL"
 msgstr ""
@@ -15278,6 +15598,10 @@ msgstr ""
 msgid "Watch program"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Watch samples immediately and then at the selected interval; missed samples are not queued. Every sample saves metadata. Stop before changing source. Hiding the tab stops this watch. Alerts stay in this tab."
+msgstr ""
+
 #: src/vision/VisualRouting.tsx
 msgid "Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule. Stop cannot undo a request already sent."
 msgstr ""
@@ -15288,6 +15612,10 @@ msgstr ""
 
 #: src/pages/SettingsPage.tsx
 msgid "Watching"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Watching {source} · every {interval} s"
 msgstr ""
 
 #: src/pages/graphics/DataView.tsx
@@ -15662,6 +15990,10 @@ msgstr ""
 
 #: src/components/account/chrome.tsx
 msgid "You have remote actions awaiting review."
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "You need operator access to inspect this input."
 msgstr ""
 
 #: src/pages/WelcomePage.tsx

@@ -7,11 +7,35 @@ import { clearMetadata, getMetadata, searchMetadata } from './api';
 vi.mock('./api', () => ({ searchMetadata: vi.fn(), getMetadata: vi.fn(), clearMetadata: vi.fn() }));
 vi.mock('./RecordView', () => ({ RecordView: () => <div>Full record view</div> }));
 
-const hit = { id: 2, source: 'cam', epoch: 'epoch', pts_ns: '9007199254740993123', utc_ms: 1_800_000_000_000, summary: 'Green field', score: 0.8 };
-const detail = { ...hit, record: { summary: 'Green field', scene: {}, objects: [], text: [], relations: [], events: [], classification: null } };
+const hit = {
+  id: 2,
+  source: 'cam',
+  epoch: 'epoch',
+  pts_ns: '9007199254740993123',
+  utc_ms: 1_800_000_000_000,
+  summary: 'Green field',
+  score: 0.8,
+};
+const detail = {
+  ...hit,
+  record: {
+    summary: 'Green field',
+    scene: {},
+    objects: [],
+    text: [],
+    relations: [],
+    events: [],
+    classification: null,
+  },
+};
 
 describe('SearchMetadata', () => {
-  beforeEach(() => { vi.clearAllMocks(); vi.mocked(searchMetadata).mockResolvedValue([hit]); vi.mocked(getMetadata).mockResolvedValue(detail); vi.mocked(clearMetadata).mockResolvedValue(1); });
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(searchMetadata).mockResolvedValue([hit]);
+    vi.mocked(getMetadata).mockResolvedValue(detail);
+    vi.mocked(clearMetadata).mockResolvedValue(1);
+  });
 
   it('searches, expands details, and downloads exact metadata', async () => {
     renderWithProviders(<SearchMetadata source="cam" />);
@@ -32,7 +56,9 @@ describe('SearchMetadata', () => {
     fireEvent.click(screen.getByRole('button', { name: /Delete cam metadata/ }));
     expect(clearMetadata).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Delete metadata' }));
-    await waitFor(() => { expect(clearMetadata).toHaveBeenCalledOnce(); });
+    await waitFor(() => {
+      expect(clearMetadata).toHaveBeenCalledOnce();
+    });
   });
 
   it('reports invalid date ranges without searching', () => {

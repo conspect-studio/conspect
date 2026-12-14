@@ -33,6 +33,9 @@ pub(crate) struct VisionRequest {
     #[serde(default)]
     labels: Vec<String>,
     #[serde(default)]
+    fields: bool,
+    language: Option<String>,
+    #[serde(default)]
     save: bool,
     #[serde(default)]
     token: String,
@@ -53,7 +56,10 @@ pub(crate) struct VisionRequest {
 
 impl VisionRequest {
     fn valid(&self) -> bool {
-        self.labels.len() <= 8
+        self.language
+            .as_deref()
+            .is_none_or(|l| matches!(l, "en" | "de" | "fr" | "es" | "it" | "nl" | "pl"))
+            && self.labels.len() <= 8
             && self
                 .labels
                 .iter()
