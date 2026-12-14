@@ -86,3 +86,16 @@ test('host never starts uncontrolled Windy animation', () => {
   assert.doesNotMatch(host,/play-pause.*click/);
   assert.match(host,/weather_timestamp_ms/);
 });
+
+test('radar and satellite use the displayed radsat clock, not just the forecast timestamp', () => {
+  for (const overlay of ['radar','satellite','temp',null]) {
+    const values = {timestamp:700, radsatTimestamp:600, overlay};
+    const store = {get:k=>values[k],set:(k,v)=>{values[k]=v}};
+    const ctx = {window:{W:{store}},document:{querySelector:()=>null,querySelectorAll:()=>[]}};
+    vm.runInNewContext(t.setTimestampExpression(500,overlay),ctx);
+    const observed=overlay==='radar'||overlay==='satellite';
+    assert.equal(values.radsatTimestamp,observed?500:600);
+    assert.equal(values.timestamp,observed?700:500);
+    assert.equal(JSON.parse(vm.runInNewContext(t.statusExpression(overlay??'radar',overlay!==null),ctx)).timestamp,500);
+  }
+});

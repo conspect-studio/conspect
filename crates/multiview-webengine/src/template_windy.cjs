@@ -64,12 +64,17 @@ function url(view) {
   const prefix = layer(view.overlay).kind === 'observed' ? '-Weather-radar-radar?radar,' : '?';
   return `https://www.windy.com/${prefix}${view.lat},${view.lon},${view.zoom}`;
 }
-function statusExpression(overlay) {
+// The general forecast clock accepts writes even while radar remains frozen.
+// Windy drives both observed layers from its separate radar/satellite timecode.
+function clockKey(overlay) {
+  return overlay === 'radar' || overlay === 'satellite' ? 'radsatTimestamp' : 'timestamp';
+}
+function statusExpression(overlay, isWindy = true) {
   layer(overlay);
   return `JSON.stringify((()=>{
     const active=window.W?.store?.get?.('overlay');
     const text=document.body?.innerText||'';
-    return {overlay:active||null,model:window.W?.store?.get?.('product')??null,acRange:window.W?.store?.get?.('acRange')??null,timestamp:window.W?.store?.get?.('timestamp')??null,noData:/No data!/i.test(text),
+    return {overlay:active||null,model:window.W?.store?.get?.('product')??null,acRange:window.W?.store?.get?.('acRange')??null,timestamp:window.W?.store?.get?.('${clockKey(isWindy ? overlay : null)}')??null,noData:/No data!/i.test(text),
       loginVisible:!!document.querySelector('.rhpane__top-icons__login'),
       loginFailed:/Login failed/i.test(text),
       user:(()=>{try{return !!localStorage.getItem('settings_user');}catch{return false;}})(),
@@ -101,8 +106,8 @@ const CALENDAR_EXPRESSION = `JSON.stringify((()=>{const c=window.W?.store?.get?.
 // One-shot probe (never per poll: extra contexts can evict the map's own context).
 const WEBGL_EXPRESSION = `(()=>{try{const c=document.createElement('canvas');const g=c.getContext('webgl2')||c.getContext('webgl');
   if(!g)return false;g.getExtension('WEBGL_lose_context')?.loseContext();return true;}catch{return false;}})()`;
-function setTimestampExpression(t) {
+function setTimestampExpression(t, overlay = null) {
   if (!Number.isSafeInteger(t) || t <= 0) throw new Error('invalid step');
-  return `window.W.store.set('timestamp',${t})`;
+  return `window.W.store.set('${clockKey(overlay)}',${t})`;
 }
 module.exports = {layer, model, selectExpression, calendarExpression, TERMS_VERSION, CLEAN, CHROME_SELECTORS, ENSURE_CLEAN_EXPRESSION, CHROME_VISIBLE_EXPRESSION, premiumStep, validate, url, statusExpression, CALENDAR_EXPRESSION, WEBGL_EXPRESSION, setTimestampExpression};

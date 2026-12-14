@@ -229,7 +229,7 @@ async function main() {
       currentTimestamp = stepPlan.currentWeather(calendar, weatherKind);
       if (accumulationHours !== null && !(calendar?.timestamps?.some(t => Number.isSafeInteger(t) && t >= currentTimestamp + accumulationHours * 3600000)))
         throw new Error('weather range unavailable');
-      await send('Runtime.evaluate', {expression: windyTemplate.setTimestampExpression(currentTimestamp)});
+      await send('Runtime.evaluate', {expression: windyTemplate.setTimestampExpression(currentTimestamp,req.source.view.overlay)});
       if (accumulationHours !== null) await send('Runtime.evaluate', {expression:`window.W.store.set('acRange',${accumulationHours})`});
       const tracker = stepPlan.settleTracker(STEP_SETTLE_MS);
       const deadline = stepPlan.stepDeadline(Date.now(), HOST_START + HOST_DEADLINE_MS - 10000, STEP_DEADLINE_MS);
@@ -330,7 +330,7 @@ async function main() {
     const weatherAnchor = isWindy ? stepPlan.currentWeather(calendar, weatherKind) : Infinity;
     const shots = [];
     const phaseDeadline = HOST_START + HOST_DEADLINE_MS - 10000;
-    const statusExpr = windyTemplate.statusExpression(expectedOverlay ?? 'radar');
+    const statusExpr = windyTemplate.statusExpression(expectedOverlay ?? 'radar',isWindy);
     for (const t of timeline) {
       // Every awaited call of this step races min(step budget, phase cutoff), so a
       // stalled page fails the job instead of overrunning on per-command timeouts.
@@ -347,7 +347,7 @@ async function main() {
       // never counts towards this one.
       const tracker = stepPlan.settleTracker(STEP_SETTLE_MS);
       networkChanged = Date.now();
-      await bounded(send('Runtime.evaluate', {expression: windyTemplate.setTimestampExpression(t)}));
+      await bounded(send('Runtime.evaluate', {expression: windyTemplate.setTimestampExpression(t, expectedOverlay)}));
       networkChanged = Date.now();
       let png;
       for (;;) {

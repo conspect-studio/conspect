@@ -218,6 +218,19 @@ describe('WindyFillDialog', () => {
     expect(screen.getByRole('button',{name:/Save schedule/})).toBeDisabled();
   });
 
+  it('reopens, renames, duplicates and removes saved sessions without transmitting a command',async()=>{
+    const writes:string[]=[];
+    server.use(capabilitiesHandler(),http.all('*/api/v1/media/*',({request})=>{if(request.method!=='GET')writes.push(request.method);return new HttpResponse(null,{status:404});}));
+    const first=renderDialog();const btn=(name: string|RegExp)=>screen.getByRole('button',{name});
+    await userEvent.type(screen.getByLabelText('Session name'),'Local radar');
+    await userEvent.click(btn('History 2 h'));await userEvent.click(btn('Save session'));first.unmount();renderDialog();
+    await userEvent.click(btn(/Saved sessions/));await userEvent.click(btn(/Local radar/));expect(btn('History 2 h')).toHaveAttribute('aria-pressed','true');
+    const name=screen.getByLabelText('Session name');await userEvent.clear(name);await userEvent.type(name,'Morning radar');await userEvent.click(btn('Save session'));
+    await userEvent.click(btn('Duplicate'));await userEvent.click(btn('Save session'));await userEvent.click(btn(/Saved sessions/));
+    expect(btn(/Morning radar copy/)).toBeVisible();expect(screen.queryByRole('button',{name:/Local radar/})).toBeNull();
+    await userEvent.click(screen.getAllByRole('button',{name:/Delete…/})[0]!);await userEvent.click(btn('Confirm delete'));expect(screen.queryByRole('button',{name:/Morning radar copy/})).toBeNull();expect(writes).toEqual([]);
+  });
+
   it('sends steps-mode defaults for the default radar overlay', async () => {
     let capturedView: Record<string, unknown> | undefined;
     server.use(
