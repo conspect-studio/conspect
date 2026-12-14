@@ -1,0 +1,6 @@
+cactus-compute==4.2.2 \\
+    --hash=sha256:77873f30c4ab194eeb57657fb4ec6b8f559d5e917d61f760bdc17a6568dd8659
+huggingface-hub==2.7.0 \\
+    --hash=sha256:25ba03433b07d6283d9e2e44dec70dc81995018c2800d72653dcb2ec2a2f8ad6
+Pillow==13.0.0 \\
+    --hash=sha256:5f56499c1a74d2b862beb0c33b8016f99d095858455df9d21583bbbc1c15b582
