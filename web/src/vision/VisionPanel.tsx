@@ -1,3 +1,4 @@
+import './vision.css';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import type { JSX } from 'react';
 import { Trans } from '@lingui/react/macro';
@@ -12,7 +13,7 @@ export function VisionPanel({ inputs }: { inputs: readonly string[] }): JSX.Elem
   const [open, setOpen] = useState(false);
   return (
     <details
-      className="my-3 rounded-lg border p-4"
+      className="vision-workspace my-3 rounded-lg border p-4"
       onToggle={(event) => {
         setOpen(event.currentTarget.open);
       }}

@@ -10,19 +10,19 @@ export function RecordView({ record }: { record: VisionRecord }): JSX.Element {
         <h3 id="vision-scene" className="text-lg font-semibold">
           <Trans>Scene</Trans>
         </h3>
-        <p className="mt-2 text-sm text-muted-foreground">
+        <p dir="auto" className="mt-2 text-sm text-muted-foreground">
           {record.summary.split('. OCR:')[0]?.split('. Objects:')[0]}
         </p>
         {Object.entries(record.scene).map(([key, value]) => (
-          <p key={key}>
+          <p dir="auto" key={key}>
             <strong>{key}: </strong>
             {value}
           </p>
         ))}
         {record.fields && (
-          <div>
+          <div className="vision-prediction">
             <h4 className="mt-2 font-semibold">
-              <Trans>Predicted fields</Trans>
+              <Trans>Predicted fields</Trans> · <Trans>Verify against the picture</Trans>
             </h4>
             <p>
               <Trans>Headline</Trans>: {record.fields.headline ?? <Trans>Unknown</Trans>}
@@ -40,7 +40,7 @@ export function RecordView({ record }: { record: VisionRecord }): JSX.Element {
             {record.classification.value ?? <Trans>Unknown</Trans>}
           </p>
         )}
-        {record.classification && Object.keys(record.classification.probabilities).length > 0 && (
+        {record.classification?.value && Object.keys(record.classification.probabilities).length > 0 && (
           <ul aria-label={t`Classification probabilities`}>
             {Object.entries(record.classification.probabilities).map(([name, score]) => (
               <li key={name}>
@@ -57,8 +57,8 @@ export function RecordView({ record }: { record: VisionRecord }): JSX.Element {
         {record.objects.length ? (
           <ul className="mt-2 space-y-2 text-sm">
             {record.objects.map((o, i) => (
-              <li key={i}>
-                <strong>{o.name}</strong> · {(o.score * 100).toFixed(0)}%
+              <li dir="auto" key={i}>
+                <strong>{o.name} #{o.id}</strong> · {(o.score * 100).toFixed(0)}%
                 {Object.entries(o.attributes).map(([key, value]) => (
                   <span key={key}>
                     {' '}
@@ -81,7 +81,7 @@ export function RecordView({ record }: { record: VisionRecord }): JSX.Element {
         {record.text.length ? (
           <ul className="mt-2">
             {record.text.map((item, i) => (
-              <li key={`${String(i)}-${item.string}`}>{item.string}</li>
+              <li dir="auto" key={`${String(i)}-${item.string}`}>{item.string}</li>
             ))}
           </ul>
         ) : (
@@ -99,13 +99,13 @@ export function RecordView({ record }: { record: VisionRecord }): JSX.Element {
             const subject = record.objects.find((o) => o.id === r.subject)?.name ?? String(r.subject);
             const object = record.objects.find((o) => o.id === r.object)?.name ?? String(r.object);
             return (
-              <li key={i}>
+              <li dir="auto" key={i}>
                 {subject} #{r.subject} {r.predicate} {object} #{r.object}
               </li>
             );
           })}
           {record.events.map((event, i) => (
-            <li key={`event-${String(i)}`}>{event}</li>
+            <li dir="auto" key={`event-${String(i)}`}>{event}</li>
           ))}
         </ul>
         {!record.relations.length && !record.events.length && (

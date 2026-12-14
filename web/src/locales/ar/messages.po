@@ -2332,7 +2332,7 @@ msgstr ""
 #: src/resources/CrudPage.tsx
 #: src/vision/SearchMetadata.tsx
 msgid "Cancel"
-msgstr ""
+msgstr "إلغاء"
 
 #: src/pages/MediaPlayersPage.tsx
 msgid "Cancel exit"
@@ -2939,7 +2939,7 @@ msgstr ""
 #: src/pages/CapabilitiesPage.tsx
 #: src/vision/RecordView.tsx
 msgid "Class"
-msgstr ""
+msgstr "الفئة"
 
 #. placeholder {0}: currentPlan.class
 #. placeholder {1}: String(set.new_encoders)
@@ -5431,7 +5431,7 @@ msgstr ""
 #: src/events/SourceEventsButton.tsx
 #: src/vision/SearchMetadata.tsx
 msgid "Epoch"
-msgstr ""
+msgstr "حقبة المصدر"
 
 #: src/pages/WindyFillDialog.tsx
 #: src/pages/WindyRecording.tsx
@@ -8178,7 +8178,7 @@ msgstr ""
 #: src/pages/SystemActionsPage.tsx
 #: src/vision/SearchMetadata.tsx
 msgid "Media time"
-msgstr ""
+msgstr "توقيت الوسائط"
 
 #: src/pages/MediaPlayersPage.tsx
 msgid "Media-library asset id"
@@ -8221,10 +8221,6 @@ msgstr ""
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Metadata for one library asset."
 msgstr ""
-
-#: src/vision/SearchMetadata.tsx
-msgid "metadata results"
-msgstr "من نتائج البيانات الوصفية"
 
 #: src/pages/RoutingPage.tsx
 msgid "Migration accepted"
@@ -8295,7 +8291,7 @@ msgstr ""
 #: src/pages/OutputsPage.tsx
 #: src/vision/SearchMetadata.tsx
 msgid "Mode"
-msgstr ""
+msgstr "الوضع"
 
 #. placeholder {0}: entry.event.mode
 #. placeholder {1}: entry.event.phase
@@ -11500,11 +11496,16 @@ msgstr ""
 msgid "Results stream in below as they are found. {0}"
 msgstr ""
 
+#. placeholder {0}: hits.length
+#: src/vision/SearchMetadata.tsx
+msgid "Results: {0}"
+msgstr "عدد النتائج: {0}"
+
 #: src/cast/CastButton.tsx
 #: src/pages/approved/SourcesSurface.tsx
 #: src/vision/Inspector.tsx
 msgid "Retry"
-msgstr ""
+msgstr "إعادة المحاولة"
 
 #: src/pages/approved/SourcesSurface.tsx
 msgid "Retry {name}"
@@ -11958,7 +11959,7 @@ msgstr ""
 #: src/resources/CrudPage.tsx
 #: src/vision/Inspector.tsx
 msgid "Saved"
-msgstr ""
+msgstr "تم الحفظ"
 
 #. placeholder {0}: item.name
 #. placeholder {0}: view.location.name
@@ -12005,6 +12006,10 @@ msgstr ""
 #: src/pages/AudioPage.tsx
 msgid "Saving audio routing. Draft controls are locked until the save completes."
 msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Saving metadata…"
+msgstr "يجري حفظ البيانات الوصفية…"
 
 #: src/layout/components/GridLayoutEditor.tsx
 #: src/layout/components/LayoutEditor.tsx
@@ -12736,7 +12741,7 @@ msgstr ""
 
 #: src/vision/Inspector.tsx
 msgid "Sports, Studio, Graphic"
-msgstr "رياضة, استوديو, رسوم"
+msgstr "رياضة، استوديو، رسوم"
 
 #: src/docs/registry.ts
 #: src/pages/docs/concepts/GlossaryPage.tsx
@@ -15054,7 +15059,7 @@ msgstr ""
 #: src/pages/VtMonitor.tsx
 #: src/vision/RecordView.tsx
 msgid "Unknown"
-msgstr ""
+msgstr "غير معروف"
 
 #: src/pages/OutputsPage.tsx
 msgid "Unknown — no measured readback"
@@ -15333,6 +15338,10 @@ msgstr ""
 #: src/events/SourceEventsButton.tsx
 msgid "Vendor marker (unverified presence only)"
 msgstr ""
+
+#: src/vision/RecordView.tsx
+msgid "Verify against the picture"
+msgstr "تحقّق من الصورة"
 
 #: src/pages/DataPage.tsx
 msgid "version"

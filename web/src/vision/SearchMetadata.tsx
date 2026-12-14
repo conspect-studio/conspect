@@ -17,9 +17,15 @@ function dateToMs(value: string): number | undefined {
   return Number.isNaN(parsed.getTime()) ? undefined : parsed.getTime();
 }
 
-const utc = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium', timeZone: 'UTC' });
 function timeLabel(ms: number): string {
-  return `${utc.format(ms)} UTC`;
+  return `${new Date(ms).toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+}
+
+function elapsed(ns: string): string {
+  const ms = BigInt(ns) / 1000000n;
+  const n = ms < 0n ? -ms : ms;
+  const pad = (value: bigint): string => String(value).padStart(2, '0');
+  return `${ms < 0n ? '-' : ''}${pad(n / 3600000n)}:${pad((n / 60000n) % 60n)}:${pad((n / 1000n) % 60n)}.${String(n % 1000n).padStart(3, '0')}`;
 }
 
 export function SearchMetadata({ source }: Props): JSX.Element {
@@ -234,7 +240,7 @@ export function SearchMetadata({ source }: Props): JSX.Element {
           ) : (
             <>
               <strong>
-                {hits.length} <Trans>metadata results</Trans>
+                <Trans>Results: {hits.length}</Trans>
               </strong>{' '}
               · <Trans>Ranked by relevance, not confidence · No recordings attached</Trans>
             </>
@@ -265,11 +271,12 @@ export function SearchMetadata({ source }: Props): JSX.Element {
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="min-w-0">
                   <p className="text-sm text-primary">
-                    {timeLabel(hit.utc_ms)} · {hit.source}
+                    <bdi dir="ltr">{timeLabel(hit.utc_ms)}</bdi> · <bdi>{hit.source}</bdi>
                   </p>
-                  <h3 className="line-clamp-3 break-words font-semibold">{hit.summary}</h3>
+                  <h3 dir="auto" className="break-words font-semibold">{hit.summary.split('. OCR:')[0]?.split('. Objects:')[0]?.slice(0, 150)}</h3>
+                  {hit.summary.includes('. OCR:') && <p dir="auto" className="break-words text-sm">{hit.summary.split('. OCR:')[1]?.split('. ')[0]?.slice(0, 120)}</p>}
                   <p className="text-sm text-muted-foreground">
-                    <Trans>Media time</Trans>: {hit.pts_ns} ns
+                    <Trans>Media time</Trans>: <bdi dir="ltr">{elapsed(hit.pts_ns)}</bdi>
                   </p>
                 </div>
                 <Button
@@ -298,11 +305,11 @@ export function SearchMetadata({ source }: Props): JSX.Element {
                           <dt>
                             <Trans>Epoch</Trans>
                           </dt>
-                          <dd className="break-all">{detail.epoch}</dd>
+                          <dd dir="ltr" className="break-all">{detail.epoch}</dd>
                           <dt>
                             <Trans>Picture PTS</Trans>
                           </dt>
-                          <dd>{detail.pts_ns} ns</dd>
+                          <dd><bdi dir="ltr">{detail.pts_ns} ns</bdi></dd>
                         </dl>
                         <Button
                           type="button"

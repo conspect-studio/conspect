@@ -54,23 +54,25 @@ export function Overlay({
     >
       {record.objects.map((object, index) => {
         const selected = selectedId === object.id;
+        const bounds = rect(object.bbox);
+        const large = bounds.width * bounds.height > 0.55 * width * height;
         const stroke = selected ? '#5eead4' : '#fbbf24';
         return (
           <g key={index}>
             <title>{object.name}</title>
-            {masks &&
+            {masks && (selected || (selectedId === undefined && !large)) &&
               object.mask.map((ring, i) => (
                 <polygon
                   key={i}
                   points={points(ring)}
-                  fill={selected ? '#22d3ee80' : '#22d3ee45'}
+                  fill={selected ? '#22d3ee50' : '#22d3ee20'}
                   stroke="#22d3ee"
                   vectorEffect="non-scaling-stroke"
                 />
               ))}
-            {boxes && (
+            {boxes && (selected || selectedId === undefined) && (
               <rect
-                {...rect(object.bbox)}
+                {...bounds}
                 fill="transparent"
                 stroke={stroke}
                 strokeWidth={selected ? 4 : 2}
@@ -82,7 +84,7 @@ export function Overlay({
                       }
                     : undefined
                 }
-                className={onSelect ? 'pointer-events-auto cursor-pointer' : ''}
+                className={onSelect && !large ? 'pointer-events-auto cursor-pointer' : ''}
               />
             )}
           </g>

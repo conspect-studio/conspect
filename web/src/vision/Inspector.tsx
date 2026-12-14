@@ -68,7 +68,7 @@ export function Inspector({
     () => [
       ...new Set(
         labels
-          .split(',')
+          .split(/[,،]/u)
           .map((v) => v.trim())
           .filter(Boolean),
       ),
@@ -93,7 +93,7 @@ export function Inspector({
         if (controller.signal.aborted) return undefined;
         setSelected(undefined);
         setFrame(value);
-        setLastTime(value.utc_ms);
+        if (save) setLastTime(value.utc_ms);
         return value;
       } catch (err) {
         if (!controller.signal.aborted) {
@@ -251,22 +251,22 @@ export function Inspector({
               })();
             }}
           >
-            <Trans>Save metadata</Trans>
+            {saving ? <Trans>Saving metadata…</Trans> : frame.id !== null ? <Trans>Saved</Trans> : <Trans>Save metadata</Trans>}
           </Button>
         )}
       </div>
       {!validLabels && (
-        <p role="alert">
+        <p role="alert" className="vision-error">
           <Trans>Choose at most eight short class names, up to 48 bytes each.</Trans>
         </p>
       )}
       {busy && (
-        <p role="status">
+        <p role="status" className="vision-progress">
           <Trans>Analysing the frozen frame on this server…</Trans>
         </p>
       )}
       {error && (
-        <p role="alert">
+        <p role="alert" className="vision-error">
           {error === 503 ? (
             <Trans>Local vision is unavailable. Check the worker with your administrator.</Trans>
           ) : error === 409 ? (
@@ -337,8 +337,8 @@ export function Inspector({
               <OverlayToggle label={t`Text regions`} checked={textRegions} onChange={setTextRegions} />
             </div>
           </section>
-          <section className="min-w-0 rounded-lg border bg-card p-4 lg:max-h-[38rem] lg:overflow-y-auto">
-            <h3 className="mt-4 font-semibold">
+          <section className="min-w-0 rounded-lg border bg-card p-4 max-h-[34rem] overflow-y-auto">
+            <h3 className="font-semibold">
               <Trans>Object selection</Trans>
             </h3>
             <div className="mt-2 flex flex-wrap gap-2">
@@ -352,7 +352,7 @@ export function Inspector({
                     setSelected(selected === o.id ? undefined : o.id);
                   }}
                 >
-                  {o.name} · {String(o.id)}
+                  <bdi>{o.name} · {String(o.id)}</bdi>
                 </Button>
               ))}
             </div>
@@ -370,18 +370,12 @@ export function Inspector({
         </div>
       )}
       <section className="rounded-lg border bg-card p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-end gap-4">
           <h2 className="text-lg font-semibold">
-            {watching ? (
-              <Trans>
-                Watching {source} · every {interval} s
-              </Trans>
-            ) : (
-              <Trans>Watch</Trans>
-            )}
+            <Trans>Watch</Trans>
           </h2>
           {watching ? (
-            <span>{phrase}</span>
+            <span><Trans>Alert phrase (optional)</Trans>: <bdi>{phrase || "—"}</bdi></span>
           ) : (
             <div className="flex flex-wrap items-end gap-2">
               <label htmlFor="vision-interval" className="grid gap-1 text-sm">
@@ -431,7 +425,7 @@ export function Inspector({
         {alerts.map((a, i) => (
           <p
             key={`${a.key}-${String(a.utc)}-${String(i)}`}
-            className="mt-2 font-semibold text-amber-500"
+            className="vision-alert mt-2 font-semibold"
             role="status"
           >
             <Trans>

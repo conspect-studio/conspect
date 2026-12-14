@@ -8222,10 +8222,6 @@ msgstr ""
 msgid "Metadata for one library asset."
 msgstr ""
 
-#: src/vision/SearchMetadata.tsx
-msgid "metadata results"
-msgstr ""
-
 #: src/pages/RoutingPage.tsx
 msgid "Migration accepted"
 msgstr ""
@@ -11500,6 +11496,11 @@ msgstr ""
 msgid "Results stream in below as they are found. {0}"
 msgstr ""
 
+#. placeholder {0}: hits.length
+#: src/vision/SearchMetadata.tsx
+msgid "Results: {0}"
+msgstr ""
+
 #: src/cast/CastButton.tsx
 #: src/pages/approved/SourcesSurface.tsx
 #: src/vision/Inspector.tsx
@@ -12004,6 +12005,10 @@ msgstr ""
 
 #: src/pages/AudioPage.tsx
 msgid "Saving audio routing. Draft controls are locked until the save completes."
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Saving metadata…"
 msgstr ""
 
 #: src/layout/components/GridLayoutEditor.tsx
@@ -15332,6 +15337,10 @@ msgstr ""
 
 #: src/events/SourceEventsButton.tsx
 msgid "Vendor marker (unverified presence only)"
+msgstr ""
+
+#: src/vision/RecordView.tsx
+msgid "Verify against the picture"
 msgstr ""
 
 #: src/pages/DataPage.tsx
