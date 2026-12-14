@@ -58,6 +58,16 @@ test('ensure-clean style is idempotent and re-created if Windy removed it', () =
   assert.strictEqual(head.length, 1);
 });
 
+test('timeout diagnostic includes safe expected and actual minutes and in-flight count', () => {
+  const plan = fs.readFileSync(path.join(__dirname, '..', 'src', 'step_plan.cjs'), 'utf8');
+  const host = fs.readFileSync(path.join(__dirname, '..', 'src', 'browser_host.cjs'), 'utf8');
+  assert.match(plan, /expected_minute=\$\{minute\(expectedTimestamp\)\}/);
+  assert.match(host, /actualTimestamp: state\?\.timestamp \?\? null, inflight: inflight\.size/);
+  assert.match(host, /timeoutDiagnostic\(lastStepDiagnostics\.expectedTimestamp, lastStepDiagnostics\.actualTimestamp, lastStepDiagnostics\.inflight\)/);
+  assert.match(host, /timeoutMessage \|\| \(safe\.has\(error\.message\)/);
+  assert.doesNotMatch(host, /lastStepDiagnostics\s*=\s*\{[^}]*url|lastStepDiagnostics\s*=\s*\{[^}]*credentials/i);
+});
+
 test('host wires the guard and registers its safe error', () => {
   const host = fs.readFileSync(path.join(__dirname, '..', 'src', 'browser_host.cjs'), 'utf8');
   assert.match(host, /'Windy page chrome visible in capture'\s*,/);

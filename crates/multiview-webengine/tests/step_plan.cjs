@@ -79,6 +79,13 @@ test('a plan over the 600-frame cap is refused', () => {
     /exceeds frame cap/);
 });
 
+test('timeout diagnostics expose only bounded expected/actual minute and in-flight count', () => {
+  assert.strictEqual(sp.timeoutDiagnostic(123000, 119000, 4),
+    'radar step did not settle (expected_minute=2,actual_minute=1,inflight=4)');
+  assert.strictEqual(sp.timeoutDiagnostic('secret', null, -3),
+    'radar step did not settle (expected_minute=unknown,actual_minute=unknown,inflight=0)');
+});
+
 test('step deadline is the step budget capped by the phase cutoff', () => {
   assert.strictEqual(sp.stepDeadline(1000, 100000, 15000), 16000);
   assert.strictEqual(sp.stepDeadline(1000, 5000, 15000), 5000);
@@ -86,6 +93,8 @@ test('step deadline is the step budget capped by the phase cutoff', () => {
   assert.throws(() => sp.stepDeadline(6000, 5000, 15000), /radar step did not settle/);
   assert.doesNotThrow(() => sp.checkDeadline(10, 11));
   assert.throws(() => sp.checkDeadline(11, 11), /radar step did not settle/);
+  assert.throws(() => sp.checkDeadline(11, 11, 123000, 119000, 4),
+    /expected_minute=2,actual_minute=1,inflight=4/);
 });
 
 test('a stalled awaited call fails with the step error within the bound', async () => {

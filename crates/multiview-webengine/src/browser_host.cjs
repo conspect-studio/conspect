@@ -17,6 +17,7 @@ const HOST_START = Date.now();
 const HOST_DEADLINE_MS = 120000;
 const STEP_DEADLINE_MS = 15000;
 const STEP_SETTLE_MS = 300;
+let lastStepDiagnostics = null;
 const children = new Set();
 let profile;
 function launch(bin, args, options = {}) {
@@ -279,6 +280,7 @@ async function main() {
       const bounded = p => stepPlan.withinDeadline(p, deadline);
       const quietNow = async () => {
         const state = await bounded(evalJson(statusExpr));
+        lastStepDiagnostics = {expectedTimestamp: t, actualTimestamp: state?.timestamp ?? null, inflight: inflight.size};
         if (state && state.canvases === 0) throw new Error('radar layer did not render (GL unavailable?)');
         if (state && isWindy && req.source.view.require_premium && windyTemplate.premiumStep(state, Infinity) !== 'ready')
           throw new Error('Windy Premium session lost');
@@ -435,6 +437,9 @@ main().then(async () => { clearTimeout(timeout); await cleanup(); process.exitCo
       'Windy account has no Premium','Windy login did not complete','Windy Premium session lost','Windy requested layer unavailable','Windy map requests did not settle','Windy changed or incomplete during capture',
       'radar layer did not render (GL unavailable?)','radar step did not settle','radar timeline unavailable',
       'radar loop has fewer than 2 distinct frames','Windy page chrome visible in capture','step loop exceeds frame cap']);
-    process.stderr.write((safe.has(error.message) ? error.message : 'capture failed') + '\n');
+    const timeoutMessage = error.message === stepPlan.STEP_TIMEOUT && lastStepDiagnostics
+      ? stepPlan.timeoutDiagnostic(lastStepDiagnostics.expectedTimestamp, lastStepDiagnostics.actualTimestamp, lastStepDiagnostics.inflight)
+      : null;
+    process.stderr.write((timeoutMessage || (safe.has(error.message) ? error.message : 'capture failed')) + '\n');
     await cleanup(); process.exitCode = 1;
   });

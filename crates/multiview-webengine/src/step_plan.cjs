@@ -79,14 +79,18 @@ function planFrames({timestamps, timing, frameMs, endHoldMs, fps}) {
 
 // ---- Per-step readiness and deadlines (pure apart from one timer) ----
 const STEP_TIMEOUT = 'radar step did not settle';
-// Absolute deadline of one step: the step budget, never past the phase cutoff.
+function timeoutDiagnostic(expectedTimestamp, actualTimestamp, inflight) {
+  const minute = value => Number.isSafeInteger(value) && value > 0 ? Math.floor(value / 60000) : 'unknown';
+  const count = Number.isSafeInteger(inflight) && inflight >= 0 ? inflight : 0;
+  return `${STEP_TIMEOUT} (expected_minute=${minute(expectedTimestamp)},actual_minute=${minute(actualTimestamp)},inflight=${count})`;
+}
 function stepDeadline(now, phaseDeadline, stepMs) {
   const d = Math.min(now + stepMs, phaseDeadline);
   if (!(d > now)) throw new Error(STEP_TIMEOUT);
   return d;
 }
-function checkDeadline(now, deadline) {
-  if (!(now < deadline)) throw new Error(STEP_TIMEOUT);
+function checkDeadline(now, deadline, expectedTimestamp = null, actualTimestamp = null, inflight = 0) {
+  if (!(now < deadline)) throw new Error(timeoutDiagnostic(expectedTimestamp, actualTimestamp, inflight));
 }
 // Race one awaited call against the absolute deadline; expiry rejects with the
 // step error. The losing promise is still observed so it never goes unhandled.
@@ -121,4 +125,4 @@ function settleTracker(settleMs) {
 }
 
 module.exports = {LIMITS, validateOptions, selectSteps, dedupe, durations, planFrames, framesAt,
-  STEP_TIMEOUT, stepDeadline, checkDeadline, withinDeadline, stepQuiet, settleTracker};
+  STEP_TIMEOUT, timeoutDiagnostic, stepDeadline, checkDeadline, withinDeadline, stepQuiet, settleTracker};
