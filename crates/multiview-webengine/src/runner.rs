@@ -463,7 +463,8 @@ fn run_host(
     pending: &mut impl Write,
     control: Control<'_>,
     observer: &mut dyn FnMut(ResourceSample),
-) -> io::Result<(tempfile::TempDir, ProducerRun<LineTail>)> {
+    preview: bool,
+) -> io::Result<(tempfile::TempDir, ProducerRun<LineTail>, std::path::PathBuf)> {
     // Declared before the guard: dropped after every child has been reaped.
     let private = tempfile::Builder::new().prefix("conspect-web-").tempdir()?;
     let mut dirs = std::fs::DirBuilder::new();
@@ -481,6 +482,7 @@ fn run_host(
         || serde_json::json!({"kind":"html","document":capture.document}),
         |view| serde_json::json!({"kind":"windy","view":view}),
     );
+    let preview_path = private.path().join("windy-preview.json");
     // May carry a resolved credential: it only ever goes to the child's stdin.
     let request = serde_json::to_vec(&serde_json::json!({
         "browser":tools.browser, "ffmpeg":tools.ffmpeg, "profile":profile,
@@ -492,7 +494,7 @@ fn run_host(
         "timing": capture.capture.timing, "frame_ms": capture.capture.frame_ms,
         "end_hold_ms": capture.capture.end_hold_ms, "max_steps": capture.capture.max_steps,
         "output_cadence": capture.output_cadence,
-        "verify": verify,
+        "verify": verify, "preview": preview && capture.windy.is_some(), "preview_path": preview_path,
     }))?;
     let mut command = Command::new(&tools.node);
     command
@@ -500,6 +502,10 @@ fn run_host(
             "-e",
             &HOST
                 .replace("/*WINDY_TEMPLATE*/", include_str!("template_windy.cjs"))
+                .replace(
+                    "/*WINDY_CATALOG*/",
+                    &format!("return {};", include_str!("windy-catalog.json")),
+                )
                 .replace("/*MOV_COLOR*/", include_str!("mov_color.cjs"))
                 .replace("/*STEP_PLAN*/", include_str!("step_plan.cjs")),
         ])
@@ -518,7 +524,7 @@ fn run_host(
         control,
         observer,
     )?;
-    Ok((private, run))
+    Ok((private, run, preview_path))
 }
 
 /// Outcome of a bounded Windy Premium login check ([`verify_premium`]).
@@ -587,6 +593,9 @@ pub fn verify_premium(
             lon: 151.21,
             zoom: 7,
             overlay: "radar".into(),
+            model: None,
+            history_minutes: None,
+            forecast_minutes: None,
             terms_accepted: true,
             require_premium: true,
             credentials: Some(credentials),
@@ -602,7 +611,15 @@ pub fn verify_premium(
     tools.validate()?;
     control.check()?;
     let mut sink = io::sink();
-    let (private, run) = run_host(tools, &capture, true, &mut sink, control, &mut |_| {})?;
+    let (private, run, _) = run_host(
+        tools,
+        &capture,
+        true,
+        &mut sink,
+        control,
+        &mut |_| {},
+        false,
+    )?;
     drop(private);
     control.check()?;
     let line = run.sink.finish();
@@ -701,6 +718,7 @@ pub fn run_capture_observed(
         observer,
         false,
     )
+    .map(|(artifact, _)| artifact)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -715,7 +733,7 @@ pub(crate) fn run_capture_with_origin(
     mut reserved: impl FnMut(&ArtifactId) -> io::Result<()>,
     observer: &mut dyn FnMut(ResourceSample),
     scheduled: bool,
-) -> io::Result<Artifact> {
+) -> io::Result<(Artifact, Option<std::sync::Arc<crate::preview::Preview>>)> {
     capture.validate()?;
     tools.validate()?;
     control.check()?;
@@ -724,8 +742,16 @@ pub(crate) fn run_capture_with_origin(
         pending.mark_scheduled();
     }
     reserved(pending.id())?;
-    let (private, run) = run_host(tools, capture, false, &mut pending, control, observer)?;
-    drop(private);
+    let started_at_ms = epoch_ms();
+    let (private, run, preview_path) = run_host(
+        tools,
+        capture,
+        false,
+        &mut pending,
+        control,
+        observer,
+        !scheduled,
+    )?;
     let (wrote, tail, exit) = (run.wrote, run.sink, run.exit);
     if !exit.success() {
         return Err(io::Error::other("capture producer failed"));
@@ -739,15 +765,174 @@ pub(crate) fn run_capture_with_origin(
         return Err(io::Error::other("capture completion invalid"));
     }
     control.check()?;
-    // With no byte written `complete` refuses before touching storage, so only
-    // a commit that had content can be uncertain.
-    pending.complete().map_err(|e| {
+    if let Some(view) = &capture.windy {
+        pending.set_windy(windy_facts(capture, view, &marker, started_at_ms)?);
+    }
+    // Only a commit that had content can be uncertain.
+    let artifact = pending.complete().map_err(|e| {
         if wrote {
             io::Error::new(e.kind(), CommitUncertain)
         } else {
             e
         }
-    })
+    })?;
+    let preview = if !scheduled && capture.windy.is_some() {
+        let parsed = crate::preview::Preview::read(&preview_path).map(|mut preview| {
+            std::sync::Arc::make_mut(&mut preview)
+                .windy
+                .clone_from(&artifact.windy);
+            preview
+        });
+        let _ = std::fs::remove_file(&preview_path);
+        parsed
+    } else {
+        None
+    };
+    drop(private);
+    Ok((artifact, preview))
+}
+
+fn windy_facts(
+    capture: &Capture,
+    view: &crate::capture::WindyView,
+    marker: &serde_json::Value,
+    started_at_ms: u64,
+) -> io::Result<crate::artifact::WindyFacts> {
+    let mode = capture.effective_capture();
+    let count = |key: &str| {
+        marker
+            .get(key)?
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    let input_frames = count("frames").ok_or_else(|| io::Error::other("invalid frame count"))?;
+    let encoded_frames = if capture.output_cadence.is_some() {
+        count("output_frames").ok_or_else(|| io::Error::other("invalid output frame count"))?
+    } else {
+        input_frames
+    };
+    let cadence = capture
+        .output_cadence
+        .unwrap_or(crate::capture::OutputCadence {
+            num: capture.fps,
+            den: 1,
+        });
+    let radar_range = marker
+        .get("radar_start_ms")
+        .and_then(serde_json::Value::as_u64)
+        .zip(
+            marker
+                .get("radar_end_ms")
+                .and_then(serde_json::Value::as_u64),
+        )
+        .filter(|&(start, end)| {
+            mode == crate::capture::CaptureMode::Steps
+                && start > 0
+                && start < end
+                && end <= 8_640_000_000_000_000
+        });
+    let (model, weather_range, forecast_steps) = weather_metadata(capture, view, marker)?;
+    let facts = crate::artifact::WindyFacts {
+        model,
+        history_minutes: view.history_minutes,
+        forecast_minutes: view.forecast_minutes,
+        weather_start_ms: weather_range.map(|r| r.0),
+        weather_end_ms: weather_range.map(|r| r.1),
+        forecast_steps,
+        started_at_ms,
+        finished_at_ms: epoch_ms(),
+        overlay: view.overlay.clone(),
+        lat: view.lat,
+        lon: view.lon,
+        zoom: view.zoom,
+        width: capture.width,
+        height: capture.height,
+        premium_requested: view.require_premium,
+        mode,
+        input_frames,
+        encoded_frames,
+        output_fps_num: cadence.num,
+        output_fps_den: cadence.den,
+        steps_kept: marker
+            .get("steps_kept")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|&v| (2..=capture.capture.max_steps).contains(&u32::from(v))),
+        radar_start_ms: radar_range.map(|r| r.0),
+        radar_end_ms: radar_range.map(|r| r.1),
+        timing: capture.capture.timing,
+        frame_ms: capture.capture.frame_ms,
+        end_hold_ms: capture.capture.end_hold_ms,
+        hold_frames: if mode == crate::capture::CaptureMode::Steps {
+            u32::try_from(crate::capture::frames_for_ms(
+                capture.capture.end_hold_ms,
+                capture.fps,
+            ))
+            .unwrap_or_default()
+            .min(input_frames)
+        } else {
+            0
+        },
+    };
+    Ok(facts)
+}
+
+type WeatherMetadata = (Option<String>, Option<(u64, u64)>, Option<u32>);
+
+fn weather_metadata(
+    capture: &Capture,
+    view: &crate::capture::WindyView,
+    marker: &serde_json::Value,
+) -> io::Result<WeatherMetadata> {
+    let invalid = || io::Error::other("invalid Windy completion metadata");
+    let model = match marker.get("model") {
+        None | Some(serde_json::Value::Null) if view.model.is_none() => None,
+        Some(serde_json::Value::String(id)) if view.accepts_reported_model(id) => Some(id.clone()),
+        _ => return Err(invalid()),
+    };
+    let range = match (marker.get("weather_start_ms"), marker.get("weather_end_ms")) {
+        (None, None) | (Some(serde_json::Value::Null), Some(serde_json::Value::Null)) => None,
+        (Some(start), Some(end)) => {
+            let start = start.as_u64().ok_or_else(invalid)?;
+            let end = end.as_u64().ok_or_else(invalid)?;
+            if start == 0 || start > end || end > 8_640_000_000_000_000 {
+                return Err(invalid());
+            }
+            Some((start, end))
+        }
+        _ => return Err(invalid()),
+    };
+    let forecast_steps = match marker.get("forecast_steps") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let count = value.as_u64().ok_or_else(invalid)?;
+            let limit = if capture.effective_capture() == crate::capture::CaptureMode::Steps {
+                marker
+                    .get("steps_kept")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    .min(u64::from(capture.capture.max_steps))
+                    .min(48)
+            } else {
+                0
+            };
+            if count > limit {
+                return Err(invalid());
+            }
+            Some(u32::try_from(count).map_err(|_| invalid())?)
+        }
+    };
+    Ok((model, range, forecast_steps))
+}
+
+fn epoch_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
 }
 
 /// Whether the producer's `capture_complete` record matches the request.
@@ -762,7 +947,9 @@ fn completion_valid(capture: &crate::capture::Capture, marker: &serde_json::Valu
                 && marker
                     .get("steps_kept")
                     .and_then(serde_json::Value::as_u64)
-                    .is_some_and(|k| k >= 2)
+                    .is_some_and(|k| {
+                        (2..=u64::from(capture.capture.max_steps.min(48))).contains(&k)
+                    })
         }
     };
     // A conformed MOV must carry exactly the frame count the `fps` filter
@@ -807,5 +994,56 @@ mod verdict_tests {
             V::from_status(false, Some(b"capture failed")),
             V::Unavailable
         );
+    }
+}
+
+#[cfg(test)]
+mod weather_metadata_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    fn capture() -> Capture {
+        serde_json::from_value(serde_json::json!({
+            "width":1280,"height":720,"fps":5,"frames":5,"document":"",
+            "windy":{"lat":0,"lon":0,"zoom":5,"overlay":"wind","terms_accepted":true,"require_premium":false}
+        })).unwrap()
+    }
+    #[test]
+    fn equal_and_historical_weather_ranges_are_not_wall_clock_ranges() {
+        let c = capture();
+        let view = c.windy.as_ref().unwrap();
+        for (start, end) in [(1000, 1000), (1000, 2000)] {
+            let facts = windy_facts(&c, view, &serde_json::json!({"frames":5,"model":"ecmwf","weather_start_ms":start,"weather_end_ms":end,"forecast_steps":0}), 9000).unwrap();
+            assert_eq!(facts.weather_start_ms, Some(start));
+            assert_eq!(facts.weather_end_ms, Some(end));
+        }
+        let facts = windy_facts(&c, view, &serde_json::json!({"frames":5}), 9000).unwrap();
+        assert_eq!(facts.model, None);
+        let old = serde_json::to_value(&facts).unwrap();
+        assert!(old.get("model").is_none());
+        assert!(old.get("weather_start_ms").is_none());
+        assert_eq!(
+            serde_json::from_value::<crate::artifact::WindyFacts>(old).unwrap(),
+            facts
+        );
+    }
+    #[test]
+    fn completion_rejects_untrusted_models_ranges_and_counts() {
+        let c = capture();
+        let view = c.windy.as_ref().unwrap();
+        for extra in [
+            serde_json::json!({"model":"https://example.com"}),
+            serde_json::json!({"model":"ecmwfWaves"}),
+            serde_json::json!({"weather_start_ms":2000,"weather_end_ms":1000}),
+            serde_json::json!({"weather_start_ms":0,"weather_end_ms":1000}),
+            serde_json::json!({"weather_start_ms":1000}),
+            serde_json::json!({"weather_start_ms":1000,"weather_end_ms":8_640_000_000_000_001_u64}),
+            serde_json::json!({"weather_start_ms":"1000","weather_end_ms":2000}),
+            serde_json::json!({"forecast_steps":1}),
+        ] {
+            assert!(weather_metadata(&c, view, &extra).is_err(), "{extra}");
+        }
+        let mut c = capture();
+        c.windy.as_mut().unwrap().model = Some("ecmwf".into());
+        assert!(weather_metadata(&c, c.windy.as_ref().unwrap(), &serde_json::json!({})).is_err());
     }
 }

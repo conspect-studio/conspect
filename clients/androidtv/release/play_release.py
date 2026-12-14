@@ -32,9 +32,14 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import ledger_fs  # noqa: E402
+from ledger_fs import Refused  # noqa: E402
+
+LEDGER_HELPER = HERE / "ledger-sync.sh"
 BASE_FILE = HERE / "version-base.txt"
 PLAY_CEILING = 2_100_000_000
 TAG_RE = re.compile(r"^android/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$")
@@ -51,10 +56,6 @@ PENDING_STATES = frozenset(
         "RELEASE_LIFECYCLE_STATE_NOT_APPROVED",
     }
 )
-
-
-class Refused(Exception):
-    """Fail closed: the publisher will not write."""
 
 
 class Pending(Exception):
@@ -163,38 +164,201 @@ class Manifest:
         )
 
 
+# (root, package, row file name) -> row bytes this process wrote and verified: the authority of a ledger that has
+# no `committed`. It lives in memory, where another process that writes the directory cannot change it.
+_WRITTEN: dict[tuple[str, str, str], bytes] = {}
+
+
 class Ledger:
     """Durable release ledger: one JSON file per package/versionCode (the CI checks out a dedicated branch).
 
-    `sync` runs after every write and must make the row durable (CI: commit and push the ledger branch). A sync
-    failure aborts the run, so no remote commit happens before its intent is durable.
+    Files are reached only through directory descriptors opened without following links (`ledger_fs`). `check`
+    runs before every read and write (CLI: the checkout equals the remote branch). `sync` runs after every write
+    and must make the row durable (CLI: commit and push). A failure of either aborts the run, so no remote commit
+    happens before its intent is durable. A write never restores earlier bytes: `check` is the only authority.
+
+    The directory is never the authority. POSIX cannot lock a name against another writer, so a row can be replaced
+    after any check of a write. Trust is therefore decided on the bytes a read returns: they must be in the commit
+    that `committed` names, or, without `committed`, be the bytes this process last wrote. A ledger without
+    `committed` refuses every row that another process wrote, and does not detect a removed row.
+
+    A write that did not verify leaves a marker in the root, and reads of what it covers are refused. In the CLI,
+    `check` removes the marker and the unpushed row together.
     """
 
-    def __init__(self, root: Path, sync: Any = None):
-        self.root = root
+    def __init__(
+        self,
+        root: Path,
+        sync: Callable[[dict[str, Any]], Any] | None = None,
+        check: Callable[[], Any] | None = None,
+        committed: Callable[[str], dict[str, str]] | None = None,
+    ):
+        self.root = Path(ledger_fs.absolute(root))
         self.sync = sync
+        self.check = check
+        self.committed = committed  # package -> {row file name: git blob id} in the commit `check` verified
+        self._fd: int | None = None
+        self._seen: dict[tuple[str, int], bytes | None] = {}  # row bytes as last read or written
+
+    def __del__(self) -> None:
+        if getattr(self, "_fd", None) is not None:
+            os.close(self._fd)
+
+    @staticmethod
+    def encode(row: dict[str, Any]) -> bytes:
+        return (json.dumps(row, indent=2, sort_keys=True) + "\n").encode()
+
+    @staticmethod
+    def _decode(data: bytes, name: str) -> dict[str, Any]:
+        try:
+            row = json.loads(data)
+        except ValueError as exc:
+            raise Refused(f"ledger row {name} is not JSON") from exc
+        if not isinstance(row, dict):
+            raise Refused(f"ledger row {name} is not a JSON object")
+        return row
 
     def _path(self, package: str, code: int) -> Path:
-        if not PACKAGE_RE.match(package) or not isinstance(code, int):
+        if not PACKAGE_RE.fullmatch(package) or type(code) is not int or code < 0:
             raise Refused(f"invalid ledger key {package!r}/{code!r}")
         return self.root / package / f"{code}.json"
 
+    def _root_fd(self, create: bool = False) -> int | None:
+        if self._fd is None:
+            try:
+                self._fd = ledger_fs.open_dir(str(self.root), create=create)
+            except FileNotFoundError:
+                return None
+        else:
+            ledger_fs.require_same(str(self.root), self._fd)
+        return self._fd
+
+    def _package_fd(self, package: str, create: bool = False) -> int | None:
+        root = self._root_fd(create)
+        if root is None:
+            return None
+        try:
+            return ledger_fs.open_child_dir(root, package, create=create)
+        except FileNotFoundError:
+            return None
+
+    def _require_committed(self, package: str, found: dict[str, bytes | None], complete: bool = False) -> None:
+        """The bytes read (None: no row) are those of the authority: any other bytes are refused."""
+        if self.committed is None:
+            for name, data in found.items():
+                if data is not None and data != _WRITTEN.get((str(self.root), package, name)):
+                    raise Refused(f"ledger row {package}/{name} is not what this process wrote, and no commit proves it")
+            return
+        want = self.committed(package)
+        if complete and set(want) - set(found):
+            raise Refused(f"ledger rows of {package} differ from the verified commit: missing {sorted(set(want) - set(found))}")
+        for name, data in found.items():
+            oid = None
+            if data is not None:
+                algorithm = hashlib.sha256 if len(want.get(name, "")) == 64 else hashlib.sha1
+                oid = algorithm(b"blob %d\0" % len(data) + data).hexdigest()
+            if oid != want.get(name):
+                raise Refused(f"ledger row {package}/{name} differs from the verified commit")
+
+    def _require_current(self, package: str, fd: int) -> None:
+        now = self._package_fd(package)
+        try:
+            if now is None or ledger_fs.identity(now) != ledger_fs.identity(fd):
+                raise Refused(f"ledger directory {package} was replaced while in use")
+        finally:
+            if now is not None:
+                os.close(now)
+
+    @staticmethod
+    def _marker(package: str, code: int) -> str:
+        return f".{package}.{code}.untrusted"
+
+    def _require_verified(self, package: str, code: int | None = None) -> None:
+        """Call after reading: a marker outlives every failed write, so a later check cannot miss one."""
+        root = self._root_fd()
+        if root is None:
+            return
+        which = "[0-9]+" if code is None else str(code)
+        pattern = re.compile(rf"\.{re.escape(package)}\.{which}\.untrusted")
+        fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=root)
+        try:
+            found = sorted(n for n in os.listdir(fd) if pattern.fullmatch(n))
+        finally:
+            os.close(fd)
+        if found:
+            raise Refused(f"ledger write was not verified ({found[0]}); reconcile with the remote ledger")
+
     def get(self, package: str, code: int) -> dict[str, Any] | None:
-        p = self._path(package, code)
-        return json.loads(p.read_text()) if p.exists() else None
+        name = self._path(package, code).name
+        if self.check is not None:
+            self.check()
+        data = None
+        fd = self._package_fd(package)
+        if fd is not None:
+            try:
+                data = ledger_fs.read_file(fd, name)
+                self._require_current(package, fd)
+            finally:
+                os.close(fd)
+        self._require_verified(package, code)
+        self._require_committed(package, {name: data})
+        self._seen[package, code] = data
+        return None if data is None else self._decode(data, name)
 
     def rows(self, package: str) -> list[dict[str, Any]]:
-        if not PACKAGE_RE.match(package):
+        if not PACKAGE_RE.fullmatch(package):
             raise Refused(f"invalid package {package!r}")
-        d = self.root / package
-        return [json.loads(p.read_text()) for p in sorted(d.glob("*.json"))] if d.is_dir() else []
+        if self.check is not None:
+            self.check()
+        fd = self._package_fd(package)
+        if fd is None:
+            self._require_verified(package)
+            self._require_committed(package, {}, complete=True)
+            return []
+        try:
+            rows = []
+            found: dict[str, bytes | None] = {}
+            for name in sorted(n for n in os.listdir(fd) if n.endswith(".json")):
+                data = ledger_fs.read_file(fd, name)
+                if data is None:
+                    raise Refused(f"ledger row {name} disappeared while in use")
+                found[name] = data
+                rows.append(self._decode(data, name))
+            self._require_current(package, fd)
+            self._require_verified(package)
+            self._require_committed(package, found, complete=True)
+            return rows
+        finally:
+            os.close(fd)
 
     def put(self, row: dict[str, Any]) -> None:
-        p = self._path(row["package"], row["versionCode"])
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(row, indent=2, sort_keys=True) + "\n")
-        tmp.replace(p)
+        package, code = row["package"], row["versionCode"]
+        name = self._path(package, code).name
+        data = self.encode(row)
+        if self.check is not None:
+            self.check()
+        fd = self._package_fd(package, create=True)
+        if fd is None:
+            raise Refused(f"ledger directory for {package} cannot be created")
+        try:
+            with ledger_fs.unverified(self._root_fd(), self._marker(package, code)):
+                # Compare with what this run last read, so a row that changed in between is never overwritten.
+                if (package, code) in self._seen:
+                    expected = self._seen[package, code]
+                else:
+                    expected = ledger_fs.read_file(fd, name)
+                    self._require_committed(package, {name: expected})
+                _WRITTEN.pop((str(self.root), package, name), None)  # nothing is trusted until the write is proven
+                ledger_fs.install(fd, name, data, expected)
+                self._require_current(package, fd)
+            # A swap between the readback in `install` and the marker removal fails the write here. A later swap is
+            # refused by the reader (and by `sync`, which pushes only these bytes).
+            if ledger_fs.read_file(fd, name) != data:
+                raise Refused(f"{name!r} was swapped before the write completed")
+            _WRITTEN[str(self.root), package, name] = data
+        finally:
+            os.close(fd)
+        self._seen[package, code] = data
         if self.sync is not None:
             self.sync(row)
 
@@ -425,6 +589,8 @@ def publish(
     therefore binds a code to its UNSIGNED digest plus the signed digest Play actually holds. A re-run with the
     same unsigned digest adopts the bundle already on Play and never uploads the new signature.
     """
+    if dry_run and verify:
+        raise Refused("dry run and verify exclude each other: verify opens an edit")
     now = now or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     pkg, code = manifest.package, manifest.version_code
     if manifest.bootstrap_only:
@@ -587,7 +753,11 @@ def publish(
             api.edit_commit(edit)
             writes.append("commit")
             committed = True
-        except Exception as exc:  # timeout or conflict after commit: re-read before deciding
+        except Exception as exc:  # timeout or server error after commit: re-read before deciding
+            # An explicit 4xx is Play refusing the commit. It is never promoted by a readback that may show
+            # somebody else's identical release (408 is a timeout, so its outcome is unknown).
+            if isinstance(exc, PlayHttpError) and 400 <= exc.status < 500 and exc.status != 408:
+                raise Refused(f"Play refused the commit: {exc}") from exc
             # Ambiguous: accept only if every target track now serves exactly this code, published, under this
             # release name. We reached commit only because at least one track was not in that state before.
             # Ambiguous: promote only if a fresh snapshot shows exactly the intended releases, nothing halted,
@@ -642,6 +812,56 @@ def inventory(api: PlayApi, package: str, tracks: list[str]) -> dict[str, Any]:
 # ── CLI ─────────────────────────────────────────────────────────────────────
 
 
+def open_cli_ledger(ledger_dir: Path, helper: str) -> tuple[Ledger, str]:
+    """The ledger of a dedicated checkout, made fresh before every read and pushed after every write.
+
+    Returns the ledger and the checkout root. Only the helper packaged beside this file is accepted, by its
+    absolute path, and it runs from the checkout root, which must not be reached through a link.
+    """
+    if helper != str(LEDGER_HELPER) or LEDGER_HELPER.is_symlink() or not LEDGER_HELPER.is_file():
+        raise Refused(f"--ledger-sync must be the packaged helper {LEDGER_HELPER}")
+    path = ledger_fs.absolute(ledger_dir)
+    root, leaf = os.path.split(path)
+    if leaf != "ledger":
+        raise Refused(f"--ledger must be the ledger/ directory of a ledger checkout, got {path}")
+    try:
+        root_fd = ledger_fs.open_dir(root)  # held for the life of the process: identity pins the checkout
+    except FileNotFoundError:
+        raise Refused(f"ledger checkout {root} does not exist") from None
+
+    def run(*args: str) -> str:
+        ledger_fs.require_same(root, root_fd)
+        # Enter the held descriptor, not the path: a swap after the check must not redirect `reset` and `clean`.
+        done = subprocess.run([helper, *args], preexec_fn=lambda: os.fchdir(root_fd), capture_output=True, text=True)
+        sys.stderr.write(done.stderr)  # stdout stays machine-readable
+        if done.returncode != 0:
+            raise Refused(f"ledger {args[0]} failed: {done.stderr.strip()}")
+        ledger_fs.require_same(root, root_fd)
+        return done.stdout.strip()
+
+    head = run("check")
+
+    def check() -> None:
+        now = run("check")
+        if now != head:
+            raise Refused(f"the ledger moved during this run ({head} -> {now}): stop and re-read")
+
+    def sync(row: dict[str, Any]) -> None:
+        nonlocal head
+        digest = hashlib.sha256(Ledger.encode(row)).hexdigest()
+        head = run("sync", f"{row['package']}/{row['versionCode']} {row['state']}", digest)
+
+    def committed(package: str) -> dict[str, str]:
+        rows = {}
+        for line in run("list", head, package).splitlines():
+            meta, _, file = line.partition("\t")
+            if file.endswith(".json"):
+                rows[file.rpartition("/")[2]] = meta.split()[2]
+        return rows
+
+    return Ledger(Path(path), sync, check, committed), root
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -661,7 +881,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--verify", action="store_true", help="on a converged release, also read halt status, notes and digest via a disposable edit")
     p.add_argument("--evidence", type=Path)
-    p.add_argument("--ledger-sync", help="command run after each ledger write (must make it durable); argv split on spaces")
+    p.add_argument("--ledger-sync", required=True, help="absolute path of the packaged ledger-sync.sh")
     s = sub.add_parser("seed-ledger")
     s.add_argument("--ledger", required=True, type=Path)
     s.add_argument("--package", required=True)
@@ -672,6 +892,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--tracks", required=True, help="comma-separated, as read back in Console")
     s.add_argument("--console-state", required=True)
     s.add_argument("--tv-same-code", choices=["accepted", "shared-track"], required=True)
+    s.add_argument("--ledger-sync", required=True, help="absolute path of the packaged ledger-sync.sh")
     ls_ = sub.add_parser("ledger-status", help="print the committed ledger row for a tag, if any")
     ls_.add_argument("--ledger", required=True, type=Path)
     ls_.add_argument("--package", required=True)
@@ -680,6 +901,8 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument("--package", required=True)
     i.add_argument("--tracks", default="qa,tv:qa")
     args = ap.parse_args(argv)
+    if args.cmd == "publish" and args.dry_run and args.verify:
+        ap.error("--dry-run and --verify exclude each other")
 
     try:
         if args.cmd == "version":
@@ -689,26 +912,26 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(check_tag(args.tag, Path(args.repo), args.main_ref)))
         elif args.cmd == "publish":
             manifest = Manifest.load(args.manifest, args.tag, args.package)
-            api = HttpPlayApi(manifest.package, access_token_from_env())
-            sync = None
-            if args.ledger_sync:
-                cmd = args.ledger_sync.split()
-                # Runs in the ledger checkout (the parent of the `ledger/` directory).
-                sync = lambda row: subprocess.run(
-                    [*cmd, f"{row['package']}/{row['versionCode']} {row['state']}"], check=True, cwd=args.ledger.parent
+            ledger, checkout = open_cli_ledger(args.ledger, args.ledger_sync)
+            # Reserved before any ledger or Play write, so an unusable evidence path stops the run early.
+            evidence = ledger_fs.Evidence(args.evidence, checkout) if args.evidence else None
+            try:
+                api = HttpPlayApi(manifest.package, access_token_from_env())
+                out = publish(
+                    manifest, args.aab, ledger, api, unsigned_sha256=args.unsigned_sha256, dry_run=args.dry_run, verify=args.verify
                 )
-            out = publish(
-                manifest, args.aab, Ledger(args.ledger, sync), api, unsigned_sha256=args.unsigned_sha256, dry_run=args.dry_run, verify=args.verify
-            )
-            result = {"status": out.status, "writes": out.writes, **out.evidence}
-            print(json.dumps(result))
-            if args.evidence:
-                args.evidence.write_text(json.dumps(result, indent=2) + "\n")
+                result = {"status": out.status, "writes": out.writes, **out.evidence}
+                print(json.dumps(result))
+                if evidence is not None:
+                    evidence.write((json.dumps(result, indent=2) + "\n").encode())
+            finally:
+                if evidence is not None:
+                    evidence.close()
         elif args.cmd == "seed-ledger":
             if not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or not re.fullmatch(r"([0-9A-F]{2}:){31}[0-9A-F]{2}", args.signer_sha256):
                 raise Refused("sha256 must be 64 lowercase hex; signer as colon-separated uppercase SHA-256")
             code, _ = version_for_tag(args.tag)
-            ledger = Ledger(args.ledger)
+            ledger, _ = open_cli_ledger(args.ledger, args.ledger_sync)
             if ledger.get(args.package, code) is not None:
                 raise Refused(f"ledger already holds {args.package}/{code}")
             ledger.put(
@@ -730,7 +953,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.cmd == "ledger-status":
             code, _ = version_for_tag(args.tag)
-            print(json.dumps(Ledger(args.ledger).get(args.package, code)))
+            ledger, _ = open_cli_ledger(args.ledger, str(LEDGER_HELPER))
+            print(json.dumps(ledger.get(args.package, code)))
         elif args.cmd == "inventory":
             api = HttpPlayApi(args.package, access_token_from_env())
             print(json.dumps(inventory(api, args.package, args.tracks.split(",")), indent=2))

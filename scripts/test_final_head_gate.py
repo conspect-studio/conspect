@@ -271,6 +271,10 @@ class DocsVariantTests(unittest.TestCase):
         self.repo = pathlib.Path(self._tmp.name)
         self.env = {**{k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'CARGO_'))}, **GIT_ENV}
         self.sh('git', 'init', '-q', '-b', 'main')
+        # Git publishes a loose object with link() then unlink(). On some shared mounts (seen:
+        # Docker Desktop `fakeowner`, issue #826) an open() of the new name can then briefly
+        # fail with ENOENT, and `git commit` exits 128. rename() does not show this.
+        self.sh('git', 'config', 'core.createObject', 'rename')
         (self.repo / 'bin').mkdir()
         (self.repo / 'scripts').mkdir()
         for relative in ('bin/check', 'scripts/classify.sh', 'scripts/check-inclusive-language.sh',

@@ -1,0 +1,34 @@
+/* Monitoring inherits the broadcast desk's fixed palette. Honour the app theme here. */
+.broadcast-shell .vision-workspace, .vision-workspace {
+  --background: #111820; --card: #19232e; --foreground: #edf4fa; --card-foreground: #edf4fa;
+  --muted: #263344; --muted-foreground: #bfccdc; --primary: #82e8d2; --primary-foreground: #0b2824;
+  --border: #526277; --input: #75869b; --focus-vision: #ffcc71; --vision-status: #ffda8b;
+  color-scheme: dark; color: var(--foreground); background: var(--background);
+}
+html:not(.dark) .vision-workspace {
+  --background: #f3f7fa; --card: #fff; --foreground: #152538; --card-foreground: #152538;
+  --muted: #e6eef6; --muted-foreground: #42566e; --primary: #065d51; --primary-foreground: #fff;
+  --border: #8598ad; --input: #61768b; --focus-vision: #803ec0; --vision-status: #7a4204;
+  color-scheme: light; color: var(--foreground); background: var(--background);
+}
+.vision-workspace :is(button,select,input:not([type=checkbox])) {
+  color:var(--foreground); background:var(--card); border:1px solid var(--input); min-height:38px;
+}
+.vision-workspace button.bg-primary:not([aria-pressed]) {background:var(--primary);color:var(--primary-foreground);border-color:var(--primary)}
+.vision-workspace button[aria-pressed=true],.vision-workspace button[aria-expanded=true] {background:#503783;color:#fff;border-color:#b798ed}
+.vision-workspace button.bg-destructive {background:#a12440;color:white;border-color:#d94968}
+.vision-workspace button:not(:disabled):hover {box-shadow:0 0 0 1px var(--primary)}
+.vision-workspace :is(button,input,select):disabled {opacity:.58;cursor:not-allowed}
+.vision-workspace button[aria-pressed=true]:disabled {opacity:1}
+.vision-workspace :focus-visible {outline:3px solid var(--focus-vision);outline-offset:3px}
+.vision-workspace .vision-alert, .vision-workspace .vision-prediction {color:var(--vision-status)}
+.vision-workspace .vision-progress,.vision-workspace .vision-error {padding:12px;border-inline-start:4px solid var(--primary); background:var(--muted)}
+.vision-workspace .vision-error {border-color:#d94968}
+.vision-workspace .vision-progress::before {content:'';display:inline-block;width:.8em;height:.8em;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;margin-inline-end:10px;animation:spin 1s linear infinite}
+@media (prefers-reduced-motion:reduce) {.vision-workspace .vision-progress::before{animation:none}}
+.vision-workspace :is(input, select, label, button) {max-width:100%; min-width:0}
+.vision-workspace button {white-space:normal;height:auto;overflow-wrap:anywhere}
+.vision-workspace :is([dir=auto], bdi) {unicode-bidi:isolate;overflow-wrap:anywhere}
+
+.vision-workspace svg rect {filter:drop-shadow(0 0 1px #000) drop-shadow(0 1px 1px #000)}
+.vision-workspace .vision-progress-static {padding:12px;border-inline-start:4px solid var(--input);background:var(--muted)}

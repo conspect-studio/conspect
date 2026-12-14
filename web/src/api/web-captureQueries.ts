@@ -48,10 +48,15 @@ export {
 
 /** Connection options threaded into the web-capture hooks. */
 export interface WebCaptureContext {
+  readonly identityEpoch?: number | undefined;
   /** Base URL (defaults to same-origin). */
   readonly baseUrl?: string;
   /** Optional bearer token (defaults to the operator's stored token). */
   readonly token?: string;
+}
+
+function scoped(key: readonly unknown[], context: WebCaptureContext): readonly unknown[] {
+  return context.identityEpoch === undefined ? key : [...key, context.identityEpoch];
 }
 
 function options(context: WebCaptureContext): RequestOptions {
@@ -111,7 +116,7 @@ export function useCaptureJob(
   context: WebCaptureContext = {},
 ): UseQueryResult<JobView, OperationApiError> {
   return useQuery<JobView, OperationApiError>({
-    queryKey: captureJobKey(jobId ?? -1),
+    queryKey: scoped(captureJobKey(jobId ?? -1), context),
     queryFn: (): Promise<JobView> => {
       if (jobId === undefined) {
         return Promise.reject(new OperationApiError('No capture job id to poll.'));
@@ -120,6 +125,7 @@ export function useCaptureJob(
     },
     enabled: jobId !== undefined,
     refetchInterval: (query): number | false => {
+      if (query.state.status === 'error') return false;
       const state = query.state.data?.state;
       if (state !== undefined && isTerminalCaptureState(state)) {
         return false;
@@ -160,7 +166,7 @@ export function useFillRefresh(
   context: WebCaptureContext = {},
 ): UseQueryResult<FillRefreshStatus | null, OperationApiError> {
   return useQuery<FillRefreshStatus | null, OperationApiError>({
-    queryKey: fillRefreshKey(fillId ?? ''),
+    queryKey: scoped(fillRefreshKey(fillId ?? ''), context),
     queryFn: (): Promise<FillRefreshStatus | null> => {
       if (fillId === undefined) return Promise.resolve(null);
       return getFillRefresh(fillId, options(context));
@@ -182,7 +188,7 @@ export function usePutFillRefresh(
   return useMutation({
     mutationFn: (vars): Promise<FillRefreshStatus> => putFillRefresh(vars.fillId, vars.body, options(context)),
     onSuccess: (status, vars): void => {
-      client.setQueryData(fillRefreshKey(vars.fillId), status);
+      client.setQueryData(scoped(fillRefreshKey(vars.fillId), context), status);
     },
   });
 }
@@ -195,7 +201,7 @@ export function useDeleteFillRefresh(
   return useMutation({
     mutationFn: (vars): Promise<void> => deleteFillRefresh(vars.fillId, options(context)),
     onSuccess: (_void, vars): void => {
-      client.setQueryData(fillRefreshKey(vars.fillId), null);
+      client.setQueryData(scoped(fillRefreshKey(vars.fillId), context), null);
     },
   });
 }

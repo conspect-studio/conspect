@@ -145,6 +145,9 @@ impl Provider {
                 lon: body.view.lon,
                 zoom: body.view.zoom,
                 overlay: body.view.overlay.clone(),
+                model: body.view.model.clone(),
+                history_minutes: body.view.history_minutes,
+                forecast_minutes: body.view.forecast_minutes,
                 terms_accepted: true,
                 require_premium: false,
                 credentials: None,
@@ -164,6 +167,11 @@ impl Provider {
         body: &CaptureBody,
     ) -> ControlResult<Admission> {
         self.submit(p, key, body)
+    }
+
+    pub(crate) fn preview(&self, p: &Principal, _id: u64) -> ControlResult<super::CapturePreview> {
+        p.role.require(Action::Read)?;
+        Err(ControlError::EngineBusy)
     }
 
     /// No jobs exist.
