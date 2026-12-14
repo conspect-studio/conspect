@@ -144,6 +144,9 @@ pub struct PreviewFrame {
     pub duration_ms: u32,
     /// Radar step timestamp, when applicable.
     pub radar_timestamp_ms: Option<u64>,
+    /// Weather validity time, distinct from capture and playback time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_timestamp_ms: Option<u64>,
 }
 /// Owner-scoped transient preview. Never persisted with artifact metadata.
 #[derive(Clone, Serialize)]

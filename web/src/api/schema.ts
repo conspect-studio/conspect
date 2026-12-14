@@ -8293,6 +8293,11 @@ export interface components {
              * @description Radar step timestamp, when applicable.
              */
             radar_timestamp_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Weather validity time, distinct from capture and playback time.
+             */
+            weather_timestamp_ms?: number | null;
         };
         /**
          * @description Request body of `POST .../probes` (the web contract's `ProbeRequest`).

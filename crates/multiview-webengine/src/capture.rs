@@ -243,7 +243,7 @@ impl Capture {
     /// Explicit mode, else steps for radar/satellite, else realtime.
     #[must_use]
     pub fn effective_capture(&self) -> CaptureMode {
-        self.capture.mode.unwrap_or_else(|| match &self.windy {
+        self.capture.mode.unwrap_or(match &self.windy {
             Some(view) if matches!(view.overlay.as_str(), "radar" | "satellite") => {
                 CaptureMode::Steps
             }
@@ -324,10 +324,10 @@ pub struct WindyView {
     /// Catalog model identifier, omitted for observed layers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Requested history window in minutes; paired with forecast_minutes.
+    /// Requested history window in minutes; paired with `forecast_minutes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_minutes: Option<u32>,
-    /// Requested forecast window in minutes; paired with history_minutes.
+    /// Requested forecast window in minutes; paired with `history_minutes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forecast_minutes: Option<u32>,
     /// Explicit acceptance of the site's terms, recorded by the caller.
@@ -413,7 +413,9 @@ fn contains_point(polygon: &[[f64; 2]], lat: f64, lon: f64) -> bool {
         return false;
     }
     let mut inside = false;
-    let mut previous = polygon[polygon.len() - 1];
+    let Some(mut previous) = polygon.last().copied() else {
+        return false;
+    };
     for &point in polygon {
         let cross = (lon - previous[1]) * (point[0] - previous[0])
             - (lat - previous[0]) * (point[1] - previous[1]);

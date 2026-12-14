@@ -543,6 +543,7 @@ impl Provider {
                     image_base64: f.image_base64.clone(),
                     duration_ms: f.duration_ms,
                     radar_timestamp_ms: f.radar_timestamp_ms,
+                    weather_timestamp_ms: f.weather_timestamp_ms,
                 })
                 .collect(),
         })

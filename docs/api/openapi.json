@@ -23977,6 +23977,15 @@
             "format": "int64",
             "description": "Radar step timestamp, when applicable.",
             "minimum": 0
+          },
+          "weather_timestamp_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Weather validity time, distinct from capture and playback time.",
+            "minimum": 0
           }
         }
       },

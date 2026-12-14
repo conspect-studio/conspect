@@ -778,7 +778,9 @@ pub(crate) fn run_capture_with_origin(
     })?;
     let preview = if !scheduled && capture.windy.is_some() {
         let parsed = crate::preview::Preview::read(&preview_path).map(|mut preview| {
-            std::sync::Arc::make_mut(&mut preview).windy = artifact.windy.clone();
+            std::sync::Arc::make_mut(&mut preview)
+                .windy
+                .clone_from(&artifact.windy);
             preview
         });
         let _ = std::fs::remove_file(&preview_path);
@@ -1034,7 +1036,7 @@ mod weather_metadata_tests {
             serde_json::json!({"weather_start_ms":2000,"weather_end_ms":1000}),
             serde_json::json!({"weather_start_ms":0,"weather_end_ms":1000}),
             serde_json::json!({"weather_start_ms":1000}),
-            serde_json::json!({"weather_start_ms":1000,"weather_end_ms":8640000000000001u64}),
+            serde_json::json!({"weather_start_ms":1000,"weather_end_ms":8_640_000_000_000_001_u64}),
             serde_json::json!({"weather_start_ms":"1000","weather_end_ms":2000}),
             serde_json::json!({"forecast_steps":1}),
         ] {

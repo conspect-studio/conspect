@@ -18,6 +18,9 @@ pub struct PreviewFrame {
     /// Radar timestamp for step-mode frames; absent for real-time captures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radar_timestamp_ms: Option<u64>,
+    /// Weather validity time, distinct from capture and playback time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_timestamp_ms: Option<u64>,
 }
 
 /// Bounded transient preview for one committed manual capture.
@@ -62,7 +65,13 @@ impl Preview {
         }
         let mut total = 0usize;
         for frame in &preview.frames {
-            if frame.duration_ms == 0 || frame.image_base64.len() > 350 * 1024 {
+            if frame.duration_ms == 0
+                || frame.image_base64.len() > 350 * 1024
+                || [frame.weather_timestamp_ms, frame.radar_timestamp_ms]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| !(1..=8_640_000_000_000_000).contains(&t))
+            {
                 return None;
             }
             let data = STANDARD.decode(&frame.image_base64).ok()?;
