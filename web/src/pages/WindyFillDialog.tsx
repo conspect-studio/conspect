@@ -21,7 +21,7 @@ import {
 import type { CaptureBody } from '../api/web-captureQueries';
 import { WINDY_TERMS_VERSION, windyFillId } from '../api/web-capture';
 import { WeatherTime, WeatherPicker, LocationSearch } from './WindyWeather';
-import {layerOf, productOf, weatherValid} from './windyCatalog';
+import { layerOf, productOf, weatherValid } from './windyCatalog';
 import './windy-studio.css';
 import { WindyStudioMap } from './WindyStudioMap';
 
@@ -234,7 +234,7 @@ function validatePreview(value: unknown, jobId: number, fillId: string): Preview
         typeof f.duration_ms === 'number' &&
         Number.isFinite(f.duration_ms) &&
         f.duration_ms > 0 &&
-        f.duration_ms <= 10000,
+        f.duration_ms <= 600000,
     )
   )
     throw new Error('The capture preview is unavailable or invalid. Nothing was loaded.');
@@ -348,7 +348,8 @@ export function WindyFillDialog({
   useEffect(() => {
     if (active && jobId !== undefined && frames?.length && focusedJob.current !== jobId) {
       focusedJob.current = jobId;
-      if(typeof monitor.current?.scrollIntoView==='function')monitor.current.scrollIntoView({ block: 'nearest' });
+      if (typeof monitor.current?.scrollIntoView === 'function')
+        monitor.current.scrollIntoView({ block: 'nearest' });
     }
   }, [active, jobId, frames]);
   const intervalRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -411,6 +412,8 @@ export function WindyFillDialog({
     ? draft.maxSteps * Math.max(1, framesAt(draft.frameMs, draft.fps)) + framesAt(draft.endHoldMs, draft.fps)
     : draft.frames;
   const capExceeded = nominal > CAP;
+  const needsPremium =
+    kind === 'observed' && draft.history > 60 && !(draft.premium && caps.data?.premium_available);
   const invalid =
     !weatherValid(draft) ||
     !Number.isInteger(draft.fps) ||
@@ -450,6 +453,7 @@ export function WindyFillDialog({
     available &&
     terms &&
     !invalid &&
+    !needsPremium &&
     !running &&
     !scheduleError &&
     !(operation !== undefined && (!loadOp.data || loadOp.data.state === 'pending')) &&
@@ -643,15 +647,24 @@ export function WindyFillDialog({
   const scheduleShortcut = () => {
     setScheduleChoice('replace');
     if (activeSchedule) setMinutes(activeSchedule.minutes);
-    if(typeof schedulePanel.current?.scrollIntoView==='function')schedulePanel.current.scrollIntoView({ block: 'center' });
+    if (typeof schedulePanel.current?.scrollIntoView === 'function')
+      schedulePanel.current.scrollIntoView({ block: 'center' });
   };
-  const weatherSummary=kind==='observed'?t`${draft.history} min history · ${draft.forecast} min prediction`:kind==='accumulation'?t`${draft.forecast/60} h total`:draft.forecast?t`${draft.forecast/60} h forecast`:t`Current conditions`;
+  const weatherSummary =
+    kind === 'observed'
+      ? t`${draft.history} min history · ${draft.forecast} min prediction`
+      : kind === 'accumulation'
+        ? t`${draft.forecast / 60} h total`
+        : draft.forecast
+          ? t`${draft.forecast / 60} h forecast`
+          : t`Current conditions`;
   const scheduleSignature = JSON.stringify({ signature, minutes, scheduleThen });
   const canSaveSchedule =
     active &&
     terms &&
     available &&
     !invalid &&
+    !needsPremium &&
     !refresh.isPending &&
     !refresh.isError &&
     !activeSchedule?.in_flight &&
@@ -689,8 +702,9 @@ export function WindyFillDialog({
     );
   };
   const blockedId = `windy-delivery-${playerId}`;
-  const reason =
-    job.data?.failure === 'storage_full'
+  const reason = needsPremium
+    ? t`Enable Premium or select a shorter history before capturing.`
+    : job.data?.failure === 'storage_full'
       ? t`Capture storage is full. No clip was loaded. Free capture space or ask an administrator, then capture a new preview.`
       : status === 'failed'
         ? t`Capture failed. Check the Windy account and map settings, then capture a new preview.`
@@ -893,6 +907,8 @@ export function WindyFillDialog({
               className="mt-2 rounded border border-[#8cd4ff] bg-[#133852] px-3 py-2 text-sm"
               onClick={() => {
                 setReviewedJob(jobId);
+                if (typeof schedulePanel.current?.scrollIntoView === 'function')
+                  schedulePanel.current.scrollIntoView({ block: 'nearest' });
               }}
             >
               <Trans>Review these captured frames</Trans>
@@ -997,30 +1013,32 @@ export function WindyFillDialog({
               </button>
             </p>
           )}
-        <div className="wx-draft">          <button
-            type="button"
-            className={chosen}
-            disabled={invalid}
-            onClick={() => {
-              try {
-                localStorage.setItem(`conspect.windy.view.${playerId}`, signature);
-                setSaved(signature);
-                setSaveError(false);
-              } catch {
-                setSaveError(true);
-              }
-            }}
-          >
-            <Trans>Save local draft</Trans>
-          </button>
-          <p className="text-sm">
-            {saveError
-              ? t`Browser storage unavailable. Draft not saved.`
-              : saved === signature
-                ? t`Draft saved for ${player.name} in this browser.`
-                : t`This browser only. Does not change playback or the schedule.`}
-          </p>
-</div>
+          <div className="wx-draft">
+            {' '}
+            <button
+              type="button"
+              className={chosen}
+              disabled={invalid}
+              onClick={() => {
+                try {
+                  localStorage.setItem(`conspect.windy.view.${playerId}`, signature);
+                  setSaved(signature);
+                  setSaveError(false);
+                } catch {
+                  setSaveError(true);
+                }
+              }}
+            >
+              <Trans>Save local draft</Trans>
+            </button>
+            <p className="text-sm">
+              {saveError
+                ? t`Browser storage unavailable. Draft not saved.`
+                : saved === signature
+                  ? t`Draft saved for ${player.name} in this browser.`
+                  : t`This browser only. Does not change playback or the schedule.`}
+            </p>
+          </div>
         </div>
       </section>
       <aside className="min-w-0 overflow-hidden rounded-lg border border-[#2b3747] bg-[#121b28]">
@@ -1039,56 +1057,61 @@ export function WindyFillDialog({
               setDraft((d) => ({ ...d, lat, lon }));
             }}
           />
-          <details className="wx-framing"><summary>{CITIES.find(c=>c.lat===draft.lat&&c.lon===draft.lon)?.label??`${String(draft.lat)}, ${String(draft.lon)}`} · {t`Zoom ${draft.zoom}`} · {width} × {width===1920?1080:720}</summary>
-          <label className="sr-only" htmlFor="windy-city">
-            <Trans>City preset</Trans>
-          </label>
-          <select
-            id="windy-city"
-            className={`${button} w-full text-left`}
-            value={CITIES.find((c) => c.lat === draft.lat && c.lon === draft.lon)?.label ?? ''}
-            onChange={(e) => {
-              const city = CITIES.find((c) => c.label === e.target.value);
-              if (city) setDraft((d) => ({ ...d, lat: city.lat, lon: city.lon, zoom: city.zoom }));
-            }}
-          >
-            <option value="">{t`Custom location`}</option>
-            {CITIES.map((c) => (
-              <option key={c.label} value={c.label}>
-                {c.label}
-              </option>
-            ))}
-          </select>
-          <div className="grid grid-cols-[1fr_1fr_.65fr] gap-2">
-            {field('windy-lat', t`Latitude`, draft.lat, -85, 85, 0.01, (lat) => {
-              setDraft((d) => ({ ...d, lat }));
-            })}
-            {field('windy-lon', t`Longitude`, draft.lon, -180, 180, 0.01, (lon) => {
-              setDraft((d) => ({ ...d, lon }));
-            })}
-            {field('windy-zoom', t`Zoom`, draft.zoom, 1, 18, 1, (zoom) => {
-              setDraft((d) => ({ ...d, zoom }));
-            })}
-          </div>
-          <label className="text-sm">
-            <Trans>Capture size</Trans>
+          <details className="wx-framing">
+            <summary>
+              {CITIES.find((c) => c.lat === draft.lat && c.lon === draft.lon)?.label ??
+                `${String(draft.lat)}, ${String(draft.lon)}`}{' '}
+              · {t`Zoom ${draft.zoom}`} · {width} × {width === 1920 ? 1080 : 720}
+            </summary>
+            <label className="sr-only" htmlFor="windy-city">
+              <Trans>City preset</Trans>
+            </label>
             <select
-              className={`${button} mt-1 w-full`}
-              value={width}
+              id="windy-city"
+              className={`${button} w-full text-left`}
+              value={CITIES.find((c) => c.lat === draft.lat && c.lon === draft.lon)?.label ?? ''}
               onChange={(e) => {
-                setWidth(e.target.value === '1280' ? 1280 : 1920);
+                const city = CITIES.find((c) => c.label === e.target.value);
+                if (city) setDraft((d) => ({ ...d, lat: city.lat, lon: city.lon, zoom: city.zoom }));
               }}
             >
-              <option value={1920}>1920 × 1080</option>
-              <option value={1280}>1280 × 720</option>
+              <option value="">{t`Custom location`}</option>
+              {CITIES.map((c) => (
+                <option key={c.label} value={c.label}>
+                  {c.label}
+                </option>
+              ))}
             </select>
-          </label>
-          <p className="text-xs text-[#abb8cb]">
-            <Trans>
-              Drag the map or use keyboard arrows and zoom controls to reframe. Capture again to check the new
-              area. The dashed inset marks safe label framing; the entire 16:9 map is captured.
-            </Trans>
-          </p>
+            <div className="grid grid-cols-[1fr_1fr_.65fr] gap-2">
+              {field('windy-lat', t`Latitude`, draft.lat, -85, 85, 0.01, (lat) => {
+                setDraft((d) => ({ ...d, lat }));
+              })}
+              {field('windy-lon', t`Longitude`, draft.lon, -180, 180, 0.01, (lon) => {
+                setDraft((d) => ({ ...d, lon }));
+              })}
+              {field('windy-zoom', t`Zoom`, draft.zoom, 1, 18, 1, (zoom) => {
+                setDraft((d) => ({ ...d, zoom }));
+              })}
+            </div>
+            <label className="text-sm">
+              <Trans>Capture size</Trans>
+              <select
+                className={`${button} mt-1 w-full`}
+                value={width}
+                onChange={(e) => {
+                  setWidth(e.target.value === '1280' ? 1280 : 1920);
+                }}
+              >
+                <option value={1920}>1920 × 1080</option>
+                <option value={1280}>1280 × 720</option>
+              </select>
+            </label>
+            <p className="text-xs text-[#abb8cb]">
+              <Trans>
+                Drag the map or use keyboard arrows and zoom controls to reframe. Capture again to check the new
+                area. The dashed inset marks safe label framing; the entire 16:9 map is captured.
+              </Trans>
+            </p>
           </details>
           {caps.data?.premium_available ? (
             <label className="text-sm">
@@ -1109,6 +1132,15 @@ export function WindyFillDialog({
         </section>
         <section className="grid gap-3 border-t border-[#303b4d] p-4">
           <WeatherTime draft={draft} onChange={setDraft} />
+          {needsPremium ? (
+            <p className="vt-warning" role="alert">
+              <Trans>History beyond 1 hour needs Windy Premium. Enable Premium or choose 1 hour or less.</Trans>
+            </p>
+          ) : kind === 'observed' && !(draft.premium && caps.data?.premium_available) ? (
+            <p className="text-xs">
+              <Trans>Public history excludes Premium-only frames. The actual range is shown after capture.</Trans>
+            </p>
+          ) : null}
           <h3 className="font-bold">{steps ? t`Loop playback` : t`Recording length`}</h3>
           {steps ? (
             <>
@@ -1129,8 +1161,16 @@ export function WindyFillDialog({
               </div>
               <div className="flex justify-between text-sm">
                 <span>
-                  {draft.maxSteps} {t`steps`} · {draft.endHoldMs / 1000} s {t`hold`} ·{' '}
-                  {(nominal / draft.fps).toFixed(2)} s {t`per loop`}
+                  {frames?.length && !draftChanged ? (
+                    <Trans>
+                      Captured loop · {(frames.reduce((sum, f) => sum + f.duration_ms, 0) / 1000).toFixed(3)} s
+                    </Trans>
+                  ) : (
+                    <>
+                      {t`Estimate at`} {draft.maxSteps} {t`steps`} · {draft.endHoldMs / 1000} s {t`hold`} ·{' '}
+                      {(nominal / draft.fps).toFixed(2)} s {t`per loop`}
+                    </>
+                  )}
                 </span>
                 <button
                   type="button"
@@ -1308,7 +1348,12 @@ export function WindyFillDialog({
               </button>
             </div>
           )}
-          <button type="button" className={`${chosen} windy-primary w-full`} disabled={!canCapture} onClick={newCapture}>
+          <button
+            type="button"
+            className={`${chosen} windy-primary w-full`}
+            disabled={!canCapture}
+            onClick={newCapture}
+          >
             <Trans>Capture new preview</Trans>
           </button>
           {!terms && available ? (
@@ -1482,8 +1527,8 @@ export function WindyFillDialog({
                 {t`Every ${minutes} min`}
               </DialogDescription>
               <p>
-                {layerOf(draft.overlay)?.name} · {productOf(draft.model)?.name} · {draft.lat}, {draft.lon} · {t`Zoom ${draft.zoom}`} · {width} ×{' '}
-                {width === 1920 ? 1080 : 720}
+                {layerOf(draft.overlay)?.name} · {productOf(draft.model)?.name} · {draft.lat}, {draft.lon} ·{' '}
+                {t`Zoom ${draft.zoom}`} · {width} × {width === 1920 ? 1080 : 720}
               </p>
               <p>{weatherSummary}</p>
               <p className="rounded bg-[#302619] p-3 text-amber-200">
@@ -1566,6 +1611,18 @@ export function WindyFillDialog({
               <DialogDescription>
                 {currentAsset ?? t`Current clip unknown`} → {job.data?.artifact_id}
               </DialogDescription>
+              <p>
+                {layerOf(frozen?.view.overlay ?? '')?.name} ·{' '}
+                {productOf(frozen?.view.model ?? '')?.name ?? t`Windy`} · {weatherSummary}
+              </p>
+              {scheduleChoice === 'replace' && (
+                <p>
+                  {t`Every ${minutes} min`} ·{' '}
+                  {(scheduleThen ?? activeSchedule?.then) === 'resume'
+                    ? t`Play refreshed clip`
+                    : t`Cue refreshed clip`}
+                </p>
+              )}
               {frames?.[frame] ? (
                 <div className="flex items-center gap-3">
                   <img

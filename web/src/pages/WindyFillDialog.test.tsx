@@ -201,7 +201,7 @@ describe('WindyFillDialog', () => {
     ['Rain accumulation','ecmwf',0,720,'rainAccu','realtime'],['UV Index','cams',0,1440,'uvindex','steps'],
   ] as const)('sends the exact weather window for %s independent of playback',async(name,model,history,forecast,overlay,capture)=>{
     let payload:unknown;
-    server.use(capabilitiesHandler(),http.post('*/api/v1/media/captures',async({request})=>{payload=await request.json();return HttpResponse.json({job_id:25},{status:202});}),http.get('*/api/v1/media/captures/25',()=>HttpResponse.json({job_id:25,fill_id:'vt-vt-1-windy',state:'queued'})));
+    server.use(capabilitiesHandler({premium_available:true}),http.post('*/api/v1/media/captures',async({request})=>{payload=await request.json();return HttpResponse.json({job_id:25},{status:202});}),http.get('*/api/v1/media/captures/25',()=>HttpResponse.json({job_id:25,fill_id:'vt-vt-1-windy',state:'queued'})));
     renderDialog();await userEvent.click(screen.getByRole('button',{name:/Browse layers/i}));
     await userEvent.click(screen.getByRole('button',{name}));
     if(model)await userEvent.selectOptions(screen.getByLabelText('Forecast model'),model);
@@ -231,6 +231,12 @@ describe('WindyFillDialog', () => {
     await userEvent.click(screen.getAllByRole('button',{name:/Delete…/})[0]!);await userEvent.click(btn('Confirm delete'));expect(screen.queryByRole('button',{name:/Morning radar copy/})).toBeNull();expect(writes).toEqual([]);
   });
 
+  it('blocks Premium-only history for public jobs and explains how to recover',async()=>{
+    server.use(capabilitiesHandler());renderDialog();await waitFor(()=>{expect(screen.getByLabelText(/accept the/i)).toBeEnabled();});
+    await userEvent.click(screen.getByLabelText(/accept the/i));await userEvent.click(screen.getByRole('button',{name:'History 2 h'}));
+    expect(screen.getByRole('button',{name:'Capture new preview'})).toBeDisabled();expect(screen.getByText(/History beyond 1 hour/)).toBeVisible();
+    await userEvent.click(screen.getByRole('button',{name:'History 1 h'}));expect(screen.getByRole('button',{name:'Capture new preview'})).toBeEnabled();
+  });
   it('sends steps-mode defaults for the default radar overlay', async () => {
     let capturedView: Record<string, unknown> | undefined;
     server.use(

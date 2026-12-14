@@ -58,7 +58,14 @@ function weatherSteps(calendar, options, kind, now = Date.now()) {
   const start = anchor - history * 60000, end = anchor + forecast * 60000;
   if (!available.length || available[0] > start || available[available.length-1] < end)
     throw new Error('weather range unavailable');
-  const window = available.filter(t => t >= start && t <= end);
+  // Public radar imagery older than the provider cutoff is a hatched
+  // Premium placeholder. Never publish it, including the oldest partial slot.
+  const limited = kind === 'observed' && options.require_premium === false;
+  if (limited && (history > 60 || !Number.isSafeInteger(calendar.premiumEnd)))
+    throw new Error('Windy history requires Premium');
+  const window = available.filter(t => t >= start && t <= end && (!limited || t > calendar.premiumEnd));
+  if ((forecast && !window.some(t => t > anchor)) || (history && !window.some(t => t < anchor)))
+    throw new Error('weather range unavailable');
   if (window.length < 2) throw new Error('weather timeline unavailable');
   const count = Math.min(window.length, options.max_steps);
   return Array.from({length:count}, (_,i) => window[Math.round(i*(window.length-1)/(count-1))]);

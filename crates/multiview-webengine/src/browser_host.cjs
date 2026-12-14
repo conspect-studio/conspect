@@ -331,7 +331,9 @@ async function main() {
     const shots = [];
     const phaseDeadline = HOST_START + HOST_DEADLINE_MS - 10000;
     const statusExpr = windyTemplate.statusExpression(expectedOverlay ?? 'radar',isWindy);
+    let previousClock;
     for (const t of timeline) {
+      let displayedClock;
       // Every awaited call of this step races min(step budget, phase cutoff), so a
       // stalled page fails the job instead of overrunning on per-command timeouts.
       const deadline = stepPlan.stepDeadline(Date.now(), phaseDeadline, STEP_DEADLINE_MS);
@@ -341,6 +343,12 @@ async function main() {
         if (state && state.canvases === 0) throw new Error('radar layer did not render (GL unavailable?)');
         if (state && isWindy && req.source.view.require_premium && windyTemplate.premiumStep(state, Infinity) !== 'ready')
           throw new Error('Windy Premium session lost');
+        // Request state alone does not prove the displayed map advanced. The
+        // visible clock remains in the DOM beneath the capture-only style.
+        if (weatherKind === 'observed') {
+          displayedClock = state?.time?.split(' - ')[0]?.trim();
+          if (!displayedClock || displayedClock === previousClock) return false;
+        }
         return stepPlan.stepQuiet(state, t, expectedOverlay, inflight.size, expectedModel);
       };
       // The settling window starts at the set: a previous step's network activity
@@ -371,6 +379,7 @@ async function main() {
         }
         await bounded(sleep(50));
       }
+      previousClock = displayedClock;
       shots.push({t, png, hash: crypto.createHash('sha256').update(png).digest('hex')});
     }
     const {kept, dropped} = stepPlan.dedupe(shots);
@@ -422,6 +431,13 @@ async function main() {
           || (accumulationHours !== null && state.acRange !== accumulationHours)) throw new Error('Windy changed or incomplete during capture');
       report = {capture:req.capture, model:state.model, weather_start_ms:currentTimestamp, weather_end_ms:currentTimestamp + (accumulationHours ?? 0)*3600000, forecast_steps:0,
         ...(expectedOverlay === 'radar' ? {radar_start_ms:currentTimestamp,radar_end_ms:currentTimestamp} : {})};
+    }
+    // An accumulation is one interval, not a growing forecast. Hold the
+    // verified picture in the encoder without polling or recapturing it.
+    if (accumulationHours !== null || weatherKind === 'snapshot') {
+      for (let r=0; r<req.frames; r++) { await writeFrame(framePng); written++; }
+      if (previewEnabled) samples.push({png:framePng, duration:Math.round(req.frames*1000/req.fps)});
+      break;
     }
     const previewStride = Math.max(1, Math.ceil(req.frames / PREVIEW_MAX_FRAMES));
     if (previewEnabled && i % previewStride === 0) {
@@ -536,7 +552,7 @@ main().then(async () => { clearTimeout(timeout); await cleanup(); process.exitCo
   .catch(async error => { clearTimeout(timeout);
     const safe = new Set(['authenticated Windy session required','Windy login form unavailable','Windy login rejected',
       'Windy account has no Premium','Windy login did not complete','Windy Premium session lost','Windy requested layer unavailable','Windy map requests did not settle','Windy changed or incomplete during capture',
-      'radar layer did not render (GL unavailable?)','radar step did not settle','radar timeline unavailable','weather timeline unavailable','weather range unavailable','invalid Windy model','unsupported overlay',
+      'Windy history requires Premium','radar layer did not render (GL unavailable?)','radar step did not settle','radar timeline unavailable','weather timeline unavailable','weather range unavailable','invalid Windy model','unsupported overlay',
       'radar loop has fewer than 2 distinct frames','Windy page chrome visible in capture','step loop exceeds frame cap']);
     process.stderr.write((safe.has(error.message) ? error.message : 'capture failed') + '\n');
     await cleanup(); process.exitCode = 1;

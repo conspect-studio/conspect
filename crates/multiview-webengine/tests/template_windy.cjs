@@ -99,3 +99,11 @@ test('radar and satellite use the displayed radsat clock, not just the forecast 
     assert.equal(JSON.parse(vm.runInNewContext(t.statusExpression(overlay??'radar',overlay!==null),ctx)).timestamp,500);
   }
 });
+
+test('observed calendar reads the layer-specific service with its history boundary',()=>{
+ for (const overlay of ['radar','satellite']) {
+  const c={timestamps:[1,2,3],dataTsArray:[1,2],premiumEnd:1};
+  const window={W:{products:{},store:{get:k=>k===overlay+'Calendar'?c:null}}};
+  assert.deepEqual(JSON.parse(vm.runInNewContext(t.calendarExpression({lat:0,lon:0,zoom:4,overlay}),{window})),c);
+ }
+});

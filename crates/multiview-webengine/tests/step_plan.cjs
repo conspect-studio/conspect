@@ -168,3 +168,17 @@ test('quiescence requires requested actual product readback', () => {
   assert.strictEqual(sp.stepQuiet(state,NOW,'wind',0,'ecmwf'),false);
   assert.strictEqual(sp.stepQuiet(state,NOW,'wind',0,'gfs'),true);
 });
+
+test('public captures never deliver Premium-only history or a watermarked lead-in',()=>{
+ const options={max_steps:12,require_premium:false,history_minutes:60,forecast_minutes:0};
+ const live={...calendar,premiumEnd:NOW-55*MIN};
+ const ts=sp.weatherSteps(live,options,'observed',NOW);
+ assert.ok(ts.every(t=>t>live.premiumEnd));
+ assert.throws(()=>sp.weatherSteps(live,{...options,history_minutes:120},'observed',NOW),/Premium/);
+ assert.throws(()=>sp.weatherSteps(calendar,options,'observed',NOW),/Premium/);
+ assert.equal(sp.weatherSteps(live,{...options,require_premium:true,history_minutes:120},'observed',NOW)[0],NOW-120*MIN);
+});
+test('a requested short forecast never silently produces observations only',()=>{
+ const sparse={timestamps:[...calendar.dataTsArray,NOW+60*MIN],dataTsArray:calendar.dataTsArray};
+ assert.throws(()=>sp.weatherSteps(sparse,{max_steps:12,history_minutes:60,forecast_minutes:15},'observed',NOW),/range unavailable/);
+});

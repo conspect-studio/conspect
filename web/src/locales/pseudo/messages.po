@@ -188,12 +188,12 @@ msgstr ""
 msgid "{0} h"
 msgstr ""
 
-#. placeholder {0}: draft.forecast/60
+#. placeholder {0}: draft.forecast / 60
 #: src/pages/WindyFillDialog.tsx
 msgid "{0} h forecast"
 msgstr ""
 
-#. placeholder {0}: draft.forecast/60
+#. placeholder {0}: draft.forecast / 60
 #: src/pages/WindyFillDialog.tsx
 msgid "{0} h total"
 msgstr ""
@@ -2565,6 +2565,11 @@ msgstr ""
 
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Captured"
+msgstr ""
+
+#. placeholder {0}: (frames.reduce((sum, f) => sum + f.duration_ms, 0) / 1000).toFixed(3)
+#: src/pages/WindyFillDialog.tsx
+msgid "Captured loop · {0} s"
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -5369,6 +5374,10 @@ msgstr ""
 msgid "Enable mask"
 msgstr ""
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Enable Premium or select a shorter history before capturing."
+msgstr ""
+
 #: src/pages/RelayConfigurationControls.tsx
 msgid "Enable requested upstreams"
 msgstr ""
@@ -5549,6 +5558,10 @@ msgstr ""
 
 #: src/pages/docs/ApiPage.tsx
 msgid "Errors"
+msgstr ""
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Estimate at"
 msgstr ""
 
 #: src/components/SourceDemandBadge.tsx
@@ -6533,6 +6546,10 @@ msgstr ""
 
 #: src/pages/WindyWeather.tsx
 msgid "History + nowcast"
+msgstr ""
+
+#: src/pages/WindyFillDialog.tsx
+msgid "History beyond 1 hour needs Windy Premium. Enable Premium or choose 1 hour or less."
 msgstr ""
 
 #: src/pages/docs/concepts/TransportsPage.tsx
@@ -10952,6 +10969,10 @@ msgstr ""
 
 #: src/pages/IptvPage.tsx
 msgid "Public base URL (optional)"
+msgstr ""
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Public history excludes Premium-only frames. The actual range is shown after capture."
 msgstr ""
 
 #: src/pages/IptvPage.tsx

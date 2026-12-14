@@ -25,7 +25,7 @@ import {
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '../components/ui/dialog';
 import catalog from '../../../crates/multiview-webengine/src/windy-catalog.json';
 import type { Draft } from './WindyFillDialog';
-import {layerOf, modelsFor, defaultsFor, weatherValid} from './windyCatalog';
+import { layerOf, modelsFor, defaultsFor, weatherValid } from './windyCatalog';
 const symbols: Record<string, typeof Wind> = {
   radar: Radar,
   satellite: Satellite,

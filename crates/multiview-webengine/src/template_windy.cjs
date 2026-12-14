@@ -19,7 +19,10 @@ function selectExpression(view) {
 }
 function calendarExpression(view) {
   validate(view);
-  return `JSON.stringify((()=>{const c=window.W?.products?.[${JSON.stringify(model(view))}]?.calendar;return c?{timestamps:Array.isArray(c.timestamps)?c.timestamps:null,dataTsArray:Array.isArray(c.dataTsArray)?c.dataTsArray:null}:null;})())`;
+  const source = layer(view.overlay).kind === 'observed'
+    ? `window.W?.store?.get?.('${view.overlay}Calendar')`
+    : `window.W?.products?.[${JSON.stringify(model(view))}]?.calendar`;
+  return `JSON.stringify((()=>{const c=${source};return c?{premiumEnd:c.premiumEnd,timestamps:Array.isArray(c.timestamps)?c.timestamps:null,dataTsArray:Array.isArray(c.dataTsArray)?c.dataTsArray:null}:null;})())`;
 }
 // Chrome hidden in every capture. Children are listed too (`sel *`): Windy sets an
 // explicit `visibility:visible` on some descendants (e.g. the hamburger bars), which

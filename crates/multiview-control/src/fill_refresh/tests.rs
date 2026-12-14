@@ -516,6 +516,16 @@ terms_version = "2023-09-01"
     assert_eq!(sp.body.view.zoom, 10);
     assert_eq!(sp.body.view.width, 1920);
     assert_eq!(sp.body.view.capture, Some(CaptureMode::Steps));
+    assert!(sp.body.view.public);
+    let history = toml.replace(
+        "zoom = 10",
+        "zoom = 10\nhistory_minutes = 120\nforecast_minutes = 0",
+    );
+    let requested = |src: &str| spec_from_config(&toml::from_str(src).unwrap());
+    assert!(requested(&history).is_err());
+    let premium = history.replace("zoom = 10", "zoom = 10\npremium = true");
+    assert!(!requested(&premium).unwrap().body.view.public);
+    assert!(requested(&premium.replace("premium = true", "premium = 1")).is_err());
     let forecast_toml = toml.replace(
         "overlay = \"radar\"",
         "overlay = \"temp\"\nmodel = \"ecmwf\"\nhistory_minutes = 0\nforecast_minutes = 180",

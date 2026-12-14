@@ -211,6 +211,11 @@ impl Provider {
         body: &CaptureBody,
         credentials: Option<WindyCredentials>,
     ) -> ControlResult<Capture> {
+        if body.view.public && body.view.history_minutes.is_some_and(|m| m > 60) {
+            return Err(ControlError::Validation(
+                "Windy history longer than one hour requires Premium".into(),
+            ));
+        }
         let capture = Capture {
             width: body.view.width,
             height: body.view.height,

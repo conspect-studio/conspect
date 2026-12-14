@@ -188,12 +188,12 @@ msgstr "{0} frames · {1} s"
 msgid "{0} h"
 msgstr "{0} h"
 
-#. placeholder {0}: draft.forecast/60
+#. placeholder {0}: draft.forecast / 60
 #: src/pages/WindyFillDialog.tsx
 msgid "{0} h forecast"
 msgstr "{0} h forecast"
 
-#. placeholder {0}: draft.forecast/60
+#. placeholder {0}: draft.forecast / 60
 #: src/pages/WindyFillDialog.tsx
 msgid "{0} h total"
 msgstr "{0} h total"
@@ -2566,6 +2566,11 @@ msgstr "Capture storage is full. No clip was loaded. Free capture space or ask a
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Captured"
 msgstr "Captured"
+
+#. placeholder {0}: (frames.reduce((sum, f) => sum + f.duration_ms, 0) / 1000).toFixed(3)
+#: src/pages/WindyFillDialog.tsx
+msgid "Captured loop · {0} s"
+msgstr "Captured loop · {0} s"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Captured preview"
@@ -5369,6 +5374,10 @@ msgstr "Embedded CEA-608 (CC1–CC4 only)"
 msgid "Enable mask"
 msgstr "Enable mask"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Enable Premium or select a shorter history before capturing."
+msgstr "Enable Premium or select a shorter history before capturing."
+
 #: src/pages/RelayConfigurationControls.tsx
 msgid "Enable requested upstreams"
 msgstr "Enable requested upstreams"
@@ -5550,6 +5559,10 @@ msgstr "Equal"
 #: src/pages/docs/ApiPage.tsx
 msgid "Errors"
 msgstr "Errors"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Estimate at"
+msgstr "Estimate at"
 
 #: src/components/SourceDemandBadge.tsx
 msgid "event automation"
@@ -6534,6 +6547,10 @@ msgstr "History {label}"
 #: src/pages/WindyWeather.tsx
 msgid "History + nowcast"
 msgstr "History + nowcast"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "History beyond 1 hour needs Windy Premium. Enable Premium or choose 1 hour or less."
+msgstr "History beyond 1 hour needs Windy Premium. Enable Premium or choose 1 hour or less."
 
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "HLS (HTTP Live Streaming) delivers video as a playlist of small media segments over plain HTTP. That makes it the most firewall-friendly and scalable transport — any web server or CDN can fan it out to thousands of viewers — at the cost of latency: a player typically starts several segments behind the live edge, so 6–30 seconds of delay is normal. Low-Latency HLS (LL-HLS) publishes partial segments and lets players request the next part before it is complete, bringing latency down to roughly 2–5 seconds while keeping HTTP delivery."
@@ -10953,6 +10970,10 @@ msgstr "PUBLIC"
 #: src/pages/IptvPage.tsx
 msgid "Public base URL (optional)"
 msgstr "Public base URL (optional)"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Public history excludes Premium-only frames. The actual range is shown after capture."
+msgstr "Public history excludes Premium-only frames. The actual range is shown after capture."
 
 #: src/pages/IptvPage.tsx
 msgid "Publication"
