@@ -320,6 +320,20 @@ struct Session {
     tick: u64,
 }
 
+fn compose_unless_fenced<T>(
+    factory: &Arc<SubscriptionFactory>,
+    failed_for: Option<&(Arc<SubscriptionFactory>, u64)>,
+    compose: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let generation = factory.generation();
+    if failed_for.is_some_and(|(failed, failed_generation)| {
+        Arc::ptr_eq(failed, factory) && *failed_generation == generation
+    }) {
+        return None;
+    }
+    compose()
+}
+
 impl Run {
     fn frame_period(&self) -> Duration {
         // seconds per frame = den / num, exact in integer nanoseconds.
@@ -331,7 +345,7 @@ impl Run {
     fn main(&mut self, slot: &WindowSubscriptionSlot, stop: &AtomicBool) {
         let period = self.frame_period();
         let mut session: Option<Session> = None;
-        let mut failed_for: Option<usize> = None;
+        let mut failed_for: Option<(Arc<SubscriptionFactory>, u64)> = None;
         let mut next = Instant::now();
         let mut frame_index: u64 = 0;
         while !stop.load(Ordering::Acquire) {
@@ -373,16 +387,22 @@ impl Run {
             if self.refresh_cells() && session.take().is_some() {
                 self.geometry.store(None);
                 self.picture.store(None);
-                failed_for = None;
+                // The failed key is the factory identity, not the layout. Only
+                // a different factory generation may retry after an open/encode
+                // failure; editing cells must not restart known-failed work.
             }
-            let Some(picture) = compose(&self.config, &self.cells, &self.stores) else {
+            let picture = if session.is_none() {
+                compose_unless_fenced(factory, failed_for.as_ref(), || {
+                    compose(&self.config, &self.cells, &self.stores)
+                })
+            } else {
+                compose(&self.config, &self.cells, &self.stores)
+            };
+            let Some(picture) = picture else {
                 continue;
             };
             if session.is_none() {
-                let key = Arc::as_ptr(factory).addr();
-                if failed_for == Some(key) {
-                    continue;
-                }
+                let key = factory.generation();
                 match self.open(factory.clone(), &picture) {
                     Ok(opened) => {
                         tracing::info!(
@@ -401,7 +421,7 @@ impl Run {
                     }
                     Err(reason) => {
                         tracing::warn!(%reason, "monitor wall unavailable for this run");
-                        failed_for = Some(key);
+                        failed_for = Some((factory.clone(), key));
                     }
                 }
                 continue;
@@ -411,7 +431,7 @@ impl Run {
             };
             if Self::encode_and_offer(active, &picture, period).is_err() {
                 tracing::warn!("monitor wall encoder failed; wall disabled for this run");
-                failed_for = Some(Arc::as_ptr(&active.factory).addr());
+                failed_for = Some((active.factory.clone(), active.factory.generation()));
                 session = None;
                 self.geometry.store(None);
                 self.picture.store(None);
@@ -636,6 +656,12 @@ impl Run {
 mod tests {
     use super::*;
 
+    fn factory(generation: u64) -> Arc<SubscriptionFactory> {
+        Arc::new(
+            crate::output_window_registry::OutputWindowRegistry::bare(Vec::new(), generation).1,
+        )
+    }
+
     fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |key| {
             pairs
@@ -643,6 +669,44 @@ mod tests {
                 .find(|(k, _)| *k == key)
                 .map(|(_, v)| (*v).to_owned())
         }
+    }
+
+    #[test]
+    fn midstream_encode_failure_fences_subsequent_compose() {
+        let current = factory(19);
+        // A midstream encoder error records this exact factory and generation.
+        let failed_for = Some((current.clone(), current.generation()));
+        let mut composes = 0;
+
+        assert!(compose_unless_fenced(&current, failed_for.as_ref(), || {
+            composes += 1;
+            Some(())
+        })
+        .is_none());
+        assert_eq!(composes, 0, "failed session must fence before composing");
+    }
+
+    #[test]
+    fn failed_open_fences_compose_for_same_factory_but_allows_new_generation() {
+        let first = factory(7);
+        let replacement = factory(8);
+        let failed_for = Some((first.clone(), first.generation()));
+        let mut composes = 0;
+
+        assert!(compose_unless_fenced(&first, failed_for.as_ref(), || {
+            composes += 1;
+            Some(())
+        })
+        .is_none());
+        assert_eq!(composes, 0, "same factory must be fenced before compose");
+        assert_eq!(
+            compose_unless_fenced(&replacement, failed_for.as_ref(), || {
+                composes += 1;
+                Some(())
+            }),
+            Some(())
+        );
+        assert_eq!(composes, 1, "a new factory generation may retry");
     }
 
     #[test]
