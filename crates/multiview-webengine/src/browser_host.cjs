@@ -133,8 +133,7 @@ async function main() {
   if (isWindy) {
     windyTemplate.validate(req.source.view);
     if (!req.source.view.terms_accepted || req.width < 1024) throw new Error('Windy acceptance or geometry missing');
-    // The step timeline is the radar calendar; wind particles are captured in realtime.
-    if (steps && req.source.view.overlay !== 'radar') throw new Error('invalid capture limits');
+    if (steps && !['observed', 'forecast'].includes(windyTemplate.layer(req.source.view.overlay).kind)) throw new Error('invalid capture limits');
     if (req.verify === true && (!req.source.view.require_premium || steps)) throw new Error('invalid capture limits');
   } else if (typeof req.source.document !== 'string' || Buffer.byteLength(req.source.document) > 128 * 1024)
     throw new Error('document limit');
@@ -162,13 +161,18 @@ async function main() {
     if (message.sessionId !== sessionId) return;
     const id = message.params?.requestId;
     if (message.method === 'Network.requestWillBeSent'
-        && /(?:tiles[^/]*\.windy\.com|rdr\.windy\.com)/.test(message.params?.request?.url || '')
+        && /^https:\/\/(?:tiles[^/.]*|rdr|node[^/.]*|ims)\.windy\.com\//.test(message.params?.request?.url || '')
         && !['WebSocket', 'EventSource'].includes(message.params?.type)) {
       inflight.add(id); networkChanged = Date.now();
     } else if (['Network.loadingFinished', 'Network.loadingFailed'].includes(message.method) && inflight.delete(id)) {
       networkChanged = Date.now();
     }
   });
+  const expectedModel = isWindy ? windyTemplate.model(req.source.view) : null;
+  const weatherKind = isWindy ? windyTemplate.layer(req.source.view.overlay).kind : null;
+  let currentTimestamp = null;
+  const accumulationHours = weatherKind === 'accumulation' ? req.source.view.forecast_minutes / 60 : null;
+  if (weatherKind === 'accumulation' && (!Number.isInteger(accumulationHours) || accumulationHours < 1 || accumulationHours > 168)) throw new Error('invalid capture limits');
   if (!isWindy) await send('Network.setBlockedURLs', {urls: ['http://*', 'https://*', 'file://*', 'ftp://*', 'ws://*', 'wss://*']});
   await send('Emulation.setDeviceMetricsOverride', {width: req.width, height: req.height, deviceScaleFactor: 1, mobile: false});
   if (isWindy) {
@@ -203,7 +207,11 @@ async function main() {
           return;
         }
       }
-      if (attempt >= 20 && state && !state.noData && state.canvases > 0 && state.tilesLoaded > 0 && state.tilesPending === 0 && state.overlay === req.source.view.overlay) {
+      if (state && (state.overlay !== req.source.view.overlay || state.model !== expectedModel)) {
+        await send('Runtime.evaluate', {expression: windyTemplate.selectExpression(req.source.view)});
+        await sleep(500); continue;
+      }
+      if (attempt >= 20 && state && !state.noData && state.canvases > 0 && state.tilesLoaded > 0 && state.tilesPending === 0 && state.overlay === req.source.view.overlay && state.model === expectedModel) {
         ready = true; break;
       }
       await sleep(500);
@@ -216,8 +224,23 @@ async function main() {
     }
     await send('Runtime.evaluate', {expression: windyTemplate.ENSURE_CLEAN_EXPRESSION});
     if (!steps) {
-      await send('Runtime.evaluate', {expression:"document.querySelector('.play-pause')?.click()"});
-      await sleep(1500);
+      const raw = await send('Runtime.evaluate', {expression: windyTemplate.calendarExpression(req.source.view), returnByValue:true});
+      let calendar; try { calendar = JSON.parse(raw.result?.value); } catch {}
+      currentTimestamp = stepPlan.currentWeather(calendar, weatherKind);
+      if (accumulationHours !== null && !(calendar?.timestamps?.some(t => Number.isSafeInteger(t) && t >= currentTimestamp + accumulationHours * 3600000)))
+        throw new Error('weather range unavailable');
+      await send('Runtime.evaluate', {expression: windyTemplate.setTimestampExpression(currentTimestamp,req.source.view.overlay)});
+      if (accumulationHours !== null) await send('Runtime.evaluate', {expression:`window.W.store.set('acRange',${accumulationHours})`});
+      const tracker = stepPlan.settleTracker(STEP_SETTLE_MS);
+      const deadline = stepPlan.stepDeadline(Date.now(), HOST_START + HOST_DEADLINE_MS - 10000, STEP_DEADLINE_MS);
+      for (;;) {
+        const r = await stepPlan.withinDeadline(send('Runtime.evaluate', {expression:windyTemplate.statusExpression(req.source.view.overlay),returnByValue:true}), deadline);
+        let state; try { state = JSON.parse(r.result?.value); } catch {}
+        const quiet = stepPlan.stepQuiet(state, currentTimestamp, req.source.view.overlay, inflight.size, expectedModel)
+          && (accumulationHours === null || state.acRange === accumulationHours);
+        if (tracker.observe(Date.now(), quiet, networkChanged)) break;
+        await stepPlan.withinDeadline(sleep(50), deadline);
+      }
     }
   } else {
     if (alpha) await send('Emulation.setDefaultBackgroundColorOverride', {color: {r: 0, g: 0, b: 0, a: 0}});
@@ -290,7 +313,7 @@ async function main() {
       if (!jpeg.length || jpeg.length > 256 * 1024 || previewBytes + jpeg.length > PREVIEW_MAX_BYTES) { previewFailed = true; previewFrames.length = 0; return; }
       previewBytes += jpeg.length;
       previewFrames.push({image_base64: jpeg.toString('base64'), duration_ms: duration,
-        ...(timestamp === null ? {} : {radar_timestamp_ms: timestamp})});
+        ...(timestamp === null ? {} : {weather_timestamp_ms: timestamp, ...(expectedOverlay === 'radar' ? {radar_timestamp_ms:timestamp} : {})})});
     } catch { previewFailed = true; previewFrames.length = 0; /* Preview is best effort; never fail the capture. */ }
   };
   if (steps) {
@@ -300,10 +323,14 @@ async function main() {
       const gl = await send('Runtime.evaluate', {expression: windyTemplate.WEBGL_EXPRESSION, returnByValue: true});
       if (gl.result?.value !== true) throw new Error('radar layer did not render (GL unavailable?)');
     }
-    const timeline = stepPlan.selectSteps(await evalJson(windyTemplate.CALENDAR_EXPRESSION), req.max_steps);
+    const calendar = isWindy ? await evalJson(windyTemplate.calendarExpression(req.source.view)) : null;
+    const timeline = isWindy
+      ? stepPlan.weatherSteps(calendar, {...req.source.view, max_steps:req.max_steps}, weatherKind)
+      : stepPlan.selectSteps(await evalJson(windyTemplate.CALENDAR_EXPRESSION), req.max_steps);
+    const weatherAnchor = isWindy ? stepPlan.currentWeather(calendar, weatherKind) : Infinity;
     const shots = [];
     const phaseDeadline = HOST_START + HOST_DEADLINE_MS - 10000;
-    const statusExpr = windyTemplate.statusExpression(expectedOverlay ?? 'radar');
+    const statusExpr = windyTemplate.statusExpression(expectedOverlay ?? 'radar',isWindy);
     for (const t of timeline) {
       // Every awaited call of this step races min(step budget, phase cutoff), so a
       // stalled page fails the job instead of overrunning on per-command timeouts.
@@ -314,13 +341,16 @@ async function main() {
         if (state && state.canvases === 0) throw new Error('radar layer did not render (GL unavailable?)');
         if (state && isWindy && req.source.view.require_premium && windyTemplate.premiumStep(state, Infinity) !== 'ready')
           throw new Error('Windy Premium session lost');
-        return stepPlan.stepQuiet(state, t, expectedOverlay, inflight.size);
+        // Request state alone does not prove the displayed map advanced. The
+        // visible clock remains in the DOM beneath the capture-only style.
+        if (weatherKind === 'observed' && !stepPlan.clockMatches(state?.time, t)) return false;
+        return stepPlan.stepQuiet(state, t, expectedOverlay, inflight.size, expectedModel);
       };
       // The settling window starts at the set: a previous step's network activity
       // never counts towards this one.
       const tracker = stepPlan.settleTracker(STEP_SETTLE_MS);
       networkChanged = Date.now();
-      await bounded(send('Runtime.evaluate', {expression: windyTemplate.setTimestampExpression(t)}));
+      await bounded(send('Runtime.evaluate', {expression: windyTemplate.setTimestampExpression(t, expectedOverlay)}));
       networkChanged = Date.now();
       let png;
       for (;;) {
@@ -367,7 +397,9 @@ async function main() {
     report = {capture: 'steps', steps_found: timeline.length, steps_kept: kept.length,
       steps_dropped_duplicate: dropped, timing: req.timing, frame_ms: req.frame_ms,
       end_hold_ms: req.end_hold_ms, hold_frames: plan.holdFrames,
-      radar_start_ms: keptTimestamps[0], radar_end_ms: keptTimestamps[keptTimestamps.length - 1]};
+      model: expectedModel, weather_start_ms: keptTimestamps[0], weather_end_ms: keptTimestamps[keptTimestamps.length - 1],
+      forecast_steps: keptTimestamps.filter(t => t > weatherAnchor).length,
+      ...(!isWindy || expectedOverlay === 'radar' ? {radar_start_ms: keptTimestamps[0], radar_end_ms: keptTimestamps[keptTimestamps.length - 1]} : {})};
   } else for (let i = 0, start = performance.now(); i < req.frames; i++) {
     // Authored templates can expose this hook for deterministic capture.
     if (isWindy) {
@@ -375,7 +407,7 @@ async function main() {
       if (remaining > 0) await sleep(remaining);
       const check = await send('Runtime.evaluate', {expression:windyTemplate.statusExpression(req.source.view.overlay),returnByValue:true});
       const state = JSON.parse(check.result?.value || '{}');
-      if (state.noData || state.overlay !== req.source.view.overlay || state.tilesPending !== 0)
+      if (!stepPlan.stepQuiet(state, currentTimestamp, expectedOverlay, inflight.size, expectedModel) || (accumulationHours !== null && state.acRange !== accumulationHours))
         throw new Error('Windy changed or incomplete during capture');
       if (req.source.view.require_premium && windyTemplate.premiumStep(state, Infinity) !== 'ready')
         throw new Error('Windy Premium session lost');
@@ -385,7 +417,22 @@ async function main() {
       awaitPromise: true, returnByValue: true});
     if (tick.exceptionDetails) throw new Error('template frame hook failed');
     await assertClean();
+    const mark = networkChanged;
     const framePng = await screenshot();
+    if (isWindy) {
+      const state = await evalJson(windyTemplate.statusExpression(expectedOverlay));
+      if (!stepPlan.stepQuiet(state, currentTimestamp, expectedOverlay, inflight.size, expectedModel) || networkChanged !== mark
+          || (accumulationHours !== null && state.acRange !== accumulationHours)) throw new Error('Windy changed or incomplete during capture');
+      report = {capture:req.capture, model:state.model, weather_start_ms:currentTimestamp, weather_end_ms:currentTimestamp + (accumulationHours ?? 0)*3600000, forecast_steps:0,
+        ...(expectedOverlay === 'radar' ? {radar_start_ms:currentTimestamp,radar_end_ms:currentTimestamp} : {})};
+    }
+    // An accumulation is one interval, not a growing forecast. Hold the
+    // verified picture in the encoder without polling or recapturing it.
+    if (accumulationHours !== null || weatherKind === 'snapshot') {
+      for (let r=0; r<req.frames; r++) { await writeFrame(framePng); written++; }
+      if (previewEnabled) samples.push({png:framePng, duration:Math.round(req.frames*1000/req.fps)});
+      break;
+    }
     const previewStride = Math.max(1, Math.ceil(req.frames / PREVIEW_MAX_FRAMES));
     if (previewEnabled && i % previewStride === 0) {
       const count = Math.min(previewStride, req.frames - i);
@@ -400,7 +447,7 @@ async function main() {
   encoder.stdin.end();
   await inputComplete;
   await encoderExit;
-  for (const sample of samples) await keepPreview(sample.png, null, sample.duration);
+  for (const sample of samples) await keepPreview(sample.png, currentTimestamp, sample.duration);
   samples.length = 0;
   movColor.tagLimitedSrgb(spool);
   // Actually written frames must equal encoded frames, with real alpha.
@@ -499,7 +546,7 @@ main().then(async () => { clearTimeout(timeout); await cleanup(); process.exitCo
   .catch(async error => { clearTimeout(timeout);
     const safe = new Set(['authenticated Windy session required','Windy login form unavailable','Windy login rejected',
       'Windy account has no Premium','Windy login did not complete','Windy Premium session lost','Windy requested layer unavailable','Windy map requests did not settle','Windy changed or incomplete during capture',
-      'radar layer did not render (GL unavailable?)','radar step did not settle','radar timeline unavailable',
+      'Windy history requires Premium','radar layer did not render (GL unavailable?)','radar step did not settle','radar timeline unavailable','weather timeline unavailable','weather range unavailable','invalid Windy model','unsupported overlay',
       'radar loop has fewer than 2 distinct frames','Windy page chrome visible in capture','step loop exceeds frame cap']);
     process.stderr.write((safe.has(error.message) ? error.message : 'capture failed') + '\n');
     await cleanup(); process.exitCode = 1;

@@ -20,6 +20,9 @@ import {
 } from '../api/web-captureQueries';
 import type { CaptureBody } from '../api/web-captureQueries';
 import { WINDY_TERMS_VERSION, windyFillId } from '../api/web-capture';
+import { WeatherTime, WeatherPicker, LocationSearch } from './WindyWeather';
+import { layerOf, productOf, weatherValid } from './windyCatalog';
+import './windy-studio.css';
 import { WindyStudioMap } from './WindyStudioMap';
 
 const CAP = 600;
@@ -29,8 +32,11 @@ const CITIES = [
   { label: 'New York, USA', lat: 40.71, lon: -74.01, zoom: 6 },
   { label: 'Tokyo, Japan', lat: 35.68, lon: 139.69, zoom: 6 },
 ] as const;
-interface Draft {
-  overlay: 'radar' | 'wind';
+export interface Draft {
+  overlay: string;
+  model: string;
+  history: number;
+  forecast: number;
   lat: number;
   lon: number;
   zoom: number;
@@ -45,6 +51,9 @@ interface Draft {
 }
 const INITIAL: Draft = {
   overlay: 'radar',
+  model: '',
+  history: 60,
+  forecast: 0,
   lat: -33.87,
   lon: 151.21,
   zoom: 6,
@@ -61,10 +70,10 @@ interface SavedView {
   draft: Draft;
   width: 1280 | 1920;
 }
-function savedView(player: string): SavedView {
+function savedView(player: string, raw?: string): SavedView {
   const fallback: SavedView = { draft: INITIAL, width: 1920 };
   try {
-    const saved: unknown = JSON.parse(localStorage.getItem(`conspect.windy.view.${player}`) ?? 'null');
+    const saved: unknown = JSON.parse(raw ?? localStorage.getItem(`conspect.windy.view.${player}`) ?? 'null');
     if (
       !saved ||
       typeof saved !== 'object' ||
@@ -97,7 +106,9 @@ function savedView(player: string): SavedView {
         'premium' in d &&
         typeof d.premium === 'boolean' &&
         'overlay' in d &&
-        (d.overlay === 'wind' || d.overlay === 'radar') &&
+        typeof d.overlay === 'string' &&
+        !!layerOf(d.overlay) &&
+        layerOf(d.overlay)?.kind !== 'special' &&
         'capture' in d &&
         (d.capture === 'steps' || d.capture === 'realtime') &&
         'timing' in d &&
@@ -118,6 +129,14 @@ function savedView(player: string): SavedView {
         endHoldMs: d.endHoldMs,
         premium: d.premium,
         overlay: d.overlay,
+        model: 'model' in d && typeof d.model === 'string' ? d.model : d.overlay === 'wind' ? 'ecmwf' : '',
+        history:
+          'history' in d && typeof d.history === 'number'
+            ? d.history
+            : d.overlay === 'radar' && d.capture === 'steps'
+              ? 60
+              : 0,
+        forecast: 'forecast' in d && typeof d.forecast === 'number' ? d.forecast : 0,
         capture: d.capture,
         timing: d.timing,
       },
@@ -125,6 +144,32 @@ function savedView(player: string): SavedView {
   } catch {
     return fallback;
   }
+}
+interface Session {
+  name: string;
+  value: string;
+}
+function sessionsFor(id: string): Session[] {
+  try {
+    const rows: unknown = JSON.parse(localStorage.getItem(`conspect.windy.sessions.${id}`) ?? '[]');
+    if (Array.isArray(rows))
+      return rows
+        .filter(
+          (r: unknown): r is Session =>
+            !!r &&
+            typeof r === 'object' &&
+            'name' in r &&
+            typeof r.name === 'string' &&
+            r.name.length <= 70 &&
+            'value' in r &&
+            typeof r.value === 'string' &&
+            r.value.length < 2000,
+        )
+        .slice(0, 32);
+  } catch {
+    /* Storage may be disabled. */
+  }
+  return [];
 }
 interface Attempt {
   readonly key: string;
@@ -144,9 +189,14 @@ interface LoadAttempt {
 interface PreviewFrame {
   readonly image_base64: string;
   readonly duration_ms: number;
+  readonly weather_timestamp_ms?: number;
   readonly radar_timestamp_ms?: number | null;
 }
 interface Preview {
+  readonly model?: string | undefined;
+  readonly start?: number | undefined;
+  readonly end?: number | undefined;
+  readonly future?: number | undefined;
   readonly frames: readonly PreviewFrame[];
   readonly fill_id: string;
   readonly job_id: number;
@@ -184,7 +234,7 @@ function validatePreview(value: unknown, jobId: number, fillId: string): Preview
         typeof f.duration_ms === 'number' &&
         Number.isFinite(f.duration_ms) &&
         f.duration_ms > 0 &&
-        f.duration_ms <= 10000,
+        f.duration_ms <= 600000,
     )
   )
     throw new Error('The capture preview is unavailable or invalid. Nothing was loaded.');
@@ -193,9 +243,27 @@ function validatePreview(value: unknown, jobId: number, fillId: string): Preview
   const frames: PreviewFrame[] = value.frames.map((f: Record<string, unknown>) => ({
     image_base64: String(f.image_base64),
     duration_ms: Number(f.duration_ms),
+    ...(typeof f.weather_timestamp_ms === 'number' &&
+    Number.isSafeInteger(f.weather_timestamp_ms) &&
+    f.weather_timestamp_ms > 0 &&
+    f.weather_timestamp_ms <= 8640000000000000
+      ? { weather_timestamp_ms: f.weather_timestamp_ms }
+      : {}),
     ...(typeof f.radar_timestamp_ms === 'number' ? { radar_timestamp_ms: f.radar_timestamp_ms } : {}),
   }));
-  return { frames, job_id: jobId, fill_id: fillId };
+  return {
+    frames,
+    job_id: jobId,
+    fill_id: fillId,
+    model: 'model' in value && typeof value.model === 'string' ? value.model : undefined,
+    start:
+      'weather_start_ms' in value && typeof value.weather_start_ms === 'number'
+        ? value.weather_start_ms
+        : undefined,
+    end: 'weather_end_ms' in value && typeof value.weather_end_ms === 'number' ? value.weather_end_ms : undefined,
+    future:
+      'forecast_steps' in value && typeof value.forecast_steps === 'number' ? value.forecast_steps : undefined,
+  };
 }
 export interface WindyFillDialogProps {
   readonly player: MediaPlayer | null;
@@ -215,6 +283,14 @@ export function WindyFillDialog({
   const [initial] = useState(() => savedView(player?.id ?? ''));
   const [draft, setDraft] = useState<Draft>(initial.draft);
   const [saved, setSaved] = useState<string>();
+  const [sessions, setSessions] = useState(() => sessionsFor(player?.id ?? ''));
+  const [sessionName, setSessionName] = useState('');
+  const [sessionDialog, setSessionDialog] = useState(false);
+  const [editing, setEditing] = useState<string>();
+  const [deleteName, setDeleteName] = useState<string>();
+  const [sessionMessage, setSessionMessage] = useState<string>();
+  const schedulePanel = useRef<HTMLElement>(null);
+  const monitor = useRef<HTMLElement>(null);
   const [saveError, setSaveError] = useState(false);
   const [confirmSchedule, setConfirmSchedule] = useState(false);
   const [savedSchedule, setSavedSchedule] = useState<string>();
@@ -268,6 +344,14 @@ export function WindyFillDialog({
     retry: false,
   });
   const frames = preview.data?.frames;
+  const focusedJob = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (active && jobId !== undefined && frames?.length && focusedJob.current !== jobId) {
+      focusedJob.current = jobId;
+      if (typeof monitor.current?.scrollIntoView === 'function')
+        monitor.current.scrollIntoView({ block: 'nearest' });
+    }
+  }, [active, jobId, frames]);
   const intervalRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => {
     if (!active || !playing || !frames?.length) return;
@@ -316,12 +400,24 @@ export function WindyFillDialog({
   }, [loadAttempt, loadOp.data, operation, applySchedule]);
   if (!player) return <></>;
   const playerId = player.id;
-  const steps = draft.overlay === 'radar' && draft.capture === 'steps';
+  const steps = draft.capture === 'steps';
+  const kind = layerOf(draft.overlay)?.kind;
+  const total = layerOf(attempt?.body.view.overlay ?? '')?.kind === 'accumulation';
+  const weatherStamp = frames?.[frame]?.weather_timestamp_ms ?? frames?.[frame]?.radar_timestamp_ms;
+  const utc = (n: number) =>
+    Number.isSafeInteger(n) && n > 0 && n <= 8640000000000000
+      ? new Date(n).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+      : '—';
   const nominal = steps
     ? draft.maxSteps * Math.max(1, framesAt(draft.frameMs, draft.fps)) + framesAt(draft.endHoldMs, draft.fps)
     : draft.frames;
   const capExceeded = nominal > CAP;
+  const needsPremium =
+    kind === 'observed' &&
+    draft.history > (draft.overlay === 'satellite' ? 0 : 60) &&
+    !(draft.premium && caps.data?.premium_available);
   const invalid =
+    !weatherValid(draft) ||
     !Number.isInteger(draft.fps) ||
     draft.fps < 1 ||
     draft.fps > 30 ||
@@ -359,6 +455,7 @@ export function WindyFillDialog({
     available &&
     terms &&
     !invalid &&
+    !needsPremium &&
     !running &&
     !scheduleError &&
     !(operation !== undefined && (!loadOp.data || loadOp.data.state === 'pending')) &&
@@ -377,6 +474,9 @@ export function WindyFillDialog({
       lon: draft.lon,
       zoom: draft.zoom,
       overlay: draft.overlay,
+      ...(kind === 'observed' ? {} : { model: draft.model }),
+      history_minutes: draft.history,
+      forecast_minutes: draft.forecast,
       width,
       height: width === 1920 ? 1080 : 720,
       fps: draft.fps,
@@ -517,12 +617,56 @@ export function WindyFillDialog({
     !confirmSchedule &&
     !loadAttempt;
   const signature = JSON.stringify({ draft, width });
+  const persist = (rows: Session[]): boolean => {
+    try {
+      localStorage.setItem(`conspect.windy.sessions.${playerId}`, JSON.stringify(rows));
+      setSessions(rows);
+      setSaveError(false);
+      return true;
+    } catch {
+      setSaveError(true);
+      return false;
+    }
+  };
+  const saveSession = () => {
+    const name = sessionName.trim();
+    if (!name || invalid) return;
+    if (sessions.some((r) => r.name === name && r.name !== editing)) {
+      setSessionMessage(t`Name already in use. Choose another name or open that session.`);
+      return;
+    }
+    const rows = [{ name, value: signature }, ...sessions.filter((r) => r.name !== editing)];
+    if (rows.length > 32) {
+      setSessionMessage(t`32 sessions saved. Delete a session to create another.`);
+      return;
+    }
+    if (persist(rows)) {
+      setEditing(name);
+      setSessionName(name);
+      setSessionMessage(t`Saved ${name} in this browser. Schedule unchanged.`);
+    }
+  };
+  const scheduleShortcut = () => {
+    setScheduleChoice('replace');
+    if (activeSchedule) setMinutes(activeSchedule.minutes);
+    if (typeof schedulePanel.current?.scrollIntoView === 'function')
+      schedulePanel.current.scrollIntoView({ block: 'center' });
+  };
+  const weatherSummary =
+    kind === 'observed'
+      ? t`${draft.history} min history · ${draft.forecast} min prediction`
+      : kind === 'accumulation'
+        ? t`${draft.forecast / 60} h total`
+        : draft.forecast
+          ? t`${draft.forecast / 60} h forecast`
+          : t`Current conditions`;
   const scheduleSignature = JSON.stringify({ signature, minutes, scheduleThen });
   const canSaveSchedule =
     active &&
     terms &&
     available &&
     !invalid &&
+    !needsPremium &&
     !refresh.isPending &&
     !refresh.isError &&
     !activeSchedule?.in_flight &&
@@ -560,8 +704,9 @@ export function WindyFillDialog({
     );
   };
   const blockedId = `windy-delivery-${playerId}`;
-  const reason =
-    job.data?.failure === 'storage_full'
+  const reason = needsPremium
+    ? t`Enable Premium or select a shorter history before capturing.`
+    : job.data?.failure === 'storage_full'
       ? t`Capture storage is full. No clip was loaded. Free capture space or ask an administrator, then capture a new preview.`
       : status === 'failed'
         ? t`Capture failed. Check the Windy account and map settings, then capture a new preview.`
@@ -599,7 +744,114 @@ export function WindyFillDialog({
       className="grid items-start gap-4 text-[#f4f7fb] lg:grid-cols-[minmax(0,2.17fr)_minmax(310px,1fr)]"
       data-testid="windy-capture-studio"
     >
-      <section className="min-w-0 overflow-hidden rounded-lg border border-[#2b3747] bg-[#101722] lg:sticky lg:top-2">
+      <nav className="wx-session-bar">
+        <input
+          maxLength={70}
+          value={sessionName}
+          placeholder={t`Name this session`}
+          aria-label={t`Session name`}
+          onChange={(e) => {
+            setSessionName(e.target.value);
+            setSessionMessage(undefined);
+          }}
+        />
+        <button
+          type="button"
+          className={button}
+          onClick={() => {
+            setSessionDialog(true);
+          }}
+        >
+          <Trans>Saved sessions</Trans> ({sessions.length})
+        </button>
+        <button
+          type="button"
+          className={button}
+          onClick={() => {
+            setEditing(undefined);
+            setSessionName((sessionName || player.name).slice(0, 60) + t` copy`);
+            setSessionMessage(t`Choose a name and save your copy.`);
+          }}
+        >
+          <Trans>Duplicate</Trans>
+        </button>
+        <button className={chosen} type="button" disabled={invalid || !sessionName.trim()} onClick={saveSession}>
+          <Trans>Save session</Trans>
+        </button>
+        <button
+          type="button"
+          className={button}
+          onClick={scheduleShortcut}
+          disabled={!!loadAttempt || refresh.isPending || refresh.isError || activeSchedule?.source === 'config'}
+        >
+          {activeSchedule ? t`Update schedule…` : t`Set up schedule…`}
+        </button>
+        <small role="status">
+          {saveError
+            ? t`Browser storage unavailable.`
+            : (sessionMessage ?? t`Sessions are saved in this browser only. Update the schedule separately.`)}
+        </small>
+      </nav>
+      <Dialog open={sessionDialog} onOpenChange={setSessionDialog}>
+        <DialogContent className="windy-confirm wx-sessions">
+          <DialogTitle>
+            <Trans>Saved sessions</Trans> · {player.name}
+          </DialogTitle>
+          <DialogDescription>
+            <Trans>
+              This browser only. Open a session to edit or rename it. Opening does not affect VT playback or its
+              schedule.
+            </Trans>
+          </DialogDescription>
+          {!sessions.length && (
+            <p>
+              <Trans>No saved sessions yet. Name your view and choose Save session.</Trans>
+            </p>
+          )}
+          {sessions.map((r) => {
+            const v = savedView(playerId, r.value);
+            return (
+              <div key={r.name}>
+                <button
+                  type="button"
+                  className={button}
+                  onClick={() => {
+                    setDraft(v.draft);
+                    setWidth(v.width);
+                    setSessionName(r.name);
+                    setEditing(r.name);
+                    setSessionDialog(false);
+                    setSessionMessage(undefined);
+                    setShowMap(true);
+                    setPlaying(false);
+                    setReviewedJob(undefined);
+                  }}
+                >
+                  {r.name} · {layerOf(v.draft.overlay)?.name} · {v.draft.lat}, {v.draft.lon}
+                </button>
+                <button
+                  className={button}
+                  type="button"
+                  onClick={() => {
+                    if (deleteName !== r.name) setDeleteName(r.name);
+                    else if (persist(sessions.filter((x) => x.name !== r.name))) {
+                      if (editing === r.name) setEditing(undefined);
+                      setDeleteName(undefined);
+                      setSessionMessage(undefined);
+                    }
+                  }}
+                >
+                  {deleteName === r.name ? t`Confirm delete` : t`Delete…`}
+                </button>
+              </div>
+            );
+          })}
+        </DialogContent>
+      </Dialog>
+      <section
+        ref={monitor}
+        className="wx-monitor min-w-0 overflow-hidden rounded-lg border border-[#2b3747] bg-[#101722] "
+      >
         <div className="flex flex-wrap items-center justify-between gap-2 bg-[#141e2d] px-4 py-2">
           <h2 className="text-lg font-bold">
             {frames?.length && !showMap ? t`Captured preview` : t`Map framing`} · {player.name}
@@ -630,12 +882,35 @@ export function WindyFillDialog({
               )
             )}
           </div>
+          {frames?.length && !showMap && (
+            <div className="wx-summary">
+              <strong>
+                {layerOf(frozen?.view.overlay ?? '')?.name} ·{' '}
+                {productOf(preview.data?.model ?? '')?.name ?? preview.data?.model ?? t`Windy`}
+              </strong>
+              <p>
+                {total ? t`Accumulated total` : t`Weather range`} ·{' '}
+                {preview.data?.start ? utc(preview.data.start) : '—'} →{' '}
+                {preview.data?.end ? utc(preview.data.end) : '—'}
+              </p>
+              {!total && weatherStamp ? (
+                <p>
+                  {t`Frame valid`} · {utc(weatherStamp)} ·{' '}
+                  {frozen?.view.overlay === 'radar' || frozen?.view.overlay === 'satellite'
+                    ? t`Prediction frames: ${preview.data?.future ?? 0}`
+                    : t`Model forecast`}
+                </p>
+              ) : null}
+            </div>
+          )}
           {frames?.length && !showMap && reviewedJob !== jobId && (
             <button
               type="button"
               className="mt-2 rounded border border-[#8cd4ff] bg-[#133852] px-3 py-2 text-sm"
               onClick={() => {
                 setReviewedJob(jobId);
+                if (typeof schedulePanel.current?.scrollIntoView === 'function')
+                  schedulePanel.current.scrollIntoView({ block: 'nearest' });
               }}
             >
               <Trans>Review these captured frames</Trans>
@@ -653,18 +928,17 @@ export function WindyFillDialog({
               {showMap ? t`Show captured footage` : t`Reframe on geographic map`}
             </button>
           )}
-          {frames?.length && !showMap ? (
+          {frames?.length && !showMap && total ? (
+            <p>
+              <Trans>One accumulated total. This recording holds the same weather interval.</Trans>
+            </p>
+          ) : frames?.length && !showMap ? (
             <div className="mt-3 grid gap-2">
               <div className="flex items-center justify-between">
                 <strong>
                   <Trans>Review loop</Trans>
                 </strong>
-                <span className="font-mono text-xs text-[#abb8cb]">
-                  {frames[frame]?.radar_timestamp_ms
-                    ? new Date(frames[frame].radar_timestamp_ms).toISOString().slice(11, 16)
-                    : ''}{' '}
-                  UTC
-                </span>
+                <span className="font-mono text-xs text-[#abb8cb]">{weatherStamp ? utc(weatherStamp) : ''}</span>
               </div>
               <div className="flex overflow-x-auto">
                 {frames.map((f, index) => (
@@ -741,89 +1015,115 @@ export function WindyFillDialog({
               </button>
             </p>
           )}
+          <div className="wx-draft">
+            {' '}
+            <button
+              type="button"
+              className={chosen}
+              disabled={invalid}
+              onClick={() => {
+                try {
+                  localStorage.setItem(`conspect.windy.view.${playerId}`, signature);
+                  setSaved(signature);
+                  setSaveError(false);
+                } catch {
+                  setSaveError(true);
+                }
+              }}
+            >
+              <Trans>Save local draft</Trans>
+            </button>
+            <p className="text-sm">
+              {saveError
+                ? t`Browser storage unavailable. Draft not saved.`
+                : saved === signature
+                  ? t`Draft saved for ${player.name} in this browser.`
+                  : t`This browser only. Does not change playback or the schedule.`}
+            </p>
+          </div>
         </div>
       </section>
       <aside className="min-w-0 overflow-hidden rounded-lg border border-[#2b3747] bg-[#121b28]">
         <section className="grid gap-3 p-4">
           <div className="flex justify-between">
             <h2 className="text-lg font-bold">
-              <Trans>Frame the map</Trans>
+              <Trans>Weather layer</Trans>
             </h2>
             <span className="rounded bg-[#153e58] px-2 py-1 text-xs font-bold text-[#8addff]">
-              {caps.data?.premium_available ? t`PREMIUM` : t`PUBLIC`}
+              {caps.data?.premium_available && draft.premium ? t`PREMIUM` : t`PUBLIC`}
             </span>
           </div>
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              className={draft.overlay === 'radar' ? chosen : button}
-              aria-pressed={draft.overlay === 'radar'}
-              onClick={() => {
-                setDraft((d) => ({ ...d, overlay: 'radar' }));
-              }}
-            >
-              <Trans>Radar</Trans>
-            </button>
-            <button
-              type="button"
-              className={draft.overlay === 'wind' ? chosen : button}
-              aria-pressed={draft.overlay === 'wind'}
-              onClick={() => {
-                setDraft((d) => ({ ...d, overlay: 'wind' }));
-              }}
-            >
-              <Trans>Wind</Trans>
-            </button>
-          </div>
-          <label className="sr-only" htmlFor="windy-city">
-            <Trans>City preset</Trans>
-          </label>
-          <select
-            id="windy-city"
-            className={`${button} w-full text-left`}
-            value={CITIES.find((c) => c.lat === draft.lat && c.lon === draft.lon)?.label ?? ''}
-            onChange={(e) => {
-              const city = CITIES.find((c) => c.label === e.target.value);
-              if (city) setDraft((d) => ({ ...d, lat: city.lat, lon: city.lon, zoom: city.zoom }));
+          <WeatherPicker
+            draft={draft}
+            onChange={(next) => {
+              setDraft(
+                next.overlay === 'satellite' && !(next.premium && caps.data?.premium_available)
+                  ? { ...next, history: 0, forecast: 0, capture: 'realtime' }
+                  : next,
+              );
             }}
-          >
-            <option value="">{t`Custom location`}</option>
-            {CITIES.map((c) => (
-              <option key={c.label} value={c.label}>
-                {c.label}
-              </option>
-            ))}
-          </select>
-          <div className="grid grid-cols-[1fr_1fr_.65fr] gap-2">
-            {field('windy-lat', t`Latitude`, draft.lat, -85, 85, 0.01, (lat) => {
-              setDraft((d) => ({ ...d, lat }));
-            })}
-            {field('windy-lon', t`Longitude`, draft.lon, -180, 180, 0.01, (lon) => {
-              setDraft((d) => ({ ...d, lon }));
-            })}
-            {field('windy-zoom', t`Zoom`, draft.zoom, 1, 18, 1, (zoom) => {
-              setDraft((d) => ({ ...d, zoom }));
-            })}
-          </div>
-          <label className="text-sm">
-            <Trans>Capture size</Trans>
+          />
+          <LocationSearch
+            choose={(lat, lon) => {
+              setDraft((d) => ({ ...d, lat, lon }));
+            }}
+          />
+          <details className="wx-framing">
+            <summary>
+              {CITIES.find((c) => c.lat === draft.lat && c.lon === draft.lon)?.label ??
+                `${String(draft.lat)}, ${String(draft.lon)}`}{' '}
+              · {t`Zoom ${draft.zoom}`} · {width} × {width === 1920 ? 1080 : 720}
+            </summary>
+            <label className="sr-only" htmlFor="windy-city">
+              <Trans>City preset</Trans>
+            </label>
             <select
-              className={`${button} mt-1 w-full`}
-              value={width}
+              id="windy-city"
+              className={`${button} w-full text-left`}
+              value={CITIES.find((c) => c.lat === draft.lat && c.lon === draft.lon)?.label ?? ''}
               onChange={(e) => {
-                setWidth(e.target.value === '1280' ? 1280 : 1920);
+                const city = CITIES.find((c) => c.label === e.target.value);
+                if (city) setDraft((d) => ({ ...d, lat: city.lat, lon: city.lon, zoom: city.zoom }));
               }}
             >
-              <option value={1920}>1920 × 1080</option>
-              <option value={1280}>1280 × 720</option>
+              <option value="">{t`Custom location`}</option>
+              {CITIES.map((c) => (
+                <option key={c.label} value={c.label}>
+                  {c.label}
+                </option>
+              ))}
             </select>
-          </label>
-          <p className="text-xs text-[#abb8cb]">
-            <Trans>
-              Drag the map or use keyboard arrows and zoom controls to reframe. Capture again to check the new
-              area. The dashed inset marks safe label framing; the entire 16:9 map is captured.
-            </Trans>
-          </p>
+            <div className="grid grid-cols-[1fr_1fr_.65fr] gap-2">
+              {field('windy-lat', t`Latitude`, draft.lat, -85, 85, 0.01, (lat) => {
+                setDraft((d) => ({ ...d, lat }));
+              })}
+              {field('windy-lon', t`Longitude`, draft.lon, -180, 180, 0.01, (lon) => {
+                setDraft((d) => ({ ...d, lon }));
+              })}
+              {field('windy-zoom', t`Zoom`, draft.zoom, 1, 18, 1, (zoom) => {
+                setDraft((d) => ({ ...d, zoom }));
+              })}
+            </div>
+            <label className="text-sm">
+              <Trans>Capture size</Trans>
+              <select
+                className={`${button} mt-1 w-full`}
+                value={width}
+                onChange={(e) => {
+                  setWidth(e.target.value === '1280' ? 1280 : 1920);
+                }}
+              >
+                <option value={1920}>1920 × 1080</option>
+                <option value={1280}>1280 × 720</option>
+              </select>
+            </label>
+            <p className="text-xs text-[#abb8cb]">
+              <Trans>
+                Drag the map or use keyboard arrows and zoom controls to reframe. Capture again to check the new
+                area. The dashed inset marks safe label framing; the entire 16:9 map is captured.
+              </Trans>
+            </p>
+          </details>
           {caps.data?.premium_available ? (
             <label className="text-sm">
               <input
@@ -842,9 +1142,21 @@ export function WindyFillDialog({
           )}
         </section>
         <section className="grid gap-3 border-t border-[#303b4d] p-4">
-          <h3 className="font-bold">
-            <Trans>Loop timing</Trans>
-          </h3>
+          <WeatherTime draft={draft} onChange={setDraft} />
+          {needsPremium ? (
+            <p className="vt-warning" role="alert">
+              {draft.overlay === 'satellite' ? (
+                t`Satellite history requires Premium. Turn History off to capture the current image or a nowcast.`
+              ) : (
+                <Trans>History beyond 1 hour needs Windy Premium. Enable Premium or choose 1 hour or less.</Trans>
+              )}
+            </p>
+          ) : kind === 'observed' && !(draft.premium && caps.data?.premium_available) ? (
+            <p className="text-xs">
+              <Trans>Public history excludes Premium-only frames. The actual range is shown after capture.</Trans>
+            </p>
+          ) : null}
+          <h3 className="font-bold">{steps ? t`Loop playback` : t`Recording length`}</h3>
           {steps ? (
             <>
               <div className="grid grid-cols-3 gap-2">
@@ -864,8 +1176,16 @@ export function WindyFillDialog({
               </div>
               <div className="flex justify-between text-sm">
                 <span>
-                  {draft.maxSteps} {t`steps`} · {draft.endHoldMs / 1000} s {t`hold`} ·{' '}
-                  {(nominal / draft.fps).toFixed(2)} s {t`per loop`}
+                  {frames?.length && !draftChanged ? (
+                    <Trans>
+                      Captured loop · {(frames.reduce((sum, f) => sum + f.duration_ms, 0) / 1000).toFixed(3)} s
+                    </Trans>
+                  ) : (
+                    <>
+                      {t`Estimate at`} {draft.maxSteps} {t`steps`} · {draft.endHoldMs / 1000} s {t`hold`} ·{' '}
+                      {(nominal / draft.fps).toFixed(2)} s {t`per loop`}
+                    </>
+                  )}
                 </span>
                 <button
                   type="button"
@@ -880,9 +1200,7 @@ export function WindyFillDialog({
               </div>
             </>
           ) : (
-            <p className="text-sm text-[#abb8cb]">
-              <Trans>Wind only supports realtime capture.</Trans>
-            </p>
+            <p className="text-sm text-[#abb8cb]">{t`Hold on VT: ${(draft.frames / draft.fps).toFixed(1)} s`}</p>
           )}
           {(custom || !steps || invalid) && (
             <div className="grid gap-2 rounded border border-[#344255] p-2">
@@ -912,10 +1230,11 @@ export function WindyFillDialog({
                       className={`${button} mt-1 w-full`}
                       value={draft.capture}
                       onChange={(e) => {
-                        setDraft((d) => ({ ...d, capture: e.target.value === 'realtime' ? 'realtime' : 'steps' }));
+                        if (e.target.value === 'realtime')
+                          setDraft((d) => ({ ...d, capture: 'realtime', history: 0, forecast: 0 }));
                       }}
                     >
-                      <option value="steps">{t`Radar steps`}</option>
+                      <option value="steps">{t`Weather frames`}</option>
                       <option value="realtime">{t`Realtime`}</option>
                     </select>
                   </label>
@@ -932,7 +1251,7 @@ export function WindyFillDialog({
                       }}
                     >
                       <option value="equal">{t`Equal`}</option>
-                      <option value="proportional">{t`Proportional to radar time`}</option>
+                      <option value="proportional">{t`Proportional to weather time`}</option>
                     </select>
                   </label>
                   <div className="grid grid-cols-3 gap-2">
@@ -975,15 +1294,15 @@ export function WindyFillDialog({
                   </div>
                 </>
               )}
-              {!steps && draft.overlay === 'radar' && (
+              {!steps && kind === 'observed' && (
                 <button
                   type="button"
                   className={button}
                   onClick={() => {
-                    setDraft((d) => ({ ...d, capture: 'steps' }));
+                    setDraft((d) => ({ ...d, capture: 'steps', history: 60, forecast: 0 }));
                   }}
                 >
-                  <Trans>Use radar steps instead</Trans>
+                  <Trans>Use weather frames instead</Trans>
                 </button>
               )}
             </div>
@@ -998,29 +1317,6 @@ export function WindyFillDialog({
               <Trans>Enter valid coordinates, zoom and bounded timing before capturing.</Trans>
             </p>
           )}
-          <button
-            type="button"
-            className={chosen}
-            disabled={invalid}
-            onClick={() => {
-              try {
-                localStorage.setItem(`conspect.windy.view.${playerId}`, signature);
-                setSaved(signature);
-                setSaveError(false);
-              } catch {
-                setSaveError(true);
-              }
-            }}
-          >
-            <Trans>Save local draft</Trans>
-          </button>
-          <p className="text-sm">
-            {saveError
-              ? t`Browser storage unavailable. Draft not saved.`
-              : saved === signature
-                ? t`Draft saved for ${player.name} in this browser.`
-                : t`This browser only. Does not change playback or the schedule.`}
-          </p>
           <label className="text-sm">
             <input
               type="checkbox"
@@ -1067,7 +1363,12 @@ export function WindyFillDialog({
               </button>
             </div>
           )}
-          <button type="button" className={`${button} w-full`} disabled={!canCapture} onClick={newCapture}>
+          <button
+            type="button"
+            className={`${chosen} windy-primary w-full`}
+            disabled={!canCapture}
+            onClick={newCapture}
+          >
             <Trans>Capture new preview</Trans>
           </button>
           {!terms && available ? (
@@ -1109,341 +1410,350 @@ export function WindyFillDialog({
             </div>
           )}
         </section>
-        <section className="grid gap-3 border-t border-[#303b4d] p-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-lg font-bold">
-              <Trans>Send to</Trans> {player.name}
-            </h3>
-            <span className="rounded bg-[#243040] px-2 py-1 text-xs font-bold">
-              {staged ? t`STAGED` : t`NOT STAGED`}
-            </span>
-          </div>
-          <p className="rounded border border-amber-800 bg-[#302619] p-3 text-sm text-amber-200">
-            {currentAsset ? t`Replaces ${currentAsset}.` : t`Loading replaces this player's current clip.`}{' '}
-            {refresh.isError
-              ? t`Existing schedule could not be checked. Do not load until this is resolved.`
-              : refresh.isPending
-                ? t`Checking existing refresh schedule…`
-                : activeSchedule
-                  ? t`Existing ${activeSchedule.minutes} min schedule remains active until you explicitly change it; its next refresh may replace this preview.`
-                  : t`No existing refresh schedule.`}
+      </aside>
+      <section ref={schedulePanel} className="wx-delivery grid gap-3 border-t border-[#303b4d] p-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-lg font-bold">
+            <Trans>Send to</Trans> {player.name}
+          </h3>
+          <span className="rounded bg-[#243040] px-2 py-1 text-xs font-bold">
+            {staged ? t`STAGED` : t`NOT STAGED`}
+          </span>
+        </div>
+        <p className="rounded border border-amber-800 bg-[#302619] p-3 text-sm text-amber-200">
+          {currentAsset ? t`Replaces ${currentAsset}.` : t`Loading replaces this player's current clip.`}{' '}
+          {refresh.isError
+            ? t`Existing schedule could not be checked. Do not load until this is resolved.`
+            : refresh.isPending
+              ? t`Checking existing refresh schedule…`
+              : activeSchedule
+                ? t`Existing ${activeSchedule.minutes} min schedule remains active until you explicitly change it; its next refresh may replace this preview.`
+                : t`No existing refresh schedule.`}
+        </p>
+        {activeSchedule?.next_due ? (
+          <p className="text-sm text-amber-200">
+            <Trans>Next refresh</Trans> · {activeSchedule.next_due.replace('T', ' ').replace('Z', ' UTC')}
           </p>
-          {activeSchedule?.next_due ? (
-            <p className="text-sm text-amber-200">
-              <Trans>Next refresh</Trans> · {activeSchedule.next_due.replace('T', ' ').replace('Z', ' UTC')}
-            </p>
-          ) : null}
-          {activeSchedule?.last_error ? (
-            <p role="alert">
-              <Trans>Last refresh failed</Trans> · {activeSchedule.last_error}
-            </p>
-          ) : null}
-          {activeSchedule?.source === 'config' ? (
-            <p>
-              <Trans>Managed by configuration</Trans>
-            </p>
-          ) : null}
-          {activeSchedule && !activeSchedule.persistent ? (
-            <p className="text-amber-200">
-              <Trans>Not kept across a server restart</Trans>
-            </p>
-          ) : null}
-          <fieldset disabled={!!loadAttempt || activeSchedule?.source === 'config'} className="grid min-w-0 gap-2">
-            <label className="text-sm">
-              <Trans>Refresh schedule</Trans>
-              <select
-                className={`${button} mt-1 w-full`}
-                value={scheduleChoice}
-                onChange={(e) => {
-                  setScheduleChoice(
-                    e.target.value === 'replace' ? 'replace' : e.target.value === 'stop' ? 'stop' : 'keep',
-                  );
-                }}
-              >
-                <option value="keep">
-                  {activeSchedule ? t`Keep existing schedule` : t`Keep without schedule`}
-                </option>
-                {activeSchedule?.source !== 'config' ? (
-                  <option value="replace">{t`Replace with new schedule`}</option>
-                ) : null}
-                {activeSchedule?.source === 'api' && <option value="stop">{t`Stop existing schedule`}</option>}
-              </select>
-            </label>
-            {scheduleChoice === 'replace' && (
-              <>
-                <label className="text-sm">
-                  <Trans>On scheduled refresh</Trans>
-                  <select
-                    className={`${button} mt-1 w-full`}
-                    value={scheduleThen ?? ''}
-                    onChange={(e) => {
-                      setScheduleThen(
-                        e.target.value === 'cue' ? 'cue' : e.target.value === 'resume' ? 'resume' : undefined,
-                      );
-                    }}
-                  >
-                    <option value="">
-                      {activeSchedule?.then === 'resume'
-                        ? t`Play refreshed clip (current)`
-                        : t`Cue refreshed clip (default)`}
-                    </option>
-                    <option value="cue">{t`Cue refreshed clip`}</option>
-                    <option value="resume">{t`Play refreshed clip`}</option>
-                  </select>
-                </label>
-                {field(
-                  'windy-minutes',
-                  t`Refresh every (minutes)`,
-                  minutes,
-                  MIN_REFRESH_MINUTES,
-                  MAX_REFRESH_MINUTES,
-                  1,
-                  setMinutes,
-                )}
-              </>
-            )}
-          </fieldset>
-          {scheduleChoice === 'replace' && activeSchedule?.source !== 'config' && !loadAttempt ? (
-            <>
-              <button
-                type="button"
-                className={chosen}
-                disabled={!canSaveSchedule}
-                onClick={() => {
-                  setConfirmSchedule(true);
-                }}
-              >
-                <Trans>Save schedule…</Trans>
-              </button>
-              <p className="text-sm">
-                <Trans>Save for the next refresh without loading now, or apply after a confirmed load.</Trans>
-              </p>
-              {!terms ? (
-                <p className="text-sm">
-                  <Trans>Accept the terms to save a schedule.</Trans>
-                </p>
+        ) : null}
+        {activeSchedule?.last_error ? (
+          <p role="alert">
+            <Trans>Last refresh failed</Trans> · {activeSchedule.last_error}
+          </p>
+        ) : null}
+        {activeSchedule?.source === 'config' ? (
+          <p>
+            <Trans>Managed by configuration</Trans>
+          </p>
+        ) : null}
+        {activeSchedule && !activeSchedule.persistent ? (
+          <p className="text-amber-200">
+            <Trans>Not kept across a server restart</Trans>
+          </p>
+        ) : null}
+        <fieldset disabled={!!loadAttempt || activeSchedule?.source === 'config'} className="grid min-w-0 gap-2">
+          <label className="text-sm">
+            <Trans>Refresh schedule</Trans>
+            <select
+              className={`${button} mt-1 w-full`}
+              value={scheduleChoice}
+              onChange={(e) => {
+                setScheduleChoice(
+                  e.target.value === 'replace' ? 'replace' : e.target.value === 'stop' ? 'stop' : 'keep',
+                );
+              }}
+            >
+              <option value="keep">{activeSchedule ? t`Keep existing schedule` : t`Keep without schedule`}</option>
+              {activeSchedule?.source !== 'config' ? (
+                <option value="replace">{t`Replace with new schedule`}</option>
               ) : null}
+              {activeSchedule?.source === 'api' && <option value="stop">{t`Stop existing schedule`}</option>}
+            </select>
+          </label>
+          {scheduleChoice === 'replace' && (
+            <>
+              <label className="text-sm">
+                <Trans>On scheduled refresh</Trans>
+                <select
+                  className={`${button} mt-1 w-full`}
+                  value={scheduleThen ?? ''}
+                  onChange={(e) => {
+                    setScheduleThen(
+                      e.target.value === 'cue' ? 'cue' : e.target.value === 'resume' ? 'resume' : undefined,
+                    );
+                  }}
+                >
+                  <option value="">
+                    {activeSchedule?.then === 'resume'
+                      ? t`Play refreshed clip (current)`
+                      : t`Cue refreshed clip (default)`}
+                  </option>
+                  <option value="cue">{t`Cue refreshed clip`}</option>
+                  <option value="resume">{t`Play refreshed clip`}</option>
+                </select>
+              </label>
+              {field(
+                'windy-minutes',
+                t`Refresh every (minutes)`,
+                minutes,
+                MIN_REFRESH_MINUTES,
+                MAX_REFRESH_MINUTES,
+                1,
+                setMinutes,
+              )}
             </>
-          ) : null}
-          {savedSchedule === scheduleSignature ? (
-            <p role="status">
-              <Trans>Schedule saved. No immediate load.</Trans>
-            </p>
-          ) : null}
-          {directError ? <p role="alert">{directError}</p> : null}
-          {confirmSchedule && active ? (
-            <Dialog open onOpenChange={setConfirmSchedule}>
-              <DialogContent className="windy-confirm w-[calc(100vw-2rem)]">
-                <DialogTitle>
-                  <Trans>Save schedule</Trans> · {player.name}
-                </DialogTitle>
-                <DialogDescription>
-                  {activeSchedule ? t`Every ${activeSchedule.minutes} min` : t`No schedule`} →{' '}
-                  {t`Every ${minutes} min`}
-                </DialogDescription>
-                <p>
-                  {draft.overlay} · {draft.lat}, {draft.lon} · {t`Zoom ${draft.zoom}`} · {width} ×{' '}
-                  {width === 1920 ? 1080 : 720}
-                </p>
-                <p className="rounded bg-[#302619] p-3 text-amber-200">
-                  {(scheduleThen ?? activeSchedule?.then) === 'resume'
-                    ? t`The next refresh replaces the clip and starts playback. No immediate load.`
-                    : t`The next refresh replaces the clip and cues it. No immediate load.`}
-                </p>
-                <div className="flex gap-2">
-                  <button
-                    className={button}
-                    type="button"
-                    onClick={() => {
-                      setConfirmSchedule(false);
-                    }}
-                  >
-                    <Trans>Cancel</Trans>
-                  </button>
-                  <button
-                    className="min-h-12 rounded bg-[#8cd4ff] px-3 font-semibold text-[#092037]"
-                    type="button"
-                    disabled={!canSaveSchedule}
-                    onClick={saveScheduledView}
-                  >
-                    <Trans>Confirm schedule</Trans>
-                  </button>
-                </div>
-              </DialogContent>
-            </Dialog>
-          ) : null}
-          {activeSchedule?.in_flight ? (
-            <p role="status">
-              <Trans>Wait for the current refresh to finish before loading.</Trans>
-            </p>
-          ) : null}
-          {reason ? (
-            <p className="vt-warning" id={blockedId} role="status">
-              {reason}
-            </p>
-          ) : null}
-          {scheduleChoice === 'replace' && !scheduleValid && (
-            <p role="alert" className="text-amber-300">
-              <Trans>Refresh interval must be between 1 and 1440 minutes.</Trans>
-            </p>
           )}
-          <div className="grid grid-cols-2 gap-2">
+        </fieldset>
+        {scheduleChoice === 'replace' && activeSchedule?.source !== 'config' && !loadAttempt ? (
+          <>
             <button
               type="button"
-              className="windy-primary min-h-11 rounded bg-[#8cd4ff] px-2 font-bold text-[#092037] disabled:opacity-50"
-              aria-describedby={reason ? blockedId : undefined}
-              disabled={!reviewReady || !terms || loaded || load.isPending || !scheduleValid}
+              className={chosen}
+              disabled={!canSaveSchedule}
               onClick={() => {
-                setConfirmation('cue');
+                setConfirmSchedule(true);
               }}
             >
-              <Trans>Load & cue…</Trans>
+              <Trans>Save schedule…</Trans>
             </button>
-            <button
-              type="button"
-              className={button}
-              aria-describedby={reason ? blockedId : undefined}
-              disabled={!reviewReady || !terms || loaded || load.isPending || !scheduleValid}
-              onClick={() => {
-                setConfirmation('resume');
-              }}
-            >
-              <Trans>Load & play…</Trans>
-            </button>
-          </div>
-          {confirmation && active && (
-            <Dialog
-              open
-              onOpenChange={(open) => {
-                if (!open) setConfirmation(undefined);
-              }}
-            >
-              <DialogContent className="windy-confirm max-h-[90dvh] w-[calc(100vw-2rem)] overflow-y-auto break-words">
-                <DialogTitle>
-                  <Trans>Confirm replacement</Trans> · {player.name}
-                </DialogTitle>
-                <DialogDescription>
-                  {currentAsset ?? t`Current clip unknown`} → {job.data?.artifact_id}
-                </DialogDescription>
-                {frames?.[frame] ? (
-                  <div className="flex items-center gap-3">
-                    <img
-                      className="w-28 rounded"
-                      src={`data:image/jpeg;base64,${frames[frame].image_base64}`}
-                      alt=""
-                    />
-                    <strong>{(frames.reduce((sum, f) => sum + f.duration_ms, 0) / 1000).toFixed(3)} s</strong>
-                  </div>
-                ) : null}
-                <p>
-                  <Trans>
-                    Confirm replacing the current clip on {player.name} with staged capture job {jobId}. This is
-                    the first action that loads the capture.
-                  </Trans>
-                </p>
-                <p className="my-2 rounded bg-[#302619] p-3 text-amber-200">
-                  {scheduleChoice === 'keep'
-                    ? activeSchedule
-                      ? t`The ${activeSchedule.minutes} min schedule stays active and can replace this clip.`
-                      : t`No refresh will be scheduled.`
-                    : scheduleChoice === 'stop'
-                      ? t`The existing schedule will stop after load.`
-                      : t`The schedule will be replaced after load.`}
-                </p>
-                <div className="flex gap-2">
-                  <button
-                    className={button}
-                    type="button"
-                    onClick={() => {
-                      setConfirmation(undefined);
-                    }}
-                  >
-                    <Trans>Back to review</Trans>
-                  </button>
-                  <button
-                    className="min-h-12 rounded bg-[#8cd4ff] px-3 font-semibold text-[#092037]"
-                    type="button"
-                    disabled={!reviewReady || !terms || !scheduleValid}
-                    onClick={confirmLoad}
-                  >
-                    {confirmation === 'cue' ? t`Confirm load & cue` : t`Confirm load & play`}
-                  </button>
-                </div>
-              </DialogContent>
-            </Dialog>
-          )}
-          {loadError && (
-            <p role="alert" className="text-amber-300">
-              {loadError}{' '}
-              {loadAttempt && (
+            <p className="text-sm">
+              <Trans>Save for the next refresh without loading now, or apply after a confirmed load.</Trans>
+            </p>
+            {!terms ? (
+              <p className="text-sm">
+                <Trans>Accept the terms to save a schedule.</Trans>
+              </p>
+            ) : null}
+          </>
+        ) : null}
+        {savedSchedule === scheduleSignature ? (
+          <p role="status">
+            <Trans>Schedule saved. No immediate load.</Trans>
+          </p>
+        ) : null}
+        {directError ? <p role="alert">{directError}</p> : null}
+        {confirmSchedule && active ? (
+          <Dialog open onOpenChange={setConfirmSchedule}>
+            <DialogContent className="windy-confirm w-[calc(100vw-2rem)]">
+              <DialogTitle>
+                <Trans>Save schedule</Trans> · {player.name}
+              </DialogTitle>
+              <DialogDescription>
+                {activeSchedule ? t`Every ${activeSchedule.minutes} min` : t`No schedule`} →{' '}
+                {t`Every ${minutes} min`}
+              </DialogDescription>
+              <p>
+                {layerOf(draft.overlay)?.name} · {draft.model ? (productOf(draft.model)?.name ?? draft.model) + ' · ' : ''}
+                {draft.lat}, {draft.lon} · {t`Zoom ${draft.zoom}`} · {width} × {width === 1920 ? 1080 : 720}
+              </p>
+              <p>{weatherSummary}</p>
+              <p className="rounded bg-[#302619] p-3 text-amber-200">
+                {(scheduleThen ?? activeSchedule?.then) === 'resume'
+                  ? t`The next refresh replaces the clip and starts playback. No immediate load.`
+                  : t`The next refresh replaces the clip and cues it. No immediate load.`}
+              </p>
+              <div className="flex gap-2">
                 <button
                   className={button}
                   type="button"
                   onClick={() => {
-                    sendLoad(loadAttempt);
+                    setConfirmSchedule(false);
                   }}
-                  disabled={load.isPending}
                 >
-                  <Trans>Retry load</Trans>
+                  <Trans>Cancel</Trans>
                 </button>
-              )}
-            </p>
-          )}
-          {loaded && (
-            <div role="status" className="text-sm">
-              <Trans>Load accepted</Trans>
-              {operation !== undefined && <> · {loadOp.data?.state ?? t`Committing`}</>}
-              {loadOp.data?.state === 'failed' && (
-                <p role="alert" data-testid="load-failure-reason">
-                  {loadOp.data.reason === 'wrong_cadence'
-                    ? t`Clip frame rate does not match the canvas`
-                    : (loadOp.data.reason ?? t`Load failed`)}
-                  {loadOp.data.detail ? ` — ${loadOp.data.detail}` : ''}
-                </p>
-              )}
-              {loadOp.data?.state === 'completed' && (
+                <button
+                  className="min-h-12 rounded bg-[#8cd4ff] px-3 font-semibold text-[#092037]"
+                  type="button"
+                  disabled={!canSaveSchedule}
+                  onClick={saveScheduledView}
+                >
+                  <Trans>Confirm schedule</Trans>
+                </button>
+              </div>
+            </DialogContent>
+          </Dialog>
+        ) : null}
+        {activeSchedule?.in_flight ? (
+          <p role="status">
+            <Trans>Wait for the current refresh to finish before loading.</Trans>
+          </p>
+        ) : null}
+        {reason ? (
+          <p className="vt-warning" id={blockedId} role="status">
+            {reason}
+          </p>
+        ) : null}
+        {scheduleChoice === 'replace' && !scheduleValid && (
+          <p role="alert" className="text-amber-300">
+            <Trans>Refresh interval must be between 1 and 1440 minutes.</Trans>
+          </p>
+        )}
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            className="windy-primary min-h-11 rounded bg-[#8cd4ff] px-2 font-bold text-[#092037] disabled:opacity-50"
+            aria-describedby={reason ? blockedId : undefined}
+            disabled={!reviewReady || !terms || loaded || load.isPending || !scheduleValid}
+            onClick={() => {
+              setConfirmation('cue');
+            }}
+          >
+            <Trans>Load & cue…</Trans>
+          </button>
+          <button
+            type="button"
+            className={button}
+            aria-describedby={reason ? blockedId : undefined}
+            disabled={!reviewReady || !terms || loaded || load.isPending || !scheduleValid}
+            onClick={() => {
+              setConfirmation('resume');
+            }}
+          >
+            <Trans>Load & play…</Trans>
+          </button>
+        </div>
+        {confirmation && active && (
+          <Dialog
+            open
+            onOpenChange={(open) => {
+              if (!open) setConfirmation(undefined);
+            }}
+          >
+            <DialogContent className="windy-confirm max-h-[90dvh] w-[calc(100vw-2rem)] overflow-y-auto break-words">
+              <DialogTitle>
+                <Trans>Confirm replacement</Trans> · {player.name}
+              </DialogTitle>
+              <DialogDescription>
+                {currentAsset ?? t`Current clip unknown`} → {job.data?.artifact_id}
+              </DialogDescription>
+              <p>
+                {layerOf(frozen?.view.overlay ?? '')?.name} ·{' '}
+                {productOf(frozen?.view.model ?? '')?.name ?? t`Windy`} · {weatherSummary}
+              </p>
+              {scheduleChoice === 'replace' && (
                 <p>
-                  {loadOp.data.native?.duration_frames ?? '—'} {t`frames`} · {loadOp.data.native?.width ?? '—'} ×{' '}
-                  {loadOp.data.native?.height ?? '—'}
+                  {t`Every ${minutes} min`} ·{' '}
+                  {(scheduleThen ?? activeSchedule?.then) === 'resume'
+                    ? t`Play refreshed clip`
+                    : t`Cue refreshed clip`}
                 </p>
               )}
-              {loadAttempt?.schedule.choice !== 'keep' &&
-                !scheduleDone &&
-                !scheduleError &&
-                operation !== undefined && (
-                  <p>
-                    <Trans>Schedule pending until the player confirms the load. Keep this studio open.</Trans>
-                  </p>
-                )}
-              {scheduleDone && (
-                <p>
-                  <Trans>Schedule choice applied.</Trans>
-                </p>
-              )}
-            </div>
-          )}
-          {scheduleError && (
-            <p role="alert" className="text-amber-300">
-              {scheduleError}{' '}
+              {frames?.[frame] ? (
+                <div className="flex items-center gap-3">
+                  <img
+                    className="w-28 rounded"
+                    src={`data:image/jpeg;base64,${frames[frame].image_base64}`}
+                    alt=""
+                  />
+                  <strong>{(frames.reduce((sum, f) => sum + f.duration_ms, 0) / 1000).toFixed(3)} s</strong>
+                </div>
+              ) : null}
+              <p>
+                <Trans>
+                  Confirm replacing the current clip on {player.name} with staged capture job {jobId}. This is the
+                  first action that loads the capture.
+                </Trans>
+              </p>
+              <p className="my-2 rounded bg-[#302619] p-3 text-amber-200">
+                {scheduleChoice === 'keep'
+                  ? activeSchedule
+                    ? t`The ${activeSchedule.minutes} min schedule stays active and can replace this clip.`
+                    : t`No refresh will be scheduled.`
+                  : scheduleChoice === 'stop'
+                    ? t`The existing schedule will stop after load.`
+                    : t`The schedule will be replaced after load.`}
+              </p>
+              <div className="flex gap-2">
+                <button
+                  className={button}
+                  type="button"
+                  onClick={() => {
+                    setConfirmation(undefined);
+                  }}
+                >
+                  <Trans>Back to review</Trans>
+                </button>
+                <button
+                  className="min-h-12 rounded bg-[#8cd4ff] px-3 font-semibold text-[#092037]"
+                  type="button"
+                  disabled={!reviewReady || !terms || !scheduleValid}
+                  onClick={confirmLoad}
+                >
+                  {confirmation === 'cue' ? t`Confirm load & cue` : t`Confirm load & play`}
+                </button>
+              </div>
+            </DialogContent>
+          </Dialog>
+        )}
+        {loadError && (
+          <p role="alert" className="text-amber-300">
+            {loadError}{' '}
+            {loadAttempt && (
               <button
                 className={button}
                 type="button"
-                disabled={!loadAttempt || put.isPending || remove.isPending}
                 onClick={() => {
-                  if (loadAttempt) applySchedule(loadAttempt.schedule);
+                  sendLoad(loadAttempt);
                 }}
+                disabled={load.isPending}
               >
-                <Trans>Retry schedule</Trans>
+                <Trans>Retry load</Trans>
               </button>
-            </p>
-          )}
-          <p className="text-xs text-[#abb8cb]">
-            <Trans>
-              Review the replacement before you confirm. Capture alone never loads or schedules a clip.
-            </Trans>
+            )}
           </p>
-        </section>
-      </aside>
+        )}
+        {loaded && (
+          <div role="status" className="text-sm">
+            <Trans>Load accepted</Trans>
+            {operation !== undefined && <> · {loadOp.data?.state ?? t`Committing`}</>}
+            {loadOp.data?.state === 'failed' && (
+              <p role="alert" data-testid="load-failure-reason">
+                {loadOp.data.reason === 'wrong_cadence'
+                  ? t`Clip frame rate does not match the canvas`
+                  : (loadOp.data.reason ?? t`Load failed`)}
+                {loadOp.data.detail ? ` — ${loadOp.data.detail}` : ''}
+              </p>
+            )}
+            {loadOp.data?.state === 'completed' && (
+              <p>
+                {loadOp.data.native?.duration_frames ?? '—'} {t`frames`} · {loadOp.data.native?.width ?? '—'} ×{' '}
+                {loadOp.data.native?.height ?? '—'}
+              </p>
+            )}
+            {loadAttempt?.schedule.choice !== 'keep' &&
+              !scheduleDone &&
+              !scheduleError &&
+              operation !== undefined && (
+                <p>
+                  <Trans>Schedule pending until the player confirms the load. Keep this studio open.</Trans>
+                </p>
+              )}
+            {scheduleDone && (
+              <p>
+                <Trans>Schedule choice applied.</Trans>
+              </p>
+            )}
+          </div>
+        )}
+        {scheduleError && (
+          <p role="alert" className="text-amber-300">
+            {scheduleError}{' '}
+            <button
+              className={button}
+              type="button"
+              disabled={!loadAttempt || put.isPending || remove.isPending}
+              onClick={() => {
+                if (loadAttempt) applySchedule(loadAttempt.schedule);
+              }}
+            >
+              <Trans>Retry schedule</Trans>
+            </button>
+          </p>
+        )}
+        <p className="text-xs text-[#abb8cb]">
+          <Trans>Review the replacement before you confirm. Capture alone never loads or schedules a clip.</Trans>
+        </p>
+      </section>
     </div>
   );
 }

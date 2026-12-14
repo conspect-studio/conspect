@@ -34,8 +34,17 @@ pub struct View {
     pub lon: f64,
     /// Map zoom.
     pub zoom: u8,
-    /// Radar or wind.
+    /// Catalog layer identifier; special layers are not supported.
     pub overlay: String,
+    /// Catalog model identifier; omitted for radar and satellite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Requested history window, in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_minutes: Option<u32>,
+    /// Requested forecast window, in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_minutes: Option<u32>,
     /// Pixel width.
     pub width: u32,
     /// Pixel height.
@@ -47,8 +56,8 @@ pub struct View {
     /// Explicitly use the public unauthenticated page. Default requests Premium.
     #[serde(default)]
     pub public: bool,
-    /// `steps` iterates the radar timeline (default for radar; radar only);
-    /// `realtime` records `frames` wall-clock screenshots (default for wind).
+    /// `steps` iterates observed or forecast timestamps (default for radar/satellite);
+    /// `realtime` records `frames` wall-clock screenshots (default otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<CaptureMode>,
     /// Steps-mode per-step duration rule (default `equal`).
@@ -135,11 +144,33 @@ pub struct PreviewFrame {
     pub duration_ms: u32,
     /// Radar step timestamp, when applicable.
     pub radar_timestamp_ms: Option<u64>,
+    /// Weather validity time, distinct from capture and playback time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_timestamp_ms: Option<u64>,
 }
 /// Owner-scoped transient preview. Never persisted with artifact metadata.
 #[derive(Clone, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CapturePreview {
+    /// Validated catalog model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Requested history window in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_minutes: Option<u32>,
+    /// Requested forecast window in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_minutes: Option<u32>,
+    /// Oldest retained weather timestamp in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_start_ms: Option<u64>,
+    /// Newest retained weather timestamp in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_end_ms: Option<u64>,
+    /// Number of retained future weather steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_steps: Option<u32>,
+
     /// Exact capture job identity.
     pub job_id: u64,
     /// Authorized fill identity.
@@ -152,6 +183,25 @@ pub struct CapturePreview {
 #[derive(Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct RecordingView {
+    /// Validated catalog model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Requested history window in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_minutes: Option<u32>,
+    /// Requested forecast window in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_minutes: Option<u32>,
+    /// Oldest retained weather timestamp in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_start_ms: Option<u64>,
+    /// Newest retained weather timestamp in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_end_ms: Option<u64>,
+    /// Number of retained future weather steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_steps: Option<u32>,
+
     /// Immutable recording identity.
     pub artifact_id: String,
     /// Encoded file size in bytes.

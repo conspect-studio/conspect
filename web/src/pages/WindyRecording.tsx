@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Trans, useLingui } from '@lingui/react/macro';
 import { createApiClient } from '../api/client';
 import { windyFillId } from '../api/web-capture';
+import { layerOf, productOf } from './windyCatalog';
 import { Button } from '../components/ui/button';
 
 function utc(ms: number): string {
@@ -101,7 +102,7 @@ export function WindyRecording({
                 </dt>
                 <dd>
                   Windy · {clip.premium_requested ? t`Premium` : t`Public`} ·{' '}
-                  {clip.overlay === 'radar' ? t`Radar` : t`Wind`}
+                  {clip.overlay === 'radar' ? t`Radar` : (layerOf(clip.overlay)?.name ?? clip.overlay)}
                 </dd>
                 <dt>
                   <Trans>Map centre</Trans>
@@ -115,7 +116,34 @@ export function WindyRecording({
                 <dd>
                   {utc(clip.started_at_ms)} → {utc(clip.finished_at_ms)}
                 </dd>
-                {clip.radar_start_ms != null && clip.radar_end_ms != null ? (
+                {clip.model && clip.model !== clip.overlay ? (
+                  <>
+                    <dt>
+                      <Trans>Model</Trans>
+                    </dt>
+                    <dd>{productOf(clip.model)?.name ?? clip.model}</dd>
+                  </>
+                ) : null}
+                {clip.history_minutes != null && clip.forecast_minutes != null ? (
+                  <>
+                    <dt>
+                      <Trans>Requested</Trans>
+                    </dt>
+                    <dd>
+                      {clip.history_minutes} min {t`history`} · {clip.forecast_minutes} min {t`forecast`}
+                    </dd>
+                  </>
+                ) : null}
+                {clip.weather_start_ms != null && clip.weather_end_ms != null ? (
+                  <>
+                    <dt>
+                      <Trans>Weather (UTC)</Trans>
+                    </dt>
+                    <dd>
+                      {utc(clip.weather_start_ms)} → {utc(clip.weather_end_ms)}
+                    </dd>
+                  </>
+                ) : clip.radar_start_ms != null && clip.radar_end_ms != null ? (
                   <>
                     <dt>
                       <Trans>Radar (UTC)</Trans>
@@ -146,10 +174,17 @@ export function WindyRecording({
                 <dd>
                   {clip.mode === 'steps' ? (
                     <>
-                      <Trans>
-                        {clip.steps_kept} radar images · {clip.frame_ms} ms per step · {clip.end_hold_ms} ms end
-                        hold
-                      </Trans>
+                      {clip.overlay === 'radar' ? (
+                        <Trans>
+                          {clip.steps_kept} radar images · {clip.frame_ms} ms per step · {clip.end_hold_ms} ms end
+                          hold
+                        </Trans>
+                      ) : (
+                        <Trans>
+                          {clip.steps_kept} weather images · {clip.frame_ms} ms per step · {clip.end_hold_ms} ms
+                          end hold
+                        </Trans>
+                      )}
                       {' · '}
                       {clip.timing === 'equal' ? t`Equal` : t`Proportional to radar time`}
                     </>

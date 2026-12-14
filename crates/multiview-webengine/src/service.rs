@@ -1938,6 +1938,9 @@ mod digest_tests {
                         lon: 2.0,
                         zoom: 5,
                         overlay: "wind".into(),
+                        model: None,
+                        history_minutes: None,
+                        forecast_minutes: None,
                         terms_accepted: true,
                         require_premium: premium,
                         credentials: password.map(|p| WindyCredentials {

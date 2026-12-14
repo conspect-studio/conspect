@@ -107,6 +107,25 @@ pub struct Artifact {
 /// Every numeric field is bounded by capture limits; timestamps are epoch milliseconds.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WindyFacts {
+    /// Validated catalog model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Requested history window in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_minutes: Option<u32>,
+    /// Requested forecast window in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_minutes: Option<u32>,
+    /// Oldest retained weather timestamp in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_start_ms: Option<u64>,
+    /// Newest retained weather timestamp in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_end_ms: Option<u64>,
+    /// Number of retained future weather steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_steps: Option<u32>,
+
     /// Capture start time, Unix epoch milliseconds.
     pub started_at_ms: u64,
     /// Validated producer completion time, Unix epoch milliseconds.

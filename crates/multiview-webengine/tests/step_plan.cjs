@@ -141,3 +141,61 @@ test('settling needs continuous quiescence and restarts on activity', () => {
   tn.reset();
   assert.ok(!tn.observe(600, true, 200));
 });
+
+const NOW = 1800000000000;
+const calendar = {dataTsArray:Array.from({length:25},(_,i)=>NOW-(24-i)*5*MIN), timestamps:Array.from({length:37},(_,i)=>NOW-(24-i)*5*MIN)};
+test('legacy observed window is sixty minutes without nowcast, sampled end to end', () => {
+  assert.deepStrictEqual(sp.weatherSteps(calendar,{max_steps:3},'observed',NOW), [NOW-60*MIN,NOW-30*MIN,NOW]);
+});
+test('explicit observations and nowcast respect both bounds and require coverage', () => {
+  assert.deepStrictEqual(sp.weatherSteps(calendar,{max_steps:3,history_minutes:0,forecast_minutes:60},'observed',NOW),[NOW,NOW+30*MIN,NOW+60*MIN]);
+  assert.throws(()=>sp.weatherSteps(calendar,{max_steps:3,history_minutes:180,forecast_minutes:0},'observed',NOW),/range unavailable/);
+  assert.throws(()=>sp.weatherSteps(calendar,{max_steps:3,history_minutes:0,forecast_minutes:0},'observed',NOW),/invalid capture/);
+  assert.throws(()=>sp.weatherSteps({timestamps:calendar.timestamps},{max_steps:3},'observed',NOW),/timeline unavailable/);
+  assert.throws(()=>sp.weatherSteps(calendar,{max_steps:3},'observed',NOW+61*MIN),/timeline unavailable/);
+});
+test('forecast uses actual nearest model frame, rejects history and short calendars', () => {
+  const c={timestamps:Array.from({length:10},(_,i)=>NOW+(i-1)*180*MIN)};
+  const o={max_steps:3,history_minutes:0,forecast_minutes:1440};
+  assert.deepStrictEqual(sp.weatherSteps(c,o,'forecast',NOW+MIN),[NOW,NOW+720*MIN,NOW+1440*MIN]);
+  assert.throws(()=>sp.weatherSteps(c,{...o,history_minutes:10},'forecast',NOW),/invalid capture/);
+  assert.throws(()=>sp.weatherSteps(c,{...o,forecast_minutes:10080},'forecast',NOW),/range unavailable/);
+  assert.throws(()=>sp.weatherSteps({timestamps:[NOW]},o,'forecast',NOW),/range unavailable/);
+  assert.strictEqual(sp.currentWeather(calendar,'observed',NOW),NOW);
+});
+test('quiescence requires requested actual product readback', () => {
+  const state={timestamp:NOW,tilesPending:0,noData:false,overlay:'wind',model:'gfs'};
+  assert.strictEqual(sp.stepQuiet(state,NOW,'wind',0,'ecmwf'),false);
+  assert.strictEqual(sp.stepQuiet(state,NOW,'wind',0,'gfs'),true);
+});
+
+test('public captures never deliver Premium-only history or a watermarked lead-in',()=>{
+ const options={max_steps:12,require_premium:false,history_minutes:60,forecast_minutes:0};
+ const live={...calendar,premiumEnd:NOW-55*MIN};
+ const ts=sp.weatherSteps(live,options,'observed',NOW);
+ assert.ok(ts.every(t=>t>live.premiumEnd));
+ assert.throws(()=>sp.weatherSteps(live,{...options,history_minutes:120},'observed',NOW),/Premium/);
+ assert.throws(()=>sp.weatherSteps(calendar,options,'observed',NOW),/Premium/);
+ assert.equal(sp.weatherSteps(live,{...options,require_premium:true,history_minutes:120},'observed',NOW)[0],NOW-120*MIN);
+});
+test('a requested short forecast never silently produces observations only',()=>{
+ const sparse={timestamps:[...calendar.dataTsArray,NOW+60*MIN],dataTsArray:calendar.dataTsArray};
+ assert.throws(()=>sp.weatherSteps(sparse,{max_steps:12,history_minutes:60,forecast_minutes:15},'observed',NOW),/range unavailable/);
+});
+
+test('observed clock must match the actual requested local minute not just change',()=>{
+ const t = new Date(2026,11,14,15,7,53).getTime();
+ assert.ok(sp.clockMatches('3:07 PM - 12m ago', t));
+ assert.ok(sp.clockMatches('15:07 - in 30m', t));
+ assert.ok(sp.clockMatches('15:07', t+500));
+ for(const label of ['3:08 PM','3:07 AM','15:06',null,''])assert.ok(!sp.clockMatches(label,t));
+});
+test('public satellite excludes hatched archive, even inside the provider history cutoff',()=>{
+ const c={...calendar,premiumEnd:NOW-60*MIN};
+ const req={max_steps:6,overlay:'satellite',history_minutes:60,forecast_minutes:60,require_premium:false};
+ assert.throws(()=>sp.weatherSteps(c,req,'observed',NOW),/Premium/);
+ assert.throws(()=>sp.weatherSteps(c,{...req,history_minutes:20},'observed',NOW),/Premium/);
+ const shots=sp.weatherSteps(c,{...req,history_minutes:0},'observed',NOW);
+ assert.equal(shots[0],NOW);
+ assert.equal(shots.at(-1),NOW+60*MIN);
+});

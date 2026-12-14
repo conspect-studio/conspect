@@ -4782,13 +4782,40 @@ export interface components {
         CapturePreview: {
             /** @description Authorized fill identity. */
             fill_id: string;
+            /**
+             * Format: int32
+             * @description Requested forecast window in minutes.
+             */
+            forecast_minutes?: number | null;
+            /**
+             * Format: int32
+             * @description Number of retained future weather steps.
+             */
+            forecast_steps?: number | null;
             /** @description Ordered, sampled frames from the completed capture. */
             frames: components["schemas"]["PreviewFrame"][];
+            /**
+             * Format: int32
+             * @description Requested history window in minutes.
+             */
+            history_minutes?: number | null;
             /**
              * Format: int64
              * @description Exact capture job identity.
              */
             job_id: number;
+            /** @description Validated catalog model identifier. */
+            model?: string | null;
+            /**
+             * Format: int64
+             * @description Newest retained weather timestamp in epoch milliseconds.
+             */
+            weather_end_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Oldest retained weather timestamp in epoch milliseconds.
+             */
+            weather_start_ms?: number | null;
         };
         /** @description `GET /api/v1/cast/config`. */
         CastConfigDoc: {
@@ -8286,6 +8313,11 @@ export interface components {
              * @description Radar step timestamp, when applicable.
              */
             radar_timestamp_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Weather validity time, distinct from capture and playback time.
+             */
+            weather_timestamp_ms?: number | null;
         };
         /**
          * @description Request body of `POST .../probes` (the web contract's `ProbeRequest`).
@@ -8699,6 +8731,16 @@ export interface components {
             finished_at_ms: number;
             /**
              * Format: int32
+             * @description Requested forecast window in minutes.
+             */
+            forecast_minutes?: number | null;
+            /**
+             * Format: int32
+             * @description Number of retained future weather steps.
+             */
+            forecast_steps?: number | null;
+            /**
+             * Format: int32
              * @description Requested per-step duration in milliseconds.
              */
             frame_ms: number;
@@ -8707,6 +8749,11 @@ export interface components {
              * @description Capture height in pixels.
              */
             height: number;
+            /**
+             * Format: int32
+             * @description Requested history window in minutes.
+             */
+            history_minutes?: number | null;
             /**
              * Format: int32
              * @description Actual newest-step hold frame count.
@@ -8729,6 +8776,8 @@ export interface components {
             lon: number;
             /** @description Effective capture mode. */
             mode: string;
+            /** @description Validated catalog model identifier. */
+            model?: string | null;
             /**
              * Format: int32
              * @description Exact output frame rate denominator.
@@ -8765,6 +8814,16 @@ export interface components {
             steps_kept?: number | null;
             /** @description Step duration selection rule. */
             timing: string;
+            /**
+             * Format: int64
+             * @description Newest retained weather timestamp in epoch milliseconds.
+             */
+            weather_end_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Oldest retained weather timestamp in epoch milliseconds.
+             */
+            weather_start_ms?: number | null;
             /**
              * Format: int32
              * @description Capture width in pixels.
@@ -10863,6 +10922,11 @@ export interface components {
             end_hold_ms?: number;
             /**
              * Format: int32
+             * @description Requested forecast window, in minutes.
+             */
+            forecast_minutes?: number | null;
+            /**
+             * Format: int32
              * @description Capture cadence.
              */
             fps: number;
@@ -10882,6 +10946,11 @@ export interface components {
              */
             height: number;
             /**
+             * Format: int32
+             * @description Requested history window, in minutes.
+             */
+            history_minutes?: number | null;
+            /**
              * Format: double
              * @description Latitude.
              */
@@ -10896,7 +10965,9 @@ export interface components {
              * @description Steps-mode count of most recent radar steps, 2 through 48 (default 12).
              */
             max_steps?: number;
-            /** @description Radar or wind. */
+            /** @description Catalog model identifier; omitted for radar and satellite. */
+            model?: string | null;
+            /** @description Catalog layer identifier; special layers are not supported. */
             overlay: string;
             /** @description Explicitly use the public unauthenticated page. Default requests Premium. */
             public?: boolean;
