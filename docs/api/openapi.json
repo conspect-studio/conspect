@@ -14323,6 +14323,66 @@
         }
       }
     },
+    "/api/v1/vision/{id}": {
+      "post": {
+        "tags": [
+          "vision"
+        ],
+        "summary": "Inspect a frame, save an observation, search, get, delete metadata or map\nan ISO segment. Never accepts client-supplied pixels or model predictions.",
+        "operationId": "request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Source ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Source-scoped metadata; inspect also returns the exact JPEG as base64",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid options"
+          },
+          "403": {
+            "description": "Not authorised"
+          },
+          "404": {
+            "description": "Unknown observation"
+          },
+          "409": {
+            "description": "No new picture or expired handle"
+          },
+          "429": {
+            "description": "Worker busy"
+          },
+          "503": {
+            "description": "Local inference not available"
+          }
+        }
+      }
+    },
     "/api/v1/weather/locations": {
       "get": {
         "tags": [
@@ -29818,6 +29878,86 @@
             "format": "int32",
             "description": "Map zoom.",
             "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "VisionOp": {
+        "type": "string",
+        "enum": [
+          "inspect",
+          "save",
+          "search",
+          "get",
+          "clear",
+          "segment"
+        ]
+      },
+      "VisionRequest": {
+        "type": "object",
+        "required": [
+          "op"
+        ],
+        "properties": {
+          "end_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "end_pts_ns": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "boolean"
+          },
+          "first_pts_ns": {
+            "type": "string"
+          },
+          "id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "op": {
+            "$ref": "#/components/schemas/VisionOp"
+          },
+          "query": {
+            "type": "string"
+          },
+          "save": {
+            "type": "boolean"
+          },
+          "semantic": {
+            "type": "boolean"
+          },
+          "start_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "token": {
+            "type": "string"
           }
         },
         "additionalProperties": false

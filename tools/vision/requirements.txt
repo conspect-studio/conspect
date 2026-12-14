@@ -1,0 +1,4 @@
+# Runtime package wheel is pinned and hash-verified again by install.py.
+cactus-compute==4.2.2
+Pillow==13.0.0
+huggingface-hub==2.7.0

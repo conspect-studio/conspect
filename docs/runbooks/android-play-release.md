@@ -45,6 +45,40 @@ provision and verify an independently scoped credential that cannot write arbitr
    signing/publishing and ledger synchronization described in ADR-0115 is hypothetical until an isolated durable
    ledger credential and a further reviewed enabling change exist.
 
+### Ledger and evidence safety contract
+
+- `publish` and `seed-ledger` need `--ledger-sync` with the absolute path of the `ledger-sync.sh` beside
+  `play_release.py`. Any other command is refused. `ledger-status` uses the same helper.
+- `--ledger` is the `ledger/` directory of a dedicated checkout of `android-release-ledger` (branch checked out,
+  remote `origin`, no symlink anywhere in the path). **Every ledger command resets that checkout to the remote and
+  deletes all other files in it**, including ignored files and unpushed commits. Do not keep work there.
+- The helper checks the checkout before every read and write, commits exactly one row, and accepts a push only
+  when a new fetch shows the remote at that commit. A moved ledger or an unknown result stops the run. Run again.
+- `--evidence` names a new file, outside the ledger checkout, in an existing directory with no symlink in its path.
+  It is reserved before any ledger or Play write. A failed evidence write empties the file.
+- A ledger write that does not verify leaves a `.<package>.<code>.untrusted` marker. Reads of that row are refused.
+  The next `check` removes the marker and the unpushed bytes. CLI reads must match the verified commit.
+- A directory cannot prove its own rows: POSIX has no lock or compare-and-swap that stops another writer. Trust is
+  decided on the bytes read. The CLI accepts only bytes of the verified commit, and pushes only the bytes it wrote.
+  A `Ledger` without that commit authority (library and tests) accepts only bytes that the same process wrote.
+- Replacing a row needs Linux (`renameat2`); other systems refuse.
+- `--dry-run` and `--verify` exclude each other.
+
+These checks do not protect against another process that runs as the publisher's user during a command. Run the
+publisher on a runner that no other job shares. The workflow runs each job on a GitHub-hosted runner, which is a
+separate virtual machine for each job. Its `concurrency` group, with `cancel-in-progress: false`, lets only one
+release run be active at a time and does not cancel that run for a newer one. Only one run waits: a newer run
+cancels and replaces an older waiting run, so re-run that tag if it is still needed. The group does not cover a
+publisher command that runs outside the workflow. These windows remain open:
+
+- A file placed at a temporary row name or at the evidence name between the identity check and the unlink is removed.
+- An evidence parent that moves into the ledger checkout and back between two checks is not detected. Any process can
+  move or replace the evidence file after the command exits.
+- A bind mount of a checkout subdirectory hides it from the evidence location check.
+- `git` resolves paths inside the checkout itself. A change there while the helper runs is outside these checks.
+- A row can be replaced on disk at any time, also after a write succeeds. It is refused at the next read or push.
+  A process that can rewrite `.git` in the checkout, or the memory of the publisher, can defeat this.
+
 Roll back the publisher by disabling the workflow (`gh workflow disable android-release.yml`). A bad build is
 fixed by a higher code; never re-use a code.
 
@@ -85,12 +119,13 @@ create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the o
 
    ```sh
    python3 clients/androidtv/release/play_release.py seed-ledger --ledger <ledger checkout>/ledger \
+     --ledger-sync "$PWD/clients/androidtv/release/ledger-sync.sh" \
      --package studio.conspect.cast.tv --tag android/v0.1.0 --sha256 <signed aab sha256> \
      --unsigned-sha256 <unsigned sha256> --signer-sha256 24:D2:...:1B:73 --tracks qa,tv:qa \
      --console-state "<observed state>" --tv-same-code accepted
    ```
 
-   Commit and push to `android-release-ledger`.
+   `seed-ledger` commits and pushes the row to `android-release-ledger`.
 6. **Google Cloud Console**: choose the release project, enable **Google Play Android Developer API**,
    create service account `conspect-play-publisher`, create a JSON key, store it in 1Password `Aperim` /
    `Conspect Play Developer API Service Account` field `credentials_json`, then

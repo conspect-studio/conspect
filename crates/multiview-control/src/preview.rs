@@ -32,6 +32,12 @@ pub trait PreviewProvider: Send + Sync {
         self.input_jpeg(id, quality).map(|jpeg| (jpeg, None))
     }
 
+    /// Authoritative frame for inspection. Media PTS in ns; a missing generation
+    /// denotes a producer stamp and cannot be joined to an ISO segment.
+    fn vision_picture(&self, _id: &str) -> Option<(Vec<u8>, i64, Option<u64>)> {
+        None
+    }
+
     /// The ids of the inputs that can be previewed (for the UI to enumerate
     /// thumbnails). May be empty.
     fn input_ids(&self) -> Vec<String>;

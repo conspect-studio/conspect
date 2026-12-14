@@ -65,6 +65,7 @@ pub mod sync_groups;
 pub mod system;
 pub mod tally;
 pub mod telemetry;
+pub mod vision;
 pub mod weather;
 pub(crate) mod web_capture;
 pub mod whep_output;
@@ -1717,6 +1718,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/preview/program.jpg", get(preview::program_jpeg))
         .route("/preview/switcher/{me}/preview.jpg", get(preview::switcher_preview_jpeg))
         .route("/preview/inputs", get(preview::list_input_ids))
+        .route("/vision/{id}", post(vision::request))
         .route("/preview/wall", get(preview::wall_geometry))
         .route("/preview/inputs/{id}", get(preview::input_jpeg))
         // Read-only change audit log.

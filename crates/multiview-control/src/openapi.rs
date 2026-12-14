@@ -285,6 +285,7 @@ const ASYNCAPI_JSON: &str = include_str!("../../../docs/api/asyncapi.json");
         // The input still documents its typed `503` problem (source phase), so
         // an API client can branch on `type` instead of parsing a bare status.
         crate::routes::preview::input_jpeg,
+        crate::routes::vision::request,
         crate::routes::cloudflare::save,
         crate::routes::cloudflare::execute,
         crate::tls_api::doc::tls_status,

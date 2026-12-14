@@ -3799,6 +3799,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/vision/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inspect a frame, save an observation, search, get, delete metadata or map
+         *     an ISO segment. Never accepts client-supplied pixels or model predictions.
+         */
+        post: operations["request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/weather/locations": {
         parameters: {
             query?: never;
@@ -10963,6 +10983,27 @@ export interface components {
              * @description Map zoom.
              */
             zoom: number;
+        };
+        /** @enum {string} */
+        VisionOp: "inspect" | "save" | "search" | "get" | "clear" | "segment";
+        VisionRequest: {
+            /** Format: int64 */
+            end_ms?: number | null;
+            end_pts_ns?: string;
+            epoch?: string;
+            fields?: boolean;
+            first_pts_ns?: string;
+            /** Format: int64 */
+            id?: number | null;
+            labels?: string[];
+            language?: string | null;
+            op: components["schemas"]["VisionOp"];
+            query?: string;
+            save?: boolean;
+            semantic?: boolean;
+            /** Format: int64 */
+            start_ms?: number | null;
+            token?: string;
         };
         /** @description Exact wall cadence; never a float frame rate. */
         WallCadence: {
@@ -22890,6 +22931,75 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Problem"];
                 };
+            };
+        };
+    };
+    request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Source-scoped metadata; inspect also returns the exact JPEG as base64 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description Invalid options */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not authorised */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown observation */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No new picture or expired handle */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Worker busy */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Local inference not available */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
