@@ -89,6 +89,7 @@ class Models:
             from .install import verify
         else:
             from install import verify
+        os.environ["CACTUS_TELEMETRY"] = "0"
         verify(self.model_dir)
 
         # Set these before Cactus imports Hugging Face Hub or initializes native

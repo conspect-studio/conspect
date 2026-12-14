@@ -16,6 +16,7 @@ WorkingDirectory=/opt/conspect-vision/current
 ExecStart=/opt/conspect-vision/current/venv/bin/python -B -s tools/vision/worker.py --models /opt/conspect-vision/current/models --state /var/lib/conspect-vision --socket /run/conspect-vision/worker.sock
 Restart=on-failure
 RestartSec=5
+Environment=CACTUS_TELEMETRY=0
 Nice=19
 CPUWeight=1
 CPUQuota=150%

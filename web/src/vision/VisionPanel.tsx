@@ -69,6 +69,7 @@ function Workspace({ inputs }: { inputs: readonly string[] }): JSX.Element {
               setSelected(e.target.value);
             }}
           >
+            {source && !inputs.includes(source) && <option disabled value={source}>{source}</option>}
             {inputs.map((id) => (
               <option key={id} value={id}>
                 {id}

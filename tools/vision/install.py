@@ -93,6 +93,7 @@ def verify(model_dir: Path) -> None:
         if not path.is_file() or sha256(path) != digest:
             raise ValueError(f"missing or invalid model artifact: {filename}")
     try:
+        os.environ["CACTUS_TELEMETRY"] = "0"
         from cactus import __version__ as client_version
         from importlib.metadata import version
         client_metadata = version("cactus-compute")

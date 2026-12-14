@@ -246,6 +246,7 @@ export function Inspector({
             disabled={locked || frame.id !== null}
             onClick={() => {
               void (async () => {
+                setError(undefined);
                 setSaving(true);
                 const c = new AbortController();
                 active.current = c;
@@ -292,7 +293,7 @@ export function Inspector({
           ) : (
             <Trans>Inspection failed. No stale frame is shown.</Trans>
           )}{' '}
-          <Button
+          {!frame && <Button
             variant="outline"
             onClick={() => {
               void sample(false);
@@ -300,7 +301,7 @@ export function Inspector({
             disabled={locked}
           >
             <Trans>Retry</Trans>
-          </Button>
+          </Button>}
         </p>
       )}
       {stopped && <p className="vision-progress-static" role="status"><strong><Trans>Watch stopped</Trans></strong> · <bdi>{date(stopped.at)} UTC</bdi> · {stopped.reason === 'error' ? <Trans>Analysis failed</Trans> : stopped.reason === 'hidden' ? <Trans>Tab hidden</Trans> : <Trans>Stopped by operator</Trans>}</p>}

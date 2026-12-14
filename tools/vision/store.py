@@ -38,6 +38,10 @@ class Store:
             source TEXT NOT NULL, epoch TEXT NOT NULL, pts_ns INTEGER NOT NULL,
             utc_ms INTEGER NOT NULL, summary TEXT NOT NULL, record TEXT NOT NULL,
             vector BLOB NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch()))""")
+        columns = {row[1]: row[2] for row in self.db.execute("PRAGMA table_info(records)")}
+        if columns.get("pts_ns") != "INTEGER":
+            self.db.close()
+            raise ValueError("Incompatible pre-release timeline schema; preserve and use a new index")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_lookup ON records(version, source, utc_ms DESC, id DESC)")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_segment ON records(version, source, epoch, pts_ns)")
         self.db.commit()
