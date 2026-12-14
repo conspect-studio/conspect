@@ -32,24 +32,35 @@ export function Inspector({ source, onLock }: { source: string; onLock: (locked:
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const active = useRef<AbortController | undefined>(undefined);
   const seen = useRef(new Set<string>());
-  const locked = saving || watching;
-  const labelList = useMemo(() => [...new Set(labels.split(',').map(v => v.trim()).filter(Boolean))].slice(0, 32), [labels]);
+  const [busy, setBusy] = useState(false);
+  const locked = saving || watching || busy;
+  const labelList = useMemo(() => [...new Set(labels.split(',').map(v => v.trim()).filter(Boolean))], [labels]);
+  const validLabels = labelList.length <= 8 && labelList.every(label => new TextEncoder().encode(label).length <= 48);
   const sample = useCallback(async (save: boolean): Promise<Inspection | undefined> => {
-    const controller = new AbortController(); active.current = controller; setError(false);
+    if (active.current) return undefined;
+    const controller = new AbortController(); active.current = controller; setError(false); setBusy(true);
+    if (!save) setFrame(undefined);
     try {
       const value = await inspect(source, labelList, save, controller.signal);
       if (controller.signal.aborted) return undefined;
-      setFrame(value); setLastTime(value.utc_ms); return value;
+      setSelected(undefined); setFrame(value); setLastTime(value.utc_ms); return value;
     } catch { if (!controller.signal.aborted) { setError(true); setFrame(undefined); } return undefined; }
-    finally { if (active.current === controller) active.current = undefined; }
+    finally { if (active.current === controller) { active.current = undefined; setBusy(false); } }
   }, [labelList, source]);
-  const stop = useCallback(() => { active.current?.abort(); active.current = undefined; setWatching(false); }, []);
+  const stop = useCallback(() => { active.current?.abort(); active.current = undefined; setWatching(false); setBusy(false); }, []);
+  useEffect(() => {
+    const hide = (): void => { if (document.hidden) stop(); };
+    document.addEventListener('visibilitychange', hide);
+    window.addEventListener('pagehide', stop);
+    return () => { document.removeEventListener('visibilitychange', hide); window.removeEventListener('pagehide', stop); };
+  }, [stop]);
   useEffect(() => { onLock(locked); }, [locked, onLock]);
   useEffect(() => () => { active.current?.abort(); onLock(false); }, [onLock, source]);
   useEffect(() => { if (!watching) return; let timer: ReturnType<typeof setTimeout>; let cancelled = false;
     const tick = async (): Promise<void> => {
       const result = await sample(true);
-      if (!result || cancelled) return;
+      if (cancelled) return;
+      if (!result) { setWatching(false); return; }
       const q = phrase.trim().toLocaleLowerCase();
       if (q) {
         const content = [result.record.summary, ...result.record.objects.map(o => o.name), ...result.record.text.map(x => x.string)].join(' ').toLocaleLowerCase();
@@ -61,26 +72,28 @@ export function Inspector({ source, onLock }: { source: string; onLock: (locked:
     };
     void tick(); return () => { cancelled = true; clearTimeout(timer); };
   }, [watching, interval, phrase, sample]);
-  const date = (ms: number): string => new Date(ms).toLocaleString();
+  const date = (ms: number): string => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
   const image = frame ? `data:image/jpeg;base64,${frame.jpeg}` : undefined;
   return <div className="space-y-4">
     <div className="flex flex-wrap items-end gap-3">
       <label htmlFor="vision-class-choices" className="grid gap-1 text-sm"><Trans>Class choices (optional)</Trans><Input id="vision-class-choices" aria-label={t`Class choices`} value={labels} disabled={locked} onChange={e => { setLabels(e.target.value); }} placeholder={t`Sports, Studio, Graphic`} /></label>
-      <Button onClick={() => { void sample(false); }} disabled={locked}><Trans>Inspect frame</Trans></Button>
-      {frame && <Button variant="outline" disabled={locked || saving} onClick={() => { void (async () => { setSaving(true); const c = new AbortController(); active.current = c; try { const id = await saveInspection(source, frame.token, c.signal); setFrame(prev => prev ? { ...prev, id } : prev); } catch { setError(true); } finally { setSaving(false); if (active.current === c) active.current = undefined; } })(); }}><Trans>Save metadata</Trans></Button>}
+      <Button onClick={() => { void sample(false); }} disabled={locked || !validLabels}><Trans>Inspect frame</Trans></Button>
+      {frame && <Button variant="outline" disabled={locked || frame.id !== null} onClick={() => { void (async () => { setSaving(true); const c = new AbortController(); active.current = c; try { const id = await saveInspection(source, frame.token, c.signal); setFrame(prev => prev ? { ...prev, id } : prev); } catch { if (!c.signal.aborted) { setFrame(undefined); setError(true); } } finally { setSaving(false); if (active.current === c) active.current = undefined; } })(); }}><Trans>Save metadata</Trans></Button>}
     </div>
+    {!validLabels && <p role="alert"><Trans>Choose at most eight short class names, up to 48 bytes each.</Trans></p>}
+    {busy && <p role="status"><Trans>Analysing the frozen frame on this server…</Trans></p>}
     {error && <p role="alert"><Trans>Inspection failed. No stale frame is shown.</Trans> <Button variant="outline" onClick={() => { void sample(false); }} disabled={locked}><Trans>Retry</Trans></Button></p>}
     {frame && image && <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(18rem,1fr)]">
-      <section className="min-w-0 rounded-lg border bg-card p-4"><div className="relative mx-auto w-full" style={{ aspectRatio: '16 / 9' }}><img src={image} alt={t`Frozen inspection frame`} className="absolute inset-0 h-full w-full object-fill" /><Overlay record={frame.record} width={16} height={9} boxes={boxes} masks={masks} textRegions={textRegions} selectedId={selected} onSelect={setSelected} /></div>
-        <p className="mt-3 text-sm text-muted-foreground"><Trans>Frozen · {frame.source} · Captured {date(frame.utc_ms)} UTC · Media time {frame.pts_ns}</Trans>{frame.id !== null && <> · <Trans>Saved</Trans> ✓</>}</p>
+      <section className="min-w-0 rounded-lg border bg-card p-4"><div className="relative mx-auto w-full" ><img src={image} alt={t`Frozen inspection frame`} className="block h-auto w-full" /><Overlay record={frame.record} width={1000} height={1000} boxes={boxes} masks={masks} textRegions={textRegions} selectedId={selected} onSelect={setSelected} /></div>
+        <p className="mt-3 text-sm text-muted-foreground"><Trans>Frozen · {frame.source} · Captured {date(frame.utc_ms)} UTC · Media time {frame.pts_ns} ns</Trans>{frame.id !== null && <> · <Trans>Saved</Trans> ✓</>}</p>
         <div className="mt-3 flex flex-wrap gap-2"><OverlayToggle label={t`Boxes`} checked={boxes} onChange={setBoxes} /><OverlayToggle label={t`Masks`} checked={masks} onChange={setMasks} /><OverlayToggle label={t`Text regions`} checked={textRegions} onChange={setTextRegions} /></div>
       </section>
       <section className="min-w-0 rounded-lg border bg-card p-4"><RecordView record={frame.record} />
-        <h3 className="mt-4 font-semibold"><Trans>Object selection</Trans></h3><div className="mt-2 flex flex-wrap gap-2">{frame.record.objects.map(o => <Button key={o.id} variant={selected === o.id ? 'default' : 'outline'} aria-pressed={selected === o.id} onClick={() => { setSelected(selected === o.id ? undefined : o.id); }}>{o.name} · {String(o.id)}</Button>)}</div>
+        <h3 className="mt-4 font-semibold"><Trans>Object selection</Trans></h3><div className="mt-2 flex flex-wrap gap-2">{frame.record.objects.map((o, i) => <Button key={i} variant={selected === o.id ? 'default' : 'outline'} aria-pressed={selected === o.id} onClick={() => { setSelected(selected === o.id ? undefined : o.id); }}>{o.name} · {String(o.id)}</Button>)}</div>
         {frame.record.objects.find(o => o.id === selected) && <p className="mt-2">{Object.entries(frame.record.objects.find(o => o.id === selected)?.attributes ?? {}).map(([k, v]) => `${k}: ${v}`).join(' · ')}</p>}
       </section>
     </div>}
-    <section className="rounded-lg border bg-card p-4"><div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-semibold">{watching ? <Trans>Watching {source} · every {interval} s</Trans> : <Trans>Watch</Trans>}</h2>{watching ? <Button variant="destructive" onClick={stop}><Trans>Stop watch</Trans></Button> : <div className="flex flex-wrap items-end gap-2"><label htmlFor="vision-interval" className="grid gap-1 text-sm"><Trans>Interval (10–300 seconds)</Trans><Input id="vision-interval" type="number" min={10} max={300} value={interval} onChange={e => { setInterval(Math.max(10, Math.min(300, e.target.valueAsNumber || 15))); }} /></label><label htmlFor="vision-alert-phrase" className="grid gap-1 text-sm"><Trans>Alert phrase (optional)</Trans><Input id="vision-alert-phrase" value={phrase} onChange={e => { setPhrase(e.target.value); }} /></label><Button disabled={locked} onClick={() => { setAlerts([]); seen.current.clear(); setWatching(true); }}><Trans>Start watch</Trans></Button></div>}</div>
+    <section className="rounded-lg border bg-card p-4"><div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-semibold">{watching ? <Trans>Watching {source} · every {interval} s</Trans> : <Trans>Watch</Trans>}</h2>{watching ? <Button variant="destructive" onClick={stop}><Trans>Stop watch</Trans></Button> : <div className="flex flex-wrap items-end gap-2"><label htmlFor="vision-interval" className="grid gap-1 text-sm"><Trans>Interval (10–300 seconds)</Trans><Input id="vision-interval" type="number" min={10} max={300} value={interval || ''} onChange={e => { setInterval(Number(e.target.value)); }} /></label><label htmlFor="vision-alert-phrase" className="grid gap-1 text-sm"><Trans>Alert phrase (optional)</Trans><Input id="vision-alert-phrase" value={phrase} onChange={e => { setPhrase(e.target.value); }} /></label><Button disabled={locked || !validLabels || !Number.isInteger(interval) || interval < 10 || interval > 300} onClick={() => { setLastTime(undefined); setAlerts([]); seen.current.clear(); setWatching(true); }}><Trans>Start watch</Trans></Button></div>}</div>
       {lastTime && <p className="mt-3 text-sm"><Trans>Last sample {date(lastTime)} UTC</Trans></p>}{alerts.map((a, i) => <p key={`${a.key}-${String(a.utc)}-${String(i)}`} className="mt-2 font-semibold text-amber-500" role="status"><Trans>Alert · {date(a.utc)} UTC · {a.message} detected</Trans></p>)}
       <p className="mt-3 text-sm text-muted-foreground"><Trans>Watch samples immediately and then at the selected interval; missed samples are not queued. Every sample saves metadata. Stop before changing source; hiding this panel stops the watch.</Trans></p>
     </section>

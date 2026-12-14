@@ -1,6 +1,7 @@
 """Bounded, source-isolated SQLite index for vision summaries and embeddings."""
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import os
@@ -17,8 +18,8 @@ class Store:
     """Single-process/single-thread local store. Vector values are float32 LE."""
 
     def __init__(self, path: Path, version: str, *, max_rows: int = 2048, max_bytes: int = 67108864):
-        if max_rows < 1 or max_bytes < 4096:
-            raise ValueError("max_rows must be positive and max_bytes at least 4096")
+        if max_rows < 1 or max_bytes < 65536:
+            raise ValueError("max_rows must be positive and max_bytes at least 65536")
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         existed = self.path.exists()
@@ -39,6 +40,11 @@ class Store:
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_lookup ON records(version, source, utc_ms DESC, id DESC)")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_segment ON records(version, source, epoch, pts_ns)")
         self.db.commit()
+        self.page_size = self.db.execute("PRAGMA page_size").fetchone()[0]
+        self.pages = self.max_bytes // self.page_size
+        self.db.execute(f"PRAGMA max_page_count={self.pages}")
+        if self.path.stat().st_size > self.max_bytes:
+            raise ValueError("Index larger than configured limit")
 
     @staticmethod
     def _vector(vector: bytes) -> tuple[bytes, list[float]]:
@@ -67,47 +73,65 @@ class Store:
         summary = record.get("summary", "")
         if not isinstance(summary, str):
             raise ValueError("record summary must be a string")
+        size = len(encoded.encode()) + len(summary.encode()) + len(vec)
+        if size > min(256 * 1024, self.max_bytes // 2):
+            raise ValueError("Metadata exceeds storage budget")
         with self.db:
+            self._make_room(size)
             cur = self.db.execute("INSERT INTO records(version,source,epoch,pts_ns,utc_ms,summary,record,vector) VALUES(?,?,?,?,?,?,?,?)",
                                   (self.version, str(source), str(epoch), str(int(pts_ns)), int(utc_ms), summary, encoded, vec))
-            self._evict()
             return int(cur.lastrowid)
 
-    def _evict(self) -> None:
-        self.db.execute("DELETE FROM records WHERE id IN (SELECT id FROM records WHERE version=? ORDER BY id DESC LIMIT -1 OFFSET ?)", (self.version, self.max_rows))
-        while self.path.stat().st_size > self.max_bytes:
-            row = self.db.execute("SELECT id FROM records WHERE version=? ORDER BY id ASC LIMIT 1", (self.version,)).fetchone()
-            if row is None:
+    def _make_room(self, size: int) -> None:
+        # Keep the free pages for reuse; no checkpoint, VACUUM or intermediate commit.
+        self.db.execute("DELETE FROM records WHERE id IN (SELECT id FROM records ORDER BY id DESC LIMIT -1 OFFSET ?)", (self.max_rows - 1,))
+        needed = math.ceil(size / self.page_size) + 4  # table + b-tree splits
+        used = self.db.execute("PRAGMA page_count").fetchone()[0]
+        while used + needed > self.pages + self.db.execute("PRAGMA freelist_count").fetchone()[0]:
+            if not self.db.execute("DELETE FROM records WHERE id=(SELECT min(id) FROM records)").rowcount:
                 break
-            self.db.execute("DELETE FROM records WHERE id=?", row)
-            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            self.db.commit()
-            self.db.execute("VACUUM")
 
     def search(self, source: str, query: str, vector: bytes | None, *, start_ms: int | None = None, end_ms: int | None = None, limit: int = 20) -> list[dict]:
         limit = max(0, min(int(limit), 1000))
-        sql = "SELECT id,source,epoch,pts_ns,utc_ms,summary,record,vector FROM records WHERE version=? AND source=?"
+        columns = "id,source,epoch,pts_ns,utc_ms,summary"
+        if vector is not None:
+            columns += ",vector"
+        sql = f"SELECT {columns} FROM records WHERE version=? AND source=?"
         args: list[Any] = [self.version, str(source)]
         if start_ms is not None:
-            sql += " AND utc_ms>=?"; args.append(int(start_ms))
+            sql += " AND utc_ms>=?"
+            args.append(int(start_ms))
         if end_ms is not None:
-            sql += " AND utc_ms<=?"; args.append(int(end_ms))
-        rows = self.db.execute(sql, args).fetchall()
-        if query:
-            q = query.casefold()
-            rows = [r for r in rows if q in r[5].casefold() or q in r[6].casefold()]
+            sql += " AND utc_ms<=?"
+            args.append(int(end_ms))
+        sql += " ORDER BY utc_ms DESC, id DESC"
+        q = query.casefold()
+        rows = self.db.execute(sql, args)
         if vector is None:
-            rows.sort(key=lambda r: (r[4], r[0]), reverse=True)
-            return [{**self._decode(r), "score": 0.0} for r in rows[:limit]]
+            hits = []
+            for row in rows:
+                if len(hits) >= limit:
+                    break
+                if not q or q in row[5].casefold():
+                    hits.append({**self._decode(row), "score": 0.0})
+            return hits
         _, qvec = self._vector(vector)
-        ranked = []
-        for r in rows:
-            _, candidate = self._vector(r[7])
-            cosine = sum(a * b for a, b in zip(qvec, candidate))
-            lexical = 1.0 if query and query.casefold() in (r[5] + " " + r[6]).casefold() else 0.0
-            ranked.append((0.75 * cosine + 0.25 * lexical, r))
-        ranked.sort(key=lambda x: (x[0], x[1][4], x[1][0]), reverse=True)
-        return [{**self._decode(r), "score": float(score)} for score, r in ranked[:limit]]
+
+        def candidates():
+            for row in rows:
+                if len(row[6]) != _VECTOR_BYTES:
+                    continue
+                cosine = sum(a * b for a, b in zip(qvec, struct.unpack("<3072f", row[6])))
+                if not math.isfinite(cosine):
+                    continue
+                boost = 0.25 if q and q in row[5].casefold() else 0.0
+                yield 0.75 * cosine + boost, row[4], row[0], row[:6]
+
+        return [{**self._decode(r), "score": score} for score, _, _, r in heapq.nlargest(limit, candidates())]
+
+    def contains(self, source: str, epoch: str, stamp: str) -> bool:
+        return self.db.execute("SELECT 1 FROM records WHERE version=? AND source=? AND epoch=? AND pts_ns=? LIMIT 1",
+                               (self.version, source, epoch, stamp)).fetchone() is not None
 
     def get(self, source: str, id: int) -> dict | None:
         row = self.db.execute("SELECT id,source,epoch,pts_ns,utc_ms,summary,record FROM records WHERE version=? AND source=? AND id=?", (self.version, str(source), int(id))).fetchone()
@@ -115,12 +139,12 @@ class Store:
 
     def clear(self, source: str) -> int:
         with self.db:
-            cur = self.db.execute("DELETE FROM records WHERE version=? AND source=?", (self.version, str(source)))
+            cur = self.db.execute("DELETE FROM records WHERE source=?", (str(source),))
         return cur.rowcount
 
     def segment(self, source: str, epoch: str, first_pts_ns: int, end_pts_ns: int) -> list[dict]:
         first, end = int(first_pts_ns), int(end_pts_ns)
-        rows = self.db.execute("SELECT id,pts_ns,record FROM records WHERE version=? AND source=? AND epoch=? AND CAST(pts_ns AS INTEGER)>=? AND CAST(pts_ns AS INTEGER)<? ORDER BY CAST(pts_ns AS INTEGER),id", (self.version, str(source), str(epoch), first, end)).fetchall()
+        rows = self.db.execute("SELECT id,pts_ns,record FROM records WHERE version=? AND source=? AND epoch=? AND CAST(pts_ns AS INTEGER)>=? AND CAST(pts_ns AS INTEGER)<? ORDER BY CAST(pts_ns AS INTEGER),id LIMIT 33", (self.version, str(source), str(epoch), first, end)).fetchall()
         return [{"id": r[0], "pts_ns": r[1], "offset_ns": str(int(r[1]) - first), "record": json.loads(r[2])} for r in rows]
 
     def close(self) -> None:

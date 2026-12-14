@@ -646,6 +646,25 @@ impl<T> TileStore<T> {
         &self,
         emitted: Option<MediaTime>,
     ) -> Option<(Arc<T>, Option<MediaTime>)> {
+        self.preview_entry(emitted)
+            .map(|(picture, stamp, _)| (picture, stamp))
+    }
+
+    /// Pair the exact observation with its original clock identity if available.
+    /// A held picture is never eligible for a new indexed observation.
+    #[must_use]
+    pub fn vision_picture(
+        &self,
+        emitted: Option<MediaTime>,
+    ) -> Option<(Arc<T>, MediaTime, Option<u64>)> {
+        let (picture, stamp, generation) = self.preview_entry(emitted)?;
+        Some((picture, stamp?, generation))
+    }
+
+    fn preview_entry(
+        &self,
+        emitted: Option<MediaTime>,
+    ) -> Option<(Arc<T>, Option<MediaTime>, Option<u64>)> {
         let ring = self.ring.load();
         if let Some(pts) = emitted {
             let _ = self.latch_and_advance(&ring, pts);
@@ -655,7 +674,11 @@ impl<T> TileStore<T> {
             .last()
             .is_some_and(|prev| Arc::ptr_eq(&prev.frame, &entry.frame));
         let stamp = (!held).then(|| entry.source_time.map_or(entry.at, |source| source.pts));
-        Some((Arc::clone(&entry.frame), stamp))
+        Some((
+            Arc::clone(&entry.frame),
+            stamp,
+            entry.source_time.map(|s| s.generation),
+        ))
     }
 
     /// Ordinary preview preserves the held/slate policy without advancing time

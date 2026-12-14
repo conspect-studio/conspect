@@ -20,9 +20,9 @@ import urllib.request
 CACTUS_VERSION = "4.2.2"
 RUNTIME_WHEEL_SHA256 = "b4dd0d35c755825046cb35590f340d55acdae2b1521dccc571349049446a5944"
 MODEL_REVISIONS = {
-    "mirage.cact": ("Cactus-Compute/mirage", "76c1e9e53381aca8fc3843c636216c96ff220122",
+    "mirage.cact": ("Cactus-Compute/mirage", "3d03cee88c0acbe4e71b94b567ab14e6e55f40c9",
                      "4249a0f7515272ff76b9414bec17d7e7daf84b15b66c7fb4f17fce1e66f9f237"),
-    "needle3.cact": ("Cactus-Compute/needle3", "d6c7d6a2e9655505e0f8e23339356dd1705900eb",
+    "needle3.cact": ("Cactus-Compute/needle3", "c95d25b4efa1e9601e785d92438e4ade0dbddbf8",
                       "c9d915eca282ed42d1a09b143b592adb4cc6744ffe2d294adf5cfc5548170c38"),
 }
 MAX_DOWNLOAD = 100 * 1024 * 1024

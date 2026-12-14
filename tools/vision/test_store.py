@@ -36,6 +36,23 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(reopened.search("cam-b", "", None)[0]["id"], 3)
         self.assertEqual(Store(db, "v2").search("cam-b", "", None), [])
 
+    def test_semantic_match_does_not_require_literal_query(self):
+        store = Store(Path(self.tmp.name) / "semantic.db", "v1")
+        self.addCleanup(store.close)
+        store.add("s", "e", 1, 1, {"summary": "car"}, vec())
+        store.add("s", "e", 2, 2, {"summary": "bus"}, vec(1))
+        self.assertEqual(store.search("s", "automobile", vec())[0]["summary"], "car")
+        self.assertFalse(store.search("s", "automobile", None))
+
+    def test_byte_limit_remains_bounded_after_eviction_and_restart(self):
+        db = Path(self.tmp.name) / "size.db"
+        store = Store(db, "v1", max_bytes=98304)
+        for i in range(30):
+            store.add("s", "e", i, i, {"summary": str(i)}, vec())
+        self.assertLessEqual(db.stat().st_size, 98304)
+        self.assertEqual(store.search("s", "", None)[0]["summary"], "29")
+        store.close()
+
     def test_bounds_and_vector_validation(self):
         store = Store(Path(self.tmp.name) / "bounded.sqlite3", "v1", max_rows=2)
         store.add("s", "e", 1, 1, {"summary": "old"}, vec())

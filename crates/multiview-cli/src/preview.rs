@@ -260,6 +260,15 @@ impl PreviewProvider for CliPreviewProvider {
         ))
     }
 
+    fn vision_picture(&self, id: &str) -> Option<(Vec<u8>, i64, Option<u64>)> {
+        let (frame, pts, generation) = self
+            .stores
+            .load()
+            .get(id)?
+            .vision_picture(self.emitted_pts())?;
+        Some((self.encode(&frame, 85)?, pts.as_nanos(), generation))
+    }
+
     fn wall(&self) -> Option<multiview_control::preview::WallGeometry> {
         self.wall
             .as_ref()?

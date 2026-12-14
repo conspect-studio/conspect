@@ -15,6 +15,7 @@ import { Link } from 'react-router-dom';
 import { HlsPlayer } from '../preview/HlsPlayer';
 import { useSharedPicture } from '../vision/thumbnails';
 import { VisualRouting } from '../vision/VisualRouting';
+import { VisionPanel } from '../vision/VisionPanel';
 import { hlsPlaybackPaths } from '../preview/outputPlayback';
 import { whepAvailable } from '../preview/capabilities';
 import type { JSX } from 'react';
@@ -207,6 +208,7 @@ export function MonitoringPage(): JSX.Element {
       />
 
       <VisualRouting inputs={inputIds} />
+      <VisionPanel inputs={inputIds} />
       <section aria-labelledby="program-heading">
         <div className="mb-3 flex items-center justify-between gap-2">
           <h2 id="program-heading" className="text-lg font-semibold">

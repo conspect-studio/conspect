@@ -5,7 +5,7 @@ This module never downloads weights or attempts network access.
 """
 from __future__ import annotations
 
-import json
+import io
 import math
 import os
 from pathlib import Path
@@ -20,7 +20,7 @@ MAX_LABELS = 64
 MAX_LABEL_LENGTH = 128
 MAX_TEXT_LENGTH = 32_768
 EMBEDDING_DIMENSION = 3072
-VERSION = "cactus-4.2.2-mirage-76c1e9e5-needle3-d6c7d6a9"
+VERSION = "cactus-4.2.2-mirage-4249a0f7-needle3-c9d915ec"
 
 
 def _text(value: Any, limit: int = 512) -> str:
@@ -58,7 +58,7 @@ def _polygon(value: Any) -> list[list[float]]:
         return []
     components: list[list[float]] = []
     for component in raw_components:
-        if len(component) < 6 or len(component) % 2 or len(component) > 4096:
+        if not isinstance(component, list) or len(component) < 6 or len(component) % 2 or len(component) > 4096:
             continue
         try:
             points = [min(1000.0, max(0.0, float(x))) for x in component]
@@ -76,13 +76,6 @@ def _string_map(value: Any) -> dict[str, str]:
             if _text(k, 80) and isinstance(v, str)}
 
 
-def _coordinates(source: Any, width: int, height: int) -> list[int]:
-    """Cactus emits pixels (0..1000 coordinate space); convert to API scale."""
-    raw = _bbox(source)
-    return [min(1000, round(raw[0] * 1000 / width)), min(1000, round(raw[1] * 1000 / height)),
-            min(1000, round(raw[2] * 1000 / width)), min(1000, round(raw[3] * 1000 / height))]
-
-
 class Models:
     """Load verified local Mirage and Needle weights; inference is offline."""
 
@@ -92,7 +85,10 @@ class Models:
         if __import__("sys").version_info < (3, 11):
             raise RuntimeError("Python 3.11 or newer is required")
         self.model_dir = Path(model_dir).resolve(strict=True)
-        from tools.vision.install import verify
+        if __package__:
+            from .install import verify
+        else:
+            from install import verify
         verify(self.model_dir)
 
         # Set these before Cactus imports Hugging Face Hub or initializes native
@@ -108,11 +104,11 @@ class Models:
 
         # Runtime library and both models must already be provisioned locally.
         fetch.ENGINE_VERSION = "4.2.2"
+        self._forbid_fetch(fetch)
         lib_path = Path(runtime._library_path("mirage"))
         if not lib_path.is_file():
             raise FileNotFoundError("Cactus native runtime is not installed; run tools/vision/install.py")
-        self._forbid_fetch(fetch)
-        cactus.set_threads(max(1, min(4, os.cpu_count() or 1)))
+        cactus.set_threads(2)
         self._mirage = Mirage(weights=self.model_dir / "mirage.cact")
         self._needle = Needle(weights=self.model_dir / "needle3.cact", stateless=True)
         if cactus.__version__ != "4.2.2":
@@ -137,7 +133,7 @@ class Models:
                 for label in labels):
             raise ValueError("labels must be a list of at most 64 nonempty strings (128 chars each)")
         try:
-            with Image.open(__import__("io").BytesIO(jpeg)) as im:
+            with Image.open(io.BytesIO(jpeg)) as im:
                 if im.format != "JPEG":
                     raise ValueError("input must be JPEG")
                 if im.width * im.height > MAX_IMAGE_PIXELS:
@@ -145,8 +141,7 @@ class Models:
                 image = ImageOps.exif_transpose(im).convert("RGB")
         except (UnidentifiedImageError, OSError) as exc:
             raise ValueError("invalid JPEG image") from exc
-        width, height = image.size
-        raw = self._mirage.describe(image)
+        raw = self._mirage.describe(image, max_objects=24, max_text_lines=24, max_tokens=320, mask_format="polygons")
         if not isinstance(raw, dict):
             raw = {}
         classification = None
@@ -176,14 +171,14 @@ class Models:
             polygon = _polygon(obj.get("mask"))
             objects.append({"id": int(obj.get("id", index)) if str(obj.get("id", index)).isdigit() else index,
                             "name": _text(obj.get("name"), 160),
-                            "bbox": _coordinates(obj.get("bbox"), width, height),
+                            "bbox": _bbox(obj.get("bbox")),
                             "score": _score(obj.get("score")), "mask": polygon,
                             "attributes": attrs})
         text = []
         for entry in raw.get("text", [])[:512] if isinstance(raw.get("text"), list) else []:
             if isinstance(entry, dict) and isinstance(entry.get("string"), str):
                 text.append({"string": _text(entry["string"], 512),
-                             "bbox": _coordinates(entry.get("bbox"), width, height),
+                             "bbox": _bbox(entry.get("bbox")),
                              "score": _score(entry.get("score"))})
         scene = _string_map(raw.get("scene"))
         relations = []
@@ -207,7 +202,10 @@ class Models:
         if events:
             summary_parts.append("Events: " + "; ".join(events))
         if objects:
-            summary_parts.append("Objects: " + ", ".join(obj["name"] for obj in objects if obj["name"]))
+            summary_parts.append("Objects: " + ", ".join(" ".join([*obj["attributes"].values(), obj["name"]]) for obj in objects if obj["name"]))
+        if relations:
+            names = {obj["id"]: obj["name"] for obj in objects}
+            summary_parts.append("; ".join(f"{names[r['subject']]} {r['predicate']} {names[r['object']]}" for r in relations))
         return {"scene": scene, "objects": objects, "text": text, "relations": relations,
                 "events": events, "classification": classification,
                 "summary": _text(". ".join(part for part in summary_parts if part), 4000)}

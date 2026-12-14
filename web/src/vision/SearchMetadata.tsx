@@ -11,12 +11,13 @@ interface Props { readonly source: string }
 
 function dateToMs(value: string): number | undefined {
   if (!value) return undefined;
-  const parsed = new Date(value);
+  const parsed = new Date(`${value}Z`);
   return Number.isNaN(parsed.getTime()) ? undefined : parsed.getTime();
 }
 
+const utc = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium', timeZone: 'UTC' });
 function timeLabel(ms: number): string {
-  return `${new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium', timeZone: 'UTC' }).format(ms)} UTC`;
+  return `${utc.format(ms)} UTC`;
 }
 
 export function SearchMetadata({ source }: Props): JSX.Element {
@@ -39,6 +40,8 @@ export function SearchMetadata({ source }: Props): JSX.Element {
   useEffect(() => () => { active.current?.abort(); }, [source]);
 
   const runSearch = async (): Promise<void> => {
+    if (deleting) return;
+    setHits([]);
     const startMs = dateToMs(start);
     const endMs = dateToMs(end);
     if ((start && startMs === undefined) || (end && endMs === undefined) || (startMs !== undefined && endMs !== undefined && startMs > endMs)) {
@@ -65,6 +68,7 @@ export function SearchMetadata({ source }: Props): JSX.Element {
   };
 
   const toggleDetails = async (hit: Hit): Promise<void> => {
+    if (deleting || loading) return;
     if (expanded === hit.id) { setExpanded(null); return; }
     active.current?.abort();
     const controller = new AbortController();
@@ -76,7 +80,7 @@ export function SearchMetadata({ source }: Props): JSX.Element {
       const detail = await getMetadata(source, hit.id, controller.signal);
       if (!controller.signal.aborted) setDetails(current => ({ ...current, [hit.id]: detail }));
     } catch {
-      if (!controller.signal.aborted) setNotice(t`Could not load this metadata record.`);
+      if (!controller.signal.aborted) { setExpanded(null); setNotice(t`Could not load this metadata record.`); }
     }
   };
 
@@ -95,8 +99,10 @@ export function SearchMetadata({ source }: Props): JSX.Element {
     const controller = new AbortController();
     active.current = controller;
     setDeleting(true);
+    setLoading(false);
     try {
       const count = await clearMetadata(source, controller.signal);
+      if (controller.signal.aborted) return;
       setHits([]);
       setDetails({});
       setExpanded(null);
@@ -110,11 +116,10 @@ export function SearchMetadata({ source }: Props): JSX.Element {
   };
 
   return <section className="space-y-4" aria-label={t`Search metadata`}>
-    <form className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(10rem,1fr)_minmax(14rem,2fr)_minmax(9rem,1fr)_auto]" onSubmit={event => { event.preventDefault(); void runSearch(); }}>
-      <div className="space-y-1 text-sm"><label htmlFor="vision-search-source"><Trans>Input</Trans></label><Input id="vision-search-source" value={source} readOnly aria-label={t`Input`} /></div>
-      <div className="space-y-1 text-sm"><label htmlFor="vision-search-query"><Trans>Search descriptions and text</Trans></label><Input id="vision-search-query" value={query} onChange={event => { setQuery(event.target.value); }} /></div>
+    <form className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[minmax(14rem,2fr)_minmax(9rem,1fr)_auto]" onSubmit={event => { event.preventDefault(); void runSearch(); }}>
+      <div className="space-y-1 text-sm"><label htmlFor="vision-search-query"><Trans>Search descriptions and text</Trans></label><Input id="vision-search-query" maxLength={256} value={query} onChange={event => { setQuery(event.target.value); }} /></div>
       <div className="space-y-1 text-sm"><label htmlFor="vision-search-mode"><Trans>Mode</Trans></label><select id="vision-search-mode" className="block h-9 w-full rounded-md border border-input bg-background px-2" value={semantic ? 'semantic' : 'literal'} onChange={event => { setSemantic(event.target.value === 'semantic'); }}><option value="semantic">{t`Semantic + text`}</option><option value="literal">{t`Literal text`}</option></select></div>
-      <div className="flex items-end"><Button type="submit" disabled={loading}><Trans>Search</Trans></Button></div>
+      <div className="flex items-end"><Button type="submit" disabled={loading || deleting}><Trans>Search</Trans></Button></div>
     </form>
 
     <div className="space-y-4 rounded-lg border bg-card p-4">
@@ -150,7 +155,7 @@ export function SearchMetadata({ source }: Props): JSX.Element {
       <Button type="button" variant="outline" onClick={() => { setConfirmDelete(true); }}><Trans>Delete {source} metadata…</Trans></Button>
     </div>
     {notice && <p role="status">{notice}</p>}
-    {confirmDelete && <div role="alertdialog" aria-modal="true" aria-labelledby="delete-title" className="space-y-3 rounded-lg border border-destructive p-4">
+    {confirmDelete && <div role="alertdialog" aria-modal="false" aria-labelledby="delete-title" className="space-y-3 rounded-lg border border-destructive p-4">
       <h3 id="delete-title" className="font-semibold"><Trans>Delete metadata for {source}?</Trans></h3>
       <p><Trans>This deletes metadata for this source only. It does not delete recordings or frames.</Trans></p>
       <div className="flex gap-2"><Button type="button" variant="destructive" disabled={deleting} onClick={() => { void deleteMetadata(); }}><Trans>Delete metadata</Trans></Button><Button type="button" variant="outline" onClick={() => { setConfirmDelete(false); }}><Trans>Cancel</Trans></Button></div>
