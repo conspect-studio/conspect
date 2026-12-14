@@ -16797,6 +16797,24 @@
             "type": "string",
             "description": "Authorized fill identity."
           },
+          "forecast_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Requested forecast window in minutes.",
+            "minimum": 0
+          },
+          "forecast_steps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Number of retained future weather steps.",
+            "minimum": 0
+          },
           "frames": {
             "type": "array",
             "items": {
@@ -16804,10 +16822,44 @@
             },
             "description": "Ordered, sampled frames from the completed capture."
           },
+          "history_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Requested history window in minutes.",
+            "minimum": 0
+          },
           "job_id": {
             "type": "integer",
             "format": "int64",
             "description": "Exact capture job identity.",
+            "minimum": 0
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Validated catalog model identifier."
+          },
+          "weather_end_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Newest retained weather timestamp in epoch milliseconds.",
+            "minimum": 0
+          },
+          "weather_start_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Oldest retained weather timestamp in epoch milliseconds.",
             "minimum": 0
           }
         }
@@ -24793,6 +24845,24 @@
             "description": "Validated producer completion time, Unix epoch milliseconds.",
             "minimum": 0
           },
+          "forecast_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Requested forecast window in minutes.",
+            "minimum": 0
+          },
+          "forecast_steps": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Number of retained future weather steps.",
+            "minimum": 0
+          },
           "frame_ms": {
             "type": "integer",
             "format": "int32",
@@ -24803,6 +24873,15 @@
             "type": "integer",
             "format": "int32",
             "description": "Capture height in pixels.",
+            "minimum": 0
+          },
+          "history_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Requested history window in minutes.",
             "minimum": 0
           },
           "hold_frames": {
@@ -24830,6 +24909,13 @@
           "mode": {
             "type": "string",
             "description": "Effective capture mode."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Validated catalog model identifier."
           },
           "output_fps_den": {
             "type": "integer",
@@ -24887,6 +24973,24 @@
           "timing": {
             "type": "string",
             "description": "Step duration selection rule."
+          },
+          "weather_end_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Newest retained weather timestamp in epoch milliseconds.",
+            "minimum": 0
+          },
+          "weather_start_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Oldest retained weather timestamp in epoch milliseconds.",
+            "minimum": 0
           },
           "width": {
             "type": "integer",
@@ -29604,7 +29708,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/CaptureMode",
-                "description": "`steps` iterates the radar timeline (default for radar; radar only);\n`realtime` records `frames` wall-clock screenshots (default for wind)."
+                "description": "`steps` iterates observed or forecast timestamps (default for radar/satellite);\n`realtime` records `frames` wall-clock screenshots (default otherwise)."
               },
               {
                 "type": "null"
@@ -29615,6 +29719,15 @@
             "type": "integer",
             "format": "int32",
             "description": "Steps-mode hold of the newest step in ms, 0 through 10000 (default 1000).",
+            "minimum": 0
+          },
+          "forecast_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Requested forecast window, in minutes.",
             "minimum": 0
           },
           "fps": {
@@ -29641,6 +29754,15 @@
             "description": "Pixel height.",
             "minimum": 0
           },
+          "history_minutes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Requested history window, in minutes.",
+            "minimum": 0
+          },
           "lat": {
             "type": "number",
             "format": "double",
@@ -29657,9 +29779,16 @@
             "description": "Steps-mode count of most recent radar steps, 2 through 48 (default 12).",
             "minimum": 0
           },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Catalog model identifier; omitted for radar and satellite."
+          },
           "overlay": {
             "type": "string",
-            "description": "Radar or wind."
+            "description": "Catalog layer identifier; special layers are not supported."
           },
           "public": {
             "type": "boolean",
