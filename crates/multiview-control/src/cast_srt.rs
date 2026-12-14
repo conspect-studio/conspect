@@ -52,6 +52,12 @@ pub const MAX_SOURCES: usize = 1024;
 pub const LISTENER_BURST: f64 = 128.0;
 /// Listener-wide budget: handshakes refilled per second.
 pub const LISTENER_REFILL_PER_S: f64 = 32.0;
+/// The window of the connect-failure count (decision 4.6): one hour.
+const FAILURE_WINDOW: Duration = Duration::from_secs(3600);
+/// Failures remembered at most (the oldest are forgotten first). A token may
+/// make one ladder call a second, so this is over an hour of one device
+/// failing without pause; past it the count reads as this ceiling.
+pub const MAX_FAILURES: usize = 4096;
 /// The HKDF salt (ADR-0114 decision 5.7).
 pub const HKDF_SALT: &[u8] = b"conspect-cast-srt-v2";
 /// SRT key length in bytes (AES-256).
@@ -155,6 +161,14 @@ pub trait CastSrt: Send + Sync {
         attachment: Arc<CastAttachment>,
         register: Registrar,
     ) -> Option<SrtOffer>;
+
+    /// SRT connect attempts on output `config_id` that failed in the last
+    /// hour (decision 4.6). One attempt is one issued selector; see
+    /// [`Selectors::connect_failures`].
+    fn connect_failures(&self, config_id: &str) -> u64 {
+        let _ = config_id;
+        0
+    }
 }
 
 /// No cast SRT listener in this build or run: never available.
@@ -204,6 +218,10 @@ pub struct Redeemed {
 #[derive(Debug)]
 pub struct Selectors {
     pending: Mutex<Vec<Pending>>,
+    /// `(when, output)` of each failed connect attempt, as recorded. Its
+    /// lock is only ever taken alone or under `pending`, and never by the
+    /// listen callback.
+    failures: Mutex<VecDeque<(Instant, String)>>,
     ttl: Duration,
 }
 
@@ -219,6 +237,7 @@ impl Selectors {
     pub fn new(ttl: Duration) -> Self {
         Self {
             pending: Mutex::new(Vec::new()),
+            failures: Mutex::new(VecDeque::new()),
             ttl,
         }
     }
@@ -227,21 +246,67 @@ impl Selectors {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn sweep(list: &mut Vec<Pending>, ttl: Duration, now: Instant) {
+    /// Drop what can no longer connect. A selector that expired unused is a
+    /// failed attempt; one whose attachment the engine fenced was fenced
+    /// before it was sent (no usable host) and is not.
+    fn sweep(&self, list: &mut Vec<Pending>, now: Instant) {
         list.retain(|p| {
-            let live = now.saturating_duration_since(p.issued) < ttl && !p.attachment.is_fenced();
+            if p.attachment.is_fenced() {
+                return false;
+            }
+            let live = now.saturating_duration_since(p.issued) < self.ttl;
             if !live {
                 p.attachment.fence();
+                // Dated when it expired, not when it was swept.
+                self.record_failure_at(&p.config_id, p.issued + self.ttl);
             }
             live
         });
+    }
+
+    /// Count one failed connect attempt on `config_id`. The listener calls
+    /// this when it refuses a redeemed (authenticated) connection.
+    pub fn record_failure(&self, config_id: &str) {
+        self.record_failure_at(config_id, Instant::now());
+    }
+
+    fn record_failure_at(&self, config_id: &str, at: Instant) {
+        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        if failures.len() >= MAX_FAILURES {
+            failures.pop_front();
+        }
+        failures.push_back((at, config_id.to_owned()));
+    }
+
+    /// Connect attempts on `config_id` that failed in the last hour (decision
+    /// 4.6). Each issued selector is one attempt and counts at most once: when
+    /// a newer selector of its token replaces it, when it expires unused, or
+    /// when the engine refuses the authenticated connection. So a blocked UDP
+    /// port, a handshake timeout and a wrong passphrase all count, and an
+    /// attempt that attaches does not. An attempt still pending counts only
+    /// once it is replaced or expires.
+    #[must_use]
+    pub fn connect_failures(&self, config_id: &str) -> u64 {
+        self.connect_failures_at(config_id, Instant::now())
+    }
+
+    fn connect_failures_at(&self, config_id: &str, now: Instant) -> u64 {
+        self.sweep(&mut self.lock(), now);
+        let failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = failures
+            .iter()
+            .filter(|(at, id)| {
+                id == config_id && now.saturating_duration_since(*at) < FAILURE_WINDOW
+            })
+            .count();
+        u64::try_from(count).unwrap_or(u64::MAX)
     }
 
     /// Unconsumed selectors now.
     #[must_use]
     pub fn len(&self) -> usize {
         let mut list = self.lock();
-        Self::sweep(&mut list, self.ttl, Instant::now());
+        self.sweep(&mut list, Instant::now());
         list.len()
     }
 
@@ -268,12 +333,14 @@ impl Selectors {
         let selector = URL_SAFE_NO_PAD.encode(raw);
         let passphrase = derive_passphrase(token, &selector)?;
         let mut list = self.lock();
-        Self::sweep(&mut list, self.ttl, Instant::now());
-        // A token has at most one unconsumed selector: a new call replaces it.
+        self.sweep(&mut list, Instant::now());
+        // A token has at most one unconsumed selector: a new call replaces it,
+        // and the replaced attempt never connected.
         list.retain(|p| {
             let same = p.stream_id == stream_id;
             if same {
                 p.attachment.fence();
+                self.record_failure(&p.config_id);
             }
             !same
         });
@@ -313,7 +380,8 @@ impl Selectors {
     }
 
     /// Consume `selector` after an authenticated accept: removed whether or
-    /// not it is still usable, so a second use gets nothing.
+    /// not it is still usable, so a second use gets nothing. A caller that
+    /// then refuses the connection calls [`Self::record_failure`].
     #[must_use]
     pub fn redeem(&self, selector: &str) -> Option<Redeemed> {
         let mut list = self.lock();
@@ -322,6 +390,9 @@ impl Selectors {
         let live = Instant::now().saturating_duration_since(p.issued) < self.ttl
             && !p.attachment.is_fenced();
         if !live {
+            if !p.attachment.is_fenced() {
+                self.record_failure(&p.config_id);
+            }
             p.attachment.fence();
             return None;
         }
@@ -546,6 +617,54 @@ mod tests {
         // No common 8-character window, and neither equals the passphrase.
         assert!(!(0..=s1.len() - 8).any(|i| s2.contains(&s1[i..i + 8])));
         assert!(s1 != p1[..22] && s2 != p2[..22]);
+    }
+
+    /// Decision 4.6 counts attempts, not the receiver's give-ups.
+    #[test]
+    fn every_failed_attempt_counts_once_and_a_success_does_not() {
+        let t = Selectors::default();
+        let issue = |stream: &str, output: &str| {
+            let a = attachment(stream);
+            let s = t
+                .issue(&token(), stream, output, reg(), a.clone(), 0)
+                .unwrap();
+            (s, a)
+        };
+        // A pending attempt has not failed yet.
+        issue("s1", "cast-1");
+        assert_eq!(t.connect_failures("cast-1"), 0);
+        // Fail, then succeed: one failure.
+        let (ok, _) = issue("s1", "cast-1");
+        assert!(t.redeem(&ok).is_some());
+        assert_eq!(t.connect_failures("cast-1"), 1);
+        // Three attempts that never connect: three failures, the last one
+        // when its selector expires.
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            issue("s2", "cast-2");
+        }
+        assert_eq!(t.connect_failures("cast-2"), 2);
+        let expired = t0 + SELECTOR_TTL + Duration::from_secs(1);
+        assert_eq!(t.connect_failures_at("cast-2", expired), 3);
+        assert_eq!(t.connect_failures_at("cast-2", expired), 3, "once each");
+        assert_eq!(t.connect_failures("cast-1"), 1, "per output");
+        // An authenticated connection the engine refuses counts too.
+        t.record_failure("cast-1");
+        assert_eq!(t.connect_failures("cast-1"), 2);
+        // A selector the engine fenced before sending it does not.
+        let (_, a) = issue("s3", "cast-3");
+        a.fence();
+        assert_eq!(t.connect_failures_at("cast-3", expired), 0);
+        // The window is one hour, and the memory is bounded.
+        let later = t0 + FAILURE_WINDOW + SELECTOR_TTL + Duration::from_secs(1);
+        assert_eq!(t.connect_failures_at("cast-2", later), 0);
+        for _ in 0..=MAX_FAILURES {
+            t.record_failure("cast-4");
+        }
+        assert_eq!(
+            t.connect_failures("cast-4"),
+            u64::try_from(MAX_FAILURES).unwrap()
+        );
     }
 
     #[test]

@@ -444,6 +444,31 @@ pub struct CastSrtStats {
     pub attach_refused: AtomicU64,
     /// Windows pushed to a feed.
     pub windows: AtomicU64,
+    /// Sessions whose send failed because the write deadline had passed.
+    pub write_deadline_closes: AtomicU64,
+    /// Sessions whose send failed for another reason (peer gone, link broken).
+    pub write_broken_closes: AtomicU64,
+    /// Longest a send that hit the write deadline had run, ms.
+    pub write_deadline_ms: AtomicU64,
+}
+
+impl CastSrtStats {
+    /// Record why one send failed. A send the session's own `stop` ended is
+    /// not a transport failure.
+    fn send_failed(&self, started: Instant, deadline: Instant, stopped: bool) {
+        if stopped {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let ms = now.saturating_duration_since(started).as_millis();
+            self.write_deadline_ms
+                .fetch_max(u64::try_from(ms).unwrap_or(u64::MAX), Ordering::Relaxed);
+            self.write_deadline_closes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.write_broken_closes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The listen callback (decision 5.7, "The listen callback, in this order"):
@@ -694,17 +719,21 @@ impl CliCastSrt {
         let Some(redeemed) = self.selectors.redeem(&selector) else {
             return refuse("selector");
         };
-        if !(redeemed.register)(&redeemed.attachment) {
+        // From here the selector is consumed: a refusal is a failed connect
+        // attempt of its output (decision 4.6).
+        let failed = |why: &str| {
+            self.selectors.record_failure(&redeemed.config_id);
             redeemed.attachment.fence();
-            return refuse("registrar");
+            refuse(why);
+        };
+        if !(redeemed.register)(&redeemed.attachment) {
+            return failed("registrar");
         }
         let Ok(spec_binding) = self.binding_of(&redeemed.config_id) else {
-            redeemed.attachment.fence();
-            return refuse("output");
+            return failed("output");
         };
         let Some(spec) = spec_of(&spec_binding) else {
-            redeemed.attachment.fence();
-            return refuse("layout");
+            return failed("layout");
         };
         let session = Session::with_audio(Arc::clone(&redeemed.attachment), spec.audio.len());
         {
@@ -716,22 +745,23 @@ impl CliCastSrt {
             }));
         }
         if !self.join_feed(&redeemed.config_id, &session) {
-            redeemed.attachment.fence();
-            return refuse("feed");
+            return failed("feed");
         }
         self.live.fetch_add(1, Ordering::AcqRel);
         self.stats.attached.fetch_add(1, Ordering::Relaxed);
         let live = Arc::clone(&self.live);
         let writer_session = Arc::clone(&session);
+        let stats = Arc::clone(&self.stats);
         let spawned = std::thread::Builder::new()
             .name("cast-srt-writer".to_owned())
             .spawn(move || {
                 // The slot is released on every exit, a panic included.
                 let _slot = SlotGuard(live);
                 let _close = SessionCloseGuard(Arc::clone(&writer_session));
-                writer_main(&writer_session, socket, &spec);
+                writer_main(&writer_session, socket, &spec, stats);
             });
         if spawned.is_err() {
+            self.selectors.record_failure(&redeemed.config_id);
             session.close();
             session.attachment.fence();
             self.live.fetch_sub(1, Ordering::AcqRel);
@@ -799,6 +829,10 @@ impl CliCastSrt {
 }
 
 impl CastSrt for CliCastSrt {
+    fn connect_failures(&self, config_id: &str) -> u64 {
+        self.selectors.connect_failures(config_id)
+    }
+
     fn available(&self, config_id: &str) -> bool {
         self.running()
             && self.selectors.len() + self.live.load(Ordering::Acquire) < MAX_SRT_CONNECTIONS
@@ -843,16 +877,25 @@ impl CastSrt for CliCastSrt {
 
 /// One session's writer: header, then packets until the queue closes or a
 /// write fails. Every send runs under the muxer's operation-wide deadline.
-fn writer_main(session: &Arc<Session>, socket: SrtSocket, spec: &StreamSpec) {
+fn writer_main(
+    session: &Arc<Session>,
+    socket: SrtSocket,
+    spec: &StreamSpec,
+    stats: Arc<CastSrtStats>,
+) {
     let stop = Arc::clone(&session.stop);
+    let stopped = Arc::clone(&session.stop);
     let writer: multiview_ffmpeg::PacketWriter = Box::new(
         move |data: &[u8], budget: &multiview_ffmpeg::IoBudget<'_>| {
-            let deadline = budget
-                .deadline()
-                .unwrap_or_else(|| Instant::now() + WRITE_DEADLINE);
-            socket
+            let started = Instant::now();
+            let deadline = budget.deadline().unwrap_or(started + WRITE_DEADLINE);
+            let sent = socket
                 .send(data, deadline, &|| budget.should_stop())
-                .is_ok()
+                .is_ok();
+            if !sent {
+                stats.send_failed(started, deadline, stopped.load(Ordering::Acquire));
+            }
+            sent
         },
     );
     let muxer = Muxer::create_with_writer("mpegts", LIVE_PAYLOAD, stop, writer);

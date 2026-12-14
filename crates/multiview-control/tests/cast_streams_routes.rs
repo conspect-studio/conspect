@@ -4459,6 +4459,10 @@ mod srt_rung {
         host: Mutex<Option<String>>,
     }
     impl CastSrt for Fake {
+        fn connect_failures(&self, config_id: &str) -> u64 {
+            // Asked by the engine's config id, not the API id.
+            u64::from(config_id == "cast-1") * 7
+        }
         fn available(&self, _: &str) -> bool {
             true
         }
@@ -4637,45 +4641,24 @@ mod srt_rung {
         let _ = id;
     }
 
-    /// `outputs[].srt_connect_failures` of `output-0` in the cast config.
-    async fn count(rig: &Rig) -> u64 {
+    /// Decision 4.6: the cast config shows the engine's per-output count of
+    /// failed attempts (the counting itself: `cast_srt` unit tests).
+    #[tokio::test]
+    async fn the_cast_config_shows_the_connect_failures_of_each_output() {
+        let (rig, _fake) = srt_rig();
         let r = send(
             &rig.router,
             support::get("/api/v1/cast/config", OPERATOR_TOKEN),
         )
         .await;
-        body_json(r).await["outputs"]
+        let doc = body_json(r).await;
+        let output = doc["outputs"]
             .as_array()
             .unwrap()
             .iter()
             .find(|o| o["id"] == "output-0")
-            .unwrap()["srt_connect_failures"]
-            .as_u64()
-            .unwrap()
-    }
-
-    /// Decision 4.6: the receiver's `failed` report of an SRT connect (the only
-    /// place a blocked UDP port shows) is counted per output for one hour and
-    /// shown in the cast config; other stages and rungs are not counted.
-    #[tokio::test]
-    async fn srt_connect_failures_are_counted_per_output_for_an_hour() {
-        let (rig, _fake) = srt_rig();
-        let (_, token) = scoped(&rig).await;
-        assert_eq!(count(&rig).await, 0);
-        for (rung, stage) in [
-            ("srt", "connect"),
-            ("srt", "stall"),
-            ("moq", "connect"),
-            ("srt", "connect"),
-        ] {
-            rig.now.fetch_add(2000, Ordering::SeqCst);
-            let mut body = android();
-            body["failed"] = serde_json::json!({"rung": rung, "stage": stage, "ms": 1500});
-            ladder_host(&rig, &token, &body, "h.example").await;
-        }
-        assert_eq!(count(&rig).await, 2);
-        rig.now.fetch_add(3_600_000, Ordering::SeqCst);
-        assert_eq!(count(&rig).await, 0);
+            .unwrap();
+        assert_eq!(output["srt_connect_failures"], 7, "{doc}");
     }
 
     /// No room / no listener: the offer falls through to HLS, never an error.

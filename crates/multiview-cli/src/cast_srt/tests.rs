@@ -837,3 +837,216 @@ fn all_tracks_with_a_slow_consumer_never_block_and_stay_bounded() {
     );
     drop(sock);
 }
+
+/// Decision 4.6 on the real listener: a wrong passphrase followed by a success
+/// is one failure, and an authenticated connection the engine refuses is one.
+#[test]
+fn each_failed_connect_attempt_is_counted_on_the_real_listener() {
+    if !ready() {
+        return;
+    }
+    let r = rig();
+    let failures = || r.rung.connect_failures("cast-1");
+    let tok = token();
+    let (first, _) = issue(&r, "s", &tok);
+    let other = URL_SAFE_NO_PAD.encode([9u8; 32]);
+    assert!(connect(&r, &first, &other).is_err(), "wrong passphrase");
+    assert_eq!(failures(), 0, "still pending: it may yet connect");
+    let (second, _) = issue(&r, "s", &tok);
+    assert_eq!(failures(), 1, "the replaced attempt never connected");
+    let sock = connect(&r, &second, &tok).expect("connect");
+    wait("attached", || r.rung.session_totals().3 == 1);
+    assert_eq!(failures(), 1, "a success is not a failure");
+    drop(sock);
+    let a = attachment(&r, "refused");
+    let offer = r
+        .rung
+        .issue("cast-1", &tok, a, Arc::new(|_| false))
+        .expect("offer");
+    let _refused = connect(&r, &offer.sid, &tok);
+    wait("the refusal is counted", || failures() == 2);
+}
+
+/// Why a send failed is recorded apart: a caller that goes away is not a
+/// write-deadline close. The negative control of the deadline assertion of the
+/// 60 s stalled-reader soak.
+#[test]
+fn a_caller_that_leaves_is_not_counted_as_a_write_deadline() {
+    if !ready() {
+        return;
+    }
+    let mut r = rig();
+    let aus = access_units();
+    let tok = token();
+    let (sid, _) = issue(&r, "gone", &tok);
+    let sock = connect(&r, &sid, &tok).expect("connect");
+    wait("attached", || r.rung.session_totals().3 == 1);
+    drive(&mut r, &aus, 0, 30, true);
+    drop(sock);
+    let stats = r.rung.stats();
+    let mut next = 30;
+    let started = Instant::now();
+    while r.rung.session_totals().3 != 0 {
+        assert!(started.elapsed() < Duration::from_secs(20), "never ended");
+        drive(&mut r, &aus, next, 10, true);
+        next += 10;
+    }
+    assert_eq!(stats.write_deadline_closes.load(Ordering::Acquire), 0);
+    assert_eq!(stats.write_broken_closes.load(Ordering::Acquire), 1);
+}
+
+#[cfg(target_os = "linux")]
+/// Decision 6's absolute memory bound.
+const RSS_BOUND: u64 = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+/// Set in the child process that runs a memory measurement alone.
+const RSS_CHILD: &str = "MULTIVIEW_CAST_SRT_RSS_CHILD";
+
+#[cfg(target_os = "linux")]
+fn rss_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<u64>().ok())
+        .map_or(0, |kib| kib * 1024)
+}
+
+#[cfg(target_os = "linux")]
+/// Run the test `name` alone in a fresh process, so no other test's heap is in
+/// its RSS. `true`: this is that child and must do the measurement.
+fn alone_in_a_process(name: &str) -> bool {
+    if std::env::var_os(RSS_CHILD).is_some() {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(RSS_CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "the measuring process failed: {status}");
+    false
+}
+
+#[cfg(target_os = "linux")]
+/// One viewer: connect, read `play`, stop reading for `stall` while the
+/// producer keeps offering in real time, then close. Returns the bytes read.
+fn viewer(
+    r: &mut Rig,
+    aus: &[(Vec<u8>, bool)],
+    next: &mut usize,
+    play: usize,
+    stall: usize,
+) -> usize {
+    let tok = token();
+    let (sid, a) = issue(r, "rss", &tok);
+    let sock = SrtSocket::connect_stallable(
+        format!("[::1]:{}", r.port).parse().unwrap(),
+        &stream_id_of(&sid),
+        &derive_passphrase(&tok, &sid).unwrap(),
+        32,
+        120,
+        Duration::from_secs(3),
+        64 * 1024,
+    )
+    .expect("connect");
+    wait("attached", || r.rung.session_totals().3 == 1);
+    let reading = Arc::new(AtomicBool::new(true));
+    let on = Arc::clone(&reading);
+    let reader = std::thread::spawn(move || {
+        let (mut total, mut buf) = (0, [0_u8; 1500]);
+        while on.load(Ordering::Acquire) {
+            match sock.recv(&mut buf) {
+                Ok(n) => total += n.unwrap_or(0),
+                Err(_) => break,
+            }
+        }
+        (total, sock)
+    });
+    drive(r, aus, *next, play, true);
+    reading.store(false, Ordering::Release);
+    let (total, sock) = reader.join().unwrap();
+    *next += play;
+    drive(r, aus, *next, stall, true);
+    *next += stall;
+    drop(sock);
+    a.fence();
+    wait("the session is gone", || r.rung.session_totals().3 == 0);
+    total
+}
+
+#[cfg(target_os = "linux")]
+/// ADR-0114 decision 6, "viewer stops reading", memory, SRT: the listener,
+/// feed and writer alone in their process. After a warm-up viewer (which
+/// allocates what a first connection allocates once), a viewer plays, stops
+/// reading for 60 s and leaves, a second one plays, and the resident set is
+/// within 16 MiB of its value before them. Absolute: nothing is added for
+/// growth seen elsewhere.
+#[test]
+fn a_stalled_readers_memory_returns_within_16_mib() {
+    if !ready()
+        || !alone_in_a_process("cast_srt::tests::a_stalled_readers_memory_returns_within_16_mib")
+    {
+        return;
+    }
+    let mut r = rig();
+    // 40 KiB access units: about 8 Mbit/s at 25 frames a second.
+    let aus: Vec<(Vec<u8>, bool)> = access_units()
+        .into_iter()
+        .map(|(mut au, key)| {
+            au.resize(40 * 1024, 0);
+            (au, key)
+        })
+        .collect();
+    let mut next = 0;
+    viewer(&mut r, &aus, &mut next, 75, 250);
+    std::thread::sleep(Duration::from_secs(2));
+    let before = rss_bytes();
+    let stats = r.rung.stats();
+    let closes = stats.write_deadline_closes.load(Ordering::Acquire);
+    let played = viewer(&mut r, &aus, &mut next, 150, 60 * 25);
+    assert_eq!(
+        stats.write_deadline_closes.load(Ordering::Acquire),
+        closes + 1,
+        "the stalled session ended on its write deadline"
+    );
+    let resumed = viewer(&mut r, &aus, &mut next, 125, 0);
+    std::thread::sleep(Duration::from_secs(2));
+    let after = rss_bytes();
+    eprintln!(
+        "cast srt rss: before {} KiB, after {} KiB, read {played} then {resumed} bytes",
+        before / 1024,
+        after / 1024
+    );
+    assert!(
+        played > 1_000_000 && resumed > 1_000_000,
+        "{played} {resumed}"
+    );
+    assert!(before > 0, "RSS is readable");
+    assert!(
+        after.saturating_sub(before) <= RSS_BOUND,
+        "RSS grew {} KiB",
+        (after - before) / 1024
+    );
+}
+
+#[cfg(target_os = "linux")]
+/// The negative control of the bound above: the same measurement sees 32 MiB of
+/// access units still held after their session ended.
+#[test]
+fn the_memory_bound_sees_packets_retained_past_their_session() {
+    if !alone_in_a_process(
+        "cast_srt::tests::the_memory_bound_sees_packets_retained_past_their_session",
+    ) {
+        return;
+    }
+    let au = vec![1_u8; 40 * 1024];
+    let before = rss_bytes();
+    let retained: Vec<EncodedPacket> = (0..820).map(|k| packet(&au, false, k)).collect();
+    let after = rss_bytes();
+    assert!(
+        after.saturating_sub(before) > RSS_BOUND,
+        "a leak this large must break the bound: {before} -> {after}"
+    );
+    drop(retained);
+}

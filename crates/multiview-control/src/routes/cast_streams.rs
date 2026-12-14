@@ -49,8 +49,10 @@ pub struct CastOutputDoc {
     /// Why it cannot be used, when it cannot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// SRT connect attempts receivers reported failed on this output in the
-    /// last hour (ADR-0114 decision 4.6; a blocked UDP port shows up here).
+    /// SRT connect attempts that failed on this output in the last hour
+    /// (ADR-0114 decision 4.6; a blocked UDP port shows up here). One attempt
+    /// is one offered selector; an unused one counts when it is replaced or
+    /// expires (30 s).
     #[cfg_attr(feature = "openapi", schema(required = false))]
     pub srt_connect_failures: u64,
 }
@@ -232,7 +234,7 @@ pub(crate) async fn get_cast_config(
             ready: status.ready,
             streams,
             last_error: status.last_error,
-            srt_connect_failures: state.cast_streams.srt_connect_failures(&status.id),
+            srt_connect_failures: state.cast_srt.connect_failures(&status.id),
         });
     }
     Ok(Json(CastConfigDoc {

@@ -496,8 +496,6 @@ pub(super) struct Registry {
     /// The last generation handed out (one counter for every output, so a
     /// forgotten and re-created gate never repeats a generation).
     pub last_generation: u64,
-    /// Receiver-reported SRT connect failures (decision 4.6).
-    pub(super) srt_failures: super::srt_failures::ConnectFailures,
 }
 
 impl Default for Registry {
@@ -505,7 +503,6 @@ impl Default for Registry {
         Self {
             pepper: Pepper::random(),
             entries: Vec::new(),
-            srt_failures: super::srt_failures::ConnectFailures::default(),
             slots: HashMap::new(),
             limiter: HashMap::new(),
             receiver_last_fetch: None,

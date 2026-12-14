@@ -153,16 +153,25 @@ struct Soak {
     read_before: usize,
     read_after: usize,
     sessions_before_resume: usize,
+    /// `(write-deadline closes, other send failures, longest timed-out send ms)`
+    /// before the reader resumed.
+    closes: (u64, u64, u64),
 }
 
 /// A real libsrt caller (64 KiB receive buffer, no too-late drop) stops
 /// reading for 60 s, then resumes. The send buffer fills and the writer's 5 s
-/// deadline ends the session; the receiver re-attaches with a new ladder call
-/// and plays. Throughout, every attachment queue stays within 512 packets,
-/// 8 MiB and 2 s; the clock loses zero ticks and the HLS binding zero packets
-/// against a control run of the same length ([`relative_violations_for`], whose
-/// negative control is the shared-stall test of the `MoQ` rung). RSS grows over
-/// the stall and resume by at most 16 MiB more than in the control run.
+/// deadline ends the session (proved by the writer's close cause, not by the
+/// session being gone); the receiver re-attaches with a new ladder call and
+/// plays. Throughout, every attachment queue stays within 512 packets, 8 MiB
+/// and 2 s; the clock loses zero ticks and the HLS binding zero packets against
+/// a control run of the same length ([`relative_violations_for`], whose
+/// negative control is the shared-stall test of the `MoQ` rung).
+///
+/// RSS is a MEASUREMENT here, printed and not accepted or refused: this process
+/// grows by about 355 KiB/s with or without an SRT viewer, so it cannot show
+/// decision 6's return to within 16 MiB of the start. The absolute bound is
+/// asserted on the SRT path alone, in its own process, by
+/// `cast_srt::tests::a_stalled_readers_memory_returns_within_16_mib`.
 /// Two runs of 84 s: run it alone (`--test-threads=1`).
 #[test]
 #[allow(clippy::too_many_lines)] // One linear soak: control run, stall, sampling, assertions.
@@ -253,6 +262,12 @@ fn u_a_reader_stalled_for_60_s_costs_the_clock_nothing_and_memory_returns() {
                 };
                 let mut progress = ctl.sample_progress(stall_until);
                 let sessions_before_resume = rung.sessions();
+                let stats = rung.srt.stats();
+                let closes = (
+                    stats.write_deadline_closes.load(Ordering::Acquire),
+                    stats.write_broken_closes.load(Ordering::Acquire),
+                    stats.write_deadline_ms.load(Ordering::Acquire),
+                );
                 drop(socket);
                 let again = rung.connect(false);
                 let reader = std::thread::spawn(move || {
@@ -278,6 +293,7 @@ fn u_a_reader_stalled_for_60_s_costs_the_clock_nothing_and_memory_returns() {
                     read_before,
                     read_after,
                     sessions_before_resume,
+                    closes,
                 };
             },
         )
@@ -286,7 +302,7 @@ fn u_a_reader_stalled_for_60_s_costs_the_clock_nothing_and_memory_returns() {
     let grown = control_rss.load(Ordering::Acquire);
     let detail = format!(
         "queue max {:?} over {} samples, rss before/after {:?} MiB (control grew {} MiB), \
-         read {} then {} bytes, sessions before resume {}",
+         read {} then {} bytes, sessions before resume {}, closes (deadline, other, ms) {:?}",
         soak.worst,
         soak.samples_with_a_session,
         (soak.rss.0 / MIB, soak.rss.1 / MIB),
@@ -294,6 +310,7 @@ fn u_a_reader_stalled_for_60_s_costs_the_clock_nothing_and_memory_returns() {
         soak.read_before,
         soak.read_after,
         soak.sessions_before_resume,
+        soak.closes,
     );
     eprintln!("cast srt soak: {detail}");
     assert!(
@@ -309,13 +326,16 @@ fn u_a_reader_stalled_for_60_s_costs_the_clock_nothing_and_memory_returns() {
         soak.worst.2 > QUEUE_AGE / 2,
         "the stall backed the queue up toward its age ceiling: {detail}"
     );
+    assert_eq!(soak.sessions_before_resume, 0, "{detail}");
+    let (deadline_closes, other_closes, timed_out_ms) = soak.closes;
     assert_eq!(
-        soak.sessions_before_resume, 0,
-        "the write deadline ended the stalled session before the resume: {detail}"
+        (deadline_closes, other_closes),
+        (1, 0),
+        "the stalled session ended on its write deadline and nothing else: {detail}"
     );
     assert!(
-        soak.rss.0 > 0 && soak.rss.1.saturating_sub(soak.rss.0) <= grown + 16 * MIB,
-        "RSS within 16 MiB of the control run's growth: {detail}"
+        (4_900..=7_000).contains(&timed_out_ms),
+        "the send that timed out ran for the 5 s deadline: {detail}"
     );
     assert!(
         control.0.hls_audio_packets > 0,

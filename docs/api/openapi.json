@@ -17055,7 +17055,7 @@
           "srt_connect_failures": {
             "type": "integer",
             "format": "int64",
-            "description": "SRT connect attempts receivers reported failed on this output in the\nlast hour (ADR-0114 decision 4.6; a blocked UDP port shows up here).",
+            "description": "SRT connect attempts that failed on this output in the last hour\n(ADR-0114 decision 4.6; a blocked UDP port shows up here). One attempt\nis one offered selector; an unused one counts when it is replaced or\nexpires (30 s).",
             "minimum": 0
           },
           "streams": {

@@ -4877,8 +4877,10 @@ export interface components {
             ready: boolean;
             /**
              * Format: int64
-             * @description SRT connect attempts receivers reported failed on this output in the
-             *     last hour (ADR-0114 decision 4.6; a blocked UDP port shows up here).
+             * @description SRT connect attempts that failed on this output in the last hour
+             *     (ADR-0114 decision 4.6; a blocked UDP port shows up here). One attempt
+             *     is one offered selector; an unused one counts when it is replaced or
+             *     expires (30 s).
              */
             srt_connect_failures?: number;
             /** @description Cast streams on it. */

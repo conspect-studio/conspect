@@ -1525,12 +1525,14 @@ unchanged.
 
 Two items of this ADR the engine half did not have; no decision changes.
 
-- **Decision 6, engine row "viewer stops reading", SRT:** built as
-  `cast_output::pipeline_tests::srt_rung` (cast CI job); what it asserts is listed in
-  [cast-srt-rung](../architecture/cast-srt-rung.md).
-- **Decision 4.6:** the per-output count of SRT connect failures in the last hour is taken from the
-  receiver's ladder report (`failed.rung = "srt"`, `failed.stage = "connect"`), because a blocked port
-  never reaches the listener. Shown as `outputs[].srt_connect_failures` in `GET /api/v1/cast/config`.
+- **Decision 6, engine row "viewer stops reading", SRT:** `cast_output::pipeline_tests::srt_rung` covers
+  the ceilings, the 5 s write deadline (by the writer's close cause), the clock and the other binding.
+  The memory bound (within 16 MiB of the start) is asserted on the SRT path alone, in its own process
+  (`cast_srt::tests`). It is **not shown for the whole engine process**, which grows on its own in the
+  pipeline harness; see [cast-srt-rung](../architecture/cast-srt-rung.md).
+- **Decision 4.6:** the count of SRT attempts that failed at connect in the last hour, per cast output, is
+  taken at the engine: one attempt is one issued selector. Shown as `outputs[].srt_connect_failures` in
+  `GET /api/v1/cast/config`.
 - **Decision 7, item 2:** with `[cast] android_tv`, the engine-side LAUNCH now sends
   `supportedAppTypes: ["WEB", "ANDROID_TV"]`; off by default. Unverified against a device.
 

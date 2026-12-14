@@ -109,12 +109,17 @@ reached only if every app stalls at once.
 
 ## Connect failures (decision 4.6)
 
-A blocked UDP port never reaches the listener, so the count comes from the
-receiver: a ladder call reporting `failed: {rung: "srt", stage: "connect"}`
-(token-authenticated, rate limited per token) adds one to its output.
-`GET /api/v1/cast/config` shows `outputs[].srt_connect_failures` for the last
-hour (60 one-minute buckets, at most 64 outputs, in memory). It is a
-diagnostic only: nothing is decided from it.
+One attempt is one selector the engine issued. It counts at most once, against
+its output: when a newer selector of the same token replaces it, when it expires
+unused (30 s), or when the engine refuses the authenticated connection. So a
+blocked UDP port, a handshake timeout and a wrong passphrase count, and an
+attempt that attaches does not. A selector the engine fenced before sending it
+(no usable host) does not count; one whose token is revoked while it is pending
+still counts. The app's own `failed` report is not used: it
+arrives once, after its retries. `GET /api/v1/cast/config` shows
+`outputs[].srt_connect_failures` for the last hour (in memory, at most 4096
+failures; lost on restart). An attempt still pending is not counted yet. An app
+that takes an offer and never dials (a new LOAD in between) counts as failed.
 
 ## Tests
 
@@ -136,8 +141,17 @@ diagnostic only: nothing is decided from it.
 * `cast_output::pipeline_tests::srt_rung` (real pipeline, control plane and
   listener): a libsrt caller stops reading for 60 s, then re-attaches; queues
   stay within 512 packets, 8 MiB and 2 s, the 5 s write deadline ends the
-  stalled session, the clock and HLS binding match a control run, and RSS grows
-  at most 16 MiB more than in the control run. Run by the cast CI job.
+  stalled session (asserted on the writer's close cause), and the clock and HLS
+  binding match a control run. RSS is printed, not judged, here. Run by the cast
+  CI job.
+* Memory (decision 6): `cast_srt::tests::a_stalled_readers_memory_returns_within_16_mib`
+  runs the listener, feed and writer alone in a child process: after a warm-up
+  viewer, a 60 s stalled viewer and a resumed one, RSS is within 16 MiB of its
+  start. `the_memory_bound_sees_packets_retained_past_their_session` is its
+  negative control. **Not shown:** the same bound for the whole engine process.
+  In the pipeline soak the process grows about 355 KiB/s (162 to 273 MiB over
+  320 s with a reading viewer; the control run without SRT grows at a like rate);
+  the cause is not diagnosed.
 * `multiview-control` `cast_srt` (selector, budgets, HKDF vector) and `srt_rung`
   route tests (offered only to an Android TV claim, registered only after
   authentication, revoked token and engine-minted label refused).
