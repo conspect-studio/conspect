@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Keep the android-release-ledger checkout authoritative (cwd = its repository root).
 #
+# The ledger is a separate repository. `ledger-remote.txt` beside this file names it, and every command refuses,
+# before any reset, read or push, unless `origin` fetches from and pushes to exactly that URL. No fallback.
+#
 #   ledger-sync.sh check                        make the checkout equal to the remote branch, or fail
 #   ledger-sync.sh list <commit> <pkg>          the `ls-tree` entries of that package's rows in that commit
 #   ledger-sync.sh sync "<pkg>/<code> <state>" <sha256>
@@ -28,6 +31,20 @@ top="$(g rev-parse --show-toplevel)" || die "not a git checkout"
 [[ "$top" == "$(pwd -P)" ]] || die "not at the repository root"
 head_ref="$(g symbolic-ref HEAD)" || die "detached HEAD"
 [[ "$head_ref" == "refs/heads/$branch" ]] || die "checkout is on $head_ref, not $branch"
+
+require_remote() {
+  local pin_file lines=() urls
+  [[ "${BASH_SOURCE[0]}" == /* ]] || die "ledger remote: run this helper by its absolute path"
+  pin_file="${BASH_SOURCE[0]%/*}/ledger-remote.txt"
+  mapfile -t lines <"$pin_file" || die "ledger remote: cannot read $pin_file"
+  [[ ${#lines[@]} -eq 1 && -n "${lines[0]}" ]] || die "ledger remote: $pin_file must hold exactly one URL"
+  # `get-url` applies insteadOf and pushInsteadOf, so this is where git would really connect.
+  urls="$(g remote get-url --all origin)" || die "ledger remote: no origin"
+  [[ "$urls" == "${lines[0]}" ]] || die "ledger remote: origin fetches from another repository than ${lines[0]}"
+  urls="$(g remote get-url --push --all origin)" || die "ledger remote: no origin push URL"
+  [[ "$urls" == "${lines[0]}" ]] || die "ledger remote: origin pushes to another repository than ${lines[0]}"
+}
+require_remote
 
 fetch() { g fetch --quiet --no-tags origin "+refs/heads/$branch:$remote_ref"; }
 

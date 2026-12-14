@@ -40,6 +40,25 @@ class AndroidReleaseWorkflowSafetyTests(unittest.TestCase):
             if has_secret or enters_secret_environment:
                 self.assertIs(job.get("if"), False, f"{name} can access secrets without a job-level guard")
 
+    def test_the_ledger_is_never_the_source_repository(self):
+        jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        pin = (ROOT / "clients/androidtv/release/ledger-remote.txt").read_text(encoding="utf-8").strip()
+        ledger = []
+        for name, job in jobs.items():
+            self.assertNotEqual(job.get("permissions", {}).get("contents"), "write", name)
+            for step in job.get("steps", []):
+                self.assertNotIn("android-release-ledger", step.get("run", ""), f"{name} reads the ledger from source")
+                if step.get("with", {}).get("ref") == "android-release-ledger":
+                    ledger.append((name, step["with"]))
+                elif "actions/checkout@" in step.get("uses", "") and name == "publish":
+                    self.assertIs(step["with"]["persist-credentials"], False)
+
+        self.assertEqual([name for name, _ in ledger], ["publish"])
+        checkout = ledger[0][1]
+        self.assertEqual(f"git@github.com:{checkout.get('repository')}.git", pin)
+        self.assertEqual(checkout.get("ssh-key"), "${{ secrets.ANDROID_LEDGER_DEPLOY_KEY }}")
+        self.assertNotIn("token", checkout)
+
 
 if __name__ == "__main__":
     unittest.main()

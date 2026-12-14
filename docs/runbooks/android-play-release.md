@@ -12,7 +12,7 @@ at job level, so they cannot enter `play-internal` or access Play secrets; no CI
 | Upload keystore | 1Password `Aperim` / `Conspect Android Upload Keystore (ADR-0115, studio.conspect.cast.tv)` (id `xo5u3zzoqs4bydoignmw54un6u`) | Fields `keystore_base64`, `store_password` (= key password), `key_alias` (`upload`), `upload_cert_sha256`, `upload_cert_pem`. RSA 4096, PKCS12. Upload key only; Play App Signing holds the distinct distribution key. |
 | Upload certificate SHA-256 | public | `24:D2:C3:CD:91:02:C0:2B:3E:EF:59:80:A0:55:6B:B0:C7:BE:96:38:25:48:9E:CE:0C:37:09:4A:77:56:1B:73` |
 | GitHub environment `play-internal` | `conspect-studio/conspect` | Deployment policy: tags `android/v*` only, so pull-request jobs never see it. Secrets `PLAY_UPLOAD_KEYSTORE_B64`, `PLAY_UPLOAD_KEYSTORE_PASSWORD`, `PLAY_SERVICE_ACCOUNT_JSON` (**not yet set**, step 6). Variables `PLAY_UPLOAD_KEY_ALIAS`, `PLAY_UPLOAD_CERT_SHA256`. |
-| Release ledger | branch `android-release-ledger`, `ledger/<package>/<versionCode>.json` | Existing rows are read by CI; current workflow writes nothing. Future reviewed tooling may write only after an isolated durable ledger credential is verified. |
+| Release ledger | repository `conspect-studio/conspect-android-ledger` (**not yet created**), branch `android-release-ledger`, `ledger/<package>/<versionCode>.json` | Pinned in `clients/androidtv/release/ledger-remote.txt`. No enabled CI job reads or writes it. See [Ledger repository](#ledger-repository). |
 | `BASE` | `clients/androidtv/release/version-base.txt` = `100000000` | Fixed forever after the first upload. |
 | Workflow | `.github/workflows/android-release.yml` | Tag `android/vX.Y.Z` on main, or `gh workflow run android-release.yml --ref android/vMAJOR.MINOR.PATCH` (dispatch on the tag ref; there is no tag input). |
 | Publisher | `clients/androidtv/release/play_release.py` | Play Developer API v3, standard library only. Tests: `python3 -m unittest discover -s clients/androidtv/release/tests`. |
@@ -31,8 +31,8 @@ python3 clients/androidtv/release/play_release.py version --tag android/v0.1.1  
 
 **Release writes are disabled.** CI currently performs unsigned read-only preparation only. The `sign` and `publish`
 jobs have literal `if: false` job-level guards, so neither can enter `play-internal` or access Play secrets. No CI job
-has a credential to write the ledger. Before enabling signing or publishing, move the ledger to an isolated store or
-provision and verify an independently scoped credential that cannot write arbitrary repository branches.
+has a credential to write the ledger. Before enabling signing or publishing, provision and verify the
+[ledger repository](#ledger-repository) and its deploy key.
 
 1. Add `clients/androidtv/release/manifests/android-vX.Y.Z.json` (tracks `qa` and/or `tv:qa` only, status
    `completed`) on main. A tag without a manifest is a no-op: build and compare are conditional on the manifest.
@@ -49,9 +49,13 @@ provision and verify an independently scoped credential that cannot write arbitr
 
 - `publish` and `seed-ledger` need `--ledger-sync` with the absolute path of the `ledger-sync.sh` beside
   `play_release.py`. Any other command is refused. `ledger-status` uses the same helper.
-- `--ledger` is the `ledger/` directory of a dedicated checkout of `android-release-ledger` (branch checked out,
-  remote `origin`, no symlink anywhere in the path). **Every ledger command resets that checkout to the remote and
+- `--ledger` is the `ledger/` directory of a dedicated checkout of the ledger repository (`android-release-ledger`
+  checked out, remote `origin`, no symlink anywhere in the path). **Every ledger command resets that checkout to the remote and
   deletes all other files in it**, including ignored files and unpushed commits. Do not keep work there.
+- `origin` must fetch from and push to exactly the one URL in `ledger-remote.txt`, after `insteadOf` and
+  `pushInsteadOf` rewrites. Any other remote, a second URL or an unreadable pin stops the run before any reset,
+  read or push. There is no option or environment variable that changes the pin, and no fallback to the source
+  repository.
 - The helper checks the checkout before every read and write, commits exactly one row, and accepts a push only
   when a new fetch shows the remote at that commit. A moved ledger or an unknown result stops the run. Run again.
 - `--evidence` names a new file, outside the ledger checkout, in an existing directory with no symlink in its path.
@@ -82,17 +86,73 @@ publisher command that runs outside the workflow. These windows remain open:
 Roll back the publisher by disabling the workflow (`gh workflow disable android-release.yml`). A bad build is
 fixed by a higher code; never re-use a code.
 
+## Ledger repository
+
+The workflow token and any `contents: write` credential on `conspect-studio/conspect` can write every branch there.
+So the ledger is a separate private repository, written with a deploy key: GitHub limits a deploy key to the one
+repository that holds it. These steps are not yet done. As a repository administrator with GitHub SSH access, save
+the block to a file and run it with `bash` on a trusted machine. It stops at the first failed check.
+
+```sh
+set -euo pipefail
+src=conspect-studio/conspect
+ledger=conspect-studio/conspect-android-ledger
+work="$(mktemp -d)"; cd "$work"; umask 077
+
+# 1. Create the repository and move the existing branch with its history. Never force-push.
+gh repo create "$ledger" --private --disable-wiki --disable-issues
+git clone --bare --single-branch --branch android-release-ledger "git@github.com:$src.git" seed.git
+git -C seed.git push "git@github.com:$ledger.git" android-release-ledger:android-release-ledger
+[ "$(git ls-remote "git@github.com:$src.git" refs/heads/android-release-ledger | cut -f1)" = \
+  "$(git ls-remote "git@github.com:$ledger.git" refs/heads/android-release-ledger | cut -f1)" ]
+
+# 2. Create the deploy key and register it on the ledger repository only.
+ssh-keygen -q -t ed25519 -N '' -C conspect-android-ledger -f key
+gh repo deploy-key add key.pub -R "$ledger" --title conspect-release --allow-write
+
+# 3. Verify the scope. The greeting must name exactly the ledger repository (ssh exits 1 here).
+only='ssh -i key -o IdentitiesOnly=yes -o IdentityAgent=none -F /dev/null'
+greeting="$($only -T git@github.com 2>&1 || true)"
+grep -F "Hi $ledger!" <<<"$greeting"
+# The same key must read the ledger and must not reach the source repository.
+GIT_SSH_COMMAND="$only" git ls-remote "git@github.com:$ledger.git" >/dev/null
+if GIT_SSH_COMMAND="$only" git ls-remote "git@github.com:$src.git"; then echo "key reaches $src"; exit 1; fi
+
+# 4. Store the private key, then remove the local copies.
+gh secret set ANDROID_LEDGER_DEPLOY_KEY -R "$src" --env play-internal < key
+# Also store `key` in 1Password `Aperim` / `Conspect Android Ledger Deploy Key`.
+rm -f key key.pub
+```
+
+Then add a ruleset on the ledger repository for `android-release-ledger` that blocks deletion and non-fast-forward
+pushes, with no bypass. If the organisation plan has no rulesets for private repositories, record that in the issue.
+Keep the old `android-release-ledger` branch of the source repository as history. No tool reads it.
+
+To verify a checkout without a write (the ledger commands reset it, so use a new one):
+
+```sh
+export GIT_SSH_COMMAND='ssh -i <key file> -o IdentitiesOnly=yes'
+git clone --branch android-release-ledger git@github.com:conspect-studio/conspect-android-ledger.git <ledger checkout>
+python3 clients/androidtv/release/play_release.py ledger-status --ledger <ledger checkout>/ledger \
+  --package studio.conspect.cast.tv --tag android/v0.1.0   # null before seed-ledger
+```
+
+A global `url.*.insteadOf` rule that rewrites the SSH URL (for example to HTTPS) is refused; remove it for this
+shell with `GIT_CONFIG_GLOBAL=/dev/null`.
+
 ## Rotation
 
 Upload key: generate a new PKCS12, request an upload-key reset in Play Console → App integrity, update the
 1Password item fields and the two `play-internal` secrets plus `PLAY_UPLOAD_CERT_SHA256`. Service-account key:
-create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the old key.
+create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the old key. Ledger deploy key: repeat
+steps 2 to 4 of [Ledger repository](#ledger-repository), then delete the old deploy key.
 
 ## Bootstrap state (2026-12-01)
 
 | Step (ADR runbook) | State |
 |---|---|
 | Upload key, 1Password item, `play-internal` secrets, ledger branch | provisioned, but unused while release writes are disabled |
+| Ledger repository, deploy key, `ANDROID_LEDGER_DEPLOY_KEY` | pending ([Ledger repository](#ledger-repository)); needed before step 5 |
 | 1. Console account facts | **blocked: Google login.** The headless browser has no session for `troy@aperim.com`; `https://play.google.com/console/u/0/developers` redirects to the public `https://google.play/business/`. |
 | 2. Find or create `studio.conspect.cast.tv` | pending (needs step 1) |
 | 3. Store listing, TV form factor opt-in | pending; needs store copy, graphics, legal/contact input |
@@ -125,7 +185,8 @@ create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the o
      --console-state "<observed state>" --tv-same-code accepted
    ```
 
-   `seed-ledger` commits and pushes the row to `android-release-ledger`.
+   `<ledger checkout>` is a checkout of the [ledger repository](#ledger-repository). `seed-ledger` commits and pushes
+   the row to its `android-release-ledger` branch.
 6. **Google Cloud Console**: choose the release project, enable **Google Play Android Developer API**,
    create service account `conspect-play-publisher`, create a JSON key, store it in 1Password `Aperim` /
    `Conspect Play Developer API Service Account` field `credentials_json`, then
