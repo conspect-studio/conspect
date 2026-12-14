@@ -1496,14 +1496,13 @@ fn apply_overlays_with_limit(
 /// Large cards (≥ 256×256) still fan out across bands.
 const PARALLEL_RECT_PIXEL_THRESHOLD: u64 = 256 * 256;
 
-/// The number of worker threads to fan a large dirty rect's bands across: the
-/// machine's available parallelism minus 2 (reserve headroom for the encoder
-/// and the rest of the pipeline on the same host), clamped to `[1, 8]`. Falls
-/// back to 1 (serial) when the count is unavailable.
+/// The number of worker threads to fan a large dirty rect's bands across:
+/// available parallelism clamped to `[1, 8]`. This is a local worker cap, not
+/// a reservation for other pipeline work. Falls back to 1 (serial) when the
+/// count is unavailable.
 fn parallel_worker_count() -> usize {
     std::thread::available_parallelism()
         .map_or(1, std::num::NonZero::get)
-        .saturating_sub(2)
         .clamp(1, 8)
 }
 
