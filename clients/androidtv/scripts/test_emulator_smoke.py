@@ -14,6 +14,7 @@ import socket
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -78,7 +79,7 @@ class SmartSocketFixture:
                     continue
                 payload = self.answers.get(request)
                 if payload is None:
-                    conn.sendall(b"FAIL0009unknown!")
+                    conn.sendall(b"FAIL0008unknown!")
                 else:
                     conn.sendall(b"OKAY" + b"%04x" % len(payload) + payload)
 
@@ -87,11 +88,18 @@ class SmartSocketFixture:
 
 
 class SmartSocketTests(unittest.TestCase):
-    def test_version_request_returns_the_server_version(self):
+    def test_matching_version_is_accepted(self):
         fixture = SmartSocketFixture({"host:version": b"0029"})
         self.addCleanup(fixture.close)
-        self.assertEqual(es.require_server("127.0.0.1", fixture.port), "0029")
+        self.assertEqual(es.require_server("127.0.0.1", fixture.port, "0029"), "0029")
         self.assertEqual(fixture.requests, ["host:version"])
+
+    def test_mismatched_protocol_is_refused(self):
+        fixture = SmartSocketFixture({"host:version": b"0028"})
+        self.addCleanup(fixture.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", fixture.port, "0029")
+        self.assertEqual(ctx.exception.code, "protocol")
 
     def test_no_server_is_refused_not_started(self):
         probe = socket.socket()
@@ -99,21 +107,155 @@ class SmartSocketTests(unittest.TestCase):
         port = probe.getsockname()[1]
         probe.close()
         with self.assertRaises(es.Fail) as ctx:
-            es.require_server("127.0.0.1", port)
+            es.require_server("127.0.0.1", port, "0029")
         self.assertEqual(ctx.exception.code, "no-server")
 
     def test_fail_reply_is_refused(self):
         fixture = SmartSocketFixture({})
         self.addCleanup(fixture.close)
         with self.assertRaises(es.Fail) as ctx:
-            es.require_server("127.0.0.1", fixture.port)
+            es.require_server("127.0.0.1", fixture.port, "0029")
         self.assertEqual(ctx.exception.code, "no-server")
 
     def test_harness_never_sends_host_kill_or_start(self):
         fixture = SmartSocketFixture({"host:version": b"0029"})
         self.addCleanup(fixture.close)
-        es.require_server("127.0.0.1", fixture.port)
+        es.require_server("127.0.0.1", fixture.port, "0029")
         self.assertFalse([r for r in fixture.requests if r in ("host:kill", "host:start-server")])
+
+
+class RawServer:
+    """A loopback endpoint that replies with raw bytes you choose, to exercise framing and EOF handling."""
+
+    def __init__(self, reply: bytes):
+        self.reply = reply
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.recv(64)
+                    for piece in self.reply:
+                        conn.sendall(piece)
+                        time.sleep(0.01)
+                except OSError:
+                    pass
+
+    def close(self):
+        self.sock.close()
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_local_version_maps_to_the_wire_protocol(self):
+        self.assertEqual(es.adb_protocol_from_version_text(
+            "Android Debug Bridge version 1.0.41\nVersion 35.0.2-12345\n"), "0029")
+
+    def test_unsupported_client_major_is_refused(self):
+        with self.assertRaises(es.Fail) as ctx:
+            es.adb_protocol_from_version_text("Android Debug Bridge version 2.0.0\n")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_missing_version_line_is_refused(self):
+        with self.assertRaises(es.Fail) as ctx:
+            es.adb_protocol_from_version_text("garbage")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_fragmented_reply_is_read_exactly(self):
+        server = RawServer([b"OK", b"AY", b"00", b"04", b"00", b"29"])
+        self.addCleanup(server.close)
+        self.assertEqual(es.require_server("127.0.0.1", server.port, "0029"), "0029")
+
+    def test_premature_eof_is_a_protocol_failure(self):
+        server = RawServer([b"OKAY", b"0004", b"00"])
+        self.addCleanup(server.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", server.port, "0029")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_non_hex_length_is_a_protocol_failure(self):
+        server = RawServer([b"OKAY", b"zzzz"])
+        self.addCleanup(server.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", server.port, "0029")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_oversize_reply_is_refused(self):
+        server = RawServer([b"OKAY", b"ffff"])
+        self.addCleanup(server.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", server.port, "0029")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_non_exact_version_body_is_refused(self):
+        server = RawServer([b"OKAY", b"0005", b"00291"])
+        self.addCleanup(server.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", server.port, "0029")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_fail_reply_is_refused_with_reason(self):
+        server = RawServer([b"FAIL", b"0007", b"refused"])
+        self.addCleanup(server.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", server.port, "0029")
+        self.assertEqual(ctx.exception.code, "no-server")
+
+
+class MismatchMeansNoDeviceCallTests(unittest.TestCase):
+    """A protocol mismatch or invalid wire reply must stop before any adb device-client call."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _adb_with_replies(self):
+        fake = FakeAdb(self.tmp, good_device_replies())
+        return fake, es.Adb(fake.binary, ("127.0.0.1", 1), "emulator-5554", "0029")
+
+    def test_protocol_mismatch_before_identity_makes_no_client_call(self):
+        fixture = SmartSocketFixture({"host:version": b"0028"})
+        self.addCleanup(fixture.close)
+        fake, adb = self._adb_with_replies()
+        adb.endpoint = ("127.0.0.1", fixture.port)
+        with self.assertRaises(es.Fail) as ctx:
+            es.check_identity(adb, "conspect-tv-test")
+        self.assertEqual(ctx.exception.code, "protocol")
+        self.assertEqual(device_calls(fake), [])
+
+    def test_invalid_wire_before_device_check_makes_no_client_call(self):
+        server = RawServer([b"OKAY", b"0004", b"00"])
+        self.addCleanup(server.close)
+        fake, adb = self._adb_with_replies()
+        adb.endpoint = ("127.0.0.1", server.port)
+        with self.assertRaises(es.Fail) as ctx:
+            es.check_device(adb)
+        self.assertEqual(ctx.exception.code, "protocol")
+        self.assertEqual(device_calls(fake), [])
+
+    def test_server_swapped_mid_run_is_caught_before_the_next_call(self):
+        good = SmartSocketFixture({"host:version": b"0029"})
+        self.addCleanup(good.close)
+        bad = SmartSocketFixture({"host:version": b"0028"})
+        self.addCleanup(bad.close)
+        fake, adb = self._adb_with_replies()
+        adb.endpoint = ("127.0.0.1", good.port)
+        es.check_identity(adb, "conspect-tv-test")
+        self.assertEqual(len(device_calls(fake)), 2)
+        adb.endpoint = ("127.0.0.1", bad.port)
+        before = len(device_calls(fake))
+        with self.assertRaises(es.Fail) as ctx:
+            es.check_device(adb)
+        self.assertEqual(ctx.exception.code, "protocol")
+        self.assertEqual(len(device_calls(fake)), before)
 
 
 class EndpointTests(unittest.TestCase):
@@ -124,6 +266,13 @@ class EndpointTests(unittest.TestCase):
     def test_numeric_loopback_socket_is_accepted(self):
         with mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": "tcp:127.0.0.1:37123"}):
             self.assertEqual(es.server_endpoint(), ("127.0.0.1", 37123))
+
+    def test_port_out_of_range_is_refused(self):
+        for raw in ("tcp:127.0.0.1:0", "tcp:127.0.0.1:65536"):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": raw}):
+                with self.assertRaises(es.Fail) as ctx:
+                    es.server_endpoint()
+                self.assertEqual(ctx.exception.code, "endpoint")
 
     def test_remote_or_odd_socket_is_refused(self):
         for raw in ("tcp:203.0.113.9:5037", "tcp:localhost:notaport", "localfilesystem:/tmp/x"):
@@ -244,7 +393,7 @@ class FakeAdb:
             "replies = json.load(open(REPLIES))\n"
             "key = ' '.join(argv)\n"
             "for pattern, (code, out) in replies.items():\n"
-            "    if pattern in key:\n"
+            "    if (argv == ['version']) if pattern == 'version' else (pattern in key):\n"
             "        sys.stdout.write(out)\n"
             "        sys.exit(code)\n"
             "sys.exit(0)\n"
@@ -256,8 +405,14 @@ class FakeAdb:
         return [json.loads(line) for line in self.log.read_text().splitlines() if line.strip()]
 
 
+def device_calls(fake):
+    """Every adb call except the local `version` check, which starts no server and sends no host request."""
+    return [c for c in fake.calls() if c["argv"] != ["version"]]
+
+
 def good_device_replies(serial="emulator-5554", avd="conspect-tv-test"):
     return {
+        "version": (0, "Android Debug Bridge version 1.0.41\nVersion 35.0.2-12345\n"),
         "emu avd name": (0, f"{avd}\nOK\n"),
         "get-state": (0, "device\n"),
         "sys.boot_completed": (0, "1\n"),
@@ -276,10 +431,12 @@ class IdentityAndDeviceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.server = SmartSocketFixture({"host:version": b"0029"})
+        self.addCleanup(self.server.close)
 
     def _adb(self, replies, serial="emulator-5554"):
         fake = FakeAdb(self.tmp, replies)
-        return fake, es.Adb(fake.binary, ("127.0.0.1", 37037), serial)
+        return fake, es.Adb(fake.binary, ("127.0.0.1", self.server.port), serial, "0029")
 
     def test_good_identity_and_device_pass(self):
         _fake, adb = self._adb(good_device_replies())
@@ -329,7 +486,7 @@ class IdentityAndDeviceTests(unittest.TestCase):
                                           "ADB_SERVER_SOCKET": "tcp:198.51.100.1:5037"}):
             es.check_identity(adb, "conspect-tv-test")
         for call in fake.calls():
-            self.assertEqual(call["server"], "tcp:127.0.0.1:37037")
+            self.assertEqual(call["server"], f"tcp:127.0.0.1:{self.server.port}")
 
     def test_harness_never_passes_kill_or_start_to_adb(self):
         fake, adb = self._adb(good_device_replies())
@@ -348,10 +505,12 @@ class LaunchAndInstrumentTests(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.server = SmartSocketFixture({"host:version": b"0029"})
+        self.addCleanup(self.server.close)
 
     def _adb(self, replies):
         fake = FakeAdb(self.tmp, replies)
-        return fake, es.Adb(fake.binary, ("127.0.0.1", 37037), "emulator-5554")
+        return fake, es.Adb(fake.binary, ("127.0.0.1", self.server.port), "emulator-5554", "0029")
 
     def test_launch_resolves_then_starts_the_component_explicitly(self):
         fake, adb = self._adb(good_device_replies())
@@ -434,7 +593,9 @@ class SmokeFlowTests(unittest.TestCase):
 
     def test_good_path_attaches_installs_launches_and_instruments(self):
         server, fake = self._run(good_device_replies())
-        self.assertEqual(server.requests, ["host:version"])
+        self.assertTrue(server.requests)
+        self.assertTrue(all(r == "host:version" for r in server.requests))
+        self.assertGreaterEqual(len(server.requests), len(device_calls(fake)))
         joined = [" ".join(c["argv"]) for c in fake.calls()]
         self.assertTrue(any("install -r" in j for j in joined))
         self.assertTrue(any("am instrument" in j for j in joined))
@@ -449,7 +610,7 @@ class SmokeFlowTests(unittest.TestCase):
             with self.assertRaises(es.Fail) as ctx:
                 es.smoke(self.transfer, "emulator-5554", "conspect-tv-test", fake.binary)
         self.assertEqual(ctx.exception.code, "no-server")
-        self.assertEqual(fake.calls(), [])
+        self.assertEqual(device_calls(fake), [])
 
     def test_bad_serial_shape_is_refused(self):
         with self.assertRaises(es.Fail) as ctx:

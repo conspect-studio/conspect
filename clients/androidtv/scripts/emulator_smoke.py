@@ -155,54 +155,108 @@ def stage_private(transfer: pathlib.Path, dest: pathlib.Path) -> None:
 
 # ------------------------------------------------------ operator-owned server (attach, never start)
 def server_endpoint() -> tuple[str, int]:
-    """The endpoint the operator's adb server listens on: ADB_SERVER_SOCKET (tcp:<loopback>:<port>) or 5037."""
+    """The operator's adb server endpoint: ADB_SERVER_SOCKET (tcp:127.0.0.1:<port>) or the default 5037.
+
+    The port must be 1-65535 and the host loopback; anything else is refused before a socket is opened.
+    """
     raw = os.environ.get("ADB_SERVER_SOCKET", "")
     if not raw:
         return "127.0.0.1", 5037
     match = re.fullmatch(r"tcp:(127\.0\.0\.1|localhost):(\d{1,5})", raw)
-    if not match:
-        raise Fail("endpoint", "ADB_SERVER_SOCKET must be tcp:127.0.0.1:<port> or tcp:localhost:<port>")
+    if not match or not 1 <= int(match.group(2)) <= 65535:
+        raise Fail("endpoint", "ADB_SERVER_SOCKET must be tcp:127.0.0.1:<port> or tcp:localhost:<port>, port 1-65535")
     return "127.0.0.1", int(match.group(2))
 
 
-def smart_request(host: str, port: int, payload: str, timeout: float = 5.0) -> bytes:
-    """One adb smart-socket request. Returns the OKAY payload, or raises Fail for FAIL or no reply.
+def adb_protocol_from_version_text(text: str) -> str:
+    """Local `adb version` text -> the 4-hex server protocol the server must report, e.g. 1.0.41 -> '0029'.
 
-    This speaks the protocol directly, so it never starts a server: a dead endpoint is refused, not auto-started.
+    The local client needs no server for `adb version`. ADB_SERVER_VERSION (adb.h, 41 in platform-tools 35.0.2)
+    is what `host:version` answers, in %04x form.
+    """
+    match = re.search(r"version (\d+)\.(\d+)\.(\d+)", text)
+    if not match:
+        raise Fail("protocol", "local adb version output has no 'version X.Y.Z' line")
+    major, minor, patch = (int(part) for part in match.groups())
+    if (major, minor) != (1, 0):
+        raise Fail("protocol", f"unsupported adb client {major}.{minor}.{patch}; expected 1.0.x")
+    return f"{patch:04x}"
+
+
+def local_protocol(adb_binary: pathlib.Path) -> str:
+    """Run the local client's `adb version`. It starts no server and sends no host request."""
+    try:
+        result = subprocess.run([str(adb_binary), "version"], env={"PATH": os.environ.get("PATH", "")},
+                                capture_output=True, text=True, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Fail("prereq", f"cannot run local adb version ({exc})") from exc
+    if result.returncode != 0:
+        raise Fail("prereq", "local adb version failed")
+    return adb_protocol_from_version_text(result.stdout)
+
+
+def _recv_exact(sock: socket.socket, count: int) -> bytes:
+    """Read exactly `count` bytes, handling fragmentation. A premature EOF is a protocol failure."""
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise Fail("protocol", f"premature EOF after {len(data)} of {count} bytes")
+        data += chunk
+    return data
+
+
+def smart_request(host: str, port: int, payload: str, timeout: float = 5.0) -> bytes:
+    """One smart-socket request with exact-size reads. Returns the OKAY body.
+
+    Refuses on FAIL, on a malformed status, on a non-hex or oversize length, and on a premature EOF. It sends only the
+    request it is given: no start-server and no kill-server, so a dead endpoint is refused, not started.
     """
     try:
-        with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock = socket.create_connection((host, port), timeout=timeout)
+    except OSError as exc:
+        raise Fail("no-server", f"no operator-owned adb server reachable at {host}:{port} ({exc})") from exc
+    with sock:
+        try:
             body = payload.encode("ascii")
             sock.sendall(b"%04x" % len(body) + body)
-            status = sock.recv(4)
+            status = _recv_exact(sock, 4)
+            if status == b"FAIL":
+                length = int(_recv_exact(sock, 4).decode("ascii"), 16)
+                reason = _recv_exact(sock, length).decode("utf-8", "replace")
+                raise Fail("no-server", f"adb endpoint {host}:{port} refused {payload}: {reason}")
             if status != b"OKAY":
-                raise Fail("no-server", f"adb endpoint {host}:{port} answered {status!r} to {payload}")
-            length = int(sock.recv(4) or b"0", 16)
-            data = b""
-            while len(data) < length:
-                chunk = sock.recv(length - len(data))
-                if not chunk:
-                    break
-                data += chunk
-            return data
-    except (OSError, ValueError) as exc:
-        raise Fail("no-server", f"no operator-owned adb server reachable at {host}:{port} ({exc})") from exc
+                raise Fail("protocol", f"adb endpoint answered status {status!r} to {payload}")
+            length = int(_recv_exact(sock, 4).decode("ascii"), 16)
+            if length > 4096:
+                raise Fail("protocol", f"oversize reply ({length} bytes) to {payload}")
+            return _recv_exact(sock, length)
+        except ValueError as exc:
+            raise Fail("protocol", f"non-hex length in reply to {payload}") from exc
+        except OSError as exc:
+            raise Fail("no-server", f"adb endpoint {host}:{port} dropped the connection ({exc})") from exc
 
 
-def require_server(host: str, port: int) -> str:
-    """host:version must answer. Returns the server version string, without starting anything."""
+def require_server(host: str, port: int, expected_protocol: str) -> str:
+    """Compare the server's `host:version` (exact 4 hex) with the local client's protocol before any device call."""
     raw = smart_request(host, port, "host:version")
-    return raw.decode("ascii", "replace")
+    if len(raw) != 4 or not re.fullmatch(rb"[0-9a-f]{4}", raw):
+        raise Fail("protocol", f"host:version reply {raw!r} is not exact 4-hex")
+    server = raw.decode("ascii")
+    if server != expected_protocol:
+        raise Fail("protocol", f"server protocol {server} does not match local client {expected_protocol}")
+    return server
 
 
 # -------------------------------------------------------------------- attached device checks
 class Adb:
     """adb client pinned to the verified endpoint. Every device call names its serial explicitly."""
 
-    def __init__(self, binary: pathlib.Path, endpoint: tuple[str, int], serial: str) -> None:
+    def __init__(self, binary: pathlib.Path, endpoint: tuple[str, int], serial: str, protocol: str) -> None:
         self.binary = binary
         self.endpoint = endpoint
         self.serial = serial
+        self.protocol = protocol
 
     def env(self) -> dict[str, str]:
         env = {key: os.environ[key] for key in ADB_ENV_KEYS if key in os.environ}
@@ -210,6 +264,10 @@ class Adb:
         return env
 
     def run(self, *args: str, timeout: int = TIMEOUT, input_text: str | None = None):
+        # Re-verify the endpoint's protocol before every client call, so a server replaced mid-run is caught
+        # at the next call. This narrows the window; it does not prevent an endpoint swap between the check
+        # and the call, which is why the harness requires a dedicated host and no server replacement.
+        require_server(self.endpoint[0], self.endpoint[1], self.protocol)
         cmd = [str(self.binary), "-s", self.serial, *args]
         try:
             return subprocess.run(cmd, env=self.env(), capture_output=True, text=True, timeout=timeout,
@@ -300,12 +358,13 @@ def smoke(transfer: pathlib.Path, serial: str, avd: str, adb_binary: pathlib.Pat
     if not match or int(match.group(1)) % 2 != 0:
         raise Fail("serial", "serial must be emulator-<even console port>, e.g. emulator-5554")
     host, port = server_endpoint()
-    version = require_server(host, port)
-    log(f"operator-owned adb server answers at {host}:{port} ({version.strip() or 'version unreported'})")
-    verify_dir(transfer)
     if not adb_binary.is_file():
         raise Fail("prereq", f"adb not found at {adb_binary} (set ANDROID_HOME to the SDK root)")
-    adb = Adb(adb_binary, (host, port), serial)
+    protocol = local_protocol(adb_binary)
+    server = require_server(host, port, protocol)
+    log(f"operator-owned adb server at {host}:{port} reports protocol {server}, matching the local client")
+    verify_dir(transfer)
+    adb = Adb(adb_binary, (host, port), serial, protocol)
     check_identity(adb, avd)
     check_device(adb)
     log(f"attached {serial}: AVD {avd}, boot completed, Leanback present")

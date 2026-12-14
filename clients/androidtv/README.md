@@ -120,8 +120,11 @@ python3 scripts/emulator_smoke.py smoke /path/to/transfer --serial emulator-5554
 
 ### What `smoke` checks
 
-1. The operator's adb server answers `host:version` on the endpoint. A missing server is a `no-server` failure; the harness
-   sends no start or kill request.
+1. The local `adb version` (no server, no host request) gives the client protocol: `1.0.41` maps to `0029`. The operator's
+   server must answer `host:version` with exactly that 4-hex value, read with exact-size reads. A missing server is
+   `no-server`; a non-hex, short, oversize or prematurely closed reply is `protocol`; a different protocol is `protocol`.
+   Nothing is sent that could start or kill a server, and no device-client call runs before this check passes.
+   The protocol is re-checked before every adb call, so a server replaced mid-run is caught at the next call.
 2. The serial is `emulator-<even port>`, is an attached device, and its console reports exactly the `--avd` name.
 3. `sys.boot_completed=1`, API 36, an expected ABI, and `android.software.leanback`.
 4. The two staged APKs are copied to an owner-only private directory, checksum-verified there, and installed from that copy.
@@ -137,9 +140,12 @@ passed on. Each failure has a stable code (for example `no-server`, `serial`, `i
 
 ### Limits and caveats
 
-- This is not an isolation guarantee. The harness trusts the server and emulator the operator started; it verifies identity
-  and behaviour, not that the server was started with particular settings. Do not run it against a server or emulator
-  that other people or processes use.
+- This is not an isolation guarantee. The harness trusts the server and emulator the operator started. It checks the
+  protocol and the serial's identity, not how the server was started. Do not run it against a server or emulator that
+  other people or processes use.
+- Narrow limit: the protocol is checked before each call, but an endpoint can still be replaced between that check and the
+  adb client's own connection. The harness does not claim an absolute no-start or no-kill guarantee across endpoint
+  replacement. Run on a dedicated host and do not replace the server during a run.
 - The harness does not claim to disable USB or mDNS discovery on a server it does not own.
 - Live proof is **pending**: no emulator boot, install, launch or instrumented run has been performed on any host yet.
 
