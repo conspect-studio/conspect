@@ -73,43 +73,46 @@ dependency list above as its input.
 
 ## Local emulator smoke (opt-in, #830)
 
-`scripts/emulator-smoke.sh` runs an Android TV emulator smoke for the connected test and a Leanback launch. It is opt-in;
-CI and Gradle sync never run it. The flow is two-sided and no ADB or emulator port crosses the host boundary:
+`scripts/emulator_smoke.py` (Python stdlib only) runs an Android TV emulator smoke: an isolated AVD, a Leanback
+launch and the instrumented test. It is opt-in; CI and Gradle sync never run it. The flow is two-sided and no ADB or
+emulator port crosses the host boundary.
 
-1. **Container** builds the two debug APKs (`build`) and packs only them, with `SHA256SUMS`, into a transfer directory (`pack`).
-2. **Transfer**: copy that directory to the native host over an authenticated, explicit channel. Do not expose ADB.
-3. **Native host** verifies the checksums (`unpack`), checks acceleration and SDK prerequisites (`doctor`), then runs
-   `run <dir>`: an isolated AVD, a fresh emulator home, a private port pair, install, a Leanback launch and the
-   instrumented test, then teardown.
+1. **Container** builds the two debug APKs and packs exactly them, with `SHA256SUMS`, into a transfer directory.
+2. **Transfer** that directory to the native host over an authenticated, explicit channel.
+3. **Native host** verifies the transfer, checks acceleration and SDK prerequisites, then runs the smoke.
 
 ```sh
 # container
-scripts/emulator-smoke.sh build
-scripts/emulator-smoke.sh pack /path/to/transfer
-# native host (after authenticated copy of /path/to/transfer)
-scripts/emulator-smoke.sh doctor
-scripts/emulator-smoke.sh run /path/to/transfer
+python3 scripts/emulator_smoke.py build
+python3 scripts/emulator_smoke.py pack /path/to/transfer
+# native host, after the authenticated copy
+python3 scripts/emulator_smoke.py verify /path/to/transfer
+python3 scripts/emulator_smoke.py doctor
+python3 scripts/emulator_smoke.py run /path/to/transfer
 ```
 
-Images: the official Android TV arm64 image `system-images;android-36;android-tv;arm64-v8a` on an Apple Silicon host
-(macOS) and `system-images;android-36;android-tv;x86_64` on an x86_64 Linux host with KVM. Linux arm64 has no official emulator
-package for this harness and is reported unsupported, not attempted.
+Images: `system-images;android-36;android-tv;arm64-v8a` on an Apple Silicon macOS host and
+`system-images;android-36;android-tv;x86_64` on an x86_64 Linux host with KVM. Linux arm64 has no official emulator
+package for this harness and is reported `unsupported`, never attempted.
 
-Isolation and safety: a fresh `ANDROID_AVD_HOME` and `ANDROID_EMULATOR_HOME` per run (never the shared AVD store); a
-private console/ADB port pair chosen by a bind probe; every `adb` call uses `-s <owned serial>`; inherited ADB routing
-variables (`ADB_SERVER_SOCKET`, `ANDROID_SERIAL`, `ANDROID_ADB_SERVER_PORT`) are ignored. Teardown stops only the emulator
-the run started (SIGTERM, then SIGKILL after a bounded wait) and removes its private state. `avdmanager` gets a finite
-stdin answer. SDK licences must be accepted by an account owner through the official `sdkmanager`; this harness never
-accepts them.
+Isolation and ownership: the run starts its own adb server bound to loopback (`adb -L tcp:localhost:<port> nodaemon server`)
+and never reuses an unowned one; a console/adb port pair and an adb server port are reserved by bind probe, and a
+collision fails closed. Every adb call is pinned to that server and to the owned serial, and inherited routing variables
+(`ADB_SERVER_SOCKET`, `ANDROID_SERIAL`, `ANDROID_ADB_SERVER_PORT`, `ANDROID_ADB_SERVER_ADDRESS`, `ADB_TRACE`) are dropped.
+A fresh AVD and emulator home is created per run. The serial's AVD name, ABI and API level must match this run before any
+install or launch. Teardown stops only the owned emulator and owned adb server by process group (SIGTERM, then SIGKILL after
+a bounded wait) and removes the private state; it never calls `adb emu kill`. Signals (INT, TERM, HUP) fail the run nonzero
+and still run one cleanup. Every subprocess has a timeout; every wait is bounded by a monotonic deadline.
 
-Pass criteria: `sys.boot_completed=1` on the owned serial, ABI matching the image, `am start -W` reporting `Status: ok`
-for `MAIN`+`LEANBACK_LAUNCHER`, the launched activity resumed, and `am instrument -w` reporting `OK` with at least two tests
-from `TsExtractorInstrumentedTest`. Any other result fails with a specific message.
+Pass criteria: the resolved LEANBACK launcher is `studio.conspect.cast.tv/.MainActivity`; `am start -W` reports `Status: ok`
+for that activity and the resumed activity matches it; `am instrument -w -r -e class ...TsExtractorInstrumentedTest` exits 0,
+prints exactly `OK (2 tests)` with two passing status records, and ends with `INSTRUMENTATION_CODE: -1`. Any other result
+fails with a stable code (for example `identity`, `launch-resolve`, `instrument-count`, `timeout`).
 
-Fake-tool tests (no SDK, emulator or device): `scripts/emulator-smoke.test.sh` covers the good path and the wrong image,
-startup death, a zombie emulator, boot timeout, missing acceleration, unsupported host, failed launch, test failure, zero
-tests, tampered APK and teardown.
+Negative tests (no SDK, emulator or device): `python3 -m unittest -q scripts/test_emulator_smoke.py` covers transfer
+set and checksum rejection, port collision fail-closed, identity refusal, the adb routing override, the launch resolve and
+foreground checks, instrumentation transport, count and failure rejection, teardown scope, timeout and child-death handling.
 
-Status: the emulator boot, install and instrumented run are **not yet proven live** in this repository. The harness and its
-fake-tool tests are verified; the live proof needs an Apple Silicon macOS host or an x86_64 Linux KVM host with an
-account-owner accepted SDK licence.
+Status: the emulator boot, install, launch and instrumented run are **not yet proven live** in this repository. The harness
+and its negative tests are verified. Live proof needs an Apple Silicon macOS host or an x86_64 Linux KVM host with an
+account-owner accepted SDK licence; this harness never accepts a licence.
