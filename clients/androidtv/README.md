@@ -96,18 +96,22 @@ Images: `system-images;android-36;android-tv;arm64-v8a` on an Apple Silicon macO
 package for this harness and is reported `unsupported`, never attempted.
 
 Isolation and ownership: the run starts its own adb server on numeric loopback (`adb -L tcp:127.0.0.1:<port> nodaemon
-server`) with `ADB_LIBUSB=0` and `ADB_MDNS_AUTO_CONNECT=none`, so USB and mDNS auto-connect are off, and never reuses an
-unowned one. The client talks only to that numeric loopback server (`ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>`). Inherited
-routing and discovery variables (`ADBHOST`, `ADB_SERVER_SOCKET`, `ANDROID_SERIAL`, `ANDROID_ADB_SERVER_HOST`,
-`ANDROID_ADB_SERVER_PORT`, `ANDROID_ADB_SERVER_ADDRESS`, `ADB_LIBUSB`, `ADB_MDNS_AUTO_CONNECT`, `ADB_LOCAL_TRANSPORT_MAX_PORT`,
-`ADB_TRACE` and others) are dropped from every child. A console/adb port pair and an adb server port are reserved by bind
-probe, and a collision fails closed.
-A fresh AVD and emulator home is created per run. The serial's AVD name, ABI and API level must match this run before any
-install or launch. Teardown stops only the owned emulator and owned adb server by process group (SIGTERM, then SIGKILL after a bounded wait),
-attempts both stops even if one fails, and removes the private state; it never calls `adb emu kill`. The first INT, TERM or
-HUP fails the run nonzero; later signals are ignored so cleanup always completes. Every subprocess has a timeout; every wait
-is bounded by a monotonic deadline. APKs and `SHA256SUMS` are read only as regular files: symlinks, FIFOs and oversize files
-are refused before any read (`O_NOFOLLOW|O_NONBLOCK` and `fstat`).
+server`) with `ADB_USB=0 ADB_MDNS=0 ADB_EMU=0`. Those are the exact-`0` switches in AOSP platform-tools-35.0.2
+`client/main.cpp` (lines 135, 139, 149): mDNS, USB and the emulator scanner stay off, so the only registration path is the
+emulator's own `emulator:<port>` notification (`ANDROID_ADB_SERVER_PORT`), which AOSP `adb.cpp` handles directly. The harness
+reads back `adb server-status` and refuses a server whose `version` is not the qualified Platform-Tools `35.0.2` or whose
+forced-backend flags are set. The client talks only to that numeric loopback server (`ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>`).
+Inherited routing and discovery variables (`ADBHOST`, `ADB_SERVER_SOCKET`, `ANDROID_SERIAL`, `ANDROID_ADB_SERVER_HOST`,
+`ANDROID_ADB_SERVER_PORT`, `ANDROID_ADB_SERVER_ADDRESS`, `ADB_LIBUSB`, `ADB_MDNS_OPENSCREEN`, `ADB_LOCAL_TRANSPORT_MAX_PORT`,
+`ADB_MDNS_AUTO_CONNECT`, `ADB_TRACE` and others) are dropped from every child. Port reservation is a bind probe: it reduces
+collisions and never claims a reservation; if a child cannot bind, the run fails closed. This is a single-user dedicated
+host requirement: another local process can still take a port between the probe and the bind, and the run then fails.
+
+Staging: the transfer is copied into a private, owner-only run directory with `O_NOFOLLOW`, and the copies are checksum-verified
+before install. Install reads only from that private directory.
+
+Signals: an INT, TERM or HUP that arrives during spawn is recorded and raised once the owned children are registered, so
+no child is orphaned. Teardown ignores signals while it stops both owned process groups.
 
 Launch: `cmd package resolve-activity --brief -a MAIN -c LEANBACK_LAUNCHER -p studio.conspect.cast.tv` must resolve to
 `studio.conspect.cast.tv/.MainActivity`; the harness then starts that component explicitly with `am start -W -n`, because the

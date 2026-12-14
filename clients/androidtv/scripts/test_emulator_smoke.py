@@ -205,6 +205,67 @@ class IdentityTests(unittest.TestCase):
             self.assertNotIn("ANDROID_SERIAL", env)
 
 
+class StagingTests(unittest.TestCase):
+    """Install only from verified private copies; never from the transfer directory itself."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+
+    def test_stage_private_copies_and_verifies_them(self):
+        transfer = make_transfer(self.tmp)
+        dest = self.tmp / "private"
+        es.stage_private(transfer, dest)
+        self.assertEqual(sorted(p.name for p in dest.iterdir()), sorted([es.APP_APK, es.TEST_APK, es.CHECKSUMS]))
+        self.assertNotEqual(os.stat(dest / es.APP_APK).st_ino, os.stat(transfer / es.APP_APK).st_ino)
+
+    def test_tampered_source_is_refused_before_staging_completes(self):
+        transfer = make_transfer(self.tmp)
+        (transfer / es.APP_APK).write_bytes(b"tampered")
+        with self.assertRaises(es.Fail) as ctx:
+            es.stage_private(transfer, self.tmp / "private")
+        self.assertEqual(ctx.exception.code, "checksum")
+
+    def test_install_uses_the_staged_directory_not_the_transfer(self):
+        transfer = make_transfer(self.tmp)
+        staged = self.tmp / "private"
+        es.stage_private(transfer, staged)
+        adb = es.Adb("adb", 37037, "emulator-5554")
+        adb.verified = True
+        fake = FakeAdb({"install -r": (0, "Success\n")})
+        with mock.patch.object(es, "run", fake):
+            es.install(adb, staged)
+        installed = [" ".join(args) for args, _env in fake.calls if "install" in args]
+        self.assertTrue(installed)
+        for line in installed:
+            self.assertIn(str(staged), line)
+            self.assertNotIn(str(transfer), line)
+
+
+class SignalGateTests(unittest.TestCase):
+    """A signal before both children are registered is recorded, not raised mid-spawn."""
+
+    def test_signal_during_spawn_is_deferred_until_armed(self):
+        gate = es.SignalGate()
+        gate.handler(signal.SIGTERM, None)  # arrives before the children are registered
+        self.assertEqual(gate.pending, signal.SIGTERM)
+        with self.assertRaises(es.Fail) as ctx:
+            gate.arm()
+        self.assertEqual(ctx.exception.code, "signal")
+
+    def test_signal_after_arming_raises_once(self):
+        gate = es.SignalGate()
+        gate.arm()
+        with self.assertRaises(es.Fail):
+            gate.handler(signal.SIGINT, None)
+        gate.handler(signal.SIGINT, None)  # second signal: no second raise
+
+    def test_no_signal_arms_cleanly(self):
+        gate = es.SignalGate()
+        gate.arm()
+        self.assertFalse(gate.raised)
+
+
 class LaunchTests(unittest.TestCase):
     def _adb_with(self, replies):
         adb = es.Adb("adb", 37037, "emulator-5554")
@@ -426,15 +487,70 @@ class RoutingPolicyTests(unittest.TestCase):
     def test_client_env_uses_numeric_loopback_and_drops_inherited_routing(self):
         adb = es.Adb("adb", 37555, "emulator-5554")
         with mock.patch.dict(os.environ, {"ADBHOST": "203.0.113.9", "ANDROID_ADB_SERVER_HOST": "203.0.113.9",
-                                          "ADB_LIBUSB": "1", "ADB_MDNS_AUTO_CONNECT": "all"}):
+                                          "ADB_LIBUSB": "1", "ADB_MDNS_AUTO_CONNECT": "all",
+                                          "ADB_LOCAL_TRANSPORT_MAX_PORT": "5999"}):
             env = adb.env()
         self.assertEqual(env["ADB_SERVER_SOCKET"], "tcp:127.0.0.1:37555")
-        for var in ("ADBHOST", "ANDROID_ADB_SERVER_HOST", "ADB_LIBUSB", "ADB_MDNS_AUTO_CONNECT"):
+        for var in ("ADBHOST", "ANDROID_ADB_SERVER_HOST", "ADB_LIBUSB", "ADB_MDNS_AUTO_CONNECT",
+                    "ADB_LOCAL_TRANSPORT_MAX_PORT"):
             self.assertNotIn(var, env)
 
-    def test_owned_server_policy_disables_usb_and_mdns(self):
-        self.assertEqual(es.SERVER_ENV["ADB_LIBUSB"], "0")
-        self.assertEqual(es.SERVER_ENV["ADB_MDNS_AUTO_CONNECT"], "none")
+    def test_owned_server_env_is_the_aosp_verified_policy(self):
+        # platform-tools-35.0.2 client/main.cpp:135,139,149 disable mDNS, USB and the emulator scan on exact "0".
+        self.assertEqual(es.SERVER_ENV, {"ADB_USB": "0", "ADB_MDNS": "0", "ADB_EMU": "0"})
+        self.assertNotIn("ADB_LIBUSB", es.SERVER_ENV)
+        self.assertNotIn("ADB_MDNS_AUTO_CONNECT", es.SERVER_ENV)
+
+    def test_server_policy_is_applied_to_the_real_server_process(self):
+        # A real subprocess: a stub adb that prints the server-status text the AOSP client prints, asserting the
+        # env the server was started with. The harness must read back the qualified version and reject a wrong one.
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        seen = tmp / "env.txt"
+        stub = tmp / "adb"
+        seen_q = str(seen)
+        body = "\n".join([
+            "#!/bin/sh",
+            'if [ "$1" = "-L" ]; then',
+            '  { echo "ADB_USB=$ADB_USB"; echo "ADB_MDNS=$ADB_MDNS"; echo "ADB_EMU=$ADB_EMU";'
+            ' echo "ADB_LIBUSB=${ADB_LIBUSB-unset}"; } > "' + seen_q + '"',
+            "  sleep 30",
+            "fi",
+            "printf 'usb_backend: NATIVE\\nusb_backend_forced: false\\nmdns_backend_forced: false\\n"
+            "version: \"35.0.2\"\\n'",
+            "exit 0",
+            "",
+        ])
+        stub.write_text(body)
+        stub.chmod(0o755)
+        owned = es.Owned([str(stub), "-L", "tcp:127.0.0.1:1", "nodaemon", "server"],
+                         env=es.clean_env(es.SERVER_ENV), log_path=tmp / "srv.log")
+        self.addCleanup(owned.stop)
+        adb = es.Adb(str(stub), 1, "emulator-5554")
+        for _ in range(100):
+            if seen.exists() and seen.read_text().strip():
+                break
+            time.sleep(0.05)
+        applied = dict(line.split("=", 1) for line in seen.read_text().splitlines())
+        self.assertEqual(applied, {"ADB_USB": "0", "ADB_MDNS": "0", "ADB_EMU": "0", "ADB_LIBUSB": "unset"})
+        fields = es.verify_server_policy(adb)
+        self.assertEqual(fields["version"], "35.0.2")
+
+    def test_server_version_mismatch_is_refused(self):
+        adb = es.Adb("adb", 1, "emulator-5554")
+        fake = FakeAdb({"server-status": (0, 'version: "37.0.4"\nusb_backend_forced: false\n')})
+        with mock.patch.object(es, "run", fake):
+            with self.assertRaises(es.Fail) as ctx:
+                es.verify_server_policy(adb)
+        self.assertEqual(ctx.exception.code, "adb-version")
+
+    def test_forced_backend_is_refused(self):
+        adb = es.Adb("adb", 1, "emulator-5554")
+        fake = FakeAdb({"server-status": (0, 'version: "35.0.2"\nusb_backend_forced: true\n')})
+        with mock.patch.object(es, "run", fake):
+            with self.assertRaises(es.Fail) as ctx:
+                es.verify_server_policy(adb)
+        self.assertEqual(ctx.exception.code, "adb-policy")
 
 
 class SignalTeardownTests(unittest.TestCase):
@@ -476,8 +592,10 @@ class SignalTeardownTests(unittest.TestCase):
                 os.kill(int(pid), 0)
 
     def test_signal_handler_is_one_shot(self):
-        previous = es.install_handlers()
+        gate = es.SignalGate()
+        previous = es.install_handlers(gate)
         try:
+            gate.arm()
             handler = signal.getsignal(signal.SIGTERM)
             with self.assertRaises(es.Fail):
                 handler(signal.SIGTERM, None)

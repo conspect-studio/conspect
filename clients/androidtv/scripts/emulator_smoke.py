@@ -51,14 +51,17 @@ HOST_IMAGES = {
 }
 
 # Inherited routing that must never reach the owned adb server, client or emulator.
+# Inherited variables that could redirect or widen adb routing. Dropped from every child.
 ROUTING_VARS = (
     "ADB_SERVER_SOCKET", "ANDROID_SERIAL", "ANDROID_ADB_SERVER_PORT", "ANDROID_ADB_SERVER_ADDRESS",
-    "ANDROID_ADB_SERVER_HOST", "ADBHOST", "ADB_TRACE", "ADB_VENDOR_KEYS", "ADB_LIBUSB", "ADB_MDNS_AUTO_CONNECT",
-    "ADB_MDNS_OPENSCREEN", "ADB_LOCAL_TRANSPORT_MAX_PORT", "ANDROID_LOG_TAGS",
+    "ANDROID_ADB_SERVER_HOST", "ADBHOST", "ADB_TRACE", "ADB_VENDOR_KEYS", "ADB_LIBUSB", "ADB_MDNS_OPENSCREEN",
+    "ADB_LOCAL_TRANSPORT_MAX_PORT", "ADB_MDNS_AUTO_CONNECT", "ANDROID_LOG_TAGS",
 )
-# Owned-server policy (AOSP adb(1)): no USB backend, no mDNS auto-connect, and a one-port emulator scan window.
-# The emulator's own console registration is the only route that can appear on this server.
-SERVER_ENV = {"ADB_LIBUSB": "0", "ADB_MDNS_AUTO_CONNECT": "none"}
+# Owned-server policy. platform-tools-35.0.2 client/main.cpp gates USB (line 139), mDNS (135) and the emulator
+# scanner (149) on the exact value "0"; setting all three off leaves the emulator's own `emulator:<port>`
+# notification (adb.cpp) as the only registration path. ADB_LIBUSB is NOT a disable switch; it selects a backend.
+SERVER_ENV = {"ADB_USB": "0", "ADB_MDNS": "0", "ADB_EMU": "0"}
+QUALIFIED_PLATFORM_TOOLS = "35.0.2"
 
 BOOT_TIMEOUT = 240.0
 FOREGROUND_TIMEOUT = 30.0
@@ -164,7 +167,7 @@ class Adb:
 
     def env(self) -> dict[str, str]:
         # Client: never auto-start or discover; talk only to the owned numeric loopback server.
-        return clean_env({"ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{self.server_port}", "ADB_LOCAL_TRANSPORT_MAX_PORT": str(self.server_port)})
+        return clean_env({"ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{self.server_port}"})
 
     def call(self, *args: str, timeout: float = TOOL_TIMEOUT, input_text=None):
         return run([self.binary, *args], env=self.env(), timeout=timeout, input_text=input_text)
@@ -235,6 +238,32 @@ def wait_for(deadline: float, check, code: str, what: str, step: float = 2.0):
         time.sleep(min(step, remaining))
 
 
+def parse_server_status_text(text: str) -> dict[str, str]:
+    """Read `adb server-status` output. The AOSP client prints the AdbServerStatus proto in protobuf TEXT format
+    (commandline.cpp AdbServerStateStreamsCallback: TextFormat::PrintToString), one `field: value` per line."""
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        match = re.fullmatch(r'(\w+):\s*(.*?)\s*', line)
+        if match:
+            fields[match.group(1)] = match.group(2).strip('"')
+    return fields
+
+
+def verify_server_policy(adb: Adb) -> dict[str, str]:
+    """Read back the owned server's own report. `version` must be the qualified Platform-Tools; the forced-backend
+    flags must be false, because this harness never sets ADB_LIBUSB or ADB_MDNS_OPENSCREEN."""
+    raw = adb.call("server-status", timeout=10)
+    if raw.returncode != 0:
+        raise Fail("adb-server", "server-status failed on the owned server")
+    fields = parse_server_status_text(raw.stdout)
+    if fields.get("version") != QUALIFIED_PLATFORM_TOOLS:
+        raise Fail("adb-version", f"owned server reports version {fields.get('version')!r}, expected {QUALIFIED_PLATFORM_TOOLS}")
+    for forced in ("usb_backend_forced", "mdns_backend_forced"):
+        if fields.get(forced, "false") != "false":
+            raise Fail("adb-policy", f"owned server reports {forced}: {fields.get(forced)}")
+    return fields
+
+
 def server_answers(server: Owned, adb: Adb) -> bool:
     if not server.alive():
         raise Fail("adb-server", f"owned adb server exited (rc={server.proc.returncode}); see {server.log_path}")
@@ -264,9 +293,21 @@ def identity(adb: Adb, avd: str, abi: str) -> None:
     adb.verified = True
 
 
-def install(adb: Adb, transfer: pathlib.Path) -> None:
+def stage_private(transfer: pathlib.Path, dest: pathlib.Path) -> None:
+    """Copy the two APKs and SHA256SUMS into a private run directory and verify the copies before use."""
+    dest.mkdir(mode=0o700)
+    for name in (APP_APK, TEST_APK, CHECKSUMS):
+        data = read_regular(transfer / name, MAX_APK_BYTES if name != CHECKSUMS else MAX_CHECKSUM_BYTES)
+        target = dest / name
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+    verify_dir(dest)
+
+
+def install(adb: Adb, staged: pathlib.Path) -> None:
     for name in (APP_APK, TEST_APK):
-        reply = adb.mutate("install", "-r", str(transfer / name), timeout=INSTALL_TIMEOUT)
+        reply = adb.mutate("install", "-r", str(staged / name), timeout=INSTALL_TIMEOUT)
         if reply.returncode != 0 or "Success" not in (reply.stdout + reply.stderr):
             raise Fail("install", f"install of {name} failed on the owned serial")
 
@@ -407,17 +448,34 @@ def pack(destination: pathlib.Path) -> None:
     log(f"packed {destination.name}: {', '.join(sorted(APKS))} and {CHECKSUMS}")
 
 
-def install_handlers() -> dict:
-    """First signal raises once; any signal during cleanup is ignored so both owned stops always run."""
-    fired = {"done": False}
+class SignalGate:
+    """Record the first INT/TERM/HUP instead of raising mid-spawn, so no owned child is orphaned.
 
-    def handler(signum, _frame):
-        if fired["done"]:
-            return
-        fired["done"] = True
-        raise Fail("signal", f"received signal {signum}; cleaning up owned processes")
+    While `armed` is False (before both children are registered) a signal is only recorded. Once armed, a
+    recorded or new signal raises a single Fail; later signals are ignored so cleanup always completes.
+    """
 
-    return {sig: signal.signal(sig, handler) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    def __init__(self) -> None:
+        self.armed = False
+        self.pending: int | None = None
+        self.raised = False
+
+    def handler(self, signum, _frame) -> None:
+        if self.pending is None:
+            self.pending = signum
+        if self.armed and not self.raised:
+            self.raised = True
+            raise Fail("signal", f"received signal {signum}; cleaning up owned processes")
+
+    def arm(self) -> None:
+        self.armed = True
+        if self.pending is not None and not self.raised:
+            self.raised = True
+            raise Fail("signal", f"received signal {self.pending} during spawn; cleaning up owned processes")
+
+
+def install_handlers(gate: SignalGate) -> dict:
+    return {sig: signal.signal(sig, gate.handler) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
 
 
 def restore_handlers(previous: dict) -> None:
@@ -493,7 +551,8 @@ def cmd_run(transfer: pathlib.Path) -> None:
     base = RUN_BASE / run_id
     base.mkdir(mode=0o700)
     state: dict = {"server": None, "emu": None}
-    previous = install_handlers()
+    gate = SignalGate()
+    previous = install_handlers(gate)
     try:
         console, server_port = reserve_ports()
         serial = f"emulator-{console}"
@@ -504,6 +563,7 @@ def cmd_run(transfer: pathlib.Path) -> None:
         )
         wait_for(time.monotonic() + TOOL_TIMEOUT, lambda: server_answers(state["server"], adb),
                  "adb-server", "owned adb server answers")
+        verify_server_policy(adb)
         log(f"owned adb server on localhost:{server_port}; console {console}; serial {serial}")
 
         emu_env = clean_env({
@@ -525,13 +585,16 @@ def cmd_run(transfer: pathlib.Path) -> None:
              "-no-boot-anim", "-gpu", "swiftshader_indirect"],
             env=emu_env, log_path=base / "emulator.log",
         )
+        gate.arm()
         wait_for(time.monotonic() + BOOT_TIMEOUT, lambda: booted(state["emu"], adb), "boot-timeout",
                  "sys.boot_completed=1 on the owned serial")
         log(f"booted {serial}: sys.boot_completed=1")
 
         identity(adb, avd, abi)
         log(f"identity verified: AVD {avd}, ABI {abi}, API {API_LEVEL}")
-        install(adb, transfer)
+        staged = base / "apks"
+        stage_private(transfer, staged)
+        install(adb, staged)
         log("installed both APKs on the owned serial")
         launch(adb)
         log(f"resumed {ACTIVITY} via MAIN + LEANBACK_LAUNCHER")
