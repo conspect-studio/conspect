@@ -1,6 +1,8 @@
 """Workflow-level guardrails for Android release secret-bearing jobs."""
 
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -39,6 +41,70 @@ class AndroidReleaseWorkflowSafetyTests(unittest.TestCase):
             enters_secret_environment = job.get("environment") == "play-internal"
             if has_secret or enters_secret_environment:
                 self.assertIs(job.get("if"), False, f"{name} can access secrets without a job-level guard")
+
+    def test_the_ledger_is_never_the_source_repository(self):
+        jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        pin = (ROOT / "clients/androidtv/release/ledger-remote.txt").read_text(encoding="utf-8").strip()
+        ledger = []
+        for name, job in jobs.items():
+            self.assertNotEqual(job.get("permissions", {}).get("contents"), "write", name)
+            for step in job.get("steps", []):
+                self.assertNotIn("android-release-ledger", step.get("run", ""), f"{name} reads the ledger from source")
+                if step.get("with", {}).get("ref") == "android-release-ledger":
+                    ledger.append((name, step["with"]))
+                elif "actions/checkout@" in step.get("uses", "") and name == "publish":
+                    self.assertIs(step["with"]["persist-credentials"], False)
+
+        self.assertEqual([name for name, _ in ledger], ["publish"])
+        checkout = ledger[0][1]
+        self.assertEqual(f"git@github.com:{checkout.get('repository')}.git", pin)
+        self.assertEqual(checkout.get("ssh-key"), "${{ secrets.ANDROID_LEDGER_DEPLOY_KEY }}")
+        self.assertNotIn("token", checkout)
+
+    def test_an_absent_deploy_key_stops_before_the_ledger_checkout(self):
+        # actions/checkout with an empty `ssh-key` silently uses the workflow token instead.
+        steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["publish"]["steps"]
+        names = [step.get("name") for step in steps]
+        self.assertIn("require the ledger deploy key", names)
+        preflight = names.index("require the ledger deploy key")
+        checkout = names.index("check out the ledger repository")
+        self.assertEqual(preflight + 1, checkout)
+        for step in (steps[preflight], steps[checkout]):
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+        self.assertEqual(steps[preflight]["env"], {"LEDGER_KEY": "${{ secrets.ANDROID_LEDGER_DEPLOY_KEY }}"})
+
+        def run(key):
+            return subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", steps[preflight]["run"]],
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "LEDGER_KEY": key}, capture_output=True, text=True,
+            )
+
+        kind = "OPENSSH " + "PRIVATE KEY"
+        begin, end = f"-----BEGIN {kind}-----", f"-----END {kind}-----"
+        body = "bm90LWEtcmVhbC1rZXk="  # fixture text, not key material
+        key = f"{begin}\n{body}\n{end}\n"
+        # The action trims with JavaScript `trim()` and takes an empty result as "use the workflow token".
+        # That removes U+FEFF and Unicode spaces too, so only the framing of a key is accepted.
+        refused = [
+            "", " ", "\n\t\n", "\ufeff", "\ufeff\n", " \ufeff ", "\u00a0", "\u1680", "\u2000", "\u2028", "\u2029",
+            "\u202f", "\u3000", "not-a-real-key", begin, f"{begin}\n{end}\n", f"{begin}\n\ufeff\n{end}\n",
+            f"{begin}\n{body}\n", f"{body}\n{end}\n", f"ssh-ed25519 {body}\n", f"\ufeff{key}", f"{key}trailing",
+            key.replace("OPENSSH", "RSA"), key.replace("\n", " "),
+        ]
+        for value in refused:
+            done = run(value)
+            self.assertNotEqual(done.returncode, 0, repr(value))
+            self.assertNotIn(body, done.stdout + done.stderr)
+        for value in (key, key.rstrip("\n"), f"{begin}\n{body}\n{body}\n{end}\n"):
+            done = run(value)
+            self.assertEqual(done.returncode, 0, repr(value) + done.stderr)
+            self.assertNotIn(body, done.stdout + done.stderr)
+
+        # The format that the runbook's `ssh-keygen` command writes, from a throwaway key.
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{tmp}/k"], check=True)
+            self.assertEqual(run(Path(f"{tmp}/k").read_text()).returncode, 0)
 
 
 if __name__ == "__main__":

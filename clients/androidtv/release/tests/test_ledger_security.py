@@ -10,6 +10,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -478,6 +479,16 @@ class Repo(Tmp):
         boot = row(self.boot_code, "committed", tag="android/v0.1.0", bootstrap=True, verified=True)
         self.commit(seed, {f"ledger/{PKG}/{self.boot_code}.json": pr.Ledger.encode(boot).decode()})
         self.co = self.clone("co")
+        # The packaged helper trusts only the remote pinned beside it: run a copy that pins the fixture remote.
+        tool = self.dir / "tool"
+        tool.mkdir()
+        shutil.copy(pr.LEDGER_HELPER, tool / "ledger-sync.sh")
+        self.pin = tool / "ledger-remote.txt"
+        self.pin.write_text(f"{self.remote}\n")
+        for target, name, value in ((pr, "LEDGER_HELPER", tool / "ledger-sync.sh"), (sys.modules[__name__], "HELPER", str(tool / "ledger-sync.sh"))):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def git(self, cwd, *args):
         cmd = [REAL_GIT, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args]
@@ -617,6 +628,75 @@ class LedgerSyncHelper(Repo):
         self.assertIn("push result unknown", done.stderr)
 
 
+class LedgerRemoteIdentity(Repo):
+    """Issue #821: the ledger is its own repository. Nothing else is ever reset from, read or pushed to."""
+
+    def lookalike(self):
+        """A second repository holding the same ledger branch, such as the application source repository."""
+        other = self.dir / "source.git"
+        self.git(self.dir, "clone", "-q", "--bare", str(self.remote), str(other))
+        return other
+
+    def assert_refused_untouched(self, other=None):
+        before = self.remote_head(), other and self.git(other, "rev-parse", BRANCH)
+        (self.co / "junk").write_text("keep")
+        for args in (("check",), self.write_row(), ("list", before[0], PKG)):
+            done = self.helper(*args)
+            self.assertNotEqual(done.returncode, 0, args)
+            self.assertIn("ledger remote", done.stderr)
+        self.assertEqual((self.remote_head(), other and self.git(other, "rev-parse", BRANCH)), before)
+        self.assertEqual((self.co / "junk").read_text(), "keep")
+
+    def test_the_committed_pin_is_the_separate_repository(self):
+        pin = Path(__file__).resolve().parents[1] / "ledger-remote.txt"
+        self.assertEqual(pin.read_text(), "git@github.com:conspect-studio/conspect-android-ledger.git\n")
+
+    def test_origin_on_another_repository(self):
+        other = self.lookalike()
+        self.git(self.co, "remote", "set-url", "origin", str(other))
+        self.assert_refused_untouched(other)
+
+    def test_push_url_on_another_repository(self):
+        other = self.lookalike()
+        self.git(self.co, "remote", "set-url", "--push", "origin", str(other))
+        self.assert_refused_untouched(other)
+
+    def test_second_url(self):
+        other = self.lookalike()
+        self.git(self.co, "remote", "set-url", "--add", "origin", str(other))
+        self.assert_refused_untouched(other)
+
+    def test_url_rewrites(self):
+        other = self.lookalike()
+        for key in ("insteadOf", "pushInsteadOf"):
+            with self.subTest(key):
+                self.git(self.co, "config", f"url.{other}.{key}", str(self.remote))
+                self.assert_refused_untouched(other)
+                self.git(self.co, "config", "--unset", f"url.{other}.{key}")
+
+    def test_no_origin(self):
+        self.git(self.co, "remote", "remove", "origin")
+        self.assert_refused_untouched()
+
+    def test_missing_empty_or_ambiguous_pin(self):
+        for text in (None, "", "\n", f"{self.remote}\n{self.remote}\n"):
+            with self.subTest(text=text):
+                self.pin.unlink(missing_ok=True)
+                if text is not None:
+                    self.pin.write_text(text)
+                self.assert_refused_untouched()
+
+    def test_publish_from_a_source_checkout_writes_nowhere(self):
+        other = self.lookalike()
+        head = self.git(other, "rev-parse", BRANCH)
+        self.git(self.co, "remote", "set-url", "origin", str(other))
+        rc, _, err = CliContract.run_publish(self)
+        self.assertEqual((rc, self.play.calls, self.git(other, "rev-parse", BRANCH)), (pr.EXIT_REFUSED, [], head), err)
+
+    main = lambda self, *args: CliContract.main(self, *args)
+    publish_args = lambda self, *a, **kw: CliContract.publish_args(self, *a, **kw)
+
+
 class CliContract(Repo):
     def main(self, *args):
         out, err = io.StringIO(), io.StringIO()
@@ -624,12 +704,12 @@ class CliContract(Repo):
             rc = pr.main(list(args))
         return rc, out.getvalue(), err.getvalue()
 
-    def publish_args(self, *extra, helper=HELPER, ledger=None):
+    def publish_args(self, *extra, helper=None, ledger=None):
         aab = self.dir / "app.aab"
         code, _ = pr.version_for_tag("android/v0.1.1")
         aab.write_bytes(f"fake-aab\ncode={code}\n".encode())
         return ("publish", "--manifest", str(base.FIXTURES / "manifest-v0.1.1.json"), "--aab", str(aab),
-                "--ledger", str(ledger or self.co / "ledger"), "--ledger-sync", helper, *extra)
+                "--ledger", str(ledger or self.co / "ledger"), "--ledger-sync", helper or HELPER, *extra)
 
     def run_publish(self, *extra, play=None, **kw):
         tracks = {t: [{"versionCodes": [str(self.boot_code)]}] for t in ("qa", "tv:qa")}

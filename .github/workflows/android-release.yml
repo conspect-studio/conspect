@@ -3,7 +3,7 @@ name: android-release
 # ADR-0115 slice 0: Google Play internal-track release preparation for studio.conspect.cast.tv.
 #
 #   tag android/vX.Y.Z on main (or workflow_dispatch ON that tag ref)
-#     -> check-tag (format, on main, monotonic code, ledger read)        no secrets
+#     -> check-tag (format, on main, monotonic code)                     no secrets
 #     -> build-a + build-b (only if release/manifests/android-vX.Y.Z.json exists; clean runners)
 #     -> compare (byte-identical unsigned AAB + native libs)              no secrets
 #     -> unsigned read-only preparation only
@@ -11,6 +11,9 @@ name: android-release
 # CI currently performs unsigned read-only preparation only. The sign and publish jobs are unconditionally disabled
 # at job level: they cannot enter the play-internal environment or access its secrets. Ledger writes are likewise
 # unavailable; no job has a credential to write the ledger. Any future signing/publishing behavior is hypothetical.
+#
+# The ledger is the separate repository named in clients/androidtv/release/ledger-remote.txt. Only `publish` may
+# check it out, with a deploy key that is limited to it. The source repository is never read or written as a ledger.
 #
 # Secrets never reach pull_request jobs.
 
@@ -52,8 +55,6 @@ jobs:
       version_name: ${{ steps.v.outputs.version_name }}
       commit: ${{ steps.v.outputs.commit }}
       has_manifest: ${{ steps.v.outputs.has_manifest }}
-      already_committed: ${{ steps.l.outputs.committed }}
-      ledger_unsigned: ${{ steps.l.outputs.unsigned }}
     steps:
       - name: refuse anything but a release tag ref
         run: |
@@ -80,20 +81,6 @@ jobs:
             echo "commit=$(jq -r .commit <<<"$out")"
             echo "has_manifest=$has"
           } >> "$GITHUB_OUTPUT"
-      - id: l
-        name: read the ledger (no secrets)
-        run: |
-          git fetch --depth=1 origin android-release-ledger:android-release-ledger
-          git worktree add "$RUNNER_TEMP/ledger" android-release-ledger
-          [ -d "$RUNNER_TEMP/ledger/ledger/$PACKAGE" ] || { echo "ledger branch has no $PACKAGE directory"; exit 1; }
-          row="$(python3 clients/androidtv/release/play_release.py ledger-status --ledger "$RUNNER_TEMP/ledger/ledger" --package "$PACKAGE" --tag "$TAG")"
-          echo "ledger row: $row"
-          if [ "$(jq -r '.state // empty' <<<"$row")" = committed ]; then
-            echo "committed=true" >> "$GITHUB_OUTPUT"
-            echo "unsigned=$(jq -r '.unsignedSha256 // empty' <<<"$row")" >> "$GITHUB_OUTPUT"
-          else
-            echo "committed=false" >> "$GITHUB_OUTPUT"
-          fi
 
   build:
     name: unsigned AAB (${{ matrix.lane }})
@@ -239,11 +226,27 @@ jobs:
         with:
           ref: ${{ needs.check-tag.outputs.commit }}
           sparse-checkout: clients/androidtv/release
-      # A separate, full checkout: a linked worktree would inherit the sparse pattern above and hide ledger/.
-      - name: check out the ledger branch
+          persist-credentials: false
+      # actions/checkout trims `ssh-key` with JavaScript `trim()` (which also removes U+FEFF and Unicode spaces) and
+      # uses the workflow token when nothing is left. So require the framing of an OpenSSH private key.
+      - name: require the ledger deploy key
+        env:
+          LEDGER_KEY: ${{ secrets.ANDROID_LEDGER_DEPLOY_KEY }}
+        run: |
+          set +x
+          LC_ALL=C
+          nl=$'\n'
+          kind="OPENSSH PRIVATE KEY"
+          re="^-----BEGIN $kind-----$nl([A-Za-z0-9+/=]+$nl)+-----END $kind-----($nl)*\$"
+          [[ "$LEDGER_KEY" =~ $re ]] || { echo "::error::ANDROID_LEDGER_DEPLOY_KEY is not set or is not an OpenSSH private key"; exit 1; }
+      # A separate, full checkout of the ledger repository. The deploy key cannot reach any other repository.
+      # A missing repository fails the job: there is no fallback to the workflow token or the source.
+      - name: check out the ledger repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          repository: conspect-studio/conspect-android-ledger
           ref: android-release-ledger
+          ssh-key: ${{ secrets.ANDROID_LEDGER_DEPLOY_KEY }}
           path: .ledger
       - name: ledger must hold the bootstrap row seen by check-tag
         run: |
