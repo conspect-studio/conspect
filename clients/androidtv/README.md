@@ -70,3 +70,24 @@ is reported.
 No notice file is generated or edited here. The repo has no notice tooling for this app
 (`tools/`, `scripts/`, `xtask/` have none); one that lists the dependency licences would need the Gradle
 dependency list above as its input.
+
+## Local emulator smoke (opt-in, #830)
+
+`scripts/emulator-smoke.sh` drives a local Android TV (Google APIs x86_64) emulator for the connected tests and an
+install-and-launch smoke. It is not run by CI or Gradle sync. Commands:
+
+```sh
+scripts/emulator-smoke.sh doctor   # prerequisites only; safe on any host
+scripts/emulator-smoke.sh build    # assembleDebug + assembleDebugAndroidTest
+scripts/emulator-smoke.sh boot     # start the AVD headless; waits for sys.boot_completed=1
+scripts/emulator-smoke.sh smoke    # adb install both APKs, launch MainActivity, connectedDebugAndroidTest
+```
+
+Requirements: `/dev/kvm` (hardware acceleration), an emulator package for the host (Linux x86_64 only in the official
+SDK), `adb` runnable on the host, and the SDK in `.sdk/`. ADB and the emulator console stay bound to loopback; do not
+expose them. The harness uses no sudo and no privileged container.
+
+Host limits (verified on 2026-12-14, aarch64 dev container, no KVM): the official emulator archive is linux_x64 only and
+`platform-tools` `adb` is x86_64, so `doctor` reports NOT ready and `boot`/`smoke` cannot run there. `build` still works:
+the Gradle debug and androidTest APKs compile on aarch64 with the SDK in `.sdk/`. Run `boot` and `smoke` on an x86_64
+Linux host with KVM or on a Mac with an arm64 Android emulator image.
