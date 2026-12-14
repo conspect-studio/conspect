@@ -195,6 +195,29 @@ describe('WindyFillDialog', () => {
     expect(captureButton).toBeEnabled();
   });
 
+  it.each([
+    ['Weather radar','',120,60,'radar','steps'],['Satellite','',120,0,'satellite','steps'],
+    ['Temperature','gfs',0,1440,'temp','steps'],['Wind','bomAccessSy',0,720,'wind','steps'],
+    ['Rain accumulation','ecmwf',0,720,'rainAccu','realtime'],['UV Index','cams',0,1440,'uvindex','steps'],
+  ] as const)('sends the exact weather window for %s independent of playback',async(name,model,history,forecast,overlay,capture)=>{
+    let payload:unknown;
+    server.use(capabilitiesHandler(),http.post('*/api/v1/media/captures',async({request})=>{payload=await request.json();return HttpResponse.json({job_id:25},{status:202});}),http.get('*/api/v1/media/captures/25',()=>HttpResponse.json({job_id:25,fill_id:'vt-vt-1-windy',state:'queued'})));
+    renderDialog();await userEvent.click(screen.getByRole('button',{name:/Browse layers/i}));
+    await userEvent.click(screen.getByRole('button',{name}));
+    if(model)await userEvent.selectOptions(screen.getByLabelText('Forecast model'),model);
+    if(history)await userEvent.click(screen.getByRole('button',{name:'History 2 h'}));
+    if(forecast)await userEvent.click(screen.getByRole('button',{name:`Forecast ${String(forecast/60)} h`}));
+    if(capture==='steps')await userEvent.click(screen.getByRole('button',{name:'600 ms'}));
+    await userEvent.click(screen.getByLabelText(/accept the/i));await userEvent.click(screen.getByRole('button',{name:'Capture new preview'}));
+    await waitFor(()=>{expect(payload).toMatchObject({view:{overlay,capture,history_minutes:history,forecast_minutes:forecast,...(model?{model}:{}),...(capture==='steps'?{frame_ms:600}:{})}});});
+  });
+
+  it('exposes schedule editing without needing to find the replacement dropdown',async()=>{
+    server.use(capabilitiesHandler());renderDialog();await userEvent.click(await screen.findByRole('button',{name:/Set up schedule/i}));
+    expect(screen.getByLabelText(/Refresh every/)).toBeVisible();
+    expect(screen.getByRole('button',{name:/Save schedule/})).toBeDisabled();
+  });
+
   it('sends steps-mode defaults for the default radar overlay', async () => {
     let capturedView: Record<string, unknown> | undefined;
     server.use(
@@ -220,7 +243,7 @@ describe('WindyFillDialog', () => {
       expect(capturedView).toBeDefined();
     });
     expect(capturedView).toMatchObject({
-      overlay: 'radar',
+      overlay: 'radar', history_minutes:60,forecast_minutes:0,
       capture: 'steps',
       timing: 'equal',
       frame_ms: 200,
@@ -229,7 +252,7 @@ describe('WindyFillDialog', () => {
     });
   });
 
-  it('sends realtime capture with no step fields for the wind overlay, and hides steps controls', async () => {
+  it('sends realtime capture with no step fields when Wind is set to Now', async () => {
     let capturedView: Record<string, unknown> | undefined;
     server.use(
       capabilitiesHandler(),
@@ -248,13 +271,13 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
 
-    // Switch overlay to Wind.
+    await userEvent.click(screen.getByRole('button',{name:/Browse layers/i}));
     await userEvent.click(screen.getByRole('button', { name: 'Wind' }));
 
-    // Steps-only controls (timing/frame duration/etc.) are hidden for wind.
+    await userEvent.click(screen.getByRole('button',{name:'Now'}));
     expect(screen.queryByLabelText(/timing/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/frame duration/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/Wind only supports realtime capture/i)).toBeInTheDocument();
+    expect(screen.getByText(/Current model frame/i)).toBeInTheDocument();
 
     await userEvent.click(screen.getByLabelText(/accept the/i));
     await userEvent.click(screen.getByRole('button', { name: 'Capture new preview' }));
