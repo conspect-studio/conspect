@@ -31,6 +31,47 @@ function selectSteps(timestamps, maxSteps) {
   return valid.slice(-maxSteps);
 }
 
+// Actual calendar frames only. Coverage is checked before sampling, never extended
+// with invented timestamps or a different model's calendar.
+function weatherSteps(calendar, options, kind, now = Date.now()) {
+  const clean = ts => [...new Set((Array.isArray(ts) ? ts : []).filter(t => Number.isSafeInteger(t) && t > 0))].sort((a,b) => a-b);
+  const all = clean(calendar?.timestamps);
+  const observed = clean(calendar?.dataTsArray).filter(t => t <= now);
+  const history = options.history_minutes ?? (kind === 'observed' ? 60 : 0);
+  const forecast = options.forecast_minutes ?? 0;
+  if (!inRange(options.max_steps, LIMITS.maxSteps) || !Number.isSafeInteger(history)
+      || !Number.isSafeInteger(forecast) || history < 0 || forecast < 0
+      || (kind === 'observed' ? history > 1440 || forecast > 60 : history !== 0 || forecast > 10080)
+      || history + forecast < 10) throw new Error('invalid capture limits');
+  let anchor, available;
+  if (kind === 'observed') {
+    if (!observed.length) throw new Error('weather timeline unavailable');
+    anchor = observed[observed.length - 1];
+    // A stale calendar cannot masquerade as current weather.
+    if (now - anchor > 60 * 60000) throw new Error('weather timeline unavailable');
+    available = forecast ? clean([...observed, ...all.filter(t => t > anchor)]) : observed;
+  } else {
+    if (!all.length || all[0] > now || all[all.length-1] < now) throw new Error('weather timeline unavailable');
+    anchor = all.reduce((a,b) => Math.abs(b-now) < Math.abs(a-now) ? b : a);
+    available = all;
+  }
+  const start = anchor - history * 60000, end = anchor + forecast * 60000;
+  if (!available.length || available[0] > start || available[available.length-1] < end)
+    throw new Error('weather range unavailable');
+  const window = available.filter(t => t >= start && t <= end);
+  if (window.length < 2) throw new Error('weather timeline unavailable');
+  const count = Math.min(window.length, options.max_steps);
+  return Array.from({length:count}, (_,i) => window[Math.round(i*(window.length-1)/(count-1))]);
+}
+function currentWeather(calendar, kind, now = Date.now()) {
+  const ts = (kind === 'observed' ? calendar?.dataTsArray : calendar?.timestamps);
+  const valid = (Array.isArray(ts) ? ts : []).filter(t => Number.isSafeInteger(t) && t > 0 && (kind !== 'observed' || t <= now));
+  if (!valid.length) throw new Error('weather timeline unavailable');
+  const nearest = valid.reduce((a,b) => Math.abs(b-now) < Math.abs(a-now) ? b : a);
+  if (Math.abs(nearest-now) > (kind === 'observed' ? 3600000 : 21600000)) throw new Error('weather timeline unavailable');
+  return nearest;
+}
+
 // Drop a step whose hash equals the previous KEPT step's hash.
 function dedupe(steps) {
   const kept = [];
@@ -100,9 +141,9 @@ function withinDeadline(promise, deadline, now = Date.now()) {
 }
 // The page is quiescent for step `t`: timestamp applied, no pending tile, no
 // "No data", the expected overlay, and no tracked tile request in flight.
-function stepQuiet(state, t, overlay, inflight) {
+function stepQuiet(state, t, overlay, inflight, model = null) {
   return !!state && state.timestamp === t && state.tilesPending === 0 && !state.noData
-    && (overlay === null || state.overlay === overlay) && inflight === 0;
+    && (overlay === null || state.overlay === overlay) && (model === null || state.model === model) && inflight === 0;
 }
 // Quiescence must hold CONTINUOUSLY for settleMs. A non-quiet observation or any
 // network activity after the window opened restarts it. The host resets network
@@ -120,5 +161,5 @@ function settleTracker(settleMs) {
   };
 }
 
-module.exports = {LIMITS, validateOptions, selectSteps, dedupe, durations, planFrames, framesAt,
+module.exports = {LIMITS, validateOptions, selectSteps, weatherSteps, currentWeather, dedupe, durations, planFrames, framesAt,
   STEP_TIMEOUT, stepDeadline, checkDeadline, withinDeadline, stepQuiet, settleTracker};

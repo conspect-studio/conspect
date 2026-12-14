@@ -64,3 +64,25 @@ test('host wires the guard and registers its safe error', () => {
   assert.match(host, /CHROME_VISIBLE_EXPRESSION/);
   assert.match(host, /await bounded\(assertClean\(\)\);\s*\n\s*const shot = await bounded\(screenshot\(\)\)/);
 });
+
+test('catalog validates exact layer/model and uses radar startup for satellite', () => {
+  const view={lat:50,lon:10,zoom:5,overlay:'satellite'};
+  assert.match(t.url(view),/Weather-radar/);
+  assert.strictEqual(t.model(view),'satellite');
+  assert.match(t.url({...view,overlay:'temp',model:'gfs'}),/com\/\?50/);
+  assert.throws(()=>t.validate({...view,overlay:'temp',model:'radar'}),/invalid Windy model/);
+  assert.throws(()=>t.statusExpression("wind');alert(1)//"),/unsupported overlay/);
+});
+test('selection sets overlay and product; calendar comes from requested product', () => {
+  const view={lat:50,lon:10,zoom:5,overlay:'temp',model:'gfs'};
+  const calls=[];
+  const window={W:{store:{set:(...a)=>calls.push(a)},products:{gfs:{calendar:{timestamps:[1,2],dataTsArray:[1]}}}}};
+  vm.runInNewContext(t.selectExpression(view),{window});
+  assert.deepStrictEqual(calls,[['overlay','temp'],['product','gfs']]);
+  assert.deepStrictEqual(JSON.parse(vm.runInNewContext(t.calendarExpression(view),{window})),{timestamps:[1,2],dataTsArray:[1]});
+});
+test('host never starts uncontrolled Windy animation', () => {
+  const host=fs.readFileSync(path.join(__dirname,'..','src','browser_host.cjs'),'utf8');
+  assert.doesNotMatch(host,/play-pause.*click/);
+  assert.match(host,/weather_timestamp_ms/);
+});

@@ -141,3 +141,30 @@ test('settling needs continuous quiescence and restarts on activity', () => {
   tn.reset();
   assert.ok(!tn.observe(600, true, 200));
 });
+
+const NOW = 1800000000000;
+const calendar = {dataTsArray:Array.from({length:25},(_,i)=>NOW-(24-i)*5*MIN), timestamps:Array.from({length:37},(_,i)=>NOW-(24-i)*5*MIN)};
+test('legacy observed window is sixty minutes without nowcast, sampled end to end', () => {
+  assert.deepStrictEqual(sp.weatherSteps(calendar,{max_steps:3},'observed',NOW), [NOW-60*MIN,NOW-30*MIN,NOW]);
+});
+test('explicit observations and nowcast respect both bounds and require coverage', () => {
+  assert.deepStrictEqual(sp.weatherSteps(calendar,{max_steps:3,history_minutes:0,forecast_minutes:60},'observed',NOW),[NOW,NOW+30*MIN,NOW+60*MIN]);
+  assert.throws(()=>sp.weatherSteps(calendar,{max_steps:3,history_minutes:180,forecast_minutes:0},'observed',NOW),/range unavailable/);
+  assert.throws(()=>sp.weatherSteps(calendar,{max_steps:3,history_minutes:0,forecast_minutes:0},'observed',NOW),/invalid capture/);
+  assert.throws(()=>sp.weatherSteps({timestamps:calendar.timestamps},{max_steps:3},'observed',NOW),/timeline unavailable/);
+  assert.throws(()=>sp.weatherSteps(calendar,{max_steps:3},'observed',NOW+61*MIN),/timeline unavailable/);
+});
+test('forecast uses actual nearest model frame, rejects history and short calendars', () => {
+  const c={timestamps:Array.from({length:10},(_,i)=>NOW+(i-1)*180*MIN)};
+  const o={max_steps:3,history_minutes:0,forecast_minutes:1440};
+  assert.deepStrictEqual(sp.weatherSteps(c,o,'forecast',NOW+MIN),[NOW,NOW+720*MIN,NOW+1440*MIN]);
+  assert.throws(()=>sp.weatherSteps(c,{...o,history_minutes:10},'forecast',NOW),/invalid capture/);
+  assert.throws(()=>sp.weatherSteps(c,{...o,forecast_minutes:10080},'forecast',NOW),/range unavailable/);
+  assert.throws(()=>sp.weatherSteps({timestamps:[NOW]},o,'forecast',NOW),/range unavailable/);
+  assert.strictEqual(sp.currentWeather(calendar,'observed',NOW),NOW);
+});
+test('quiescence requires requested actual product readback', () => {
+  const state={timestamp:NOW,tilesPending:0,noData:false,overlay:'wind',model:'gfs'};
+  assert.strictEqual(sp.stepQuiet(state,NOW,'wind',0,'ecmwf'),false);
+  assert.strictEqual(sp.stepQuiet(state,NOW,'wind',0,'gfs'),true);
+});
