@@ -13,6 +13,14 @@ msgstr ""
 "Language-Team: \n"
 "Plural-Forms: \n"
 
+#: src/pages/WindyWeather.tsx
+msgid " · Regional"
+msgstr " · Regional"
+
+#: src/pages/WindyFillDialog.tsx
+msgid " copy"
+msgstr " copy"
+
 #: src/pages/approved/SourcesSurface.tsx
 msgid "— dark"
 msgstr "— dark"
@@ -175,10 +183,31 @@ msgstr "{0} failed before save; original slot remains attached."
 msgid "{0} frames · {1} s"
 msgstr "{0} frames · {1} s"
 
+#. placeholder {0}: n / 60
+#: src/pages/WindyWeather.tsx
+msgid "{0} h"
+msgstr "{0} h"
+
+#. placeholder {0}: draft.forecast/60
+#: src/pages/WindyFillDialog.tsx
+msgid "{0} h forecast"
+msgstr "{0} h forecast"
+
+#. placeholder {0}: draft.forecast/60
+#: src/pages/WindyFillDialog.tsx
+msgid "{0} h total"
+msgstr "{0} h total"
+
 #. placeholder {0}: row.id
 #: src/components/switcher/KeyerPanel.tsx
 msgid "{0} is on air: this fill/key change needs explicit confirmation to allow it."
 msgstr "{0} is on air: this fill/key change needs explicit confirmation to allow it."
+
+#. placeholder {0}: draft.history
+#. placeholder {1}: draft.forecast
+#: src/pages/WindyFillDialog.tsx
+msgid "{0} min history · {1} min prediction"
+msgstr "{0} min history · {1} min prediction"
 
 #. placeholder {0}: stats.dropped
 #: src/events/JournalPanel.tsx
@@ -230,6 +259,13 @@ msgstr "{0} shown"
 msgid "{0} today weather"
 msgstr "{0} today weather"
 
+#. placeholder {0}: clip.steps_kept
+#. placeholder {1}: clip.frame_ms
+#. placeholder {2}: clip.end_hold_ms
+#: src/pages/WindyRecording.tsx
+msgid "{0} weather images · {1} ms per step · {2} ms end hold"
+msgstr "{0} weather images · {1} ms per step · {2} ms end hold"
+
 #. placeholder {0}: preset.width
 #. placeholder {1}: preset.height
 #: src/pages/OutputFormatFields.tsx
@@ -239,6 +275,10 @@ msgstr "{0}×{1} cover centre"
 #: src/pages/OutputAudioRow.tsx
 msgid "{choiceLabel} → {costLine}"
 msgstr "{choiceLabel} → {costLine}"
+
+#: src/pages/WindyWeather.tsx
+msgid "{count} models"
+msgstr "{count} models"
 
 #: src/pages/DevicesPage.tsx
 msgid "{desired} (desired)"
@@ -306,6 +346,10 @@ msgstr "{label} to {0}: {1}"
 #: src/devices/lastSeen.tsx
 msgid "{minutes} min ago"
 msgstr "{minutes} min ago"
+
+#: src/pages/WindyWeather.tsx
+msgid "{n} min"
+msgstr "{n} min"
 
 #: src/events/SourceEventsButton.tsx
 msgid "{offset} s against this host"
@@ -590,6 +634,10 @@ msgstr "0 alerts"
 msgid "1 — pick a destination"
 msgstr "1 — pick a destination"
 
+#: src/pages/WindyWeather.tsx
+msgid "1 model"
+msgstr "1 model"
+
 #: src/pages/LicencePage.tsx
 msgid "1. Export the challenge"
 msgstr "1. Export the challenge"
@@ -625,6 +673,10 @@ msgstr "24-hour HH:MM:SS in the timezone below."
 #: src/layout/components/LayoutEditor.tsx
 msgid "3×3"
 msgstr "3×3"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "32 sessions saved. Delete a session to create another."
+msgstr "32 sessions saved. Delete a session to create another."
 
 #: src/pages/AudioPage.tsx
 msgid "5.1 surround"
@@ -977,6 +1029,18 @@ msgstr "Account ID"
 #: src/pages/SettingsPage.tsx
 msgid "Account set"
 msgstr "Account set"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Accumulated total"
+msgstr "Accumulated total"
+
+#: src/pages/WindyWeather.tsx
+msgid "Accumulation"
+msgstr "Accumulation"
+
+#: src/pages/WindyWeather.tsx
+msgid "Accumulation period"
+msgstr "Accumulation period"
 
 #: src/pages/DeviceDetailPage.tsx
 msgid "achieved tier not measured yet"
@@ -2188,9 +2252,17 @@ msgstr "Broadcast area"
 msgid "Browse IPTV-ORG"
 msgstr "Browse IPTV-ORG"
 
+#: src/pages/WindyWeather.tsx
+msgid "Browse layers"
+msgstr "Browse layers"
+
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Browser publish/play, live preview"
 msgstr "Browser publish/play, live preview"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Browser storage unavailable."
+msgstr "Browser storage unavailable."
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Browser storage unavailable. Draft not saved."
@@ -2784,6 +2856,10 @@ msgstr "Choose a feed and plan it first"
 msgid "Choose a feed…"
 msgstr "Choose a feed…"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Choose a name and save your copy."
+msgstr "Choose a name and save your copy."
+
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Choose a salvo first"
 msgstr "Choose a salvo first"
@@ -2797,9 +2873,18 @@ msgstr "Choose a salvo…"
 msgid "Choose a source"
 msgstr "Choose a source"
 
+#. placeholder {0}: limit / 60
+#: src/pages/WindyWeather.tsx
+msgid "Choose a supported weather interval up to {0} hours."
+msgstr "Choose a supported weather interval up to {0} hours."
+
 #: src/cast/CastLauncher.tsx
 msgid "Choose a TV…"
 msgstr "Choose a TV…"
+
+#: src/pages/WindyWeather.tsx
+msgid "Choose a weather layer"
+msgstr "Choose a weather layer"
 
 #: src/pages/OutputAudioRow.tsx
 msgid "Choose an audio feed and plan it first"
@@ -3301,6 +3386,10 @@ msgstr "Confirm a program-affecting take?"
 #: src/pages/OutputFeedRow.tsx
 msgid "Confirm a take on a Program output?"
 msgstr "Confirm a take on a Program output?"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Confirm delete"
+msgstr "Confirm delete"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Confirm load & cue"
@@ -4163,9 +4252,17 @@ msgstr "Current"
 msgid "Current clip unknown"
 msgstr "Current clip unknown"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Current conditions"
+msgstr "Current conditions"
+
 #: src/pages/DeviceDetailPage.tsx
 msgid "Current mode: {currentMode}"
 msgstr "Current mode: {currentMode}"
+
+#: src/pages/WindyWeather.tsx
+msgid "Current model frame"
+msgstr "Current model frame"
 
 #: src/pages/OutputsPage.tsx
 msgid "Custom codec name"
@@ -4461,6 +4558,10 @@ msgstr "Delete this relay? Active clients can disconnect. Imported resources als
 #: src/resources/CrudPage.tsx
 msgid "Delete this resource?"
 msgstr "Delete this resource?"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Delete…"
+msgstr "Delete…"
 
 #: src/pages/OutputsPage.tsx
 #: src/resources/CrudPage.tsx
@@ -4900,6 +5001,10 @@ msgstr "DTLS transport failed."
 #: src/pages/SourcesPage.tsx
 msgid "Dual (analogue face + digital readout)"
 msgstr "Dual (analogue face + digital readout)"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Duplicate"
+msgstr "Duplicate"
 
 #: src/components/broadcast/library/MetadataInspector.tsx
 #: src/events/SourceEventsButton.tsx
@@ -5760,9 +5865,29 @@ msgstr "Force lamp"
 msgid "Forced CVT-RB timing (EDID-less screen)"
 msgstr "Forced CVT-RB timing (EDID-less screen)"
 
+#: src/pages/WindyRecording.tsx
+msgid "forecast"
+msgstr "forecast"
+
+#: src/pages/WindyWeather.tsx
+msgid "Forecast {label}"
+msgstr "Forecast {label}"
+
 #: src/pages/graphics/DataView.tsx
 msgid "Forecast area code (aac)"
 msgstr "Forecast area code (aac)"
+
+#: src/pages/WindyWeather.tsx
+msgid "Forecast horizon"
+msgstr "Forecast horizon"
+
+#: src/pages/WindyWeather.tsx
+msgid "Forecast hours"
+msgstr "Forecast hours"
+
+#: src/pages/WindyWeather.tsx
+msgid "Forecast model"
+msgstr "Forecast model"
 
 #: src/pages/graphics/DataView.tsx
 msgid "Forecast product"
@@ -5807,8 +5932,8 @@ msgid "Frame rate must be an exact rational like 30000/1001 — not a decimal."
 msgstr "Frame rate must be an exact rational like 30000/1001 — not a decimal."
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Frame the map"
-msgstr "Frame the map"
+msgid "Frame valid"
+msgstr "Frame valid"
 
 #: src/pages/SyncGroupsPage.tsx
 msgid "Frame-accurate"
@@ -6266,6 +6391,22 @@ msgstr "High contrast"
 msgid "Higher priority is shed last under load."
 msgstr "Higher priority is shed last under load."
 
+#: src/pages/WindyRecording.tsx
+msgid "history"
+msgstr "history"
+
+#: src/pages/WindyWeather.tsx
+msgid "History"
+msgstr "History"
+
+#: src/pages/WindyWeather.tsx
+msgid "History {label}"
+msgstr "History {label}"
+
+#: src/pages/WindyWeather.tsx
+msgid "History + nowcast"
+msgstr "History + nowcast"
+
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "HLS (HTTP Live Streaming) delivers video as a playlist of small media segments over plain HTTP. That makes it the most firewall-friendly and scalable transport — any web server or CDN can fan it out to thousands of viewers — at the cost of latency: a player typically starts several segments behind the live edge, so 6–30 seconds of delay is normal. Low-Latency HLS (LL-HLS) publishes partial segments and lets players request the next part before it is complete, bringing latency down to roughly 2–5 seconds while keeping HTTP delivery."
 msgstr "HLS (HTTP Live Streaming) delivers video as a playlist of small media segments over plain HTTP. That makes it the most firewall-friendly and scalable transport — any web server or CDN can fan it out to thousands of viewers — at the cost of latency: a player typically starts several segments behind the live edge, so 6–30 seconds of delay is normal. Low-Latency HLS (LL-HLS) publishes partial segments and lets players request the next part before it is complete, bringing latency down to roughly 2–5 seconds while keeping HTTP delivery."
@@ -6318,6 +6459,11 @@ msgstr "Hold cue"
 #: src/components/switcher/KeyerPanel.tsx
 msgid "Hold last good"
 msgstr "Hold last good"
+
+#. placeholder {0}: (draft.frames / draft.fps).toFixed(1)
+#: src/pages/WindyFillDialog.tsx
+msgid "Hold on VT: {0} s"
+msgstr "Hold on VT: {0} s"
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Horizontal wipe"
@@ -7640,6 +7786,10 @@ msgstr "Location"
 msgid "Location id"
 msgstr "Location id"
 
+#: src/pages/WindyWeather.tsx
+msgid "Location index unavailable. Use coordinates."
+msgstr "Location index unavailable. Use coordinates."
+
 #: src/cast/StatsForNerds.tsx
 msgid "locked"
 msgstr "locked"
@@ -7707,8 +7857,8 @@ msgid "Loop default"
 msgstr "Loop default"
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Loop timing"
-msgstr "Loop timing"
+msgid "Loop playback"
+msgstr "Loop playback"
 
 #: src/components/switcher/KeyerPanel.tsx
 msgid "Loss policy"
@@ -8131,6 +8281,18 @@ msgstr "mode {0} — {1}"
 msgid "Mode change accepted"
 msgstr "Mode change accepted"
 
+#: src/pages/WindyRecording.tsx
+msgid "Model"
+msgstr "Model"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Model forecast"
+msgstr "Model forecast"
+
+#: src/pages/WindyWeather.tsx
+msgid "Models depend on your map centre. External tools open in Windy, outside the recorder."
+msgstr "Models depend on your map centre. External tools open in Windy, outside the recorder."
+
 #: src/pages/docs/concepts/CodecsPage.tsx
 msgid "Modern GPUs and SoCs contain dedicated video engines — separate silicon for decode and encode that runs at a fraction of the power of a CPU doing the same work. Conspect uses them through each platform's standard interface: NVDEC/NVENC on NVIDIA, VAAPI on Intel and AMD (including Quick Sync), and VideoToolbox on Apple Silicon. With acceleration, decoding a wall of sources and encoding the canvas leaves the CPU almost idle; without it, a handful of HD decodes can saturate a machine."
 msgstr "Modern GPUs and SoCs contain dedicated video engines — separate silicon for decode and encode that runs at a fraction of the power of a CPU doing the same work. Conspect uses them through each platform's standard interface: NVDEC/NVENC on NVIDIA, VAAPI on Intel and AMD (including Quick Sync), and VideoToolbox on Apple Silicon. With acceleration, decoding a wall of sources and encoding the canvas leaves the CPU almost idle; without it, a handful of HD decodes can saturate a machine."
@@ -8302,9 +8464,17 @@ msgstr "Name"
 msgid "Name (optional)"
 msgstr "Name (optional)"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Name already in use. Choose another name or open that session."
+msgstr "Name already in use. Choose another name or open that session."
+
 #: src/pages/OutputFormatFields.tsx
 msgid "Name must be at most 64 printable characters, no quotes."
 msgstr "Name must be at most 64 printable characters, no quotes."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Name this session"
+msgstr "Name this session"
 
 #: src/iptv/IptvOrgPage.tsx
 msgid "Name, network or title"
@@ -8742,6 +8912,10 @@ msgstr "No match"
 msgid "No matching place."
 msgstr "No matching place."
 
+#: src/pages/WindyWeather.tsx
+msgid "No matching weather layers."
+msgstr "No matching weather layers."
+
 #: src/iptv/Badges.tsx
 msgid "No media"
 msgstr "No media"
@@ -8861,6 +9035,10 @@ msgstr "No runtime status yet."
 #: src/pages/SalvosPage.tsx
 msgid "No salvos are defined yet."
 msgstr "No salvos are defined yet."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "No saved sessions yet. Name your view and choose Save session."
+msgstr "No saved sessions yet. Name your view and choose Save session."
 
 #: src/pages/WindyFillDialog.tsx
 msgid "No schedule"
@@ -9211,6 +9389,10 @@ msgstr "Notifications"
 msgid "Notify — tell me about upstream changes"
 msgstr "Notify — tell me about upstream changes"
 
+#: src/pages/WindyWeather.tsx
+msgid "Now"
+msgstr "Now"
+
 #: src/pages/approved/ShowPage.tsx
 msgid "Now — rundown live"
 msgstr "Now — rundown live"
@@ -9289,6 +9471,7 @@ msgstr "Observing: HLS cue/DATERANGE, SCTE-35 and timed ID3 are watched for this
 #: src/components/TallyLampBadge.tsx
 #: src/pages/DataPage.tsx
 #: src/pages/MeshPage.tsx
+#: src/pages/WindyWeather.tsx
 msgid "Off"
 msgstr "Off"
 
@@ -9403,6 +9586,14 @@ msgstr "On signal loss"
 #: src/pages/AccountPage.tsx
 msgid "on the Licence screen."
 msgstr "on the Licence screen."
+
+#: src/pages/WindyWeather.tsx
+msgid "One accumulated total, not an evolving forecast."
+msgstr "One accumulated total, not an evolving forecast."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "One accumulated total. This recording holds the same weather interval."
+msgstr "One accumulated total. This recording holds the same weather interval."
 
 #: src/devices/DeviceStateBadge.tsx
 msgid "Online"
@@ -9679,6 +9870,10 @@ msgstr "Output: {0} ({1})"
 #: src/pages/OutputsPage.tsx
 msgid "Outputs"
 msgstr "Outputs"
+
+#: src/pages/WindyWeather.tsx
+msgid "Outside coverage — select a model"
+msgstr "Outside coverage — select a model"
 
 #: src/pages/LoudnessMeter.tsx
 msgid "Over ceiling"
@@ -10149,6 +10344,11 @@ msgstr "Pre-roll"
 msgid "Précis"
 msgstr "Précis"
 
+#. placeholder {0}: preview.data?.future ?? 0
+#: src/pages/WindyFillDialog.tsx
+msgid "Prediction frames: {0}"
+msgstr "Prediction frames: {0}"
+
 #: src/pages/WindyRecording.tsx
 msgid "Premium"
 msgstr "Premium"
@@ -10488,10 +10688,13 @@ msgstr "Program-output timing is designed to remain independent of this device: 
 msgid "Promote this ephemeral session to a permanent managed Cast device."
 msgstr "Promote this ephemeral session to a permanent managed Cast device."
 
-#: src/pages/WindyFillDialog.tsx
 #: src/pages/WindyRecording.tsx
 msgid "Proportional to radar time"
 msgstr "Proportional to radar time"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Proportional to weather time"
+msgstr "Proportional to weather time"
 
 #: src/iptv/IptvOrgPage.tsx
 msgid "Protocol"
@@ -10583,7 +10786,6 @@ msgstr "Question"
 msgid "Queued remote actions you can cancel locally, and the immutable account audit trail."
 msgstr "Queued remote actions you can cancel locally, and the immutable account audit trail."
 
-#: src/pages/WindyFillDialog.tsx
 #: src/pages/WindyRecording.tsx
 msgid "Radar"
 msgstr "Radar"
@@ -10592,9 +10794,9 @@ msgstr "Radar"
 msgid "Radar (UTC)"
 msgstr "Radar (UTC)"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Radar steps"
-msgstr "Radar steps"
+#: src/pages/WindyWeather.tsx
+msgid "Radar prediction"
+msgstr "Radar prediction"
 
 #: src/iptv/IptvOrgPage.tsx
 msgid "Radius"
@@ -10816,6 +11018,10 @@ msgstr "Recording details"
 #: src/pages/WindyRecording.tsx
 msgid "Recording ID"
 msgstr "Recording ID"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Recording length"
+msgstr "Recording length"
 
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Recovered"
@@ -11144,6 +11350,10 @@ msgstr "Request headers"
 #: src/vision/VisualRouting.tsx
 msgid "Request submitted"
 msgstr "Request submitted"
+
+#: src/pages/WindyRecording.tsx
+msgid "Requested"
+msgstr "Requested"
 
 #: src/pages/OutputsPage.tsx
 msgid "Requested (config)"
@@ -11650,6 +11860,10 @@ msgstr "Sample rate (Hz)"
 msgid "Samples too slow. Watch fewer inputs."
 msgstr "Samples too slow. Watch fewer inputs."
 
+#: src/pages/WindyWeather.tsx
+msgid "Satellite prediction"
+msgstr "Satellite prediction"
+
 #: src/components/broadcast/library/VTReferenceSummary.tsx
 #: src/pages/CastPage.tsx
 #: src/pages/IptvPage.tsx
@@ -11715,6 +11929,10 @@ msgstr "Save schedule"
 msgid "Save schedule…"
 msgstr "Save schedule…"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Save session"
+msgstr "Save session"
+
 #: src/layout/components/GridLayoutEditor.tsx
 #: src/layout/components/LayoutEditor.tsx
 msgid "Save stores this layout for later use. Save & apply stores it, then asks the running engine to use it now. Saved layouts are not separate live renderers."
@@ -11742,6 +11960,10 @@ msgstr "Saved {0}"
 msgid "saved {0} dB"
 msgstr "saved {0} dB"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Saved {name} in this browser. Schedule unchanged."
+msgstr "Saved {name} in this browser. Schedule unchanged."
+
 #: src/pages/AudioPage.tsx
 msgid "Saved and applied live: the program mix is now following the new routing."
 msgstr "Saved and applied live: the program mix is now following the new routing."
@@ -11759,6 +11981,10 @@ msgstr "Saved as device"
 #: src/components/broadcast/library/VTReferenceSummary.tsx
 msgid "Saved asset {0}"
 msgstr "Saved asset {0}"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Saved sessions"
+msgstr "Saved sessions"
 
 #: src/pages/AudioPage.tsx
 msgid "Saved state with real input meters (pre-fader). Tap a channel to ride its strip."
@@ -11862,9 +12088,21 @@ msgstr "Search feeds"
 msgid "Search feeds…"
 msgstr "Search feeds…"
 
+#: src/pages/WindyWeather.tsx
+msgid "Search layers"
+msgstr "Search layers"
+
+#: src/pages/WindyWeather.tsx
+msgid "Search layers…"
+msgstr "Search layers…"
+
 #: src/components/broadcast/library/LibraryBrowser.tsx
 msgid "Search library assets"
 msgstr "Search library assets"
+
+#: src/pages/WindyWeather.tsx
+msgid "Search locations"
+msgstr "Search locations"
 
 #: src/pages/docs/DocsSearch.tsx
 msgid "Search results"
@@ -11877,6 +12115,10 @@ msgstr "Search sources by name"
 #: src/pages/approved/SourcesSurface.tsx
 msgid "Search sources…"
 msgstr "Search sources…"
+
+#: src/pages/WindyWeather.tsx
+msgid "Search towns and cities…"
+msgstr "Search towns and cities…"
 
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "Secure Reliable Transport — an open-source UDP protocol for carrying streams across unmanaged networks. It repairs packet loss by retransmission inside a configurable latency window and encrypts with AES, making it the standard choice for contribution over the internet."
@@ -12099,6 +12341,14 @@ msgstr "Serve the playlist and guide"
 msgid "Serves the canvas at a <0>mount</0> with a <1>latency_profile</1> hint."
 msgstr "Serves the canvas at a <0>mount</0> with a <1>latency_profile</1> hint."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Session name"
+msgstr "Session name"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Sessions are saved in this browser only. Update the schedule separately."
+msgstr "Sessions are saved in this browser only. Update the schedule separately."
+
 #: src/pages/RoutingPage.tsx
 msgid "Set a channel count to route onto a discrete track; leave it blank to route onto the named program-bus channel."
 msgstr "Set a channel count to route onto a discrete track; leave it blank to route onto the named program-bus channel."
@@ -12122,6 +12372,10 @@ msgstr "Set at start"
 #: src/pages/CastPage.tsx
 msgid "Set the receiver volume"
 msgstr "Set the receiver volume"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Set up schedule…"
+msgstr "Set up schedule…"
 
 #: src/pages/CastPage.tsx
 msgid "Set volume"
@@ -12579,6 +12833,10 @@ msgstr "Starting the source… it was idle because nothing was using it."
 #: src/components/SourceDemandBadge.tsx
 msgid "Starting: {startingPhase}"
 msgstr "Starting: {startingPhase}"
+
+#: src/pages/WindyWeather.tsx
+msgid "Starts at the nearest model time. One hour needs hourly data; actual times appear in the preview."
+msgstr "Starts at the nearest model time. One hour needs hourly data; actual times appear in the preview."
 
 #: src/cast/ActiveCastCard.tsx
 #: src/pages/AlarmsPage.tsx
@@ -13923,6 +14181,10 @@ msgstr "The same 8-bit pixel can use two different scales. <0>Limited (\"TV\") r
 msgid "The schedule will be replaced after load."
 msgstr "The schedule will be replaced after load."
 
+#: src/pages/WindyWeather.tsx
+msgid "The selected model does not cover this location."
+msgstr "The selected model does not cover this location."
+
 #: src/api/keyers.ts
 msgid "The server returned an invalid keyer operation id"
 msgstr "The server returned an invalid keyer operation id"
@@ -14110,6 +14372,10 @@ msgstr "This browser is the Cast sender; the TV fetches the stream straight from
 #: src/pages/WindyFillDialog.tsx
 msgid "This browser only. Does not change playback or the schedule."
 msgstr "This browser only. Does not change playback or the schedule."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "This browser only. Open a session to edit or rename it. Opening does not affect VT playback or its schedule."
+msgstr "This browser only. Open a session to edit or rename it. Opening does not affect VT playback or its schedule."
 
 #: src/api/castStreams.ts
 msgid "This cast output cannot be routed to another feed."
@@ -14897,6 +15163,10 @@ msgstr "Upcoming"
 msgid "Update credentials"
 msgstr "Update credentials"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Update schedule…"
+msgstr "Update schedule…"
+
 #: src/pages/AudioPage.tsx
 msgid "Updated outputs:"
 msgstr "Updated outputs:"
@@ -14973,10 +15243,6 @@ msgstr "Use decode target"
 msgid "Use Premium authenticated capture"
 msgstr "Use Premium authenticated capture"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Use radar steps instead"
-msgstr "Use radar steps instead"
-
 #: src/devices/FromDevice.tsx
 msgid "Use stream"
 msgstr "Use stream"
@@ -14984,6 +15250,10 @@ msgstr "Use stream"
 #: src/pages/SourcesPage.tsx
 msgid "Use the source wall-clock when trusted"
 msgstr "Use the source wall-clock when trusted"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Use weather frames instead"
+msgstr "Use weather frames instead"
 
 #: src/pages/SystemPage.tsx
 msgid "Used"
@@ -15290,9 +15560,29 @@ msgstr "Watchdog: restore after (seconds)"
 msgid "Watching"
 msgstr "Watching"
 
+#: src/pages/WindyRecording.tsx
+msgid "Weather (UTC)"
+msgstr "Weather (UTC)"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Weather frames"
+msgstr "Weather frames"
+
 #: src/pages/graphics/DataView.tsx
 msgid "Weather is unavailable: this server does not provide it yet (backend not deployed)."
 msgstr "Weather is unavailable: this server does not provide it yet (backend not deployed)."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Weather layer"
+msgstr "Weather layer"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Weather range"
+msgstr "Weather range"
+
+#: src/pages/WindyWeather.tsx
+msgid "Weather time"
+msgstr "Weather time"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Web capture is not provisioned on this server."
@@ -15542,18 +15832,13 @@ msgstr "Width (px)"
 msgid "Width and height must both be even numbers from 16 to 8192, at most 3840 × 2160 pixels in area."
 msgstr "Width and height must both be even numbers from 16 to 8192, at most 3840 × 2160 pixels in area."
 
-#: src/pages/WindyFillDialog.tsx
-#: src/pages/WindyRecording.tsx
-msgid "Wind"
-msgstr "Wind"
-
-#: src/pages/WindyFillDialog.tsx
-msgid "Wind only supports realtime capture."
-msgstr "Wind only supports realtime capture."
-
 #: src/pages/SupportPage.tsx
 msgid "Window"
 msgstr "Window"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Windy"
+msgstr "Windy"
 
 #: src/pages/SettingsPage.tsx
 msgid "Windy account not saved"
@@ -15571,6 +15856,10 @@ msgstr "Windy account saved"
 msgid "Windy email"
 msgstr "Windy email"
 
+#: src/pages/WindyWeather.tsx
+msgid "Windy nowcast ends at one hour. For longer forecasts choose a model layer."
+msgstr "Windy nowcast ends at one hour. For longer forecasts choose a model layer."
+
 #: src/pages/SettingsPage.tsx
 msgid "Windy password"
 msgstr "Windy password"
@@ -15582,6 +15871,10 @@ msgstr "Windy studio"
 #: src/pages/WindyFillDialog.tsx
 msgid "Windy terms"
 msgstr "Windy terms"
+
+#: src/pages/WindyWeather.tsx
+msgid "Windy tool"
+msgstr "Windy tool"
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Wipe border colour"
