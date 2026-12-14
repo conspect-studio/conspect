@@ -322,16 +322,13 @@ struct Session {
 
 fn compose_unless_fenced<T>(
     factory: &Arc<SubscriptionFactory>,
-    failed_for: &Option<(Arc<SubscriptionFactory>, u64)>,
+    failed_for: Option<&(Arc<SubscriptionFactory>, u64)>,
     compose: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
     let generation = factory.generation();
-    if failed_for
-        .as_ref()
-        .is_some_and(|(failed, failed_generation)| {
-            Arc::ptr_eq(failed, factory) && *failed_generation == generation
-        })
-    {
+    if failed_for.is_some_and(|(failed, failed_generation)| {
+        Arc::ptr_eq(failed, factory) && *failed_generation == generation
+    }) {
         return None;
     }
     compose()
@@ -395,7 +392,7 @@ impl Run {
                 // failure; editing cells must not restart known-failed work.
             }
             let picture = if session.is_none() {
-                compose_unless_fenced(factory, &failed_for, || {
+                compose_unless_fenced(factory, failed_for.as_ref(), || {
                     compose(&self.config, &self.cells, &self.stores)
                 })
             } else {
@@ -681,7 +678,7 @@ mod tests {
         let failed_for = Some((current.clone(), current.generation()));
         let mut composes = 0;
 
-        assert!(compose_unless_fenced(&current, &failed_for, || {
+        assert!(compose_unless_fenced(&current, failed_for.as_ref(), || {
             composes += 1;
             Some(())
         })
@@ -696,14 +693,14 @@ mod tests {
         let failed_for = Some((first.clone(), first.generation()));
         let mut composes = 0;
 
-        assert!(compose_unless_fenced(&first, &failed_for, || {
+        assert!(compose_unless_fenced(&first, failed_for.as_ref(), || {
             composes += 1;
             Some(())
         })
         .is_none());
         assert_eq!(composes, 0, "same factory must be fenced before compose");
         assert_eq!(
-            compose_unless_fenced(&replacement, &failed_for, || {
+            compose_unless_fenced(&replacement, failed_for.as_ref(), || {
                 composes += 1;
                 Some(())
             }),
