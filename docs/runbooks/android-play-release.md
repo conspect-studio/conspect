@@ -65,7 +65,11 @@ provision and verify an independently scoped credential that cannot write arbitr
 - `--dry-run` and `--verify` exclude each other.
 
 These checks do not protect against another process that runs as the publisher's user during a command. Run the
-publisher on a runner that no other job shares. These windows remain open:
+publisher on a runner that no other job shares. The workflow runs each job on a GitHub-hosted runner, which is a
+separate virtual machine for each job. Its `concurrency` group, with `cancel-in-progress: false`, lets only one
+release run be active at a time and does not cancel that run for a newer one. Only one run waits: a newer run
+cancels and replaces an older waiting run, so re-run that tag if it is still needed. The group does not cover a
+publisher command that runs outside the workflow. These windows remain open:
 
 - A file placed at a temporary row name or at the evidence name between the identity check and the unlink is removed.
 - An evidence parent that moves into the ledger checkout and back between two checks is not detected. Any process can
