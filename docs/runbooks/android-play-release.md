@@ -251,10 +251,30 @@ stops if the old key no longer reaches the ledger.
 )
 ```
 
-Then delete the new deploy key with `gh repo deploy-key delete <new key ID>`, keep its document until the cause is
-known, and start again at step 1.
+Then revoke the replacement key. Take its ID from
+`gh repo deploy-key list -R conspect-studio/conspect-android-ledger --json id,title`: it is the key titled
+`conspect-release <stamp>`, with the stamp at the end of the new document name. The block refuses any other key.
 
-**Compromised old key.** Do not wait and do not roll back to it. Delete its deploy key first, then run steps 1 and 2.
+```sh
+(
+  set -euo pipefail
+  ledger=conspect-studio/conspect-android-ledger
+  : "${new_id:?set new_id to the replacement deploy key ID}" "${stamp:?set stamp to the replacement key stamp}"
+  keys="$(gh repo deploy-key list -R "$ledger" --json id,title --jq '.[] | "\(.id) \(.title)"')"
+  grep -qxF "$new_id conspect-release $stamp" <<<"$keys" || { echo "$new_id is not the replacement key"; exit 1; }
+  gh repo deploy-key delete "$new_id" -R "$ledger" || echo "delete result unknown; reading the list"
+  ids="$(gh repo deploy-key list -R "$ledger" --json id --jq '.[].id')"
+  if grep -qxF "$new_id" <<<"$ids"; then echo "deploy key $new_id is still registered"; exit 1; fi
+  echo "deploy key $new_id is absent"
+)
+```
+
+Start again at step 1 only after `deploy key <ID> is absent`. Keep the replacement document until the cause is known.
+
+**Compromised old key.** Do not wait and do not roll back to it. First run
+`gh repo deploy-key delete <old key ID> -R conspect-studio/conspect-android-ledger`, check that
+`gh repo deploy-key list -R conspect-studio/conspect-android-ledger --json id,title` succeeds and no longer shows that
+ID, then run steps 1 and 2.
 Until the new secret works, a release run fails at the ledger checkout and writes nothing.
 
 ## Bootstrap state (2026-12-01)
