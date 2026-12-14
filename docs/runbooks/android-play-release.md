@@ -91,20 +91,33 @@ fixed by a higher code; never re-use a code.
 The workflow token and any `contents: write` credential on `conspect-studio/conspect` can write every branch there.
 So the ledger is a separate private repository, written with a deploy key: GitHub limits a deploy key to the one
 repository that holds it. These steps are not yet done. As a repository administrator with GitHub SSH access, save
-the block to a file and run it with `bash` on a trusted machine. It stops at the first failed check.
+the block to a file and run it with `bash` on a trusted machine, signed in to `gh` and `op`. It stops at the first
+failed check. It deletes nothing: the key stays in the work directory until you run
+[the key cleanup](#delete-the-local-key-copy) yourself.
 
 ```sh
 set -euo pipefail
 src=conspect-studio/conspect
 ledger=conspect-studio/conspect-android-ledger
-work="$(mktemp -d)"; cd "$work"; umask 077
+umask 077
+work="$(mktemp -d)"; cd "$work"
+echo "work directory: $work"
 
 # 1. Create the repository and move the existing branch with its history. Never force-push.
 gh repo create "$ledger" --private --disable-wiki --disable-issues
 git clone --bare --single-branch --branch android-release-ledger "git@github.com:$src.git" seed.git
 git -C seed.git push "git@github.com:$ledger.git" android-release-ledger:android-release-ledger
-[ "$(git ls-remote "git@github.com:$src.git" refs/heads/android-release-ledger | cut -f1)" = \
-  "$(git ls-remote "git@github.com:$ledger.git" refs/heads/android-release-ledger | cut -f1)" ]
+# Both lookups must succeed and return a commit ID. Two failed lookups must never compare as equal.
+tip() {
+  local out
+  out="$(git ls-remote --exit-code "git@github.com:$1.git" refs/heads/android-release-ledger)" || return 1
+  out="${out%%$'\t'*}"
+  [[ "$out" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  printf '%s\n' "$out"
+}
+src_tip="$(tip "$src")" || { echo "no ledger branch commit read from $src"; exit 1; }
+ledger_tip="$(tip "$ledger")" || { echo "no ledger branch commit read from $ledger"; exit 1; }
+[ "$src_tip" = "$ledger_tip" ] || { echo "ledger tips differ: $src_tip $ledger_tip"; exit 1; }
 
 # 2. Create the deploy key and register it on the ledger repository only.
 ssh-keygen -q -t ed25519 -N '' -C conspect-android-ledger -f key
@@ -118,10 +131,28 @@ grep -F "Hi $ledger!" <<<"$greeting"
 GIT_SSH_COMMAND="$only" git ls-remote "git@github.com:$ledger.git" >/dev/null
 if GIT_SSH_COMMAND="$only" git ls-remote "git@github.com:$src.git"; then echo "key reaches $src"; exit 1; fi
 
-# 4. Store the private key, then remove the local copies.
+# 4. Back up the private key in 1Password, read the backup back, then store the environment secret.
+op document create key --vault Aperim --title 'Conspect Android Ledger Deploy Key' >/dev/null
+op document get 'Conspect Android Ledger Deploy Key' --vault Aperim | cmp - key
 gh secret set ANDROID_LEDGER_DEPLOY_KEY -R "$src" --env play-internal < key
-# Also store `key` in 1Password `Aperim` / `Conspect Android Ledger Deploy Key`.
-rm -f key key.pub
+echo "backup verified; the local key is still in $work"
+```
+
+### Delete the local key copy
+
+This is a separate command that you start yourself, never a part of the provisioning block. Run it only after that
+block ended with `backup verified`. It reads the 1Password backup again and deletes only if the bytes are equal and
+you type `delete`. If it refuses, keep the files and repair the backup first.
+
+```sh
+(
+  set -euo pipefail
+  cd "${work:?set work to the directory that the provisioning block printed}"
+  op document get 'Conspect Android Ledger Deploy Key' --vault Aperim | cmp - key
+  read -r -p "The 1Password backup equals $work/key. Type delete to remove the local copy: " answer
+  [ "$answer" = delete ]
+  rm -- key key.pub
+)
 ```
 
 Then add a ruleset on the ledger repository for `android-release-ledger` that blocks deletion and non-fast-forward
@@ -144,8 +175,9 @@ shell with `GIT_CONFIG_GLOBAL=/dev/null`.
 
 Upload key: generate a new PKCS12, request an upload-key reset in Play Console → App integrity, update the
 1Password item fields and the two `play-internal` secrets plus `PLAY_UPLOAD_CERT_SHA256`. Service-account key:
-create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the old key. Ledger deploy key: repeat
-steps 2 to 4 of [Ledger repository](#ledger-repository), then delete the old deploy key.
+create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the old key. Ledger deploy key: in a new
+work directory, repeat steps 2 to 4 of [Ledger repository](#ledger-repository), but replace the existing 1Password
+document with `op document edit` instead of `op document create`. Run the key cleanup, then delete the old deploy key.
 
 ## Bootstrap state (2026-12-01)
 

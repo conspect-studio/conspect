@@ -1,6 +1,7 @@
 """Workflow-level guardrails for Android release secret-bearing jobs."""
 
 from pathlib import Path
+import subprocess
 import unittest
 
 import yaml
@@ -58,6 +59,32 @@ class AndroidReleaseWorkflowSafetyTests(unittest.TestCase):
         self.assertEqual(f"git@github.com:{checkout.get('repository')}.git", pin)
         self.assertEqual(checkout.get("ssh-key"), "${{ secrets.ANDROID_LEDGER_DEPLOY_KEY }}")
         self.assertNotIn("token", checkout)
+
+    def test_an_absent_deploy_key_stops_before_the_ledger_checkout(self):
+        # actions/checkout with an empty `ssh-key` silently uses the workflow token instead.
+        steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["publish"]["steps"]
+        names = [step.get("name") for step in steps]
+        self.assertIn("require the ledger deploy key", names)
+        preflight = names.index("require the ledger deploy key")
+        checkout = names.index("check out the ledger repository")
+        self.assertEqual(preflight + 1, checkout)
+        for step in (steps[preflight], steps[checkout]):
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+        self.assertEqual(steps[preflight]["env"], {"LEDGER_KEY": "${{ secrets.ANDROID_LEDGER_DEPLOY_KEY }}"})
+
+        def run(key):
+            return subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", steps[preflight]["run"]],
+                env={"PATH": "/usr/bin:/bin", "LEDGER_KEY": key}, capture_output=True, text=True,
+            )
+
+        # The action trims its inputs, so a blank key also means the workflow token.
+        for key in ("", " ", "\n\t\n"):
+            self.assertNotEqual(run(key).returncode, 0, repr(key))
+        present = run("not-a-real-key")
+        self.assertEqual(present.returncode, 0, present.stderr)
+        self.assertNotIn("not-a-real-key", present.stdout + present.stderr)
 
 
 if __name__ == "__main__":

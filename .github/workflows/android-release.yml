@@ -227,8 +227,15 @@ jobs:
           ref: ${{ needs.check-tag.outputs.commit }}
           sparse-checkout: clients/androidtv/release
           persist-credentials: false
+      # actions/checkout with an empty `ssh-key` uses the workflow token, so refuse a blank key first.
+      - name: require the ledger deploy key
+        env:
+          LEDGER_KEY: ${{ secrets.ANDROID_LEDGER_DEPLOY_KEY }}
+        run: |
+          set +x
+          [[ "$LEDGER_KEY" =~ [^[:space:]] ]] || { echo "::error::ANDROID_LEDGER_DEPLOY_KEY is not set"; exit 1; }
       # A separate, full checkout of the ledger repository. The deploy key cannot reach any other repository.
-      # A missing key or repository fails the job: there is no fallback to the workflow token or the source.
+      # A missing repository fails the job: there is no fallback to the workflow token or the source.
       - name: check out the ledger repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
