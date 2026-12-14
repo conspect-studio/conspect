@@ -57,6 +57,75 @@ const INITIAL: Draft = {
   maxSteps: 12,
   premium: true,
 };
+interface SavedView {
+  draft: Draft;
+  width: 1280 | 1920;
+}
+function savedView(player: string): SavedView {
+  const fallback: SavedView = { draft: INITIAL, width: 1920 };
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(`conspect.windy.view.${player}`) ?? 'null');
+    if (
+      !saved ||
+      typeof saved !== 'object' ||
+      !('width' in saved) ||
+      (saved.width !== 1280 && saved.width !== 1920) ||
+      !('draft' in saved) ||
+      !saved.draft ||
+      typeof saved.draft !== 'object'
+    )
+      return fallback;
+    const d = saved.draft;
+    if (
+      !(
+        'lat' in d &&
+        typeof d.lat === 'number' &&
+        'lon' in d &&
+        typeof d.lon === 'number' &&
+        'zoom' in d &&
+        typeof d.zoom === 'number' &&
+        'fps' in d &&
+        typeof d.fps === 'number' &&
+        'frames' in d &&
+        typeof d.frames === 'number' &&
+        'maxSteps' in d &&
+        typeof d.maxSteps === 'number' &&
+        'frameMs' in d &&
+        typeof d.frameMs === 'number' &&
+        'endHoldMs' in d &&
+        typeof d.endHoldMs === 'number' &&
+        'premium' in d &&
+        typeof d.premium === 'boolean' &&
+        'overlay' in d &&
+        (d.overlay === 'wind' || d.overlay === 'radar') &&
+        'capture' in d &&
+        (d.capture === 'steps' || d.capture === 'realtime') &&
+        'timing' in d &&
+        (d.timing === 'equal' || d.timing === 'proportional')
+      )
+    )
+      return fallback;
+    return {
+      width: saved.width,
+      draft: {
+        lat: d.lat,
+        lon: d.lon,
+        zoom: d.zoom,
+        fps: d.fps,
+        frames: d.frames,
+        maxSteps: d.maxSteps,
+        frameMs: d.frameMs,
+        endHoldMs: d.endHoldMs,
+        premium: d.premium,
+        overlay: d.overlay,
+        capture: d.capture,
+        timing: d.timing,
+      },
+    };
+  } catch {
+    return fallback;
+  }
+}
 interface Attempt {
   readonly key: string;
   readonly body: CaptureBody;
@@ -143,14 +212,20 @@ export function WindyFillDialog({
   active = true,
 }: WindyFillDialogProps): JSX.Element {
   const { t } = useLingui();
-  const [draft, setDraft] = useState<Draft>(INITIAL);
+  const [initial] = useState(() => savedView(player?.id ?? ''));
+  const [draft, setDraft] = useState<Draft>(initial.draft);
+  const [saved, setSaved] = useState<string>();
+  const [saveError, setSaveError] = useState(false);
+  const [confirmSchedule, setConfirmSchedule] = useState(false);
+  const [savedSchedule, setSavedSchedule] = useState<string>();
+  const [directError, setDirectError] = useState<string>();
   const [terms, setTerms] = useState(false);
   const [custom, setCustom] = useState(false);
   // The identity epoch is deliberately not a persistent key. Never restore a
   // job without its immutable capture request and authenticated session.
   const [jobId, setJobId] = useState<number>();
   const [showMap, setShowMap] = useState(false);
-  const [width, setWidth] = useState<1280 | 1920>(1920);
+  const [width, setWidth] = useState<1280 | 1920>(initial.width);
   const [attempt, setAttempt] = useState<Attempt>();
   const [loadAttempt, setLoadAttempt] = useState<LoadAttempt>();
   const [operation, setOperation] = useState<number>();
@@ -204,27 +279,30 @@ export function WindyFillDialog({
     };
   }, [active, playing, frames, frame]);
   const scheduleStarted = useRef<string | undefined>(undefined);
-  const applySchedule = useCallback((intent: LoadAttempt['schedule']): void => {
-    if (intent.choice === 'keep') return;
-    const callbacks = {
-      onSuccess: () => {
-        setScheduleDone(true);
-        setScheduleError(undefined);
-      },
-      onError: (error: unknown) => {
-        setScheduleError(errorText(error));
-      },
-    };
-    if (intent.choice === 'stop') remove.mutate({ fillId: intent.capture.fill_id }, callbacks);
-    else
-      put.mutate(
-        {
-          fillId: intent.capture.fill_id,
-          body: { minutes: intent.minutes, then: intent.then, capture: intent.capture, start_now: false },
+  const applySchedule = useCallback(
+    (intent: LoadAttempt['schedule']): void => {
+      if (intent.choice === 'keep') return;
+      const callbacks = {
+        onSuccess: () => {
+          setScheduleDone(true);
+          setScheduleError(undefined);
         },
-        callbacks,
-      );
-  }, [put, remove]);
+        onError: (error: unknown) => {
+          setScheduleError(errorText(error));
+        },
+      };
+      if (intent.choice === 'stop') remove.mutate({ fillId: intent.capture.fill_id }, callbacks);
+      else
+        put.mutate(
+          {
+            fillId: intent.capture.fill_id,
+            body: { minutes: intent.minutes, then: intent.then, capture: intent.capture, start_now: false },
+          },
+          callbacks,
+        );
+    },
+    [put, remove],
+  );
   useEffect(() => {
     if (
       !loadAttempt ||
@@ -434,7 +512,88 @@ export function WindyFillDialog({
     !refresh.isPending &&
     !activeSchedule?.in_flight &&
     !preview.isError &&
+    !put.isPending &&
+    !remove.isPending &&
+    !confirmSchedule &&
     !loadAttempt;
+  const signature = JSON.stringify({ draft, width });
+  const scheduleSignature = JSON.stringify({ signature, minutes, scheduleThen });
+  const canSaveSchedule =
+    active &&
+    terms &&
+    available &&
+    !invalid &&
+    !refresh.isPending &&
+    !refresh.isError &&
+    !activeSchedule?.in_flight &&
+    activeSchedule?.source !== 'config' &&
+    scheduleValid &&
+    scheduleChoice === 'replace' &&
+    !loadAttempt &&
+    !put.isPending &&
+    !remove.isPending &&
+    !confirmation;
+  const saveScheduledView = (): void => {
+    if (!canSaveSchedule || !confirmSchedule) return;
+    setConfirmSchedule(false);
+    setDirectError(undefined);
+    setSavedSchedule(undefined);
+    put.mutate(
+      {
+        fillId: windyFillId(playerId),
+        body: {
+          capture: captureBody(),
+          minutes,
+          then: scheduleThen ?? activeSchedule?.then ?? 'cue',
+          start_now: false,
+        },
+      },
+      {
+        onSuccess: () => {
+          setSavedSchedule(scheduleSignature);
+          setScheduleChoice('keep');
+        },
+        onError: (error) => {
+          setDirectError(errorText(error));
+        },
+      },
+    );
+  };
+  const blockedId = `windy-delivery-${playerId}`;
+  const reason =
+    job.data?.failure === 'storage_full'
+      ? t`Capture storage is full. No clip was loaded. Free capture space or ask an administrator, then capture a new preview.`
+      : status === 'failed'
+        ? t`Capture failed. Check the Windy account and map settings, then capture a new preview.`
+        : status === 'uncertain'
+          ? t`The capture result is unknown. Check job status before trying again.`
+          : job.isError
+            ? t`Recheck the capture job before sending to VT.`
+            : running || create.isPending
+              ? t`Wait for the preview to finish.`
+              : load.isPending
+                ? t`Submitting the load…`
+                : loaded
+                  ? t`This preview has already been submitted. Check the load result below.`
+                  : loadError
+                    ? t`Check the load error below. Retry the same load if needed.`
+                    : !terms
+                      ? t`Accept the Windy terms, then capture and review a preview.`
+                      : !staged
+                        ? t`Select Capture new preview before sending to VT.`
+                        : draftChanged
+                          ? t`Settings changed. Capture a new preview before sending to VT.`
+                          : showMap
+                            ? t`Show captured footage to review this clip.`
+                            : preview.isError
+                              ? t`Retry preview or capture again. No clip was loaded.`
+                              : !frames?.length
+                                ? t`Waiting for captured frames…`
+                                : reviewedJob !== jobId
+                                  ? t`Check the loop and select “Review these captured frames” under the preview to enable loading.`
+                                  : put.isPending
+                                    ? t`Wait for the schedule update.`
+                                    : undefined;
   return (
     <div
       className="grid items-start gap-4 text-[#f4f7fb] lg:grid-cols-[minmax(0,2.17fr)_minmax(310px,1fr)]"
@@ -458,15 +617,17 @@ export function WindyFillDialog({
                 alt={t`Captured Windy frame`}
               />
             ) : (
-              active && <WindyStudioMap
-                width={width}
-                lat={draft.lat}
-                lon={draft.lon}
-                zoom={draft.zoom}
-                onChange={(lat, lon, zoom) => {
-                  setDraft((d) => ({ ...d, lat, lon, zoom }));
-                }}
-              />
+              active && (
+                <WindyStudioMap
+                  width={width}
+                  lat={draft.lat}
+                  lon={draft.lon}
+                  zoom={draft.zoom}
+                  onChange={(lat, lon, zoom) => {
+                    setDraft((d) => ({ ...d, lat, lon, zoom }));
+                  }}
+                />
+              )
             )}
           </div>
           {frames?.length && !showMap && reviewedJob !== jobId && (
@@ -837,6 +998,29 @@ export function WindyFillDialog({
               <Trans>Enter valid coordinates, zoom and bounded timing before capturing.</Trans>
             </p>
           )}
+          <button
+            type="button"
+            className={chosen}
+            disabled={invalid}
+            onClick={() => {
+              try {
+                localStorage.setItem(`conspect.windy.view.${playerId}`, signature);
+                setSaved(signature);
+                setSaveError(false);
+              } catch {
+                setSaveError(true);
+              }
+            }}
+          >
+            <Trans>Save local draft</Trans>
+          </button>
+          <p className="text-sm">
+            {saveError
+              ? t`Browser storage unavailable. Draft not saved.`
+              : saved === signature
+                ? t`Draft saved for ${player.name} in this browser.`
+                : t`This browser only. Does not change playback or the schedule.`}
+          </p>
           <label className="text-sm">
             <input
               type="checkbox"
@@ -966,7 +1150,7 @@ export function WindyFillDialog({
           ) : null}
           <fieldset disabled={!!loadAttempt || activeSchedule?.source === 'config'} className="grid min-w-0 gap-2">
             <label className="text-sm">
-              <Trans>Refresh schedule on confirmed load</Trans>
+              <Trans>Refresh schedule</Trans>
               <select
                 className={`${button} mt-1 w-full`}
                 value={scheduleChoice}
@@ -1019,16 +1203,83 @@ export function WindyFillDialog({
               </>
             )}
           </fieldset>
+          {scheduleChoice === 'replace' && activeSchedule?.source !== 'config' && !loadAttempt ? (
+            <>
+              <button
+                type="button"
+                className={chosen}
+                disabled={!canSaveSchedule}
+                onClick={() => {
+                  setConfirmSchedule(true);
+                }}
+              >
+                <Trans>Save schedule…</Trans>
+              </button>
+              <p className="text-sm">
+                <Trans>Save for the next refresh without loading now, or apply after a confirmed load.</Trans>
+              </p>
+              {!terms ? (
+                <p className="text-sm">
+                  <Trans>Accept the terms to save a schedule.</Trans>
+                </p>
+              ) : null}
+            </>
+          ) : null}
+          {savedSchedule === scheduleSignature ? (
+            <p role="status">
+              <Trans>Schedule saved. No immediate load.</Trans>
+            </p>
+          ) : null}
+          {directError ? <p role="alert">{directError}</p> : null}
+          {confirmSchedule && active ? (
+            <Dialog open onOpenChange={setConfirmSchedule}>
+              <DialogContent className="windy-confirm w-[calc(100vw-2rem)]">
+                <DialogTitle>
+                  <Trans>Save schedule</Trans> · {player.name}
+                </DialogTitle>
+                <DialogDescription>
+                  {activeSchedule ? t`Every ${activeSchedule.minutes} min` : t`No schedule`} →{' '}
+                  {t`Every ${minutes} min`}
+                </DialogDescription>
+                <p>
+                  {draft.overlay} · {draft.lat}, {draft.lon} · {t`Zoom ${draft.zoom}`} · {width} ×{' '}
+                  {width === 1920 ? 1080 : 720}
+                </p>
+                <p className="rounded bg-[#302619] p-3 text-amber-200">
+                  {(scheduleThen ?? activeSchedule?.then) === 'resume'
+                    ? t`The next refresh replaces the clip and starts playback. No immediate load.`
+                    : t`The next refresh replaces the clip and cues it. No immediate load.`}
+                </p>
+                <div className="flex gap-2">
+                  <button
+                    className={button}
+                    type="button"
+                    onClick={() => {
+                      setConfirmSchedule(false);
+                    }}
+                  >
+                    <Trans>Cancel</Trans>
+                  </button>
+                  <button
+                    className="min-h-12 rounded bg-[#8cd4ff] px-3 font-semibold text-[#092037]"
+                    type="button"
+                    disabled={!canSaveSchedule}
+                    onClick={saveScheduledView}
+                  >
+                    <Trans>Confirm schedule</Trans>
+                  </button>
+                </div>
+              </DialogContent>
+            </Dialog>
+          ) : null}
           {activeSchedule?.in_flight ? (
             <p role="status">
               <Trans>Wait for the current refresh to finish before loading.</Trans>
             </p>
           ) : null}
-          {staged && reviewedJob !== jobId ? (
-            <p className="vt-warning">
-              <Trans>
-                Check the loop and select “Review these captured frames” under the preview to enable loading.
-              </Trans>
+          {reason ? (
+            <p className="vt-warning" id={blockedId} role="status">
+              {reason}
             </p>
           ) : null}
           {scheduleChoice === 'replace' && !scheduleValid && (
@@ -1040,6 +1291,7 @@ export function WindyFillDialog({
             <button
               type="button"
               className="windy-primary min-h-11 rounded bg-[#8cd4ff] px-2 font-bold text-[#092037] disabled:opacity-50"
+              aria-describedby={reason ? blockedId : undefined}
               disabled={!reviewReady || !terms || loaded || load.isPending || !scheduleValid}
               onClick={() => {
                 setConfirmation('cue');
@@ -1050,6 +1302,7 @@ export function WindyFillDialog({
             <button
               type="button"
               className={button}
+              aria-describedby={reason ? blockedId : undefined}
               disabled={!reviewReady || !terms || loaded || load.isPending || !scheduleValid}
               onClick={() => {
                 setConfirmation('resume');
@@ -1154,11 +1407,14 @@ export function WindyFillDialog({
                   {loadOp.data.native?.height ?? '—'}
                 </p>
               )}
-              {loadAttempt?.schedule.choice !== 'keep' && !scheduleDone && !scheduleError && operation !== undefined && (
-                <p>
-                  <Trans>Schedule pending until the player confirms the load. Keep this studio open.</Trans>
-                </p>
-              )}
+              {loadAttempt?.schedule.choice !== 'keep' &&
+                !scheduleDone &&
+                !scheduleError &&
+                operation !== undefined && (
+                  <p>
+                    <Trans>Schedule pending until the player confirms the load. Keep this studio open.</Trans>
+                  </p>
+                )}
               {scheduleDone && (
                 <p>
                   <Trans>Schedule choice applied.</Trans>

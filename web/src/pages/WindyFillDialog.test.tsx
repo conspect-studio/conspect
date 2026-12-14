@@ -39,18 +39,19 @@ const PLAYER: MediaPlayer = {
 
 function renderDialog(player: MediaPlayer | null = PLAYER): {
   readonly client: QueryClient;
+  readonly unmount: () => void;
 } {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  render(
+  const {unmount} = render(
     <QueryClientProvider client={client}>
       <I18nProvider i18n={i18n}>
         <WindyFillDialog player={player} onOpenChange={(): void => undefined} />
       </I18nProvider>
     </QueryClientProvider>,
   );
-  return { client };
+  return { client, unmount };
 }
 
 const server = setupServer(
@@ -92,6 +93,48 @@ function capabilitiesHandler(
 }
 
 describe('WindyFillDialog', () => {
+  it('saves a local draft per player without capture, terms, or an immediate load', async () => {
+    server.use(capabilitiesHandler());
+    const first = renderDialog();
+    await userEvent.selectOptions(screen.getByLabelText(/City preset/i), 'London, UK');
+    await userEvent.click(screen.getByRole('button',{name:/Save local draft/i}));
+    expect(screen.getByText(/Draft saved/i)).toBeVisible();
+    first.unmount();
+    const second=renderDialog();
+    expect(screen.getByLabelText(/Latitude/)).toHaveValue(51.51);
+    expect(screen.getByLabelText(/accept the/i)).not.toBeChecked();
+    second.unmount();
+    renderDialog({...PLAYER,id:'vt-2'});
+    expect(screen.getByLabelText(/Latitude/)).toHaveValue(-33.87);
+  });
+
+  it('saves the edited schedule only after confirmation without submitting a capture or load', async () => {
+    const writes:string[]=[];
+    server.use(capabilitiesHandler(),http.put('*/api/v1/media/fills/:id/refresh',async({request})=>{
+      const body=await request.json();expect(body).toMatchObject({minutes:5,then:'cue',start_now:false,capture:{target_player:'vt-1',view:{lat:51.51}}});
+      writes.push('schedule');return HttpResponse.json({fill_id:'vt-vt-1-windy',player:'vt-1',minutes:5,source:'api',phase:'idle',then:'cue',in_flight:false,persistent:true});
+    }),http.post('*/api/v1/media/*',()=>{writes.push('unexpected');return HttpResponse.error();}));
+    renderDialog();
+    await userEvent.selectOptions(screen.getByLabelText(/City preset/i),'London, UK');
+    await userEvent.selectOptions(screen.getByLabelText(/^Refresh schedule$/i),'replace');
+    const save=screen.getByRole('button',{name:/Save schedule/i});expect(save).toBeDisabled();
+    await userEvent.click(screen.getByLabelText(/accept the/i));
+    await userEvent.click(save);expect(writes).toEqual([]);
+    await userEvent.click(screen.getByRole('button',{name:'Confirm schedule'}));
+    await waitFor(()=>{expect(writes).toEqual(['schedule']);});
+    expect(await screen.findByText(/Schedule saved/)).toBeVisible();
+  });
+
+  it('shows storage exhaustion beside the blocked VT actions and permits another attempt', async () => {
+    server.use(capabilitiesHandler(),http.post('*/api/v1/media/captures',()=>HttpResponse.json({job_id:3517},{status:202})),http.get('*/api/v1/media/captures/3517',()=>HttpResponse.json({job_id:3517,fill_id:'vt-vt-1-windy',state:'failed',failure:'storage_full'})));
+    renderDialog();await waitFor(()=>{expect(screen.getByLabelText(/accept the/i)).toBeEnabled();});
+    await userEvent.click(screen.getByLabelText(/accept the/i));
+    await userEvent.click(screen.getByRole('button',{name:'Capture new preview'}));
+    expect(await screen.findByText(/Capture storage is full/i)).toBeVisible();
+    expect(screen.getByRole('button',{name:/Load & cue/i})).toHaveAccessibleDescription(/storage is full/i);
+    expect(screen.getByRole('button',{name:'Capture new preview'})).toBeEnabled();
+  });
+
   it('disables the dialog with a clear message when capture is not provisioned', async () => {
     server.use(capabilitiesHandler({ capture_available: false }));
     renderDialog();
@@ -848,7 +891,7 @@ describe('WindyFillDialog', () => {
     const retryLoadButton = await screen.findByRole('button', { name: 'Retry load' });
 
     // A later operator preference cannot mutate the frozen retry body.
-    await userEvent.selectOptions(screen.getByLabelText(/Refresh schedule on confirmed load/i), 'replace');
+    await userEvent.selectOptions(screen.getByLabelText(/^Refresh schedule$/i), 'replace');
 
     await userEvent.click(retryLoadButton);
 
@@ -1007,7 +1050,7 @@ describe('WindyFillDialog', () => {
     await waitFor(() => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
-    const scheduled = screen.getByLabelText(/Refresh schedule on confirmed load/i);
+    const scheduled = screen.getByLabelText(/^Refresh schedule$/i);
     expect(scheduled).toBeEnabled();
     await userEvent.selectOptions(scheduled, 'replace');
     const minutes = screen.getByLabelText(/Refresh every \(minutes\)/i);
@@ -1038,7 +1081,7 @@ describe('WindyFillDialog', () => {
       expect(screen.getByLabelText(/accept the/i)).toBeEnabled();
     });
     await userEvent.click(screen.getByLabelText(/accept the/i));
-    await userEvent.selectOptions(screen.getByLabelText(/Refresh schedule on confirmed load/i), 'replace');
+    await userEvent.selectOptions(screen.getByLabelText(/^Refresh schedule$/i), 'replace');
     const minutes = screen.getByLabelText(/Refresh every \(minutes\)/i);
     await userEvent.clear(minutes);
     await userEvent.type(minutes, '2000');

@@ -8,6 +8,8 @@ In **Media players**, select a VT. The source monitor uses the input whose `kind
 
 Select **Windy studio**. Set the centre, zoom and overlay on the geographic framing map. This map is not a weather feed. For radar, 100, 200 and 600 ms select the time per image. New console drafts request 200 ms. Config-declared fills still default to 600 ms if omitted. The estimate assumes all requested steps survive deduplication. At 10 FPS, 12 equal steps of 200 ms plus a 1 s hold give 3.4 s before output cadence rounding. Capture FPS is not the broadcast clock. Wind uses realtime capture.
 
+**Save local draft** stores the map, size, access preference and timing for this player in this browser. It never stores credentials, terms acceptance or a load instruction. To change an automatic session without replacing the current clip immediately, choose **Replace with new schedule**, check the interval and refresh action, accept the terms, and confirm **Save schedule…**. The next scheduled run uses those settings. Configuration-owned schedules cannot be edited here.
+
 Accept the terms and select **Capture new preview**. Review the sampled frames before replacing a clip. The manual job alone never loads or schedules the result. `GET /api/v1/media/captures/{id}/preview` returns up to 24 small JPEGs for the authorized owner. This transient proxy is not the broadcast master: a restart, later capture or bounded history eviction can remove it. Capture again if unavailable. Scheduled jobs do not create proxies.
 
 Select **Load & cue…** or **Load & play…**. Verify the destination and the existing schedule before confirmation. Keep, replace or stop the schedule explicitly. An unchanged schedule can replace the one-off clip at its next refresh. Verify native adoption separately from request acceptance.
@@ -27,6 +29,10 @@ CONSPECT_WEB_NODE=/usr/bin/node
 CONSPECT_WEB_BROWSER=/opt/chromium/chrome-headless-shell
 CONSPECT_WEB_FFMPEG=/opt/multiview-ffmpeg/bin/ffmpeg
 ```
+
+### Manual Windy captures at the storage limit
+
+A capture reserves three physical files, even though a successful result retains only two. Manual Windy previews can use the same pressure-only retirement path as refreshes. Only older, affirmatively settled scheduled artifacts of the same owner and fill qualify. Active references, leases, the latest good clip, manual recordings, other owners and other fills remain protected. No general cleanup runs. If those protections leave insufficient space, the job reports `storage_full`; no player load is sent. Do not delete individual files from the store.
 
 ### Temporary artifact quota headroom
 

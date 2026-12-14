@@ -938,8 +938,16 @@ msgid "Accept the publisher's audio (Opus)"
 msgstr "Accept the publisher's audio (Opus)"
 
 #: src/pages/WindyFillDialog.tsx
+msgid "Accept the terms to save a schedule."
+msgstr "Accept the terms to save a schedule."
+
+#: src/pages/WindyFillDialog.tsx
 msgid "Accept the Windy terms to enable capture."
 msgstr "Accept the Windy terms to enable capture."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Accept the Windy terms, then capture and review a preview."
+msgstr "Accept the Windy terms, then capture and review a preview."
 
 #: src/pages/LayoutsPage.tsx
 msgid "Accessible editing path: Cells form + Inspector in the editor"
@@ -2184,6 +2192,10 @@ msgstr "Browse IPTV-ORG"
 msgid "Browser publish/play, live preview"
 msgstr "Browser publish/play, live preview"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Browser storage unavailable. Draft not saved."
+msgstr "Browser storage unavailable. Draft not saved."
+
 #: src/pages/OutputsPage.tsx
 msgid "Browser viewers POST an SDP offer here. With no token, viewing needs a control-plane API key with View scope — never anonymous. Relative to the control plane origin."
 msgstr "Browser viewers POST an SDP offer here. With no token, viewing needs a control-plane API key with View scope — never anonymous. Relative to the control plane origin."
@@ -2290,6 +2302,7 @@ msgstr "Can take."
 #: src/pages/SalvosPage.tsx
 #: src/pages/SystemActionsPage.tsx
 #: src/pages/TallyPage.tsx
+#: src/pages/WindyFillDialog.tsx
 #: src/resources/CrudPage.tsx
 msgid "Cancel"
 msgstr "Cancel"
@@ -2419,6 +2432,10 @@ msgstr "Captions"
 msgid "Capture (UTC)"
 msgstr "Capture (UTC)"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Capture failed. Check the Windy account and map settings, then capture a new preview."
+msgstr "Capture failed. Check the Windy account and map settings, then capture a new preview."
+
 #: src/pages/WindyRecording.tsx
 msgid "Capture history only. This is not a confirmed match for the loaded clip."
 msgstr "Capture history only. This is not a confirmed match for the loaded clip."
@@ -2438,6 +2455,10 @@ msgstr "Capture new preview"
 #: src/pages/WindyFillDialog.tsx
 msgid "Capture size"
 msgstr "Capture size"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Capture storage is full. No clip was loaded. Free capture space or ask an administrator, then capture a new preview."
+msgstr "Capture storage is full. No clip was loaded. Free capture space or ask an administrator, then capture a new preview."
 
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Captured"
@@ -2721,6 +2742,10 @@ msgstr "Check all token pages"
 #: src/cast/BrowserCastSection.tsx
 msgid "Check that the engine is reachable, then reload this page."
 msgstr "Check that the engine is reachable, then reload this page."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Check the load error below. Retry the same load if needed."
+msgstr "Check the load error below. Retry the same load if needed."
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Check the loop and select “Review these captured frames” under the preview to enable loading."
@@ -3305,6 +3330,10 @@ msgstr "Confirm replacement"
 #: src/pages/WindyFillDialog.tsx
 msgid "Confirm replacing the current clip on {0} with staged capture job {jobId}. This is the first action that loads the capture."
 msgstr "Confirm replacing the current clip on {0} with staged capture job {jobId}. This is the first action that loads the capture."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Confirm schedule"
+msgstr "Confirm schedule"
 
 #: src/components/broadcast/ProductionDesk.tsx
 #: src/pages/approved/PatchMatrix.tsx
@@ -4783,6 +4812,11 @@ msgstr "Draft edits pending — the sample rate changed. Nothing reaches the bus
 msgid "draft mix membership; not on-air tally"
 msgstr "draft mix membership; not on-air tally"
 
+#. placeholder {0}: player.name
+#: src/pages/WindyFillDialog.tsx
+msgid "Draft saved for {0} in this browser."
+msgstr "Draft saved for {0} in this browser."
+
 #: src/layout/components/SourcePalette.tsx
 msgid "Drag cancelled."
 msgstr "Drag cancelled."
@@ -5338,6 +5372,15 @@ msgstr "Events seen"
 #: src/events/SourceEventsButton.tsx
 msgid "Events: {name}"
 msgstr "Events: {name}"
+
+#. placeholder {0}: activeSchedule.minutes
+#: src/pages/WindyFillDialog.tsx
+msgid "Every {0} min"
+msgstr "Every {0} min"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Every {minutes} min"
+msgstr "Every {minutes} min"
 
 #: src/pages/SystemActionsPage.tsx
 msgid "Every account-side action — claim, transfer, lease, consent, enforcement change, and more. Immutable and append-only."
@@ -8819,6 +8862,10 @@ msgstr "No runtime status yet."
 msgid "No salvos are defined yet."
 msgstr "No salvos are defined yet."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "No schedule"
+msgstr "No schedule"
+
 #: src/pages/DevicesPage.tsx
 msgid "No services discovered yet. Run a scan to browse the network."
 msgstr "No services discovered yet. Run a scan to browse the network."
@@ -10726,6 +10773,10 @@ msgstr "Recent:"
 msgid "Recheck job"
 msgstr "Recheck job"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Recheck the capture job before sending to VT."
+msgstr "Recheck the capture job before sending to VT."
+
 #: src/pages/LicencePage.tsx
 msgid "Reconfiguration allowed"
 msgstr "Reconfiguration allowed"
@@ -10836,8 +10887,8 @@ msgid "Refresh relay status"
 msgstr "Refresh relay status"
 
 #: src/pages/WindyFillDialog.tsx
-msgid "Refresh schedule on confirmed load"
-msgstr "Refresh schedule on confirmed load"
+msgid "Refresh schedule"
+msgstr "Refresh schedule"
 
 #. placeholder {0}: status.minutes
 #: src/pages/FillRefreshStatus.tsx
@@ -11262,6 +11313,10 @@ msgstr "Retry plan"
 msgid "Retry preview"
 msgstr "Retry preview"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Retry preview or capture again. No clip was loaded."
+msgstr "Retry preview or capture again. No clip was loaded."
+
 #: src/pages/SwitcherPage.tsx
 msgid "Retry reading the switcher state"
 msgstr "Retry reading the switcher state"
@@ -11627,6 +11682,10 @@ msgstr "Save as device"
 msgid "Save audio routing"
 msgstr "Save audio routing"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Save for the next refresh without loading now, or apply after a confirmed load."
+msgstr "Save for the next refresh without loading now, or apply after a confirmed load."
+
 #: src/pages/graphics/LibraryView.tsx
 msgid "Save item"
 msgstr "Save item"
@@ -11636,6 +11695,10 @@ msgstr "Save item"
 msgid "Save layout"
 msgstr "Save layout"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Save local draft"
+msgstr "Save local draft"
+
 #: src/pages/graphics/DataView.tsx
 msgid "Save location"
 msgstr "Save location"
@@ -11643,6 +11706,14 @@ msgstr "Save location"
 #: src/events/AutomationPanel.tsx
 msgid "Save rule"
 msgstr "Save rule"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Save schedule"
+msgstr "Save schedule"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Save schedule…"
+msgstr "Save schedule…"
 
 #: src/layout/components/GridLayoutEditor.tsx
 #: src/layout/components/LayoutEditor.tsx
@@ -11737,6 +11808,10 @@ msgstr "Schedule choice applied."
 #: src/pages/WindyFillDialog.tsx
 msgid "Schedule pending until the player confirms the load. Keep this studio open."
 msgstr "Schedule pending until the player confirms the load. Keep this studio open."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Schedule saved. No immediate load."
+msgstr "Schedule saved. No immediate load."
 
 #: src/pages/FillRefreshStatus.tsx
 msgid "Schedule status unavailable. Check before replacing the clip."
@@ -11915,6 +11990,10 @@ msgstr "Select an area to edit its cell."
 msgid "Select and copy the value manually."
 msgstr "Select and copy the value manually."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Select Capture new preview before sending to VT."
+msgstr "Select Capture new preview before sending to VT."
+
 #: src/layout/components/CellsForm.tsx
 msgid "Select cell"
 msgstr "Select cell"
@@ -12053,6 +12132,10 @@ msgstr "Set volume"
 msgid "Settings"
 msgstr "Settings"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Settings changed. Capture a new preview before sending to VT."
+msgstr "Settings changed. Capture a new preview before sending to VT."
+
 #: src/pages/AlarmsPage.tsx
 #: src/pages/ProbesPage.tsx
 #: src/pages/SupportPage.tsx
@@ -12096,6 +12179,10 @@ msgstr "Show all channels"
 #: src/pages/WindyFillDialog.tsx
 msgid "Show captured footage"
 msgstr "Show captured footage"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Show captured footage to review this clip."
+msgstr "Show captured footage to review this clip."
 
 #: src/iptv/Controls.tsx
 msgid "Show fewer"
@@ -12796,6 +12883,10 @@ msgstr "Styling: <0>z</0> stacking order, <1>opacity</1>, <2>corner_radius</2>, 
 msgid "Subject"
 msgstr "Subject"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Submitting the load…"
+msgstr "Submitting the load…"
+
 #: src/components/HealthBanner.tsx
 msgid "Subsystem:"
 msgstr "Subsystem:"
@@ -13328,6 +13419,10 @@ msgstr "The browser could not play the preview media."
 msgid "The building blocks of a Conspect deployment, and what each one does."
 msgstr "The building blocks of a Conspect deployment, and what each one does."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "The capture result is unknown. Check job status before trying again."
+msgstr "The capture result is unknown. Check job status before trying again."
+
 #: src/cast/castLoad.ts
 msgid "The Cast receiver could not load the media."
 msgstr "The Cast receiver could not load the media."
@@ -13674,6 +13769,14 @@ msgstr "The MPEG transport stream container used throughout broadcast: fixed 188
 msgid "The MPEG transport stream is the container broadcast infrastructure speaks: a self-synchronizing packet format that multiplexes video, audio, subtitles, and data on numbered PIDs. Sent over UDP — usually to a multicast group so one sender feeds any number of receivers on the network — it is the classic in-facility distribution method, with latency well under a second."
 msgstr "The MPEG transport stream is the container broadcast infrastructure speaks: a self-synchronizing packet format that multiplexes video, audio, subtitles, and data on numbered PIDs. Sent over UDP — usually to a multicast group so one sender feeds any number of receivers on the network — it is the classic in-facility distribution method, with latency well under a second."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "The next refresh replaces the clip and cues it. No immediate load."
+msgstr "The next refresh replaces the clip and cues it. No immediate load."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "The next refresh replaces the clip and starts playback. No immediate load."
+msgstr "The next refresh replaces the clip and starts playback. No immediate load."
+
 #: src/pages/LayoutsPage.tsx
 msgid "The on-screen clock."
 msgstr "The on-screen clock."
@@ -14004,6 +14107,10 @@ msgstr "This area has no cell, so nothing will render in it."
 msgid "This browser is the Cast sender; the TV fetches the stream straight from this server over HTTPS. Works wherever the engine runs, as long as the TV can reach this address."
 msgstr "This browser is the Cast sender; the TV fetches the stream straight from this server over HTTPS. Works wherever the engine runs, as long as the TV can reach this address."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "This browser only. Does not change playback or the schedule."
+msgstr "This browser only. Does not change playback or the schedule."
+
 #: src/api/castStreams.ts
 msgid "This cast output cannot be routed to another feed."
 msgstr "This cast output cannot be routed to another feed."
@@ -14153,6 +14260,10 @@ msgstr "This permanently removes the stored resource. The running engine is not 
 #: src/pages/M3uImportDialog.tsx
 msgid "This playlist declares no guide URL."
 msgstr "This playlist declares no guide URL."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "This preview has already been submitted. Check the load result below."
+msgstr "This preview has already been submitted. Check the load result below."
 
 #: src/pages/AccountPage.tsx
 msgid "This requires licence-server connectivity (not yet wired in this build)."
@@ -15065,6 +15176,14 @@ msgstr "VT playout"
 msgid "Wait for the current refresh to finish before loading."
 msgstr "Wait for the current refresh to finish before loading."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Wait for the preview to finish."
+msgstr "Wait for the preview to finish."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Wait for the schedule update."
+msgstr "Wait for the schedule update."
+
 #: src/cast/ActiveCastCard.tsx
 #: src/components/broadcast/ProductionDesk.tsx
 #: src/pages/MonitoringPage.tsx
@@ -15083,6 +15202,10 @@ msgstr "Waiting for a real frame"
 #: src/components/SourceDemandBadge.tsx
 msgid "waiting for a start slot"
 msgstr "waiting for a start slot"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Waiting for captured frames…"
+msgstr "Waiting for captured frames…"
 
 #: src/pages/graphics/DataView.tsx
 msgid "Waiting for first fetch"
@@ -15619,6 +15742,8 @@ msgid "Zoom"
 msgstr "Zoom"
 
 #. placeholder {0}: clip.zoom
+#. placeholder {0}: draft.zoom
+#: src/pages/WindyFillDialog.tsx
 #: src/pages/WindyRecording.tsx
 msgid "Zoom {0}"
 msgstr "Zoom {0}"
