@@ -107,6 +107,15 @@ reached only if every app stalls at once.
 * The listen-callback state is leaked once per bind (libsrt has no point after
   which its threads can no longer call the hook).
 
+## Connect failures (decision 4.6)
+
+A blocked UDP port never reaches the listener, so the count comes from the
+receiver: a ladder call reporting `failed: {rung: "srt", stage: "connect"}`
+(token-authenticated, rate limited per token) adds one to its output.
+`GET /api/v1/cast/config` shows `outputs[].srt_connect_failures` for the last
+hour (60 one-minute buckets, at most 64 outputs, in memory). It is a
+diagnostic only: nothing is decided from it.
+
 ## Tests
 
 * `multiview-srt-sys/tests/listen_gate.rs`: gate admits only the issued stream id;
@@ -124,6 +133,11 @@ reached only if every app stalls at once.
   offers 720 windows of video plus seven audio packets to a consumer that never
   reads and asserts offers stay in milliseconds and the queue never exceeds its
   packet or byte ceiling.
+* `cast_output::pipeline_tests::srt_rung` (real pipeline, control plane and
+  listener): a libsrt caller stops reading for 60 s, then re-attaches; queues
+  stay within 512 packets, 8 MiB and 2 s, the 5 s write deadline ends the
+  stalled session, the clock and HLS binding match a control run, and RSS grows
+  at most 16 MiB more than in the control run. Run by the cast CI job.
 * `multiview-control` `cast_srt` (selector, budgets, HKDF vector) and `srt_rung`
   route tests (offered only to an Android TV claim, registered only after
   authentication, revoked token and engine-minted label refused).

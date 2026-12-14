@@ -17052,6 +17052,12 @@
             "type": "boolean",
             "description": "A receiver can start now (master + 5 video segments)."
           },
+          "srt_connect_failures": {
+            "type": "integer",
+            "format": "int64",
+            "description": "SRT connect attempts receivers reported failed on this output in the\nlast hour (ADR-0114 decision 4.6; a blocked UDP port shows up here).",
+            "minimum": 0
+          },
           "streams": {
             "type": "integer",
             "description": "Cast streams on it.",

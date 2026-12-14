@@ -389,6 +389,10 @@ async fn a_session_launches_the_configured_receiver_and_loads_the_absolute_token
     assert_eq!(status, StatusCode::CREATED, "{doc}");
     let token = token_of_only_stream(&rig.state);
     let launch = wait_for_frame(&rig.sent, "LAUNCH").await;
+    assert!(
+        launch.get("supportedAppTypes").is_none(),
+        "off by default: {launch}"
+    );
     assert_eq!(launch["appId"], APP, "the registered receiver is launched");
     let load = wait_for_frame(&rig.sent, "LOAD").await;
     let media = &load["media"];
@@ -428,6 +432,22 @@ async fn a_session_launches_the_configured_receiver_and_loads_the_absolute_token
     assert!(
         seen.get("idle_reason").is_none(),
         "no reason while playing: {seen}"
+    );
+}
+
+/// `[cast] android_tv` (ADR-0114 decision 7): the engine-side LAUNCH of a
+/// stream session offers the Android TV app; without it (the default, checked
+/// by the test above) the frame has no `supportedAppTypes`.
+#[tokio::test]
+async fn android_tv_adds_the_app_to_the_engine_side_launch() {
+    let rig = rig();
+    rig.state.cast_streams.set_android_tv(true);
+    let (status, doc) = start(&rig, OPERATOR_TOKEN, start_body(None)).await;
+    assert_eq!(status, StatusCode::CREATED, "{doc}");
+    let launch = wait_for_frame(&rig.sent, "LAUNCH").await;
+    assert_eq!(
+        launch["supportedAppTypes"],
+        serde_json::json!(["WEB", "ANDROID_TV"])
     );
 }
 

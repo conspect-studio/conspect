@@ -553,6 +553,34 @@ impl CliCastSrt {
         (overflows, dropped, written, count)
     }
 
+    /// `(packets, bytes, age span)` of every live session's queue (tests). The
+    /// span is newest minus oldest enqueue time: the age ceiling is applied at
+    /// each push and pop, so it is what a queue can hold.
+    #[cfg(test)]
+    #[cfg_attr(not(feature = "gpl-codecs"), allow(dead_code))]
+    pub(crate) fn queue_depths(&self) -> Vec<(usize, usize, Duration)> {
+        let feeds = self.feeds();
+        feeds
+            .values()
+            .flat_map(|feed| {
+                let s = feed.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                s.list
+                    .iter()
+                    .map(|session| {
+                        let q = session.lock();
+                        let span = match (q.packets.front(), q.packets.back()) {
+                            (Some((first, _)), Some((last, _))) => {
+                                last.saturating_duration_since(*first)
+                            }
+                            _ => Duration::ZERO,
+                        };
+                        (q.packets.len(), q.bytes, span)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     /// Ask the listener and every feed to end.
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);

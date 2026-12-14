@@ -79,7 +79,21 @@ Design: [ADR-0111](../decisions/ADR-0111-cast-output.md), [cast-output.md](../ar
    (the Conspect Cast TV app, `clients/androidtv`), and only after the web sender sets
    `androidReceiverCompatible` (`android_tv = true` in `GET /api/v1/cast/config`). The device steps (Cast Console
    package registration, serial registration, sideload) are the app README's operator steps. Unverified on
-   hardware: see the PR description.
+   hardware. With `android_tv = true` a cast started from the engine also offers the app
+   (`supportedAppTypes`).
+
+   **Pilot with one Android TV (bounded soak).** Not done until these are recorded.
+   1. Run the exact reviewed engine build; note its commit and `libsrt` version. Set the config above; wait for
+      the log line `cast srt listener ready`.
+   2. Install the app from the same commit on one registered test device
+      ([app README](../../clients/androidtv/README.md)).
+   3. Cast, and confirm `transport.rung = "srt"` in `GET /api/v1/cast/streams/{id}`.
+   4. Soak for 30 minutes, then stop the cast. During it, pause the device's network for 60 s once. Record
+      `transport.first_frame_ms`, `transport.latency_ms`, the fallbacks, the engine's resident memory at the
+      start and end, and that the output clock missed no tick.
+   5. Block the UDP port and cast again: the app must play HLS, and
+      `outputs[].srt_connect_failures` in `GET /api/v1/cast/config` must rise.
+   6. To roll back, set `android_tv = false` and `[cast.srt] enabled = false`, and restart the engine.
 
 ## 2. Cast
 
@@ -96,6 +110,7 @@ Read `GET /api/v1/cast/config` and the stream (`GET /api/v1/cast/streams/{id}`),
 | --- | --- | --- |
 | The TV shows the Cast spinner and never the Conspect screen | The TV never loaded the receiver page (`https://cast.conspect.studio/`, or `receiver_last_fetch` stays empty for a self-hosted receiver): DNS, firewall, or the device is not registered for an unpublished app | Open the receiver URL from a phone on the TV's network. Check the device serial in the Console and reboot the device. Check the certificate chain (section 4) |
 | Receiver page fetched, stream `fetches.playlists = 0` | The receiver did not request the stream: the LOAD was rejected (wrong origin or path) | Receiver log (section 5); the page's host must be the host the browser is on |
+| An Android TV plays HLS instead of SRT | The app could not connect, or `srt` was not offered | `GET /api/v1/cast/config`: `outputs[].srt_connect_failures` counts connects receivers reported failed in the last hour (check the UDP port). `0`: read the stream's `transport.offer_notes` |
 | Playlists fetched, no `playing` report, report `error` set | Playback fault | The report's sentence and codes (`shaka 1001` = HTTP status, `3016` = decode) |
 | "The cast stream has ended or its link expired" on the TV | The token was revoked (Stop, or a take moved the cast output to a feed the cast's owner may not see) or expired (60 s without a playlist fetch, or 12 h) | Start the cast again; `GET /api/v1/cast/streams/{id}` shows `cast-stream-revoked` and the reason |
 | `409 cast-capacity` | Every cast output is in use with other pictures | Stop a cast or declare another cast output |

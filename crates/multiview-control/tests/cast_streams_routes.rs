@@ -4637,6 +4637,47 @@ mod srt_rung {
         let _ = id;
     }
 
+    /// `outputs[].srt_connect_failures` of `output-0` in the cast config.
+    async fn count(rig: &Rig) -> u64 {
+        let r = send(
+            &rig.router,
+            support::get("/api/v1/cast/config", OPERATOR_TOKEN),
+        )
+        .await;
+        body_json(r).await["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "output-0")
+            .unwrap()["srt_connect_failures"]
+            .as_u64()
+            .unwrap()
+    }
+
+    /// Decision 4.6: the receiver's `failed` report of an SRT connect (the only
+    /// place a blocked UDP port shows) is counted per output for one hour and
+    /// shown in the cast config; other stages and rungs are not counted.
+    #[tokio::test]
+    async fn srt_connect_failures_are_counted_per_output_for_an_hour() {
+        let (rig, _fake) = srt_rig();
+        let (_, token) = scoped(&rig).await;
+        assert_eq!(count(&rig).await, 0);
+        for (rung, stage) in [
+            ("srt", "connect"),
+            ("srt", "stall"),
+            ("moq", "connect"),
+            ("srt", "connect"),
+        ] {
+            rig.now.fetch_add(2000, Ordering::SeqCst);
+            let mut body = android();
+            body["failed"] = serde_json::json!({"rung": rung, "stage": stage, "ms": 1500});
+            ladder_host(&rig, &token, &body, "h.example").await;
+        }
+        assert_eq!(count(&rig).await, 2);
+        rig.now.fetch_add(3_600_000, Ordering::SeqCst);
+        assert_eq!(count(&rig).await, 0);
+    }
+
     /// No room / no listener: the offer falls through to HLS, never an error.
     #[tokio::test]
     async fn a_refusing_listener_falls_through_to_hls() {

@@ -28,6 +28,7 @@ pub mod ladder;
 pub mod lifecycle;
 pub(crate) mod reauth;
 mod registry;
+mod srt_failures;
 pub mod token;
 
 use std::sync::{Arc, Mutex, PoisonError};

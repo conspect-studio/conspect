@@ -74,6 +74,8 @@ const EPOLL_ERR: c_int = 0x8;
 /// `SRT_SOCKOPT` values from libsrt 1.5.4 `srt.h` (stable ABI since 1.3/1.4).
 const SRTO_SNDSYN: c_int = 1;
 const SRTO_SNDBUF: c_int = 5;
+const SRTO_RCVBUF: c_int = 6;
+const SRTO_TLPKTDROP: c_int = 31;
 const SRTO_CONNTIMEO: c_int = 36;
 const SRTO_KMSTATE: c_int = 28;
 const SRTO_RCVKMSTATE: c_int = 41;
@@ -1182,6 +1184,46 @@ impl SrtSocket {
         latency_ms: u32,
         timeout: std::time::Duration,
     ) -> Result<Self> {
+        Self::connect_inner(
+            addr, stream_id, passphrase, key_len, latency_ms, timeout, None,
+        )
+    }
+
+    /// [`Self::connect`] for a stalled-consumer test: a `rcvbuf_bytes` receive
+    /// buffer and no too-late packet drop, so a caller that stops reading makes
+    /// the sender block (as a stopped player would) instead of discarding.
+    ///
+    /// # Errors
+    /// As [`Self::connect`].
+    pub fn connect_stallable(
+        addr: SocketAddr,
+        stream_id: &str,
+        passphrase: &str,
+        key_len: u32,
+        latency_ms: u32,
+        timeout: std::time::Duration,
+        rcvbuf_bytes: u32,
+    ) -> Result<Self> {
+        Self::connect_inner(
+            addr,
+            stream_id,
+            passphrase,
+            key_len,
+            latency_ms,
+            timeout,
+            Some(rcvbuf_bytes),
+        )
+    }
+
+    fn connect_inner(
+        addr: SocketAddr,
+        stream_id: &str,
+        passphrase: &str,
+        key_len: u32,
+        latency_ms: u32,
+        timeout: std::time::Duration,
+        stall_rcvbuf: Option<u32>,
+    ) -> Result<Self> {
         let lib = SrtLib::shared()?;
         // SAFETY: plain socket creation; closed by the guard on error paths.
         let sock = unsafe { (lib.create_socket)() };
@@ -1211,6 +1253,11 @@ impl SrtSocket {
         let key_len = c_int::try_from(key_len).map_err(|_| SrtError::Invalid("pbkeylen"))?;
         lib.set_int(sock, SRTO_PBKEYLEN, key_len, "SRTO_PBKEYLEN")?;
         lib.set_passphrase(sock, passphrase)?;
+        if let Some(bytes) = stall_rcvbuf {
+            let bytes = c_int::try_from(bytes).map_err(|_| SrtError::Invalid("rcvbuf"))?;
+            lib.set_int(sock, SRTO_RCVBUF, bytes, "SRTO_RCVBUF")?;
+            lib.set_int(sock, SRTO_TLPKTDROP, 0, "SRTO_TLPKTDROP")?;
+        }
         let sa = sockaddr_v6(addr);
         let sa_len = c_int::try_from(std::mem::size_of::<sa::SockaddrIn6>()).unwrap_or(28);
         // SAFETY: `sa` is a fully initialised `sockaddr_in6` of `sa_len` bytes.

@@ -4875,6 +4875,12 @@ export interface components {
             last_error?: string | null;
             /** @description A receiver can start now (master + 5 video segments). */
             ready: boolean;
+            /**
+             * Format: int64
+             * @description SRT connect attempts receivers reported failed on this output in the
+             *     last hour (ADR-0114 decision 4.6; a blocked UDP port shows up here).
+             */
+            srt_connect_failures?: number;
             /** @description Cast streams on it. */
             streams: number;
         };

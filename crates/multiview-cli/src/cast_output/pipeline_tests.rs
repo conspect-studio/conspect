@@ -1225,6 +1225,18 @@ fn assert_unaffected_relative(control: &(Run, ChaosSeen), run: &Run, seen: &Chao
 /// bounded relative to the control run. Empty when isolated. One predicate,
 /// so the negative control can prove THIS check sees a shared stall.
 fn relative_violations(control: &(Run, ChaosSeen), run: &Run, seen: &ChaosSeen) -> Vec<String> {
+    relative_violations_for(control, run, seen, CHAOS_TICKS)
+}
+
+/// [`relative_violations`] for runs of `ticks` ticks (the long SRT
+/// stalled-reader run): the same predicate, so the same negative control
+/// covers it.
+fn relative_violations_for(
+    control: &(Run, ChaosSeen),
+    run: &Run,
+    seen: &ChaosSeen,
+    ticks: u64,
+) -> Vec<String> {
     let (control, control_seen) = control;
     let not_shed = |violations: Vec<String>| -> Vec<String> {
         violations
@@ -1234,7 +1246,7 @@ fn relative_violations(control: &(Run, ChaosSeen), run: &Run, seen: &ChaosSeen) 
     };
     let mut all: Vec<String> = not_shed(isolation_violations(
         control,
-        CHAOS_TICKS,
+        ticks,
         None,
         &control_seen.progress,
         6,
@@ -1244,7 +1256,7 @@ fn relative_violations(control: &(Run, ChaosSeen), run: &Run, seen: &ChaosSeen) 
     .collect();
     all.extend(not_shed(isolation_violations(
         run,
-        CHAOS_TICKS,
+        ticks,
         Some(control.hls_audio_packets),
         &seen.progress,
         6,
@@ -1856,6 +1868,15 @@ fn serve_control(
     cast: &CastOutputEntry,
     routing: Arc<OutputRoutingHandle>,
 ) -> (std::net::SocketAddr, tokio::runtime::Runtime) {
+    serve_control_with(cast, routing, |state| state)
+}
+
+/// [`serve_control`] with `adjust` applied to the state before it serves.
+fn serve_control_with(
+    cast: &CastOutputEntry,
+    routing: Arc<OutputRoutingHandle>,
+    adjust: impl FnOnce(multiview_control::AppState) -> multiview_control::AppState,
+) -> (std::net::SocketAddr, tokio::runtime::Runtime) {
     use multiview_control::auth::{ApiKeyStore, Principal, Role};
     let config = multiview_config::MultiviewConfig::load_from_toml(
         &CONFIG.replace('@', "cast_l").replace('%', "/nonexistent"),
@@ -1894,6 +1915,7 @@ fn serve_control(
         crate::output_routing_control::OutputRoutingAdapter::new(routing_slot),
     ))
     .with_cast_engine(Arc::new(super::CastEngineAdapter(cast_slot, None)));
+    let state = adjust(state);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -2234,6 +2256,10 @@ fn j_the_engine_labels_requested_and_unrequested_changes() {
         ctl.stop.stop();
     });
 }
+
+#[cfg(feature = "srt-libsrt")]
+#[path = "pipeline_tests_srt.rs"]
+mod srt_rung;
 
 #[cfg(feature = "moq-output")]
 mod moq_rung {

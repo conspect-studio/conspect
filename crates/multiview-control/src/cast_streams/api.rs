@@ -736,12 +736,20 @@ impl CastStreams {
         notes: Vec<String>,
     ) -> Result<(), LadderError> {
         let now = self.now_ms();
-        let mut inner = self.lock();
+        // Reborrowed once, so the entry and the failure counts borrow apart.
+        let inner = &mut *self.lock();
         let entry = inner
             .entries
             .iter_mut()
             .find(|e| e.id == id && !e.expired(now))
             .ok_or(LadderError::Unknown)?;
+        if request
+            .failed
+            .as_ref()
+            .is_some_and(|f| f.rung == "srt" && f.stage == "connect")
+        {
+            inner.srt_failures.record(&entry.config_id, now);
+        }
         if let Some(probe) = request.probe {
             entry.ladder.probe = Some(probe);
         }
@@ -750,6 +758,14 @@ impl CastStreams {
         }
         Self::push_liveness(entry, now);
         Ok(())
+    }
+
+    /// SRT connect attempts on cast output `config_id` that receivers reported
+    /// failed in the last hour (ADR-0114 decision 4.6).
+    #[must_use]
+    pub fn srt_connect_failures(&self, config_id: &str) -> u64 {
+        let now = self.now_ms();
+        self.lock().srt_failures.last_hour(config_id, now)
     }
 
     /// A stream with a live push attachment is live as long as its receiver

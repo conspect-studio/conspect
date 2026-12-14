@@ -136,7 +136,7 @@ jobs:
             # One brace pattern: predicate-quantifier `every` applies to every
             # filter, so several positive patterns would have to ALL match.
             cast:
-              - '{crates/multiview-output/src/hls/**,crates/multiview-output/examples/cast_*,crates/multiview-cli/src/cast_output*,crates/multiview-cli/src/cast_output/**,crates/multiview-control/src/cast*,crates/multiview-control/src/cast*/**,crates/multiview-control/src/routes/cast*,tools/cast-proof/**,web/src/cast/**,.github/workflows/ci.yml}'
+              - '{crates/multiview-output/src/hls/**,crates/multiview-output/examples/cast_*,crates/multiview-cli/src/cast_output*,crates/multiview-cli/src/cast_output/**,crates/multiview-cli/src/cast_srt*,crates/multiview-cli/src/cast_srt/**,crates/multiview-srt-sys/**,crates/multiview-control/src/cast*,crates/multiview-control/src/cast*/**,crates/multiview-control/src/routes/cast*,tools/cast-proof/**,web/src/cast/**,.github/workflows/ci.yml}'
             androidtv:
               - '{clients/androidtv/**,docs/contracts/android-app/**,.github/workflows/ci.yml,.github/workflows/android-release.yml}'
 
@@ -905,6 +905,15 @@ jobs:
             cast_output::pipeline_tests::w_ cast_output::pipeline_tests::x_ cast_webrtc --test-threads=2 \
             2>&1 | tee cast-webrtc-tests.log
           grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' cast-webrtc-tests.log
+          # ADR-0114 slice 6: the cast SRT listener (real libsrt 1.5.7 from the
+          # prefix, loopback) and the 60 s stalled reader on the real pipeline
+          # (decision 6; two 84 s runs). A skip for a missing libsrt is a failure.
+          MULTIVIEW_REQUIRE_LIBSRT_FLOOR=1 cargo test --locked -p multiview-cli --features gpl-codecs,srt-libsrt --lib -- \
+            cast_srt --test-threads=1 2>&1 | tee cast-srt-tests.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' cast-srt-tests.log
+          MULTIVIEW_REQUIRE_LIBSRT_FLOOR=1 cargo test --locked -p multiview-cli --features gpl-codecs,srt-libsrt --lib -- \
+            cast_output::pipeline_tests::srt_rung --test-threads=1 2>&1 | tee cast-srt-soak.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed;' cast-srt-soak.log
           npm ci --prefix tools/cast-proof --no-audit --no-fund
           # The receiver's probe.js: clock, latency windows, ES5-only (gating, no browser).
           node tools/cast-proof/test-probe-unit.mjs

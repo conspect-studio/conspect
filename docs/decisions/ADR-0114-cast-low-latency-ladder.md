@@ -1521,6 +1521,19 @@ the receiver hosted at `cast.conspect.studio` redeployed with the new files, the
 UDP 443, and `webrtc.advertised_addresses` or `[network] advertise` set to the public address. Sender LOAD
 unchanged.
 
+### 14. Slice 6 engine: stalled-reader proof and connect failures (as built)
+
+Two items of this ADR the engine half did not have; no decision changes.
+
+- **Decision 6, engine row "viewer stops reading", SRT:** built as
+  `cast_output::pipeline_tests::srt_rung` (cast CI job); what it asserts is listed in
+  [cast-srt-rung](../architecture/cast-srt-rung.md).
+- **Decision 4.6:** the per-output count of SRT connect failures in the last hour is taken from the
+  receiver's ladder report (`failed.rung = "srt"`, `failed.stage = "connect"`), because a blocked port
+  never reaches the listener. Shown as `outputs[].srt_connect_failures` in `GET /api/v1/cast/config`.
+- **Decision 7, item 2:** with `[cast] android_tv`, the engine-side LAUNCH now sends
+  `supportedAppTypes: ["WEB", "ANDROID_TV"]`; off by default. Unverified against a device.
+
 ## Rationale
 
 - **Why a ladder decided by the receiver's report, not by the sender.** The sender cannot see what the device's
