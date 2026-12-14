@@ -182,6 +182,9 @@ pub struct CastSessionConfig {
     /// `RECEIVER_STATUS` (Google's Default Media Receiver `CC1AD845` unless
     /// a registered custom receiver is configured).
     pub app_id: CastAppId,
+    /// `[cast] android_tv` (ADR-0114 slice 6): the LAUNCH also offers the
+    /// Android TV app (`supportedAppTypes`).
+    pub android_tv: bool,
 }
 
 impl Default for CastSessionConfig {
@@ -193,6 +196,7 @@ impl Default for CastSessionConfig {
             reload_delay: Duration::from_secs(5),
             launch_timeout: Duration::from_secs(10),
             app_id: CastAppId::DEFAULT_MEDIA_RECEIVER,
+            android_tv: false,
         }
     }
 }
@@ -213,6 +217,7 @@ impl CastSessionConfig {
             reload_delay: Duration::from_millis(5),
             launch_timeout: Duration::from_millis(10),
             app_id: CastAppId::DEFAULT_MEDIA_RECEIVER,
+            android_tv: false,
         }
     }
 }
@@ -500,9 +505,10 @@ impl<C: CastConnector + 'static> CastSessionActor<C> {
 
         let launch_id = self.next_request_id();
         if let Err(err) = channel
-            .send(protocol::launch_frame(
+            .send(protocol::launch_frame_for(
                 launch_id,
                 self.config.app_id.as_str(),
+                self.config.android_tv,
             ))
             .await
         {

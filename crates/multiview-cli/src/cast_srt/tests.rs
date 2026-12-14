@@ -498,6 +498,19 @@ fn a_slow_consumer_and_many_connects_never_block_the_producer() {
         let (_, bytes) = depth_of(&r);
         assert!(bytes <= QUEUE_BYTES, "queue bytes {bytes}");
     }
+    // An unpaced burst can outrun the feed thread: the registry's two-window
+    // hand-off then sheds it and nothing reaches the attachment. Keep offering,
+    // paced so the feed takes the windows, until the fault really happened.
+    let started = Instant::now();
+    let mut next = 720;
+    while r.rung.session_totals().0 == 0
+        && !a.is_fenced()
+        && started.elapsed() < Duration::from_secs(20)
+    {
+        worst = worst.max(drive(&mut r, &aus, next, 1, false));
+        next += 1;
+        std::thread::sleep(Duration::from_millis(8));
+    }
     let refused: usize = many.into_iter().map(|h| h.join().unwrap()).sum();
     assert_eq!(refused, 160);
     assert!(
@@ -521,7 +534,7 @@ fn a_slow_consumer_and_many_connects_never_block_the_producer() {
         if r.rung.session_totals().3 == 0 || a.is_fenced() {
             break;
         }
-        drive(&mut r, &aus, round * 30, 30, true);
+        drive(&mut r, &aus, next + round * 30, 30, true);
     }
     wait("the session closed", || {
         r.rung.session_totals().3 == 0 || a.is_fenced()

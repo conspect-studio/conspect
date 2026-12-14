@@ -26,6 +26,8 @@ pub struct SessionLaunch {
     pub media: CastMediaTarget,
     /// The receiver app to LAUNCH.
     pub app_id: CastAppId,
+    /// `[cast] android_tv`: the LAUNCH also offers the Android TV app.
+    pub android_tv: bool,
     /// The LOAD's `customData.title`.
     pub title: String,
 }
@@ -35,6 +37,7 @@ impl std::fmt::Debug for SessionLaunch {
         f.debug_struct("SessionLaunch")
             .field("media", &redact_cast_url(&self.media.url))
             .field("app_id", &self.app_id)
+            .field("android_tv", &self.android_tv)
             .field("title", &self.title)
             .finish()
     }

@@ -58,6 +58,26 @@ fn launch_frame_carries_the_default_media_receiver_app_id() {
     assert_eq!(body["requestId"], 7);
 }
 
+/// ADR-0114 slice 6: with `[cast] android_tv` the LAUNCH offers the Android
+/// TV app too; without it the frame is exactly the plain LAUNCH.
+#[test]
+fn launch_frame_offers_the_android_tv_app_only_behind_the_flag() {
+    let on = payload_json(&protocol::launch_frame_for(9, "8E05190C", true));
+    assert_eq!(on["type"], "LAUNCH");
+    assert_eq!(on["appId"], "8E05190C");
+    assert_eq!(
+        on["supportedAppTypes"],
+        serde_json::json!(["WEB", "ANDROID_TV"])
+    );
+    let off = payload_json(&protocol::launch_frame_for(9, "8E05190C", false));
+    assert!(off.get("supportedAppTypes").is_none());
+    assert_eq!(
+        off,
+        payload_json(&protocol::launch_frame(9, "8E05190C")),
+        "off is the plain LAUNCH"
+    );
+}
+
 #[test]
 fn load_frame_signals_hls_live_and_the_segment_format() {
     let media = CastMediaTarget {

@@ -155,11 +155,23 @@ pub fn pong_frame() -> CastFrame {
 /// LAUNCH `app_id` on the platform receiver.
 #[must_use]
 pub fn launch_frame(request_id: u32, app_id: &str) -> CastFrame {
-    frame(
-        NS_RECEIVER,
-        PLATFORM_RECEIVER_ID,
-        &serde_json::json!({ "type": "LAUNCH", "requestId": request_id, "appId": app_id }),
-    )
+    launch_frame_for(request_id, app_id, false)
+}
+
+/// [`launch_frame`], also offering the Android TV app when `android_tv`
+/// (`[cast] android_tv`, ADR-0114 slice 6): `supportedAppTypes` is
+/// `["WEB", "ANDROID_TV"]`, so a device with the Conspect Android TV app
+/// installed launches it (Cast Connect) instead of the Web Receiver. Absent
+/// when off: the platform then loads the Web Receiver, as before.
+#[must_use]
+pub fn launch_frame_for(request_id: u32, app_id: &str, android_tv: bool) -> CastFrame {
+    let body = if android_tv {
+        serde_json::json!({ "type": "LAUNCH", "requestId": request_id, "appId": app_id,
+                            "supportedAppTypes": ["WEB", "ANDROID_TV"] })
+    } else {
+        serde_json::json!({ "type": "LAUNCH", "requestId": request_id, "appId": app_id })
+    };
+    frame(NS_RECEIVER, PLATFORM_RECEIVER_ID, &body)
 }
 
 /// `GET_STATUS` on the platform receiver (drives a `RECEIVER_STATUS` answer).

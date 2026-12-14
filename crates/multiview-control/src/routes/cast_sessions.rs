@@ -505,6 +505,7 @@ async fn start_stream_session(
                 format: HlsSegmentFormat::Fmp4,
             },
             app_id,
+            android_tv: state.cast_streams.android_tv(),
             title: request
                 .name
                 .clone()

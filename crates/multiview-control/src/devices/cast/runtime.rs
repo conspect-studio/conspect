@@ -68,6 +68,7 @@ impl<C: CastConnector + 'static> DevicePollerFactory for CastSessionFactory<C> {
         let (target, config, title) = if let Some(launch) = launch {
             let mut config = self.config;
             config.app_id = launch.app_id;
+            config.android_tv = launch.android_tv;
             (launch.media, config, Some(launch.title))
         } else {
             (self.resolve_rendition(device)?, self.config, None)
