@@ -1875,6 +1875,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/media/captures/{id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview frames from one exact successful capture, before any player load. */
+        get: operations["capture_preview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/media/fills/refresh": {
         parameters: {
             query?: never;
@@ -1883,6 +1900,23 @@ export interface paths {
             cookie?: never;
         };
         get: operations["list_fill_refresh"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/media/fills/{id}/recording": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Latest successful recording, not a claim about the current player binding. */
+        get: operations["get_fill_recording"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2100,6 +2134,23 @@ export interface paths {
         put?: never;
         /** `POST /api/v1/media/players/{id}/seek` — seek to a frame (role: write; 202). */
         post: operations["seek_player"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/media/players/{id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** `GET /api/v1/media/players/{id}/status` — read actual player telemetry. */
+        get: operations["get_player_status"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3748,6 +3799,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/vision/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inspect a frame, save an observation, search, get, delete metadata or map
+         *     an ISO segment. Never accepts client-supplied pixels or model predictions.
+         */
+        post: operations["request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/weather/locations": {
         parameters: {
             query?: never;
@@ -4707,6 +4778,45 @@ export interface components {
          * @enum {string}
          */
         CaptureMode: "steps" | "realtime";
+        /** @description Owner-scoped transient preview. Never persisted with artifact metadata. */
+        CapturePreview: {
+            /** @description Authorized fill identity. */
+            fill_id: string;
+            /**
+             * Format: int32
+             * @description Requested forecast window in minutes.
+             */
+            forecast_minutes?: number | null;
+            /**
+             * Format: int32
+             * @description Number of retained future weather steps.
+             */
+            forecast_steps?: number | null;
+            /** @description Ordered, sampled frames from the completed capture. */
+            frames: components["schemas"]["PreviewFrame"][];
+            /**
+             * Format: int32
+             * @description Requested history window in minutes.
+             */
+            history_minutes?: number | null;
+            /**
+             * Format: int64
+             * @description Exact capture job identity.
+             */
+            job_id: number;
+            /** @description Validated catalog model identifier. */
+            model?: string | null;
+            /**
+             * Format: int64
+             * @description Newest retained weather timestamp in epoch milliseconds.
+             */
+            weather_end_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Oldest retained weather timestamp in epoch milliseconds.
+             */
+            weather_start_ms?: number | null;
+        };
         /** @description `GET /api/v1/cast/config`. */
         CastConfigDoc: {
             /**
@@ -6116,6 +6226,8 @@ export interface components {
         JobView: {
             /** @description Present only after the immutable artifact is committed. */
             artifact_id?: string | null;
+            /** @description Safe failure class. Never includes producer logs or paths. */
+            failure?: string | null;
             /** @description Authorized fill identity. */
             fill_id: string;
             /**
@@ -8099,6 +8211,54 @@ export interface components {
              */
             vlc_command?: string | null;
         };
+        /** @description Actual current player facts. No provenance beyond the active source identity is included. */
+        PlayerStatus: {
+            /**
+             * Format: int64
+             * @description Exact probed cadence denominator; absent when no media is committed.
+             */
+            cadence_den?: number | null;
+            /**
+             * Format: int64
+             * @description Exact probed cadence numerator; absent when no media is committed.
+             */
+            cadence_num?: number | null;
+            /**
+             * Format: int64
+             * @description Actual probed clip length in frames, when known.
+             */
+            duration_frames?: number | null;
+            /** @description Whether the active vamp exit is armed. */
+            exit_armed: boolean;
+            /** @description Redacted fault associated with the current player generation. */
+            fault?: string | null;
+            /**
+             * Format: int64
+             * @description Committed native clip generation, or zero before the first commit.
+             */
+            generation: number;
+            /** @description Whether the committed clip carries adopted audio. */
+            has_audio?: boolean | null;
+            /**
+             * Format: int32
+             * @description Actual decoded source height; absent when no media is committed.
+             */
+            height?: number | null;
+            /**
+             * Format: int64
+             * @description Actual source frame cursor, updated after successful ingest decode/publication.
+             */
+            position_frames: number;
+            /** @description Active committed source identity; absent when the player has no media. */
+            source_id?: string | null;
+            /** @description Applied transport state: playing, paused, cued, stopped, vamping, eof, loading, or unknown. */
+            transport: string;
+            /**
+             * Format: int32
+             * @description Actual decoded source width; absent when no media is committed.
+             */
+            width?: number | null;
+        };
         /**
          * @description `OpenAPI` mirror of `multiview_config::PlaylistMetadata` (epg-playlist):
          *     optional IPTV playlist presentation metadata for a source.
@@ -8138,6 +8298,26 @@ export interface components {
              *     wired). `false` on a pure / negotiation-only build.
              */
             webrtc: boolean;
+        };
+        /** @description One base64 JPEG preview frame from the capture's existing screenshots. */
+        PreviewFrame: {
+            /**
+             * Format: int32
+             * @description Duration represented by this thumbnail, in milliseconds.
+             */
+            duration_ms: number;
+            /** @description Base64-encoded JPEG image bytes. */
+            image_base64: string;
+            /**
+             * Format: int64
+             * @description Radar step timestamp, when applicable.
+             */
+            radar_timestamp_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Weather validity time, distinct from capture and playback time.
+             */
+            weather_timestamp_ms?: number | null;
         };
         /**
          * @description Request body of `POST .../probes` (the web contract's `ProbeRequest`).
@@ -8524,6 +8704,136 @@ export interface components {
              * @description Backoff ceiling in milliseconds (`initial_ms..=3_600_000`).
              */
             max_ms: number;
+        };
+        /** @description Owner-scoped recording metadata. No path, credentials or owner identity. */
+        RecordingView: {
+            /** @description Immutable recording identity. */
+            artifact_id: string;
+            /**
+             * Format: int64
+             * @description Encoded file size in bytes.
+             */
+            bytes: number;
+            /**
+             * Format: int32
+             * @description Frames validated in encoded output.
+             */
+            encoded_frames: number;
+            /**
+             * Format: int32
+             * @description Requested newest-step hold in milliseconds.
+             */
+            end_hold_ms: number;
+            /**
+             * Format: int64
+             * @description Validated producer completion time, Unix epoch milliseconds.
+             */
+            finished_at_ms: number;
+            /**
+             * Format: int32
+             * @description Requested forecast window in minutes.
+             */
+            forecast_minutes?: number | null;
+            /**
+             * Format: int32
+             * @description Number of retained future weather steps.
+             */
+            forecast_steps?: number | null;
+            /**
+             * Format: int32
+             * @description Requested per-step duration in milliseconds.
+             */
+            frame_ms: number;
+            /**
+             * Format: int32
+             * @description Capture height in pixels.
+             */
+            height: number;
+            /**
+             * Format: int32
+             * @description Requested history window in minutes.
+             */
+            history_minutes?: number | null;
+            /**
+             * Format: int32
+             * @description Actual newest-step hold frame count.
+             */
+            hold_frames: number;
+            /**
+             * Format: int32
+             * @description Screenshot frames written to encoder input.
+             */
+            input_frames: number;
+            /**
+             * Format: double
+             * @description Requested center latitude in degrees.
+             */
+            lat: number;
+            /**
+             * Format: double
+             * @description Requested center longitude in degrees.
+             */
+            lon: number;
+            /** @description Effective capture mode. */
+            mode: string;
+            /** @description Validated catalog model identifier. */
+            model?: string | null;
+            /**
+             * Format: int32
+             * @description Exact output frame rate denominator.
+             */
+            output_fps_den: number;
+            /**
+             * Format: int32
+             * @description Exact output frame rate numerator.
+             */
+            output_fps_num: number;
+            /** @description Requested Windy overlay. */
+            overlay: string;
+            /** @description Whether Premium authentication was required. */
+            premium_requested: boolean;
+            /**
+             * Format: int64
+             * @description Newest retained Windy radar timestamp, Unix epoch milliseconds.
+             */
+            radar_end_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Oldest retained Windy radar timestamp, Unix epoch milliseconds.
+             */
+            radar_start_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Capture start time, Unix epoch milliseconds.
+             */
+            started_at_ms: number;
+            /**
+             * Format: int32
+             * @description Distinct steps retained by the producer in step mode.
+             */
+            steps_kept?: number | null;
+            /** @description Step duration selection rule. */
+            timing: string;
+            /**
+             * Format: int64
+             * @description Newest retained weather timestamp in epoch milliseconds.
+             */
+            weather_end_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Oldest retained weather timestamp in epoch milliseconds.
+             */
+            weather_start_ms?: number | null;
+            /**
+             * Format: int32
+             * @description Capture width in pixels.
+             */
+            width: number;
+            /**
+             * Format: int32
+             * @description Requested integer map zoom.
+             */
+            zoom: number;
         };
         /** @description [`NetworkCapability::recv_buffer`]. */
         RecvBufferCapability: {
@@ -10612,6 +10922,11 @@ export interface components {
             end_hold_ms?: number;
             /**
              * Format: int32
+             * @description Requested forecast window, in minutes.
+             */
+            forecast_minutes?: number | null;
+            /**
+             * Format: int32
              * @description Capture cadence.
              */
             fps: number;
@@ -10631,6 +10946,11 @@ export interface components {
              */
             height: number;
             /**
+             * Format: int32
+             * @description Requested history window, in minutes.
+             */
+            history_minutes?: number | null;
+            /**
              * Format: double
              * @description Latitude.
              */
@@ -10645,7 +10965,9 @@ export interface components {
              * @description Steps-mode count of most recent radar steps, 2 through 48 (default 12).
              */
             max_steps?: number;
-            /** @description Radar or wind. */
+            /** @description Catalog model identifier; omitted for radar and satellite. */
+            model?: string | null;
+            /** @description Catalog layer identifier; special layers are not supported. */
             overlay: string;
             /** @description Explicitly use the public unauthenticated page. Default requests Premium. */
             public?: boolean;
@@ -10661,6 +10983,27 @@ export interface components {
              * @description Map zoom.
              */
             zoom: number;
+        };
+        /** @enum {string} */
+        VisionOp: "inspect" | "save" | "search" | "get" | "clear" | "segment";
+        VisionRequest: {
+            /** Format: int64 */
+            end_ms?: number | null;
+            end_pts_ns?: string;
+            epoch?: string;
+            fields?: boolean;
+            first_pts_ns?: string;
+            /** Format: int64 */
+            id?: number | null;
+            labels?: string[];
+            language?: string | null;
+            op: components["schemas"]["VisionOp"];
+            query?: string;
+            save?: boolean;
+            semantic?: boolean;
+            /** Format: int64 */
+            start_ms?: number | null;
+            token?: string;
         };
         /** @description Exact wall cadence; never a float frame rate. */
         WallCadence: {
@@ -16271,6 +16614,47 @@ export interface operations {
             };
         };
     };
+    capture_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Capture job id. */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bounded preview frames from this capture. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CapturePreview"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unknown, unauthorized or no preview. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     list_fill_refresh: {
         parameters: {
             query?: never;
@@ -16300,6 +16684,56 @@ export interface operations {
             };
             /** @description Not authorized to read. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_fill_recording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Fill id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Latest completed Windy capture owned by this key. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecordingView"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Fill not authorized. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No recording metadata for this owner and fill. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -17133,6 +17567,56 @@ export interface operations {
             };
             /** @description Engine command bus at capacity; shed. */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_player_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Media-player id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current actual player status. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlayerStatus"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Not authorized to read. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No media player with that id. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -22447,6 +22931,75 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Problem"];
                 };
+            };
+        };
+    };
+    request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Source-scoped metadata; inspect also returns the exact JPEG as base64 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description Invalid options */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not authorised */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown observation */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No new picture or expired handle */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Worker busy */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Local inference not available */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

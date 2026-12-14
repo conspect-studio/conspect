@@ -122,7 +122,6 @@ static DECODE_BUILD_STARTED: AtomicBool = AtomicBool::new(false);
 fn build_workers() -> usize {
     std::thread::available_parallelism()
         .map_or(1, std::num::NonZero::get)
-        .saturating_sub(2)
         .clamp(1, 8)
 }
 

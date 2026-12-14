@@ -190,6 +190,34 @@ pub(crate) async fn get_player(
     Ok(Json(versioned.resource))
 }
 
+/// `GET /api/v1/media/players/{id}/status` — read actual player telemetry.
+#[cfg_attr(
+    feature = "openapi",
+    utoipa::path(
+        get,
+        path = "/api/v1/media/players/{id}/status",
+        tag = "media-players",
+        params(("id" = String, Path, description = "Media-player id.")),
+        responses(
+            (status = 200, description = "Current actual player status.", body = crate::player_load::PlayerStatus),
+            (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
+            (status = 403, description = "Not authorized to read.", body = crate::problem::Problem),
+            (status = 404, description = "No media player with that id.", body = crate::problem::Problem),
+        ),
+        security(("bearer_auth" = [])),
+    )
+)]
+pub(crate) async fn get_player_status(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+) -> ControlResult<Json<crate::player_load::PlayerStatus>> {
+    principal.role.require(Action::Read)?;
+    crate::auth::authorize_object(&principal, &id)?;
+    state.media_players.get(&id)?;
+    Ok(Json(state.player_load.status(&id, &principal)?))
+}
+
 /// `POST /api/v1/media/players/{id}/load` — load an asset (role: write; 202).
 #[cfg_attr(
     feature = "openapi",

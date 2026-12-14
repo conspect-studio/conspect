@@ -148,6 +148,7 @@ pub struct CliPreviewProvider {
     stores: SharedStores,
     encoder: Nv12JpegEncoder,
     clock: MonotonicTimeSource,
+    emitted: Option<Box<dyn Fn() -> Option<MediaTime> + Send + Sync>>,
     wall: Option<WallSlot>,
     /// Keeps the wall worker running for the control plane's lifetime.
     #[allow(dead_code)] // Owned only to keep the wall worker alive.
@@ -165,6 +166,7 @@ impl CliPreviewProvider {
             stores,
             encoder: Nv12JpegEncoder::new(),
             clock: MonotonicTimeSource::new(),
+            emitted: None,
             wall: None,
             wall_owner: None,
         }
@@ -187,6 +189,21 @@ impl CliPreviewProvider {
     #[must_use]
     pub fn stores(&self) -> SharedStores {
         Arc::clone(&self.stores)
+    }
+
+    /// The control snapshot is written after composition. Only this output
+    /// timestamp may release obsolete history on a preview-only input.
+    #[must_use]
+    pub fn with_emitted_clock(
+        mut self,
+        clock: impl Fn() -> Option<i64> + Send + Sync + 'static,
+    ) -> Self {
+        self.emitted = Some(Box::new(move || clock().map(MediaTime::from_nanos)));
+        self
+    }
+
+    fn emitted_pts(&self) -> Option<MediaTime> {
+        self.emitted.as_ref().and_then(|clock| clock())
     }
 
     /// Attach a genuinely separate preview bus tap; no tap means PVW is
@@ -225,10 +242,31 @@ impl PreviewProvider for CliPreviewProvider {
     fn input_jpeg(&self, id: &str, quality: u8) -> Option<Vec<u8>> {
         let stores = self.stores.load();
         let store = stores.get(id)?;
-        let now = MediaTime::from_nanos(self.clock.now_nanos());
-        let read = store.read_at(now);
-        let frame = read.frame()?;
-        self.encode(frame, quality)
+        let frame = if let Some(pts) = self.emitted_pts() {
+            Arc::clone(store.read_at(pts).frame()?)
+        } else {
+            store.peek_picture(MediaTime::from_nanos(self.clock.now_nanos()))?
+        };
+        self.encode(&frame, quality)
+    }
+
+    fn input_sample(&self, id: &str, quality: u8) -> Option<(Vec<u8>, Option<i64>)> {
+        let stores = self.stores.load();
+        let store = stores.get(id)?;
+        let (frame, stamp) = store.latest_preview(self.emitted_pts())?;
+        Some((
+            self.encode(&frame, quality)?,
+            stamp.map(MediaTime::as_nanos),
+        ))
+    }
+
+    fn vision_picture(&self, id: &str) -> Option<(Vec<u8>, i64, Option<u64>)> {
+        let (frame, pts, generation) = self
+            .stores
+            .load()
+            .get(id)?
+            .vision_picture(self.emitted_pts())?;
+        Some((self.encode(&frame, 85)?, pts.as_nanos(), generation))
     }
 
     fn wall(&self) -> Option<multiview_control::preview::WallGeometry> {
@@ -333,6 +371,54 @@ mod tests {
             jpeg.len() > 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8,
             "JPEG SOI marker"
         );
+    }
+
+    #[test]
+    fn observation_prunes_at_emitted_time_not_the_latest_picture() {
+        let store = Arc::new(multiview_framestore::TileStore::with_defaults("feed"));
+        let stores = std::collections::HashMap::from([("feed".to_owned(), Arc::clone(&store))]);
+        let provider =
+            CliPreviewProvider::new(program_slot(), crate::live_sources::shared_stores(stores))
+                .with_emitted_clock(|| Some(20));
+        // Fresh producer pictures, not heartbeats that reuse a held frame.
+        for n in [10, 20, 30] {
+            store.publish(
+                Nv12Image::solid(64, 64, 120, 128, 128, color()).unwrap(),
+                MediaTime::from_nanos(n),
+            );
+        }
+        let (_, stamp) = provider.input_sample("feed", 70).unwrap();
+        assert_eq!(stamp, Some(30));
+        store.publish(
+            Nv12Image::solid(64, 64, 120, 128, 128, color()).unwrap(),
+            MediaTime::from_nanos(40),
+        );
+        assert_eq!(store.retained_frames(), 3, "preserve 20 and 30, release 10");
+    }
+
+    #[test]
+    fn restamped_hold_is_not_evidence_even_after_ring_pruning() {
+        let store = Arc::new(multiview_framestore::TileStore::with_defaults("feed"));
+        let stores = std::collections::HashMap::from([("feed".to_owned(), Arc::clone(&store))]);
+        let provider =
+            CliPreviewProvider::new(program_slot(), crate::live_sources::shared_stores(stores))
+                .with_emitted_clock(|| Some(i64::MAX));
+        let frame = Arc::new(Nv12Image::solid(64, 64, 120, 128, 128, color()).unwrap());
+        store.publish_arc(Arc::clone(&frame), MediaTime::ZERO);
+        assert_eq!(provider.input_sample("feed", 70).unwrap().1, Some(0));
+        for n in 1..=300 {
+            store.publish_arc(Arc::clone(&frame), MediaTime::from_nanos(n));
+            assert_eq!(provider.input_sample("feed", 70).unwrap().1, None);
+        }
+        assert!(store.retained_frames() <= 2);
+        store.publish(
+            Nv12Image::solid(64, 64, 120, 128, 128, color()).unwrap(),
+            MediaTime::from_nanos(301),
+        );
+        assert_eq!(provider.input_sample("feed", 70).unwrap().1, Some(301));
+        drop(frame);
+        store.clear();
+        assert!(provider.input_sample("feed", 70).is_none());
     }
 
     #[test]

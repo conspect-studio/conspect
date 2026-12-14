@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import io
+import math
+from pathlib import Path
+import struct
+import sys
+
+import pytest
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+MODEL_DIR = Path(__import__("os").environ.get("VISION_MODEL_DIR", Path.home() / ".cache/conspect/vision"))
+FEED = Path(__import__("os").environ.get("VISION_TEST_IMAGE", ""))
+sys.path.insert(0, str(HERE.parents[1]))
+
+from tools.vision.models import Models, MAX_JPEG_BYTES, MAX_IMAGE_PIXELS  # noqa: E402
+
+
+def _jpeg() -> bytes:
+    output = io.BytesIO()
+    Image.new("RGB", (48, 32), "green").save(output, "JPEG")
+    return output.getvalue()
+
+
+def _models() -> Models:
+    return Models(MODEL_DIR)
+
+
+def test_rejects_bad_or_oversized_jpeg_and_labels() -> None:
+    model = object.__new__(Models)
+    for image in (b"", b"not jpeg", b"x" * (MAX_JPEG_BYTES + 1), bytearray(b"x")):
+        with pytest.raises(ValueError):
+            model.describe(image, [])
+    with pytest.raises(ValueError):
+        model.describe(_jpeg(), [" "])
+    with pytest.raises(ValueError):
+        model.describe(_jpeg(), ["label"] * 65)
+
+
+def test_real_inference_contract_and_embedding_bytes() -> None:
+    model = _models()
+    with Image.open(FEED) as source:
+        image = source.convert("RGB")
+    data = io.BytesIO()
+    image.save(data, format="JPEG")
+    result = model.describe(data.getvalue(), ["sports video game", "outdoor scene"])
+    assert set(result) == {"scene", "objects", "text", "relations", "events", "classification", "summary"}
+    assert all(isinstance(value, str) for value in result["scene"].values())
+    assert all(0 <= coordinate <= 1000 for obj in result["objects"] for coordinate in obj["bbox"])
+    assert all(len(entry["bbox"]) == 4 for entry in result["text"])
+    assert result["classification"] is not None
+    assert set(result["classification"]["probabilities"]) == {"sports video game", "outdoor scene"}
+    assert result["summary"] and any(x["string"] for x in result["text"])
+    embedded = model.embed(result["summary"])
+    assert len(embedded) == 3072 * 4
+    values = struct.unpack("<3072f", embedded)
+    assert all(math.isfinite(value) for value in values)
+    assert sum(value * value for value in values) == pytest.approx(1, abs=0.001)
+
+
+def test_embedding_semantic_ranking() -> None:
+    model = _models()
+    query = struct.unpack("<3072f", model.embed("a red apple on a table"))
+    relevant = struct.unpack("<3072f", model.embed("a ripe red apple resting on a wooden table"))
+    unrelated = struct.unpack("<3072f", model.embed("a passenger train crossing a snowy mountain"))
+    cosine = lambda a, b: sum(x * y for x, y in zip(a, b))
+    assert cosine(query, relevant) > cosine(query, unrelated)
+
+
+def test_offline_fetch_guards_and_version() -> None:
+    model = _models()
+    assert isinstance(model.VERSION, str) and model.VERSION
+    import cactus.agent.fetch as fetch
+    with pytest.raises(RuntimeError, match="offline"):
+        fetch.fetch_weights("mirage")
+
+
+def test_oversized_image_rejected_before_inference(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = object.__new__(Models)
+    model._mirage = None
+    monkeypatch.setattr("tools.vision.models.MAX_IMAGE_PIXELS", 10)
+    oversized = io.BytesIO()
+    Image.new("RGB", (4, 4)).save(oversized, "JPEG")
+    with pytest.raises(ValueError, match="pixel limit"):
+        model.describe(oversized.getvalue(), [])
+
+
+def test_invalid_text_rejected() -> None:
+    model = object.__new__(Models)
+    for text in ("", " " , "x" * 32769, None):
+        with pytest.raises(ValueError):
+            model.embed(text)

@@ -1168,3 +1168,26 @@ fn a_player_change_still_reports_the_restart_class_media_section() {
     assert!(both.changed_sections.contains("media"), "{both:?}");
     assert!(both.changed_sections.contains("media_fills"), "{both:?}");
 }
+
+#[test]
+fn weather_window_params_roundtrip_without_schema_fields() {
+    let params = serde_json::json!({"model":"ecmwf", "history_minutes":0, "forecast_minutes":180});
+    let cfg = fill_with_params(&params);
+    let MediaFillKind::WebCapture { view, .. } = &cfg.media_fills[0].kind else {
+        panic!("web capture expected")
+    };
+    assert_eq!(
+        view.params.get("model"),
+        Some(&ParamValue::String("ecmwf".into()))
+    );
+    assert_eq!(
+        view.params.get("history_minutes"),
+        Some(&ParamValue::Integer(0))
+    );
+    assert_eq!(
+        view.params.get("forecast_minutes"),
+        Some(&ParamValue::Integer(180))
+    );
+    let encoded = serde_json::to_value(view).expect("serialize view");
+    assert_eq!(encoded["params"], params);
+}

@@ -65,6 +65,7 @@ pub mod sync_groups;
 pub mod system;
 pub mod tally;
 pub mod telemetry;
+pub mod vision;
 pub mod weather;
 pub(crate) mod web_capture;
 pub mod whep_output;
@@ -1646,6 +1647,7 @@ pub fn api_router() -> Router<AppState> {
             post(web_capture::verify_windy_account),
         )
         .route("/media/captures/{id}", get(web_capture::get))
+        .route("/media/captures/{id}/preview", get(web_capture::preview))
         .route(
             "/media/captures/{id}/artifact",
             get(web_capture::artifact),
@@ -1654,6 +1656,7 @@ pub fn api_router() -> Router<AppState> {
             "/media/captures/{id}/cancel",
             post(web_capture::cancel),
         )
+        .route("/media/fills/{id}/recording", get(web_capture::recording))
         .route("/media/fills/refresh", get(fill_refresh::list))
         .route(
             "/media/fills/{id}/refresh",
@@ -1663,6 +1666,7 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/media/players", get(media_players::list_players))
         .route("/media/players/{id}", get(media_players::get_player))
+        .route("/media/players/{id}/status", get(media_players::get_player_status))
         .route("/media/players/{id}/load", post(media_players::load_player))
         .route("/media/players/{id}/load-operations/{operation}", get(media_players::load_operation))
         .route("/media/players/{id}/cue", post(media_players::cue_player))
@@ -1714,6 +1718,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/preview/program.jpg", get(preview::program_jpeg))
         .route("/preview/switcher/{me}/preview.jpg", get(preview::switcher_preview_jpeg))
         .route("/preview/inputs", get(preview::list_input_ids))
+        .route("/vision/{id}", post(vision::request))
         .route("/preview/wall", get(preview::wall_geometry))
         .route("/preview/inputs/{id}", get(preview::input_jpeg))
         // Read-only change audit log.
