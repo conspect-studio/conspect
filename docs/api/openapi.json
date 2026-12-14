@@ -19537,6 +19537,13 @@
             ],
             "description": "Present only after the immutable artifact is committed."
           },
+          "failure": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Safe failure class. Never includes producer logs or paths."
+          },
           "fill_id": {
             "type": "string",
             "description": "Authorized fill identity."

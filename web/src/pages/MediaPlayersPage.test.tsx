@@ -169,7 +169,7 @@ describe('MediaPlayersPage loaded-asset honesty (preserved)', () => {
     renderPage();
     await userEvent.click(await screen.findByRole('button',{name:'Record Windy…: vt-1'}));
     await waitFor(()=>{expect(screen.getByLabelText(/I accept the/i)).toBeEnabled();});
-    await userEvent.selectOptions(screen.getByLabelText(/Refresh schedule on confirmed load/i),'replace');
+    await userEvent.selectOptions(screen.getByLabelText(/^Refresh schedule$/i),'replace');
     await userEvent.click(screen.getByLabelText(/I accept the/i));
     await userEvent.click(screen.getByRole('button',{name:'Capture new preview'}));
     await userEvent.click(await screen.findByRole('button',{name:'Review these captured frames'}));

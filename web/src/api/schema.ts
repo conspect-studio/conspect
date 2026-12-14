@@ -6179,6 +6179,8 @@ export interface components {
         JobView: {
             /** @description Present only after the immutable artifact is committed. */
             artifact_id?: string | null;
+            /** @description Safe failure class. Never includes producer logs or paths. */
+            failure?: string | null;
             /** @description Authorized fill identity. */
             fill_id: string;
             /**

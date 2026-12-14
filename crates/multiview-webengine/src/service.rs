@@ -52,7 +52,8 @@
 //! (found by its trusted provenance, owner-scoped and re-pinned) is recovered
 //! as `Succeeded`, otherwise an unverifiable one is `Uncertain`. Counters only
 //! ever grow, so they exceed every historic id and generation even when its
-//! artifact was removed or its job failed. Only a scheduled capture under quota pressure can expire older scheduled captures.
+//! artifact was removed or its job failed. Scheduled captures and Windy previews can expire superseded scheduled
+//! captures of the same owner and fill under quota pressure.
 use crate::service_journal::{
     kind_from, kind_name, load, valid_correlation, Doc, GoodRec, JobRec, Journal, JournalHook, Rec,
 };
@@ -1308,8 +1309,16 @@ fn worker(inner: &Inner, mut store: ArtifactStore, tools: &Tools, fetch: Option<
                     (Err(e), _) => Err(e),
                     (Ok(()), Payload::Capture(r, scheduled)) => (|| {
                         control.check()?;
-                        if *scheduled && inner.journal.is_some() {
-                            reclaim_for_schedule(inner, &mut store, &provenance, r.maximum_bytes)?;
+                        // A full scheduler history must not starve an operator preview.
+                        // The caller never controls victim eligibility: only durable,
+                        // unpinned, superseded scheduled entries of this fill qualify.
+                        if (*scheduled || r.capture.windy.is_some()) && inner.journal.is_some() {
+                            reclaim_scheduled_history(
+                                inner,
+                                &mut store,
+                                &provenance,
+                                r.maximum_bytes,
+                            )?;
                         }
                         run_capture_with_origin(
                             &mut store,
@@ -1408,7 +1417,7 @@ fn reconcile(store: &ArtifactStore, provenance: &Provenance, error: io::Error) -
 /// records and all latest-good records. Use normal history expiry, and make
 /// that expiry durable before removing bytes, so it is safe at every crash
 /// point. The worker owns both store access and settlement.
-fn reclaim_for_schedule(
+fn reclaim_scheduled_history(
     inner: &Inner,
     store: &mut ArtifactStore,
     provenance: &Provenance,
