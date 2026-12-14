@@ -348,6 +348,9 @@ fn purge_dir_removes_only_files_the_packager_writes() {
         "seg-v-3-13.m4s.tmp",
         "seg-v-3-14.m4s.123.456.tmp",
         "video.m3u8.tmp",
+        "video.m3u8.123.456.tmp",
+        "sub0-3-4.vtt.123.456.tmp",
+        "init-a2-3-0.mp4.123.456.tmp",
     ] {
         std::fs::write(dir.path().join(name), b"stale").unwrap();
     }
