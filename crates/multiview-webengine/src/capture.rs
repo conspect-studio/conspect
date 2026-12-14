@@ -240,11 +240,13 @@ impl Default for CaptureOptions {
 }
 
 impl Capture {
-    /// The mode actually used: explicit, else steps for Windy radar, else realtime.
+    /// Explicit mode, else steps for radar/satellite, else realtime.
     #[must_use]
     pub fn effective_capture(&self) -> CaptureMode {
         self.capture.mode.unwrap_or_else(|| match &self.windy {
-            Some(view) if view.overlay == "radar" => CaptureMode::Steps,
+            Some(view) if matches!(view.overlay.as_str(), "radar" | "satellite") => {
+                CaptureMode::Steps
+            }
             _ => CaptureMode::Realtime,
         })
     }
@@ -286,15 +288,15 @@ impl Capture {
                 ));
             }
             view.validate()?;
+            view.validate_window(self.effective_capture())?;
         }
         if self.effective_capture() == CaptureMode::Steps {
-            // Steps drive a radar timeline: Windy radar, or an authored page
-            // exposing the same `W.store` contract. Wind has no step timeline.
+            // Steps drive a validated observed or forecast timeline, or an
+            // authored page exposing the same bounded timeline contract.
             let o = &self.capture;
             let nominal = u64::from(o.max_steps) * frames_for_ms(o.frame_ms, self.fps).max(1)
                 + frames_for_ms(o.end_hold_ms, self.fps);
-            if self.windy.as_ref().is_some_and(|v| v.overlay != "radar")
-                || self.background != Background::Opaque
+            if self.background != Background::Opaque
                 || !(100..=5000).contains(&o.frame_ms)
                 || o.end_hold_ms > 10_000
                 || !(2..=48).contains(&o.max_steps)
@@ -317,8 +319,17 @@ pub struct WindyView {
     pub lon: f64,
     /// Integer map zoom.
     pub zoom: u8,
-    /// Requested layer: radar or wind.
+    /// Requested catalog layer; special layers are not supported.
     pub overlay: String,
+    /// Catalog model identifier, omitted for observed layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Requested history window in minutes; paired with forecast_minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_minutes: Option<u32>,
+    /// Requested forecast window in minutes; paired with history_minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_minutes: Option<u32>,
     /// Explicit acceptance of the site's terms, recorded by the caller.
     pub terms_accepted: bool,
     /// Require an authenticated Premium session; fail closed if absent.
@@ -348,13 +359,15 @@ impl WindyView {
             || !self.lon.is_finite()
             || !(-180.0..=180.0).contains(&self.lon)
             || !(1..=18).contains(&self.zoom)
-            || !matches!(self.overlay.as_str(), "radar" | "wind")
+            || self.catalog_layer().is_none()
+            || self.history_minutes.is_some() != self.forecast_minutes.is_some()
             || !self.terms_accepted
         {
             return Err(std::io::Error::other(
                 "invalid Windy view or terms acceptance",
             ));
         }
+        self.validate_model()?;
         if let Some(credentials) = &self.credentials {
             if credentials.username.is_empty()
                 || credentials.username.len() > 256
@@ -367,6 +380,143 @@ impl WindyView {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct WindyCatalog {
+    layers: Vec<WindyLayer>,
+    models: Vec<WindyModel>,
+}
+#[derive(Deserialize)]
+struct WindyLayer {
+    id: String,
+    kind: String,
+    models: Vec<String>,
+}
+#[derive(Deserialize)]
+struct WindyModel {
+    id: String,
+    hours: u32,
+    bounds: Vec<Vec<[f64; 2]>>,
+}
+fn windy_catalog() -> Option<&'static WindyCatalog> {
+    static CATALOG: std::sync::OnceLock<Option<WindyCatalog>> = std::sync::OnceLock::new();
+    CATALOG
+        .get_or_init(|| serde_json::from_str(include_str!("windy-catalog.json")).ok())
+        .as_ref()
+}
+
+// Catalog polygons use [latitude, longitude], including separate dateline polygons.
+fn contains_point(polygon: &[[f64; 2]], lat: f64, lon: f64) -> bool {
+    if polygon.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut previous = polygon[polygon.len() - 1];
+    for &point in polygon {
+        let cross = (lon - previous[1]) * (point[0] - previous[0])
+            - (lat - previous[0]) * (point[1] - previous[1]);
+        if cross.abs() < 1e-9
+            && lat >= previous[0].min(point[0])
+            && lat <= previous[0].max(point[0])
+            && lon >= previous[1].min(point[1])
+            && lon <= previous[1].max(point[1])
+        {
+            return true;
+        }
+        if (point[0] > lat) != (previous[0] > lat)
+            && lon
+                < (previous[1] - point[1]) * (lat - point[0]) / (previous[0] - point[0]) + point[1]
+        {
+            inside = !inside;
+        }
+        previous = point;
+    }
+    inside
+}
+impl WindyView {
+    fn catalog_layer(&self) -> Option<&'static WindyLayer> {
+        windy_catalog()?
+            .layers
+            .iter()
+            .find(|l| l.id == self.overlay && l.kind != "special")
+    }
+    fn catalog_model(&self) -> Option<&'static WindyModel> {
+        let id = self.model.as_deref()?;
+        windy_catalog()?.models.iter().find(|m| m.id == id)
+    }
+    fn validate_model(&self) -> std::io::Result<()> {
+        let invalid = || std::io::Error::other("invalid Windy model or model coverage");
+        let layer = self.catalog_layer().ok_or_else(invalid)?;
+        if layer.kind == "observed" {
+            return if self.model.is_none() {
+                Ok(())
+            } else {
+                Err(invalid())
+            };
+        }
+        if self.overlay == "wind" && self.model.is_none() {
+            return Ok(());
+        }
+        let model = self.catalog_model().ok_or_else(invalid)?;
+        if !layer.models.contains(&model.id)
+            || (!model.bounds.is_empty()
+                && !model
+                    .bounds
+                    .iter()
+                    .any(|p| contains_point(p, self.lat, self.lon)))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    pub(crate) fn accepts_reported_model(&self, id: &str) -> bool {
+        if let Some(requested) = &self.model {
+            return requested == id;
+        }
+        self.catalog_layer().is_some_and(|layer| {
+            layer.models.iter().any(|m| m == id)
+                && windy_catalog().is_some_and(|catalog| {
+                    catalog.models.iter().any(|m| {
+                        m.id == id
+                            && (m.bounds.is_empty()
+                                || m.bounds
+                                    .iter()
+                                    .any(|p| contains_point(p, self.lat, self.lon)))
+                    })
+                })
+        })
+    }
+    fn validate_window(&self, mode: CaptureMode) -> std::io::Result<()> {
+        let invalid = || std::io::Error::other("invalid Windy weather window");
+        let layer = self.catalog_layer().ok_or_else(invalid)?;
+        let window = self.history_minutes.zip(self.forecast_minutes);
+        let valid = match (layer.kind.as_str(), mode) {
+            ("observed", CaptureMode::Steps) => window.is_none_or(|(h, f)| {
+                h <= 1440 && f <= 60 && h % 5 == 0 && f % 5 == 0 && h + f >= 10
+            }),
+            ("accumulation", CaptureMode::Realtime) => window.is_some_and(|(h, f)| {
+                let limit = self.catalog_model().map_or(0, |m| m.hours.min(120) * 60);
+                h == 0 && f >= 60 && f <= limit && f % 60 == 0
+            }),
+            ("forecast", CaptureMode::Steps) => {
+                self.model.is_some()
+                    && window.is_some_and(|(h, f)| {
+                        let limit = self.catalog_model().map_or(0, |m| m.hours.min(168) * 60);
+                        h == 0 && f >= 60 && f <= limit && f % 60 == 0
+                    })
+            }
+            ("observed" | "forecast" | "snapshot", CaptureMode::Realtime) => {
+                window.is_none_or(|w| w == (0, 0))
+            }
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(invalid())
+        }
     }
 }
 

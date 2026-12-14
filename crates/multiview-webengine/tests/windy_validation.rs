@@ -9,6 +9,9 @@ fn view() -> WindyView {
         lon: 150.37,
         zoom: 10,
         overlay: "radar".into(),
+        model: None,
+        history_minutes: None,
+        forecast_minutes: None,
         terms_accepted: true,
         require_premium: true,
         credentials: None,
@@ -85,6 +88,7 @@ fn capture_options_default_to_radar_steps_and_wind_realtime() {
     );
     assert_eq!(c.effective_capture(), CaptureMode::Realtime);
     assert_eq!(windy("radar").effective_capture(), CaptureMode::Steps);
+    assert_eq!(windy("satellite").effective_capture(), CaptureMode::Steps);
     assert_eq!(windy("wind").effective_capture(), CaptureMode::Realtime);
     let o: CaptureOptions =
         serde_json::from_str(r#"{"mode":"realtime","timing":"proportional"}"#).unwrap();
@@ -211,4 +215,106 @@ fn capture_validate_checks_the_output_cadence() {
     c.frames = 600;
     c.output_cadence = Some(OutputCadence { num: 120, den: 1 });
     assert!(c.validate().is_err());
+}
+
+#[test]
+fn observed_windows_are_paired_bounded_and_historical() {
+    for layer in ["radar", "satellite"] {
+        for (history, forecast, valid) in [
+            (10, 0, true),
+            (60, 0, true),
+            (1440, 60, true),
+            (0, 10, true),
+            (5, 5, true),
+            (0, 0, false),
+            (5, 0, false),
+            (11, 0, false),
+            (1445, 0, false),
+            (10, 65, false),
+            (u32::MAX, u32::MAX, false),
+        ] {
+            let mut c = windy(layer);
+            c.capture.mode = Some(CaptureMode::Steps);
+            let v = c.windy.as_mut().unwrap();
+            v.history_minutes = Some(history);
+            v.forecast_minutes = Some(forecast);
+            assert_eq!(c.validate().is_ok(), valid, "{layer}: {history}/{forecast}");
+        }
+        let mut c = windy(layer);
+        c.windy.as_mut().unwrap().history_minutes = Some(60);
+        assert!(c.validate().is_err());
+        c.windy.as_mut().unwrap().forecast_minutes = Some(0);
+        c.windy.as_mut().unwrap().model = Some(layer.into());
+        assert!(c.validate().is_err());
+    }
+}
+
+#[test]
+fn forecast_models_windows_and_regional_centres_are_checked() {
+    let mut c = windy("temp");
+    assert!(c.validate().is_err());
+    let v = c.windy.as_mut().unwrap();
+    v.model = Some("ecmwf".into());
+    v.history_minutes = Some(0);
+    v.forecast_minutes = Some(0);
+    assert!(c.validate().is_ok());
+    c.capture.mode = Some(CaptureMode::Steps);
+    for (minutes, valid) in [
+        (0, false),
+        (60, true),
+        (61, false),
+        (168 * 60, true),
+        (169 * 60, false),
+    ] {
+        c.windy.as_mut().unwrap().forecast_minutes = Some(minutes);
+        assert_eq!(c.validate().is_ok(), valid);
+    }
+    c.windy.as_mut().unwrap().forecast_minutes = Some(60);
+    for bad in ["https://example.com", "ecmwfWaves", "unknown"] {
+        c.windy.as_mut().unwrap().model = Some(bad.into());
+        assert!(c.validate().is_err());
+    }
+    let v = c.windy.as_mut().unwrap();
+    v.model = Some("bomAccessSy".into());
+    v.forecast_minutes = Some(36 * 60);
+    assert!(c.validate().is_ok());
+    c.windy.as_mut().unwrap().forecast_minutes = Some(37 * 60);
+    assert!(c.validate().is_err());
+    let v = c.windy.as_mut().unwrap();
+    v.forecast_minutes = Some(60);
+    v.lat = 50.0;
+    assert!(c.validate().is_err());
+}
+
+#[test]
+fn snapshots_accumulations_and_special_layers_are_bounded() {
+    let mut c = windy("sst");
+    c.windy.as_mut().unwrap().model = Some("ecmwfAnalysis".into());
+    assert!(c.validate().is_ok());
+    c.capture.mode = Some(CaptureMode::Steps);
+    assert!(c.validate().is_err());
+    let mut c = windy("rainAccu");
+    let v = c.windy.as_mut().unwrap();
+    v.model = Some("ecmwf".into());
+    v.history_minutes = Some(0);
+    v.forecast_minutes = Some(120 * 60);
+    assert!(c.validate().is_ok());
+    c.capture.mode = Some(CaptureMode::Steps);
+    assert!(c.validate().is_err());
+    c.capture.mode = Some(CaptureMode::Realtime);
+    for minutes in [0, 59, 61, 121 * 60] {
+        c.windy.as_mut().unwrap().forecast_minutes = Some(minutes);
+        assert!(c.validate().is_err());
+    }
+    for layer in ["hurricanes", "capAlerts", "topoMap"] {
+        assert!(windy(layer).validate().is_err());
+    }
+}
+
+#[test]
+fn legacy_windy_view_serialization_omits_new_fields() {
+    let value = serde_json::to_value(view()).unwrap();
+    for key in ["model", "history_minutes", "forecast_minutes"] {
+        assert!(value.get(key).is_none());
+    }
 }

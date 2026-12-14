@@ -223,6 +223,9 @@ impl Provider {
                 lon: body.view.lon,
                 zoom: body.view.zoom,
                 overlay: body.view.overlay.clone(),
+                model: body.view.model.clone(),
+                history_minutes: body.view.history_minutes,
+                forecast_minutes: body.view.forecast_minutes,
                 terms_accepted: true,
                 require_premium: credentials.is_some(),
                 credentials,
@@ -448,6 +451,12 @@ impl Provider {
             started_at_ms: f.started_at_ms,
             finished_at_ms: f.finished_at_ms,
             overlay: f.overlay,
+            model: f.model,
+            history_minutes: f.history_minutes,
+            forecast_minutes: f.forecast_minutes,
+            weather_start_ms: f.weather_start_ms,
+            weather_end_ms: f.weather_end_ms,
+            forecast_steps: f.forecast_steps,
             lat: f.lat,
             lon: f.lon,
             zoom: f.zoom,
@@ -520,6 +529,12 @@ impl Provider {
             .ok_or_else(|| missing(id))?;
         Ok(crate::web_capture::CapturePreview {
             job_id: id,
+            model: frames.windy.as_ref().and_then(|f| f.model.clone()),
+            history_minutes: frames.windy.as_ref().and_then(|f| f.history_minutes),
+            forecast_minutes: frames.windy.as_ref().and_then(|f| f.forecast_minutes),
+            weather_start_ms: frames.windy.as_ref().and_then(|f| f.weather_start_ms),
+            weather_end_ms: frames.windy.as_ref().and_then(|f| f.weather_end_ms),
+            forecast_steps: frames.windy.as_ref().and_then(|f| f.forecast_steps),
             fill_id: job.fill_id,
             frames: frames
                 .frames

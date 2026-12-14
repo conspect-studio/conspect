@@ -516,6 +516,23 @@ terms_version = "2023-09-01"
     assert_eq!(sp.body.view.zoom, 10);
     assert_eq!(sp.body.view.width, 1920);
     assert_eq!(sp.body.view.capture, Some(CaptureMode::Steps));
+    let forecast_toml = toml.replace(
+        "overlay = \"radar\"",
+        "overlay = \"temp\"\nmodel = \"ecmwf\"\nhistory_minutes = 0\nforecast_minutes = 180",
+    );
+    let forecast: multiview_config::MediaFill = toml::from_str(&forecast_toml).unwrap();
+    let mapped = spec_from_config(&forecast).unwrap();
+    assert_eq!(mapped.body.view.model.as_deref(), Some("ecmwf"));
+    assert_eq!(mapped.body.view.history_minutes, Some(0));
+    assert_eq!(mapped.body.view.forecast_minutes, Some(180));
+    for bad in ["-1", "4294967296", "1.5", "\"60\""] {
+        let invalid = forecast_toml.replace(
+            "forecast_minutes = 180",
+            &format!("forecast_minutes = {bad}"),
+        );
+        let invalid: multiview_config::MediaFill = toml::from_str(&invalid).unwrap();
+        assert!(spec_from_config(&invalid).is_err());
+    }
     let mut one_shot = fill.clone();
     one_shot.refresh = multiview_config::FillRefresh::OneShot;
     assert!(spec_from_config(&one_shot).is_err());

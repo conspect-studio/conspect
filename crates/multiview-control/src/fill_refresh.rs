@@ -1081,6 +1081,22 @@ pub fn spec_from_config(fill: &multiview_config::MediaFill) -> Result<FillSpec, 
         Some(mf::ParamValue::String(s)) => s.clone(),
         _ => return Err("view.params.overlay missing".into()),
     };
+    let model = match view.params.get("model") {
+        Some(mf::ParamValue::String(s)) => Some(s.clone()),
+        None => None,
+        _ => return Err("view.params.model must be a catalog id".into()),
+    };
+    let minutes_param = |key: &str| -> Result<Option<u32>, String> {
+        match view.params.get(key) {
+            Some(mf::ParamValue::Integer(n)) => u32::try_from(*n)
+                .map(Some)
+                .map_err(|_| format!("view.params.{key} out of range")),
+            None => Ok(None),
+            _ => Err(format!("view.params.{key} must be an integer")),
+        }
+    };
+    let history_minutes = minutes_param("history_minutes")?;
+    let forecast_minutes = minutes_param("forecast_minutes")?;
     let capture = match view.capture {
         mf::CaptureMode::Steps => CaptureMode::Steps,
         _ => CaptureMode::Realtime,
@@ -1097,6 +1113,9 @@ pub fn spec_from_config(fill: &multiview_config::MediaFill) -> Result<FillSpec, 
             lon,
             zoom,
             overlay,
+            model,
+            history_minutes,
+            forecast_minutes,
             width: view.width,
             height: view.height,
             fps: CONFIG_FPS,

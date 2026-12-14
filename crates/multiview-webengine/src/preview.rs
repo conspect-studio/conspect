@@ -23,6 +23,9 @@ pub struct PreviewFrame {
 /// Bounded transient preview for one committed manual capture.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Preview {
+    /// Trusted completion facts, never accepted from the preview file.
+    #[serde(skip)]
+    pub windy: Option<Box<crate::artifact::WindyFacts>>,
     /// Ordered sampled frames.
     pub frames: Vec<PreviewFrame>,
 }
