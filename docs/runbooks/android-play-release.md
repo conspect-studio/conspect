@@ -101,7 +101,10 @@ src=conspect-studio/conspect
 ledger=conspect-studio/conspect-android-ledger
 umask 077
 work="$(mktemp -d)"; cd "$work"
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+slot="Conspect Android Ledger Deploy Key $stamp"   # one 1Password document per key; never overwritten
 echo "work directory: $work"
+echo "backup document: $slot"
 
 # 1. Create the repository and move the existing branch with its history. Never force-push.
 gh repo create "$ledger" --private --disable-wiki --disable-issues
@@ -121,7 +124,7 @@ ledger_tip="$(tip "$ledger")" || { echo "no ledger branch commit read from $ledg
 
 # 2. Create the deploy key and register it on the ledger repository only.
 ssh-keygen -q -t ed25519 -N '' -C conspect-android-ledger -f key
-gh repo deploy-key add key.pub -R "$ledger" --title conspect-release --allow-write
+gh repo deploy-key add key.pub -R "$ledger" --title "conspect-release $stamp" --allow-write
 
 # 3. Verify the scope. The greeting must name exactly the ledger repository (ssh exits 1 here).
 only='ssh -i key -o IdentitiesOnly=yes -o IdentityAgent=none -F /dev/null'
@@ -132,23 +135,23 @@ GIT_SSH_COMMAND="$only" git ls-remote "git@github.com:$ledger.git" >/dev/null
 if GIT_SSH_COMMAND="$only" git ls-remote "git@github.com:$src.git"; then echo "key reaches $src"; exit 1; fi
 
 # 4. Back up the private key in 1Password, read the backup back, then store the environment secret.
-op document create key --vault Aperim --title 'Conspect Android Ledger Deploy Key' >/dev/null
-op document get 'Conspect Android Ledger Deploy Key' --vault Aperim | cmp - key
+op document create key --vault Aperim --title "$slot" >/dev/null
+op document get "$slot" --vault Aperim | cmp - key
 gh secret set ANDROID_LEDGER_DEPLOY_KEY -R "$src" --env play-internal < key
 echo "backup verified; the local key is still in $work"
 ```
 
 ### Delete the local key copy
 
-This is a separate command that you start yourself, never a part of the provisioning block. Run it only after that
-block ended with `backup verified`. It reads the 1Password backup again and deletes only if the bytes are equal and
+This is a separate command that you start yourself, never a part of the provisioning or rotation blocks. Run it only
+after such a block ended with `backup verified`. It reads the 1Password backup again and deletes only if the bytes are equal and
 you type `delete`. If it refuses, keep the files and repair the backup first.
 
 ```sh
 (
   set -euo pipefail
-  cd "${work:?set work to the directory that the provisioning block printed}"
-  op document get 'Conspect Android Ledger Deploy Key' --vault Aperim | cmp - key
+  cd "${work:?set work to the directory that the block printed}"
+  op document get "${slot:?set slot to the backup document that the block printed}" --vault Aperim | cmp - key
   read -r -p "The 1Password backup equals $work/key. Type delete to remove the local copy: " answer
   [ "$answer" = delete ]
   rm -- key key.pub
@@ -175,9 +178,84 @@ shell with `GIT_CONFIG_GLOBAL=/dev/null`.
 
 Upload key: generate a new PKCS12, request an upload-key reset in Play Console → App integrity, update the
 1Password item fields and the two `play-internal` secrets plus `PLAY_UPLOAD_CERT_SHA256`. Service-account key:
-create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the old key. Ledger deploy key: in a new
-work directory, repeat steps 2 to 4 of [Ledger repository](#ledger-repository), but replace the existing 1Password
-document with `op document edit` instead of `op document create`. Run the key cleanup, then delete the old deploy key.
+create a new key, update 1Password and `PLAY_SERVICE_ACCOUNT_JSON`, delete the old key. Ledger deploy key: see
+[Ledger deploy key rotation](#ledger-deploy-key-rotation).
+
+### Ledger deploy key rotation
+
+The old and the new key stay registered and backed up, each in its own 1Password document, until the new secret is
+verified. Never write a new key into an existing document. No release run may be active. These steps change no
+workflow gate. Before you start, record the old document name and the old deploy key ID in the issue:
+
+```sh
+op item list --vault Aperim --categories Document
+gh repo deploy-key list -R conspect-studio/conspect-android-ledger --json id,title
+```
+
+**1. Prepare the new key.** Save as a file and run with `bash`. It changes neither the secret nor the old key.
+
+```sh
+set -euo pipefail
+ledger=conspect-studio/conspect-android-ledger
+umask 077
+work="$(mktemp -d)"; cd "$work"
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+slot="Conspect Android Ledger Deploy Key $stamp"
+echo "work directory: $work"
+echo "backup document: $slot"
+ssh-keygen -q -t ed25519 -N '' -C conspect-android-ledger -f key
+gh repo deploy-key add key.pub -R "$ledger" --title "conspect-release $stamp" --allow-write
+only='ssh -i key -o IdentitiesOnly=yes -o IdentityAgent=none -F /dev/null'
+greeting="$($only -T git@github.com 2>&1 || true)"
+grep -F "Hi $ledger!" <<<"$greeting"
+GIT_SSH_COMMAND="$only" git ls-remote "git@github.com:$ledger.git" >/dev/null
+op document create key --vault Aperim --title "$slot" >/dev/null
+op document get "$slot" --vault Aperim | cmp - key
+echo "backup verified; the local key is still in $work"
+```
+
+**2. Cut over.** With `work` set to the printed directory:
+
+```sh
+gh secret set ANDROID_LEDGER_DEPLOY_KEY -R conspect-studio/conspect --env play-internal < "${work:?}/key"
+gh secret list -R conspect-studio/conspect --env play-internal --json name,updatedAt
+```
+
+**3. Verify the new secret.** GitHub cannot read a secret back, and a new `updatedAt` proves only that it was written.
+The proof is a release run, started after step 2, whose step `check out the ledger repository` succeeded. While
+`publish` is `if: false` no run can give that proof: stop here and keep both deploy keys and both documents. Do not
+enable a job to test a key.
+
+**4. Revoke the old key**, only after step 3 succeeded:
+
+```sh
+gh repo deploy-key delete <old key ID> -R conspect-studio/conspect-android-ledger
+gh repo deploy-key list -R conspect-studio/conspect-android-ledger --json id,title   # the old ID is gone
+op document delete "<old document name>" --vault Aperim --archive
+```
+
+**Failed cutover: roll back.** If step 2 failed or left an unknown result, or the checkout in step 3 failed, put the
+old key back from its document. The block reads it into a file first, so a failed read never writes the secret. It
+stops if the old key no longer reaches the ledger.
+
+```sh
+(
+  set -euo pipefail
+  umask 077
+  cd "$(mktemp -d)"
+  op document get "${old_slot:?set old_slot to the old document name}" --vault Aperim --out-file old-key
+  GIT_SSH_COMMAND='ssh -i old-key -o IdentitiesOnly=yes -o IdentityAgent=none -F /dev/null' \
+    git ls-remote git@github.com:conspect-studio/conspect-android-ledger.git >/dev/null
+  gh secret set ANDROID_LEDGER_DEPLOY_KEY -R conspect-studio/conspect --env play-internal < old-key
+  echo "old key restored; delete $PWD/old-key after you checked the secret list"
+)
+```
+
+Then delete the new deploy key with `gh repo deploy-key delete <new key ID>`, keep its document until the cause is
+known, and start again at step 1.
+
+**Compromised old key.** Do not wait and do not roll back to it. Delete its deploy key first, then run steps 1 and 2.
+Until the new secret works, a release run fails at the ledger checkout and writes nothing.
 
 ## Bootstrap state (2026-12-01)
 

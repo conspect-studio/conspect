@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -76,15 +77,34 @@ class AndroidReleaseWorkflowSafetyTests(unittest.TestCase):
         def run(key):
             return subprocess.run(
                 ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", steps[preflight]["run"]],
-                env={"PATH": "/usr/bin:/bin", "LEDGER_KEY": key}, capture_output=True, text=True,
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8", "LEDGER_KEY": key}, capture_output=True, text=True,
             )
 
-        # The action trims its inputs, so a blank key also means the workflow token.
-        for key in ("", " ", "\n\t\n"):
-            self.assertNotEqual(run(key).returncode, 0, repr(key))
-        present = run("not-a-real-key")
-        self.assertEqual(present.returncode, 0, present.stderr)
-        self.assertNotIn("not-a-real-key", present.stdout + present.stderr)
+        kind = "OPENSSH " + "PRIVATE KEY"
+        begin, end = f"-----BEGIN {kind}-----", f"-----END {kind}-----"
+        body = "bm90LWEtcmVhbC1rZXk="  # fixture text, not key material
+        key = f"{begin}\n{body}\n{end}\n"
+        # The action trims with JavaScript `trim()` and takes an empty result as "use the workflow token".
+        # That removes U+FEFF and Unicode spaces too, so only the framing of a key is accepted.
+        refused = [
+            "", " ", "\n\t\n", "\ufeff", "\ufeff\n", " \ufeff ", "\u00a0", "\u1680", "\u2000", "\u2028", "\u2029",
+            "\u202f", "\u3000", "not-a-real-key", begin, f"{begin}\n{end}\n", f"{begin}\n\ufeff\n{end}\n",
+            f"{begin}\n{body}\n", f"{body}\n{end}\n", f"ssh-ed25519 {body}\n", f"\ufeff{key}", f"{key}trailing",
+            key.replace("OPENSSH", "RSA"), key.replace("\n", " "),
+        ]
+        for value in refused:
+            done = run(value)
+            self.assertNotEqual(done.returncode, 0, repr(value))
+            self.assertNotIn(body, done.stdout + done.stderr)
+        for value in (key, key.rstrip("\n"), f"{begin}\n{body}\n{body}\n{end}\n"):
+            done = run(value)
+            self.assertEqual(done.returncode, 0, repr(value) + done.stderr)
+            self.assertNotIn(body, done.stdout + done.stderr)
+
+        # The format that the runbook's `ssh-keygen` command writes, from a throwaway key.
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{tmp}/k"], check=True)
+            self.assertEqual(run(Path(f"{tmp}/k").read_text()).returncode, 0)
 
 
 if __name__ == "__main__":
