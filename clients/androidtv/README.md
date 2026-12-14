@@ -70,3 +70,89 @@ is reported.
 No notice file is generated or edited here. The repo has no notice tooling for this app
 (`tools/`, `scripts/`, `xtask/` have none); one that lists the dependency licences would need the Gradle
 dependency list above as its input.
+
+## Local emulator smoke (opt-in, #830)
+
+`scripts/emulator_smoke.py` is attach-only. It does not start, reconfigure, replace or stop any adb server or emulator. It
+connects to the operator's server and emulator, checks the named emulator, and runs the connected test. CI and Gradle sync
+never run it.
+
+### Prerequisites (operator-owned)
+
+- A **dedicated local host**: an Apple Silicon macOS host or an x86_64 Linux host with KVM, used by one operator account.
+  Not a shared or remote host. ADB and the emulator are reachable only on that host's loopback.
+- An **adb server** the operator started and owns on numeric loopback. The harness uses `ADB_SERVER_SOCKET` if set (it must
+  be `tcp:127.0.0.1:<port>` or `tcp:localhost:<port>`), otherwise the default `127.0.0.1:5037`. It does not start one.
+- A **Google TV or Android TV AVD** that the operator started with the official SDK tools or Android Studio, using the
+  arm64 image `system-images;android-36;android-tv;arm64-v8a` (Apple Silicon) or the x86_64 image (Linux with KVM).
+  Install the SDK packages and accept the SDK licences yourself through `sdkmanager`; the harness never installs or accepts.
+
+### Operator setup and teardown
+
+```sh
+# setup (operator): start the owned adb server and the dedicated AVD with the official tools
+adb -L tcp:localhost:5037 nodaemon server   # or your usual adb server; keep it running
+emulator -avd <your-tv-avd> -port 5554      # or start it from Android Studio's Device Manager
+adb devices                                  # confirm the emulator-<port> serial is listed
+
+# teardown (operator): stop only what you started
+adb -s emulator-5554 emu kill               # stops that emulator
+adb kill-server                             # only if you started this server and want it stopped
+```
+
+The harness requires the AVD name you pass with `--avd` to match what the emulator reports on its console
+(`emu avd name`). It requires the serial to be `emulator-<even console port>`.
+
+### Two-sided flow
+
+1. **Container** builds the two debug APKs and packs exactly them, with `SHA256SUMS`, into a transfer directory.
+2. **Transfer** that directory to the dedicated host over an authenticated, explicit channel.
+3. **Native host** verifies the transfer and runs the smoke against the operator's running emulator:
+
+```sh
+# container
+python3 scripts/emulator_smoke.py build
+python3 scripts/emulator_smoke.py pack /path/to/transfer
+# dedicated host, after the authenticated copy
+python3 scripts/emulator_smoke.py verify /path/to/transfer
+python3 scripts/emulator_smoke.py smoke /path/to/transfer --serial emulator-5554 --avd <your-tv-avd>
+```
+
+### What `smoke` checks
+
+1. The local `adb version` (no server, no host request) gives the client protocol: `1.0.41` maps to `0029`. The operator's
+   server must answer `host:version` with exactly that 4-hex value, read with exact-size reads. A missing server is
+   `no-server`; a non-hex, short, oversize or prematurely closed reply is `protocol`; a different protocol is `protocol`.
+   Nothing is sent that could start or kill a server, and no device-client call runs before this check passes.
+   The protocol is re-checked before every adb call, so a server replaced mid-run is caught at the next call.
+2. The serial is `emulator-<even port>`, is an attached device, and its console reports exactly the `--avd` name.
+3. `sys.boot_completed=1`, API 36, an expected ABI, and `android.software.leanback`.
+4. The two staged APKs are copied to an owner-only private directory, checksum-verified there, and installed from that copy.
+5. `cmd package resolve-activity` for MAIN + LEANBACK_LAUNCHER scoped to `studio.conspect.cast.tv` resolves to
+   `studio.conspect.cast.tv/.MainActivity`. The harness then starts that component with `am start -W -n` and checks it is the
+   resumed activity. The manifest filter has no `CATEGORY_DEFAULT`, so an implicit launch cannot match.
+6. `am instrument -w -r -e class studio.conspect.cast.tv.TsExtractorInstrumentedTest` must exit 0, print exactly
+   `OK (2 tests)` with two passing status records, and end with `INSTRUMENTATION_CODE: -1`.
+
+Every device call passes `-s <serial>` and `ADB_SERVER_SOCKET` for the verified endpoint. Inherited routing variables are not
+passed on. Each failure has a stable code (for example `no-server`, `serial`, `identity`, `boot`, `feature`, `install`,
+`launch-resolve`, `launch-start`, `launch-foreground`, `instrument-count`).
+
+### Limits and caveats
+
+- This is not an isolation guarantee. The harness trusts the server and emulator the operator started. It checks the
+  protocol and the serial's identity, not how the server was started. Do not run it against a server or emulator that
+  other people or processes use.
+- Narrow limit: the protocol is checked before each call, but an endpoint can still be replaced between that check and the
+  adb client's own connection. The harness does not claim an absolute no-start or no-kill guarantee across endpoint
+  replacement. Run on a dedicated host and do not replace the server during a run.
+- The harness does not claim to disable USB or mDNS discovery on a server it does not own.
+- Live proof is **pending**: no emulator boot, install, launch or instrumented run has been performed on any host yet.
+
+### Tests
+
+`python3 -m unittest -q scripts/test_emulator_smoke.py` runs 42 protocol-fixture cases with a loopback smart-socket fixture and
+a recording fake `adb`. No SDK, emulator or device is used. The cases cover transfer verification (including symlink, FIFO,
+oversize and checksum refusals), private staging, endpoint validation, the no-server path, the no-kill/no-start guarantee,
+serial and AVD identity, boot, feature and API checks, the launch resolve and start path, and instrumentation pass and fail
+parsing.
