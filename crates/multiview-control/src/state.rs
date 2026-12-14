@@ -1713,6 +1713,13 @@ impl AppState {
         self
     }
 
+    /// Configure a private machine-local inference endpoint. Never selected by a client.
+    #[must_use]
+    pub fn with_vision_socket(mut self, socket: std::path::PathBuf) -> Self {
+        self.vision = crate::routes::vision::Broker::at(socket);
+        self
+    }
+
     /// Install durable Cloudflare management independently of media transport.
     #[must_use]
     pub fn with_cloudflare(

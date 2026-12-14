@@ -41,6 +41,8 @@ class Service:
             result = self.models.describe(jpeg, options.get('labels', []),
                                           fields=options.get('fields', False),
                                           language=options.get('language') or 'en')
+            if not result['summary'].strip():
+                result['summary'] = 'No scene details detected'
             item = dict(source=source, epoch=epoch, pts_ns=stamp, utc_ms=data['utc_ms'], record=result)
             if options.get('save'):
                 return dict(item, id=self.save(item), token='')
@@ -55,10 +57,11 @@ class Service:
             if not found or found[1] != actor or found[2]['source'] != source:
                 return {'error': 'expired'}
             item = found[2]
-            del self.pending[token]
             if self.store.contains(source, item['epoch'], item['pts_ns']):
                 return {'error': 'expired'}
-            return dict(source=source, id=self.save(item))
+            saved = self.save(item)
+            del self.pending[token]
+            return dict(source=source, id=saved)
         if op == 'search':
             query = options.get('query', '').strip()
             vector = self.models.embed(query) if query and options.get('semantic') else None
@@ -90,7 +93,7 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         # Native inference cannot be safely interrupted in-process. On a hang,
         # the service manager restarts this process, not the switcher.
-        signal.alarm(28)
+        signal.alarm(45)
         try:
             n, size = struct.unpack('!II', self.rfile.read(8))
             if n > 16384 or size > 4 * 1024 * 1024:

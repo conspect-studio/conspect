@@ -7,6 +7,7 @@ import math
 import os
 import sqlite3
 import struct
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,7 @@ class Store:
         self.max_bytes = int(max_bytes)
         self.db.execute("""CREATE TABLE IF NOT EXISTS records (
             id INTEGER PRIMARY KEY AUTOINCREMENT, version TEXT NOT NULL,
-            source TEXT NOT NULL, epoch TEXT NOT NULL, pts_ns TEXT NOT NULL,
+            source TEXT NOT NULL, epoch TEXT NOT NULL, pts_ns INTEGER NOT NULL,
             utc_ms INTEGER NOT NULL, summary TEXT NOT NULL, record TEXT NOT NULL,
             vector BLOB NOT NULL, created INTEGER NOT NULL DEFAULT (unixepoch()))""")
         self.db.execute("CREATE INDEX IF NOT EXISTS idx_lookup ON records(version, source, utc_ms DESC, id DESC)")
@@ -60,7 +61,7 @@ class Store:
 
     @staticmethod
     def _decode(row: tuple[Any, ...], *, include_record: bool = False) -> dict[str, Any]:
-        result = {"id": row[0], "source": row[1], "epoch": row[2], "pts_ns": row[3], "utc_ms": row[4], "summary": row[5]}
+        result = {"id": row[0], "source": row[1], "epoch": row[2], "pts_ns": str(row[3]), "utc_ms": row[4], "summary": row[5]}
         if include_record:
             result["record"] = json.loads(row[6])
         return result
@@ -79,7 +80,7 @@ class Store:
         with self.db:
             self._make_room(size)
             cur = self.db.execute("INSERT INTO records(version,source,epoch,pts_ns,utc_ms,summary,record,vector) VALUES(?,?,?,?,?,?,?,?)",
-                                  (self.version, str(source), str(epoch), str(int(pts_ns)), int(utc_ms), summary, encoded, vec))
+                                  (self.version, str(source), str(epoch), int(pts_ns), int(utc_ms), summary, encoded, vec))
             return int(cur.lastrowid)
 
     def _make_room(self, size: int) -> None:
@@ -121,7 +122,10 @@ class Store:
             for row in rows:
                 if len(row[6]) != _VECTOR_BYTES:
                     continue
-                cosine = sum(a * b for a, b in zip(qvec, struct.unpack("<3072f", row[6])))
+                if sys.version_info >= (3, 12) and sys.byteorder == 'little':
+                    cosine = math.sumprod(qvec, memoryview(row[6]).cast('f'))
+                else:
+                    cosine = sum(a * b for a, b in zip(qvec, struct.unpack("<3072f", row[6])))
                 if not math.isfinite(cosine):
                     continue
                 boost = 0.25 if q and q in row[5].casefold() else 0.0
@@ -144,8 +148,8 @@ class Store:
 
     def segment(self, source: str, epoch: str, first_pts_ns: int, end_pts_ns: int) -> list[dict]:
         first, end = int(first_pts_ns), int(end_pts_ns)
-        rows = self.db.execute("SELECT id,pts_ns,record FROM records WHERE version=? AND source=? AND epoch=? AND CAST(pts_ns AS INTEGER)>=? AND CAST(pts_ns AS INTEGER)<? ORDER BY CAST(pts_ns AS INTEGER),id LIMIT 33", (self.version, str(source), str(epoch), first, end)).fetchall()
-        return [{"id": r[0], "pts_ns": r[1], "offset_ns": str(int(r[1]) - first), "record": json.loads(r[2])} for r in rows]
+        rows = self.db.execute("SELECT id,pts_ns,record FROM records WHERE version=? AND source=? AND epoch=? AND pts_ns>=? AND pts_ns<? ORDER BY pts_ns,id LIMIT 33", (self.version, str(source), str(epoch), first, end)).fetchall()
+        return [{"id": r[0], "pts_ns": str(r[1]), "offset_ns": str(int(r[1]) - first), "record": json.loads(r[2])} for r in rows]
 
     def close(self) -> None:
         self.db.close()

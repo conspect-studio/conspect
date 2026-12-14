@@ -27,7 +27,8 @@ export function VisionPanel({ inputs }: { inputs: readonly string[] }): JSX.Elem
 }
 
 function Workspace({ inputs }: { inputs: readonly string[] }): JSX.Element {
-  const [selected, setSelected] = useState('');
+  const [selected, setSelected] = useState(inputs[0] ?? '');
+  if (!selected && inputs[0]) setSelected(inputs[0]);
   const [locked, setLocked] = useState(false);
   const [search, setSearch] = useState(false);
   const [expired, setExpired] = useState(false);

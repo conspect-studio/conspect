@@ -90,7 +90,9 @@ pub(crate) struct Broker {
 
 impl Broker {
     pub(crate) fn configured() -> Option<Arc<Self>> {
-        let socket = PathBuf::from(std::env::var_os("CONSPECT_VISION_SOCKET")?);
+        Self::at(PathBuf::from(std::env::var_os("CONSPECT_VISION_SOCKET")?))
+    }
+    pub(crate) fn at(socket: PathBuf) -> Option<Arc<Self>> {
         (cfg!(unix) && socket.is_absolute()).then(|| {
             Arc::new(Self {
                 socket,
@@ -142,19 +144,7 @@ pub(crate) async fn request(
     };
     let admission = Arc::new(permit);
     let (payload, image) = if matches!(options.op, Inspect) {
-        if let Some(demand) = &state.source_demand {
-            let _ = demand.touch_preview(&id);
-        }
-        let provider = Arc::clone(&state.preview);
-        let source = id.clone();
-        // Keep admission held if a disconnected client leaves JPEG encoding in progress.
-        let guard = Arc::clone(&admission);
-        let Ok(Some((jpeg, pts, generation))) = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            provider.vision_picture(&source)
-        })
-        .await
-        else {
+        let Some((jpeg, pts, generation)) = capture(&state, &id, &admission).await else {
             return Problem::new(409, "vision-no-frame", "No fresh picture; try again")
                 .into_response();
         };
@@ -184,27 +174,62 @@ pub(crate) async fn request(
             Vec::new(),
         )
     };
-    let reply = match run_worker(broker, &id, payload, image).await {
-        Ok(result) => result,
-        Err(error) => return error.into_response(),
+    // Once submitted, a disconnected client must not release the worker slot
+    // or lose the mutation audit while the native worker is still active.
+    let broker = Arc::clone(broker);
+    let audit = Arc::clone(&state.audit);
+    let clock = Arc::clone(&state.ack_clock);
+    let task = tokio::spawn(async move {
+        let _permit = admission;
+        let result = run_worker(&broker, &id, payload, image).await?;
+        let change = match options.op {
+            VisionOp::Clear => Some(crate::audit::AuditAction::Delete),
+            VisionOp::Save => Some(crate::audit::AuditAction::Create),
+            VisionOp::Inspect if options.save => Some(crate::audit::AuditAction::Create),
+            _ => None,
+        };
+        if let Some(action) = change {
+            audit.record(&principal.key_id, action, "vision", &id, clock(), None);
+        }
+        Ok::<_, Problem>(result)
+    });
+    let reply = match task.await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(error)) => return error.into_response(),
+        Err(_) => return unavailable().into_response(),
     };
-    let change = match options.op {
-        VisionOp::Clear => Some(crate::audit::AuditAction::Delete),
-        VisionOp::Save => Some(crate::audit::AuditAction::Create),
-        VisionOp::Inspect if options.save => Some(crate::audit::AuditAction::Create),
-        _ => None,
-    };
-    if let Some(action) = change {
-        state.audit.record(
-            &principal.key_id,
-            action,
-            "vision",
-            &id,
-            state.ack_now(),
-            None,
-        );
-    }
     ([("cache-control", "no-store")], Json(reply)).into_response()
+}
+
+async fn capture(
+    state: &AppState,
+    id: &str,
+    admission: &Arc<tokio::sync::OwnedSemaphorePermit>,
+) -> Option<(Vec<u8>, i64, Option<u64>)> {
+    let demand = state.source_demand.as_ref();
+    let lease = demand.and_then(|d| d.preview_lease(id, "vision"));
+    // Allow an idle input to start, without a recurring background lease.
+    for delay in [0, 150, 350, 750, 1250, 2000] {
+        if delay != 0 {
+            if lease.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        let provider = Arc::clone(&state.preview);
+        let source = id.to_owned();
+        let guard = Arc::clone(admission);
+        if let Some(sample) = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            provider.vision_picture(&source)
+        })
+        .await
+        .ok()?
+        {
+            return Some(sample);
+        }
+    }
+    None
 }
 
 async fn run_worker(
@@ -215,7 +240,7 @@ async fn run_worker(
 ) -> Result<Value, Problem> {
     use base64::Engine as _;
     let Ok(Ok(mut reply)) = tokio::time::timeout(
-        Duration::from_secs(30),
+        Duration::from_secs(47),
         exchange(&broker.socket, &payload, &image),
     )
     .await

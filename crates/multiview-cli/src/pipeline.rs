@@ -19990,6 +19990,7 @@ fn ingest_loop(plan: &IngestPlan, stop: &AtomicBool) {
             return;
         }
         let started = Instant::now();
+        plan.store.begin_timeline();
         match open_and_stream(plan, tag, stop) {
             Ok(()) => {}
             Err(reason) => {
@@ -22035,14 +22036,17 @@ fn stream_player(
                 // cursor and a Cue/Load re-cues to the in-point. A failed seek is
                 // logged and skipped (the tile holds last-good — inv #1/#2).
                 TransportVerb::Seek { frame } => {
+                    plan.store.begin_timeline();
                     apply_player_seek(input, decoder, frame, cadence, &mut pending_target);
                 }
                 TransportVerb::Cue { frame } => {
                     let target = frame.unwrap_or_else(|| handle.geometry.in_point());
+                    plan.store.begin_timeline();
                     apply_player_seek(input, decoder, target, cadence, &mut pending_target);
                 }
                 TransportVerb::Load { .. } => {
                     let in_point = handle.geometry.in_point();
+                    plan.store.begin_timeline();
                     apply_player_seek(input, decoder, in_point, cadence, &mut pending_target);
                 }
             }
@@ -22149,6 +22153,7 @@ fn stream_player(
                     // published frame exactly on the in-point). A wrap that
                     // published frames is a healthy lap → reset the unproductive
                     // counter; break to re-read packets from the new position.
+                    plan.store.begin_timeline();
                     apply_player_seek(input, decoder, frame, cadence, &mut pending_target);
                     discarded = 0;
                     unproductive_laps = 0;
@@ -22219,6 +22224,7 @@ fn stream_player(
                     // the decoder again, clearing the EOF state).
                     produced_this_lap = 0;
                     let in_point = handle.geometry.in_point();
+                    plan.store.begin_timeline();
                     apply_player_seek(input, decoder, in_point, cadence, &mut pending_target);
                 }
             } else {

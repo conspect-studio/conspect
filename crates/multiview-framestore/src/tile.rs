@@ -70,6 +70,8 @@ fn latch_and_classify<T>(
 /// never-reset order across source generations that the prune watermark keys on.
 #[derive(Debug)]
 struct RingEntry<T> {
+    // Independent of caption generation. The epoch travels with this exact picture.
+    timeline: u64,
     /// The source-relative media instant this frame represents — the selection
     /// key for [`select_nearest_not_after`].
     at: MediaTime,
@@ -119,6 +121,7 @@ pub struct EventClockContext {
 impl<T> Clone for RingEntry<T> {
     fn clone(&self) -> Self {
         Self {
+            timeline: self.timeline,
             at: self.at,
             seq: self.seq,
             frame: Arc::clone(&self.frame),
@@ -218,6 +221,7 @@ pub enum NoSignalPolicy {
 /// read is cheap and tear-free.
 #[derive(Debug)]
 pub struct TileStore<T> {
+    timeline: AtomicU64,
     id: Arc<str>,
     slot: LatestSlot<T>,
     thresholds: TileThresholds,
@@ -270,7 +274,18 @@ pub struct TileStore<T> {
     ring: SwapCell<Arc<Vec<RingEntry<T>>>>,
 }
 
+fn next_timeline() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 impl<T> TileStore<T> {
+    /// Start a separate observation timeline before an input open or seek.
+    /// Does not alter the output latch or invalidate caption ownership.
+    pub fn begin_timeline(&self) {
+        self.timeline.store(next_timeline(), Ordering::Release);
+    }
+
     /// Capacity of the bounded media-time ring used by
     /// [`read_at`](TileStore::read_at). Sized to absorb a producer running well
     /// ahead of a temporarily-slow output loop (drop-oldest beyond this), while
@@ -288,6 +303,7 @@ impl<T> TileStore<T> {
     ) -> Self {
         Self {
             id: id.into(),
+            timeline: AtomicU64::new(next_timeline()),
             slot: LatestSlot::new(),
             thresholds,
             policy,
@@ -369,6 +385,7 @@ impl<T> TileStore<T> {
         // and the `retain` keeps them (see the `latch_watermark_seq` field).
         let watermark_seq = self.latch_watermark_seq.load(Ordering::Relaxed);
         let entry = RingEntry {
+            timeline: self.timeline.load(Ordering::Acquire),
             at,
             seq,
             frame,
@@ -390,7 +407,24 @@ impl<T> TileStore<T> {
                 kept.retain(|e| e.seq >= watermark_seq);
                 kept
             };
-            next.push(entry.clone());
+            let mut new_entry = entry.clone();
+            if current.last().is_some_and(|tail| {
+                tail.timeline == entry.timeline
+                    && (at < tail.at
+                        || match (tail.source_time, source_time) {
+                            (Some(a), Some(b)) => {
+                                a.generation != b.generation
+                                    || a.event_clock != b.event_clock
+                                    || b.pts < a.pts
+                            }
+                            (None, None) => false,
+                            _ => true,
+                        })
+            }) {
+                self.begin_timeline();
+                new_entry.timeline = self.timeline.load(Ordering::Acquire);
+            }
+            next.push(new_entry);
             // Hard ceiling (drop-oldest) bounds the worst case: a stalled output
             // clock that stops advancing the watermark while the producer runs on.
             let overflow = next.len().saturating_sub(Self::RING_CAPACITY);
@@ -441,6 +475,7 @@ impl<T> TileStore<T> {
     /// [`RING_CAPACITY`](Self::RING_CAPACITY) frames alive. The sequence stays
     /// monotonic, so a later producer's frames are never pruned by the old latch.
     pub fn clear(&self) {
+        self.begin_timeline();
         drop(self.slot.take());
         self.ring.store(Arc::new(Vec::new()));
         self.last_frame_at_ns
@@ -646,7 +681,7 @@ impl<T> TileStore<T> {
         &self,
         emitted: Option<MediaTime>,
     ) -> Option<(Arc<T>, Option<MediaTime>)> {
-        self.preview_entry(emitted)
+        self.preview_entry(emitted, false)
             .map(|(picture, stamp, _)| (picture, stamp))
     }
 
@@ -657,19 +692,29 @@ impl<T> TileStore<T> {
         &self,
         emitted: Option<MediaTime>,
     ) -> Option<(Arc<T>, MediaTime, Option<u64>)> {
-        let (picture, stamp, generation) = self.preview_entry(emitted)?;
+        let (picture, stamp, generation) = self.preview_entry(Some(emitted?), true)?;
         Some((picture, stamp?, generation))
     }
 
     fn preview_entry(
         &self,
         emitted: Option<MediaTime>,
+        require_live: bool,
     ) -> Option<(Arc<T>, Option<MediaTime>, Option<u64>)> {
         let ring = self.ring.load();
         if let Some(pts) = emitted {
             let _ = self.latch_and_advance(&ring, pts);
         }
         let (entry, earlier) = ring.split_last()?;
+        if require_live
+            && (entry.timeline != self.timeline.load(Ordering::Acquire)
+                || !matches!(
+                    classify(emitted?.saturating_sub(entry.at), self.thresholds),
+                    SourceState::Live
+                ))
+        {
+            return None;
+        }
         let held = earlier
             .last()
             .is_some_and(|prev| Arc::ptr_eq(&prev.frame, &entry.frame));
@@ -677,7 +722,7 @@ impl<T> TileStore<T> {
         Some((
             Arc::clone(&entry.frame),
             stamp,
-            entry.source_time.map(|s| s.generation),
+            entry.source_time.map(|_| entry.timeline),
         ))
     }
 
@@ -747,6 +792,47 @@ impl<T> TileStore<T> {
 #[cfg(test)]
 mod event_clock_tests {
     use super::*;
+
+    #[test]
+    fn vision_excludes_dead_sources_and_separates_reconnects_and_loops() {
+        let store = TileStore::with_defaults("camera");
+        let publish = |index: i64, pts: i64| {
+            let at = MediaTime::from_nanos(index * 40_000_000);
+            store.publish_arc_with_source_time(
+                Arc::new(index),
+                at,
+                Some(SourceFrameTime {
+                    pts: MediaTime::from_nanos(pts),
+                    generation: 3,
+                    event_clock: None,
+                }),
+            );
+            store
+                .vision_picture(Some(at))
+                .and_then(|(_, _, epoch)| epoch)
+        };
+        let first = publish(1, 0);
+        assert!(first.is_some());
+        assert_eq!(first, publish(2, 40));
+        let looped = publish(3, 0);
+        assert_ne!(first, looped);
+        store.begin_timeline();
+        assert!(store
+            .vision_picture(Some(MediaTime::from_nanos(120_000_000)))
+            .is_none());
+        let reconnected = publish(4, 50);
+        assert_ne!(looped, reconnected);
+        assert!(store.vision_picture(None).is_none());
+        assert!(store
+            .vision_picture(Some(MediaTime::from_nanos(10_000_000_000)))
+            .is_none());
+        assert_eq!(
+            store
+                .peek_at_with_source_time(MediaTime::from_nanos(160_000_000))
+                .map(|t| t.generation),
+            Some(3)
+        );
+    }
 
     #[test]
     fn preview_only_prunes_to_emitted_time_and_rejects_retimed_progress() {

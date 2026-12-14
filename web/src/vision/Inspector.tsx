@@ -62,6 +62,7 @@ export function Inspector({
   const [lastTime, setLastTime] = useState<number>();
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const active = useRef<AbortController | undefined>(undefined);
+  const retryable = useRef(false);
   const seen = useRef(new Set<string>());
   const [busy, setBusy] = useState(false);
   const locked = saving || watching || busy;
@@ -83,6 +84,7 @@ export function Inspector({
       if (active.current) return undefined;
       const controller = new AbortController();
       active.current = controller;
+      retryable.current = false;
       setError(undefined);
       setBusy(true);
       if (!save) setFrame(undefined);
@@ -98,6 +100,7 @@ export function Inspector({
         return value;
       } catch (err) {
         if (!controller.signal.aborted) {
+          retryable.current = err instanceof Error && 'status' in err && (err.status === 429 || err.status === 409);
           setError(
             err instanceof Error && 'status' in err && typeof err.status === 'number' ? err.status : 500,
           );
@@ -146,14 +149,20 @@ export function Inspector({
     if (!watching) return;
     let timer: ReturnType<typeof setTimeout>;
     let cancelled = false;
+    let missed = 0;
     const tick = async (): Promise<void> => {
       const result = await sample(true);
       if (cancelled) return;
+      if (!result && retryable.current && ++missed < 3) {
+        timer = setTimeout(() => { void tick(); }, interval * 1000);
+        return;
+      }
       if (!result) {
         setStopped({ at: Date.now(), reason: 'error' });
         setWatching(false);
         return;
       }
+      missed = 0;
       const q = phrase.trim().toLocaleLowerCase();
       if (q) {
         const content = [
@@ -243,10 +252,11 @@ export function Inspector({
                 try {
                   const id = await saveInspection(source, frame.token, c.signal);
                   setFrame((prev) => (prev ? { ...prev, id } : prev));
-                } catch {
+                } catch (err) {
                   if (!c.signal.aborted) {
-                    setFrame(undefined);
-                    setError(500);
+                    const status = err instanceof Error && 'status' in err && typeof err.status === 'number' ? err.status : 500;
+                    if (status !== 429) setFrame(undefined);
+                    setError(status);
                   }
                 } finally {
                   setSaving(false);

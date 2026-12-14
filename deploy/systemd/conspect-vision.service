@@ -2,7 +2,7 @@
 Description=Conspect local vision and metadata index
 After=local-fs.target
 StartLimitIntervalSec=120
-StartLimitBurst=3
+StartLimitBurst=5
 
 [Service]
 Type=simple
