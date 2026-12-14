@@ -211,6 +211,9 @@ pub struct JobView {
     pub state: &'static str,
     /// Present only after the immutable artifact is committed.
     pub artifact_id: Option<String>,
+    /// Safe failure class. Never includes producer logs or paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<&'static str>,
     /// Estimated producer resources; GPU remains unknown.
     pub resources: Option<serde_json::Value>,
 }

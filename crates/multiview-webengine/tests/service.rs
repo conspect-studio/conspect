@@ -1707,6 +1707,71 @@ fn capture_artifact(service: &Service, id: JobId) -> multiview_webengine::artifa
 }
 
 #[test]
+fn manual_windy_can_replace_only_superseded_scheduled_history_of_its_own_fill() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let service = Service::start_durable(
+        d.tools(),
+        d.store_with_limits(Limits {
+            bytes: 100_000,
+            count: 9,
+        }),
+        config(2, 16),
+        &d.journal(),
+    )
+    .unwrap();
+    service
+        .install_reclaim_protection(|| {
+            Ok(multiview_webengine::service::ReclaimProtection::default())
+        })
+        .unwrap();
+    let archived = capture_artifact(&service, accepted(service.submit(request("f")).unwrap()));
+    let scheduled = |token: &str| {
+        capture_artifact(
+            &service,
+            accepted(
+                service
+                    .submit_scheduled_correlated(request("f"), &token.repeat(64))
+                    .unwrap(),
+            ),
+        )
+    };
+    let pinned = scheduled("1");
+    let lease = service.pin(&pinned, "o").unwrap();
+    let expired = scheduled("2");
+    let latest = scheduled("3");
+    let manual = |fill: &str| {
+        let mut r = request(fill);
+        r.capture.width = 1280;
+        r.capture.height = 720;
+        r.capture.document.clear();
+        r.capture.windy = Some(multiview_webengine::capture::WindyView {
+            lat: -33.87,
+            lon: 151.21,
+            zoom: 6,
+            overlay: "wind".into(),
+            terms_accepted: true,
+            require_premium: false,
+            credentials: None,
+        });
+        accepted(service.submit(r).unwrap())
+    };
+    assert!(matches!(
+        wait(&service, manual("other"), terminal).state,
+        State::Failed {
+            kind: ErrorKind::StorageFull
+        }
+    ));
+    let staged = capture_artifact(&service, manual("f"));
+    assert!(service.pin(&expired, "o").is_err());
+    for id in [&archived, &pinned, &latest, &staged] {
+        assert!(service.pin(id, "o").is_ok());
+    }
+    drop(lease);
+    service.shutdown();
+}
+
+#[test]
 #[allow(clippy::too_many_lines)] // Preserve one ordered fixture across shutdown and reopen.
 fn scheduled_retention_reclaims_only_under_pressure_and_survives_restart() {
     let _g = SERIAL.lock().unwrap();

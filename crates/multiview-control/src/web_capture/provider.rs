@@ -476,6 +476,16 @@ impl Provider {
             .status(&p.key_id, JobId::from_raw(id))
             .ok_or_else(|| missing(id))?;
         authorize_object(p, &s.fill)?;
+        let failure = match &s.state {
+            State::Failed {
+                kind: std::io::ErrorKind::StorageFull,
+            } => Some("storage_full"),
+            State::Failed {
+                kind: std::io::ErrorKind::TimedOut,
+            } => Some("timeout"),
+            State::Failed { .. } => Some("capture_failed"),
+            _ => None,
+        };
         let (state, artifact) = match s.state {
             State::Queued => ("queued", None),
             State::Running => ("running", None),
@@ -489,6 +499,7 @@ impl Provider {
             fill_id: s.fill,
             state,
             artifact_id: artifact,
+            failure,
             resources: s.resource.and_then(|r| serde_json::to_value(r).ok()),
         })
     }
