@@ -895,6 +895,8 @@ jobs:
           cargo test --locked -p multiview-cli --features gpl-codecs,overlay --lib -- \
             cast_output::pipeline_tests::g_ --test-threads=1 2>&1 | tee cast-subtitle-tests.log
           grep -Eq '^test result: ok\. 1 passed; 0 failed;' cast-subtitle-tests.log
+          # Monitor wall worker regression coverage (feature-gated on moq-output).
+          cargo test --locked -p multiview-cli --features moq-output --lib monitor_wall::
           # ADR-0114 slice 4: the cast MoQ rung on the real pipeline (labels, the
           # identity gate on the real attachment, the stalled-viewer chaos run).
           cargo test --locked -p multiview-cli --features gpl-codecs,moq-output --lib -- \

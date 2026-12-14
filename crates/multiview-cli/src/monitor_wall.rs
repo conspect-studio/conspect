@@ -331,7 +331,7 @@ impl Run {
     fn main(&mut self, slot: &WindowSubscriptionSlot, stop: &AtomicBool) {
         let period = self.frame_period();
         let mut session: Option<Session> = None;
-        let mut failed_for: Option<usize> = None;
+        let mut failed_for: Option<(Arc<SubscriptionFactory>, u64)> = None;
         let mut next = Instant::now();
         let mut frame_index: u64 = 0;
         while !stop.load(Ordering::Acquire) {
@@ -377,15 +377,14 @@ impl Run {
                 // a different factory generation may retry after an open/encode
                 // failure; editing cells must not restart known-failed work.
             }
-            if session.is_none() && failed_for == Some(Arc::as_ptr(factory).addr()) {
-                continue;
-            }
             let Some(picture) = compose(&self.config, &self.cells, &self.stores) else {
                 continue;
             };
             if session.is_none() {
-                let key = Arc::as_ptr(factory).addr();
-                if failed_for == Some(key) {
+                let key = factory.generation();
+                if failed_for.as_ref().is_some_and(|(failed, generation)| {
+                    Arc::ptr_eq(failed, factory) && *generation == key
+                }) {
                     continue;
                 }
                 match self.open(factory.clone(), &picture) {
@@ -406,7 +405,7 @@ impl Run {
                     }
                     Err(reason) => {
                         tracing::warn!(%reason, "monitor wall unavailable for this run");
-                        failed_for = Some(key);
+                        failed_for = Some((factory.clone(), key));
                     }
                 }
                 continue;
@@ -416,7 +415,7 @@ impl Run {
             };
             if Self::encode_and_offer(active, &picture, period).is_err() {
                 tracing::warn!("monitor wall encoder failed; wall disabled for this run");
-                failed_for = Some(Arc::as_ptr(&active.factory).addr());
+                failed_for = Some((active.factory.clone(), active.factory.generation()));
                 session = None;
                 self.geometry.store(None);
                 self.picture.store(None);
