@@ -57,6 +57,7 @@ export function Inspector({
   const [selected, setSelected] = useState<number>();
   const [interval, setInterval] = useState(15);
   const [phrase, setPhrase] = useState('');
+  const [stopped, setStopped] = useState<{ at: number; reason: 'manual' | 'hidden' | 'error' }>();
   const [watching, setWatching] = useState(false);
   const [lastTime, setLastTime] = useState<number>();
   const [alerts, setAlerts] = useState<Alert[]>([]);
@@ -112,21 +113,23 @@ export function Inspector({
     },
     [labelList, source, fields, language],
   );
-  const stop = useCallback(() => {
+  const stop = useCallback((reason: 'manual' | 'hidden') => {
+    if (watching) setStopped({ at: Date.now(), reason });
     active.current?.abort();
     active.current = undefined;
     setWatching(false);
     setBusy(false);
-  }, []);
+  }, [watching]);
   useEffect(() => {
     const hide = (): void => {
-      if (document.hidden) stop();
+      if (document.hidden) stop('hidden');
     };
     document.addEventListener('visibilitychange', hide);
-    window.addEventListener('pagehide', stop);
+    const exit = (): void => { stop('hidden'); };
+    window.addEventListener('pagehide', exit);
     return () => {
       document.removeEventListener('visibilitychange', hide);
-      window.removeEventListener('pagehide', stop);
+      window.removeEventListener('pagehide', exit);
     };
   }, [stop]);
   useEffect(() => {
@@ -147,6 +150,7 @@ export function Inspector({
       const result = await sample(true);
       if (cancelled) return;
       if (!result) {
+        setStopped({ at: Date.now(), reason: 'error' });
         setWatching(false);
         return;
       }
@@ -289,6 +293,7 @@ export function Inspector({
           </Button>
         </p>
       )}
+      {stopped && <p className="vision-progress-static" role="status"><strong><Trans>Watch stopped</Trans></strong> · <bdi>{date(stopped.at)} UTC</bdi> · {stopped.reason === 'error' ? <Trans>Analysis failed</Trans> : stopped.reason === 'hidden' ? <Trans>Tab hidden</Trans> : <Trans>Stopped by operator</Trans>}</p>}
       {watching && (
         <div
           className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary bg-primary/5 p-3"
@@ -299,7 +304,7 @@ export function Inspector({
               Watching {source} · every {interval} s
             </Trans>
           </strong>
-          <Button variant="destructive" onClick={stop}>
+          <Button variant="destructive" onClick={() => { stop('manual'); }}>
             <Trans>Stop watch</Trans>
           </Button>
         </div>
@@ -322,7 +327,7 @@ export function Inspector({
             </div>
             <p className="mt-3 text-sm text-muted-foreground">
               <Trans>
-                Frozen · {frame.source} · Captured {date(frame.utc_ms)} UTC · Media time {frame.pts_ns} ns
+                Frozen · {frame.source} · Captured {date(frame.utc_ms)} UTC
               </Trans>
               {frame.id !== null && (
                 <>
@@ -337,7 +342,8 @@ export function Inspector({
               <OverlayToggle label={t`Text regions`} checked={textRegions} onChange={setTextRegions} />
             </div>
           </section>
-          <section className="min-w-0 rounded-lg border bg-card p-4 max-h-[34rem] overflow-y-auto">
+          <section className="min-w-0 rounded-lg border bg-card p-4 lg:max-h-[36rem] lg:overflow-y-auto">
+            <p className="mb-3 text-sm text-muted-foreground"><Trans>Predictions can be wrong. Check attributes and labels against the frozen picture.</Trans></p>
             <h3 className="font-semibold">
               <Trans>Object selection</Trans>
             </h3>
@@ -407,6 +413,7 @@ export function Inspector({
                 }
                 onClick={() => {
                   setLastTime(undefined);
+                  setStopped(undefined);
                   setAlerts([]);
                   seen.current.clear();
                   setWatching(true);

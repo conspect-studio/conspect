@@ -1476,6 +1476,10 @@ msgstr "Analog clock overlays apply to the running engine immediately when saved
 msgid "Analysing the frozen frame on this server…"
 msgstr "Analysing the frozen frame on this server…"
 
+#: src/vision/Inspector.tsx
+msgid "Analysis failed"
+msgstr "Analysis failed"
+
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "Analysis unavailable — stale, unbound or invalid measured data."
 msgstr "Analysis unavailable — stale, unbound or invalid measured data."
@@ -5964,10 +5968,9 @@ msgstr "From a managed device"
 
 #. placeholder {0}: frame.source
 #. placeholder {1}: date(frame.utc_ms)
-#. placeholder {2}: frame.pts_ns
 #: src/vision/Inspector.tsx
-msgid "Frozen · {0} · Captured {1} UTC · Media time {2} ns"
-msgstr "Frozen · {0} · Captured {1} UTC · Media time {2} ns"
+msgid "Frozen · {0} · Captured {1} UTC"
+msgstr "Frozen · {0} · Captured {1} UTC"
 
 #: src/components/broadcast/ProducerStatus.tsx
 msgid "Frozen / stale"
@@ -8176,7 +8179,6 @@ msgstr "Media tasks"
 
 #: src/pages/AuditPage.tsx
 #: src/pages/SystemActionsPage.tsx
-#: src/vision/SearchMetadata.tsx
 msgid "Media time"
 msgstr "Media time"
 
@@ -10356,6 +10358,10 @@ msgstr "Précis"
 #: src/vision/RecordView.tsx
 msgid "Predicted fields"
 msgstr "Predicted fields"
+
+#: src/vision/Inspector.tsx
+msgid "Predictions can be wrong. Check attributes and labels against the frozen picture."
+msgstr "Predictions can be wrong. Check attributes and labels against the frozen picture."
 
 #: src/pages/WindyRecording.tsx
 msgid "Premium"
@@ -13052,6 +13058,10 @@ msgstr "Stop watch"
 msgid "Stopped"
 msgstr "Stopped"
 
+#: src/vision/Inspector.tsx
+msgid "Stopped by operator"
+msgstr "Stopped by operator"
+
 #: src/cast/castLabels.ts
 msgid "Stopping…"
 msgstr "Stopping…"
@@ -13337,6 +13347,10 @@ msgstr "System"
 #: src/pages/SystemActionsPage.tsx
 msgid "System actions"
 msgstr "System actions"
+
+#: src/vision/Inspector.tsx
+msgid "Tab hidden"
+msgstr "Tab hidden"
 
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Tags"
@@ -15610,6 +15624,10 @@ msgstr "Watch program"
 #: src/vision/Inspector.tsx
 msgid "Watch samples immediately and then at the selected interval; missed samples are not queued. Every sample saves metadata. Stop before changing source. Hiding the tab stops this watch. Alerts stay in this tab."
 msgstr "Watch samples immediately and then at the selected interval; missed samples are not queued. Every sample saves metadata. Stop before changing source. Hiding the tab stops this watch. Alerts stay in this tab."
+
+#: src/vision/Inspector.tsx
+msgid "Watch stopped"
+msgstr "Watch stopped"
 
 #: src/vision/VisualRouting.tsx
 msgid "Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule. Stop cannot undo a request already sent."

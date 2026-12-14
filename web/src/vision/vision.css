@@ -29,3 +29,6 @@ html:not(.dark) .vision-workspace {
 .vision-workspace :is(input, select, label, button) {max-width:100%; min-width:0}
 .vision-workspace button {white-space:normal;height:auto;overflow-wrap:anywhere}
 .vision-workspace :is([dir=auto], bdi) {unicode-bidi:isolate;overflow-wrap:anywhere}
+
+.vision-workspace svg rect {filter:drop-shadow(0 0 1px #000) drop-shadow(0 1px 1px #000)}
+.vision-workspace .vision-progress-static {padding:12px;border-inline-start:4px solid var(--input);background:var(--muted)}

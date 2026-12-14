@@ -1476,6 +1476,10 @@ msgstr ""
 msgid "Analysing the frozen frame on this server…"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Analysis failed"
+msgstr ""
+
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "Analysis unavailable — stale, unbound or invalid measured data."
 msgstr ""
@@ -5964,9 +5968,8 @@ msgstr ""
 
 #. placeholder {0}: frame.source
 #. placeholder {1}: date(frame.utc_ms)
-#. placeholder {2}: frame.pts_ns
 #: src/vision/Inspector.tsx
-msgid "Frozen · {0} · Captured {1} UTC · Media time {2} ns"
+msgid "Frozen · {0} · Captured {1} UTC"
 msgstr ""
 
 #: src/components/broadcast/ProducerStatus.tsx
@@ -8176,7 +8179,6 @@ msgstr ""
 
 #: src/pages/AuditPage.tsx
 #: src/pages/SystemActionsPage.tsx
-#: src/vision/SearchMetadata.tsx
 msgid "Media time"
 msgstr ""
 
@@ -10355,6 +10357,10 @@ msgstr ""
 
 #: src/vision/RecordView.tsx
 msgid "Predicted fields"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Predictions can be wrong. Check attributes and labels against the frozen picture."
 msgstr ""
 
 #: src/pages/WindyRecording.tsx
@@ -13052,6 +13058,10 @@ msgstr ""
 msgid "Stopped"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Stopped by operator"
+msgstr ""
+
 #: src/cast/castLabels.ts
 msgid "Stopping…"
 msgstr ""
@@ -13336,6 +13346,10 @@ msgstr ""
 #: src/app/navigation.tsx
 #: src/pages/SystemActionsPage.tsx
 msgid "System actions"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Tab hidden"
 msgstr ""
 
 #: src/components/broadcast/library/MetadataInspector.tsx
@@ -15609,6 +15623,10 @@ msgstr ""
 
 #: src/vision/Inspector.tsx
 msgid "Watch samples immediately and then at the selected interval; missed samples are not queued. Every sample saves metadata. Stop before changing source. Hiding the tab stops this watch. Alerts stay in this tab."
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Watch stopped"
 msgstr ""
 
 #: src/vision/VisualRouting.tsx

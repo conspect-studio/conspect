@@ -33,6 +33,14 @@ describe('Overlay', () => {
     expect(screen.getByRole('img').querySelectorAll('polygon')).toHaveLength(1);
     expect(screen.getByRole('img').querySelectorAll('rect')).toHaveLength(2);
   });
+  it('uses the selected entity box rather than the model position words', () => {
+    const objects = [7, 13].map(id => ({id,name:'character',score:0.7,mask:[],attributes:{position:'center'},bbox:id===7?[866,249,901,338]:[544,507,637,753]}));
+    renderWithProviders(<Overlay record={{...record,objects}} width={1000} height={1000} selectedId={7} />);
+    const boxes = screen.getByRole('img').querySelectorAll('rect');
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0]).toHaveAttribute('x','866');
+    expect(boxes[0]).toHaveAttribute('y','249');
+  });
   it('selects interactive boxes', () => {
     const select = vi.fn();
     renderWithProviders(<Overlay record={record} width={100} height={50} onSelect={select} />);

@@ -21,13 +21,6 @@ function timeLabel(ms: number): string {
   return `${new Date(ms).toISOString().slice(0, 19).replace('T', ' ')} UTC`;
 }
 
-function elapsed(ns: string): string {
-  const ms = BigInt(ns) / 1000000n;
-  const n = ms < 0n ? -ms : ms;
-  const pad = (value: bigint): string => String(value).padStart(2, '0');
-  return `${ms < 0n ? '-' : ''}${pad(n / 3600000n)}:${pad((n / 60000n) % 60n)}:${pad((n / 1000n) % 60n)}.${String(n % 1000n).padStart(3, '0')}`;
-}
-
 export function SearchMetadata({ source }: Props): JSX.Element {
   const { t } = useLingui();
   const [query, setQuery] = useState('');
@@ -40,6 +33,8 @@ export function SearchMetadata({ source }: Props): JSX.Element {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
   const [dateError, setDateError] = useState(false);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const deleteButton = useRef<HTMLButtonElement>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [notice, setNotice] = useState('');
@@ -52,6 +47,16 @@ export function SearchMetadata({ source }: Props): JSX.Element {
     [source],
   );
 
+  useEffect(() => { if (confirmDelete) cancel.current?.focus(); }, [confirmDelete]);
+  const closeDialog = (): void => { setConfirmDelete(false); deleteButton.current?.focus(); };
+  useEffect(() => {
+    if (!confirmDelete || deleting) return;
+    const escape = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') { setConfirmDelete(false); deleteButton.current?.focus(); }
+    };
+    document.addEventListener('keydown', escape);
+    return () => { document.removeEventListener('keydown', escape); };
+  }, [confirmDelete, deleting]);
   const runSearch = async (): Promise<void> => {
     if (deleting) return;
     setHits([]);
@@ -129,7 +134,7 @@ export function SearchMetadata({ source }: Props): JSX.Element {
       setHits([]);
       setDetails({});
       setExpanded(null);
-      setConfirmDelete(false);
+      closeDialog();
       setNotice(t`Deleted ${String(count)} metadata entries for ${source}.`);
     } catch {
       if (!controller.signal.aborted) setNotice(t`Could not delete metadata for this source.`);
@@ -232,7 +237,7 @@ export function SearchMetadata({ source }: Props): JSX.Element {
             <Trans>Searching metadata…</Trans>
           ) : error ? (
             <>
-              <strong>
+              <strong role="alert" className="vision-error">
                 <Trans>Search failed.</Trans>
               </strong>{' '}
               <Trans>Check server availability.</Trans>
@@ -275,9 +280,7 @@ export function SearchMetadata({ source }: Props): JSX.Element {
                   </p>
                   <h3 dir="auto" className="break-words font-semibold">{hit.summary.split('. OCR:')[0]?.split('. Objects:')[0]?.slice(0, 150)}</h3>
                   {hit.summary.includes('. OCR:') && <p dir="auto" className="break-words text-sm">{hit.summary.split('. OCR:')[1]?.split('. ')[0]?.slice(0, 120)}</p>}
-                  <p className="text-sm text-muted-foreground">
-                    <Trans>Media time</Trans>: <bdi dir="ltr">{elapsed(hit.pts_ns)}</bdi>
-                  </p>
+
                 </div>
                 <Button
                   type="button"
@@ -340,6 +343,7 @@ export function SearchMetadata({ source }: Props): JSX.Element {
         </p>
         <Button
           type="button"
+          ref={deleteButton}
           variant="outline"
           onClick={() => {
             setConfirmDelete(true);
@@ -377,9 +381,11 @@ export function SearchMetadata({ source }: Props): JSX.Element {
             </Button>
             <Button
               type="button"
+              ref={cancel}
+              disabled={deleting}
               variant="outline"
               onClick={() => {
-                setConfirmDelete(false);
+                closeDialog();
               }}
             >
               <Trans>Cancel</Trans>

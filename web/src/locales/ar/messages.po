@@ -1476,6 +1476,10 @@ msgstr ""
 msgid "Analysing the frozen frame on this server…"
 msgstr "يجري تحليل الإطار الثابت على هذا الخادم…"
 
+#: src/vision/Inspector.tsx
+msgid "Analysis failed"
+msgstr "فشل التحليل"
+
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "Analysis unavailable — stale, unbound or invalid measured data."
 msgstr ""
@@ -5964,10 +5968,9 @@ msgstr ""
 
 #. placeholder {0}: frame.source
 #. placeholder {1}: date(frame.utc_ms)
-#. placeholder {2}: frame.pts_ns
 #: src/vision/Inspector.tsx
-msgid "Frozen · {0} · Captured {1} UTC · Media time {2} ns"
-msgstr "إطار ثابت · {0} · التُقط في {1} UTC · توقيت الوسائط {2} نانوثانية"
+msgid "Frozen · {0} · Captured {1} UTC"
+msgstr "إطار ثابت · {0} · التُقط في {1} UTC"
 
 #: src/components/broadcast/ProducerStatus.tsx
 msgid "Frozen / stale"
@@ -8176,7 +8179,6 @@ msgstr ""
 
 #: src/pages/AuditPage.tsx
 #: src/pages/SystemActionsPage.tsx
-#: src/vision/SearchMetadata.tsx
 msgid "Media time"
 msgstr "توقيت الوسائط"
 
@@ -10356,6 +10358,10 @@ msgstr ""
 #: src/vision/RecordView.tsx
 msgid "Predicted fields"
 msgstr "الحقول المتوقعة"
+
+#: src/vision/Inspector.tsx
+msgid "Predictions can be wrong. Check attributes and labels against the frozen picture."
+msgstr "قد تخطئ التنبؤات. قارِن السمات والتسميات بالصورة الثابتة."
 
 #: src/pages/WindyRecording.tsx
 msgid "Premium"
@@ -13052,6 +13058,10 @@ msgstr "إيقاف المراقبة"
 msgid "Stopped"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Stopped by operator"
+msgstr "أوقفها المشغّل"
+
 #: src/cast/castLabels.ts
 msgid "Stopping…"
 msgstr ""
@@ -13337,6 +13347,10 @@ msgstr ""
 #: src/pages/SystemActionsPage.tsx
 msgid "System actions"
 msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Tab hidden"
+msgstr "علامة التبويب مخفية"
 
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Tags"
@@ -15610,6 +15624,10 @@ msgstr ""
 #: src/vision/Inspector.tsx
 msgid "Watch samples immediately and then at the selected interval; missed samples are not queued. Every sample saves metadata. Stop before changing source. Hiding the tab stops this watch. Alerts stay in this tab."
 msgstr "تؤخذ عينة فورًا ثم حسب الفاصل المحدد دون تراكم العينات الفائتة. تُحفظ البيانات الوصفية لكل عينة. أوقف المراقبة قبل تغيير المصدر. إخفاء علامة التبويب يوقف المراقبة. تبقى التنبيهات في علامة التبويب هذه."
+
+#: src/vision/Inspector.tsx
+msgid "Watch stopped"
+msgstr "توقفت المراقبة"
 
 #: src/vision/VisualRouting.tsx
 msgid "Watch up to four trusted inputs for English text. This starts idle sources. Keep this panel and tab visible. Closing or hiding it disarms the rule. Stop cannot undo a request already sent."
