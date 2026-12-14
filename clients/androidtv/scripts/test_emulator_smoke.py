@@ -8,10 +8,14 @@ import hashlib
 import importlib.util
 import os
 import pathlib
+import signal
 import socket
 import stat
+import subprocess
+import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest import mock
 
@@ -194,10 +198,10 @@ class IdentityTests(unittest.TestCase):
     def test_adb_always_uses_owned_server_and_ignores_inherited_routing(self):
         adb = es.Adb("adb", 37555, "emulator-5554")
         env = adb.env()
-        self.assertEqual(env["ADB_SERVER_SOCKET"], "tcp:localhost:37555")
+        self.assertEqual(env["ADB_SERVER_SOCKET"], "tcp:127.0.0.1:37555")
         with mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": "tcp:203.0.113.9:5037", "ANDROID_SERIAL": "x"}):
             env = adb.env()
-            self.assertEqual(env["ADB_SERVER_SOCKET"], "tcp:localhost:37555")
+            self.assertEqual(env["ADB_SERVER_SOCKET"], "tcp:127.0.0.1:37555")
             self.assertNotIn("ANDROID_SERIAL", env)
 
 
@@ -336,6 +340,172 @@ class PreconditionTests(unittest.TestCase):
                 es.cmd_run(dest)
         self.assertEqual(ctx.exception.code, "checksum")
         reserve.assert_not_called()
+
+
+
+class RegularFileTests(unittest.TestCase):
+    """Finding 4: non-regular inputs are refused before any read; FIFOs cannot block the watchdog."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+
+    def test_symlink_apk_is_refused(self):
+        target = self.tmp / "real.apk"
+        target.write_bytes(b"x")
+        link = self.tmp / es.APP_APK
+        os.symlink(target, link)
+        with self.assertRaises(es.Fail) as ctx:
+            es.read_regular(link, 1024)
+        self.assertEqual(ctx.exception.code, "non-regular")
+
+    def test_fifo_apk_is_refused_without_blocking(self):
+        fifo = self.tmp / es.APP_APK
+        os.mkfifo(fifo)
+        with self.assertRaises(es.Fail) as ctx:
+            es.read_regular(fifo, 1024)
+        self.assertEqual(ctx.exception.code, "non-regular")
+
+    def test_fifo_in_transfer_set_is_refused_before_checksums(self):
+        dest = make_transfer(self.tmp)
+        (dest / es.APP_APK).unlink()
+        os.mkfifo(dest / es.APP_APK)
+        with self.assertRaises(es.Fail) as ctx:
+            es.verify_dir(dest)
+        self.assertEqual(ctx.exception.code, "non-regular")
+
+    def test_symlink_checksum_file_is_refused(self):
+        dest = make_transfer(self.tmp)
+        real = self.tmp / "sums.real"
+        real.write_text((dest / es.CHECKSUMS).read_text())
+        (dest / es.CHECKSUMS).unlink()
+        os.symlink(real, dest / es.CHECKSUMS)
+        with self.assertRaises(es.Fail) as ctx:
+            es.verify_dir(dest)
+        self.assertEqual(ctx.exception.code, "non-regular")
+
+    def test_oversize_regular_file_is_refused(self):
+        big = self.tmp / "big"
+        big.write_bytes(b"0" * 64)
+        with self.assertRaises(es.Fail) as ctx:
+            es.read_regular(big, 16)
+        self.assertEqual(ctx.exception.code, "size")
+
+
+class LaunchComponentTests(unittest.TestCase):
+    """Finding 1: the launch resolves the component, then starts it explicitly with -n."""
+
+    def test_explicit_component_start_is_used(self):
+        adb = es.Adb("adb", 37037, "emulator-5554")
+        adb.verified = True
+        fake = FakeAdb(good_replies("c"))
+        with mock.patch.object(es, "run", fake):
+            es.launch(adb)
+        starts = [args for args, _env in fake.calls if "am" in args and "start" in args]
+        self.assertTrue(starts, "am start was not called")
+        self.assertIn("-n", starts[0])
+        self.assertIn(es.ACTIVITY, starts[0])
+        self.assertNotIn("-a", starts[0], "implicit launch must not be used")
+
+    def test_resolve_is_scoped_to_the_app_package(self):
+        adb = es.Adb("adb", 37037, "emulator-5554")
+        adb.verified = True
+        fake = FakeAdb(good_replies("c"))
+        with mock.patch.object(es, "run", fake):
+            es.launch(adb)
+        resolves = [args for args, _env in fake.calls if "resolve-activity" in args]
+        self.assertTrue(resolves)
+        self.assertIn("-p", resolves[0])
+        self.assertIn(es.APP_ID, resolves[0])
+
+
+class RoutingPolicyTests(unittest.TestCase):
+    """Finding 2: the client never auto-starts or discovers; inherited routing is suppressed; the owned server
+    disables USB and mDNS."""
+
+    def test_client_env_uses_numeric_loopback_and_drops_inherited_routing(self):
+        adb = es.Adb("adb", 37555, "emulator-5554")
+        with mock.patch.dict(os.environ, {"ADBHOST": "203.0.113.9", "ANDROID_ADB_SERVER_HOST": "203.0.113.9",
+                                          "ADB_LIBUSB": "1", "ADB_MDNS_AUTO_CONNECT": "all"}):
+            env = adb.env()
+        self.assertEqual(env["ADB_SERVER_SOCKET"], "tcp:127.0.0.1:37555")
+        for var in ("ADBHOST", "ANDROID_ADB_SERVER_HOST", "ADB_LIBUSB", "ADB_MDNS_AUTO_CONNECT"):
+            self.assertNotIn(var, env)
+
+    def test_owned_server_policy_disables_usb_and_mdns(self):
+        self.assertEqual(es.SERVER_ENV["ADB_LIBUSB"], "0")
+        self.assertEqual(es.SERVER_ENV["ADB_MDNS_AUTO_CONNECT"], "none")
+
+
+class SignalTeardownTests(unittest.TestCase):
+    """Finding 3: a real SIGTERM delivered during teardown does not abort the owned cleanup."""
+
+    def test_real_sigterm_during_teardown_still_stops_both_owned_children(self):
+        if not hasattr(os, "killpg"):
+            self.skipTest("requires POSIX process groups")
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        pids_file = tmp / "pids"
+        # The child owns an emulator-like process that ignores TERM for a while, plus a server-like process.
+        # After teardown starts it receives a real SIGTERM from this test process; cleanup must still finish.
+        script = textwrap.dedent(f"""
+            import importlib.util, os, sys
+            spec = importlib.util.spec_from_file_location("es", {str(HERE / "emulator_smoke.py")!r})
+            es = importlib.util.module_from_spec(spec); spec.loader.exec_module(es)
+            emu = es.Owned(["/bin/sh", "-c", "trap '' TERM; sleep 2; sleep 60"], env=os.environ.copy(),
+                           log_path={str(tmp / "emu.log")!r})
+            server = es.Owned(["/bin/sh", "-c", "sleep 60"], env=os.environ.copy(),
+                              log_path={str(tmp / "srv.log")!r})
+            with open({str(pids_file)!r}, "w") as handle:
+                handle.write(f"{{emu.pid}} {{server.pid}} {{os.getpid()}}")
+            es.teardown({{"emu": emu, "server": server}})
+            print("TEARDOWN_DONE emu_alive=%s server_alive=%s" % (emu.alive(), server.alive()), flush=True)
+        """)
+        proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 20
+        while not (pids_file.exists() and pids_file.read_text().strip()):
+            if time.monotonic() > deadline or proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        self.assertTrue(pids_file.exists(), "child did not record owned pids")
+        os.kill(proc.pid, signal.SIGTERM)
+        out, err = proc.communicate(timeout=60)
+        self.assertIn("TEARDOWN_DONE emu_alive=False server_alive=False", out, err)
+        for pid in pids_file.read_text().split()[:2]:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid), 0)
+
+    def test_signal_handler_is_one_shot(self):
+        previous = es.install_handlers()
+        try:
+            handler = signal.getsignal(signal.SIGTERM)
+            with self.assertRaises(es.Fail):
+                handler(signal.SIGTERM, None)
+            handler(signal.SIGTERM, None)  # a second signal must not raise again
+        finally:
+            es.restore_handlers(previous)
+
+    def test_teardown_attempts_both_stops_even_when_one_raises(self):
+        calls = []
+
+        class Boom:
+            pid = 1
+
+            def stop(self, grace=10.0):
+                calls.append("emu")
+                raise RuntimeError("stuck")
+
+        class Ok:
+            pid = 2
+
+            def stop(self, grace=10.0):
+                calls.append("server")
+                return 0
+
+        with self.assertRaises(es.Fail) as ctx:
+            es.teardown({"emu": Boom(), "server": Ok()})
+        self.assertEqual(calls, ["emu", "server"])
+        self.assertEqual(ctx.exception.code, "teardown")
 
 
 if __name__ == "__main__":

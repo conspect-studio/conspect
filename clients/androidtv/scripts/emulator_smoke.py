@@ -18,6 +18,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -51,8 +52,13 @@ HOST_IMAGES = {
 
 # Inherited routing that must never reach the owned adb server, client or emulator.
 ROUTING_VARS = (
-    "ADB_SERVER_SOCKET", "ANDROID_SERIAL", "ANDROID_ADB_SERVER_PORT", "ANDROID_ADB_SERVER_ADDRESS", "ADB_TRACE",
+    "ADB_SERVER_SOCKET", "ANDROID_SERIAL", "ANDROID_ADB_SERVER_PORT", "ANDROID_ADB_SERVER_ADDRESS",
+    "ANDROID_ADB_SERVER_HOST", "ADBHOST", "ADB_TRACE", "ADB_VENDOR_KEYS", "ADB_LIBUSB", "ADB_MDNS_AUTO_CONNECT",
+    "ADB_MDNS_OPENSCREEN", "ADB_LOCAL_TRANSPORT_MAX_PORT", "ANDROID_LOG_TAGS",
 )
+# Owned-server policy (AOSP adb(1)): no USB backend, no mDNS auto-connect, and a one-port emulator scan window.
+# The emulator's own console registration is the only route that can appear on this server.
+SERVER_ENV = {"ADB_LIBUSB": "0", "ADB_MDNS_AUTO_CONNECT": "none"}
 
 BOOT_TIMEOUT = 240.0
 FOREGROUND_TIMEOUT = 30.0
@@ -157,7 +163,8 @@ class Adb:
         self.verified = False
 
     def env(self) -> dict[str, str]:
-        return clean_env({"ADB_SERVER_SOCKET": f"tcp:localhost:{self.server_port}"})
+        # Client: never auto-start or discover; talk only to the owned numeric loopback server.
+        return clean_env({"ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{self.server_port}", "ADB_LOCAL_TRANSPORT_MAX_PORT": str(self.server_port)})
 
     def call(self, *args: str, timeout: float = TOOL_TIMEOUT, input_text=None):
         return run([self.binary, *args], env=self.env(), timeout=timeout, input_text=input_text)
@@ -266,13 +273,15 @@ def install(adb: Adb, transfer: pathlib.Path) -> None:
 
 def launch(adb: Adb) -> None:
     """MAIN + LEANBACK_LAUNCHER must resolve to the app's activity, start there, and become foreground."""
+    # The manifest has no CATEGORY_DEFAULT on this filter, so an implicit launch cannot match. Resolve the
+    # component for MAIN + LEANBACK_LAUNCHER scoped to the app, then start that component explicitly.
     resolved = adb.dev("shell", "cmd", "package", "resolve-activity", "--brief",
-                       "-a", MAIN_ACTION, "-c", LEANBACK)
+                       "-a", MAIN_ACTION, "-c", LEANBACK, "-p", APP_ID)
     lines = [line.strip() for line in resolved.stdout.splitlines() if line.strip()]
     if resolved.returncode != 0 or not lines or lines[-1] != ACTIVITY:
         raise Fail("launch-resolve", f"LEANBACK launcher resolved to {lines[-1:] or 'nothing'}, expected {ACTIVITY}")
 
-    started = adb.mutate("shell", "am", "start", "-W", "-a", MAIN_ACTION, "-c", LEANBACK, "-p", APP_ID)
+    started = adb.mutate("shell", "am", "start", "-W", "-n", ACTIVITY)
     out = started.stdout
     if (started.returncode != 0 or not re.search(r"^Status: ok$", out, re.M)
             or re.search(r"^Error", out, re.M) or f"Activity: {ACTIVITY}" not in out):
@@ -317,11 +326,39 @@ def instrument(adb: Adb) -> int:
     return parse_instrument(reply.stdout, reply.returncode)
 
 
+MAX_APK_BYTES = 512 * 1024 * 1024
+MAX_CHECKSUM_BYTES = 64 * 1024
+
+
+def read_regular(path: pathlib.Path, limit: int) -> bytes:
+    """Read a regular file without following a symlink or blocking on a FIFO. Enforces a size limit."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        raise Fail("non-regular", f"{path.name} cannot be opened as a regular file ({exc.strerror})") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise Fail("non-regular", f"{path.name} is not a regular file")
+        if info.st_size > limit:
+            raise Fail("size", f"{path.name} exceeds {limit} bytes")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise Fail("size", f"{path.name} grew past {limit} bytes")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def sha256_file(path: pathlib.Path) -> str:
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
+    digest.update(read_regular(path, MAX_APK_BYTES))
     return digest.hexdigest()
 
 
@@ -330,6 +367,8 @@ def verify_dir(directory: pathlib.Path) -> None:
     if not directory.is_dir():
         raise Fail("transfer-set", f"{directory} is not a directory")
     entries = list(directory.iterdir())
+    if any(entry.is_symlink() or (not entry.is_file() and not entry.is_dir()) for entry in entries):
+        raise Fail("non-regular", "transfer contains a symlink, FIFO or other non-regular entry")
     if any(entry.is_dir() for entry in entries):
         raise Fail("transfer-set", "transfer contains a subdirectory")
     names = {entry.name for entry in entries}
@@ -339,7 +378,7 @@ def verify_dir(directory: pathlib.Path) -> None:
     if names - expected:
         raise Fail("transfer-set", f"extra entries: {sorted(names - expected)}")
     listed: dict[str, str] = {}
-    for line in (directory / CHECKSUMS).read_text().splitlines():
+    for line in read_regular(directory / CHECKSUMS, MAX_CHECKSUM_BYTES).decode("utf-8", "strict").splitlines():
         match = re.fullmatch(r"([0-9a-f]{64})  (\S+)", line)
         if not match or match.group(2) in listed:
             raise Fail("checksum", "malformed or duplicate SHA256SUMS line")
@@ -353,8 +392,9 @@ def verify_dir(directory: pathlib.Path) -> None:
 
 def pack(destination: pathlib.Path) -> None:
     for name, source in APKS.items():
-        if not source.is_file():
+        if not source.exists():
             raise Fail("pack-source", f"{name} is not built at {source} (run build)")
+        read_regular(source, MAX_APK_BYTES)  # rejects symlinks, FIFOs and oversize sources before any copy
     if destination.exists() and any(destination.iterdir()):
         raise Fail("pack-dest", f"{destination} is not empty; pack needs an empty directory")
     destination.mkdir(parents=True, exist_ok=True)
@@ -368,7 +408,13 @@ def pack(destination: pathlib.Path) -> None:
 
 
 def install_handlers() -> dict:
+    """First signal raises once; any signal during cleanup is ignored so both owned stops always run."""
+    fired = {"done": False}
+
     def handler(signum, _frame):
+        if fired["done"]:
+            return
+        fired["done"] = True
         raise Fail("signal", f"received signal {signum}; cleaning up owned processes")
 
     return {sig: signal.signal(sig, handler) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
@@ -380,13 +426,27 @@ def restore_handlers(previous: dict) -> None:
 
 
 def teardown(state: dict) -> None:
-    """Stop only what this run started: the emulator first, then the owned adb server. Never adb emu kill."""
-    for name in ("emu", "server"):
-        owned = state.get(name)
-        if owned is None:
-            continue
-        returncode = owned.stop()
-        log(f"teardown: owned {name} pid {owned.pid} stopped (rc={returncode})")
+    """Stop only what this run started: the emulator, then the owned adb server. Never adb emu kill.
+
+    Both stops are attempted even if one raises; signals are ignored during this block.
+    """
+    previous = {sig: signal.signal(sig, signal.SIG_IGN) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    errors = []
+    try:
+        for name in ("emu", "server"):
+            owned = state.get(name)
+            if owned is None:
+                continue
+            try:
+                returncode = owned.stop()
+                log(f"teardown: owned {name} pid {owned.pid} stopped (rc={returncode})")
+            except Exception as exc:  # noqa: BLE001 - record and continue to the next owned stop
+                errors.append(f"{name}: {exc}")
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    if errors:
+        raise Fail("teardown", "; ".join(errors))
 
 
 def doctor() -> None:
@@ -409,7 +469,7 @@ def build() -> None:
     if result.returncode != 0:
         raise Fail("build", "gradle assembleDebug assembleDebugAndroidTest failed")
     for name, source in APKS.items():
-        if not source.is_file():
+        if not source.exists():
             raise Fail("build", f"{name} missing after build")
     log("built both debug APKs")
 
@@ -439,8 +499,8 @@ def cmd_run(transfer: pathlib.Path) -> None:
         serial = f"emulator-{console}"
         adb = Adb(str(tools["adb"]), server_port, serial)
         state["server"] = Owned(
-            [tools["adb"], "-L", f"tcp:localhost:{server_port}", "nodaemon", "server"],
-            env=clean_env(), log_path=base / "adb-server.log",
+            [tools["adb"], "-L", f"tcp:127.0.0.1:{server_port}", "nodaemon", "server"],
+            env=clean_env(SERVER_ENV), log_path=base / "adb-server.log",
         )
         wait_for(time.monotonic() + TOOL_TIMEOUT, lambda: server_answers(state["server"], adb),
                  "adb-server", "owned adb server answers")
@@ -451,7 +511,7 @@ def cmd_run(transfer: pathlib.Path) -> None:
             "ANDROID_EMULATOR_HOME": str(base / "emu"),
             "ANDROID_USER_HOME": str(base / "emu"),
             "ANDROID_ADB_SERVER_PORT": str(server_port),
-            "ADB_SERVER_SOCKET": f"tcp:localhost:{server_port}",
+            "ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{server_port}",
         })
         (base / "avd").mkdir()
         (base / "emu").mkdir()

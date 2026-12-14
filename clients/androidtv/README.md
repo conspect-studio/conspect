@@ -95,23 +95,32 @@ Images: `system-images;android-36;android-tv;arm64-v8a` on an Apple Silicon macO
 `system-images;android-36;android-tv;x86_64` on an x86_64 Linux host with KVM. Linux arm64 has no official emulator
 package for this harness and is reported `unsupported`, never attempted.
 
-Isolation and ownership: the run starts its own adb server bound to loopback (`adb -L tcp:localhost:<port> nodaemon server`)
-and never reuses an unowned one; a console/adb port pair and an adb server port are reserved by bind probe, and a
-collision fails closed. Every adb call is pinned to that server and to the owned serial, and inherited routing variables
-(`ADB_SERVER_SOCKET`, `ANDROID_SERIAL`, `ANDROID_ADB_SERVER_PORT`, `ANDROID_ADB_SERVER_ADDRESS`, `ADB_TRACE`) are dropped.
+Isolation and ownership: the run starts its own adb server on numeric loopback (`adb -L tcp:127.0.0.1:<port> nodaemon
+server`) with `ADB_LIBUSB=0` and `ADB_MDNS_AUTO_CONNECT=none`, so USB and mDNS auto-connect are off, and never reuses an
+unowned one. The client talks only to that numeric loopback server (`ADB_SERVER_SOCKET=tcp:127.0.0.1:<port>`). Inherited
+routing and discovery variables (`ADBHOST`, `ADB_SERVER_SOCKET`, `ANDROID_SERIAL`, `ANDROID_ADB_SERVER_HOST`,
+`ANDROID_ADB_SERVER_PORT`, `ANDROID_ADB_SERVER_ADDRESS`, `ADB_LIBUSB`, `ADB_MDNS_AUTO_CONNECT`, `ADB_LOCAL_TRANSPORT_MAX_PORT`,
+`ADB_TRACE` and others) are dropped from every child. A console/adb port pair and an adb server port are reserved by bind
+probe, and a collision fails closed.
 A fresh AVD and emulator home is created per run. The serial's AVD name, ABI and API level must match this run before any
-install or launch. Teardown stops only the owned emulator and owned adb server by process group (SIGTERM, then SIGKILL after
-a bounded wait) and removes the private state; it never calls `adb emu kill`. Signals (INT, TERM, HUP) fail the run nonzero
-and still run one cleanup. Every subprocess has a timeout; every wait is bounded by a monotonic deadline.
+install or launch. Teardown stops only the owned emulator and owned adb server by process group (SIGTERM, then SIGKILL after a bounded wait),
+attempts both stops even if one fails, and removes the private state; it never calls `adb emu kill`. The first INT, TERM or
+HUP fails the run nonzero; later signals are ignored so cleanup always completes. Every subprocess has a timeout; every wait
+is bounded by a monotonic deadline. APKs and `SHA256SUMS` are read only as regular files: symlinks, FIFOs and oversize files
+are refused before any read (`O_NOFOLLOW|O_NONBLOCK` and `fstat`).
 
-Pass criteria: the resolved LEANBACK launcher is `studio.conspect.cast.tv/.MainActivity`; `am start -W` reports `Status: ok`
-for that activity and the resumed activity matches it; `am instrument -w -r -e class ...TsExtractorInstrumentedTest` exits 0,
+Launch: `cmd package resolve-activity --brief -a MAIN -c LEANBACK_LAUNCHER -p studio.conspect.cast.tv` must resolve to
+`studio.conspect.cast.tv/.MainActivity`; the harness then starts that component explicitly with `am start -W -n`, because the
+manifest filter has no `CATEGORY_DEFAULT` and an implicit launch cannot match. Pass criteria: `am start -W` reports
+`Status: ok` for that activity and the resumed activity matches it; `am instrument -w -r -e class ...TsExtractorInstrumentedTest` exits 0,
 prints exactly `OK (2 tests)` with two passing status records, and ends with `INSTRUMENTATION_CODE: -1`. Any other result
 fails with a stable code (for example `identity`, `launch-resolve`, `instrument-count`, `timeout`).
 
-Negative tests (no SDK, emulator or device): `python3 -m unittest -q scripts/test_emulator_smoke.py` covers transfer
-set and checksum rejection, port collision fail-closed, identity refusal, the adb routing override, the launch resolve and
-foreground checks, instrumentation transport, count and failure rejection, teardown scope, timeout and child-death handling.
+Negative tests (no SDK, emulator or device): `python3 -m unittest -q scripts/test_emulator_smoke.py` (42 cases) covers
+transfer set and checksum rejection, symlink and FIFO refusal, port collision fail-closed, identity refusal, the adb routing
+and discovery policy, the explicit component launch, the launch resolve and foreground checks, instrumentation transport,
+count and failure rejection, teardown scope, a real cross-process SIGTERM during teardown, one-shot signal handling, and
+timeout and child-death handling.
 
 Status: the emulator boot, install, launch and instrumented run are **not yet proven live** in this repository. The harness
 and its negative tests are verified. Live proof needs an Apple Silicon macOS host or an x86_64 Linux KVM host with an
