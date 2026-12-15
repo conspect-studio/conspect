@@ -520,6 +520,15 @@ class PlaybackTests(unittest.TestCase):
         self.assertIn("traverse_down(device", source)
         self.assertNotIn("range(8)", source)
 
+    def test_menu_pages_by_whole_rows_without_racing_scroll_callbacks(self):
+        base = pathlib.Path(__file__).resolve().parents[1] / "app/src/main/kotlin/studio/conspect/cast/tv/"
+        dialog = (base / "TrackMenuDialog.kt").read_text()
+        self.assertIn("computeScrollDeltaToGetChildRectOnScreen", dialog)
+        self.assertIn("ACTION_SCROLL_FORWARD", dialog)
+        self.assertIn("TrackMenu.endPadding", dialog)   # re-derived from the current viewport on every layout
+        self.assertNotIn("scrollTo(0, cut.bottom)", dialog)  # the old post-hoc snap is gone
+        self.assertNotIn("scroll.post", dialog)
+
     def test_footer_and_scroll_have_stable_ids_and_the_test_reads_them(self):
         base = pathlib.Path(__file__).resolve().parents[1] / "app/src"
         self.assertIn("track_menu_footer", (base / "main/res/values/ids.xml").read_text())

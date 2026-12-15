@@ -61,4 +61,58 @@ object TrackMenu {
     fun describe(group: String, row: Row): String = "$group: ${row.label}, " + if (row.selected) "selected" else "not selected"
 
     fun moreBelow(hidden: Int): String? = if (hidden > 0) "$hidden more below" else null
+
+    /**
+     * One child of the track list in list coordinates. A span is an *anchor* when a scroll position may start on it:
+     * a group heading, or a row that does not directly follow a heading (the first row of a group is reached through
+     * its heading, so the heading is never cut off above it).
+     */
+    data class Span(val top: Int, val bottom: Int, val anchor: Boolean)
+
+    private fun anchors(spans: List<Span>) = spans.filter { it.anchor }.map { it.top }
+
+    fun maxScroll(content: Int, viewport: Int) = maxOf(0, content - viewport)
+
+    /**
+     * Scroll delta that brings the rectangle [rectTop, rectBottom] wholly into view and leaves the window starting on an
+     * anchor, so no row is ever cut at either edge. 0 when it is already wholly visible. Pure: the same inputs always
+     * give the same answer, whatever the previous scroll was.
+     */
+    fun scrollDelta(spans: List<Span>, content: Int, viewport: Int, y: Int, rectTop: Int, rectBottom: Int): Int {
+        if (rectTop >= y && rectBottom <= y + viewport) return 0
+        val a = anchors(spans)
+        val target = if (rectBottom > y + viewport) {
+            val need = rectBottom - viewport
+            a.firstOrNull { it >= need && it <= rectTop } ?: rectTop
+        } else {
+            a.lastOrNull { it <= rectTop } ?: rectTop
+        }
+        val first = a.firstOrNull() ?: 0
+        val clamped = if (target <= first) 0 else minOf(target, maxScroll(content, viewport))
+        return clamped - y
+    }
+
+    /** Where a page scroll (accessibility or paging key) from [y] lands: a whole-row window, forward or back. */
+    fun pageTarget(spans: List<Span>, content: Int, viewport: Int, y: Int, forward: Boolean): Int {
+        val a = anchors(spans)
+        val max = maxScroll(content, viewport)
+        val first = a.firstOrNull() ?: 0
+        val target = if (forward) {
+            a.lastOrNull { it > y && it <= y + viewport } ?: a.firstOrNull { it > y } ?: y
+        } else {
+            a.firstOrNull { it >= y - viewport && it < y } ?: a.lastOrNull { it < y } ?: y
+        }
+        return if (target <= first) 0 else minOf(target, max)
+    }
+
+    /** Extra bottom padding that makes the end of the scroll range an anchor (the last page starts on a whole row). */
+    fun endPadding(spans: List<Span>, baseContent: Int, viewport: Int): Int {
+        val need = baseContent - viewport
+        if (need <= 0) return 0
+        val boundary = anchors(spans).firstOrNull { it >= need } ?: return 0
+        return boundary - need
+    }
+
+    /** Rows partly or wholly below the viewport [y, y + viewport]; the number the footer shows. */
+    fun hiddenBelow(rowBottoms: List<Int>, y: Int, viewport: Int): Int = rowBottoms.count { it > y + viewport + 1 }
 }

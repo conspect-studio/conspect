@@ -62,6 +62,7 @@ class TrackMenuDialog(private val activity: Activity) {
                 letterSpacing = 0.15f
                 setPadding(dpi(20f), dpi(14f), dpi(20f), dpi(4f))
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                tag = HEADING
             })
             entries.forEach { e ->
                 val row = row(e, dialog)
@@ -72,7 +73,8 @@ class TrackMenuDialog(private val activity: Activity) {
         }
         group("Audio", audio)
         group("Subtitles", subtitles)
-        val scroll = ScrollView(activity).apply {
+        val bottomInset = dpi(14f)
+        val scroll = PagedScrollView(activity, list, bottomInset).apply {
             id = R.id.track_menu_scroll
             isVerticalFadingEdgeEnabled = false
             isVerticalScrollBarEnabled = true
@@ -106,41 +108,21 @@ class TrackMenuDialog(private val activity: Activity) {
             footer.visibility = View.INVISIBLE
             footerLine.visibility = View.INVISIBLE
         }
-        val bottomInset = dpi(14f)
         list.setPadding(dpi(8f), dpi(6f), dpi(8f), bottomInset)
 
         fun refreshFooter() {
             if (!overflow) return
-            val viewport = scroll.scrollY + scroll.height
-            val hidden = rows.count { it.bottom + list.top > viewport + 1 }
+            val hidden = TrackMenu.hiddenBelow(rows.map { it.bottom }, scroll.scrollY, scroll.height)
             val message = TrackMenu.moreBelow(hidden)
             val state = if (message == null) View.INVISIBLE else View.VISIBLE
             if (message != null) footer.text = "\u25BC $message"
             footer.visibility = state
             footerLine.visibility = state
         }
-        // Whole rows only: once the viewport height is known, pad the list so the end of the scroll range lands on a
-        // row/heading boundary (no half row under the header at the end, and the last row keeps its inset), and snap
-        // a stopped scroll that leaves a row cut at the top to the next boundary.
-        var padded = false
-        fun alignEnd() {
-            if (padded || scroll.height == 0 || list.childCount == 0) return
-            padded = true
-            val content = list.getChildAt(list.childCount - 1).bottom + bottomInset // scroll range = content - viewport
-            val needTop = content - scroll.height
-            val boundary = (0 until list.childCount).map { list.getChildAt(it).top }.firstOrNull { it >= needTop }
-            if (needTop > 0 && boundary != null && boundary > needTop) {
-                list.setPadding(list.paddingLeft, list.paddingTop, list.paddingRight, bottomInset + (boundary - needTop))
-            }
-        }
-        fun snap() {
-            val y = scroll.scrollY
-            if (y <= 0) return
-            val cut = (0 until list.childCount).map { list.getChildAt(it) }.firstOrNull { it.top < y && y < it.bottom } ?: return
-            scroll.scrollTo(0, cut.bottom)
-        }
-        scroll.viewTreeObserver.addOnScrollChangedListener { refreshFooter(); scroll.post { snap(); refreshFooter() } }
-        scroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> alignEnd(); refreshFooter() }
+        // The scroll view itself decides every scroll target from the current geometry (see PagedScrollView), so there
+        // is nothing to race here: the footer only mirrors the position.
+        scroll.viewTreeObserver.addOnScrollChangedListener { refreshFooter() }
+        scroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> refreshFooter() }
 
         dialog.setContentView(root)
         dialog.window?.apply {
@@ -204,7 +186,52 @@ class TrackMenuDialog(private val activity: Activity) {
         return r
     }
 
+    /**
+     * A ScrollView whose every scroll target is a whole-row window computed from the current child geometry, whether it
+     * comes from D-pad focus, a page key or an accessibility action. Nothing is stored between calls: a resize, a font
+     * change or a new window size simply recomputes, and the end padding is re-derived on every layout.
+     */
+    private class PagedScrollView(
+        ctx: Activity, private val list: LinearLayout, private val inset: Int,
+    ) : ScrollView(ctx) {
+        private fun spans(): List<TrackMenu.Span> = (0 until list.childCount).map { i ->
+            val c = list.getChildAt(i)
+            val heading = c.tag == HEADING
+            val afterHeading = i > 0 && list.getChildAt(i - 1).tag == HEADING
+            TrackMenu.Span(c.top, c.bottom, anchor = heading || !afterHeading)
+        }
+
+        protected override fun computeScrollDeltaToGetChildRectOnScreen(rect: android.graphics.Rect): Int =
+            TrackMenu.scrollDelta(spans(), list.height, height, scrollY, rect.top, rect.bottom)
+
+        override fun performAccessibilityAction(action: Int, arguments: android.os.Bundle?): Boolean {
+            val forward = action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            if (forward || action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
+                if (!isEnabled) return false
+                val target = TrackMenu.pageTarget(spans(), list.height, height, scrollY, forward)
+                if (target == scrollY) return false
+                smoothScrollTo(0, target)
+                return true
+            }
+            return super.performAccessibilityAction(action, arguments)
+        }
+
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            super.onLayout(changed, l, t, r, b)
+            post { fitEnd() }
+        }
+
+        /** Re-derive the bottom padding from the current viewport so the last window starts on a whole row. */
+        private fun fitEnd() {
+            if (height == 0 || list.childCount == 0) return
+            val base = list.getChildAt(list.childCount - 1).bottom + inset
+            val want = inset + TrackMenu.endPadding(spans(), base, height)
+            if (list.paddingBottom != want) list.setPadding(list.paddingLeft, list.paddingTop, list.paddingRight, want)
+        }
+    }
+
     private companion object {
+        const val HEADING = "track-heading"
         val BG = Color.parseColor("#141a24")
         val LINE = Color.parseColor("#2a3342")
         val TEXT = Color.parseColor("#eef2f7")
