@@ -1544,6 +1544,10 @@ msgstr "يجري تحليل الإطار الثابت على هذا الخادم
 msgid "Analysis failed"
 msgstr "فشل التحليل"
 
+#: src/vision/Inspector.tsx
+msgid "Analysis timed out. Check the input and retry."
+msgstr "انتهت مهلة التحليل. تحقق من المدخل وأعد المحاولة."
+
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "Analysis unavailable — stale, unbound or invalid measured data."
 msgstr ""
@@ -6946,10 +6950,6 @@ msgstr ""
 #: src/vision/Inspector.tsx
 msgid "Inspect frame"
 msgstr "فحص الإطار"
-
-#: src/vision/Inspector.tsx
-msgid "Inspect one frame from {source}. Results appear here in about 10–30 seconds."
-msgstr "افحص إطارًا واحدًا من {source}. تظهر النتائج هنا خلال 10 إلى 30 ثانية تقريبًا."
 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Inspect the cached elementary-stream inventory of a configured input (read-only). A bindable stream above becomes an input id once you bind it as a source."
@@ -12850,6 +12850,10 @@ msgstr ""
 msgid "Skip cue"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Skip text for faster manual inspection"
+msgstr "تخطَّ قراءة النص لتسريع الفحص اليدوي"
+
 #: src/app/AppLayout.tsx
 msgid "Skip to content"
 msgstr ""
@@ -13947,6 +13951,10 @@ msgstr ""
 msgid "Text"
 msgstr "النص"
 
+#: src/vision/RecordView.tsx
+msgid "Text recognition was off for this frame."
+msgstr "كان التعرف على النص معطلاً لهذا الإطار."
+
 #: src/vision/Inspector.tsx
 msgid "Text regions"
 msgstr "مناطق النص"
@@ -14430,6 +14438,10 @@ msgstr ""
 #: src/pages/approved/PatchMatrix.tsx
 msgid "The patch readback could not be read."
 msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "The picture from {source} appears first. Analysis follows on the same frame."
+msgstr "تظهر الصورة من {source} أولاً، ثم تظهر نتائج تحليل الإطار نفسه."
 
 #: src/pages/approved/RoutingSurface.tsx
 msgid "the plan is a dry run that classifies the take. Only Take applies it; a Class-2 migration is accepted asynchronously (HTTP 202 is not applied) and its outcome arrives on the realtime stream."

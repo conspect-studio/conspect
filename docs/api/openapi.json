@@ -14353,7 +14353,7 @@
         },
         "responses": {
           "200": {
-            "description": "Source-scoped metadata; inspect also returns the exact JPEG as base64",
+            "description": "JSON includes the inspected JPEG as base64. With Accept: application/vnd.conspect.inspection.v1, inspect streams two u32 big-endian length-prefixed records: exact JPEG then UTF-8 JSON metadata or a terminal status object",
             "content": {
               "application/json": {
                 "schema": {
@@ -29948,6 +29948,10 @@
           },
           "semantic": {
             "type": "boolean"
+          },
+          "skip_ocr": {
+            "type": "boolean",
+            "description": "Skip text recognition for manual inspection only. Watch always includes OCR."
           },
           "start_ms": {
             "type": [

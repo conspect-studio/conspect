@@ -1,3 +1,4 @@
+import { inspectionFormat, readInspection } from './inspectionStream';
 import { z } from 'zod';
 import { createApiClient } from '../api/client';
 import type { components } from '../api/types';
@@ -6,6 +7,7 @@ const coord = z.number().min(0).max(1000);
 const box = z.array(coord).length(4);
 const strings = z.record(z.string(), z.string());
 const record = z.object({
+  ocr_skipped: z.boolean().optional(),
   fields: z.record(z.string(), z.string().nullable()).optional(),
   summary: z.string(),
   scene: strings,
@@ -32,7 +34,7 @@ const moment = z.object({
   pts_ns: z.string().regex(/^-?\d+$/u),
   utc_ms: z.int(),
 });
-const inspection = moment.extend({ record, jpeg: z.string(), token: z.string(), id: z.int().nullable() });
+const inspection = moment.extend({ record, jpeg: z.union([z.string(), z.instanceof(Blob)]), token: z.string(), id: z.int().nullable() });
 const hit = moment.extend({ id: z.int(), summary: z.string(), score: z.number().default(0) });
 const detail = hit.extend({ record, model: z.string().optional() });
 export type VisionRecord = z.infer<typeof record>;
@@ -70,8 +72,27 @@ export async function inspect(
   signal: AbortSignal,
   fields = false,
   language = 'en',
+  onFrame: (picture: Blob) => void = () => undefined,
+  skipOcr = false,
 ): Promise<Inspection> {
-  return inspection.parse(await request(source, { op: 'inspect', labels, save, fields, language }, signal));
+  const { response } = await createApiClient().POST('/api/v1/vision/{id}', {
+    params: { path: { id: source } },
+    body: { op: 'inspect', labels, save, fields, language, ...(skipOcr ? { skip_ocr: true } : {}) },
+    signal,
+    cache: 'no-store',
+    headers: { Accept: inspectionFormat },
+    parseAs: 'stream',
+  });
+  if (!response.ok) throw new VisionError(response.status);
+  const schema = inspection.extend({ source: z.literal(source) });
+  const type = response.headers.get('content-type')?.split(';')[0];
+  // A previous server can answer JSON. Never replay a POST (watch can save).
+  if (type === 'application/json') return schema.parse(await response.json());
+  if (type !== inspectionFormat || !response.body) throw new VisionError(503);
+  const { jpeg, result } = await readInspection(response.body, onFrame);
+  if (!result || typeof result !== 'object') throw new VisionError(503);
+  if ('status' in result && typeof result.status === 'number') throw new VisionError(result.status);
+  return schema.parse({ ...result, jpeg });
 }
 export async function saveInspection(source: string, token: string, signal: AbortSignal): Promise<number> {
   return z.object({ id: z.int() }).parse(await request(source, { op: 'save', token }, signal)).id;

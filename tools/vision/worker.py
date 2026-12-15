@@ -1,5 +1,6 @@
 """Local single-flight worker. No bearer tokens, web listener or media writes."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,10 +23,21 @@ class Service:
         self.models = models
         self.store = store
         self.pending = OrderedDict()
+        # At most one immutable prediction, never a JPEG, handle or timestamp.
+        self.last_prediction = None
+        self.last_embedding = None
 
-    def save(self, item):
+    def save(self, item, actor):
+        summary = item['record']['summary']
+        key = (item['source'], actor, item['epoch'], summary)
+        cached = self.last_embedding
+        if cached and cached[0] > time.monotonic() and cached[1] == key:
+            vector = cached[2]
+        else:
+            vector = self.models.embed(summary)
+            self.last_embedding = (time.monotonic() + 60, key, vector)
         return self.store.add(item['source'], item['epoch'], int(item['pts_ns']), item['utc_ms'],
-                              item['record'], self.models.embed(item['record']['summary']))
+                              item['record'], vector)
 
     def handle(self, data, jpeg):
         source, actor, options = data['source'], data['actor'], data['options']
@@ -38,14 +50,24 @@ class Service:
             epoch = data['epoch']
             if options.get('save') and self.store.contains(source, epoch, stamp):
                 return {'error': 'expired'}
-            result = self.models.describe(jpeg, options.get('labels', []),
-                                          fields=options.get('fields', False),
-                                          language=options.get('language') or 'en')
-            if not result['summary'].strip():
-                result['summary'] = 'No scene details detected'
+            labels = options.get('labels', [])
+            fields = options.get('fields', False)
+            language = options.get('language') or 'en'
+            skip_ocr = options.get('skip_ocr', False)
+            if skip_ocr and (fields or options.get('save')):
+                return {'error': 'invalid'}
+            key = (source, actor, epoch, tuple(labels), fields, language, skip_ocr, hashlib.sha256(jpeg).digest())
+            cached = self.last_prediction
+            if cached and cached[0] > now and cached[1] == key:
+                result = cached[2]
+            else:
+                result = self.models.describe(jpeg, labels, fields=fields, language=language, skip_ocr=skip_ocr)
+                if not result['summary'].strip():
+                    result['summary'] = 'No scene details detected'
+                self.last_prediction = (time.monotonic() + 60, key, result)
             item = dict(source=source, epoch=epoch, pts_ns=stamp, utc_ms=data['utc_ms'], record=result)
             if options.get('save'):
-                return dict(item, id=self.save(item), token='')
+                return dict(item, id=self.save(item, actor), token='')
             token = secrets.token_urlsafe(24)
             if len(self.pending) >= 16:
                 self.pending.popitem(last=False)
@@ -59,7 +81,7 @@ class Service:
             item = found[2]
             if self.store.contains(source, item['epoch'], item['pts_ns']):
                 return {'error': 'expired'}
-            saved = self.save(item)
+            saved = self.save(item, actor)
             del self.pending[token]
             return dict(source=source, id=saved)
         if op == 'search':
@@ -72,6 +94,10 @@ class Service:
             row = self.store.get(source, options['id'])
             return dict(row, model=self.models.VERSION) if row else {'error': 'missing'}
         if op == 'clear':
+            if self.last_embedding and self.last_embedding[1][0] == source:
+                self.last_embedding = None
+            if self.last_prediction and self.last_prediction[1][0] == source:
+                self.last_prediction = None
             for token in [t for t, (_, _, item) in self.pending.items() if item['source'] == source]:
                 del self.pending[token]
             return dict(source=source, deleted=self.store.clear(source))

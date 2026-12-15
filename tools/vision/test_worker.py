@@ -56,3 +56,59 @@ class WorkerTests(unittest.TestCase):
         self.ask('inspect', save=True)
         self.assertEqual(self.ask('inspect', save=True)['error'], 'expired')
         self.assertEqual(len(self.ask('search')['hits']), 1)
+
+    def test_reuse_identical_pixels_not_permissions_or_timestamps(self):
+        from unittest.mock import Mock, patch
+        self.service.models.describe = Mock(return_value={'summary':'verified'})
+        describe = self.service.models.describe
+        with patch('tools.vision.worker.time.monotonic', return_value=100) as clock:
+            first = self.ask('inspect', pts='1')
+            second = self.ask('inspect', pts='2')
+            self.assertEqual(describe.call_count, 1)
+            self.assertNotEqual(first['token'], second['token'])
+            self.assertEqual(second['pts_ns'], '2')
+            self.ask('inspect', pts='3', save=True)
+            self.assertEqual(describe.call_count, 1)
+            self.assertEqual(self.ask('search')['hits'][0]['pts_ns'], '3')
+            clock.return_value = 401
+            self.ask('inspect')
+            self.assertEqual(describe.call_count, 2)
+            self.ask('clear')
+            self.ask('inspect')
+            self.assertEqual(describe.call_count, 3)
+            for change in [dict(actor='x'), dict(source='other'), dict(epoch='source:run:3'),
+                           dict(language='fr'), dict(fields=True), dict(labels=['A','B']),
+                           dict(labels=['B','A'])]:
+                before = describe.call_count
+                self.ask('inspect', **change)
+                self.assertEqual(describe.call_count, before + 1)
+            options = dict(op='inspect', labels=['B','A'])
+            data = dict(source='cam', actor='a', epoch='source:run:2', pts_ns='6', utc_ms=123, options=options)
+            self.service.handle(data, b'pixelS')
+            self.assertEqual(describe.call_count, before + 2)
+
+    def test_watch_reuses_only_the_same_embedding_input(self):
+        from unittest.mock import Mock
+        embed = self.service.models.embed = Mock(wraps=self.service.models.embed)
+        for stamp in ['1', '2']:
+            self.ask('inspect', save=True, pts=stamp)
+        self.assertEqual(embed.call_count, 1)
+        self.assertEqual(len(self.ask('search')['hits']), 2)
+        self.ask('clear')
+        self.ask('inspect', save=True, pts='3')
+        self.assertEqual(embed.call_count, 2)
+        self.ask('inspect', save=True, actor='other', pts='4')
+        self.assertEqual(embed.call_count, 3)
+
+    def test_ocr_mode_separates_cache_and_cannot_shorten_watch(self):
+        from unittest.mock import Mock
+        describe = self.service.models.describe = Mock(return_value={'summary': 'field'})
+        self.ask('inspect')
+        self.ask('inspect', skip_ocr=True)
+        self.assertEqual(describe.call_count, 2)
+        self.assertTrue(describe.call_args.kwargs['skip_ocr'])
+        self.assertEqual(self.ask('inspect', skip_ocr=True, save=True)['error'], 'invalid')
+        self.assertEqual(self.ask('inspect', skip_ocr=True, fields=True)['error'], 'invalid')
+        self.ask('inspect', save=True)
+        self.assertEqual(describe.call_count, 3)
+        self.assertFalse(describe.call_args.kwargs['skip_ocr'])
