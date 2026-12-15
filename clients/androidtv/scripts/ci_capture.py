@@ -41,7 +41,8 @@ PORT = 5554
 SERIAL = f"emulator-{PORT}"
 BOOT_DEADLINE = 600
 RENDER_DEADLINE = 90
-IDLE_TEXT = "Cast from Conspect to this TV"
+IDLE_TEXT = "Cast to this TV."
+IDLE_ACTION_TEXT = "Select Cast, then choose this TV."
 CAST_LAUNCH = "com.google.android.gms.cast.tv.action.LAUNCH"
 BUILD_TOOLS = "36.0.0"
 RELEASE_APK = es.ROOT / "app/build/outputs/apk/release/app-release-unsigned.apk"
@@ -64,7 +65,7 @@ def fail(message: str) -> es.Fail:
 
 
 # ------------------------------------------------------------------ pure checks
-def png_stats(data: bytes) -> tuple[int, int, int]:
+def png_stats(data: bytes, *, left_margin: float = 0) -> tuple[int, int, int]:
     """(width, height, lit pixels) of an 8-bit RGB/RGBA non-interlaced PNG; anything else is refused.
 
     A lit pixel has a colour channel above 127: the app draws white text on black, so zero means nothing drew.
@@ -119,10 +120,10 @@ def png_stats(data: bytes) -> tuple[int, int, int]:
                     pa, pb, pc = abs(estimate - left), abs(estimate - up), abs(estimate - corner)
                     predictor = left if pa <= pb and pa <= pc else up if pb <= pc else corner
                 row[i] = (row[i] + predictor) & 0xFF
-        lit += sum(1 for x in range(0, stride, bpp) if max(row[x:x + 3]) > 127)
+        first_pixel = int(width * left_margin)
+        lit += sum(1 for x in range(first_pixel * bpp, stride, bpp) if max(row[x:x + 3]) > 127)
         previous = row
     return width, height, lit
-
 
 def resumed_component(dump: str) -> str:
     """The resumed activity component in `dumpsys activity activities`, or ''."""
@@ -132,8 +133,10 @@ def resumed_component(dump: str) -> str:
 
 def shows_idle_screen(hierarchy: str) -> bool:
     """A uiautomator dump in which this app, not another package or a system dialog, draws its idle text."""
-    return any(IDLE_TEXT in node and f'package="{es.APP_ID}"' in node
-               for node in re.findall(r"<node\b[^>]*>", hierarchy))
+    app_nodes = [node for node in re.findall(r"<node\b[^>]*>", hierarchy)
+                 if f'package="{es.APP_ID}"' in node]
+    app_text = " ".join(app_nodes)
+    return IDLE_TEXT in app_text and IDLE_ACTION_TEXT in app_text
 
 
 # ------------------------------------------------------------------ owned device
@@ -202,7 +205,7 @@ def capture_app(device: Device, out: pathlib.Path, name: str, how: str) -> dict:
                 why = f"foreground {before!r}, idle text not on screen"
                 continue
             data = screencap(device)
-            width, height, lit = png_stats(data)
+            width, height, lit = png_stats(data, left_margin=0.05)
             after = device.foreground()
         except es.Fail as exc:
             why = str(exc)  # a failed call is retried within the deadline, never accepted

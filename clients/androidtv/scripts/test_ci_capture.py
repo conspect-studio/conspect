@@ -38,6 +38,14 @@ class PngStatsTests(unittest.TestCase):
     def test_counts_lit_pixels_and_ignores_alpha(self):
         self.assertEqual(cc.png_stats(png(2, [(0, BLACK + WHITE), (0, BLACK + BLACK)])), (2, 2, 1))
 
+    def test_capture_brightness_ignores_decorative_left_rail(self):
+        rail_only = png(100, [(0, WHITE * 5 + BLACK * 95)] * 100)
+        self.assertEqual(cc.png_stats(rail_only)[2], 500)
+        self.assertEqual(cc.png_stats(rail_only, left_margin=0.05)[2], 0)
+        with_text = png(100, [(0, WHITE * 5 + BLACK * 10 + WHITE * 4 + BLACK * 81)] * 100)
+        self.assertEqual(cc.png_stats(with_text, left_margin=0.05)[2], 400)
+        self.assertEqual(cc.png_stats(rail_only, left_margin=0.05)[2], 0)
+
     def test_every_filter_reconstructs_the_row_above(self):
         white_row = WHITE + WHITE
         zero = bytes(4)
@@ -66,9 +74,20 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(cc.resumed_component("nothing resumed"), "")
 
     def test_idle_text_must_belong_to_the_app(self):
-        node = '<node index="0" text="Cast from Conspect to this TV&#10;Version 0.1.0" package="{}" />'
+        node = '<node index="0" text="Cast to this TV.&#10;Select Cast, then choose this TV." package="{}" />'
         self.assertTrue(cc.shows_idle_screen(node.format(cc.es.APP_ID)))
         self.assertFalse(cc.shows_idle_screen(node.format("android")))
+        separate = (
+            f'<node text="Cast to this TV." package="{cc.es.APP_ID}" />'
+            f'<node text="Select Cast, then choose this TV." package="{cc.es.APP_ID}" />'
+        )
+        self.assertTrue(cc.shows_idle_screen(separate))
+        self.assertFalse(cc.shows_idle_screen(
+            f'<node text="Cast to this TV." package="{cc.es.APP_ID}" />'
+            '<node text="Select Cast, then choose this TV." package="android" />'
+        ))
+        self.assertFalse(cc.shows_idle_screen(f'<node text="Cast to this TV." package="{cc.es.APP_ID}" />'))
+        self.assertFalse(cc.shows_idle_screen(f'<node text="Select Cast, then choose this TV." package="{cc.es.APP_ID}" />'))
         self.assertFalse(cc.shows_idle_screen(f'<node text="Keeps stopping" package="{cc.es.APP_ID}" />'))
 
 
@@ -121,7 +140,7 @@ class StatusTests(unittest.TestCase):
 class ScreencapTests(unittest.TestCase):
     def capture(self, exit_code):
         image = png(32, [(0, WHITE * 32)] * 18)  # 576 lit pixels, landscape
-        node = f'<node text="{cc.IDLE_TEXT}" package="{cc.es.APP_ID}" />'
+        node = f'<node text="{cc.IDLE_TEXT}&#10;{cc.IDLE_ACTION_TEXT}" package="{cc.es.APP_ID}" />'
 
         def answer(args):
             if args == ("shell", "-T", "screencap", "-p"):

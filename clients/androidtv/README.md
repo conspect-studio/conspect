@@ -3,7 +3,7 @@
 Cast Connect receiver for Android TV and Google TV, `studio.conspect.cast.tv`. ADR-0114 slice 6 (app half),
 decision 7. Two rungs: SRT (AES-256, MPEG-TS) and HLS. Not a Cargo workspace member.
 
-Opened by hand it shows "Cast from Conspect to this TV" and the app version. Launched by a cast, it validates
+Opened by hand it shows a TV-distance idle screen with sender-side Cast instructions and the app version. Launched by a cast, it validates
 the LOAD URL (https, `/cast/<token>/master.m3u8`, 43-char token, no credentials, query or fragment), asks
 `POST /cast/<token>/ladder`, tries SRT (5 s to the first frame, two automatic retries with 1 s / 3 s backoff on a fresh
 negotiation), else plays HLS and remembers the SRT failure for that engine origin for 60 seconds (cleared at

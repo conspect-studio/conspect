@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">
+<defs><radialGradient id="bg"><stop stop-color="#17253c"/><stop offset="1" stop-color="#080d17"/></radialGradient></defs>
+<rect width="1920" height="1080" fill="url(#bg)"/>
+<rect x="144" y="132" width="8" height="816" rx="4" fill="#69e0c3"/>
+<text x="196" y="262" font-family="sans-serif" font-size="42" font-weight="600" letter-spacing="5" fill="#69e0c3">CONSPECT</text>
+<text x="196" y="458" font-family="sans-serif" font-size="104" font-weight="700" fill="#ffffff">Cast to this TV.</text>
+<text x="196" y="578" font-family="sans-serif" font-size="42" fill="#c2cede">Open Conspect in Chrome or Edge on a</text>
+<text x="196" y="626" font-family="sans-serif" font-size="42" fill="#c2cede">computer or Android phone.</text>
+<text x="196" y="722" font-family="sans-serif" font-size="42" fill="#c2cede">Select Cast, then choose this TV.</text>
+<text x="196" y="880" font-family="sans-serif" font-size="30" fill="#9aabc1">VERSION 0.1.0</text>
+</svg>
