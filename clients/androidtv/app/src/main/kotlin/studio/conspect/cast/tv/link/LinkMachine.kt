@@ -2,7 +2,7 @@ package studio.conspect.cast.tv.link
 
 enum class BackKind { PHONE, TV }
 enum class StopReason { LOCAL_STOP, BACKGROUND, SCREEN_LOCK, FOCUS_LOST, REVOKED, FORGET }
-enum class Refusal { WRONG_ORG, MALFORMED, NOT_GRANTED, UNAVAILABLE, DENIED, NOT_FOREGROUND, NOTHING_SELECTED, BUSY }
+enum class Refusal { WRONG_ORG, REVOKED, OTHER_DESTINATION, MALFORMED, NOT_GRANTED, UNAVAILABLE, DENIED, NOT_FOREGROUND, NOTHING_SELECTED, BUSY }
 
 sealed interface LinkEvent {
     /** A future accepted web contract or a fixture delivered an approval. */
@@ -17,7 +17,8 @@ sealed interface LinkEvent {
     data class PermissionResult(val key: SourceKey, val granted: Boolean) : LinkEvent
     data class Stop(val reason: StopReason) : LinkEvent
     data class ClearDenial(val key: SourceKey) : LinkEvent
-    data class Revoked(val instanceIds: Set<String>?) : LinkEvent // null = the whole organisation
+    /** [instanceIds] null = the whole organisation. [approvalIds] names approvals revoked outright. */
+    data class Revoked(val instanceIds: Set<String>?, val approvalIds: Set<String> = emptySet()) : LinkEvent
     data object Booted : LinkEvent
     /** Local removal. Works offline; server removal is deferred. */
     data object Forget : LinkEvent
@@ -62,12 +63,13 @@ object LinkMachine {
         is LinkEvent.PermissionResult -> permission(s, e)
         is LinkEvent.Stop -> stop(s, e.reason)
         is LinkEvent.ClearDenial -> Transition(s.copy(denied = s.denied - e.key))
-        is LinkEvent.Revoked -> revoke(s, e.instanceIds)
+        is LinkEvent.Revoked -> revoke(s, e.instanceIds, e.approvalIds)
         LinkEvent.Booted -> Transition(s.copy(active = null)) // no sensor, no resume, nothing started
         LinkEvent.Forget -> forget(s)
     }
 
     private fun offer(s: LinkState, o: Offer): Transition {
+        if (o.approvalId in s.revokedApprovals) return Transition(s, listOf(LinkEffect.Refused(Refusal.REVOKED)))
         if (!o.isWellFormed()) return Transition(s, listOf(LinkEffect.Refused(Refusal.MALFORMED)))
         val g = s.grant
         if (g != null && g.org != o.org) return Transition(s, listOf(LinkEffect.Refused(Refusal.WRONG_ORG)))
@@ -94,19 +96,19 @@ object LinkMachine {
 
     private fun select(s: LinkState, key: SourceKey, on: Boolean): Transition {
         if (!on) {
+            if (key !in s.selected) return Transition(s)
             val next = s.copy(selected = s.selected - key)
-            val a = s.active
-            return if (a != null && a.instanceId == key.instanceId && key.kind in a.sources) {
-                val left = a.sources - key.kind
-                if (left.isEmpty()) stop(next, StopReason.LOCAL_STOP)
-                else Transition(next.copy(active = a.copy(sources = left)), listOf(LinkEffect.StopCapture(StopReason.LOCAL_STOP)))
-            } else Transition(next)
+            // Deselecting a source of a live share stops everything; setup is explicit again, Start is a new tap.
+            return if (s.active != null && s.active.instanceId == key.instanceId) stop(next, StopReason.LOCAL_STOP)
+            else Transition(next)
         }
         val g = s.grant
         return when {
             g == null || key.kind.right !in g.rightsOf(key.instanceId) -> refuse(s, Refusal.NOT_GRANTED)
             key in s.denied -> refuse(s, Refusal.DENIED)
             key.kind !in s.inventory.sources -> refuse(s, Refusal.UNAVAILABLE)
+            s.active != null -> refuse(s, Refusal.BUSY)
+            s.destination != null && s.destination != key.instanceId -> refuse(s, Refusal.OTHER_DESTINATION)
             else -> Transition(s.copy(selected = s.selected + key))
         }
     }
@@ -125,24 +127,29 @@ object LinkMachine {
     }
 
     private fun permission(s: LinkState, e: LinkEvent.PermissionResult): Transition {
-        val a = s.active ?: return Transition(s)
-        if (a.instanceId != e.key.instanceId || e.key.kind !in a.sources || e.granted) return Transition(s)
-        // A local denial is sticky until the person clears it in the app.
+        if (e.granted) return Transition(s)
+        // A local denial is sticky until the person clears it. It always drops the source from the selection,
+        // and ends any live share of that instance entirely (no partial share).
         val next = s.copy(selected = s.selected - e.key, denied = s.denied + e.key)
-        val left = a.sources - e.key.kind
-        return if (left.isEmpty()) stop(next, StopReason.LOCAL_STOP)
-        else Transition(next.copy(active = a.copy(sources = left)), listOf(LinkEffect.StopCapture(StopReason.LOCAL_STOP)))
+        val a = s.active
+        return if (a != null && a.instanceId == e.key.instanceId) stop(next, StopReason.LOCAL_STOP) else Transition(next)
     }
 
     /** Stop always works, with or without a network or a server. */
     private fun stop(s: LinkState, reason: StopReason): Transition =
         if (s.active == null) Transition(s) else Transition(s.copy(active = null), listOf(LinkEffect.StopCapture(reason)))
 
-    private fun revoke(s: LinkState, ids: Set<String>?): Transition {
+    private fun revoke(s0: LinkState, ids: Set<String>?, approvals: Set<String>): Transition {
+        var s = s0.copy(revokedApprovals = s0.revokedApprovals + approvals)
+        val o = s.offer
+        // A revoke voids a pending approval even with no grant, and its id can never be redeemed later.
+        if (o != null && (ids == null || o.approvalId in approvals || o.instances.any { it.id in ids })) {
+            s = s.copy(offer = null, reviewed = emptySet(), revokedApprovals = s.revokedApprovals + o.approvalId)
+        }
         val g = s.grant ?: return Transition(s)
-        if (ids == null) return forget(s, StopReason.REVOKED, wipe = true, defer = false)
+        if (ids == null) return forget(s, StopReason.REVOKED, defer = false)
         val left = g.instances.filter { it.id !in ids }
-        if (left.isEmpty()) return forget(s, StopReason.REVOKED, wipe = true, defer = false)
+        if (left.isEmpty()) return forget(s, StopReason.REVOKED, defer = false)
         val next = s.copy(
             grant = g.copy(instances = left),
             selected = s.selected.filter { it.instanceId !in ids }.toSet(),
@@ -152,13 +159,13 @@ object LinkMachine {
         return if (a != null && a.instanceId in ids) stop(next, StopReason.REVOKED) else Transition(next)
     }
 
-    private fun forget(s: LinkState, reason: StopReason = StopReason.FORGET, wipe: Boolean = true, defer: Boolean = true): Transition {
+    private fun forget(s: LinkState, reason: StopReason = StopReason.FORGET, defer: Boolean = true): Transition {
         val effects = buildList {
             if (s.active != null) add(LinkEffect.StopCapture(reason))
-            if (wipe) add(LinkEffect.WipeLocal)
+            add(LinkEffect.WipeLocal)
             if (defer) add(LinkEffect.DeferServerRemoval)
         }
-        return Transition(LinkState(inventory = s.inventory), effects)
+        return Transition(LinkState(inventory = s.inventory, revokedApprovals = s.revokedApprovals), effects)
     }
 
     private fun refuse(s: LinkState, why: Refusal) = Transition(s, listOf(LinkEffect.Refused(why)))

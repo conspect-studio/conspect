@@ -77,7 +77,7 @@ class LinkMachineTest {
         val t = step(s, LinkEvent.Back(BackKind.PHONE))
         assertEquals(before.grant, t.state.grant)
         assertTrue(t.state.grant!!.rightsOf("inst-c").isEmpty())
-        assertEquals(Phase.LINKED, t.state.phase)
+        assertEquals(Phase.PENDING, t.state.phase) // still an unapproved expansion; nothing granted
     }
 
     @Test fun malformedOfferIsRefused() {
@@ -162,11 +162,31 @@ class LinkMachineTest {
         assertTrue(step(LinkFixtures.linked(), LinkEvent.Stop(StopReason.LOCAL_STOP)).effects.isEmpty())
     }
 
-    @Test fun deniedPermissionIsStickyUntilClearedAndOtherSourceContinues() {
+    @Test fun partialDenialStopsAllCaptureAndReturnsToExplicitSetup() {
+        val on = step(selectedBoth(), LinkEvent.Start("inst-a", true)).state
+        val t = step(on, LinkEvent.PermissionResult(camera, false))
+        assertNull(t.state.active)
+        assertEquals(listOf<LinkEffect>(LinkEffect.StopCapture(StopReason.LOCAL_STOP)), t.effects)
+        assertEquals(setOf(mic), t.state.selected) // mic still chosen but NOT running; Start is a new tap
+        assertTrue(t.effects.none { it is LinkEffect.StartCapture })
+    }
+
+    @Test fun deselectingAnActiveSourceStopsEverything() {
+        val on = step(selectedBoth(), LinkEvent.Start("inst-a", true)).state
+        val t = step(on, LinkEvent.Select(camera, false))
+        assertNull(t.state.active); assertEquals(setOf(mic), t.state.selected)
+        assertEquals(listOf<LinkEffect>(LinkEffect.StopCapture(StopReason.LOCAL_STOP)), t.effects)
+    }
+
+    @Test fun selectionCannotChangeAddOnWhileActiveOrSpanInstances() {
+        val on = step(selectedBoth(), LinkEvent.Start("inst-a", true)).state
+        assertEquals(Refusal.BUSY, (step(on, LinkEvent.Select(SourceKey("inst-a", SourceKind.CAMERA), true)).effects.single() as LinkEffect.Refused).why)
+    }
+
+    @Test fun deniedPermissionIsStickyUntilCleared() {
         val on = step(selectedBoth(), LinkEvent.Start("inst-a", true)).state
         val t = step(on, LinkEvent.PermissionResult(camera, false))
         assertTrue(camera in t.state.denied); assertFalse(camera in t.state.selected)
-        assertEquals(setOf(SourceKind.MICROPHONE), t.state.active!!.sources)
         val again = step(t.state, LinkEvent.Select(camera, true))
         assertEquals(listOf<LinkEffect>(LinkEffect.Refused(Refusal.DENIED)), again.effects)
         val cleared = step(t.state, LinkEvent.ClearDenial(camera)).state
@@ -180,6 +200,48 @@ class LinkMachineTest {
         val t = step(s, LinkEvent.PermissionResult(camera, false))
         assertNull(t.state.active)
         assertEquals(listOf<LinkEffect>(LinkEffect.StopCapture(StopReason.LOCAL_STOP)), t.effects)
+    }
+
+    @Test fun pendingExpansionOverAnExistingGrantIsReviewedAndGatedLikeAFirstLink() {
+        val more = offer.copy(approvalId = "appr-9", instances = listOf(InstanceOffer("inst-c", "C", setOf(Right.CAMERA))))
+        val s = step(LinkFixtures.linked(), LinkEvent.OfferReceived(more)).state
+        assertEquals(Phase.PENDING, s.phase); assertFalse(s.canAccept)
+        assertTrue(step(s, LinkEvent.Accept).effects.isEmpty())
+        assertEquals(Phase.LINKED, step(step(s, LinkEvent.ItemsRevealed(more.reviewItems().toSet())).state, LinkEvent.Accept).state.phase)
+    }
+
+    @Test fun identitiesAreNeverTruncatedOrSilentlyCleaned() {
+        val long = "x".repeat(MAX_IDENTITY + 1)
+        assertEquals(Refusal.MALFORMED, (step(LinkState(), LinkEvent.OfferReceived(offer.copy(org = long))).effects.single() as LinkEffect.Refused).why)
+        assertEquals(Refusal.MALFORMED, (step(LinkState(), LinkEvent.OfferReceived(offer.copy(account = "a\u202Eb"))).effects.single() as LinkEffect.Refused).why)
+        val same = offer.copy(instances = listOf(InstanceOffer("id-1", "Studio", setOf(Right.SCREEN)), InstanceOffer("id-2", "Studio", setOf(Right.SCREEN))))
+        assertEquals(4, same.reviewItems().count { it.kind == ReviewKind.INSTANCE || it.kind == ReviewKind.RIGHT })
+        assertEquals(2, same.reviewItems().filter { it.kind == ReviewKind.INSTANCE }.map { it.key }.toSet().size)
+    }
+
+    @Test fun revokeVoidsAPendingApprovalWithoutAGrantAndStaleOfferCannotRegrant() {
+        val pending = LinkFixtures.reviewedAll()
+        val t = step(pending, LinkEvent.Revoked(setOf("inst-a")))
+        assertEquals(Phase.UNLINKED, t.state.phase); assertNull(t.state.offer)
+        val again = step(t.state, LinkEvent.OfferReceived(offer))
+        assertEquals(listOf<LinkEffect>(LinkEffect.Refused(Refusal.REVOKED)), again.effects)
+        assertEquals(Phase.UNLINKED, again.state.phase)
+        assertEquals(Phase.UNLINKED, step(again.state, LinkEvent.Accept).state.phase)
+    }
+
+    @Test fun revokeByApprovalIdBeforeOfferArrivesBlocksIt() {
+        val s = step(LinkState(), LinkEvent.Revoked(null, setOf("appr-1"))).state
+        assertEquals(Refusal.REVOKED, (step(s, LinkEvent.OfferReceived(offer)).effects.single() as LinkEffect.Refused).why)
+    }
+
+    @Test fun revokeWithAGrantAlsoVoidsThePendingExpansionAndSurvivesForget() {
+        val more = offer.copy(approvalId = "appr-9", instances = listOf(InstanceOffer("inst-c", "C", setOf(Right.CAMERA))))
+        var s = step(LinkFixtures.linked(), LinkEvent.OfferReceived(more)).state
+        s = step(s, LinkEvent.Revoked(null, setOf("appr-9"))).state
+        assertNull(s.offer); assertNull(s.grant)
+        s = step(s, LinkEvent.Forget).state
+        assertTrue("appr-9" in s.revokedApprovals)
+        assertEquals(Refusal.REVOKED, (step(s, LinkEvent.OfferReceived(more)).effects.single() as LinkEffect.Refused).why)
     }
 
     @Test fun losingASourceInInventoryStopsItsShare() {
@@ -219,8 +281,18 @@ class LinkMachineTest {
         assertTrue(step(s, LinkEvent.Forget).state.denied.isEmpty())
     }
 
-    @Test fun displayTextStripsControlsAndBidiOverridesAndBounds() {
-        assertEquals("Studio A", displayText("\u202EStudio\u0000 A\n"))
-        assertEquals(80, displayText("x".repeat(500)).length)
+    @Test fun cleanTextStripsControlsAndBidiButNeverShortens() {
+        assertEquals("Studio A", cleanText("\u202EStudio\u0000 A\n"))
+        assertEquals(500, cleanText("x".repeat(500)).length)
+    }
+
+    @Test fun selectionCannotSpanDestinations() {
+        val two = offer.copy(instances = listOf(LinkFixtures.studioA, InstanceOffer("inst-c", "C", setOf(Right.CAMERA))))
+        var s = step(LinkState(), LinkEvent.OfferReceived(two)).state
+        s = step(s, LinkEvent.ItemsRevealed(two.reviewItems().toSet())).state
+        s = step(step(s, LinkEvent.Accept).state, LinkEvent.InventoryChanged(LinkFixtures.inventory)).state
+        s = step(s, LinkEvent.Select(camera, true)).state
+        assertEquals(Refusal.OTHER_DESTINATION, (step(s, LinkEvent.Select(SourceKey("inst-c", SourceKind.CAMERA), true)).effects.single() as LinkEffect.Refused).why)
+        assertEquals("inst-a", s.destination)
     }
 }

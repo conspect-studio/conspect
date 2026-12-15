@@ -31,8 +31,8 @@ data class Offer(
 
     /** False for an offer the machine must ignore: blank identity, no instance, duplicate id or a right-less instance. */
     fun isWellFormed(): Boolean =
-        approvalId.isNotBlank() && account.isNotBlank() && org.isNotBlank() && instances.isNotEmpty() &&
-            instances.all { it.id.isNotBlank() && it.label.isNotBlank() && it.rights.isNotEmpty() } &&
+        approvalId.isNotBlank() && isShowable(account) && isShowable(org) && instances.isNotEmpty() &&
+            instances.all { isShowable(it.id) && isShowable(it.label) && it.rights.isNotEmpty() } &&
             instances.map { it.id }.toSet().size == instances.size
 }
 
@@ -72,11 +72,16 @@ data class LinkState(
     val selected: Set<SourceKey> = emptySet(),
     val denied: Set<SourceKey> = emptySet(),
     val active: ActiveShare? = null,
+    /** Approvals the server revoked; a later offer carrying one of these ids is stale and refused. */
+    val revokedApprovals: Set<String> = emptySet(),
 ) {
+    /** The one instance the current selection would share to; selections never span instances. */
+    val destination: String? get() = selected.firstOrNull()?.instanceId
+
     val phase: Phase
         get() = when {
+            offer != null -> Phase.PENDING // an expansion over an existing grant is reviewed like a first link
             grant != null -> Phase.LINKED
-            offer != null -> Phase.PENDING
             else -> Phase.UNLINKED
         }
 
@@ -85,10 +90,12 @@ data class LinkState(
         get() = offer != null && reviewed.containsAll(offer.reviewItems())
 }
 
-/** Strips controls and bidi overrides from untrusted text and bounds it; the UI shows only this form. */
-fun displayText(raw: String, max: Int = 80): String {
-    val cleaned = raw.filter { c ->
-        !c.isISOControl() && c !in '\u202A'..'\u202E' && c !in '\u2066'..'\u2069' && c != '\u200E' && c != '\u200F'
-    }.trim()
-    return if (cleaned.length <= max) cleaned else cleaned.take(max - 1) + "\u2026"
-}
+/** Untrusted text with controls and bidi overrides removed. Never shortened: an identity must be shown whole. */
+fun cleanText(raw: String): String = raw.filter { c ->
+    !c.isISOControl() && c !in '\u202A'..'\u202E' && c !in '\u2066'..'\u2069' && c != '\u200E' && c != '\u200F'
+}.trim()
+
+const val MAX_IDENTITY = 256
+
+/** Shown whole or not at all: non-blank, already clean and bounded. Anything else makes the offer malformed. */
+fun isShowable(raw: String): Boolean = raw.isNotBlank() && raw == cleanText(raw) && raw.length <= MAX_IDENTITY

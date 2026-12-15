@@ -52,4 +52,43 @@ class ShellScreenTest {
         assertFalse(start.isEnabled)
         assertTrue(all(s.root).filterIsInstance<android.widget.Switch>().none { it.isChecked })
     }
+
+    @Test fun identicalLabelsShowDistinguishingIdsAndIdentitiesAreWhole() {
+        val long = "Org " + "n".repeat(200)
+        val o = Offer("a", "ops@example.test", long, listOf(
+            InstanceOffer("id-1", "Studio", setOf(Right.SCREEN)), InstanceOffer("id-2", "Studio", setOf(Right.SCREEN))))
+        val s = screen(FormFactor.PHONE); s.render(LinkState(offer = o), true)
+        val t = texts(s).joinToString("\n")
+        assertTrue(t.contains("ID: id-1")); assertTrue(t.contains("ID: id-2")); assertTrue(t.contains(long))
+    }
+
+    @Test fun startNamesTheExactSelectedDestination() {
+        val st = LinkMachine.reduce(LinkFixtures.linked(), LinkEvent.Select(LinkFixtures.camera, true)).state
+        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) {}
+        s.render(st, false)
+        val start = all(s.root).filterIsInstance<Button>().first { it.text.startsWith("Start") }
+        assertTrue(start.text.contains("Studio A") && start.text.contains("inst-a")); assertTrue(start.isEnabled)
+    }
+
+    @Test fun forgetAsksFirstWithCancelAndOnlyThenEmits() {
+        val ev = mutableListOf<LinkEvent>()
+        val s = screen(FormFactor.PHONE, ev); s.render(LinkFixtures.linked(), false)
+        all(s.root).filterIsInstance<Button>().first { it.text == "Forget this link" }.performClick()
+        assertTrue(ev.isEmpty())
+        val d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        assertTrue(d.isShowing)
+        d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+        assertTrue(ev.isEmpty())
+    }
+
+    @Test fun tvAcceptIgnoresPlatformClickKeysAndSpace() {
+        val ev = mutableListOf<LinkEvent>()
+        val s = screen(FormFactor.TV, ev); s.render(LinkFixtures.reviewedAll(), true); s.updateAccept(true)
+        val acc = all(s.root).filterIsInstance<Button>().first { it.text == "Accept" }
+        acc.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_SPACE))
+        acc.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_SPACE))
+        acc.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_CENTER))
+        acc.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DPAD_CENTER))
+        assertTrue(ev.none { it is LinkEvent.Accept })
+    }
 }

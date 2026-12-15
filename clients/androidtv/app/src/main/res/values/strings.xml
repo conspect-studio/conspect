@@ -43,7 +43,7 @@
     <string name="shell_screen_unavailable">Unavailable</string>
     <string name="shell_sources">Share from this device</string>
     <string name="shell_no_sources">No instance has asked for a camera or microphone.</string>
-    <string name="shell_destination">Destination: %1$s</string>
+    <string name="shell_destination">Destination: %1$s (%2$s)</string>
     <string name="shell_camera">Camera</string>
     <string name="shell_microphone">Microphone</string>
     <string name="shell_source_unavailable">Not available on this device.</string>
@@ -52,6 +52,15 @@
     <string name="shell_capture_unavailable">Sharing is not available in this build yet.</string>
     <string name="shell_sharing">Sharing %1$s to %2$s</string>
     <string name="shell_start">Start</string>
+    <string name="shell_start_to">Start sharing to %1$s (%2$s)</string>
+    <string name="shell_instance_id">%1$s\nID: %2$s</string>
+    <string name="shell_approve_adds">This adds to a link you already have.</string>
+    <string name="shell_cancel">Cancel</string>
+    <string name="shell_clear_title">Clear this block?</string>
+    <string name="shell_clear_body">This removes only Conspect\u2019s block of %2$s for %1$s. Android\u2019s permission is unchanged.</string>
+    <string name="shell_forget_title">Forget this link?</string>
+    <string name="shell_forget_body">This stops any sharing and removes the link, selections and blocks from this device now. Rights held on the server are removed later, when this device is online.</string>
+    <string name="shell_forget_confirm">Forget</string>
     <string name="shell_stop">Stop</string>
     <string name="shell_forget">Forget this link</string>
 </resources>

@@ -1,6 +1,7 @@
 package studio.conspect.cast.tv.link
 
 import android.content.Context
+import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -34,7 +35,9 @@ class ShellScreen(
 ) {
     val root = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BG) }
     private var accept: Button? = null
-    private val guard = AcceptGuard()
+    private val guard = PressGuard(PressGuard.ACCEPT_HOLD_MS)
+    private var scrollView: ScrollView? = null
+    private var rejectButton: Button? = null
     private val tv get() = form == FormFactor.TV
     private val pad get() = if (tv) dp(48) else dp(20)
     private fun dp(v: Int) = (v * context.resources.displayMetrics.density).toInt()
@@ -42,7 +45,9 @@ class ShellScreen(
 
     /** [reviewing] shows the exact-rights approval; otherwise a pending link shows a card that opens it. */
     fun render(s: LinkState, reviewing: Boolean) {
-        root.removeAllViews(); accept = null
+        root.removeAllViews(); accept = null; rejectButton = null; scrollView = null
+        val scroll = ScrollView(context).apply { isFillViewport = true; isVerticalScrollBarEnabled = true }
+        scrollView = scroll
         val body = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END
@@ -54,7 +59,7 @@ class ShellScreen(
             s.phase == Phase.LINKED -> linked(s, body, bar)
             else -> unlinked(body)
         }
-        val scroll = ScrollView(context).apply { isFillViewport = true; isVerticalScrollBarEnabled = true; addView(body) }
+        scroll.addView(body)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         if (bar.childCount > 0) root.addView(bar, LinearLayout.LayoutParams(-1, -2))
         if (s.phase == Phase.PENDING && reviewing) trackReading(scroll, body, s)
@@ -79,55 +84,82 @@ class ShellScreen(
     private fun approval(s: LinkState, body: LinearLayout, bar: LinearLayout) {
         val o = s.offer!!
         title(body, R.string.shell_approve_title)
+        if (s.grant != null) text(body, R.string.shell_approve_adds)
         text(body, R.string.shell_approve_lead)
-        row(body, ReviewItem(ReviewKind.ACCOUNT, ""), context.getString(R.string.shell_row_account, displayText(o.account)))
-        row(body, ReviewItem(ReviewKind.ORG, ""), context.getString(R.string.shell_row_org, displayText(o.org)))
+        row(body, ReviewItem(ReviewKind.ACCOUNT, ""), context.getString(R.string.shell_row_account, cleanText(o.account)))
+        row(body, ReviewItem(ReviewKind.ORG, ""), context.getString(R.string.shell_row_org, cleanText(o.org)))
         for (i in o.instances) {
-            row(body, ReviewItem(ReviewKind.INSTANCE, i.id), displayText(i.label), bold = true)
+            row(body, ReviewItem(ReviewKind.INSTANCE, i.id), context.getString(R.string.shell_instance_id, i.label, i.id), bold = true)
             for (r in Right.values()) if (r in i.rights) {
                 row(body, ReviewItem(ReviewKind.RIGHT, "${i.id}/${r.name}"), "\u2022 " + context.getString(rightLabel(r)))
             }
         }
         text(body, R.string.shell_approve_default_off)
         val reject = button(context.getString(R.string.shell_reject)) { sink(LinkEvent.Reject) }
+        rejectButton = reject
         val acc = button(context.getString(R.string.shell_accept)) { if (!tv) sink(LinkEvent.Accept) }
         acc.isEnabled = s.canAccept
-        if (tv) tvAccept(acc)
         accept = acc
+        if (tv) tvKeys(body, reject, acc)
         bar.addView(reject); bar.addView(acc)
     }
 
-    /** TV Accept: a fresh non-repeat key-down at least a second after focus, with its key-up (see [AcceptGuard]). */
-    private fun tvAccept(b: Button) {
-        b.setOnFocusChangeListener { _, has -> if (has) guard.onFocus(SystemClock.uptimeMillis()) else guard.onFocusLost() }
-        b.setOnKeyListener { _, code, e ->
-            if (code != KeyEvent.KEYCODE_DPAD_CENTER && code != KeyEvent.KEYCODE_ENTER) return@setOnKeyListener false
-            if (e.action == KeyEvent.ACTION_DOWN) guard.onKeyDown(SystemClock.uptimeMillis(), e.repeatCount > 0)
-            else if (guard.onKeyUp()) sink(LinkEvent.Accept)
-            true
+    /**
+     * TV approval keys (TvNav table). Review is the scrolling body; every D-pad key is consumed, so the platform never
+     * searches for a neighbour (and so never lands on Accept). Accept fires only through [PressGuard].
+     */
+    private fun tvKeys(body: LinearLayout, reject: Button, acc: Button) {
+        val scroll = scrollView!!
+        scroll.isFocusable = true; scroll.isFocusableInTouchMode = false
+        fun view(f: TvFocus): View = when (f) { TvFocus.REVIEW -> scroll; TvFocus.REJECT -> reject; TvFocus.ACCEPT -> acc }
+        fun nav(from: TvFocus): View.OnKeyListener = View.OnKeyListener { _, code, e ->
+            val d = when (code) {
+                KeyEvent.KEYCODE_DPAD_UP -> Dpad.UP; KeyEvent.KEYCODE_DPAD_DOWN -> Dpad.DOWN
+                KeyEvent.KEYCODE_DPAD_LEFT -> Dpad.LEFT; KeyEvent.KEYCODE_DPAD_RIGHT -> Dpad.RIGHT
+                else -> null
+            }
+            if (d != null) {
+                if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) {
+                    // Down on Review reads further first, so every row can be revealed before leaving.
+                    val more = from == TvFocus.REVIEW && d == Dpad.DOWN && scroll.canScrollVertically(1)
+                    if (more) scroll.smoothScrollBy(0, scroll.height / 2)
+                    else { val to = TvNav.move(from, d, acc.isEnabled); if (to != from) view(to).requestFocus() }
+                }
+                return@OnKeyListener true
+            }
+            if (from == TvFocus.ACCEPT && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER)) {
+                if (e.action == KeyEvent.ACTION_DOWN) guard.onKeyDown(SystemClock.uptimeMillis(), e.repeatCount > 0, e.deviceId, code)
+                else if (e.action == KeyEvent.ACTION_UP && guard.onKeyUp(e.deviceId, code) && acc.isEnabled) sink(LinkEvent.Accept)
+                return@OnKeyListener true
+            }
+            // Any other key on Accept (space, A, numpad enter...) is swallowed: it must not click.
+            from == TvFocus.ACCEPT && code != KeyEvent.KEYCODE_BACK
         }
+        scroll.setOnKeyListener(nav(TvFocus.REVIEW)); reject.setOnKeyListener(nav(TvFocus.REJECT)); acc.setOnKeyListener(nav(TvFocus.ACCEPT))
+        acc.setOnFocusChangeListener { _, has -> if (has) guard.onFocus(SystemClock.uptimeMillis()) else guard.onFocusLost() }
+        scroll.requestFocus()
     }
 
     private fun linked(s: LinkState, body: LinearLayout, bar: LinearLayout) {
         val g = s.grant!!
         val left = column(); val right = column()
         title(left, R.string.shell_linked_title)
-        text(left, context.getString(R.string.shell_linked_org, displayText(g.org), displayText(g.account)))
+        text(left, context.getString(R.string.shell_linked_org, cleanText(g.org), cleanText(g.account)))
         for (i in g.instances) {
-            row(left, null, displayText(i.label), bold = true)
+            row(left, null, cleanText(i.label), bold = true)
             text(left, i.rights.joinToString(", ") { context.getString(rightLabel(it)) })
         }
         heading(right, R.string.shell_screens)
         if (s.inventory.screens.isEmpty()) text(right, R.string.shell_no_screens)
         for (d in s.inventory.screens) {
             val state = if (d.availability == Availability.AVAILABLE) R.string.shell_screen_available else R.string.shell_screen_unavailable
-            text(right, displayText(d.label) + " \u00B7 " + context.getString(state))
+            text(right, cleanText(d.label) + " \u00B7 " + context.getString(state))
         }
         heading(right, R.string.shell_sources)
         val sharable = g.instances.filter { i -> i.rights.any { it != Right.SCREEN } }
         if (sharable.isEmpty()) text(right, R.string.shell_no_sources)
         for (i in sharable) {
-            text(right, context.getString(R.string.shell_destination, displayText(i.label)))
+            text(right, context.getString(R.string.shell_destination, i.label, i.id))
             for (k in SourceKind.values()) if (k.right in i.rights) {
                 val key = SourceKey(i.id, k)
                 val sw = Switch(context).apply {
@@ -142,7 +174,9 @@ class ShellScreen(
                 if (k !in s.inventory.sources) text(right, R.string.shell_source_unavailable)
                 if (key in s.denied) {
                     text(right, R.string.shell_denied)
-                    right.addView(button(context.getString(R.string.shell_clear_denial)) { sink(LinkEvent.ClearDenial(key)) })
+                    right.addView(button(context.getString(R.string.shell_clear_denial)) {
+                        confirm(R.string.shell_clear_title, context.getString(R.string.shell_clear_body, cleanText(i.label), context.getString(if (k == SourceKind.CAMERA) R.string.shell_camera else R.string.shell_microphone)), R.string.shell_clear_denial) { sink(LinkEvent.ClearDenial(key)) }
+                    })
                 }
             }
         }
@@ -155,29 +189,41 @@ class ShellScreen(
         } else { body.addView(left); body.addView(right) }
         val a = s.active
         if (a != null) {
-            val dest = g.instances.firstOrNull { it.id == a.instanceId }?.label ?: ""
+            val dest = g.instances.firstOrNull { it.id == a.instanceId }?.let { "${it.label} (${it.id})" } ?: a.instanceId
             val what = a.sources.joinToString(" + ") { context.getString(if (it == SourceKind.CAMERA) R.string.shell_camera else R.string.shell_microphone) }
-            right.addView(tv(context.getString(R.string.shell_sharing, what, displayText(dest)), 20f, ACCENT, true).apply { setPadding(0, dp(16), 0, 0) })
+            right.addView(tv(context.getString(R.string.shell_sharing, what, dest), 20f, ACCENT, true).apply { setPadding(0, dp(16), 0, 0) })
             bar.addView(button(context.getString(R.string.shell_stop)) { sink(LinkEvent.Stop(StopReason.LOCAL_STOP)) })
         } else {
-            val start = button(context.getString(R.string.shell_start)) {
-                g.instances.firstOrNull { i -> s.selected.any { it.instanceId == i.id } }?.let { sink(LinkEvent.Start(it.id, true)) }
-            }
-            start.isEnabled = captureAvailable && s.selected.isNotEmpty()
+            val dest = g.instances.firstOrNull { it.id == s.destination }
+            val start = button(
+                if (dest != null) context.getString(R.string.shell_start_to, dest.label, dest.id) else context.getString(R.string.shell_start),
+            ) { dest?.let { sink(LinkEvent.Start(it.id, true)) } }
+            start.isEnabled = captureAvailable && dest != null
             if (!captureAvailable) text(right, R.string.shell_capture_unavailable)
-            bar.addView(button(context.getString(R.string.shell_forget)) { sink(LinkEvent.Forget) })
+            bar.addView(button(context.getString(R.string.shell_forget)) {
+                confirm(R.string.shell_forget_title, context.getString(R.string.shell_forget_body), R.string.shell_forget_confirm) { sink(LinkEvent.Forget) }
+            })
             bar.addView(start)
         }
+    }
+
+    /** Destructive confirmation. Cancel is first and focused; the action needs a second, deliberate choice. */
+    private fun confirm(title: Int, body: String, action: Int, run: () -> Unit) {
+        val d = AlertDialog.Builder(context).setTitle(title).setMessage(body)
+            .setNegativeButton(R.string.shell_cancel, null)
+            .setPositiveButton(action) { _, _ -> run() }.create()
+        d.show()
+        d.getButton(AlertDialog.BUTTON_NEGATIVE)?.requestFocus()
     }
 
     private fun trackReading(scroll: ScrollView, body: LinearLayout, s: LinkState) {
         val seen = HashSet<ReviewItem>(s.reviewed)
         fun check() {
-            val limit = scroll.scrollY + scroll.height - scroll.paddingBottom
+            val top = scroll.scrollY; val limit = scroll.scrollY + scroll.height - scroll.paddingBottom
             val fresh = HashSet<ReviewItem>()
             for (n in 0 until body.childCount) {
                 val v = body.getChildAt(n); val k = v.tag as? ReviewItem ?: continue
-                if (v.height > 0 && v.bottom <= limit && seen.add(k)) fresh += k
+                if (v.height > 0 && v.top >= top && v.bottom <= limit && seen.add(k)) fresh += k
             }
             if (fresh.isNotEmpty()) sink(LinkEvent.ItemsRevealed(fresh))
         }
