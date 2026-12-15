@@ -105,15 +105,16 @@ class PlaybackCaptureInstrumentedTest {
         return Started(activity, session, p)
     }
 
-    private fun mainActivities(): List<Activity> = onMain {
+    /** Live MainActivity instances. Must run on the main thread: callers wrap it in exactly one [onMain]. */
+    private fun mainActivitiesOnMain(): List<Activity> {
         val reg = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
-        androidx.test.runner.lifecycle.Stage.values().flatMap { reg.getActivitiesInStage(it) }
+        return androidx.test.runner.lifecycle.Stage.values().flatMap { reg.getActivitiesInStage(it) }
             .filterIsInstance<MainActivity>().filter { !it.isDestroyed }
     }
 
     private fun finishAllMainActivities() {
-        onMain { mainActivities().forEach { it.finish() } }
-        waitFor("every MainActivity to be destroyed", 30) { mainActivities().isEmpty() }
+        onMain { mainActivitiesOnMain().forEach { it.finish() } }
+        waitFor("every MainActivity to be destroyed", 30) { onMain { mainActivitiesOnMain().isEmpty() } }
     }
 
     private fun awaitAck() {
@@ -144,11 +145,11 @@ class PlaybackCaptureInstrumentedTest {
      * Full view-tree bounds of the exact final Spanish subtitle row against its scroll viewport and footer, read from
      * the dialog's own window (the test process reads the app's views; nothing is added to the shipped app).
      */
+    private val ROW_DESC = Regex("(Audio|Subtitles): .+, (selected|not selected)")
+
+    @android.annotation.TargetApi(29) // the capture runs on API 36; minSdk 23 only applies to the shipped app
     private fun lastRowFit(): RowFit = onMain {
-        val global = Class.forName("android.view.WindowManagerGlobal")
-        val wm = global.getMethod("getInstance").invoke(null)
-        val field = global.getDeclaredField("mViews").apply { isAccessible = true }
-        @Suppress("UNCHECKED_CAST") val roots = field.get(wm) as List<android.view.View>
+        val roots = android.view.inspector.WindowInspector.getGlobalWindowViews() // public API 29+
         fun all(v: android.view.View, out: MutableList<android.view.View>) {
             out += v
             if (v is android.view.ViewGroup) for (i in 0 until v.childCount) all(v.getChildAt(i), out)
@@ -156,7 +157,12 @@ class PlaybackCaptureInstrumentedTest {
         var found: RowFit? = null
         for (root in roots) {
             val views = ArrayList<android.view.View>().also { all(root, it) }
-            val row = views.firstOrNull { (it.contentDescription ?: "").startsWith("Subtitles: Spanish") } ?: continue
+            val tracks = views.filter { ROW_DESC.matches(it.contentDescription ?: "") }
+            if (tracks.isEmpty()) continue
+            val spanish = tracks.filter { (it.contentDescription ?: "").startsWith("Subtitles: Spanish") }
+            assertEquals("exactly one Subtitles: Spanish row", 1, spanish.size)
+            val row = spanish[0]
+            assertTrue("the Spanish subtitle row is the last of ${tracks.size} rows", tracks.last() === row)
             var scroll: android.view.View? = row.parent as? android.view.View
             while (scroll != null && scroll !is android.widget.ScrollView) scroll = scroll.parent as? android.view.View
             val footer = views.firstOrNull {
