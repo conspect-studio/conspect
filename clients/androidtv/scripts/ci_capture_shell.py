@@ -48,6 +48,8 @@ SCROLL_STEPS = 30
 HINT_GRACE_STEPS = 2
 SEEK_STEPS = 8
 SWIPE_MS = 700
+FADE_DP = 28  # the app's ScrollView fading edge (setFadingEdgeLength(dp(28))): pixels inside it are partly faded
+FRAME_SLACK_PX = 6
 STUCK_LIMIT = 3
 MIN_LIT_PIXELS = 500
 FIXTURE_ROOT = es.ROOT / "app/src"
@@ -120,12 +122,15 @@ APPROVAL_CAPTION = ("fixture approval: UI-automation text dump showed the expect
                     "certification that every row was fully visible, font scale {scale}")
 
 
+RIGHTS_SHOT = "rights-frame"
 OPTIONAL_SHOT = "approval-intermediate"  # exists only when the body needed scrolling and Accept was still off
 
 
 def expected_shots(form: str, with_optional: bool = False) -> list[str]:
     def approval(tag: str) -> list[str]:
         mid = [f"{tag}-{OPTIONAL_SHOT}"] if with_optional else []
+        if with_optional and (tag == "200" or (tag == "100" and form == "tv")):
+            mid = [f"{tag}-{RIGHTS_SHOT}", *mid]
         focus = [f"{tag}-focus-reject", f"{tag}-focus-accept"] if form == "tv" else []
         return [f"{tag}-pending-card", f"{tag}-approval-initial", *mid, f"{tag}-approval-final", *focus, f"{tag}-after-back-pending"]
 
@@ -151,6 +156,8 @@ NOT_CLAIMED = [
     "The release APK carries a throwaway test signature; it is not the Play-signed or Play-delivered build.",
     "On TV approval focus is shown on Review, then Reject (D-pad Down), then Accept (D-pad Right); OK/Enter is never sent. "
     "Confirmation dialogs are opened and dismissed by injected taps; only their initial focus and order are read.",
+    "A row is shown unclipped when its reported bounds lie inside the scroller inset by the 28dp fading edge; UIAutomator bounds "
+    "are clipped to the visible part, so this is a bounds proof for those rows only, not a pixel measurement of the image.",
     "Stop to Stopped to fresh setup, and offline Forget, need the live runtime and are not captured.",
     "Accept is never pressed on any form: a TV press needs a fresh, non-repeat key down and up after at least 1 s of focus dwell "
     "(NOT a held OK) and was not validated safely here, so no TV approval automation exists; this limit stands.",
@@ -243,6 +250,52 @@ def first_last(nodes: list[dict]) -> tuple[int, int]:
     """Top of the first and bottom of the last non-button text row: a number that moves when the body scrolls."""
     rows = [n for n in nodes if n["class"].endswith("TextView") and not n["class"].endswith("Button") and norm(n["text"])]
     return (min(n["box"][1] for n in rows), max(n["box"][3] for n in rows)) if rows else (0, 0)
+
+
+def fully_inside(node: dict, area: tuple[int, int, int, int], margin: int) -> bool:
+    """True when the node's reported bounds lie inside the scroller's own bounds, inset by `margin` top and bottom.
+
+    A row cut by the scroller reports bounds that touch its edge, and rows within the fading edge are drawn partly faded.
+    Strictly inside the area inset by the fade length proves neither happened: the row is neither clipped nor faded.
+    """
+    left, top, right, bottom = node["box"]
+    a_left, a_top, a_right, a_bottom = area
+    return (top >= a_top + margin and bottom <= a_bottom - margin and left >= a_left and right <= a_right
+            and bottom - top > 0)
+
+
+def rights_targets(nodes: list[dict], tv: bool) -> list[dict] | None:
+    """The rows that must be wholly visible: TV, instance A's label, ID and each of its three rights; elsewhere the microphone right.
+
+    TV pairs rows by position: A's "THIS DEVICE MAY" label shares a row with the first INSTANCE label, and A's rights are the
+    right-column rows between it and the next instance label. Returns None when the rows cannot be identified unambiguously.
+    """
+    def named(text: str) -> list[dict]:
+        return sorted((n for n in nodes if norm(n["text"]) == norm(text)), key=lambda n: n["box"][1])
+
+    if not tv:
+        mic = named(MIC)
+        return mic if len(mic) == 1 else None
+    ids, labels, mays = named(INSTANCE_A), named("INSTANCE"), named(MAY)
+    if len(ids) != 1 or not labels or not mays:
+        return None
+    first = labels[0]
+    if ids[0]["box"][1] < first["box"][1] - FRAME_SLACK_PX:
+        return None  # the ID row of a scrolled-off earlier instance is not this one
+    may = next((m for m in mays if abs(m["box"][1] - first["box"][1]) <= FRAME_SLACK_PX), None)
+    if may is None:
+        return None
+    end = labels[1]["box"][1] - FRAME_SLACK_PX if len(labels) > 1 else 10 ** 9
+    rights = [n for n in nodes if norm(n["text"]) in (norm(SCREENS), norm(CAMERA), norm(MIC))
+              and may["box"][1] < n["box"][1] < end]
+    if sorted(norm(n["text"]) for n in rights) != sorted([norm(SCREENS), norm(CAMERA), norm(MIC)]):
+        return None
+    return [first, ids[0], may, *sorted(rights, key=lambda n: n["box"][1])]
+
+
+def rights_ok(nodes: list[dict], tv: bool, area: tuple[int, int, int, int], margin: int) -> bool:
+    targets = rights_targets(nodes, tv)
+    return targets is not None and all(fully_inside(t, area, margin) for t in targets)
 
 
 def center(node: dict) -> tuple[int, int]:
@@ -494,6 +547,14 @@ class Driver:
         x, y = center(node)
         self.device.shell("input", "tap", str(x), str(y))
 
+    def margin(self) -> int:
+        """Pixels of the fading edge plus slack, from the device density; 6% of the height if the density is unreadable."""
+        out = self.device.shell("wm", "density")
+        found = re.findall(r"(?:Override|Physical) density:\s*(\d+)", out) if isinstance(out, str) else []
+        if found:
+            return -(-FADE_DP * int(found[-1]) // 160) + FRAME_SLACK_PX
+        return self.size()[1] * 6 // 100
+
     def swipe(self, up: bool, width: int, height: int) -> None:
         """One slow touch swipe inside the body's own scrollable bounds (slow, so it does not fling past rows)."""
         x1, y1, x2, y2 = swipe_points(scroll_area(self.last_nodes, width, height), up)
@@ -614,7 +675,7 @@ class Driver:
         self.device.shell("input", "keyevent", "KEYCODE_BACK")
 
     def read_approval(self, component: str, tag: str, scale: str, expected: tuple | None = None,
-                      may_fit_one_screen: bool = False) -> list[dict]:
+                      may_fit_one_screen: bool = False, rights_frame: bool = False) -> list[dict]:
         """Capture the initial, (when scrolling leaves Accept off) one intermediate, and the final approval state.
 
         The title must be on the first screenful; Accept must not be enabled before the expected rows were observed
@@ -643,6 +704,9 @@ class Driver:
                           initial_ok, ignore_enabled=True)
         accept0 = button(first, TEXT["accept"])
         shots = [self.shots[-1]]
+        initial_pos = first_last(first)
+        taken = {initial_pos: self.shots[-1]["file"]}  # scroll position -> the shot already showing it (pixels would repeat)
+        rights_done, margin = not rights_frame, self.margin() if rights_frame else 0
         rows = RowCoverage(tv, expected)
         intermediate, steps, hint_missing = False, 0, 0
         stuck, previous = 0, None
@@ -656,6 +720,25 @@ class Driver:
             if stuck >= STUCK_LIMIT:
                 raise cc.fail(f"scrolling made no progress for {stuck} consecutive steps ({'D-pad Down' if tv else 'swipe'}): "
                               f"{self.progress(nodes, rows, width, height, steps)}")
+            pos = first_last(nodes)
+            if not rights_done:
+                area = scroll_area(nodes, width, height)
+                if rights_ok(nodes, tv, area, margin):
+                    rights_done = True
+                    info = {"area": list(area), "margin_px": margin, "rows": [norm(t["text"]) for t in rights_targets(nodes, tv)],
+                            "row_bounds": [list(t["box"]) for t in rights_targets(nodes, tv)]}
+                    if pos in taken:  # the rows are already wholly in the frame of an earlier shot: say so, no duplicate image
+                        next(sh for sh in self.shots if sh["file"] == taken[pos])["rights_frame"] = info
+                    else:
+                        self.shot(f"{tag}-{RIGHTS_SHOT}", component,
+                                  state + ("instance A: its label, ID and all three rights" if tv else "the microphone right")
+                                  + " wholly inside the scroller, inset by the fade length: not clipped, not faded",
+                                  lambda n: rights_ok(n, tv, scroll_area(n, width, height), margin), {"rights_frame": info})
+                        taken[pos] = self.shots[-1]["file"]
+                        shots.append(self.shots[-1])
+                        after = self.dump()
+                        if [t["box"] for t in rights_targets(after, tv) or []] != [t["box"] for t in rights_targets(nodes, tv)]:
+                            raise cc.fail(f"{tag}: the rows moved while the rights frame was captured")
             accept = button(nodes, TEXT["accept"])
             if accept and accept["enabled"]:
                 if rows.problem():
@@ -669,21 +752,30 @@ class Driver:
             hint_missing = hint_missing + 1 if complete and not has_text(nodes, HINT) else 0
             if hint_missing > HINT_GRACE_STEPS:
                 raise cc.fail("every expected row was observed and Accept is still off, but its hint never appeared")
-            if steps >= 1 and not intermediate:
+            if steps >= 1 and not intermediate and pos not in taken:
+                # Only a position the scroll really reached, and not one already imaged: the pixels must differ.
                 intermediate = True
                 self.shot(f"{tag}-{OPTIONAL_SHOT}", component,
                           state + "after scrolling, expected rows not yet all observed or Accept still off; Accept disabled "
                           "(hint shown only if its scroll position is in view)",
                           intermediate_ok(tv), {"hint_in_view": has_text(nodes, HINT)})
                 shots.append(self.shots[-1])
+                taken[pos] = self.shots[-1]["file"]
+                prior = [sh["sha256"] for sh in self.shots[:-1] if sh["file"].startswith(f"{tag}-approval") or sh["file"].startswith(f"{tag}-{RIGHTS_SHOT}")]
+                if self.shots[-1]["sha256"] in prior:
+                    raise cc.fail(f"{tag}: the intermediate image is byte-identical to an earlier approval image")
             if tv:
                 self.device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
             else:
                 self.swipe_up(width, height)
             time.sleep(1)
         else:
+            if not rights_done:
+                raise cc.fail(f"{tag}: the rights rows never appeared wholly inside the scroller")
             raise cc.fail("Accept never became enabled after the expected rows were observed: "
                           f"{rows.problem() or 'rows complete'}; {self.progress(self.last_nodes, rows, width, height, steps)}")
+        if not rights_done:
+            raise cc.fail(f"{tag}: the rights rows never appeared wholly inside the scroller; {self.progress(nodes, rows, width, height, steps)}")
         controls = []
         for _ in range(2):
             time.sleep(1)
@@ -705,7 +797,7 @@ class Driver:
                           "unchanged reported bounds (bounds may be clipped); limited proof, not full-rights measurement",
                           approval_ok(width, height), {"accept_enabled_in_first_screenful": bool(accept0 and accept0["enabled"]),
                           "read_steps": steps, "rows_in_order": observed, "action_layout": layout,
-                          "intermediate_shot": intermediate, "controls_stable": True, "font_scale": scale,
+                          "intermediate_shot": intermediate, "rights_frame_required": rights_frame, "controls_stable": True, "font_scale": scale,
                           "focus_at_final": focus_label(self.dump()),
                           "accept_ready_label": True, "tv_instance_rows_aligned": instance_rows_aligned(nodes) if tv else None,
                           "coverage_proof": COVERAGE_PROOF})
@@ -912,20 +1004,20 @@ def dialog_ok(title: str, confirm: str):
 def run_fixture_states(drv: Driver, large_text: bool) -> None:
     width, height = drv.size()
 
-    def approval_flow(tag: str, scale: str) -> None:
+    def approval_flow(tag: str, scale: str, rights_frame: bool = False) -> None:
         drv.launch(FIXTURE, "pending")
         nodes = drv.shot(f"{tag}-pending-card", FIXTURE, f"fixture pending link card, font scale {scale}", pending_ok)
         drv.tap(button(nodes, TEXT["review"]))
-        drv.read_approval(FIXTURE, tag, scale)
+        drv.read_approval(FIXTURE, tag, scale, rights_frame=rights_frame)
         drv.back()  # Back must leave the approval with the link still pending: never approve
         drv.shot(f"{tag}-after-back-pending", FIXTURE,
                  "Back from the approval: pending card, not linked, Accept never pressed", pending_ok)
 
     cc.set_font_scale(drv.device, "1.0")
-    approval_flow(f"{drv.form}-100", "1.0")
+    approval_flow(f"{drv.form}-100", "1.0", rights_frame=drv.form == "tv")
     if large_text:
         cc.set_font_scale(drv.device, "2.0")
-        approval_flow(f"{drv.form}-200", "2.0")
+        approval_flow(f"{drv.form}-200", "2.0", rights_frame=True)
         cc.set_font_scale(drv.device, "1.0")
 
     f = drv.form
@@ -1144,12 +1236,14 @@ def require_attested(record: dict, staged: pathlib.Path) -> None:
 
 
 def any_optional_subset(form: str, got: list[str]) -> bool:
-    """True when `got` is the full set with the intermediate approval shot present for any of the approval flows."""
+    """True when `got` is the required set in order, plus any of the optional approval shots (intermediate, rights frame).
+
+    Optional shots may come in either order between the initial and final shots, so only the required names keep their order.
+    """
     full = expected_shots(form, True)
-    optional = [n for n in full if OPTIONAL_SHOT in n]
-    remaining = [n for n in full if n not in optional]
-    kept = [n for n in full if n in got]
-    return len(got) == len(set(got)) and kept == got and all(n in got for n in remaining)
+    optional = {n for n in full if OPTIONAL_SHOT in n or RIGHTS_SHOT in n}
+    required = [n for n in full if n not in optional]
+    return len(got) == len(set(got)) and [n for n in got if n not in optional] == required and set(got) - set(required) <= optional
 
 
 def write_sums(staged: pathlib.Path) -> None:

@@ -220,8 +220,8 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(len(cs.expected_shots("phone")), 25)
         self.assertEqual(len(cs.expected_shots("tablet")), 18)
         self.assertEqual(len(cs.expected_shots("tv")), 27)
-        self.assertEqual(len(cs.expected_shots("phone", True)), 27)
-        self.assertEqual(len(cs.expected_shots("tv", True)), 29)
+        self.assertEqual(len(cs.expected_shots("phone", True)), 28)
+        self.assertEqual(len(cs.expected_shots("tv", True)), 30)
         self.assertTrue(all(any(k in n for n in cs.expected_shots("tv")) for k in ("focus-reject", "focus-accept", "will-share-to")))
         self.assertFalse(any("focus-" in n for n in cs.expected_shots("phone")))
         self.assertTrue(any("200-approval-final" in n for n in cs.expected_shots("phone")))
@@ -270,7 +270,7 @@ class FakeDriver(cs.Driver):
         if not ok(nodes):
             raise cs.es.Fail("capture", f"{name}: predicate failed")
         self.shot_names.append(name)
-        self.shots.append({"file": name})
+        self.shots.append({"file": name, "sha256": f"sha-{len(self.shots)}-{self.index}"})
         return nodes
 
 
@@ -566,6 +566,78 @@ class TvFocusPathTests(unittest.TestCase):
         self.assertIn("trail", str(ctx.exception))
 
 
+class RightsFrameTests(unittest.TestCase):
+    AREA = (0, 100, 1000, 900)
+
+    def n(self, text, top, bottom, left=10, right=400):
+        return {"text": text, "class": "android.widget.TextView", "box": (left, top, right, bottom), "id": "", "focused": False,
+                "scrollable": False, "enabled": True}
+
+    def tv_rows(self, top=300, gap=40):
+        rows = [self.n("INSTANCE", top, top + 20), self.n(cs.INSTANCE_A, top + 20, top + 60),
+                self.n(cs.MAY, top, top + 20, 500, 900), self.n(cs.SCREENS, top + 20, top + 20 + gap, 500, 900),
+                self.n(cs.CAMERA, top + 20 + gap, top + 20 + 2 * gap, 500, 900), self.n(cs.MIC, top + 20 + 2 * gap, top + 20 + 3 * gap, 500, 900),
+                self.n("INSTANCE", top + 250, top + 270)]
+        return rows
+
+    def test_tv_needs_instance_a_label_id_and_all_three_rights_inside_the_inset_area(self):
+        self.assertTrue(cs.rights_ok(self.tv_rows(), True, self.AREA, 40))
+        near_top = self.tv_rows(top=110)          # inside the area but within the fade inset
+        self.assertFalse(cs.rights_ok(near_top, True, self.AREA, 40))
+        clipped = self.tv_rows(top=780)           # microphone row would run past the bottom
+        self.assertFalse(cs.rights_ok(clipped, True, self.AREA, 40))
+
+    def test_tv_rights_are_not_credited_without_every_row_or_with_another_instances_rows(self):
+        rows = self.tv_rows()
+        self.assertIsNone(cs.rights_targets([r for r in rows if r["text"] != cs.CAMERA], True))
+        self.assertIsNone(cs.rights_targets([r for r in rows if r["text"] != cs.INSTANCE_A], True))
+        second = [r for r in rows if r["text"] != "INSTANCE" or r["box"][1] > 500]  # A's label scrolled off, B's remains
+        self.assertIsNone(cs.rights_targets([r for r in second if r["text"] != cs.INSTANCE_A], True))
+
+    def test_phone_needs_the_whole_microphone_row_with_no_top_or_bottom_clipping(self):
+        mic = lambda top, bottom: [self.n(cs.MIC, top, bottom)]
+        self.assertTrue(cs.rights_ok(mic(400, 460), False, self.AREA, 40))
+        self.assertFalse(cs.rights_ok(mic(120, 180), False, self.AREA, 40))   # top inside the fading edge
+        self.assertFalse(cs.rights_ok(mic(850, 900), False, self.AREA, 40))   # bottom inside the fading edge
+        self.assertFalse(cs.rights_ok(mic(850, 950), False, self.AREA, 40))   # cut by the scroller
+        self.assertIsNone(cs.rights_targets([self.n(cs.MIC, 1, 2), self.n(cs.MIC, 3, 4)], False))  # ambiguous: two rows
+
+    def test_margin_follows_density(self):
+        driver = cs.Driver(mock.Mock(), pathlib.Path("."), "phone")
+        driver.device.shell.return_value = "Physical density: 480"
+        self.assertEqual(driver.margin(), 84 + cs.FRAME_SLACK_PX)
+
+
+class DistinctIntermediateTests(unittest.TestCase):
+    SEQ = list(cs.APPROVAL_SEQUENCE_ONE_COLUMN)
+
+    def test_intermediate_is_taken_at_a_new_scroll_position_with_distinct_pixels(self):
+        driver = FakeDriver([screen(self.SEQ[:3], False, False), screen(self.SEQ[:3], False, False), screen(self.SEQ[2:7], False, False),
+                             screen(self.SEQ[6:], False, True), screen(self.SEQ[6:], True, False), screen(self.SEQ[6:], True, False),
+                             screen(self.SEQ[6:], True, False)])
+        with mock.patch.object(cs.time, "sleep"):
+            driver.read_approval(cs.FIXTURE, "phone-200", "2.0")
+        names = driver.shot_names
+        self.assertEqual(names[0], "phone-200-approval-initial")
+        self.assertEqual(names.count("phone-200-approval-intermediate"), 1)
+        self.assertEqual(len({s["sha256"] for s in driver.shots}), len(driver.shots))
+
+    def test_byte_identical_intermediate_fails_closed(self):
+        driver = FakeDriver([screen(self.SEQ[:3], False, False), screen(self.SEQ[:3], False, False, top=300),
+                             screen(self.SEQ[2:7], False, False), screen(self.SEQ[6:], True, False), screen(self.SEQ[6:], True, False),
+                             screen(self.SEQ[6:], True, False)])
+        real = driver.shot
+
+        def same_pixels(name, *a, **k):
+            result = real(name, *a, **k)
+            driver.shots[-1]["sha256"] = "identical"
+            return result
+        driver.shot = same_pixels
+        with mock.patch.object(cs.time, "sleep"), self.assertRaises(cs.es.Fail) as ctx:
+            driver.read_approval(cs.FIXTURE, "phone-200", "2.0")
+        self.assertIn("byte-identical", str(ctx.exception))
+
+
 class FlowOrderTests(unittest.TestCase):
     """The driven flow must produce exactly the attested shot set, and never confirm a Start."""
 
@@ -577,7 +649,7 @@ class FlowOrderTests(unittest.TestCase):
             drv.shot.side_effect = lambda name, *a, **k: names.append(name.removeprefix(form + "-")) or []
             drv.tap_id.side_effect = lambda nodes, ident: taps.append((names[-1], ident))
 
-            def read(component, tag, scale, expected=None, may_fit_one_screen=False):
+            def read(component, tag, scale, expected=None, may_fit_one_screen=False, rights_frame=False):
                 t = tag.removeprefix(form + "-")
                 focus = [f"{t}-focus-reject", f"{t}-focus-accept"] if form == "tv" else []
                 names.extend([f"{t}-approval-initial", f"{t}-approval-final", *focus])
