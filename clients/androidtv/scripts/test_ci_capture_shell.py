@@ -220,6 +220,40 @@ class RuntimeProfileTests(unittest.TestCase):
         self.assertEqual(env["KEEP"], "1")
 
 
+class ServerTests(unittest.TestCase):
+    def test_foreground_listener_uses_the_proven_aosp_form(self):
+        cmd = cs.server_command(pathlib.Path("adb"))
+        self.assertEqual(cmd, ["adb", "-L", f"tcp:localhost:{cs.ADB_PORT}", "nodaemon", "server"])
+        self.assertNotIn("0.0.0.0", " ".join(cmd))
+        self.assertNotEqual(cmd[-2:], ["server", "nodaemon"])
+
+    def test_adbhost_and_socket_routes_are_scrubbed_and_server_pinned(self):
+        with mock.patch.dict(os.environ, {"ADBHOST": "evil", "ADB_SERVER_SOCKET": "tcp:evil:1",
+                                          "ANDROID_ADB_SERVER_ADDRESS": "evil"}):
+            env = cs.owned_env()
+        self.assertNotIn("ADBHOST", env)
+        self.assertNotIn("ADB_SERVER_SOCKET", env)
+        # the emulator notifies the adb server named by these two, which are the owned listener
+        self.assertEqual((env["ANDROID_ADB_SERVER_PORT"], env["ANDROID_ADB_SERVER_ADDRESS"]),
+                         (str(cs.ADB_PORT), cs.ADB_HOST))
+
+    def test_client_calls_pin_numeric_host_and_port(self):
+        device = cs.OwnedDevice(pathlib.Path("/sdk"))
+        with mock.patch.object(cs.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout=b"")
+            device.raw("get-state")
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[1:6], ["-H", "127.0.0.1", "-P", str(cs.ADB_PORT), "-s"])
+
+    def test_reserved_listener_makes_the_run_refuse(self):
+        import socket
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0)); srv.listen(1)
+            with mock.patch.object(cs, "ADB_PORT", srv.getsockname()[1]), \
+                    mock.patch.object(cs, "CONSOLE_PORTS", (srv.getsockname()[1],)):
+                self.assertFalse(all(cs.port_free(p) for p in (cs.ADB_PORT, *cs.CONSOLE_PORTS)))
+
+
 class OwnershipTests(unittest.TestCase):
     def test_port_free_detects_a_listener(self):
         import socket

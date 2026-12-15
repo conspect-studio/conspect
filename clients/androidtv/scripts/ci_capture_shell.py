@@ -250,9 +250,13 @@ class OwnedDevice(cc.Device):
             raise cc.fail(f"adb {' '.join(args[:3])} exceeded {timeout}s") from exc
 
 
+# ADBHOST does not start with ADB_, so it is named explicitly.
+INHERITED_ROUTE_PREFIXES = ("ADB_", "ADBHOST", "ANDROID_ADB", "ANDROID_SERIAL")
+
+
 def owned_env() -> dict[str, str]:
     """Environment without any inherited ADB route, pinned to the private server."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("ADB_", "ANDROID_ADB", "ANDROID_SERIAL"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(INHERITED_ROUTE_PREFIXES)}
     return env | {"ANDROID_ADB_SERVER_PORT": str(ADB_PORT), "ANDROID_ADB_SERVER_ADDRESS": ADB_HOST}
 
 
@@ -262,10 +266,19 @@ def listening(port: int) -> bool:
         return sock.connect_ex((ADB_HOST, port)) == 0
 
 
+def server_command(adb: pathlib.Path) -> list[str]:
+    """The AOSP foreground-server form, as proven in #830: `adb -L tcp:localhost:<port> nodaemon server`.
+
+    The listener is the name `localhost` (not a numeric bind and not `server nodaemon`); clients and the emulator
+    then reach it by numeric 127.0.0.1 and the same port.
+    """
+    return [str(adb), "-L", f"tcp:localhost:{ADB_PORT}", "nodaemon", "server"]
+
+
 def start_adb_server(adb: pathlib.Path, log_path: pathlib.Path) -> subprocess.Popen:
     """Foreground adb server in its own session, listening on tcp:localhost:ADB_PORT; we hold its process handle."""
     handle = log_path.open("wb")
-    server = subprocess.Popen([str(adb), "-L", f"tcp:{ADB_HOST}:{ADB_PORT}", "server", "nodaemon"],
+    server = subprocess.Popen(server_command(adb),
                               stdout=handle, stderr=subprocess.STDOUT, start_new_session=True, env=owned_env())
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -529,7 +542,7 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
                     "-k", profile["image"], "-d", profile["device"]], input="no\n", text=True, timeout=120, check=True)
     # Ownership: this must be a fresh runner. Any existing adb server, device or emulator console port is a failure and
     # is never killed. The run then uses a private adb server port, so it can only ever stop its own server.
-    for key in [k for k in os.environ if k.startswith(("ADB_", "ANDROID_ADB", "ANDROID_SERIAL"))]:
+    for key in [k for k in os.environ if k.startswith(INHERITED_ROUTE_PREFIXES)]:
         log(f"scrubbed inherited {key}")
     if not port_free(5037) or not all(port_free(p) for p in (ADB_PORT, *CONSOLE_PORTS)):
         raise cc.fail("an adb server or emulator already exists on this runner; refusing to touch it")
