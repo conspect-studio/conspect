@@ -26,6 +26,10 @@ Select **Load & cue…** or **Load & play…**. Verify the destination and the e
 
 Select **Recording details** on the player for the latest successful capture under your key. **Refresh details** reads metadata only. The UTC capture interval covers the producer job; the radar interval covers the oldest and newest retained weather images. The map centre, zoom and dimensions describe the requested view, not a measured geographic boundary. The output count includes repeated frames and the hold. Compare the recording ID with the scheduled load status: a capture can succeed even when the load fails or another clip replaces it. Old recordings have no retroactive metadata. Config-declared fills run as a separate service owner, not the interactive key. `GET /api/v1/media/fills/{id}/recording` requires read permission for the fill and returns 404 if this key has no latest recording with metadata.
 
+### Windy map readiness and stale recordings
+
+A playing VT can be showing old weather. Check **Last success** and the actual UTC weather range before treating it as current. A failed scheduled capture does not replace the previous clip. `windy_map_unavailable` means the selected map, layer or model did not become ready. Windy 52 uses an attached MapLibre canvas instead of Leaflet image tiles. Readiness requires a non-moving, loaded map and loaded style and tiles; a startup weather card canvas is not sufficient. `windy_frame_timeout` or `windy_tiles_pending` means the frame or tile requests never settled inside the budget. `windy_range_unavailable` indicates unavailable calendar coverage. Historical failures from older builds cannot be reconstructed from `capture_failed`. A successful restart is not proof of recovery: verify fresh recording timestamps and two successive scheduled adoptions.
+
 ## Provisioning
 
 The service account must own a private capture directory beneath a service-controlled parent. Do not choose a user-writable or symlinked parent. Browser profiles, temporary media and credentials must never enter support bundles.

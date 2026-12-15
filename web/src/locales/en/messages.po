@@ -7238,13 +7238,13 @@ msgstr "Last qualifying source: {last}. No change sent."
 msgid "Last received image — live video cannot be verified"
 msgstr "Last received image — live video cannot be verified"
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Last refresh failed"
-msgstr "Last refresh failed"
-
 #: src/pages/FillRefreshStatus.tsx
 msgid "Last refresh failed (previous clip kept)"
 msgstr "Last refresh failed (previous clip kept)"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Last refresh failed. The previous clip may be stale."
+msgstr "Last refresh failed. The previous clip may be stale."
 
 #: src/pages/SettingsPage.tsx
 msgid "Last rejected:"
@@ -7270,6 +7270,7 @@ msgid "Last session ended: {0}"
 msgstr "Last session ended: {0}"
 
 #: src/pages/FillRefreshStatus.tsx
+#: src/pages/WindyFillDialog.tsx
 msgid "Last success"
 msgstr "Last success"
 
@@ -14024,6 +14025,10 @@ msgid "The building blocks of a Conspect deployment, and what each one does."
 msgstr "The building blocks of a Conspect deployment, and what each one does."
 
 #: src/pages/WindyFillDialog.tsx
+msgid "The capture browser could not render the weather layer. Check WebGL on the server."
+msgstr "The capture browser could not render the weather layer. Check WebGL on the server."
+
+#: src/pages/WindyFillDialog.tsx
 msgid "The capture result is unknown. Check job status before trying again."
 msgstr "The capture result is unknown. Check job status before trying again."
 
@@ -14659,6 +14664,10 @@ msgstr "The volume change is accepted asynchronously; the applied level arrives 
 msgid "The watch status is unavailable."
 msgstr "The watch status is unavailable."
 
+#: src/pages/WindyFillDialog.tsx
+msgid "The weather frame did not settle in time. Try a smaller capture or fewer steps."
+msgstr "The weather frame did not settle in time. Try a smaller capture or fewer steps."
+
 #: src/pages/SettingsPage.tsx
 msgid "The Windy account store is not configured on this server (CONSPECT_WINDY_MASTER_KEY_FILE)."
 msgstr "The Windy account store is not configured on this server (CONSPECT_WINDY_MASTER_KEY_FILE)."
@@ -14666,6 +14675,10 @@ msgstr "The Windy account store is not configured on this server (CONSPECT_WINDY
 #: src/pages/SettingsPage.tsx
 msgid "The Windy account used for Premium captures. Stored encrypted on the server and never shown again; only administrators can change it."
 msgstr "The Windy account used for Premium captures. Stored encrypted on the server and never shown again; only administrators can change it."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "The Windy map did not finish loading. Check the selected layer and map coverage, then retry."
+msgstr "The Windy map did not finish loading. Check the selected layer and map coverage, then retry."
 
 #: src/pages/docs/ConfigPage.tsx
 msgid "The working color space. <0>profile</0> names a preset (e.g. <1>sdr-bt709-limited</1>); <2>custom</2> lets you set primaries, transfer, matrix, and range explicitly."
@@ -16243,9 +16256,17 @@ msgstr "Windy account removed"
 msgid "Windy account saved"
 msgstr "Windy account saved"
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Windy controls were visible in the frame. The clip was rejected."
+msgstr "Windy controls were visible in the frame. The clip was rejected."
+
 #: src/pages/SettingsPage.tsx
 msgid "Windy email"
 msgstr "Windy email"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Windy has no usable frames for that time range. Check the layer, model and interval."
+msgstr "Windy has no usable frames for that time range. Check the layer, model and interval."
 
 #: src/pages/WindyWeather.tsx
 msgid "Windy nowcast ends at one hour. For longer forecasts choose a model layer."
@@ -16254,6 +16275,14 @@ msgstr "Windy nowcast ends at one hour. For longer forecasts choose a model laye
 #: src/pages/SettingsPage.tsx
 msgid "Windy password"
 msgstr "Windy password"
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Windy Premium could not be verified. Check the Windy account in Settings."
+msgstr "Windy Premium could not be verified. Check the Windy account in Settings."
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Windy returned fewer than two distinct frames. Choose a longer time range."
+msgstr "Windy returned fewer than two distinct frames. Choose a longer time range."
 
 #: src/pages/approved/MediaSurface.tsx
 msgid "Windy studio"

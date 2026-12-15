@@ -505,7 +505,7 @@ impl Provider {
             State::Failed {
                 kind: std::io::ErrorKind::TimedOut,
             } => Some("timeout"),
-            State::Failed { .. } => Some("capture_failed"),
+            State::Failed { .. } => Some(s.failure_code.unwrap_or("capture_failed")),
             _ => None,
         };
         let (state, artifact) = match s.state {

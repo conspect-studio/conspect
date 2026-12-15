@@ -212,6 +212,10 @@ impl RefreshBackend for LiveBackend {
             ("succeeded", Some(artifact)) => JobPoll::Succeeded { artifact },
             ("queued" | "running", _) => JobPoll::Pending,
             ("uncertain", _) => JobPoll::Uncertain("capture uncertain".into()),
+            ("failed", _) if view.failure.is_some() => JobPoll::Failed(format!(
+                "capture failed: {}",
+                view.failure.unwrap_or("capture_failed")
+            )),
             (state, _) => JobPoll::Failed(format!("capture {state}")),
         })
     }
