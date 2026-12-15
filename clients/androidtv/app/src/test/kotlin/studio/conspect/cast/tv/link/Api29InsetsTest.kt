@@ -21,6 +21,7 @@ class Api29InsetsTest {
             .setSystemGestureInsets(Insets.of(48, 0, 48, 90))
             .build()
         s.applyInsets(ins)
-        assertTrue(s.root.paddingBottom >= 90); assertTrue(s.root.paddingLeft >= 48); assertTrue(s.root.paddingTop >= 80)
+        assertTrue(s.safe.bottom >= 90); assertTrue(s.safe.left >= 48); assertTrue(s.safe.top >= 80)
+        assertTrue(s.root.paddingTop >= 80)
     }
 }

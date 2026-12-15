@@ -69,7 +69,7 @@ class ShellScreenTest {
         val start = all(s.root).filterIsInstance<Button>().first { it.text == "Start" }
         assertTrue(start.isEnabled)
         val t = texts(s).joinToString("\n")
-        assertTrue(t.contains("START WILL SHARE TO") && t.contains("Studio A") && t.contains("ID: inst-a"))
+        assertTrue(t.contains("WILL SHARE TO") && t.contains("Studio A") && t.contains("ID: inst-a"))
     }
 
     @Test fun forgetAsksFirstWithCancelAndOnlyThenEmits() {
@@ -152,7 +152,8 @@ class ShellScreenTest {
             .setInsets(android.view.WindowInsets.Type.displayCutout(), android.graphics.Insets.of(30, 120, 0, 0))
             .build()
         s.applyInsets(ins)
-        assertTrue(s.root.paddingTop >= 120); assertTrue(s.root.paddingBottom >= 60); assertTrue(s.root.paddingLeft >= 30)
+        assertTrue(s.root.paddingTop >= 120); assertTrue(s.safe.bottom >= 60); assertTrue(s.safe.left >= 30)
+        assertTrue(s.root.getChildAt(0).paddingLeft >= 30)
     }
 
     @Test fun phoneActionsArePinnedStackedAndFullWidthAt200Percent() {
@@ -163,8 +164,8 @@ class ShellScreenTest {
         val buttons = all(s.root).filterIsInstance<Button>()
         assertEquals(2, buttons.size)
         val bar = buttons[0].parent as View
-        assertTrue("actions are inside the viewport", bar.bottom <= 640 - s.root.paddingBottom)
-        for (b in buttons) assertEquals("full width", (bar as ViewGroup).width - bar.paddingLeft - bar.paddingRight, b.width)
+        assertTrue("actions are inside the viewport", bar.bottom <= 640)
+        for (b in buttons) assertEquals("full width", (bar as ViewGroup).width, b.width)
         assertTrue("Reject precedes Accept", buttons[0].text == "Reject" && buttons[1].text == "Accept")
     }
 
@@ -208,7 +209,7 @@ class ShellScreenTest {
         assertTrue("short action stays inside the screen", (start.parent as View).bottom <= 480)
         val scroll = s.root.getChildAt(0) as ViewGroup
         val t = all(scroll).filterIsInstance<TextView>().map { it.text.toString() }
-        assertTrue(t.any { it.contains("START WILL SHARE TO") && it.contains(label) && it.contains(id) })
+        assertTrue(t.any { it.contains("WILL SHARE TO") && it.contains(label) && it.contains(id) })
     }
 
     @Test fun switchShowsADistinctFocusRingOnItsCard() {
@@ -364,6 +365,47 @@ class ShellScreenTest {
         d2.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
         d2.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
         assertEquals(1, ev.count { it is LinkEvent.Start })
+    }
+
+    @Test fun phoneGroupsEachInstanceWithItsRightsInOneCardKeepingPerLineEvidence() {
+        val s = screen(FormFactor.PHONE); s.render(LinkFixtures.pending(), true)
+        val tagged = all(s.root).filter { it.tag is ReviewItem }
+        assertEquals(LinkFixtures.offer.reviewItems().toSet(), tagged.map { it.tag as ReviewItem }.toSet())
+        val a = tagged.first { (it.tag as ReviewItem).key == "inst-a" }.parent as ViewGroup
+        assertEquals(3, all(a).count { (it.tag as? ReviewItem)?.kind == ReviewKind.RIGHT })
+    }
+
+    @Test fun disabledAcceptIsReadableAndItsReasonSitsInThePinnedBar() {
+        val s = screen(FormFactor.PHONE); s.render(LinkFixtures.pending(), true)
+        val accept = all(s.root).filterIsInstance<Button>().first { it.text == "Accept" }
+        assertFalse(accept.isEnabled)
+        assertTrue(Contrast.ratio(ShellScreen.DISABLED_TEXT, ShellScreen.DISABLED_FILL) >= 4.5)
+        assertEquals(ShellScreen.DISABLED_TEXT, accept.textColors.getColorForState(intArrayOf(-android.R.attr.state_enabled), 0))
+        assertTrue(all(accept.parent.parent as ViewGroup).filterIsInstance<TextView>().any { it.text.toString().contains("Accept turns on once") })
+    }
+
+    @Test fun actionBarSpansFullWidthWhileContentIsInset() {
+        val s = screen(FormFactor.PHONE); s.render(LinkFixtures.pending(), true)
+        s.applyInsets(android.view.WindowInsets.Builder().setInsets(android.view.WindowInsets.Type.systemBars(), android.graphics.Insets.of(20, 40, 20, 70)).build())
+        assertEquals(0, s.root.paddingLeft)
+        assertTrue(s.root.getChildAt(1).paddingBottom >= 70)
+    }
+
+    @Test fun unconfiguredEmptyStateHasIdentityAndNoControls() {
+        val s = screen(FormFactor.TV); s.render(LinkState(), false)
+        val t = texts(s).joinToString("\n")
+        assertTrue(t.contains("Conspect") && t.contains("Linking is not available in this build yet."))
+        assertTrue(all(s.root).filterIsInstance<Button>().isEmpty())
+    }
+
+    @Test fun tvApprovalActionsEndTheContentWithNoPinnedFooterAndEveryLineTracked() {
+        val s = screen(FormFactor.TV); s.render(LinkFixtures.pending(), true)
+        assertEquals(1, s.root.childCount) // only the scroller: nothing is pinned over the rights
+        val tagged = all(s.root).filter { it.tag is ReviewItem }
+        assertEquals(LinkFixtures.offer.reviewItems().toSet(), tagged.map { it.tag as ReviewItem }.toSet())
+        val buttons = all(s.root).filterIsInstance<Button>().map { it.text.toString() }
+        assertEquals(listOf("Reject", "Accept"), buttons)
+        assertTrue(texts(s).any { it.contains("Accept turns on once") })
     }
 }
 
