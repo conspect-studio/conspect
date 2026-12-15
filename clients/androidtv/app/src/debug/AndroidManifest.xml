@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug variant only (#848): lets the instrumented playback harness reach a controlled feed on the device's own
+     loopback. The release manifest and its cleartext ban are untouched; nothing here ships. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:networkSecurityConfig="@xml/debug_network_security" />
+</manifest>

@@ -18,6 +18,7 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import ci_capture as cc  # noqa: E402
+import playback_fixture as pf  # noqa: E402
 
 
 def chunk(kind: bytes, body: bytes) -> bytes:
@@ -262,8 +263,12 @@ def complete_record(staged):
     for name in cc.SHOTS:
         (staged / f"{name}.png").write_bytes(name.encode())
         shots.append({"file": f"{name}.png", "sha256": cc.hashlib.sha256(name.encode()).hexdigest()})
+    playback = []
+    for name in cc.PLAYBACK_SHOTS:
+        (staged / f"{name}.png").write_bytes(name.encode())
+        playback.append({"file": f"{name}.png", "sha256": cc.hashlib.sha256(name.encode()).hexdigest()})
     return {"run_url": "u", "device": {"leanback": "true", "locale": "en-US", "play_services_installed": False},
-            "smoke": {"result": "passed"}, "screenshots": shots}
+            "smoke": {"result": "passed"}, "screenshots": shots, "playback": {"kind": "k", "screenshots": playback}}
 
 
 class PublicationTests(unittest.TestCase):
@@ -292,7 +297,7 @@ class PublicationTests(unittest.TestCase):
         code, files = self.run_main(self.collector())
         self.assertEqual(code, 0)
         self.assertEqual(files, sorted(["logs/smoke.log", "evidence/smoke.log", "evidence/provenance.json",
-                                        *(f"evidence/{name}.png" for name in cc.SHOTS)]))
+                                        *(f"evidence/{name}.png" for name in cc.SHOTS + cc.PLAYBACK_SHOTS)]))
 
     def test_any_failure_or_missing_attestation_leaves_logs_only(self):
         def drop(record, staged):
@@ -306,6 +311,8 @@ class PublicationTests(unittest.TestCase):
             "not leanback": self.collector(lambda r, s: r["device"].update(leanback="false")),
             "smoke failed": self.collector(lambda r, s: r["smoke"].update(result="failed")),
             "missing shot": self.collector(drop),
+            "missing playback shot": self.collector(lambda r, s: r["playback"]["screenshots"].pop()),
+            "changed playback image": self.collector(lambda r, s: (s / f"{cc.PLAYBACK_SHOTS[1]}.png").write_bytes(b"x")),
             "changed image": self.collector(lambda r, s: (s / f"{cc.SHOTS[0]}.png").write_bytes(b"other")),
         }
         for name, collect in cases.items():
@@ -351,6 +358,90 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(uploads["success()"].endswith("/evidence"))
         self.assertTrue(uploads["failure()"].endswith("/logs/*.log"))
         self.assertNotIn("secrets.", path.read_text())
+
+
+def menu_dump(rows=("\u25cf Audio: eng", "\u25cb Audio: spa", "\u25cf Subtitles: off", "\u25cb Subtitles: eng",
+                    "\u25cb Subtitles: spa"), title="Tracks", package=None, focus=None):
+    package = package or cc.es.APP_ID
+    nodes = [title, *rows]
+    body = "".join(f'<node text="{t}" package="{package}" focused="{"true" if t == focus else "false"}" />'
+                   for t in nodes)
+    return f"<hierarchy>{body}</hierarchy>"
+
+
+def status_lines(*blocks):
+    lines = []
+    for block in blocks:
+        lines += [f"INSTRUMENTATION_STATUS: conspect_{k}={v}" for k, v in block.items()]
+        lines += ["INSTRUMENTATION_STATUS_CODE: 1"]
+    return lines
+
+
+class PlaybackTests(unittest.TestCase):
+    def test_complete_track_menu_is_accepted(self):
+        self.assertEqual(cc.menu_problem(menu_dump()), "")
+        self.assertEqual(len(cc.menu_rows(menu_dump())), 5)
+
+    def test_incomplete_or_foreign_menu_is_refused(self):
+        bad = {
+            "no title": menu_dump(title="Other"),
+            "other package": menu_dump(package="com.other"),
+            "one audio row": menu_dump(rows=("\u25cf Audio: eng", "\u25cf Subtitles: off")),
+            "default not marked": menu_dump(rows=("\u25cb Audio: eng", "\u25cb Audio: spa", "\u25cf Subtitles: off",
+                                                  "\u25cb Subtitles: eng", "\u25cb Subtitles: spa")),
+            "not xml": "nope",
+        }
+        for name, dump in bad.items():
+            with self.subTest(name):
+                self.assertNotEqual(cc.menu_problem(dump), "")
+
+    def test_focus_is_read_from_this_app_only(self):
+        self.assertEqual(cc.focused_text(menu_dump(focus="\u25cb Audio: spa")), "\u25cb Audio: spa")
+        self.assertEqual(cc.focused_text(menu_dump(package="com.other", focus="\u25cb Audio: spa")), "")
+
+    def test_status_blocks_are_read_in_order(self):
+        lines = status_lines({"phase": "playing", "frames_1": "3"}, {"phase": "menu-open"})
+        self.assertEqual(cc.phase_of(lines, "menu-open"), {"phase": "menu-open"})
+        self.assertEqual(cc.phase_of(lines, "playing")["frames_1"], "3")
+        self.assertIsNone(cc.phase_of(lines, "switched"))
+        self.assertIsNone(cc.phase_of(["INSTRUMENTATION_STATUS: conspect_phase=playing"], "playing"))  # unfinished block
+
+    def test_unreached_states_say_this_is_not_cast_sender_proof(self):
+        self.assertIn("NOT end-to-end", " ".join(cc.UNREACHED))
+
+
+class FeedTests(unittest.TestCase):
+    def test_committed_fixture_matches_its_manifest_and_has_the_tracks(self):
+        files = pf.verified_fixture()
+        master = files["master.m3u8"].decode()
+        self.assertEqual(master.count("TYPE=AUDIO"), 2)
+        self.assertEqual(master.count("TYPE=SUBTITLES"), 2)
+
+    def test_tampered_or_extra_fixture_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "a.m3u8").write_bytes(b"x")
+            manifest = root / "m.json"
+            manifest.write_text('{"a.m3u8": "%s"}' % cc.hashlib.sha256(b"y").hexdigest())
+            with self.assertRaises(pf.FixtureError):
+                pf.verified_fixture(root, manifest)
+
+    def test_serves_only_the_token_route_and_counts_without_logging_it(self):
+        import urllib.error
+        import urllib.request
+        feed = pf.Feed({"master.m3u8": b"#EXTM3U\n"}).start()
+        self.addCleanup(feed.stop)
+        base = f"http://127.0.0.1:{feed.port}/cast/"
+        self.assertEqual(len(feed.token), 43)
+        ok = urllib.request.urlopen(f"{base}{feed.token}/master.m3u8")
+        self.assertEqual((ok.status, ok.read()), (200, b"#EXTM3U\n"))
+        for path in (f"{base}{'A' * 43}/master.m3u8", f"{base}{feed.token}/other.m3u8", "http://127.0.0.1:%d/x" % feed.port):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(path)
+            self.assertEqual(caught.exception.code, 404)
+        report = urllib.request.Request(f"{base}{feed.token}/report", data=b"{}", method="POST")
+        self.assertEqual(urllib.request.urlopen(report).status, 204)
+        self.assertEqual(feed.counts, {"m3u8": 1, "not_found": 3, "post_report": 1})
 
 
 class RefusalTests(unittest.TestCase):
