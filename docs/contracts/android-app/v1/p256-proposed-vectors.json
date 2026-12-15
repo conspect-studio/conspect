@@ -24,8 +24,8 @@
   "signingInput": "eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2IiwiandrIjp7ImNydiI6IlAtMjU2Iiwia3R5IjoiRUMiLCJ4IjoiQmpGN2hfT3g5WmZ5SVRuRVRNQjI5SldreGkwSUtsbDUyY0RRVTMtVzA2ZyIsInkiOiJXOTNZX1ZkZktHYVhSdE1lZGtTRWR5dXpKU0RXc002MTI1czlUOFNqeVFjIn19.eyJodG0iOiJQT1NUIiwiaHR1IjoiaHR0cHM6Ly9kZW1vLmNvbnNwZWN0LmV4YW1wbGUvdjEvcHJvcG9zZWQvZWNobyIsImlhdCI6MTc5ODc2MTYwMCwianRpIjoicHJvcG9zZWQtcDI1Ni12ZWN0b3ItMSIsIm5vbmNlIjoicHJvcG9zZWQtbm9uY2UtMDAwMSIsImF0aCI6IlU5aFdmejh2SFIyWnl5OEJhR3ZwaktIZ0NxTmFFTjFFTVdtck5zYTEwb28iLCJwcm9wb3NhbF9zaGEyNTYiOiJ6bnBqQVk4RUtHRnhrRURLYW5obHQxR3hMX05fcUQ1azFKS3E0S1RTbi1JIn0",
   "signature": {
     "rawB64u": "HPTqf_mwaCfX70HiqRajmQR6PU3joSzlpkDCkpTzIH_m6d6u0DsJpcPaGEUCPfjunuTnO5l6stcR_DQ7V_wWww",
-    "derB64u": "MEUCIQD7Ro-eOJF6WFlTO3LsAt_DAoWPE5kj8IoxoqUVnP35hAIgfhtMoFrif6TZg7E-DnNTjIInhqVoCOgxgR7JF2q4IPE",
-    "derNote": "DER = ASN.1 SEQUENCE of two INTEGERs (Java Signature output); raw = fixed-width r||s, 32 bytes each (JWS ES256). Both are valid signatures over signingInput."
+    "derB64u": "MEUCIBz06n_5sGgn1-9B4qkWo5kEej1N46Es5aZAwpKU8yB_AiEA5unertA7CaXD2hhFAj347p7k5zuZerLXEfw0O1f8FsM",
+    "derNote": "The same signature as rawB64u (identical r and s), re-encoded: DER = ASN.1 SEQUENCE of two minimal positive INTEGERs; raw = fixed-width r||s, 32 bytes each (JWS ES256)."
   },
   "negative": [
     {

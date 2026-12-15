@@ -73,12 +73,26 @@ class ProposedP256VectorsTest {
         assertTrue(doc.getString("status").contains("NOT accepted"))
     }
 
-    @Test fun rawFixedWidthAndDerBothVerify() {
+    /** Independent raw r||s to DER conversion: SEQUENCE of two minimal positive INTEGERs. */
+    private fun rawToDer(raw: ByteArray): ByteArray {
+        fun int(b: ByteArray): ByteArray {
+            var i = 0
+            while (i < b.size - 1 && b[i].toInt() == 0) i++
+            var v = b.copyOfRange(i, b.size)
+            if (v[0].toInt() and 0x80 != 0) v = byteArrayOf(0) + v
+            return byteArrayOf(2, v.size.toByte()) + v
+        }
+        val body = int(raw.copyOfRange(0, 32)) + int(raw.copyOfRange(32, 64))
+        return byteArrayOf(0x30, body.size.toByte()) + body
+    }
+
+    @Test fun rawFixedWidthAndDerAreTheSameSignature() {
         assertEquals(64, rawSig.size)
         assertTrue(verify("SHA256withECDSAinP1363Format", rawSig))
         val der = dec.decode(sig.getString("derB64u"))
         assertEquals(0x30, der[0].toInt())
         assertTrue(verify("SHA256withECDSA", der))
+        assertTrue("DER must be byte-for-byte the conversion of raw", rawToDer(rawSig).contentEquals(der))
         assertFalse("DER must not verify as raw", verify("SHA256withECDSAinP1363Format", der))
     }
 
@@ -98,6 +112,12 @@ class ProposedP256VectorsTest {
         val c = claims().put("proposal_sha256", enc.encodeToString(sha((proposal + "x").toByteArray())))
         val forged = parts[0] + "." + enc.encodeToString(c.toString().toByteArray())
         assertFalse(verify("SHA256withECDSAinP1363Format", rawSig, forged))
-        assertEquals(5, doc.getJSONArray("negative").length())
+        val negatives = doc.getJSONArray("negative")
+        val ids = (0 until negatives.length()).map { negatives.getJSONObject(it).getString("id") }
+        assertEquals(
+            listOf("changed-proposal-bytes", "changed-digest-claim", "wrong-nonce", "wrong-ath", "flipped-signature-bit"),
+            ids,
+        )
+        for (i in 0 until negatives.length()) assertEquals(ids[i], "reject", negatives.getJSONObject(i).getString("expect"))
     }
 }
