@@ -317,27 +317,33 @@ class ShellScreen(
         for (b in listOfNotNull(cancel, ok)) { b.isAllCaps = false; b.setTextColor(if (b === ok) ON_PRIMARY else FG); b.background = ring(b === ok); b.minHeight = dp(48) }
         fun live() = startDialog === d && dialogToken == token && shownGeneration == generation && d.isShowing
         ok.isEnabled = false
-        ok.setOnClickListener {
-            if (!live()) return@setOnClickListener // a stale dialog is fully inert: no emit, no effect on a newer one
-            val c = current
-            val same = c.active == null && c.destination == dest.id &&
-                c.selected.filter { it.instanceId == dest.id }.map { it.kind }.toSet() == sources &&
-                c.grant?.instances?.firstOrNull { it.id == dest.id }?.let { context.getString(R.string.shell_start_confirm_target, it.label, it.id) } == snapshotText
-            dialogToken++            // disarm first: a second tap or a queued duplicate can never emit again
-            closeStartDialog()
-            if (same) sink(LinkEvent.Start(dest.id, true))
-        }
         val seen = Coverage(); val key = ReviewItem(ReviewKind.INSTANCE, dest.id)
         var size = Triple(0, 0, 0)
-        fun check() {
-            if (!live()) return
+        /** Re-reads the live geometry. Returns false when the layout signature changed since the last look (evidence withdrawn). */
+        fun check(): Boolean {
+            if (!live()) return false
             val now = Triple(scroll.width, scroll.height, target.height)
-            if (size != now) { if (size != Triple(0, 0, 0)) { seen.reset(); ok.isEnabled = false }; size = now }
+            var stable = true
+            if (size != now) { if (size != Triple(0, 0, 0)) { seen.reset(); ok.isEnabled = false; stable = false }; size = now }
             if (scroll.height > 0 && target.height > 0) {
                 val y = col.top + target.top
                 seen.observe(key, target.height, scroll.scrollY - y, scroll.scrollY + scroll.height - y)
             }
-            ok.isEnabled = seen.isRead(key) // reversible: recomputed from current evidence only
+            ok.isEnabled = stable && seen.isRead(key) // reversible: recomputed from current evidence only
+            return stable
+        }
+        ok.setOnClickListener {
+            if (!live()) return@setOnClickListener // a stale dialog is fully inert: no emit, no effect on a newer one
+            // A click may have been queued before a resize: refresh against the live layout first, never old geometry.
+            val stable = check()
+            if (!stable || !ok.isEnabled || scroll.isLayoutRequested || target.isLayoutRequested) return@setOnClickListener
+            val c = current
+            val same = c.active == null && c.destination == dest.id &&
+                c.selected.filter { it.instanceId == dest.id }.map { it.kind }.toSet() == sources &&
+                c.grant?.instances?.firstOrNull { it.id == dest.id }?.let { context.getString(R.string.shell_start_confirm_target, it.label, it.id) } == snapshotText
+            dialogToken++            // disarm: a second tap or a queued duplicate can never emit again
+            closeStartDialog()
+            if (same) sink(LinkEvent.Start(dest.id, true))
         }
         scroll.setOnScrollChangeListener { _, _, _, _, _ -> check() }
         val l = android.view.ViewTreeObserver.OnGlobalLayoutListener { check() }

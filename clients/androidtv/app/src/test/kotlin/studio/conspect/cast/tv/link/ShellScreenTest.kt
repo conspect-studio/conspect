@@ -320,6 +320,30 @@ class ShellScreenTest {
         lay(sv, 320, 45); assertFalse(ok.isEnabled) // reversible
     }
 
+    @Test fun clickQueuedBeforeResizeIsRejectedAfterwardsButValidCurrentCaseEmitsOnce() {
+        RuntimeEnvironment.setFontScale(2f)
+        val ev = mutableListOf<LinkEvent>()
+        val (st, _) = selectedLong()
+        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) { ev += it }; s.render(st, false)
+        all(s.root).filterIsInstance<Button>().first { it.text == "Start" }.performClick()
+        val d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        val ok = d.getButton(android.app.AlertDialog.BUTTON_POSITIVE); val sv = targetScroll(d)
+        lay(sv, 320, 60)
+        var y = 0; while (y <= sv.getChildAt(0).height) { sv.scrollTo(0, y); y += 30 }
+        assertTrue(ok.isEnabled) // selected/queued: the user pressed while it was valid...
+        // ...then the layout changes without any layout callback having run yet.
+        sv.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(45, View.MeasureSpec.EXACTLY))
+        sv.layout(0, 0, 320, 45)
+        ok.performClick() // the queued click runs now
+        assertTrue(ev.isEmpty()); assertFalse(ok.isEnabled); assertTrue(d.isShowing)
+        // Valid current case: read everything in the current layout, then exactly one Start.
+        y = 0; while (y <= sv.getChildAt(0).height) { sv.scrollTo(0, y); y += 20 }
+        sv.viewTreeObserver.dispatchOnGlobalLayout()
+        assertTrue(ok.isEnabled)
+        ok.performClick(); ok.performClick()
+        assertEquals(1, ev.count { it is LinkEvent.Start })
+    }
+
     @Test fun queuedOkAfterReRenderWithSameIdsEmitsNothing() {
         val ev = mutableListOf<LinkEvent>()
         val st = LinkMachine.reduce(LinkFixtures.linked(), LinkEvent.Select(LinkFixtures.camera, true)).state
