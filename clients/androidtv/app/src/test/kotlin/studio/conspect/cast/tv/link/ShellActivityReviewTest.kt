@@ -193,4 +193,20 @@ class ShellActivityReviewTest {
         val bar = outer
         assertTrue("last action bounds end above the unsafe strip", (bar.bottom - sv.scrollY) <= safeBottom)
     }
+
+    @Test fun acceptStaysOffUntilTheDisclosureNoteItselfIsCovered() {
+        RuntimeEnvironment.setFontScale(2f)
+        val a = launch(); layout(a, 400, 420)
+        val s = scroll(a); val body = s.getChildAt(0) as ViewGroup
+        val note = all(body).first { (it.tag as? ReviewItem)?.kind == ReviewKind.DISCLOSURE }
+        fun noteTop(): Int { var y = 0; var p: View = note; while (p !== body) { y += p.top; p = p.parent as View }; return y }
+        // Read everything above the note in steps, stopping while the note is still (mostly) below the fold.
+        var y = 0; val stop = noteTop() - s.height
+        while (y < stop) { s.scrollTo(0, y); y += s.height / 2 }
+        s.scrollTo(0, stop.coerceAtLeast(0))
+        assertFalse("identity and rights alone do not enable Accept", accept(a).isEnabled)
+        var z = stop.coerceAtLeast(0)
+        while (z <= s.getChildAt(0).height) { s.scrollTo(0, z); z += s.height / 4 }
+        assertTrue("enabled once the note was actually covered", accept(a).isEnabled)
+    }
 }

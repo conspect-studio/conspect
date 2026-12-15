@@ -27,6 +27,7 @@ data class Offer(
             add(ReviewItem(ReviewKind.INSTANCE, i.id))
             for (r in Right.values()) if (r in i.rights) add(ReviewItem(ReviewKind.RIGHT, "${i.id}/${r.name}"))
         }
+        add(ReviewItem(ReviewKind.DISCLOSURE, ""))
     }
 
     /** False for an offer the machine must ignore: blank identity, no instance, duplicate id or a right-less instance. */
@@ -36,7 +37,8 @@ data class Offer(
             instances.map { it.id }.toSet().size == instances.size
 }
 
-enum class ReviewKind { ACCOUNT, ORG, INSTANCE, RIGHT }
+/** DISCLOSURE: the default-off safety note. It is required evidence like every other row. */
+enum class ReviewKind { ACCOUNT, ORG, INSTANCE, RIGHT, DISCLOSURE }
 
 data class ReviewItem(val kind: ReviewKind, val key: String)
 
