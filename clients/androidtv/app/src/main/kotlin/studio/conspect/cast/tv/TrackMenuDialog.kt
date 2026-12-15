@@ -81,44 +81,72 @@ class TrackMenuDialog(private val activity: Activity) {
         }
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        val footer = text("", 17f, MUTED, bold = true).apply {
+        val footer = text("\u25BC 99 more below", 17f, MUTED, bold = true).apply {
             setPadding(dpi(28f), dpi(12f), dpi(28f), dpi(12f))
             visibility = View.GONE
             id = R.id.track_menu_footer
+            maxLines = 1
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        root.addView(View(activity).apply { setBackgroundColor(LINE) }, LinearLayout.LayoutParams(-1, 1))
+        val footerLine = View(activity).apply { setBackgroundColor(LINE); visibility = View.GONE }
+        root.addView(footerLine, LinearLayout.LayoutParams(-1, 1))
         root.addView(footer, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
-        val line = root.getChildAt(root.childCount - 2)
-        line.visibility = View.GONE
+
+        val width = (dp(520f) * scale).coerceAtMost(metrics.widthPixels * 0.8f).toInt()
+        val cap = (metrics.heightPixels * 0.84f).toInt()
+        // Size first, from the content with no footer: when everything fits there is no scrolling and no footer;
+        // when it does not, the footer strip is allocated for good (it is only ever shown or hidden, never added
+        // later, so the list's viewport never changes size under the focus and the footer is never squeezed out).
+        root.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val overflow = root.measuredHeight > cap
+        if (overflow) {
+            footer.visibility = View.INVISIBLE
+            footerLine.visibility = View.INVISIBLE
+        }
+        val bottomInset = dpi(14f)
+        list.setPadding(dpi(8f), dpi(6f), dpi(8f), bottomInset)
 
         fun refreshFooter() {
+            if (!overflow) return
             val viewport = scroll.scrollY + scroll.height
             val hidden = rows.count { it.bottom + list.top > viewport + 1 }
             val message = TrackMenu.moreBelow(hidden)
-            footer.visibility = if (message == null) View.GONE else View.VISIBLE
-            line.visibility = footer.visibility
+            val state = if (message == null) View.INVISIBLE else View.VISIBLE
             if (message != null) footer.text = "\u25BC $message"
+            footer.visibility = state
+            footerLine.visibility = state
         }
-        scroll.viewTreeObserver.addOnScrollChangedListener { refreshFooter() }
-        scroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> refreshFooter() }
+        // Whole rows only: once the viewport height is known, pad the list so the end of the scroll range lands on a
+        // row/heading boundary (no half row under the header at the end, and the last row keeps its inset), and snap
+        // a stopped scroll that leaves a row cut at the top to the next boundary.
+        var padded = false
+        fun alignEnd() {
+            if (padded || scroll.height == 0 || list.childCount == 0) return
+            padded = true
+            val content = list.getChildAt(list.childCount - 1).bottom + bottomInset // scroll range = content - viewport
+            val needTop = content - scroll.height
+            val boundary = (0 until list.childCount).map { list.getChildAt(it).top }.firstOrNull { it >= needTop }
+            if (needTop > 0 && boundary != null && boundary > needTop) {
+                list.setPadding(list.paddingLeft, list.paddingTop, list.paddingRight, bottomInset + (boundary - needTop))
+            }
+        }
+        fun snap() {
+            val y = scroll.scrollY
+            if (y <= 0) return
+            val cut = (0 until list.childCount).map { list.getChildAt(it) }.firstOrNull { it.top < y && y < it.bottom } ?: return
+            scroll.scrollTo(0, cut.bottom)
+        }
+        scroll.viewTreeObserver.addOnScrollChangedListener { refreshFooter(); scroll.post { snap(); refreshFooter() } }
+        scroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> alignEnd(); refreshFooter() }
 
         dialog.setContentView(root)
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            val width = (dp(520f) * scale).coerceAtMost(metrics.widthPixels * 0.8f).toInt()
-            setLayout(width, (metrics.heightPixels * 0.84f).toInt())
+            setLayout(width, if (overflow) cap else (root.measuredHeight + dpi(8f)).coerceAtMost(cap))
         }
-        // The dialog is as tall as its content up to the cap: shrink the window to the content when it fits.
-        root.measure(
-            View.MeasureSpec.makeMeasureSpec(
-                (dp(520f) * scale).coerceAtMost(metrics.widthPixels * 0.8f).toInt(), View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-        )
-        val wanted = root.measuredHeight + dpi(8f)
-        val cap = (metrics.heightPixels * 0.84f).toInt()
-        dialog.window?.setLayout(
-            (dp(520f) * scale).coerceAtMost(metrics.widthPixels * 0.8f).toInt(), wanted.coerceAtMost(cap))
         dialog.show()
         (firstFocus ?: rows.firstOrNull())?.requestFocus()
         return dialog
