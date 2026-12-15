@@ -403,6 +403,21 @@ def enlarged_menu_problem(hierarchy: str) -> str:
     return ""
 
 
+def footer_problem(state: dict[str, str], *, overflowing: bool) -> str:
+    """"" when the dialog's footer matches the scroll position: before any scroll it is visible and counts the hidden rows
+    (the list genuinely overflows); at the end it is hidden."""
+    if overflowing:
+        match = re.fullmatch(r"\u25bc (\d+) more below", state.get("footer_text", ""))
+        if state.get("footer_visible") != "true" or not match or int(match.group(1)) < 1:
+            return f"expected a visible 'N more below' footer, got {state.get('footer_visible')!r} {state.get('footer_text')!r}"
+        if int(match.group(1)) >= int(state["rows"]):
+            return "footer counts more hidden rows than the list has"
+        return ""
+    if state.get("footer_visible") != "false" or state.get("footer_text"):
+        return f"footer still shows at the end: {state.get('footer_text')!r}"
+    return ""
+
+
 def row_fit_problem(fit: dict[str, str]) -> str:
     """"" when the final Spanish subtitle row (exact, not the last visible one) is focused and wholly inside the scroll
     viewport and above the footer, by the instrumentation's own view bounds."""
@@ -625,25 +640,33 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
         device.shell("input", "keyevent", "KEYCODE_BACK")
         instrument.wait_phase("menu-closed", 60)
         set_font_scale(device, FONT_SCALES[1])
+        feed.long_subtitles = True  # test-only controlled data: more subtitle renditions, Spanish still last (see playback_fixture)
         acknowledge_capture(device)  # the test restarts the activity (the font change recreates it) and plays again
         enlarged = instrument.wait_phase("playing-enlarged", PLAYBACK_PHASE_DEADLINE)
         if not (int(enlarged["position_ms_2"]) - int(enlarged["position_ms_1"]) >= 2000
                 and int(enlarged["frames_2"]) > int(enlarged["frames_1"])):
             raise fail(f"playback after the enlarged-text restart did not advance: {enlarged}")
+        if (enlarged["audio_tracks"], enlarged["text_tracks"], enlarged["selected_audio"]) != (
+                "2", str(2 + len(pf.EXTRA_SUBTITLES)), "0"):
+            raise fail(f"enlarged stage track counts are not the controlled long list: {enlarged}")
         if float(enlarged["font_scale"]) != float(FONT_SCALES[1]):
             raise fail(f"activity effective font scale is {enlarged['font_scale']}, expected {FONT_SCALES[1]}")
         device.shell("input", "keyevent", "KEYCODE_MENU")
-        instrument.wait_phase("menu-open-enlarged", 60)
+        opened = instrument.wait_phase("menu-open-enlarged", 60)
+        before = footer_problem(opened, overflowing=True)
+        if before:
+            raise fail(f"before scroll: {before}")
         big = wait_ui(device, "track menu at font scale 1.3", lambda d: enlarged_menu_problem(d) or layout_problem(d))
         shots.append(capture_player(device, out, PLAYBACK_SHOTS[4],
                                     f"track menu at font scale {FONT_SCALES[1]}, ringed row inside the scroll area", big,
-                                    rows=menu_rows(big), ring=ring_rows(big), font_scale=FONT_SCALES[1]))
+                                    rows=menu_rows(big), ring=ring_rows(big), font_scale=FONT_SCALES[1],
+                                    footer_before_scroll={k: opened[k] for k in ("footer_visible", "footer_text", "rows")}))
         for _ in range(8):  # more than the rows: the ring stops on the last one (genuine overflow is allowed)
             device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
             time.sleep(0.5)
         acknowledge_capture(device)  # the test now measures the exact final Spanish subtitle row
         fit = instrument.wait_phase("last-row", 60)
-        problem = row_fit_problem(fit)
+        problem = row_fit_problem(fit) or footer_problem(fit, overflowing=False)
         if problem:
             raise fail(f"font scale {FONT_SCALES[1]} last row: {problem}")
         last = wait_ui(device, "last row at font scale 1.3", lambda d: "" if "Subtitles: Spanish" in d else "not shown")
@@ -652,7 +675,8 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
                                     "scroll viewport and clear of the footer (view bounds from instrumentation)",
                                     last, rows=menu_rows(last), ring=ring_rows(last), font_scale=FONT_SCALES[1],
                                     row_fit={k: fit[k] for k in ("row", "row_top", "row_bottom", "viewport_top",
-                                                                 "viewport_bottom", "footer_top")}))
+                                                                 "viewport_bottom", "footer_top", "footer_visible",
+                                                                 "footer_text", "rows")}))
         device.shell("input", "keyevent", "KEYCODE_BACK")
         acknowledge_capture(device)  # lets the test, and the activity, finish
         instrument.finish()
@@ -660,7 +684,9 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
             "kind": "Android-local controlled input; NOT end-to-end Cast sender proof",
             "build": "debug APK (debuggable) with debug-only loopback cleartext network config; see smoke.apk_sha256",
             "input": "adb shell input keyevent KEYCODE_MENU, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_CENTER, KEYCODE_BACK on the emulator",
-            "feed": "scripts/fixtures/hls: ffmpeg lavfi test pattern and tones, 1 video, 2 audio (eng, spa), 2 WebVTT; "
+            "feed": "scripts/fixtures/hls: ffmpeg lavfi test pattern and tones, 1 video, 2 audio (eng, spa), 2 WebVTT; the "
+                    "enlarged-text stage adds 5 test-only copies of the English subtitle playlist (playback_fixture.EXTRA_SUBTITLES) "
+                    "to overflow the menu, Spanish staying last; "
                     "served from the runner's loopback through adb reverse; token random per run, never recorded",
             "feed_file_sha256": feed.digests(),
             "feed_requests": dict(sorted(feed.counts.items())),

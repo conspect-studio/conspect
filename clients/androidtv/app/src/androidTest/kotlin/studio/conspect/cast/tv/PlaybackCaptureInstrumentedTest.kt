@@ -178,6 +178,31 @@ class PlaybackCaptureInstrumentedTest {
         found ?: throw AssertionError("no Subtitles: Spanish row in any window")
     }
 
+    /** Footer state of the open track dialog, read from its own window: visible?, its text, and the row count. */
+    @android.annotation.TargetApi(29)
+    private fun footerState(): Array<Pair<String, String>> = onMain {
+        val roots = android.view.inspector.WindowInspector.getGlobalWindowViews()
+        fun all(v: android.view.View, out: MutableList<android.view.View>) {
+            out += v
+            if (v is android.view.ViewGroup) for (i in 0 until v.childCount) all(v.getChildAt(i), out)
+        }
+        var rows = 0
+        var footer: android.widget.TextView? = null
+        for (root in roots) {
+            val views = ArrayList<android.view.View>().also { all(root, it) }
+            val tracks = views.count { ROW_DESC.matches(it.contentDescription ?: "") }
+            if (tracks == 0) continue
+            rows = tracks
+            footer = views.filterIsInstance<android.widget.TextView>().firstOrNull { it.text.contains("more below") }
+        }
+        val visible = footer != null && footer.visibility == android.view.View.VISIBLE
+        arrayOf(
+            "footer_visible" to "$visible",
+            "footer_text" to (if (visible) footer!!.text.toString() else ""),
+            "rows" to "$rows",
+        )
+    }
+
     @Test
     fun playsTheSyntheticFeedOpensTheTrackMenuAndSwitchesAudio() {
         val port = requireNotNull(args().getString("feedPort")).toInt()
@@ -249,9 +274,10 @@ class PlaybackCaptureInstrumentedTest {
                 "position_ms_1" to "${e1.positionMs}", "position_ms_2" to "${e2.positionMs}",
                 "frames_1" to "${e1.rendered}", "frames_2" to "${e2.rendered}",
                 "font_scale" to fontScale(activity),
+                "audio_tracks" to "${e2.audio}", "text_tracks" to "${e2.text}", "selected_audio" to "${e2.selectedAudio}",
             )
             waitFor("the enlarged track menu to take window focus", 180) { !onMain { activity.hasWindowFocus() } }
-            status("menu-open-enlarged")
+            status("menu-open-enlarged", *footerState()) // before any scroll: the footer must count the hidden rows
             // The host walks DOWN to the end and acknowledges; the exact final Spanish subtitle row is then measured
             // against its scroll viewport and footer with real view bounds, and reported for the host's screenshot.
             awaitAck()
@@ -262,6 +288,7 @@ class PlaybackCaptureInstrumentedTest {
                 "row_top" to "${fit.top}", "row_bottom" to "${fit.bottom}",
                 "viewport_top" to "${fit.viewTop}", "viewport_bottom" to "${fit.viewBottom}",
                 "footer_top" to "${fit.footerTop}",
+                *footerState(), // after the scroll to the end: the footer must be gone
             )
             // The host captures, closes the dialog with BACK and acknowledges.
             awaitAck()

@@ -448,6 +448,41 @@ class PlaybackTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertNotEqual(cc.row_fit_problem(self.FIT | change), "")
 
+    def test_footer_matches_the_scroll_position(self):
+        top = {"footer_visible": "true", "footer_text": "\u25bc 3 more below", "rows": "9"}
+        self.assertEqual(cc.footer_problem(top, overflowing=True), "")
+        for name, change in {"hidden": {"footer_visible": "false", "footer_text": ""},
+                             "no count": {"footer_text": "\u25bc more below"},
+                             "zero": {"footer_text": "\u25bc 0 more below"},
+                             "more than rows": {"footer_text": "\u25bc 9 more below"}}.items():
+            with self.subTest(name):
+                self.assertNotEqual(cc.footer_problem(top | change, overflowing=True), "")
+        end = {"footer_visible": "false", "footer_text": "", "rows": "9"}
+        self.assertEqual(cc.footer_problem(end, overflowing=False), "")
+        self.assertNotEqual(cc.footer_problem(top, overflowing=False), "")
+
+    def test_long_list_feed_adds_subtitles_before_spanish_and_keeps_the_fixture(self):
+        files = pf.verified_fixture()
+        master, extra = pf.long_master(files)
+        media = [l for l in master.decode().splitlines() if "TYPE=SUBTITLES" in l]
+        self.assertEqual(len(media), 2 + len(pf.EXTRA_SUBTITLES))
+        self.assertIn('NAME="English"', media[0])
+        self.assertIn('LANGUAGE="spa"', media[-1])
+        self.assertEqual(set(extra), {f"sub_x{i}.m3u8" for i in range(len(pf.EXTRA_SUBTITLES))})
+        self.assertEqual(files["master.m3u8"], pf.verified_fixture()["master.m3u8"])  # committed master unchanged
+        feed = pf.Feed().start()
+        try:
+            feed.long_subtitles = True
+            import urllib.request
+            url = f"http://127.0.0.1:{feed.port}/cast/{feed.token}/"
+            self.assertEqual(urllib.request.urlopen(url + "master.m3u8").read(), master)
+            self.assertEqual(urllib.request.urlopen(url + "sub_x0.m3u8").read(), files["sub_eng.m3u8"])
+            feed.long_subtitles = False
+            with self.assertRaises(Exception):
+                urllib.request.urlopen(url + "sub_x0.m3u8")
+        finally:
+            feed.stop()
+
     def test_font_scale_is_reset_and_verified_by_the_activity(self):
         import inspect
         source = inspect.getsource(cc.playback_captures)
