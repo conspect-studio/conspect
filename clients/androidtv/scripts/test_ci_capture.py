@@ -491,8 +491,8 @@ class FeedTests(unittest.TestCase):
     def test_capture_script_acknowledges_after_the_switch_capture(self):
         import inspect
         source = inspect.getsource(cc.playback_captures)
-        self.assertLess(source.index("PLAYBACK_SHOTS[2]"), source.index("capture-ack"))
-        self.assertLess(source.index("capture-ack"), source.index("instrument.finish()"))
+        self.assertLess(source.index("PLAYBACK_SHOTS[2]"), source.index("acknowledge_capture(device)"))
+        self.assertLess(source.index("acknowledge_capture(device)"), source.index("instrument.finish()"))
         self.assertNotIn("focused", source)
         self.assertIn("acknowledge_capture(device)", source)
         test = (pathlib.Path(__file__).resolve().parents[1] / "app/src/androidTest/kotlin/studio/conspect/cast/tv/"
