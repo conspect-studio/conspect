@@ -125,6 +125,15 @@ describe('WindyFillDialog', () => {
     expect(await screen.findByText(/Schedule saved/)).toBeVisible();
   });
 
+  it('warns when the previous radar is stale and shows the renderer failure', async () => {
+    server.use(capabilitiesHandler(),http.get('*/api/v1/media/fills/:id/refresh',()=>HttpResponse.json({fill_id:'vt-vt-1-windy',player:'vt-1',source:'api',minutes:5,then:'resume',phase:'idle',persistent:true,in_flight:false,last_error:'capture failed: windy_map_unavailable',consecutive_failures:143,last_success_at:'2026-12-14T11:08:47Z'})),http.post('*/api/v1/media/captures',()=>HttpResponse.json({job_id:3801},{status:202})),http.get('*/api/v1/media/captures/3801',()=>HttpResponse.json({job_id:3801,fill_id:'vt-vt-1-windy',state:'failed',failure:'windy_map_unavailable'})));
+    renderDialog();
+    expect(await screen.findByText(/previous clip may be stale/i)).toHaveTextContent('2026-12-14 11:08:47 UTC');
+    await userEvent.click(screen.getByLabelText(/accept the/i));
+    await userEvent.click(screen.getByRole('button',{name:'Capture new preview'}));
+    await waitFor(()=>{expect(screen.getByRole('button',{name:/Load & play/i})).toHaveAccessibleDescription(/Windy map did not finish loading/i);});
+    expect(screen.getByRole('button',{name:/Load & play/i})).toBeDisabled();
+  });
   it('shows storage exhaustion beside the blocked VT actions and permits another attempt', async () => {
     server.use(capabilitiesHandler(),http.post('*/api/v1/media/captures',()=>HttpResponse.json({job_id:3517},{status:202})),http.get('*/api/v1/media/captures/3517',()=>HttpResponse.json({job_id:3517,fill_id:'vt-vt-1-windy',state:'failed',failure:'storage_full'})));
     renderDialog();await waitFor(()=>{expect(screen.getByLabelText(/accept the/i)).toBeEnabled();});

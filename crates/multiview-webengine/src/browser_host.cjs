@@ -161,7 +161,7 @@ async function main() {
     if (message.sessionId !== sessionId) return;
     const id = message.params?.requestId;
     if (message.method === 'Network.requestWillBeSent'
-        && /^https:\/\/(?:tiles[^/.]*|rdr|node[^/.]*|ims)\.windy\.com\//.test(message.params?.request?.url || '')
+        && /^https:\/\/(?:tiles[^/.]*|rdr|sat|node[^/.]*|ims)\.windy\.com\//.test(message.params?.request?.url || '')
         && !['WebSocket', 'EventSource'].includes(message.params?.type)) {
       inflight.add(id); networkChanged = Date.now();
     } else if (['Network.loadingFinished', 'Network.loadingFailed'].includes(message.method) && inflight.delete(id)) {
@@ -211,7 +211,7 @@ async function main() {
         await send('Runtime.evaluate', {expression: windyTemplate.selectExpression(req.source.view)});
         await sleep(500); continue;
       }
-      if (attempt >= 20 && state && !state.noData && state.canvases > 0 && state.tilesLoaded > 0 && state.tilesPending === 0 && state.overlay === req.source.view.overlay && state.model === expectedModel) {
+      if (attempt >= 20 && state && !state.noData && state.canvases > 0 && state.mapReady === true && state.tilesPending === 0 && state.overlay === req.source.view.overlay && state.model === expectedModel) {
         ready = true; break;
       }
       await sleep(500);
