@@ -486,6 +486,34 @@ class PlaybackTests(unittest.TestCase):
         self.assertNotEqual(cc.settled_focus(rows[:-1] + [rows[-2]], 6), "")  # settled on a non-final row
         self.assertNotEqual(cc.settled_focus(ok, 7), "")                  # walk shorter than the list
 
+    def test_sentinels_are_never_valid_observations(self):
+        rows = ["Audio: English, selected", "Audio: Spanish, not selected", "Subtitles: Off, selected",
+                "Subtitles: Spanish, not selected"]
+        for bad in ("<0 rows ringed>", "<2 rows ringed>", ""):
+            with self.subTest(bad):
+                self.assertNotEqual(cc.settled_focus(rows + [bad, bad], 5), "")
+                self.assertNotEqual(cc.settled_focus([bad] + rows + [rows[-1]], 5), "")
+
+    def test_ring_observation_needs_exactly_one_row_after_bounded_retries(self):
+        device = mock.Mock()
+        device.shell.return_value = ""
+        # A transient dump with no ring is re-dumped; the walk then proceeds only on exactly-one observations.
+        steps = [ROWS[0], None, ROWS[1], ROWS[1]]  # start, (press 1 -> transient empty dump, then row 1), press 2 -> same
+        dumps = iter([menu_dump(focused=ROWS[0]), menu_dump(), menu_dump(focused=ROWS[1]), menu_dump(focused=ROWS[1])])
+        with mock.patch.object(cc, "dump_ui", side_effect=lambda d: next(dumps)), mock.patch.object(cc.time, "sleep"):
+            with self.assertRaises(cc.es.Fail) as ctx:  # settles after 2 rows, but the list has 5
+                cc.traverse_down(device, 5)
+            self.assertIn("settled after 2 rows of 5", str(ctx.exception))
+        multi = "<hierarchy>" + "".join(
+            f'<node content-desc="{r}" package="{cc.es.APP_ID}" focused="true" bounds="[0,0][1,1]" />' for r in ROWS[:2]
+        ) + "</hierarchy>"
+        with mock.patch.object(cc, "dump_ui", return_value=multi), mock.patch.object(cc.time, "sleep"):
+            with self.assertRaises(cc.es.Fail):
+                cc.traverse_down(device, 5)
+        with mock.patch.object(cc, "dump_ui", return_value=menu_dump()), mock.patch.object(cc.time, "sleep"):
+            with self.assertRaises(cc.es.Fail):
+                cc.traverse_down(device, 5)
+
     def test_capture_walks_by_observed_focus_not_a_fixed_key_count(self):
         import inspect
         source = inspect.getsource(cc.playback_captures)

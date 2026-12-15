@@ -576,6 +576,8 @@ def settled_focus(sequence: list[str], rows: int) -> str:
     """"" when a D-pad DOWN walk ended on the last row and stayed there after one more DOWN: the ring visited rows in
     order without repeating until it stopped, then the final two observations are the same row, and the walk covered
     every row (headings are not focusable, so each press moves to the next row)."""
+    if not all(ROW_DESC.fullmatch(row) for row in sequence):
+        return f"an observation is not a real track row: {sequence}"
     if len(sequence) < 2 or sequence[-1] != sequence[-2]:
         return f"the ring never settled: {sequence}"
     visited = sequence[:-1]
@@ -593,8 +595,15 @@ def traverse_down(device: Device, rows: int) -> list[str]:
 
     Returns the observed ring rows: the starting row, then the row after each press. Fails with that sequence otherwise."""
     def ring() -> str:
-        found = ring_rows(dump_ui(device))
-        return found[0] if len(found) == 1 else f"<{len(found)} rows ringed>"
+        """The one ringed track row. Zero or several is a transient dump (or a real defect): re-dump a bounded number of
+        times, and only a dump with exactly one ringed row is an observation; otherwise fail, never a sentinel."""
+        found: list[str] = []
+        for _ in range(4):
+            found = ring_rows(dump_ui(device))
+            if len(found) == 1:
+                return found[0]
+            time.sleep(0.7)
+        raise fail(f"font scale {FONT_SCALES[1]} D-pad walk: expected exactly one ringed track row, saw {found}")
 
     sequence = [ring()]
     for _ in range(rows + 2):
