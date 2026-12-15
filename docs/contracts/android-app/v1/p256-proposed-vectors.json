@@ -1,0 +1,59 @@
+{
+  "schema": "conspect.android-app.p256-proposed-vectors/v1",
+  "status": "PROPOSED, NON-LIVE. Decisions are proposals for web#580; endpoint and issuer are NOT accepted.",
+  "warning": "PUBLIC TEST-ONLY synthetic vector from a throwaway software key (destroyed). NOT an Android Keystore key. No private key, credential or live endpoint is stored.",
+  "fixedClock": {
+    "now": 1798761600,
+    "maxSkewSeconds": 60
+  },
+  "demoOrigin": "https://demo.conspect.example",
+  "publicJwk": {
+    "crv": "P-256",
+    "kty": "EC",
+    "x": "BjF7h_Ox9ZfyITnETMB29JWkxi0IKll52cDQU3-W06g",
+    "y": "W93Y_VdfKGaXRtMedkSEdyuzJSDWsM6125s9T8SjyQc"
+  },
+  "jwkThumbprintRfc7638": "j8KkmgZZqJXRlfG4E48wsRppPXiiq7ZIOUybYcp2UiM",
+  "proposal": {
+    "text": "conspect.android-app.proposal/v1\nstatus=proposed\nroute=none\nendpoint=not-accepted\nissuer=not-accepted\n",
+    "sha256B64u": "znpjAY8EKGFxkEDKanhlt1GxL_N_qD5k1JKq4KTSn-I",
+    "sha256Hex": "ce7a63018f042861719040ca6a7865b751b12ff37fa83e64d492aae0a4d29fe2"
+  },
+  "accessTokenForAth": "proposed-test-access-token-not-a-secret",
+  "proposedNonce": "proposed-nonce-0001",
+  "signingInput": "eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2IiwiandrIjp7ImNydiI6IlAtMjU2Iiwia3R5IjoiRUMiLCJ4IjoiQmpGN2hfT3g5WmZ5SVRuRVRNQjI5SldreGkwSUtsbDUyY0RRVTMtVzA2ZyIsInkiOiJXOTNZX1ZkZktHYVhSdE1lZGtTRWR5dXpKU0RXc002MTI1czlUOFNqeVFjIn19.eyJodG0iOiJQT1NUIiwiaHR1IjoiaHR0cHM6Ly9kZW1vLmNvbnNwZWN0LmV4YW1wbGUvdjEvcHJvcG9zZWQvZWNobyIsImlhdCI6MTc5ODc2MTYwMCwianRpIjoicHJvcG9zZWQtcDI1Ni12ZWN0b3ItMSIsIm5vbmNlIjoicHJvcG9zZWQtbm9uY2UtMDAwMSIsImF0aCI6IlU5aFdmejh2SFIyWnl5OEJhR3ZwaktIZ0NxTmFFTjFFTVdtck5zYTEwb28iLCJwcm9wb3NhbF9zaGEyNTYiOiJ6bnBqQVk4RUtHRnhrRURLYW5obHQxR3hMX05fcUQ1azFKS3E0S1RTbi1JIn0",
+  "signature": {
+    "rawB64u": "HPTqf_mwaCfX70HiqRajmQR6PU3joSzlpkDCkpTzIH_m6d6u0DsJpcPaGEUCPfjunuTnO5l6stcR_DQ7V_wWww",
+    "derB64u": "MEUCIQD7Ro-eOJF6WFlTO3LsAt_DAoWPE5kj8IoxoqUVnP35hAIgfhtMoFrif6TZg7E-DnNTjIInhqVoCOgxgR7JF2q4IPE",
+    "derNote": "DER = ASN.1 SEQUENCE of two INTEGERs (Java Signature output); raw = fixed-width r||s, 32 bytes each (JWS ES256). Both are valid signatures over signingInput."
+  },
+  "negative": [
+    {
+      "id": "changed-proposal-bytes",
+      "mutation": "append 'x' to proposal.text",
+      "expect": "reject",
+      "reason": "sha256 differs from claim proposal_sha256"
+    },
+    {
+      "id": "changed-digest-claim",
+      "mutation": "replace the claim proposal_sha256 with the digest of changed bytes, keep signature",
+      "expect": "reject",
+      "reason": "signature no longer covers signingInput"
+    },
+    {
+      "id": "wrong-nonce",
+      "mutation": "expected nonce proposed-nonce-0002",
+      "expect": "reject"
+    },
+    {
+      "id": "wrong-ath",
+      "mutation": "verify against a different access token",
+      "expect": "reject"
+    },
+    {
+      "id": "flipped-signature-bit",
+      "mutation": "flip lowest bit of raw signature",
+      "expect": "reject"
+    }
+  ]
+}

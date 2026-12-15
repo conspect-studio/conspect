@@ -15,3 +15,12 @@ private scalar or compact proof is stored in this repository. Negative cases app
 The published `publicJwk` remains a public thumbprint test vector, independent of the ephemeral signing key; the test computes its RFC 7638 thumbprint at runtime.
 The verifier clock is fixed (`verifierClock.now`), cases are evaluated in file order against one replay cache, so
 `android-replayed-jti` must fail after `android-device-authorization` passed.
+
+## Proposed P-256 vectors (`p256-proposed-vectors.json`) — proposed, non-live
+
+Small public vector for web#580 review: fixed public JWK + RFC 7638 thumbprint, one ES256 signature in both fixed-width raw
+(`r||s`, 64 bytes) and DER form, fixed demo origin (`https://demo.conspect.example`) and fixed clock, a proposed `nonce`, `ath`, and
+`proposal_sha256` (SHA-256 of the exact proposal text bytes), plus five expected rejections (changed proposal bytes, changed digest claim,
+wrong nonce, wrong `ath`, flipped signature bit). Everything is **proposed**; the endpoint and issuer are **not accepted** and nothing is live.
+The vector was generated off-device by a throwaway software key that was destroyed. It is **not** an Android Keystore key and proves nothing
+about Keystore; no private key is checked in. Consumer test: `ProposedP256VectorsTest.kt`. A device Keystore check is not included.
