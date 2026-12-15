@@ -124,7 +124,7 @@ def expected_shots(form: str, with_optional: bool = False) -> list[str]:
     names = ["release-unlinked", *approval("100")]
     if PROFILES[form]["large_text"]:
         names += approval("200")
-    names += ["denied", "clear-block-confirm", "clear-block-cancelled", "clear-block-cleared",
+    names += ["linked-top", "denied", "clear-block-confirm", "clear-block-cancelled", "clear-block-cleared",
               "start-confirm", "start-cancelled", "forget-confirm", "forget-cancelled", "forget-forgotten", "fixture-sharing-state"]
     return [f"{form}-{n}.png" for n in names]
 
@@ -437,7 +437,24 @@ class Driver:
                     return nodes
                 direction(width, height)
                 time.sleep(1)
-        raise cc.fail(f"{why}: state not reached by scrolling either way")
+        raise cc.fail(f"{why}: state not reached by scrolling either way; last dump: {self.metrics(nodes)}")
+
+    @staticmethod
+    def metrics(nodes: list[dict]) -> str:
+        """Safe diagnostics only: counts, resource ids of this app, button labels from the fixed UI vocabulary, viewport span.
+
+        Free text from the screen is never printed; only labels that equal known copy are named, so nothing arbitrary leaks.
+        """
+        vocabulary = {norm(v).casefold(): k for k, v in TEXT.items()}
+        known = sorted({vocabulary[norm(n["text"]).casefold()] for n in nodes if norm(n["text"]).casefold() in vocabulary})
+        tops = [n["box"][1] for n in nodes] or [0]
+        bottoms = [n["box"][3] for n in nodes] or [0]
+        return json.dumps({"nodes": len(nodes), "textviews": sum(n["class"].endswith("TextView") for n in nodes),
+                           "buttons": [vocabulary.get(norm(n["text"]).casefold(), "other") for n in nodes if n["class"].endswith("Button")],
+                           "known_text_keys": known, "span_px": [min(tops), max(bottoms)],
+                           "partial_text_hits": {k: any(v.casefold() in n["text"].casefold() for n in nodes)
+                                                 for k, v in TEXT.items() if k in ("denied", "linked_title", "forget_button", "clear_button")},
+                           "ids": sorted({n["id"].split("/")[-1] for n in nodes if n["id"]})[:20]}, sort_keys=True)
 
     def size(self) -> tuple[int, int]:
         width, height, _ = cc.png_stats(cc.screencap(self.device))
@@ -609,17 +626,43 @@ def unlinked_ok(nodes: list[dict]) -> bool:
             and not is_linked(nodes) and not has_text(nodes, "fixture"))
 
 
+# A uiautomator dump holds only rows in the viewport, and the linked page is long: its "Linked" title is at the top while a
+# source's notice and its action sit lower. No single viewport holds both, so each state is judged by evidence that
+# really co-occurs: the pinned bar (always in view) plus the rows of its own region. "Linked" itself is judged at the top.
+def no_dialog(nodes: list[dict]) -> bool:
+    return not any(has_text(nodes, TEXT[k]) for k in ("clear_title", "forget_title", "start_title"))
+
+
+def linked_top_ok(nodes: list[dict]) -> bool:
+    """Top of the linked page: the exact "Linked" title, the pinned Forget action, no dialog, not unlinked or pending."""
+    return (is_linked(nodes) and button(nodes, TEXT["forget_button"]) is not None and no_dialog(nodes)
+            and not has_text(nodes, TEXT["unlinked_title"]) and not has_text(nodes, TEXT["pending_title"]))
+
+
 def linked_denied_ok(nodes: list[dict]) -> bool:
-    return (is_linked(nodes) and has_text(nodes, TEXT["denied"])
-            and button(nodes, TEXT["clear_button"]) is not None and button(nodes, TEXT["forget_button"]) is not None
-            and not has_text(nodes, TEXT["clear_title"]) and not has_text(nodes, TEXT["forget_title"]))
+    """The blocked source region: its blocked notice with Clear block beside it, the pinned Forget, still linked (not unlinked)."""
+    return (has_text(nodes, TEXT["denied"]) and button(nodes, TEXT["clear_button"]) is not None
+            and button(nodes, TEXT["forget_button"]) is not None and no_dialog(nodes)
+            and not has_text(nodes, TEXT["unlinked_title"]))
 
 
 def linked_cleared_ok(nodes: list[dict]) -> bool:
-    """Linked, the block gone (no Clear block button, no blocked text) and the camera back to its off default."""
-    return (is_linked(nodes) and not has_text(nodes, TEXT["denied"]) and button(nodes, TEXT["clear_button"]) is None
-            and has_text(nodes, "Camera is off") and button(nodes, TEXT["forget_button"]) is not None
-            and not has_text(nodes, TEXT["clear_title"]))
+    """The source region after a clear: no blocked notice and no Clear block, the camera at its off default, Forget pinned."""
+    return (not has_text(nodes, TEXT["denied"]) and button(nodes, TEXT["clear_button"]) is None
+            and has_text(nodes, "Camera is off") and button(nodes, TEXT["forget_button"]) is not None and no_dialog(nodes)
+            and not has_text(nodes, TEXT["unlinked_title"]))
+
+
+def forgotten_ok(nodes: list[dict]) -> bool:
+    return (has_text(nodes, TEXT["unlinked_title"]) and not is_linked(nodes) and button(nodes, TEXT["forget_button"]) is None
+            and not has_text(nodes, TEXT["forget_title"]))
+
+
+def sharing_fixture_ok(nodes: list[dict]) -> bool:
+    """The fixture sharing region: sharing copy and running copy, Stop pinned, no Start, not unlinked."""
+    return (has_text(nodes, TEXT["sharing"]) and has_text(nodes, TEXT["running"])
+            and button(nodes, TEXT["stop"]) is not None and button(nodes, TEXT["start"]) is None
+            and not has_text(nodes, TEXT["start_to"]) and no_dialog(nodes) and not has_text(nodes, TEXT["unlinked_title"]))
 
 
 def start_dialog_ok(nodes: list[dict]) -> bool:
@@ -636,20 +679,10 @@ def start_dialog_ok(nodes: list[dict]) -> bool:
 
 def started_nothing_ok(nodes: list[dict]) -> bool:
     """Back on the linked screen after Cancel: no dialog, no sharing or running copy, no Stop, the Start button still offered."""
-    return (is_linked(nodes) and not has_text(nodes, TEXT["start_title"]) and not has_text(nodes, TEXT["running"])
+    return (not has_text(nodes, TEXT["unlinked_title"]) and not has_text(nodes, TEXT["start_title"])
+            and not has_text(nodes, TEXT["running"])
             and not has_text(nodes, TEXT["sharing"] + " ") and button(nodes, TEXT["stop"]) is None
             and button(nodes, TEXT["start"]) is not None and has_text(nodes, "is chosen but not running"))
-
-
-def forgotten_ok(nodes: list[dict]) -> bool:
-    return (has_text(nodes, TEXT["unlinked_title"]) and not is_linked(nodes) and button(nodes, TEXT["forget_button"]) is None
-            and not has_text(nodes, TEXT["forget_title"]))
-
-
-def sharing_fixture_ok(nodes: list[dict]) -> bool:
-    return (is_linked(nodes) and has_text(nodes, TEXT["sharing"]) and has_text(nodes, TEXT["running"])
-            and button(nodes, TEXT["stop"]) is not None and button(nodes, TEXT["start"]) is None
-            and not has_text(nodes, TEXT["start_to"]) and not has_text(nodes, TEXT["forget_title"]))
 
 
 def dialog_ok(title: str, confirm: str):
@@ -682,6 +715,9 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
 
     f = drv.form
     drv.launch(FIXTURE, "denied")
+    drv.shot(f"{f}-linked-top", FIXTURE,
+             "fixture linked page, top: Linked title and the pinned Forget action; no dialog, not unlinked or pending",
+             linked_top_ok)
     drv.shot(f"{f}-denied", FIXTURE, "fixture linked state with a locally blocked camera", linked_denied_ok, seek=True)
     clear = drv.reveal(FIXTURE, TEXT["clear_button"])
     drv.tap(clear)

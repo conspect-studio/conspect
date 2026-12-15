@@ -205,9 +205,9 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(cs.body_texts(nodes), ["A", "B"])
 
     def test_every_form_has_an_exact_shot_set(self):
-        self.assertEqual(len(cs.expected_shots("phone")), 19)
-        self.assertEqual(len(cs.expected_shots("tablet")), 15)
-        self.assertEqual(len(cs.expected_shots("phone", True)), 21)
+        self.assertEqual(len(cs.expected_shots("phone")), 20)
+        self.assertEqual(len(cs.expected_shots("tablet")), 16)
+        self.assertEqual(len(cs.expected_shots("phone", True)), 22)
         self.assertTrue(any("200-approval-final" in n for n in cs.expected_shots("phone")))
         self.assertFalse(any("200-" in n for n in cs.expected_shots("tablet")))
         self.assertTrue(cs.any_optional_subset("phone", cs.expected_shots("phone")))
@@ -322,6 +322,42 @@ class SeekTests(unittest.TestCase):
         d = self.driver([top])
         with mock.patch.object(cs.time, "sleep"), self.assertRaises(cs.es.Fail):
             d.seek(cs.FIXTURE, lambda n: cs.has_text(n, cs.TEXT["denied"]), "denied")
+
+
+class ViewportPredicateTests(unittest.TestCase):
+    """The linked page is long: its title and a source's notice never share a viewport, so no predicate may demand both."""
+
+    def region(self, *rows):
+        return cs.ui_nodes(dump(*[(t, c, True, "[0,0][9,9]") for t, c in rows]))
+
+    def test_denied_state_is_judged_in_its_own_viewport_with_the_pinned_bar(self):
+        lower = self.region(("Blocked here. Clearing removes only x", T), ("Clear block", B), ("Forget this link", B))
+        self.assertTrue(cs.linked_denied_ok(lower))              # no "Linked" title in this viewport
+        self.assertFalse(cs.linked_top_ok(lower))                # and the top predicate does not pretend it is the top
+        top = self.region(("Linked", T), ("Forget this link", B))
+        self.assertTrue(cs.linked_top_ok(top))
+        self.assertFalse(cs.linked_denied_ok(top))
+
+    def test_mutually_exclusive_states_never_both_pass(self):
+        denied = self.region(("Blocked here. x", T), ("Clear block", B), ("Forget this link", B))
+        cleared = self.region(("Camera is off. It stays off.", T), ("Forget this link", B))
+        self.assertTrue(cs.linked_denied_ok(denied) and not cs.linked_cleared_ok(denied))
+        self.assertTrue(cs.linked_cleared_ok(cleared) and not cs.linked_denied_ok(cleared))
+        unlinked = self.region(("Not linked", T))
+        for check in (cs.linked_top_ok, cs.linked_denied_ok, cs.linked_cleared_ok, cs.sharing_fixture_ok):
+            self.assertFalse(check(unlinked))
+        self.assertTrue(cs.forgotten_ok(unlinked))
+        dialog = self.region(("Blocked here. x", T), ("Clear block", B), ("Forget this link", B), ("Clear this block?", T))
+        self.assertFalse(cs.linked_denied_ok(dialog))
+
+    def test_metrics_name_only_known_vocabulary_and_never_free_text(self):
+        nodes = cs.ui_nodes(dump(("Linked", T, True, "[0,10][9,20]"), ("SECRET-ops@example.test", T, True, "[0,30][9,40]"),
+                                 ("Forget this link", B, True, "[0,50][9,60]"), ("Weird", B, True, "[0,70][9,80]")))
+        out = cs.Driver.metrics(nodes)
+        self.assertNotIn("SECRET", out)
+        self.assertNotIn("Weird", out)
+        self.assertIn("forget_button", out)
+        self.assertIn("other", out)
 
 
 class NotClaimedTests(unittest.TestCase):
