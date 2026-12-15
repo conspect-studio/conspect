@@ -20,6 +20,17 @@
             android:name="com.google.android.gms.cast.tv.RECEIVER_OPTIONS_PROVIDER_CLASS_NAME"
             android:value="studio.conspect.cast.tv.CastReceiverOptionsProvider" />
 
+        <!-- Phone and tablet launcher (#850). No Cast filters here: LAUNCH/LOAD stay on MainActivity. -->
+        <activity
+            android:name=".link.ShellActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

@@ -177,3 +177,11 @@ a recording fake `adb`. No SDK, emulator or device is used. The cases cover tran
 oversize and checksum refusals), private staging, endpoint validation, the no-server path, the no-kill/no-start guarantee,
 serial and AVD identity, boot, feature and API checks, the launch resolve and start path, and instrumentation pass and fail
 parsing.
+
+## Unified client shell (#850, foundation slice)
+
+`studio.conspect.cast.tv.link`: a pure `LinkMachine` (unlinked → pending → linked; exact-rights review gate, TV/phone
+Back, default-off independent camera/mic selectors, sticky local denial, stop/forget/revoke) with a phone/tablet/TV
+`ShellScreen` and a `LAUNCHER` `ShellActivity`. The release runtime is always unlinked and says linking is not available:
+there is no network, storage, sensor or media code in it, pending web#580 / engine #689. Non-live fixtures live in test
+source and the debug-only `FixtureShellActivity` (`--es scenario approval|pending|linked|sharing|denied`).
