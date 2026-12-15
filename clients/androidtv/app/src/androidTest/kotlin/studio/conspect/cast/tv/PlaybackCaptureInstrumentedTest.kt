@@ -170,7 +170,7 @@ class PlaybackCaptureInstrumentedTest {
             row.getLocationOnScreen(loc); val top = loc[1]
             scroll!!.getLocationOnScreen(loc); val viewTop = loc[1]
             footer?.getLocationOnScreen(loc)
-            found = RowFit(top, top + row.height, viewTop, viewTop + scroll.height,
+            found = RowFit(top, top + row.height, viewTop, viewTop + (scroll.clipBounds?.bottom ?: scroll.height),
                 if (footer == null) Int.MAX_VALUE else loc[1], row.isFocused, row.contentDescription.toString())
         }
         found ?: throw AssertionError("no Subtitles: Spanish row in any window")
@@ -196,7 +196,7 @@ class PlaybackCaptureInstrumentedTest {
             footer = footerView
             val loc = IntArray(2)
             scroll.getLocationOnScreen(loc)
-            val viewportTop = loc[1]; val viewportBottom = loc[1] + scroll.height
+            val viewportTop = loc[1]; val viewportBottom = loc[1] + (scroll.clipBounds?.bottom ?: scroll.height)
             val views = ArrayList<android.view.View>()
             fun all(v: android.view.View) {
                 views += v

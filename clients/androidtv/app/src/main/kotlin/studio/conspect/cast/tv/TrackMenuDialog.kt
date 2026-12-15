@@ -112,7 +112,7 @@ class TrackMenuDialog(private val activity: Activity) {
 
         fun refreshFooter() {
             if (!overflow) return
-            val hidden = TrackMenu.hiddenBelow(rows.map { it.bottom }, scroll.scrollY, scroll.height)
+            val hidden = TrackMenu.hiddenBelow(rows.map { it.bottom }, scroll.windowBottom())
             val message = TrackMenu.moreBelow(hidden)
             val state = if (message == null) View.INVISIBLE else View.VISIBLE
             if (message != null) footer.text = "\u25BC $message"
@@ -204,20 +204,44 @@ class TrackMenuDialog(private val activity: Activity) {
         protected override fun computeScrollDeltaToGetChildRectOnScreen(rect: android.graphics.Rect): Int =
             TrackMenu.scrollDelta(spans(), list.height, height, scrollY, rect.top, rect.bottom)
 
+        fun windowBottom() = TrackMenu.visibleBottom(spans(), list.height, height, scrollY)
+
+        private fun pageTo(forward: Boolean): Boolean {
+            val target = TrackMenu.pageTarget(spans(), list.height, height, scrollY, forward)
+            if (target == scrollY) return false
+            smoothScrollTo(0, target)
+            return true
+        }
+
+        // Every way of paging (directional and generic accessibility actions, page keys) takes the one whole-row path.
         override fun performAccessibilityAction(action: Int, arguments: android.os.Bundle?): Boolean {
-            val forward = action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-            if (forward || action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
-                if (!isEnabled) return false
-                val target = TrackMenu.pageTarget(spans(), list.height, height, scrollY, forward)
-                if (target == scrollY) return false
-                smoothScrollTo(0, target)
-                return true
-            }
-            return super.performAccessibilityAction(action, arguments)
+            val forward = TrackMenu.pageForward(action) ?: return super.performAccessibilityAction(action, arguments)
+            return isEnabled && pageTo(forward)
+        }
+
+        override fun pageScroll(direction: Int): Boolean = pageTo(direction == View.FOCUS_DOWN)
+
+        /** D-pad Up/Down only move focus to the neighbouring row; the focus change then scrolls by whole rows. */
+        override fun arrowScroll(direction: Int): Boolean {
+            val current = findFocus()?.takeIf { it !== this && it.parent === list } ?: return false
+            val next = android.view.FocusFinder.getInstance().findNextFocus(this, current, direction) ?: return false
+            return next.requestFocus(direction)
+        }
+
+        override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+            super.onScrollChanged(l, t, oldl, oldt)
+            clip()
+        }
+
+        /** Clip the viewport to whole rows so the slack under the last whole row never shows a fragment of the next. */
+        private fun clip() {
+            if (height == 0 || list.childCount == 0) return
+            clipBounds = android.graphics.Rect(0, 0, width, windowBottom() - scrollY)
         }
 
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
             super.onLayout(changed, l, t, r, b)
+            clip()
             post { fitEnd() }
         }
 
@@ -226,7 +250,13 @@ class TrackMenuDialog(private val activity: Activity) {
             if (height == 0 || list.childCount == 0) return
             val base = list.getChildAt(list.childCount - 1).bottom + inset
             val want = inset + TrackMenu.endPadding(spans(), base, height)
-            if (list.paddingBottom != want) list.setPadding(list.paddingLeft, list.paddingTop, list.paddingRight, want)
+            if (list.paddingBottom != want) { list.setPadding(list.paddingLeft, list.paddingTop, list.paddingRight, want); return }
+            // Settled: keep the focused row wholly shown on a whole-row window (a resize clamp may have left a fragment).
+            var row = findFocus()
+            while (row != null && row.parent !== list) row = row.parent as? View
+            val d = row?.let { TrackMenu.scrollDelta(spans(), list.height, height, scrollY, it.top, it.bottom) } ?: 0
+            if (d != 0) scrollTo(0, scrollY + d)
+            clip()
         }
     }
 

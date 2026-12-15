@@ -131,9 +131,72 @@ class TrackMenuTest {
         assertEquals(0, back)
     }
 
-    @Test fun hiddenBelowCountsPartlyAndFullyHiddenRows() {
-        assertEquals(2, TrackMenu.hiddenBelow(listOf(100, 160, 270, 330, 390, 450), 0, 330) + 0 - 0)
-        assertEquals(3, TrackMenu.hiddenBelow(listOf(100, 160, 270, 330, 390, 450), 0, 300))
-        assertEquals(0, TrackMenu.hiddenBelow(listOf(100, 160), 0, 300))
+    @Test fun hiddenBelowCountsRowsNotWhollyInTheWindow() {
+        val bottoms = listOf(100, 160, 270, 330, 390, 450)
+        assertEquals(2, TrackMenu.hiddenBelow(bottoms, 330))
+        assertEquals(0, TrackMenu.hiddenBelow(listOf(100, 160), 300))
+    }
+
+    /** Asserts neither edge of the window cuts a span: the top starts on a span start, the bottom ends on a span end. */
+    private fun assertWhole(content: Int, viewport: Int, y: Int) {
+        assertEquals("top cuts a row at y=$y", 0, spans.count { it.top < y && y < it.bottom })
+        val bottom = TrackMenu.visibleBottom(spans, content, viewport, y)
+        assertEquals("bottom cuts a row at y=$y", 0, spans.count { it.top < bottom && bottom < it.bottom })
+    }
+
+    @Test fun visibleBottomStopsAtTheLastWholeRow() {
+        assertEquals(270, TrackMenu.visibleBottom(spans, 470, 300, 0))
+        assertEquals(450, TrackMenu.visibleBottom(spans, 450, 300, 170))
+        assertEquals(450, TrackMenu.visibleBottom(spans, 450, 500, 0))
+    }
+
+    @Test fun everySettledWindowShowsWholeRowsAtBothEdges() {
+        for (viewport in listOf(200, 250, 300, 350)) {
+            val content = 450 + TrackMenu.endPadding(spans, 450, viewport)
+            for (s in spans) {
+                val d = TrackMenu.scrollDelta(spans, content, viewport, 0, s.top, s.bottom)
+                assertWhole(content, viewport, d)
+                assertEquals(true, TrackMenu.visibleBottom(spans, content, viewport, d) >= s.bottom)
+            }
+        }
+    }
+
+    @Test fun bottomEdgeNeverLeavesAFragmentEvenAtTheEnd() {
+        val d = TrackMenu.scrollDelta(spans, 470, 300, 0, 390, 450)
+        assertWhole(470, 300, d)
+        assertEquals(450, TrackMenu.visibleBottom(spans, 470, 300, d)) // the last row ends the window
+    }
+
+    @Test fun resizeClampLeavingTopClippedIsCorrected() {
+        // a clamp left y=150 (mid-row, cutting 100-160); the focused row 100-160 must give a whole-row window
+        val d = TrackMenu.scrollDelta(spans, 450, 300, 150, 100, 160)
+        assertWhole(450, 300, 150 + d)
+        assertEquals(true, 150 + d <= 100)
+    }
+
+    @Test fun pageTargetsNeverLandMidRowForEitherDirectionAndEverySize() {
+        for (viewport in listOf(200, 250, 300)) {
+            val content = 450 + TrackMenu.endPadding(spans, 450, viewport)
+            val fwd = TrackMenu.pageTarget(spans, content, viewport, 0, true)
+            assertWhole(content, viewport, fwd)
+            assertEquals(true, fwd > 0)
+            var y = fwd
+            repeat(spans.size) {
+                val back = TrackMenu.pageTarget(spans, content, viewport, y, false)
+                assertWhole(content, viewport, back)
+                assertEquals(true, back < y || y == 0)
+                y = back
+            }
+            assertEquals(0, y) // paging back always reaches the top
+        }
+    }
+
+    @Test fun directionalAndGenericAccessibilityActionsShareOnePagePath() {
+        val n = android.view.accessibility.AccessibilityNodeInfo::class.java
+        assertEquals(true, TrackMenu.pageForward(n.getField("ACTION_SCROLL_FORWARD").getInt(null)))
+        assertEquals(false, TrackMenu.pageForward(n.getField("ACTION_SCROLL_BACKWARD").getInt(null)))
+        assertEquals(true, TrackMenu.pageForward(android.R.id.accessibilityActionScrollDown))
+        assertEquals(false, TrackMenu.pageForward(android.R.id.accessibilityActionScrollUp))
+        assertEquals(null, TrackMenu.pageForward(-1))
     }
 }

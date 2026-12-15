@@ -74,35 +74,59 @@ object TrackMenu {
     fun maxScroll(content: Int, viewport: Int) = maxOf(0, content - viewport)
 
     /**
-     * Scroll delta that brings the rectangle [rectTop, rectBottom] wholly into view and leaves the window starting on an
-     * anchor, so no row is ever cut at either edge. 0 when it is already wholly visible. Pure: the same inputs always
-     * give the same answer, whatever the previous scroll was.
+     * Bottom edge (list coordinates) of the whole-row window starting at [y]: the end of the last span that fits wholly,
+     * or the end of the content when it all fits. The viewport is clipped to here, so the slack below it is empty and
+     * never a row fragment.
      */
-    fun scrollDelta(spans: List<Span>, content: Int, viewport: Int, y: Int, rectTop: Int, rectBottom: Int): Int {
-        if (rectTop >= y && rectBottom <= y + viewport) return 0
-        val a = anchors(spans)
-        val target = if (rectBottom > y + viewport) {
-            val need = rectBottom - viewport
-            a.firstOrNull { it >= need && it <= rectTop } ?: rectTop
-        } else {
-            a.lastOrNull { it <= rectTop } ?: rectTop
-        }
-        val first = a.firstOrNull() ?: 0
-        val clamped = if (target <= first) 0 else minOf(target, maxScroll(content, viewport))
-        return clamped - y
+    fun visibleBottom(spans: List<Span>, content: Int, viewport: Int, y: Int): Int {
+        val limit = y + viewport
+        if (limit >= content) return spans.maxOfOrNull { it.bottom } ?: content
+        return spans.filter { it.bottom <= limit && it.bottom > y }.maxOfOrNull { it.bottom } ?: limit
     }
 
-    /** Where a page scroll (accessibility or paging key) from [y] lands: a whole-row window, forward or back. */
+    /** A scroll position that starts a window: an anchor (the first one is the very top), reachable within the range. */
+    private fun start(a: Int, first: Int, max: Int) = if (a <= first) 0 else minOf(a, max)
+
+    private fun starts(spans: List<Span>, content: Int, viewport: Int): List<Int> {
+        val a = anchors(spans)
+        val first = a.firstOrNull() ?: 0
+        val max = maxScroll(content, viewport)
+        return (a.map { start(it, first, max) } + 0).distinct().sorted()
+    }
+
+    /**
+     * Scroll delta to the whole-row window nearest to [y] that shows the rectangle [rectTop, rectBottom] wholly (top and
+     * bottom edges both on row boundaries). 0 when the current window already does. Pure: depends only on its inputs, so
+     * a resize or font change simply recomputes, and a mid-row position left by a clamp is corrected.
+     */
+    fun scrollDelta(spans: List<Span>, content: Int, viewport: Int, y: Int, rectTop: Int, rectBottom: Int): Int {
+        val best = starts(spans, content, viewport)
+            .filter { it <= rectTop && visibleBottom(spans, content, viewport, it) >= rectBottom }
+            .minWithOrNull(compareBy({ kotlin.math.abs(it - y) }, { it }))
+            ?: minOf(rectTop, maxScroll(content, viewport))
+        return best - y
+    }
+
+    /** Where a page scroll (any accessibility scroll action or paging key) from [y] lands: a whole-row window. */
     fun pageTarget(spans: List<Span>, content: Int, viewport: Int, y: Int, forward: Boolean): Int {
         val a = anchors(spans)
-        val max = maxScroll(content, viewport)
         val first = a.firstOrNull() ?: 0
-        val target = if (forward) {
-            a.lastOrNull { it > y && it <= y + viewport } ?: a.firstOrNull { it > y } ?: y
-        } else {
-            a.firstOrNull { it >= y - viewport && it < y } ?: a.lastOrNull { it < y } ?: y
+        val max = maxScroll(content, viewport)
+        if (forward) {
+            val hidden = spans.firstOrNull { it.bottom > visibleBottom(spans, content, viewport, y) } ?: return y
+            val t = a.lastOrNull { it <= hidden.top && it > y } ?: hidden.top
+            return maxOf(y, start(t, first, max))
         }
-        return if (target <= first) 0 else minOf(target, max)
+        val s = starts(spans, content, viewport)
+        val t = s.firstOrNull { it < y && visibleBottom(spans, content, viewport, it) >= y } ?: s.lastOrNull { it < y } ?: return y
+        return t
+    }
+
+    /** True for a forward/down page action, false for backward/up, null for any other accessibility action. */
+    fun pageForward(action: Int): Boolean? = when (action) {
+        android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, android.R.id.accessibilityActionScrollDown -> true
+        android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, android.R.id.accessibilityActionScrollUp -> false
+        else -> null
     }
 
     /** Extra bottom padding that makes the end of the scroll range an anchor (the last page starts on a whole row). */
@@ -113,6 +137,6 @@ object TrackMenu {
         return boundary - need
     }
 
-    /** Rows partly or wholly below the viewport [y, y + viewport]; the number the footer shows. */
-    fun hiddenBelow(rowBottoms: List<Int>, y: Int, viewport: Int): Int = rowBottoms.count { it > y + viewport + 1 }
+    /** Rows not wholly inside the visible window ending at [visibleBottom] (list coordinates); the number the footer shows. */
+    fun hiddenBelow(rowBottoms: List<Int>, visibleBottom: Int): Int = rowBottoms.count { it > visibleBottom + 1 }
 }
