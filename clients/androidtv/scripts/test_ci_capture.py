@@ -524,7 +524,9 @@ class PlaybackTests(unittest.TestCase):
         base = pathlib.Path(__file__).resolve().parents[1] / "app/src/main/kotlin/studio/conspect/cast/tv/"
         dialog = (base / "TrackMenuDialog.kt").read_text()
         self.assertIn("computeScrollDeltaToGetChildRectOnScreen", dialog)
-        self.assertIn("ACTION_SCROLL_FORWARD", dialog)
+        self.assertIn("TrackMenu.pageForward(action)", dialog)  # directional and generic actions share one page path
+        self.assertIn("override fun pageScroll", dialog)
+        self.assertIn("override fun arrowScroll", dialog)
         self.assertIn("TrackMenu.endPadding", dialog)   # re-derived from the current viewport on every layout
         self.assertNotIn("scrollTo(0, cut.bottom)", dialog)  # the old post-hoc snap is gone
         self.assertNotIn("scroll.post", dialog)
