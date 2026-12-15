@@ -78,7 +78,7 @@ export function RecordView({ record }: { record: VisionRecord }): JSX.Element {
         <h3 id="vision-text" className="text-lg font-semibold">
           <Trans>Text</Trans>
         </h3>
-        {record.text.length ? (
+        {record.ocr_skipped ? <p><Trans>Text recognition was off for this frame.</Trans></p> : record.text.length ? (
           <ul className="mt-2">
             {record.text.map((item, i) => (
               <li dir="auto" key={`${String(i)}-${item.string}`}>{item.string}</li>

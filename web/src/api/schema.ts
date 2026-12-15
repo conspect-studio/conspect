@@ -11001,6 +11001,8 @@ export interface components {
             query?: string;
             save?: boolean;
             semantic?: boolean;
+            /** @description Skip text recognition for manual inspection only. Watch always includes OCR. */
+            skip_ocr?: boolean;
             /** Format: int64 */
             start_ms?: number | null;
             token?: string;
@@ -22950,7 +22952,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Source-scoped metadata; inspect also returns the exact JPEG as base64 */
+            /** @description JSON includes the inspected JPEG as base64. With Accept: application/vnd.conspect.inspection.v1, inspect streams two u32 big-endian length-prefixed records: exact JPEG then UTF-8 JSON metadata or a terminal status object */
             200: {
                 headers: {
                     [name: string]: unknown;

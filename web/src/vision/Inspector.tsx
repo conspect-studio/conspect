@@ -37,6 +37,23 @@ function OverlayToggle({ label, checked, onChange, disabled }: OverlayToggleProp
   );
 }
 
+// Revoke each URL when its owner changes. Never pair a previous URL with new boxes.
+function FrozenPicture({ jpeg }: { jpeg: Inspection['jpeg'] }): JSX.Element {
+  const { t } = useLingui();
+  const ref = useRef<HTMLImageElement>(null);
+  useEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    const url = typeof jpeg === 'string' ? `data:image/jpeg;base64,${jpeg}` : URL.createObjectURL(jpeg);
+    node.src = url;
+    return () => {
+      node.removeAttribute('src');
+      if (typeof jpeg !== 'string') URL.revokeObjectURL(url);
+    };
+  }, [jpeg]);
+  return <img ref={ref} alt={t`Frozen inspection frame`} className="block h-auto w-full" />;
+}
+
 export function Inspector({
   source,
   onLock,
@@ -45,10 +62,12 @@ export function Inspector({
   onLock: (locked: boolean) => void;
 }): JSX.Element {
   const { t } = useLingui();
+  const [skipOcr, setSkipOcr] = useState(false);
   const [fields, setFields] = useState(false);
   const [language, setLanguage] = useState('en');
   const [labels, setLabels] = useState('');
   const [frame, setFrame] = useState<Inspection>();
+  const [preview, setPreview] = useState<Blob>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<number>();
   const [boxes, setBoxes] = useState(true);
@@ -88,11 +107,26 @@ export function Inspector({
       setError(undefined);
       setBusy(true);
       if (!save) setFrame(undefined);
+      // Capture can take 4.5 s, then the broker allows 47 s. Include network slack.
+      const deadline = window.setTimeout(() => {
+        if (active.current !== controller || controller.signal.aborted) return;
+        controller.abort();
+        active.current = undefined;
+        setBusy(false);
+        setPreview(undefined);
+        setFrame(undefined);
+        setError(504);
+        if (save) {
+          setWatching(false);
+          setStopped({ at: Date.now(), reason: 'error' });
+        }
+      }, 60_000);
       try {
-        const value =
-          fields || language !== 'en'
-            ? await inspect(source, labelList, save, controller.signal, fields, language)
-            : await inspect(source, labelList, save, controller.signal);
+        const value = await inspect(source, labelList, save, controller.signal, fields, language, (jpeg) => {
+          if (controller.signal.aborted) return;
+          setFrame(undefined);
+          setPreview(jpeg);
+        }, !save && !fields && skipOcr);
         if (controller.signal.aborted) return undefined;
         setSelected(undefined);
         setFrame(value);
@@ -108,15 +142,18 @@ export function Inspector({
         }
         return undefined;
       } finally {
+        window.clearTimeout(deadline);
         if (active.current === controller) {
+          setPreview(undefined);
           active.current = undefined;
           setBusy(false);
         }
       }
     },
-    [labelList, source, fields, language],
+    [labelList, source, fields, language, skipOcr],
   );
   const stop = useCallback((reason: 'manual' | 'hidden') => {
+    setPreview(undefined);
     if (watching) setStopped({ at: Date.now(), reason });
     active.current?.abort();
     active.current = undefined;
@@ -125,7 +162,7 @@ export function Inspector({
   }, [watching]);
   useEffect(() => {
     const hide = (): void => {
-      if (document.hidden) stop('hidden');
+      if (document.hidden && watching) stop('hidden');
     };
     document.addEventListener('visibilitychange', hide);
     const exit = (): void => { stop('hidden'); };
@@ -134,7 +171,7 @@ export function Inspector({
       document.removeEventListener('visibilitychange', hide);
       window.removeEventListener('pagehide', exit);
     };
-  }, [stop]);
+  }, [stop, watching]);
   useEffect(() => {
     onLock(locked);
   }, [locked, onLock]);
@@ -190,7 +227,7 @@ export function Inspector({
     };
   }, [watching, interval, phrase, sample]);
   const date = (ms: number): string => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
-  const image = frame ? `data:image/jpeg;base64,${frame.jpeg}` : undefined;
+  const image = frame?.jpeg ?? preview;
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-end gap-3">
@@ -232,6 +269,12 @@ export function Inspector({
             if (!locked) setFields(value);
           }}
         />
+        <OverlayToggle
+          disabled={locked || fields}
+          label={t`Skip text for faster manual inspection`}
+          checked={!fields && !watching && skipOcr}
+          onChange={setSkipOcr}
+        />
         <Button
           onClick={() => {
             void sample(false);
@@ -272,7 +315,7 @@ export function Inspector({
       </div>
       {!busy && !error && !frame && validLabels && (
         <p className="text-sm text-muted-foreground">
-          <Trans>Inspect one frame from {source}. Results appear here in about 10–30 seconds.</Trans>
+          <Trans>The picture from {source} appears first. Analysis follows on the same frame.</Trans>
         </p>
       )}
       {!validLabels && (
@@ -287,7 +330,9 @@ export function Inspector({
       )}
       {error && (
         <p role="alert" className="vision-error">
-          {error === 503 ? (
+          {error === 504 ? (
+            <Trans>Analysis timed out. Check the input and retry.</Trans>
+          ) : error === 503 ? (
             <Trans>Local vision is unavailable. Check the worker with your administrator.</Trans>
           ) : error === 409 ? (
             <Trans>Waiting for a fresh frame. Check the input and retry.</Trans>
@@ -325,12 +370,12 @@ export function Inspector({
           </Button>
         </div>
       )}
-      {frame && image && (
+      {image && (
         <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(18rem,1fr)]">
           <section className="min-w-0 rounded-lg border bg-card p-4">
             <div className="relative mx-auto w-full">
-              <img src={image} alt={t`Frozen inspection frame`} className="block h-auto w-full" />
-              <Overlay
+              <FrozenPicture jpeg={image} />
+              {frame && <Overlay
                 record={frame.record}
                 width={1000}
                 height={1000}
@@ -339,8 +384,9 @@ export function Inspector({
                 textRegions={textRegions}
                 selectedId={selected}
                 onSelect={setSelected}
-              />
+              />}
             </div>
+            {frame && <>
             <p className="mt-3 text-sm text-muted-foreground">
               <Trans>
                 Frozen · {frame.source} · Captured {date(frame.utc_ms)} UTC
@@ -355,10 +401,11 @@ export function Inspector({
             <div className="mt-3 flex flex-wrap gap-2">
               <OverlayToggle label={t`Boxes`} checked={boxes} onChange={setBoxes} />
               <OverlayToggle label={t`Masks`} checked={masks} onChange={setMasks} />
-              <OverlayToggle label={t`Text regions`} checked={textRegions} onChange={setTextRegions} />
+              {!frame.record.ocr_skipped && <OverlayToggle label={t`Text regions`} checked={textRegions} onChange={setTextRegions} />}
             </div>
+            </>}
           </section>
-          <section className="min-w-0 rounded-lg border bg-card p-4 lg:max-h-[36rem] lg:overflow-y-auto">
+          {frame && <section className="min-w-0 rounded-lg border bg-card p-4 lg:max-h-[36rem] lg:overflow-y-auto">
             <p className="mb-3 text-sm text-muted-foreground"><Trans>Predictions can be wrong. Check attributes and labels against the frozen picture.</Trans></p>
             <h3 className="font-semibold">
               <Trans>Object selection</Trans>
@@ -388,7 +435,7 @@ export function Inspector({
             <div className="mt-4 border-t pt-3">
               <RecordView record={frame.record} />
             </div>
-          </section>
+          </section>}
         </div>
       )}
       <section className="rounded-lg border bg-card p-4">

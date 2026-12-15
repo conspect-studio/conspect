@@ -86,8 +86,100 @@ def test_oversized_image_rejected_before_inference(monkeypatch: pytest.MonkeyPat
         model.describe(oversized.getvalue(), [])
 
 
+def test_prepares_rgb_bytes_once_for_both_wrapper_calls() -> None:
+    class MirageStub:
+        def __init__(self) -> None:
+            self.describe_call = None
+            self.extract_call = None
+
+        def describe(self, image: bytes, **kwargs: object) -> list[str]:
+            self.describe_call = (image, kwargs)
+            return []
+
+        def extract(self, image: bytes, schema: dict[str, object], **kwargs: object) -> dict[str, object]:
+            self.extract_call = (image, schema, kwargs)
+            return {"form": {}}
+
+    model = object.__new__(Models)
+    stub = MirageStub()
+    model._mirage = stub
+    result = model.describe(_jpeg(), ["label"], fields=True)
+
+    assert stub.describe_call is not None and stub.extract_call is not None
+    packed, describe_args = stub.describe_call
+    extract_packed, _schema, extract_args = stub.extract_call
+    assert packed is extract_packed
+    assert isinstance(packed, bytes) and len(packed) == 48 * 32 * 3
+    assert (describe_args["width"], describe_args["height"]) == (48, 32)
+    assert (extract_args["width"], extract_args["height"]) == (48, 32)
+    assert result["classification"] == {"value": None, "probabilities": {"label": 0.0}}
+
+
+def test_non_dict_mirage_results_are_handled() -> None:
+    class MirageStub:
+        def describe(self, image: bytes, **kwargs: object) -> list[str]:
+            return []
+
+        def extract(self, image: bytes, schema: dict[str, object], **kwargs: object) -> list[str]:
+            return []
+
+    model = object.__new__(Models)
+    model._mirage = MirageStub()
+    result = model.describe(_jpeg(), ["label"])
+    assert result["classification"] == {"value": None, "probabilities": {"label": 0.0}}
+    assert result["objects"] == [] and result["text"] == []
+
+
 def test_invalid_text_rejected() -> None:
     model = object.__new__(Models)
     for text in ("", " " , "x" * 32769, None):
         with pytest.raises(ValueError):
             model.embed(text)
+
+
+def test_no_native_models_resident_until_needed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+    import cactus
+    vision = Mock()
+    vision.return_value.describe.return_value = {'scene': {'setting': 'studio'}}
+    text = Mock()
+    text.return_value.embed.return_value = [1.0] + [0.0] * 3071
+    monkeypatch.setattr(cactus, 'Mirage', vision)
+    monkeypatch.setattr(cactus, 'Needle', text)
+    model = _models()
+    vision.assert_not_called()
+    text.assert_not_called()
+    for _ in range(2):
+        model.describe(_jpeg(), [])
+    vision.assert_called_once()
+    text.assert_not_called()
+    for _ in range(2):
+        model.embed('sports')
+    text.assert_called_once()
+
+
+def test_embedding_process_failure_releases_dead_instance(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+    import cactus
+    dead, healthy = Mock(), Mock()
+    dead.embed.side_effect = RuntimeError('worker stopped')
+    healthy.embed.return_value = [1.0] + [0.0] * 3071
+    monkeypatch.setattr(cactus, 'Needle', Mock(side_effect=[dead, healthy]))
+    model = _models()
+    with pytest.raises(RuntimeError, match='worker stopped'):
+        model.embed('first')
+    dead.close.assert_called_once()
+    assert len(model.embed('second')) == 12288
+
+
+def test_manual_no_ocr_omits_native_section_and_marks_metadata() -> None:
+    from unittest.mock import Mock
+    model = object.__new__(Models)
+    model._mirage = Mock()
+    model._mirage.describe.return_value = {'scene': {'setting': 'studio'}}
+    quick = model.describe(_jpeg(), [], skip_ocr=True)
+    assert 'text' not in model._mirage.describe.call_args.kwargs['sections']
+    assert quick['ocr_skipped'] and quick['text'] == []
+    full = model.describe(_jpeg(), [])
+    assert 'text' in model._mirage.describe.call_args.kwargs['sections']
+    assert 'ocr_skipped' not in full
