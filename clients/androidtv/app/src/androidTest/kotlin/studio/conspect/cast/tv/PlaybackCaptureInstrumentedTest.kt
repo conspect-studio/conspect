@@ -37,6 +37,13 @@ class PlaybackCaptureInstrumentedTest {
         const val ACK_FILE = "capture-ack"
     }
 
+    /** In the debug TARGET app's private files (studio.conspect.cast.tv): the host reaches it with `run-as` on that package. */
+    private fun ackFile(): java.io.File {
+        val dir = instrumentation.targetContext.filesDir
+        dir.mkdirs()
+        return java.io.File(dir, ACK_FILE)
+    }
+
     private fun status(phase: String, vararg extra: Pair<String, String>) {
         val b = Bundle()
         b.putString("conspect_phase", phase)
@@ -82,7 +89,7 @@ class PlaybackCaptureInstrumentedTest {
         val token = requireNotNull(args().getString("feedToken"))
         val load = ParsedLoad("http://127.0.0.1:$port", token) // the debug network config allows this host only
 
-        java.io.File(instrumentation.context.filesDir, ACK_FILE).delete() // a stale acknowledgement never counts
+        ackFile().delete() // a stale acknowledgement never counts
         val target = instrumentation.targetContext
         val activity: Activity = instrumentation.startActivitySync(
             Intent(target, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
@@ -141,8 +148,8 @@ class PlaybackCaptureInstrumentedTest {
                 "frames_at_switch" to "${atSwitch.rendered}", "frames" to "${after.rendered}",
             )
             // The activity stays open until the host has taken its screenshot and touched the acknowledgement file
-            // (`run-as` this test package), or 120 s pass. Nothing here is read from the app or the network.
-            val ack = java.io.File(instrumentation.context.filesDir, ACK_FILE)
+            // (`run-as` the debug target package), or 120 s pass. Nothing here is read from the app or the network.
+            val ack = ackFile()
             waitFor("the host's capture acknowledgement", 120) { ack.exists() }
             ack.delete()
         } finally {

@@ -531,7 +531,7 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
                                     position_ms_at_switch=int(switched["position_ms_at_switch"]),
                                     frames=[int(switched["frames_at_switch"]), int(switched["frames"])],
                                     selected_row_observed_before_pick=before_pick))
-        device.shell("run-as", es.TEST_APP_ID, "touch", "files/capture-ack")  # lets the test, and the activity, finish
+        device.shell("run-as", es.APP_ID, "sh", "-c", "mkdir -p files && touch files/capture-ack")  # lets the test, and the activity, finish
         instrument.finish()
         return {
             "kind": "Android-local controlled input; NOT end-to-end Cast sender proof",

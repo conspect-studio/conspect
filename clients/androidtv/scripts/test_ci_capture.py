@@ -494,6 +494,12 @@ class FeedTests(unittest.TestCase):
         self.assertLess(source.index("PLAYBACK_SHOTS[2]"), source.index("capture-ack"))
         self.assertLess(source.index("capture-ack"), source.index("instrument.finish()"))
         self.assertNotIn("focused", source)
+        self.assertIn('"run-as", es.APP_ID', source)  # the debug target app, whose UID the instrumentation runs as
+        self.assertNotIn("run-as\", es.TEST_APP_ID", source)
+        test = (pathlib.Path(__file__).resolve().parents[1] / "app/src/androidTest/kotlin/studio/conspect/cast/tv/"
+                "PlaybackCaptureInstrumentedTest.kt").read_text()
+        self.assertIn("instrumentation.targetContext.filesDir", test)
+        self.assertNotIn("instrumentation.context.filesDir", test)
 
 
 class RefusalTests(unittest.TestCase):
