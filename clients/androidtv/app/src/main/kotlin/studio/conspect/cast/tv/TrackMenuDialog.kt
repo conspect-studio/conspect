@@ -218,21 +218,39 @@ class TrackMenuDialog(private val activity: Activity) {
             return row
         }
 
-        /** Move input focus to a row wholly inside the current window (the focused one if it already is). */
-        private fun focusVisibleRow() {
-            val bottom = windowBottom()
-            fun whole(v: View) = v.isFocusable && v.top >= scrollY && v.bottom <= bottom
-            focusedRow()?.takeIf(::whole)?.let { return }
-            (0 until list.childCount).map { list.getChildAt(it) }.firstOrNull(::whole)?.requestFocus()
+        /** Focusable rows wholly inside the window starting at [y] (headings are not focusable). */
+        private fun wholeRows(y: Int): List<View> {
+            val bottom = TrackMenu.visibleBottom(spans(), list.height, height, y)
+            return (0 until list.childCount).map { list.getChildAt(it) }
+                .filter { it.isFocusable && it.top >= y && it.bottom <= bottom }
         }
 
+        /**
+         * One page move. The target page is computed first and must contain a whole focusable row: otherwise nothing
+         * moves and the call reports failure. The previous focus is kept when it is on the new page, else the nearest
+         * whole row to the direction of travel takes it, so CENTER can never activate a row that is not on screen.
+         */
         private fun pageTo(forward: Boolean): Boolean {
             val target = TrackMenu.pageTarget(spans(), list.height, height, scrollY, forward)
             if (target == scrollY) return false
+            val rows = wholeRows(target)
+            if (rows.isEmpty()) return false
+            val keep = focusedRow()?.takeIf { it in rows }
             scrollTo(0, target)
             clip()
-            focusVisibleRow()
+            (keep ?: if (forward) rows.first() else rows.last()).requestFocus()
             return true
+        }
+
+        /** PAGE_UP/PAGE_DOWN are routed here explicitly: stock ScrollView only pages on them from API 34. */
+        override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+            val forward = when (event.keyCode) {
+                android.view.KeyEvent.KEYCODE_PAGE_DOWN -> true
+                android.view.KeyEvent.KEYCODE_PAGE_UP -> false
+                else -> return super.dispatchKeyEvent(event)
+            }
+            if (event.action == android.view.KeyEvent.ACTION_DOWN && event.repeatCount == 0) pageTo(forward)
+            return true // consumed on every API level, so API 34+ cannot page a second time
         }
 
         // Every way of paging (directional and generic accessibility actions, page keys) takes the one whole-row path.

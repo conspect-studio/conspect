@@ -20,7 +20,7 @@ import org.robolectric.annotation.Config
 
 /** The real dialog on the real framework ScrollView: visible focus, activation and framework ordering (#849). */
 @RunWith(RobolectricTestRunner::class)
-@Config(qualifiers = "w640dp-h400dp-mdpi")
+@Config(qualifiers = "w640dp-h400dp-mdpi", sdk = [33]) // API 33: stock ScrollView does not dispatch PAGE_UP/DOWN to pageScroll
 class TrackMenuDialogTest {
     private val picked = ArrayList<String>()
 
@@ -126,5 +126,46 @@ class TrackMenuDialogTest {
             assertSettled(scroll)
             focusedWhollyVisible(scroll)
         }
+    }
+
+    private fun resizeTo(scroll: ScrollView, h: Int) {
+        val lp = scroll.layoutParams as LinearLayout.LayoutParams
+        lp.weight = 0f; lp.height = h
+        scroll.layoutParams = lp
+        scroll.measure(View.MeasureSpec.makeMeasureSpec(scroll.width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+        scroll.layout(scroll.left, scroll.top, scroll.right, scroll.top + h)
+        idle()
+    }
+
+    @Test fun tinyViewportWhereHeadingAndRowFitSeparatelyNeverMovesToAHeadingOnlyPage() {
+        val (dialog, scroll) = open()
+        val list = list(scroll)
+        val heading = list.getChildAt(0)
+        val row = list.getChildAt(1)
+        resizeTo(scroll, row.height + heading.height - 2) // each fits, the two together do not
+        repeat(30) {
+            val y = scroll.scrollY
+            val before = scroll.findFocus()
+            val handled = dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_DOWN))
+            idle()
+            assertTrue(handled)
+            assertSettled(scroll)
+            if (scroll.scrollY == y) assertTrue("no motion keeps the previous focus", scroll.findFocus() === before)
+            focusedWhollyVisible(scroll)
+        }
+        repeat(30) {
+            dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PAGE_UP)); idle()
+            assertSettled(scroll)
+            focusedWhollyVisible(scroll)
+        }
+        assertEquals(false, scroll.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, null) && scroll.scrollY > 0)
+    }
+
+    @Test fun otherAccessibilityActionsStillReachTheFrameworkDelegation() {
+        val (_, scroll) = open()
+        // not a page action: not consumed by the paging path, so the framework's own handling decides (and does not page)
+        val y = scroll.scrollY
+        scroll.performAccessibilityAction(AccessibilityNodeInfo.ACTION_FOCUS, null)
+        assertEquals(y, scroll.scrollY)
     }
 }
