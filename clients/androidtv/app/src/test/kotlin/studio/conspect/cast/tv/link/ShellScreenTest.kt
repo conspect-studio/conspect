@@ -91,4 +91,55 @@ class ShellScreenTest {
         acc.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DPAD_CENTER))
         assertTrue(ev.none { it is LinkEvent.Accept })
     }
+
+    private fun key(action: Int, code: Int, flags: Int = 0, t: Long = 0, repeat: Int = 0) =
+        android.view.KeyEvent(t, t, action, code, repeat, 0, 1, 0, flags, 0)
+
+    @Test fun tvCancelledUpDoesNotAcceptButCleanPressDoes() {
+        val ev = mutableListOf<LinkEvent>()
+        val s = screen(FormFactor.TV, ev); s.render(LinkFixtures.reviewedAll(), true); s.updateAccept(true)
+        val acc = all(s.root).filterIsInstance<Button>().first { it.text == "Accept" }
+        val c = android.view.KeyEvent.KEYCODE_DPAD_CENTER
+        acc.onFocusChangeListener.onFocusChange(acc, true) // the real listener, as the framework calls it
+        android.os.SystemClock.setCurrentTimeMillis(android.os.SystemClock.uptimeMillis() + 1500)
+        val now = android.os.SystemClock.uptimeMillis()
+        acc.dispatchKeyEvent(key(android.view.KeyEvent.ACTION_DOWN, c, 0, now))
+        acc.dispatchKeyEvent(key(android.view.KeyEvent.ACTION_UP, c, android.view.KeyEvent.FLAG_CANCELED, now))
+        assertTrue(ev.none { it is LinkEvent.Accept })
+        acc.dispatchKeyEvent(key(android.view.KeyEvent.ACTION_UP, c, 0, now)) // a stray up after cancel
+        assertTrue(ev.none { it is LinkEvent.Accept })
+        acc.dispatchKeyEvent(key(android.view.KeyEvent.ACTION_DOWN, c, 0, now))
+        acc.dispatchKeyEvent(key(android.view.KeyEvent.ACTION_UP, c, 0, now))
+        assertEquals(1, ev.count { it is LinkEvent.Accept })
+    }
+
+    @Test fun maximalLabelAndIdInShortViewportCanBeFullyReadAndAccepted() {
+        val label = "L".repeat(256); val id = "I".repeat(256)
+        val o = Offer("a", "ops@example.test", "Org", listOf(InstanceOffer(id, label, setOf(Right.SCREEN, Right.CAMERA, Right.MICROPHONE))))
+        RuntimeEnvironment.setFontScale(2f)
+        var st = LinkState(offer = o)
+        lateinit var s: ShellScreen
+        s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, false, {}) { e ->
+            st = LinkMachine.reduce(st, e).state; s.updateAccept(st.canAccept)
+        }
+        s.render(st, true)
+        val scroll = s.root.getChildAt(0) as android.widget.ScrollView
+        val w = 400; val h = 300
+        s.root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+        s.root.layout(0, 0, w, h)
+        val body = scroll.getChildAt(0) as ViewGroup
+        val total = body.height
+        assertTrue("content must exceed the viewport", total > scroll.height)
+        val text = all(body).filterIsInstance<TextView>().map { it.text.toString() }.joinToString("\n")
+        assertTrue(text.contains(label) && text.contains(id)) // never truncated
+        assertFalse(st.canAccept)
+        // Jump straight to the end: tall rows were skipped, so Accept stays disabled.
+        scroll.scrollTo(0, total - scroll.height)
+        assertFalse(st.canAccept)
+        // Walk back up and then through in half-viewport steps: every row is then fully seen.
+        var y = 0
+        while (y <= total) { scroll.scrollTo(0, y); y += scroll.height / 2 }
+        scroll.scrollTo(0, total - scroll.height)
+        assertTrue(st.canAccept)
+    }
 }

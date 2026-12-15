@@ -33,6 +33,7 @@ class PressGuard(private val holdMs: Long) {
 
     fun onFocus(nowMs: Long) { focusedAt = nowMs; armed = false }
     fun onFocusLost() { focusedAt = null; armed = false }
+    fun cancel() { armed = false }
 
     fun onKeyDown(nowMs: Long, repeat: Boolean, deviceId: Int, keyCode: Int) {
         val f = focusedAt
