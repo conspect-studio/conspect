@@ -286,41 +286,73 @@ class ShellScreen(
     private var current = LinkState()
     private var startDialog: AlertDialog? = null
 
+    /** Identity of the one armed confirmation. Bumped on every show, detach, render and dismissal. */
+    private var dialogToken = 0
+
     /**
-     * Start asks first. The dialog shows the exact label, ID and chosen sources in a scrolling body; its Start button
-     * stays disabled until the whole destination block has been in view, and it commits only if the selection is
-     * still the one it showed. Cancel (focused first), a rebuild or any change emits nothing.
+     * Start asks first. The dialog shows the exact label, ID and chosen sources in a scrolling body. Its Start button
+     * is armed by a manual listener (no framework auto-dismiss/queue) and enabled only while the whole target block
+     * has been seen in the *current* layout; any size change withdraws the evidence and disables it again. It
+     * commits only if this exact dialog is still the live one, the render generation is unchanged, and the current
+     * selection still equals the shown snapshot (destination, ID text and sources).
      */
     private fun confirmStart(dest: InstanceOffer, sources: Set<SourceKind>) {
-        startDialog?.dismiss()
+        closeStartDialog()
+        val token = dialogToken
+        val shownGeneration = generation
         val names = sources.joinToString(" + ") { context.getString(if (it == SourceKind.CAMERA) R.string.shell_camera else R.string.shell_microphone) }
-        val target = tv(context.getString(R.string.shell_start_confirm_target, dest.label, dest.id), 18f, FG, true).apply { tag = "target" }
+        val snapshotText = context.getString(R.string.shell_start_confirm_target, dest.label, dest.id)
+        val target = tv(snapshotText, 18f, FG, true).apply { tag = "target" }
         val what = tv(context.getString(R.string.shell_start_confirm_sources, names), 16f, MUTED, false)
         val col = column().apply { setPadding(dp(20), dp(8), dp(20), dp(8)); addView(what); addView(target) }
         val scroll = ScrollView(context).apply { addView(col) }
         val d = AlertDialog.Builder(context, R.style.ShellDialog).setTitle(R.string.shell_start_confirm_title).setView(scroll)
             .setNegativeButton(R.string.shell_cancel, null)
-            .setPositiveButton(R.string.shell_start) { _, _ ->
-                val c = current
-                val same = c.destination == dest.id &&
-                    c.selected.filter { it.instanceId == dest.id }.map { it.kind }.toSet() == sources && c.active == null
-                if (same) sink(LinkEvent.Start(dest.id, true))
-            }.create()
-        d.setOnDismissListener { if (startDialog === d) startDialog = null }
+            .setPositiveButton(R.string.shell_start, null) // real handler is installed after show()
+            .create()
         startDialog = d
+        d.setOnDismissListener { if (startDialog === d) { dialogToken++; startDialog = null } }
         d.show()
         val cancel = d.getButton(AlertDialog.BUTTON_NEGATIVE); val ok = d.getButton(AlertDialog.BUTTON_POSITIVE)
         for (b in listOfNotNull(cancel, ok)) { b.isAllCaps = false; b.setTextColor(if (b === ok) ON_PRIMARY else FG); b.background = ring(b === ok); b.minHeight = dp(48) }
+        fun live() = startDialog === d && dialogToken == token && shownGeneration == generation && d.isShowing
         ok.isEnabled = false
+        ok.setOnClickListener {
+            if (!live()) return@setOnClickListener // a stale dialog is fully inert: no emit, no effect on a newer one
+            val c = current
+            val same = c.active == null && c.destination == dest.id &&
+                c.selected.filter { it.instanceId == dest.id }.map { it.kind }.toSet() == sources &&
+                c.grant?.instances?.firstOrNull { it.id == dest.id }?.let { context.getString(R.string.shell_start_confirm_target, it.label, it.id) } == snapshotText
+            dialogToken++            // disarm first: a second tap or a queued duplicate can never emit again
+            closeStartDialog()
+            if (same) sink(LinkEvent.Start(dest.id, true))
+        }
         val seen = Coverage(); val key = ReviewItem(ReviewKind.INSTANCE, dest.id)
+        var size = Triple(0, 0, 0)
         fun check() {
-            if (startDialog !== d) return
-            seen.observe(key, target.height, scroll.scrollY - col.top - target.top, scroll.scrollY + scroll.height - col.top - target.top)
-            if (seen.isRead(key)) ok.isEnabled = true
+            if (!live()) return
+            val now = Triple(scroll.width, scroll.height, target.height)
+            if (size != now) { if (size != Triple(0, 0, 0)) { seen.reset(); ok.isEnabled = false }; size = now }
+            if (scroll.height > 0 && target.height > 0) {
+                val y = col.top + target.top
+                seen.observe(key, target.height, scroll.scrollY - y, scroll.scrollY + scroll.height - y)
+            }
+            ok.isEnabled = seen.isRead(key) // reversible: recomputed from current evidence only
         }
         scroll.setOnScrollChangeListener { _, _, _, _, _ -> check() }
-        scroll.viewTreeObserver.addOnGlobalLayoutListener { check() }
+        val l = android.view.ViewTreeObserver.OnGlobalLayoutListener { check() }
+        scroll.viewTreeObserver.addOnGlobalLayoutListener(l)
+        d.setOnDismissListener {
+            if (scroll.viewTreeObserver.isAlive) scroll.viewTreeObserver.removeOnGlobalLayoutListener(l)
+            scroll.setOnScrollChangeListener(null)
+            if (startDialog === d) { dialogToken++; startDialog = null }
+        }
         cancel?.requestFocus()
+    }
+
+    private fun closeStartDialog() {
+        val d = startDialog; startDialog = null; dialogToken++
+        d?.dismiss()
     }
 
     /** Dark, Cancel-first confirmation; the action needs a second, deliberate choice. */
@@ -345,7 +377,7 @@ class ShellScreen(
     /** Unregisters the review tracker and invalidates every callback it handed out. Safe to call repeatedly. */
     fun detach() {
         generation++
-        startDialog?.dismiss(); startDialog = null
+        closeStartDialog()
         detachTracker?.invoke(); detachTracker = null
     }
 
