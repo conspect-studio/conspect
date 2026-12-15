@@ -10,7 +10,11 @@ from tools.vision.worker import Service
 class Fixture:
     VERSION = 'test'
 
+    def __init__(self):
+        self.calls = 0
+
     def describe(self, jpeg, labels, **options):
+        self.calls += 1
         assert jpeg == b'pixels'
         return {'summary': 'A green field', 'objects': []}
 
@@ -24,7 +28,8 @@ class WorkerTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.store = Store(Path(temp.name) / 'test.db', 'test')
         self.addCleanup(self.store.close)
-        self.service = Service(Fixture(), self.store)
+        self.models = Fixture()
+        self.service = Service(self.models, self.store)
 
     def ask(self, op, actor='a', source='cam', pts='9007199254740993', epoch='source:run:2', **options):
         if op == 'segment':
@@ -56,3 +61,19 @@ class WorkerTests(unittest.TestCase):
         self.ask('inspect', save=True)
         self.assertEqual(self.ask('inspect', save=True)['error'], 'expired')
         self.assertEqual(len(self.ask('search')['hits']), 1)
+
+    def test_exact_repeat_reuses_summary_without_retaining_pixels(self):
+        first = self.ask('inspect')
+        second = self.ask('inspect')
+        self.assertEqual(self.models.calls, 1)
+        self.assertEqual(first['record'], second['record'])
+        self.assertEqual(len(self.service.descriptions), 1)
+        self.assertNotIn(b'pixels', repr(self.service.descriptions).encode())
+
+    def test_description_cache_distinguishes_options_and_is_bounded(self):
+        self.ask('inspect', labels=['ball'])
+        self.ask('inspect', labels=['person'])
+        self.assertEqual(self.models.calls, 2)
+        for index in range(20):
+            self.ask('inspect', pts=str(index), labels=[f'label-{index}'])
+        self.assertLessEqual(len(self.service.descriptions), 16)

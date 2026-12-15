@@ -1,5 +1,6 @@
 """Local single-flight worker. No bearer tokens, web listener or media writes."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,27 @@ class Service:
         self.models = models
         self.store = store
         self.pending = OrderedDict()
+        # Keep only model output, never frame pixels. The cache is deliberately
+        # small and short-lived because callers may submit unrelated live frames.
+        self.descriptions = OrderedDict()
+
+    def describe(self, jpeg, options):
+        key = hashlib.sha256(jpeg).digest(), json.dumps(
+            [options.get('labels', []), options.get('fields', False),
+             options.get('language') or 'en'], separators=(',', ':'))
+        now = time.monotonic()
+        cached = self.descriptions.get(key)
+        if cached and cached[0] > now:
+            self.descriptions.move_to_end(key)
+            return dict(cached[1])
+        self.descriptions.pop(key, None)
+        result = self.models.describe(jpeg, options.get('labels', []),
+                                      fields=options.get('fields', False),
+                                      language=options.get('language') or 'en')
+        self.descriptions[key] = (now + 30, dict(result))
+        while len(self.descriptions) > 16:
+            self.descriptions.popitem(last=False)
+        return result
 
     def save(self, item):
         return self.store.add(item['source'], item['epoch'], int(item['pts_ns']), item['utc_ms'],
@@ -33,14 +55,14 @@ class Service:
         now = time.monotonic()
         while self.pending and next(iter(self.pending.values()))[0] <= now:
             self.pending.popitem(last=False)
+        while self.descriptions and next(iter(self.descriptions.values()))[0] <= now:
+            self.descriptions.popitem(last=False)
         if op == 'inspect':
             stamp = data['pts_ns']
             epoch = data['epoch']
             if options.get('save') and self.store.contains(source, epoch, stamp):
                 return {'error': 'expired'}
-            result = self.models.describe(jpeg, options.get('labels', []),
-                                          fields=options.get('fields', False),
-                                          language=options.get('language') or 'en')
+            result = self.describe(jpeg, options)
             if not result['summary'].strip():
                 result['summary'] = 'No scene details detected'
             item = dict(source=source, epoch=epoch, pts_ns=stamp, utc_ms=data['utc_ms'], record=result)
