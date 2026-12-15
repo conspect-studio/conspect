@@ -470,6 +470,18 @@ class Instrument:
             self.proc.kill()
 
 
+ACK_PATH = "files/capture-ack"
+
+
+def acknowledge_capture(device: Device) -> None:
+    """Touch the test's acknowledgement file in the debug target app's files dir (the test creates the directory).
+
+    One plain argv with no shell syntax: `adb shell` joins its arguments into one remote command line, so a quoted
+    `sh -c` payload would lose its quotes. A non-zero remote exit is a failure (Device.shell checks it).
+    """
+    device.shell("run-as", es.APP_ID, "touch", ACK_PATH)
+
+
 def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run_feed=pf.Feed) -> dict:
     """Play the synthetic feed in the real activity, open the track menu with real TV keys, switch audio.
 
@@ -531,7 +543,7 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
                                     position_ms_at_switch=int(switched["position_ms_at_switch"]),
                                     frames=[int(switched["frames_at_switch"]), int(switched["frames"])],
                                     selected_row_observed_before_pick=before_pick))
-        device.shell("run-as", es.APP_ID, "sh", "-c", "mkdir -p files && touch files/capture-ack")  # lets the test, and the activity, finish
+        acknowledge_capture(device)  # lets the test, and the activity, finish
         instrument.finish()
         return {
             "kind": "Android-local controlled input; NOT end-to-end Cast sender proof",

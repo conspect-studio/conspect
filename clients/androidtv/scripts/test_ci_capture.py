@@ -494,12 +494,49 @@ class FeedTests(unittest.TestCase):
         self.assertLess(source.index("PLAYBACK_SHOTS[2]"), source.index("capture-ack"))
         self.assertLess(source.index("capture-ack"), source.index("instrument.finish()"))
         self.assertNotIn("focused", source)
-        self.assertIn('"run-as", es.APP_ID', source)  # the debug target app, whose UID the instrumentation runs as
-        self.assertNotIn("run-as\", es.TEST_APP_ID", source)
+        self.assertIn("acknowledge_capture(device)", source)
         test = (pathlib.Path(__file__).resolve().parents[1] / "app/src/androidTest/kotlin/studio/conspect/cast/tv/"
                 "PlaybackCaptureInstrumentedTest.kt").read_text()
         self.assertIn("instrumentation.targetContext.filesDir", test)
         self.assertNotIn("instrumentation.context.filesDir", test)
+
+
+class AcknowledgementTests(unittest.TestCase):
+    """Models `adb shell`: the arguments are joined with spaces into one remote line, which the device's sh re-splits."""
+
+    def run_ack(self, files_exist=True, package_ok=True):
+        remote = []
+
+        def answer(args):
+            self.assertEqual(args[0], "shell")
+            line = " ".join(args[1:])  # quotes are gone by here
+            remote.append(line)
+            words = line.split()
+            if len(words) != 4 or words[:3] != ["run-as", cc.es.APP_ID, "touch"] or not package_ok:
+                return 1, ""
+            return (0, "") if files_exist and words[3] == "files/capture-ack" else (1, "")
+
+        cc.acknowledge_capture(FakeDevice(answer))
+        return remote
+
+    def test_one_plain_run_as_touch_for_the_debug_target_package(self):
+        self.assertEqual(self.run_ack(), [f"run-as {cc.es.APP_ID} touch files/capture-ack"])
+        self.assertNotEqual(cc.es.APP_ID, cc.es.TEST_APP_ID)
+
+    def test_no_shell_syntax_that_adb_would_unquote(self):
+        line = self.run_ack()[0]
+        for token in ("sh -c", "&&", ";", "|", '"', "'"):
+            self.assertNotIn(token, line)
+
+    def test_remote_failure_is_a_failure(self):
+        with self.assertRaises(cc.es.Fail):
+            self.run_ack(files_exist=False)
+
+    def test_wrong_package_or_shell_chained_form_fails_the_model(self):
+        for argv in (("run-as", cc.es.TEST_APP_ID, "touch", "files/capture-ack"),
+                     ("run-as", cc.es.APP_ID, "sh", "-c", "mkdir -p files && touch files/capture-ack")):
+            words = " ".join(argv).split()
+            self.assertFalse(len(words) == 4 and words[:3] == ["run-as", cc.es.APP_ID, "touch"])
 
 
 class RefusalTests(unittest.TestCase):
