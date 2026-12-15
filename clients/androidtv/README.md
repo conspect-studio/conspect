@@ -159,6 +159,11 @@ branch. On a GitHub-hosted x86_64 KVM runner, `scripts/ci_capture.py` boots the 
 non-debuggable release configuration, signed with a throwaway key made for that run, and takes `adb screencap` images of
 it. That APK is not the Play-signed or Play-delivered build, and no Play key is used.
 
+Images `01`–`03` are the cold start, resume and Cast LAUNCH states at font scale 1.0; `04-idle-font-1.3` is a cold start
+after `settings put system font_scale 1.3`. Before each screencap the `uiautomator` dump must hold every `idle_*`
+resource id with its exact text inside the 96,54–1824,1026 safe area, and the 1.3 sender line must be taller than at 1.0.
+The dump cannot show ellipsis or overlap; the image review covers those.
+
 The `android-tv-capture-<sha>` artifact (images, `provenance.json`, `smoke.log`) is uploaded only when every step and
 attestation succeeded. A failed run uploads logs only. Neither holds an APK. The script owns and stops the adb server and
 emulator, so it refuses to run outside CI. The workflow accepts no SDK licence. Player and track-menu states need a real
