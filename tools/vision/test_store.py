@@ -44,6 +44,21 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store.search("s", "automobile", vec())[0]["summary"], "car")
         self.assertFalse(store.search("s", "automobile", None))
 
+    def test_zero_limit_returns_no_candidates(self):
+        store = Store(Path(self.tmp.name) / "zero.db", "v1")
+        self.addCleanup(store.close)
+        store.add("s", "e", 1, 1, {"summary": "car"}, vec())
+        self.assertEqual(store.search("s", "car", None, limit=0), [])
+        self.assertEqual(store.search("s", "car", vec(), limit=0), [])
+
+    def test_semantic_search_skips_corrupt_stored_vectors(self):
+        store = Store(Path(self.tmp.name) / "corrupt-vector.db", "v1")
+        self.addCleanup(store.close)
+        good = store.add("s", "e", 1, 1, {"summary": "good"}, vec())
+        bad = store.add("s", "e", 2, 2, {"summary": "bad"}, vec(1))
+        store.db.execute("UPDATE records SET vector=? WHERE id=?", (b"broken", bad))
+        self.assertEqual([hit["id"] for hit in store.search("s", "", vec())], [good])
+
     def test_byte_limit_remains_bounded_after_eviction_and_restart(self):
         db = Path(self.tmp.name) / "size.db"
         store = Store(db, "v1", max_bytes=98304)

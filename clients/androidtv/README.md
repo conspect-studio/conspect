@@ -166,8 +166,31 @@ The dump cannot show ellipsis or overlap; the image review covers those.
 
 The `android-tv-capture-<sha>` artifact (images, `provenance.json`, `smoke.log`) is uploaded only when every step and
 attestation succeeded. A failed run uploads logs only. Neither holds an APK. The script owns and stops the adb server and
-emulator, so it refuses to run outside CI. The workflow accepts no SDK licence. Player and track-menu states need a real
-Cast sender and engine and are not captured. The images are evidence only after they have been reviewed.
+emulator, so it refuses to run outside CI. The workflow accepts no SDK licence. The images are evidence only after they have
+been reviewed.
+
+#### Playback and track menu (#848): Android-local, not Cast sender proof
+
+After `01`–`04`, `ci_capture.py` reinstalls the debug pair and runs `PlaybackCaptureInstrumentedTest` (never part of the
+smoke's `-e class`, so the smoke still expects 2 tests). The test starts the real `MainActivity` and its real `PlaybackSession`
+HLS path against `scripts/playback_fixture.py`, which serves `scripts/fixtures/hls` (an ffmpeg test pattern and two sine tones:
+1 video, 2 audio eng/spa, 2 WebVTT; regenerate with `scripts/make-hls-fixture.sh`, digests in `fixture-manifest.json`) from the
+runner's loopback through `adb reverse`. The fixture's ladder answer is 404, so the app plays HLS. Reaching the player
+needs a hand-off the Cast LOAD would otherwise give (test reflection on the activity's session, a `ParsedLoad` over cleartext
+`127.0.0.1`), allowed only by `app/src/debug` (a debug-only network security config). No `main` source or release manifest changed.
+
+`05-playback` is taken after the player reports a position and rendered-frame count that advanced and two screencaps 2 s apart
+differ. `06-track-menu` follows a real `adb shell input keyevent KEYCODE_MENU` and shows the app's own dialog (#849): AUDIO and SUBTITLES
+groups (Off first), language display names with the tag beside them, a check and "Selected" on the playing rows, and a separate
+focus ring on the D-pad row. Rows are found by content description (`<Group>: <label>, selected|not selected`) and the ring by
+`focused`. `07-audio-switched` follows one D-pad DOWN and CENTER and needs the player to report the second audio rendition selected and position and
+frames to advance by fresh samples; `08-track-menu-reopened-spanish` reopens the menu and shows Spanish selected. The host then
+sets font scale 1.3 and the test restarts the activity and plays again (position and frames gated again); `09-track-menu-font-1.3`
+and `10-track-menu-font-1.3-last-row` (D-pad DOWN to the terminal row, fully inside the scroll area, no "more below" footer)
+follow. The activity stays open between phases until the host touches a test-only acknowledgement file (120 s bound each). `provenance.json` records the feed digests, request counts, key events and these
+limits. They are the debuggable debug APK, not the release configuration of `01`–`04`; the Cast sender, the https LOAD check,
+the engine ladder, SRT and Play services are not exercised. Subtitle rendering is not shown (the app never selects a text track
+by default, and the dialog only lists them).
 
 ### Tests
 

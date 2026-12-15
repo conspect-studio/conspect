@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import pathlib
+import queue
 import re
 import secrets
 import shutil
@@ -29,11 +30,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ElementTree
 import zlib
 
 import emulator_smoke as es
+import playback_fixture as pf
 
 IMAGE = "system-images;android-36;android-tv;x86_64"
 AVD = "conspect-tv-ci"
@@ -65,9 +68,22 @@ HOME_DEADLINE = 60
 SHOTS = ("01-idle-cold-start", "02-idle-resumed", "03-idle-cast-launch", "04-idle-font-1.3")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MIN_LIT_PIXELS = 500
+PLAYBACK_SHOTS = ("05-playback", "06-track-menu", "07-audio-switched", "08-track-menu-reopened-spanish",
+                  "09-track-menu-font-1.3", "10-track-menu-font-1.3-last-row")
+PLAYBACK_TEST_CLASS = "studio.conspect.cast.tv.PlaybackCaptureInstrumentedTest"
+PLAYBACK_PHASE_DEADLINE = 240
+# Row selectors (#849): each row's content description is "<Group>: <label>, selected|not selected" (Audio rows, then
+# Subtitles: Off and one per text group); the focus ring is the node's `focused` attribute, separate from "selected".
+ROW_DESC = re.compile(r"(Audio|Subtitles): (.+), (selected|not selected)")
 UNREACHED = [
-    "Player surface (SRT and HLS): needs a real Cast sender's LOAD and a running Conspect engine.",
-    "Track menu: opens only while a player with selectable tracks exists.",
+    "Cast sender: no sender, no Cast LOAD, no https LOAD check, no Play services. The 05-07 captures start the app's own "
+    "HLS playback path through an instrumentation hand-off (PlaybackCaptureInstrumentedTest), so they are NOT end-to-end "
+    "Cast sender proof.",
+    "Conspect engine: the feed is scripts/playback_fixture.py serving scripts/fixtures/hls (synthetic ffmpeg test "
+    "pattern and tones). The engine's ladder, SRT rung and its audio slot names are not exercised; the app falls to HLS "
+    "on the fixture's 404 ladder answer.",
+    "Release build: 05-07 are the debuggable debug APK (debug-only loopback cleartext network config), not the "
+    "release-configuration APK of 01-04.",
 ]
 
 
@@ -312,6 +328,432 @@ def captures(device: Device, out: pathlib.Path) -> list[dict]:
     return shots + [scaled | {"font_scale": large}]
 
 
+# ------------------------------------------------------------------ playback and track menu (#848)
+def instrument_statuses(lines: list[str]) -> list[dict[str, str]]:
+    """The `conspect_*` keys of each INSTRUMENTATION_STATUS block that ends in a status code, in order."""
+    blocks, current = [], {}
+    for line in (raw.rstrip("\r") for raw in lines):
+        match = re.match(r"INSTRUMENTATION_STATUS: (conspect_\w+)=(.*)$", line)
+        if match:
+            current[match.group(1).removeprefix("conspect_")] = match.group(2)
+        elif line.startswith("INSTRUMENTATION_STATUS_CODE:"):
+            blocks.append(current)
+            current = {}
+    return blocks
+
+
+def phase_of(lines: list[str], phase: str) -> dict[str, str] | None:
+    return next((block for block in instrument_statuses(lines) if block.get("phase") == phase), None)
+
+
+def _nodes(hierarchy: str) -> list:
+    try:
+        root = ElementTree.fromstring(hierarchy)
+    except ElementTree.ParseError:
+        return []
+    return [node for node in root.iter("node") if node.get("package") == es.APP_ID]
+
+
+def menu_rows(hierarchy: str) -> list[str]:
+    """Content descriptions of this app's track rows, in screen order."""
+    return [node.get("content-desc", "") for node in _nodes(hierarchy) if ROW_DESC.fullmatch(node.get("content-desc", ""))]
+
+
+def menu_problem(hierarchy: str, audio_selected: int = 0, subtitle_selected: int = 0) -> str:
+    """"" when the dialog shows the title, both group headers, two audio rows, Off and two subtitle rows, with exactly
+    the expected row of each group marked selected (subtitle index 0 is Off)."""
+    nodes = _nodes(hierarchy)
+    texts = {node.get("text") for node in nodes}
+    if "Tracks" not in texts:
+        return "no 'Tracks' title"
+    if not {"AUDIO", "SUBTITLES"} <= texts:
+        return "no AUDIO / SUBTITLES group headers"
+    rows = menu_rows(hierarchy)
+    parsed = [ROW_DESC.fullmatch(row).groups() for row in rows]
+    if [g[0] for g in parsed] != ["Audio", "Audio", "Subtitles", "Subtitles", "Subtitles"]:
+        return f"unexpected rows {rows}"
+    if parsed[2][1] != "Off":
+        return f"subtitle group does not start with Off: {rows}"
+    if any(re.fullmatch(r"[a-z]{2,3}", g[1]) for g in parsed):
+        return f"raw language codes as row names: {rows}"
+    chosen = [i for i, g in enumerate(parsed) if g[2] == "selected"]
+    if chosen != [audio_selected, 2 + subtitle_selected]:
+        return f"unexpected selected rows {chosen} in {rows}"
+    return ""
+
+
+def ring_rows(hierarchy: str) -> list[str]:
+    """Track rows that hold the D-pad focus (the focus ring), which is not the same as selected."""
+    return [node.get("content-desc", "") for node in _nodes(hierarchy)
+            if node.get("focused") == "true" and ROW_DESC.fullmatch(node.get("content-desc", ""))]
+
+
+def _bounds(node) -> tuple[int, int, int, int]:
+    return tuple(int(v) for v in re.findall(r"\d+", node.get("bounds", "[0,0][0,0]")))
+
+
+def enlarged_menu_problem(hierarchy: str) -> str:
+    """Enlarged text may genuinely overflow, so rows below the viewport may be absent: only the frame is required."""
+    nodes = _nodes(hierarchy)
+    texts = {node.get("text") for node in nodes}
+    if "Tracks" not in texts or "AUDIO" not in texts:
+        return "no 'Tracks' title or AUDIO header"
+    if not menu_rows(hierarchy):
+        return "no track rows"
+    return ""
+
+
+def footer_problem(state: dict[str, str], *, overflowing: bool) -> str:
+    """"" when the footer (found by view id, so independent of its copy) matches the measured geometry. The production rule
+    counts every row whose bottom is below the viewport (partly or fully hidden): the footer must be shown with exactly
+    "\u25bc N more below" for that N when rows overflow, and really not shown (and no row below) at the end."""
+    partly, fully = int(state["rows_hidden_partly"]), int(state["rows_hidden_fully"])
+    hidden = partly + fully
+    if overflowing:
+        if hidden < 1:
+            return "the list does not overflow the viewport (no row below it)"
+        if state["footer_visible"] != "true":
+            return "rows are below the viewport but the footer is not shown"
+        expected = f"\u25bc {hidden} more below"
+        if state["footer_text"] != expected:
+            return f"footer says {state['footer_text']!r}, expected {expected!r} ({partly} partly and {fully} fully hidden)"
+        if hidden >= int(state["rows"]):
+            return "every row is below the viewport"
+        return ""
+    if hidden:
+        return f"{hidden} rows are still below the viewport at the end"
+    if state["footer_visible"] != "false":
+        return f"the footer is still shown at the end: {state['footer_text']!r}"
+    return ""
+
+
+def row_fit_problem(fit: dict[str, str]) -> str:
+    """"" when the final Spanish subtitle row (exact, not the last visible one) is focused and wholly inside the scroll
+    viewport and above the footer, by the instrumentation's own view bounds."""
+    if not fit["row"].startswith("Subtitles: Spanish"):
+        return f"measured row is {fit['row']!r}, not the final Spanish subtitle row"
+    if fit["row_focused"] != "true":
+        return "the final Spanish subtitle row does not hold the focus"
+    top, bottom, v_top, v_bottom, footer = (int(fit[k]) for k in
+                                            ("row_top", "row_bottom", "viewport_top", "viewport_bottom", "footer_top"))
+    if top < v_top or bottom > v_bottom:
+        return f"row {top}-{bottom} is outside the viewport {v_top}-{v_bottom}"
+    if bottom > footer:
+        return f"row bottom {bottom} overlaps the footer at {footer}"
+    return ""
+
+
+def layout_problem(hierarchy: str, *, last_row: bool = False) -> str:
+    """"" when the focused row is fully inside the dialog's scroll area (below the title, above any footer) and, for
+    the terminal case, is the last row with no 'more below' footer left. Works on a uiautomator dump only."""
+    nodes = _nodes(hierarchy)
+    rows = [n for n in nodes if ROW_DESC.fullmatch(n.get("content-desc", ""))]
+    focused = [n for n in rows if n.get("focused") == "true"]
+    if len(focused) != 1:
+        return f"expected exactly one focused row, found {len(focused)}"
+    row = focused[0]
+    left, top, right, bottom = _bounds(row)
+    title = next((n for n in nodes if n.get("text") == "Tracks"), None)
+    if title is None:
+        return "no 'Tracks' title"
+    if top < _bounds(title)[3]:
+        return "focused row overlaps the title"
+    footer = next((n for n in nodes if "more below" in n.get("text", "")), None)
+    if footer is not None and bottom > _bounds(footer)[1]:
+        return "focused row overlaps the footer"
+    if last_row:
+        if row is not rows[-1]:
+            return f"focus is on {row.get('content-desc')!r}, not the last row"
+        if footer is not None:
+            return "footer still says more below at the last row"
+    width, height = 1920, 1080
+    if left < 0 or top < 0 or right > width or bottom > height:
+        return "focused row is outside the screen"
+    return ""
+
+
+def dump_ui(device: Device) -> str:
+    device.shell("rm", "-f", "/sdcard/ui.xml")
+    device.shell("uiautomator", "dump", "/sdcard/ui.xml")
+    return device.shell("cat", "/sdcard/ui.xml")
+
+
+def wait_ui(device: Device, what: str, accept) -> str:
+    """The first uiautomator dump of this app in the foreground for which accept(dump) is true, within the deadline."""
+    deadline, why = time.monotonic() + RENDER_DEADLINE, "never checked"
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        try:
+            if device.foreground() != es.ACTIVITY:
+                why = "app not in the foreground"
+                continue
+            dump = dump_ui(device)
+        except es.Fail as exc:
+            why = str(exc)
+            continue
+        why = accept(dump)
+        if not why:
+            return dump
+    raise fail(f"{what}: {why}")
+
+
+def capture_player(device: Device, out: pathlib.Path, name: str, how: str, hierarchy: str, **extra) -> dict:
+    data = screencap(device)
+    width, height, lit = png_stats(data)
+    if device.foreground() != es.ACTIVITY or lit < MIN_LIT_PIXELS or width <= height:
+        raise fail(f"{name}: foreground or image not usable ({width}x{height}, {lit} lit pixels)")
+    if shows_idle_screen(hierarchy):
+        raise fail(f"{name}: the idle screen is showing")
+    (out / f"{name}.png").write_bytes(data)
+    log(f"captured {name}.png {width}x{height}")
+    return {"file": f"{name}.png", "state": how, "width": width, "height": height, "lit_pixels": lit,
+            "sha256": hashlib.sha256(data).hexdigest()} | extra
+
+
+class Instrument:
+    """`am instrument` streamed line by line, so the host can act between the test's phases."""
+
+    def __init__(self, device: Device, port: int, token: str) -> None:
+        # The token of the local synthetic feed is on this command line only; no log or artifact records the command.
+        self.lines: list[str] = []
+        self.queue: queue.Queue = queue.Queue()
+        self.proc = subprocess.Popen(
+            [str(device.adb), "-s", SERIAL, "shell", "am", "instrument", "-w", "-r",
+             "-e", "class", PLAYBACK_TEST_CLASS, "-e", "feedPort", str(port), "-e", "feedToken", token,
+             f"{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self) -> None:
+        for line in self.proc.stdout:
+            self.lines.append(line)
+            self.queue.put(line)
+        self.queue.put(None)
+
+    def wait_phase(self, phase: str, seconds: int = PLAYBACK_PHASE_DEADLINE) -> dict[str, str]:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            block = phase_of(self.lines, phase)
+            if block is not None:
+                return block
+            try:
+                if self.queue.get(timeout=2) is None and phase_of(self.lines, phase) is None:
+                    raise fail(f"instrumentation ended before phase {phase!r}")
+            except queue.Empty:
+                pass
+        raise fail(f"no phase {phase!r} within {seconds}s")
+
+    def finish(self) -> None:
+        try:
+            self.proc.wait(timeout=120)
+        except subprocess.TimeoutExpired as exc:
+            self.proc.kill()
+            raise fail("instrumentation did not finish") from exc
+        out = [line.rstrip("\r\n") for line in self.lines]
+        tail = [line.strip() for line in out if line.strip()]
+        if (self.proc.returncode != 0 or not tail or tail[-1] != "INSTRUMENTATION_CODE: -1"
+                or not any(re.fullmatch(r"OK \(1 test\)", line.strip()) for line in out)):
+            raise fail("PlaybackCaptureInstrumentedTest did not finish with OK (1 test)")
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+
+
+ACK_PATH = "files/capture-ack"
+
+
+def acknowledge_capture(device: Device) -> None:
+    """Touch the test's acknowledgement file in the debug target app's files dir (the test creates the directory).
+
+    One plain argv with no shell syntax: `adb shell` joins its arguments into one remote command line, so a quoted
+    `sh -c` payload would lose its quotes. A non-zero remote exit is a failure (Device.shell checks it).
+    """
+    device.shell("run-as", es.APP_ID, "touch", ACK_PATH)
+
+
+def settled_focus(sequence: list[str], rows: int) -> str:
+    """"" when a D-pad DOWN walk ended on the last row and stayed there after one more DOWN: the ring visited rows in
+    order without repeating until it stopped, then the final two observations are the same row, and the walk covered
+    every row (headings are not focusable, so each press moves to the next row)."""
+    if not all(ROW_DESC.fullmatch(row) for row in sequence):
+        return f"an observation is not a real track row: {sequence}"
+    if len(sequence) < 2 or sequence[-1] != sequence[-2]:
+        return f"the ring never settled: {sequence}"
+    visited = sequence[:-1]
+    if len(set(visited)) != len(visited):
+        return f"the ring revisited a row before settling: {sequence}"
+    if len(visited) != rows:
+        return f"the ring settled after {len(visited)} rows of {rows}: {sequence}"
+    if not visited[-1].startswith("Subtitles: Spanish"):
+        return f"the ring settled on {visited[-1]!r}, not the final Spanish subtitle row"
+    return ""
+
+
+def traverse_down(device: Device, rows: int) -> list[str]:
+    """Press DOWN until the ring stops moving (at most rows + 2 presses), then once more to show it keeps the last row.
+
+    Returns the observed ring rows: the starting row, then the row after each press. Fails with that sequence otherwise."""
+    def ring() -> str:
+        """The one ringed track row. Zero or several is a transient dump (or a real defect): re-dump a bounded number of
+        times, and only a dump with exactly one ringed row is an observation; otherwise fail, never a sentinel."""
+        found: list[str] = []
+        for _ in range(4):
+            found = ring_rows(dump_ui(device))
+            if len(found) == 1:
+                return found[0]
+            time.sleep(0.7)
+        raise fail(f"font scale {FONT_SCALES[1]} D-pad walk: expected exactly one ringed track row, saw {found}")
+
+    sequence = [ring()]
+    for _ in range(rows + 2):
+        device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
+        time.sleep(0.7)
+        sequence.append(ring())
+        if sequence[-1] == sequence[-2]:
+            break
+    problem = settled_focus(sequence, rows)
+    if problem:
+        raise fail(f"font scale {FONT_SCALES[1]} D-pad walk: {problem}")
+    return sequence
+
+
+def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run_feed=pf.Feed) -> dict:
+    """Play the synthetic feed in the real activity, open the track menu with real TV keys, switch audio.
+
+    Needs the debug pair (instrumentation runs only against a debuggable app), so the release APK is replaced first.
+    """
+    feed = run_feed().start()
+    instrument = None
+    try:
+        for package in (es.TEST_APP_ID, es.APP_ID):
+            device.raw("uninstall", package)
+        for name in (es.APP_APK, es.TEST_APK):
+            if b"Success" not in device.checked("install", "-r", str(apks / name), timeout=es.INSTALL_TIMEOUT):
+                raise fail(f"install of {name} did not report Success")
+        device.checked("reverse", f"tcp:{feed.port}", f"tcp:{feed.port}")
+        set_font_scale(device, FONT_SCALES[0])  # the idle captures leave 1.3 set: reset before the first playback
+        instrument = Instrument(device, feed.port, feed.token)
+        playing = instrument.wait_phase("playing")
+        if float(playing["font_scale"]) != float(FONT_SCALES[0]):
+            raise fail(f"activity effective font scale is {playing['font_scale']}, expected {FONT_SCALES[0]}")
+        if not (int(playing["position_ms_2"]) - int(playing["position_ms_1"]) >= 2000
+                and int(playing["frames_2"]) > int(playing["frames_1"])
+                and (playing["audio_tracks"], playing["text_tracks"], playing["selected_audio"]) == ("2", "2", "0")):
+            raise fail(f"player did not report advancing playback with 2 audio and 2 text tracks: {playing}")
+        view = wait_ui(device, "playback view", lambda d: "idle screen showing" if shows_idle_screen(d) else "")
+        first = screencap(device)
+        time.sleep(2)
+        second = screencap(device)
+        if hashlib.sha256(first).digest() == hashlib.sha256(second).digest():
+            raise fail("two playback screencaps 2 s apart are identical: the picture is not advancing")
+        shots = [capture_player(device, out, PLAYBACK_SHOTS[0], "feed playing; position and rendered frames advance",
+                                view, frames_seen=[int(playing["frames_1"]), int(playing["frames_2"])],
+                                position_ms=[int(playing["position_ms_1"]), int(playing["position_ms_2"])],
+                                screencaps_differ_2s_apart=True)]
+
+        device.shell("input", "keyevent", "KEYCODE_MENU")
+        instrument.wait_phase("menu-open", 60)
+        menu = wait_ui(device, "track menu", menu_problem)
+        shots.append(capture_player(device, out, PLAYBACK_SHOTS[1],
+                                    "KEYCODE_MENU sent by adb: track dialog open, first (default) audio row selected "
+                                    "and ringed, subtitles Off selected", menu,
+                                    rows=menu_rows(menu), ring=ring_rows(menu)))
+
+        # The dialog opens with the D-pad ring on the selected audio row; one DOWN moves the ring (not the
+        # selection) to the second audio row, then CENTER picks it. The gate is the player's own report below.
+        device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
+        time.sleep(1)
+        before_pick = ring_rows(dump_ui(device))
+        if before_pick != ["Audio: Spanish, not selected"]:
+            raise fail(f"after one DOWN the ring is on {before_pick}, expected the unselected Spanish audio row")
+        device.shell("input", "keyevent", "KEYCODE_DPAD_CENTER")
+        switched = instrument.wait_phase("switched", 120)
+        if switched["selected_audio"] != "1":
+            raise fail(f"selected audio after the switch is {switched['selected_audio']!r}, expected '1'")
+        if not (int(switched["position_ms"]) - int(switched["position_ms_at_switch"]) >= 2000
+                and int(switched["frames"]) > int(switched["frames_at_switch"])):
+            raise fail(f"position or frames did not advance after the switch: {switched}")
+        after = wait_ui(device, "playback after the switch",
+                        lambda d: "the track dialog is still showing" if "Tracks" in d or shows_idle_screen(d) else "")
+        shots.append(capture_player(device, out, PLAYBACK_SHOTS[2],
+                                    "one D-pad DOWN and CENTER sent by adb: second audio rendition selected, playing",
+                                    after, selected_audio_index=1, position_ms=int(switched["position_ms"]),
+                                    position_ms_at_switch=int(switched["position_ms_at_switch"]),
+                                    frames=[int(switched["frames_at_switch"]), int(switched["frames"])],
+                                    ring_observed_before_pick=before_pick))
+        acknowledge_capture(device)  # the test goes on to wait for the reopened menu
+
+        device.shell("input", "keyevent", "KEYCODE_MENU")
+        instrument.wait_phase("menu-reopened", 60)
+        reopened = wait_ui(device, "reopened track menu", lambda d: menu_problem(d, audio_selected=1))
+        if ring_rows(reopened) != ["Audio: Spanish, selected"]:
+            raise fail(f"reopened menu ring is on {ring_rows(reopened)}, expected the selected Spanish row")
+        shots.append(capture_player(device, out, PLAYBACK_SHOTS[3],
+                                    "KEYCODE_MENU again after the Spanish switch: Spanish selected and ringed", reopened,
+                                    rows=menu_rows(reopened), ring=ring_rows(reopened)))
+        device.shell("input", "keyevent", "KEYCODE_BACK")
+        instrument.wait_phase("menu-closed", 60)
+        set_font_scale(device, FONT_SCALES[1])
+        feed.long_subtitles = True  # test-only controlled data: more subtitle renditions, Spanish still last (see playback_fixture)
+        acknowledge_capture(device)  # the test restarts the activity (the font change recreates it) and plays again
+        enlarged = instrument.wait_phase("playing-enlarged", PLAYBACK_PHASE_DEADLINE)
+        if not (int(enlarged["position_ms_2"]) - int(enlarged["position_ms_1"]) >= 2000
+                and int(enlarged["frames_2"]) > int(enlarged["frames_1"])):
+            raise fail(f"playback after the enlarged-text restart did not advance: {enlarged}")
+        if (enlarged["audio_tracks"], enlarged["text_tracks"], enlarged["selected_audio"]) != (
+                "2", str(2 + len(pf.EXTRA_SUBTITLES)), "0"):
+            raise fail(f"enlarged stage track counts are not the controlled long list: {enlarged}")
+        if float(enlarged["font_scale"]) != float(FONT_SCALES[1]):
+            raise fail(f"activity effective font scale is {enlarged['font_scale']}, expected {FONT_SCALES[1]}")
+        device.shell("input", "keyevent", "KEYCODE_MENU")
+        opened = instrument.wait_phase("menu-open-enlarged", 60)
+        before = footer_problem(opened, overflowing=True)
+        if before:
+            raise fail(f"before scroll: {before}")
+        big = wait_ui(device, "track menu at font scale 1.3", lambda d: enlarged_menu_problem(d) or layout_problem(d))
+        shots.append(capture_player(device, out, PLAYBACK_SHOTS[4],
+                                    f"track menu at font scale {FONT_SCALES[1]}, ringed row inside the scroll area", big,
+                                    rows=menu_rows(big), ring=ring_rows(big), font_scale=FONT_SCALES[1],
+                                    footer_before_scroll={k: opened[k] for k in ("footer_visible", "footer_text", "rows", "rows_hidden_partly", "rows_hidden_fully")}))
+        sequence = traverse_down(device, int(opened["rows"]))
+        acknowledge_capture(device)  # the test now measures the exact final Spanish subtitle row
+        fit = instrument.wait_phase("last-row", 60)
+        problem = row_fit_problem(fit) or footer_problem(fit, overflowing=False)
+        if problem:
+            raise fail(f"font scale {FONT_SCALES[1]} last row: {problem}")
+        last = wait_ui(device, "last row at font scale 1.3", lambda d: "" if "Subtitles: Spanish" in d else "not shown")
+        shots.append(capture_player(device, out, PLAYBACK_SHOTS[5],
+                                    f"font scale {FONT_SCALES[1]}: D-pad DOWN to the final Spanish subtitle row, inside the "
+                                    "scroll viewport and clear of the footer (view bounds from instrumentation)",
+                                    last, rows=menu_rows(last), ring=ring_rows(last), font_scale=FONT_SCALES[1],
+                                    focus_sequence=sequence,
+                                    row_fit={k: fit[k] for k in ("row", "row_top", "row_bottom", "viewport_top",
+                                                                 "viewport_bottom", "footer_top", "footer_visible",
+                                                                 "footer_text", "rows", "rows_hidden_partly",
+                                                                 "rows_hidden_fully")}))
+        device.shell("input", "keyevent", "KEYCODE_BACK")
+        acknowledge_capture(device)  # lets the test, and the activity, finish
+        instrument.finish()
+        return {
+            "kind": "Android-local controlled input; NOT end-to-end Cast sender proof",
+            "build": "debug APK (debuggable) with debug-only loopback cleartext network config; see smoke.apk_sha256",
+            "input": "adb shell input keyevent KEYCODE_MENU, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_CENTER, KEYCODE_BACK on the emulator",
+            "feed": "scripts/fixtures/hls: ffmpeg lavfi test pattern and tones, 1 video, 2 audio (eng, spa), 2 WebVTT; the "
+                    "enlarged-text stage adds 5 test-only copies of the English subtitle playlist (playback_fixture.EXTRA_SUBTITLES) "
+                    "to overflow the menu, Spanish staying last; "
+                    "served from the runner's loopback through adb reverse; token random per run, never recorded",
+            "feed_file_sha256": feed.digests(),
+            "feed_requests": dict(sorted(feed.counts.items())),
+            "screenshots": shots,
+        }
+    finally:
+        if instrument is not None:
+            instrument.kill()
+        device.raw("reverse", "--remove", f"tcp:{feed.port}")
+        feed.stop()
+
+
 # ------------------------------------------------------------------ release-configuration APK
 def tool(*args: str, env: dict[str, str] | None = None) -> str:
     result = subprocess.run(list(args), capture_output=True, text=True, timeout=120, check=False, env=env)
@@ -415,7 +857,10 @@ def require_attested(record: dict, staged: pathlib.Path) -> None:
     shots = record["screenshots"]
     if [shot["file"] for shot in shots] != [f"{name}.png" for name in SHOTS]:
         raise fail("screenshot set is incomplete")
-    for shot in shots:
+    playback = record["playback"]["screenshots"]
+    if [shot["file"] for shot in playback] != [f"{name}.png" for name in PLAYBACK_SHOTS]:
+        raise fail("playback screenshot set is incomplete")
+    for shot in shots + playback:
         if hashlib.sha256((staged / shot["file"]).read_bytes()).hexdigest() != shot["sha256"]:
             raise fail(f"{shot['file']} changed after capture")
 
@@ -480,6 +925,8 @@ def collect(head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.P
             if smoke.returncode != 0:
                 raise fail("emulator_smoke.py failed (see smoke.log)")
             install_release(device, signed, release["signed_apk_sha256"])
+            idle_shots = captures(device, staged)
+            playback = playback_captures(device, staged, apks)
             return {
                 "head_sha": head, "run_url": os.environ.get("RUN_URL", ""),
                 "captured_build": release,
@@ -489,7 +936,8 @@ def collect(head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.P
                 "smoke": {"result": "passed", "variant": "debug (not the captured build)",
                           "apk_sha256": (apks / es.CHECKSUMS).read_text().splitlines(),
                           "tests": es.EXPECTED_TESTS, "log": "smoke.log"},
-                "screenshots": captures(device, staged),
+                "screenshots": idle_shots,
+                "playback": playback,
                 "unreached_states": UNREACHED,
             }
     except BaseException:
