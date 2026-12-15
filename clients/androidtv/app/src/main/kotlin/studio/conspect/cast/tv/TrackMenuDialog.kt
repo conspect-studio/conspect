@@ -232,6 +232,13 @@ class TrackMenuDialog(private val activity: Activity) {
          */
         private fun pageTo(forward: Boolean): Boolean {
             val max = TrackMenu.maxScroll(list.height, height)
+            // Nothing further in this direction is hidden (every focusable row that way is already wholly shown): a
+            // terminal page is a no-op that leaves scroll and focus alone, never a focus change that exposes nothing.
+            val shownBottom = windowBottom()
+            val hiddenThatWay = (0 until list.childCount).map { list.getChildAt(it) }.any {
+                it.isFocusable && if (forward) it.bottom > shownBottom else it.top < scrollY
+            }
+            if (!hiddenThatWay) return false
             val first = TrackMenu.pageTarget(spans(), list.height, height, scrollY, forward)
             // The whole-row window first; when it holds no focusable row (a heading alone fits), keep searching in the
             // direction of travel at row starts, so a tiny viewport still crosses between groups. Only no-op at the end.

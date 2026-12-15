@@ -216,4 +216,43 @@ class TrackMenuDialogTest {
             assertTrue("$name crosses Subtitles to Audio going back", back)
         }
     }
+
+    private fun pageBy(route: String, dialog: Dialog, scroll: ScrollView, fwd: Boolean) {
+        when (route) {
+            "keys" -> dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, if (fwd) KeyEvent.KEYCODE_PAGE_DOWN else KeyEvent.KEYCODE_PAGE_UP))
+            "generic" -> scroll.performAccessibilityAction(if (fwd) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, null)
+            else -> scroll.performAccessibilityAction(if (fwd) android.R.id.accessibilityActionScrollDown else android.R.id.accessibilityActionScrollUp, null)
+        }
+        idle()
+    }
+
+    @Test fun terminalPagesAreNoOpsAndNeverMoveFocusWhenNothingIsHidden() {
+        for (route in listOf("keys", "generic", "directional")) {
+            val (dialog, scroll) = open()
+            val list = list(scroll)
+            // a viewport where, at the end, the last two subtitle rows are both wholly visible
+            resizeTo(scroll, list.getChildAt(0).height + 2 * list.getChildAt(1).height + 4)
+            repeat(40) { pageBy(route, dialog, scroll, true) }
+            // focus the earlier of the last two rows, both wholly shown, then page on: nothing is hidden below
+            val rows = (0 until list.childCount).map { list.getChildAt(it) }.filter { it.isFocusable }
+            val shownBottom = scroll.scrollY + scroll.clipBounds!!.bottom
+            val earlier = rows[rows.size - 2]
+            assertTrue("both last rows shown", earlier.top >= scroll.scrollY && rows.last().bottom <= shownBottom)
+            earlier.requestFocus(); idle()
+            val y = scroll.scrollY
+            repeat(3) {
+                pageBy(route, dialog, scroll, true)
+                assertEquals("$route no scroll", y, scroll.scrollY)
+                assertTrue("$route focus unchanged", scroll.findFocus() === earlier)
+            }
+            // symmetric: at the top with every earlier row shown, a backward page changes nothing
+            val (d2, s2) = open()
+            val first = s2.findFocus()
+            repeat(3) {
+                pageBy(route, d2, s2, false)
+                assertEquals(0, s2.scrollY)
+                assertTrue("$route reverse focus unchanged", s2.findFocus() === first)
+            }
+        }
+    }
 }
