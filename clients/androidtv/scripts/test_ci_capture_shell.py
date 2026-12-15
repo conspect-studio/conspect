@@ -395,6 +395,65 @@ class TvInitialTests(unittest.TestCase):
         self.assertFalse(ok(cs.ui_nodes(early)))
 
 
+class ScrollGeometryTests(unittest.TestCase):
+    def nodes(self, scroll_box="[0,100][1080,1500]"):
+        return cs.ui_nodes(
+            f'<hierarchy><node text="" class="android.widget.ScrollView" package="{APP}" scrollable="true" enabled="true" bounds="{scroll_box}"/>'
+            f'<node text="Reject" class="android.widget.Button" package="{APP}" enabled="true" bounds="[0,1600][1080,1800]"/>'
+            f'<node text="Accept" class="android.widget.Button" package="{APP}" enabled="false" bounds="[0,1810][1080,2010]"/></hierarchy>')
+
+    def test_swipe_stays_inside_the_scrollable_body_not_the_footer(self):
+        # Hosted run 49638542673: at 200% the stacked actions fill the lower screen; the old swipe began at 70% of the
+        # screen height (1680 of 2400), on the footer, so the body never scrolled.
+        area = cs.scroll_area(self.nodes(), 1080, 2400)
+        self.assertEqual(area, (0, 100, 1080, 1500))
+        x, y1, _, y2 = cs.swipe_points(area)
+        self.assertTrue(100 < y2 < y1 < 1500)
+        self.assertLess(y1, 1600)  # never on Reject/Accept
+        up = cs.swipe_points(area, up=False)
+        self.assertGreater(up[3], up[1])
+
+    def test_swipe_covers_at_most_half_the_viewport_so_screens_overlap(self):
+        _, y1, _, y2 = cs.swipe_points((0, 0, 1000, 1000))
+        self.assertLessEqual(y1 - y2, 500)
+
+    def test_falls_back_to_the_screen_without_a_scrollable(self):
+        self.assertEqual(cs.scroll_area(cs.ui_nodes(dump(("x", T, True, "[0,0][9,9]"))), 1080, 2400), (0, 0, 1080, 2400))
+
+    def test_swipe_uses_the_last_dump_bounds(self):
+        driver = cs.Driver(mock.Mock(), pathlib.Path("."), "phone")
+        driver.last_nodes = self.nodes()
+        driver.swipe_up(1080, 2400)
+        args = driver.device.shell.call_args.args
+        self.assertEqual(args[0], "input")
+        self.assertLess(int(args[3]), 1500)
+        self.assertEqual(args[-1], str(cs.SWIPE_MS))
+
+
+class StuckScrollTests(unittest.TestCase):
+    def test_a_scroll_that_never_moves_is_reported_with_sanitized_progress(self):
+        SEQ = list(cs.APPROVAL_SEQUENCE_ONE_COLUMN)
+        same = screen(SEQ[:3], False, False)
+        driver = FakeDriver([same] * 12)
+        with mock.patch.object(cs.time, "sleep"), self.assertRaises(cs.es.Fail) as ctx:
+            driver.read_approval(cs.FIXTURE, "phone-200", "2.0")
+        message = str(ctx.exception)
+        self.assertIn("no progress", message)
+        self.assertIn("coverage", message)
+        self.assertNotIn("ops@example", message)
+
+    def test_tv_intermediate_allows_offscreen_controls_with_safe_focus_but_never_an_enabled_accept(self):
+        check = cs.intermediate_ok(True)
+        panel = lambda extra="": cs.ui_nodes(
+            f'<hierarchy><node text="" class="android.widget.ScrollView" package="{APP}" focused="true" enabled="true" bounds="[0,0][9,9]"/>{extra}</hierarchy>')
+        self.assertTrue(check(panel()))
+        self.assertFalse(check(panel(f'<node text="Accept" class="android.widget.Button" package="{APP}" enabled="true" bounds="[0,0][9,9]"/>')))
+        self.assertTrue(check(panel(f'<node text="Accept" class="android.widget.Button" package="{APP}" enabled="false" bounds="[0,0][9,9]"/>')))
+        self.assertFalse(check(cs.ui_nodes(f'<hierarchy><node text="" class="android.widget.ScrollView" package="{APP}" focused="false" enabled="true" bounds="[0,0][9,9]"/></hierarchy>')))
+        phone = cs.intermediate_ok(False)
+        self.assertFalse(phone(panel()))  # phone still requires its pinned, disabled Accept
+
+
 class NotClaimedTests(unittest.TestCase):
     def test_sharing_fixture_wording_matches_the_required_capture(self):
         text = " ".join(cs.NOT_CLAIMED).lower()

@@ -47,6 +47,8 @@ STEP_DEADLINE = 60
 SCROLL_STEPS = 30
 HINT_GRACE_STEPS = 2
 SEEK_STEPS = 8
+SWIPE_MS = 700
+STUCK_LIMIT = 3
 MIN_LIT_PIXELS = 500
 FIXTURE_ROOT = es.ROOT / "app/src"
 
@@ -166,6 +168,7 @@ def ui_nodes(hierarchy: str) -> list[dict]:
         left, top, right, bottom = map(int, box.groups())
         out.append({"text": re.sub(r"[ \u00a0]+", " ", node.get("text", "")), "class": node.get("class", ""),
                     "id": node.get("resource-id", ""), "focused": node.get("focused") == "true",
+                    "scrollable": node.get("scrollable") == "true",
                     "enabled": node.get("enabled") == "true", "box": (left, top, right, bottom)})
     return out
 
@@ -196,6 +199,35 @@ def instance_rows_aligned(nodes: list[dict]) -> bool:
     inst = sorted(n["box"][1] for n in nodes if norm(n["text"]) == "INSTANCE")
     may = sorted(n["box"][1] for n in nodes if norm(n["text"]) == MAY)
     return len(inst) == len(may) and all(abs(a - b) <= 6 for a, b in zip(inst, may))
+
+
+def scroll_area(nodes: list[dict], width: int, height: int) -> tuple[int, int, int, int]:
+    """Bounds of the app's largest scrollable ScrollView (the body), clamped to the screen; the whole screen if none.
+
+    Swipes are made inside it, so they never start on a pinned footer, a system bar or a gesture edge.
+    """
+    areas = [n["box"] for n in nodes if n["scrollable"] and n["class"].endswith("ScrollView")]
+    if not areas:
+        return 0, 0, width, height
+    left, top, right, bottom = max(areas, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+    return max(left, 0), max(top, 0), min(right, width), min(bottom, height)
+
+
+def swipe_points(area: tuple[int, int, int, int], up: bool = True) -> tuple[int, int, int, int]:
+    """(x, y1, x, y2) well inside `area`: from 75% to 35% of its height to scroll down the page (up=True), reversed otherwise.
+
+    Covering 40% of the viewport keeps consecutive screens overlapping, so no row can be skipped between two dumps.
+    """
+    left, top, right, bottom = area
+    x, span = (left + right) // 2, bottom - top
+    far, near = top + span * 75 // 100, top + span * 35 // 100
+    return (x, far, x, near) if up else (x, near, x, far)
+
+
+def first_last(nodes: list[dict]) -> tuple[int, int]:
+    """Top of the first and bottom of the last non-button text row: a number that moves when the body scrolls."""
+    rows = [n for n in nodes if n["class"].endswith("TextView") and not n["class"].endswith("Button") and norm(n["text"])]
+    return (min(n["box"][1] for n in rows), max(n["box"][3] for n in rows)) if rows else (0, 0)
 
 
 def center(node: dict) -> tuple[int, int]:
@@ -405,6 +437,7 @@ class Driver:
         self.device, self.out, self.form, self.shots = device, out, form, []
         self.seen: set[str] = set()
         self.last_nodes: list[dict] = []
+        self.last_swipe: tuple[int, int, int] | None = None
 
     def foreground(self, component: str) -> None:
         now = self.device.foreground()
@@ -414,7 +447,8 @@ class Driver:
     def dump(self) -> list[dict]:
         self.device.shell("rm", "-f", "/sdcard/ui.xml")
         self.device.shell("uiautomator", "dump", "/sdcard/ui.xml")
-        return ui_nodes(self.device.shell("cat", "/sdcard/ui.xml"))
+        self.last_nodes = ui_nodes(self.device.shell("cat", "/sdcard/ui.xml"))
+        return self.last_nodes
 
     def wait(self, component: str, ok, why: str) -> list[dict]:
         """Poll until the app is the foreground component and `ok(nodes)`; a failed call is retried within the deadline."""
@@ -436,13 +470,17 @@ class Driver:
         x, y = center(node)
         self.device.shell("input", "tap", str(x), str(y))
 
+    def swipe(self, up: bool, width: int, height: int) -> None:
+        """One slow touch swipe inside the body's own scrollable bounds (slow, so it does not fling past rows)."""
+        x1, y1, x2, y2 = swipe_points(scroll_area(self.last_nodes, width, height), up)
+        self.last_swipe = (x1, y1, y2)
+        self.device.shell("input", "swipe", str(x1), str(y1), str(x2), str(y2), str(SWIPE_MS))
+
     def swipe_up(self, width: int, height: int) -> None:
-        self.device.shell("input", "swipe", str(width // 2), str(height * 7 // 10), str(width // 2),
-                          str(height * 3 // 10), "300")
+        self.swipe(True, width, height)
 
     def swipe_down(self, width: int, height: int) -> None:
-        self.device.shell("input", "swipe", str(width // 2), str(height * 3 // 10), str(width // 2),
-                          str(height * 7 // 10), "300")
+        self.swipe(False, width, height)
 
     def seek(self, component: str, ok, why: str) -> list[dict]:
         """Bounded, supported scrolling (touch swipes) to bring a state's evidence into the dump, then return its nodes.
@@ -462,6 +500,13 @@ class Driver:
                 direction(width, height)
                 time.sleep(1)
         raise cc.fail(f"{why}: state not reached by scrolling either way; last dump: {self.metrics(nodes)}")
+
+    def progress(self, nodes: list[dict], rows: "RowCoverage", width: int, height: int, steps: int) -> str:
+        """Sanitized stuck-scroll evidence: geometry, swipe, coverage indices and metrics; never row text."""
+        return json.dumps({"step": steps, "scroll_area": scroll_area(nodes, width, height), "last_swipe": self.last_swipe,
+                           "first_last_px": first_last(nodes), "coverage": rows.summary(),
+                           "scrollables": [list(n["box"]) for n in nodes if n["scrollable"]],
+                           "metrics": json.loads(self.metrics(nodes))}, sort_keys=True)
 
     @staticmethod
     def metrics(nodes: list[dict]) -> str:
@@ -575,10 +620,17 @@ class Driver:
         shots = [self.shots[-1]]
         rows = RowCoverage(tv)
         intermediate, steps, hint_missing = False, 0, 0
+        stuck, previous = 0, None
         for steps in range(SCROLL_STEPS + 1):
             nodes = self.dump()
             self.foreground(component)
             rows.observe(body_columns(nodes, split))
+            position = (first_last(nodes), tuple(map(tuple, body_columns(nodes, split))))
+            stuck = stuck + 1 if position == previous and steps > 0 else 0
+            previous = position
+            if stuck >= STUCK_LIMIT:
+                raise cc.fail(f"scrolling made no progress for {stuck} consecutive steps ({'D-pad Down' if tv else 'swipe'}): "
+                              f"{self.progress(nodes, rows, width, height, steps)}")
             accept = button(nodes, TEXT["accept"])
             if accept and accept["enabled"]:
                 if rows.problem():
@@ -597,8 +649,7 @@ class Driver:
                 self.shot(f"{tag}-{OPTIONAL_SHOT}", component,
                           state + "after scrolling, expected rows not yet all observed or Accept still off; Accept disabled "
                           "(hint shown only if its scroll position is in view)",
-                          lambda n: (b := button(n, TEXT["accept"])) is not None and not b["enabled"],
-                          {"hint_in_view": has_text(nodes, HINT)})
+                          intermediate_ok(tv), {"hint_in_view": has_text(nodes, HINT), "tv_actions_in_view": button(nodes, TEXT["accept"]) is not None})
                 shots.append(self.shots[-1])
             if tv:
                 self.device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
@@ -607,7 +658,7 @@ class Driver:
             time.sleep(1)
         else:
             raise cc.fail("Accept never became enabled after the expected rows were observed: "
-                          f"{rows.problem() or 'rows complete'}")
+                          f"{rows.problem() or 'rows complete'}; {self.progress(self.last_nodes, rows, width, height, steps)}")
         controls = []
         for _ in range(2):
             time.sleep(1)
@@ -671,6 +722,17 @@ def action_layout(accept: dict, reject: dict) -> str:
 
 COVERAGE_PROOF = ("limited: uiautomator text dump with clipped bounds, not the app's own view bounds; "
                   "not a certification of full rights exposure")
+
+
+def intermediate_ok(tv: bool):
+    """Mid-reading state. Phone/tablet: pinned Accept present and disabled. TV has no pinned footer, so its controls may be
+    off-screen: require focus still safely on the Review panel and no enabled Accept in view."""
+    def check(nodes: list[dict]) -> bool:
+        accept = button(nodes, TEXT["accept"])
+        if tv:
+            return focus_label(nodes) == "review-panel" and not (accept is not None and accept["enabled"])
+        return accept is not None and not accept["enabled"]
+    return check
 
 
 def approval_ok(width: int, height: int):
