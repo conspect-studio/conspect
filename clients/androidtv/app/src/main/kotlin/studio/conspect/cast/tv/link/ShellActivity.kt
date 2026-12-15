@@ -20,6 +20,7 @@ open class ShellActivity : Activity() {
     /** Debug builds override this with labelled non-live fixtures. The release default is empty. */
     protected open fun initialState(): LinkState = LinkState()
     protected open val captureAvailable: Boolean get() = false
+    protected open val simulated: Boolean get() = false
     protected open fun initiallyReviewing(): Boolean = false
 
     private fun formFactor(): FormFactor {
@@ -36,7 +37,7 @@ open class ShellActivity : Activity() {
         val form = formFactor()
         state = initialState()
         reviewing = initiallyReviewing()
-        screen = ShellScreen(this, form, captureAvailable, onReview = { reviewing = true; draw() }) { dispatch(it) }
+        screen = ShellScreen(this, form, captureAvailable, onReview = { reviewing = true; draw() }, simulated = simulated) { dispatch(it) }
         setContentView(screen.root)
         draw()
     }

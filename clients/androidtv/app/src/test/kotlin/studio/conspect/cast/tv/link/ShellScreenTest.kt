@@ -125,7 +125,7 @@ class ShellScreenTest {
             st = LinkMachine.reduce(st, e).state; s.updateAccept(st.canAccept)
         }
         s.render(st, true)
-        val scroll = s.root.getChildAt(0) as android.widget.ScrollView
+        val scroll = scrollOf(s.root)
         val w = 400; val h = 300
         s.root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
         s.root.layout(0, 0, w, h)
@@ -177,6 +177,10 @@ class ShellScreenTest {
         assertTrue(msg.contains("Studio A (inst-a)") && msg.contains("Studio B (inst-b)"))
         assertTrue(msg.contains("expire") && msg.contains("dashboard"))
         assertEquals("Cancel", d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).text.toString())
+        val cancel = d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE); val ok = d.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+        val row = cancel.parent as ViewGroup
+        assertTrue("Cancel is laid out and focused before the action, not by platform order", row.indexOfChild(cancel) < row.indexOfChild(ok))
+        assertEquals(ok.id, cancel.nextFocusRightId)
     }
 
     @Test fun clearBlockSaysNoSensorOpensAndOnlyLaterExplicitStartMayAsk() {
@@ -207,7 +211,7 @@ class ShellScreenTest {
         s.root.layout(0, 0, 320, 480)
         val start = all(s.root).filterIsInstance<Button>().first { it.text == "Start" }
         assertTrue("short action stays inside the screen", (start.parent as View).bottom <= 480)
-        val scroll = s.root.getChildAt(0) as ViewGroup
+        val scroll = scrollOf(s.root)
         val t = all(scroll).filterIsInstance<TextView>().map { it.text.toString() }
         assertTrue(t.any { it.contains("WILL SHARE TO") && it.contains(label) && it.contains(id) })
     }
@@ -388,7 +392,7 @@ class ShellScreenTest {
         val s = screen(FormFactor.PHONE); s.render(LinkFixtures.pending(), true)
         s.applyInsets(android.view.WindowInsets.Builder().setInsets(android.view.WindowInsets.Type.systemBars(), android.graphics.Insets.of(20, 40, 20, 70)).build())
         assertEquals(0, s.root.paddingLeft)
-        assertTrue(s.root.getChildAt(1).paddingBottom >= 70)
+        assertTrue(s.root.getChildAt(s.root.childCount - 1).paddingBottom >= 70)
     }
 
     @Test fun unconfiguredEmptyStateHasIdentityAndNoControls() {
@@ -398,15 +402,83 @@ class ShellScreenTest {
         assertTrue(all(s.root).filterIsInstance<Button>().isEmpty())
     }
 
-    @Test fun tvApprovalActionsEndTheContentWithNoPinnedFooterAndEveryLineTracked() {
+    @Test fun tvApprovalHasFixedBrandHeaderAndPinnedActionsOutsideTheScroller() {
         val s = screen(FormFactor.TV); s.render(LinkFixtures.pending(), true)
-        assertEquals(1, s.root.childCount) // only the scroller: nothing is pinned over the rights
+        assertEquals(3, s.root.childCount) // header, scroller, action bar
+        val scroller = scrollOf(s.root)
+        val header = s.root.getChildAt(0)
+        assertTrue(all(header).filterIsInstance<TextView>().any { it.text.toString() == "Approve this link?" })
+        assertTrue(all(header).filterIsInstance<TextView>().any { it.text.toString() == "Conspect" })
+        assertTrue("actions are not inside the scroller", all(scroller).filterIsInstance<Button>().isEmpty())
         val tagged = all(s.root).filter { it.tag is ReviewItem }
         assertEquals(LinkFixtures.offer.reviewItems().toSet(), tagged.map { it.tag as ReviewItem }.toSet())
-        val buttons = all(s.root).filterIsInstance<Button>().map { it.text.toString() }
-        assertEquals(listOf("Reject", "Accept"), buttons)
+        assertEquals(listOf("Reject", "Accept"), all(s.root).filterIsInstance<Button>().map { it.text.toString() })
         assertTrue(texts(s).any { it.contains("Accept turns on once") })
     }
+
+    @Test fun phoneAndTabletApprovalReuseTheBrandHeader() {
+        for (f in listOf(FormFactor.PHONE, FormFactor.TABLET)) {
+            val s = screen(f); s.render(LinkFixtures.pending(), true)
+            assertTrue(texts(s).contains("Conspect"))
+        }
+    }
+
+    @Test fun enablingAcceptKeepsTheFooterSlotAndSwitchesToATruthfulReadyLabel() {
+        val s = screen(FormFactor.PHONE); s.render(LinkFixtures.pending(), true)
+        layoutAll(s, 400, 800)
+        val bar = s.root.getChildAt(s.root.childCount - 1); val before = bar.height
+        s.updateAccept(true); layoutAll(s, 400, 800)
+        assertEquals(before, bar.height)
+        fun shown(x: String) = all(s.root).filterIsInstance<TextView>().first { it.text.toString().contains(x) }.visibility == View.VISIBLE
+        assertTrue(shown("Accept is ready") && !shown("Accept turns on once"))
+        s.updateAccept(false)
+        assertTrue(!shown("Accept is ready") && shown("Accept turns on once"))
+    }
+
+    private fun layoutAll(s: ShellScreen, w: Int, h: Int) {
+        s.root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+        s.root.layout(0, 0, w, h)
+    }
+    @Test fun simulatedActiveStatusSaysNoMediaWhileRealStatusDoesNot() {
+        val sharing = LinkFixtures.linked().copy(active = ActiveShare("inst-a", setOf(SourceKind.MICROPHONE)))
+        val sim = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}, simulated = true) {}; sim.render(sharing, false)
+        assertTrue(texts(sim).any { it.contains("SIMULATED") && it.contains("no media is captured") })
+        val real = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) {}; real.render(sharing, false)
+        assertTrue(texts(real).none { it.contains("SIMULATED") })
+    }
+
+    @Test fun tvDialogCancelTakesFocusEvenInTouchMode() {
+        val s = screen(FormFactor.TV); s.render(LinkFixtures.linked(), false)
+        all(s.root).filterIsInstance<Button>().first { it.text == "Forget this link" }.performClick()
+        val cancel = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().getButton(android.app.AlertDialog.BUTTON_NEGATIVE)
+        assertTrue(cancel.isFocusableInTouchMode)
+    }
+
+    @Test @org.robolectric.annotation.Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun everyTvTextOnA1080pScreenIsAtLeast30Px() {
+        for ((state, reviewing) in listOf(LinkFixtures.pending() to true, LinkFixtures.linked() to false, LinkState() to false)) {
+            val s = screen(FormFactor.TV); s.render(state, reviewing)
+            for (v in all(s.root).filterIsInstance<TextView>()) assertTrue("${v.text} is ${v.textSize}px", v.textSize >= 30f)
+        }
+    }
+
+    @Test fun receiveOnlyGrantShowsNoSensorControlsOrStart() {
+        val g = Grant("ops@example.test", "Org", listOf(InstanceOffer("r1", "Receive A", setOf(Right.SCREEN))))
+        val s = screen(FormFactor.TV); s.render(LinkState(grant = g, inventory = Inventory(listOf(LocalScreen("d0", "Built-in display", Availability.AVAILABLE)), setOf(SourceKind.CAMERA, SourceKind.MICROPHONE))), false)
+        assertTrue(all(s.root).none { it is android.widget.Switch })
+        assertTrue(all(s.root).filterIsInstance<Button>().none { it.text.toString().startsWith("Start") })
+    }
+
+    @Test fun tvTextMeetsTheMinimumResolvedSize() {
+        val s = screen(FormFactor.TV); s.render(LinkFixtures.pending(), true)
+        val d = RuntimeEnvironment.getApplication().resources.displayMetrics
+        val tagged = all(s.root).filterIsInstance<TextView>().filter { it.tag is ReviewItem }
+        assertTrue(tagged.isNotEmpty())
+        // Review lines are at least 27 sp (18 sp x TV scale) in resolved pixels.
+        for (v in tagged) assertTrue("${v.text} is ${v.textSize}px", v.textSize >= 27f * d.scaledDensity - 0.5f)
+        assertTrue(all(s.root).filterIsInstance<Button>().all { it.textSize >= 30f * d.scaledDensity - 0.5f })
+    }
+
 }
 
 private fun targetScroll(d: android.app.AlertDialog): android.widget.ScrollView {

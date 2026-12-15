@@ -64,7 +64,7 @@ class ShellActivityReviewTest {
         val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, false, {}) { events += it }
         val st = LinkFixtures.pending()
         s.render(st, true)
-        val old = s.root.getChildAt(0) as ScrollView
+        val old = scrollOf(s.root)
         old.layout(0, 0, 400, 300)
         s.render(st, true) // new offer/screen replaces the viewport
         events.clear()
@@ -85,16 +85,18 @@ class ShellActivityReviewTest {
 
     private fun launch() = Robolectric.buildActivity(FixtureShellActivity::class.java, Intent().putExtra("scenario", "approval")).setup().get()
 
-    @Test fun multiScreenReadKeepsAcceptEnabledAndHintOnlyTogglesVisibility() {
+    @Test fun multiScreenReadKeepsAcceptEnabledAndTheFooterSlotNeverMoves() {
         RuntimeEnvironment.setFontScale(2f)
         val a = launch(); layout(a, 400, 420)
-        val hint = all(a.findViewById(android.R.id.content)).filterIsInstance<android.widget.TextView>().first { it.text.toString().contains("Accept turns on once") }
+        fun label(s: String) = all(a.findViewById(android.R.id.content)).filterIsInstance<android.widget.TextView>().first { it.text.toString().contains(s) }
         val before = scroll(a).height
-        assertEquals(View.VISIBLE, hint.visibility)
+        assertEquals(View.VISIBLE, label("Accept turns on once").visibility)
+        assertEquals(View.INVISIBLE, label("Accept is ready").visibility)
         readThrough(a); layout(a, 400, 420) // enabling must not resize the viewport
         assertTrue(accept(a).isEnabled)
-        assertEquals(View.INVISIBLE, hint.visibility)
-        assertEquals("hint space is reserved: viewport unchanged", before, scroll(a).height)
+        assertEquals(View.INVISIBLE, label("Accept turns on once").visibility)
+        assertEquals(View.VISIBLE, label("Accept is ready").visibility)
+        assertEquals("footer slot is reserved: viewport unchanged", before, scroll(a).height)
         assertTrue("credit survives the enable", accept(a).isEnabled)
     }
 
@@ -118,7 +120,7 @@ class ShellActivityReviewTest {
 
     private fun layoutScreen(s: ShellScreen, w: Int, h: Int) {
         s.root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
-        s.root.layout(0, 0, w, h); (s.root.getChildAt(0) as ScrollView).viewTreeObserver.dispatchOnGlobalLayout()
+        s.root.layout(0, 0, w, h); (scrollOf(s.root)).viewTreeObserver.dispatchOnGlobalLayout()
     }
 
     /** The old lossy signature (L*31 + T*17 + B*7), kept here only to prove the chosen case really collides under it. */
@@ -131,7 +133,7 @@ class ShellActivityReviewTest {
         assertEquals(legacy(0, 31, 0), legacy(10, 0, 31)) // old code would have seen "no change" and kept the credit
         val ev = mutableListOf<LinkEvent>()
         val s = tvScreen(ev); layoutScreen(s, 800, 400)
-        val sv = s.root.getChildAt(0) as ScrollView
+        val sv = scrollOf(s.root)
         sv.setPadding(0, 31, 10, 0); layoutScreen(s, 800, 400)
         ev.clear()
         sv.setPadding(10, 0, 0, 31)
@@ -150,7 +152,7 @@ class ShellActivityReviewTest {
         val s = tvScreen(ev)
         s.applyInsets(android.view.WindowInsets.Builder().setInsets(android.view.WindowInsets.Type.systemBars(), android.graphics.Insets.of(0, 0, 0, 80)).build())
         layoutScreen(s, 1280, 360)
-        val sv = s.root.getChildAt(0) as ScrollView
+        val sv = scrollOf(s.root)
         val body = sv.getChildAt(0) as ViewGroup
         val safeH = sv.height - sv.paddingBottom
         val rows = all(body).filter { it.tag is ReviewItem && it.height > 0 }
@@ -174,24 +176,15 @@ class ShellActivityReviewTest {
         assertFalse(st.canAccept)
     }
 
-    @Test fun tvInlineActionsAreInsideTheSafeViewportAndRowsCrossingTheInsetAreNotCredited() {
+    @Test fun tvPinnedActionsCarryTheBottomInsetAndStayBelowTheScroller() {
         val ev = mutableListOf<LinkEvent>()
         val s = tvScreen(ev)
         s.applyInsets(android.view.WindowInsets.Builder().setInsets(android.view.WindowInsets.Type.systemBars(), android.graphics.Insets.of(0, 0, 0, 80)).build())
-        layoutScreen(s, 1280, 360)
-        val sv = s.root.getChildAt(0) as ScrollView
-        assertEquals("viewport itself excludes the unsafe strip", 80, sv.paddingBottom)
-        assertTrue(sv.clipToPadding)
-        val outer = all(sv).filterIsInstance<Button>().first().parent.parent as View
-        assertEquals("no second padding on the inline actions", 0, outer.paddingBottom)
-        // Coverage is measured inside the padded viewport, so a row crossing the unsafe strip is only credited once the safe part shows all of it.
-        val total = sv.getChildAt(0).height
-        var y = 0
-        while (y <= total) { sv.scrollTo(0, y); y += 20 }
-        val safeBottom = sv.height - sv.paddingBottom
-        sv.scrollTo(0, total)
-        val bar = outer
-        assertTrue("last action bounds end above the unsafe strip", (bar.bottom - sv.scrollY) <= safeBottom)
+        layoutScreen(s, 1280, 600)
+        val sv = scrollOf(s.root); val bar = s.root.getChildAt(s.root.childCount - 1)
+        assertTrue("actions carry the resolved bottom inset", bar.paddingBottom >= 80)
+        assertTrue("scroller ends where the bar starts: no row sits under the footer", sv.bottom <= bar.top)
+        assertTrue("bar stays inside the screen", bar.bottom <= 600)
     }
 
     @Test fun acceptStaysOffUntilTheDisclosureNoteItselfIsCovered() {
@@ -208,5 +201,24 @@ class ShellActivityReviewTest {
         var z = stop.coerceAtLeast(0)
         while (z <= s.getChildAt(0).height) { s.scrollTo(0, z); z += s.height / 4 }
         assertTrue("enabled once the note was actually covered", accept(a).isEnabled)
+    }
+
+    @Test @org.robolectric.annotation.Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun tvAtDoubleFontKeepsAUsableViewportAndCanStillBeReadThrough() {
+        RuntimeEnvironment.setFontScale(2f)
+        var st = LinkFixtures.pending()
+        lateinit var s: ShellScreen
+        s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.TV, false, {}) {
+            st = LinkMachine.reduce(st, it).state; s.updateAccept(st.canAccept)
+        }
+        s.render(st, true); s.applyInsets(android.view.WindowInsets.Builder().build())
+        layoutScreen(s, 1920, 1080)
+        val sv = scrollOf(s.root)
+        println("TV200 viewport=${sv.height}")
+        assertTrue("viewport ${sv.height}px is at least a quarter of the screen", sv.height >= 270)
+        var y = 0
+        while (y <= sv.getChildAt(0).height) { sv.scrollTo(0, y); y += sv.height / 2 }
+        sv.scrollTo(0, sv.getChildAt(0).height)
+        assertTrue(st.canAccept)
     }
 }
