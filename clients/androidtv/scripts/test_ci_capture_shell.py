@@ -177,6 +177,40 @@ class UiModeTests(unittest.TestCase):
             cs.parse_ui_mode("nothing")
 
 
+class RuntimeProfileTests(unittest.TestCase):
+    TV = "config: en-rUS-ldltr-sw540dp-w960dp-h540dp-large-long-notround-nowidecg-lowdr-land-television-notnight-xhdpi-finger"
+    PHONE = "config: en-rUS-ldltr-sw411dp-w411dp-h866dp-normal-long-port-notnight-420dpi-finger"
+    TABLET = "config: en-rUS-ldltr-sw800dp-w1280dp-h800dp-xlarge-land-notnight-xhdpi-finger"
+
+    def test_real_hyphen_configs(self):
+        tv = cs.parse_ui_mode(self.TV)
+        self.assertEqual((tv["ui_mode_type"], tv["smallest_width_dp"]), (4, 540))
+        self.assertEqual(cs.parse_ui_mode(self.PHONE)["ui_mode_type"], 1)
+
+    def test_every_form_rejects_the_other_profiles(self):
+        seen = {"tv": cs.parse_ui_mode(self.TV), "phone": cs.parse_ui_mode(self.PHONE), "tablet": cs.parse_ui_mode(self.TABLET)}
+        for form in seen:
+            for other, observed in seen.items():
+                self.assertEqual(cs.form_matches(form, observed), form == other, (form, other))
+
+    def test_ambiguous_or_missing_config_fails(self):
+        for text in ("sw411dp-sw600dp", "land-television", "television-desk-sw400dp"):
+            with self.assertRaises(cs.es.Fail):
+                cs.parse_ui_mode(text)
+
+    def test_tv_word_inside_another_token_is_not_a_mode(self):
+        self.assertEqual(cs.parse_ui_mode("sw400dp-notelevision")["ui_mode_type"], 1)
+
+    def test_env_scrub_drops_inherited_adb_routes(self):
+        with mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": "tcp:evil:1", "ANDROID_ADB_SERVER_PORT": "1",
+                                          "ANDROID_SERIAL": "x", "KEEP": "1"}):
+            env = cs.owned_env()
+        self.assertEqual(env["ANDROID_ADB_SERVER_PORT"], str(cs.ADB_PORT))
+        self.assertNotIn("ADB_SERVER_SOCKET", env)
+        self.assertNotIn("ANDROID_SERIAL", env)
+        self.assertEqual(env["KEEP"], "1")
+
+
 class OwnershipTests(unittest.TestCase):
     def test_port_free_detects_a_listener(self):
         import socket
@@ -184,13 +218,21 @@ class OwnershipTests(unittest.TestCase):
             srv.bind(("127.0.0.1", 0)); srv.listen(1)
             self.assertFalse(cs.port_free(srv.getsockname()[1]))
 
-    def test_stop_kills_only_what_was_started(self):
-        device = mock.Mock(); device.adb = pathlib.Path("adb")
-        with mock.patch.object(cs.subprocess, "run") as run:
-            cs.stop_owned(device, None, False)
-            run.assert_not_called()
-            cs.stop_owned(device, None, True)
-            run.assert_called_once()
+    def test_terminate_only_touches_a_live_owned_process(self):
+        done = mock.Mock(); done.poll.return_value = 0
+        with mock.patch.object(cs.os, "killpg") as kill:
+            cs.stop_owned(None, None)
+            cs.stop_owned(done, done)
+            kill.assert_not_called()
+        live = mock.Mock(pid=4242); live.poll.return_value = None
+        with mock.patch.object(cs.os, "killpg") as kill:
+            cs.terminate_owned(live)
+            kill.assert_called_once_with(4242, cs.signal.SIGTERM)
+
+    def test_stop_never_uses_global_adb_commands(self):
+        source = pathlib.Path(cs.__file__).read_text()
+        self.assertNotIn('"emu", "kill"', source)
+        self.assertNotIn('"kill-server"', source)
 
 
 class RefusalTests(unittest.TestCase):

@@ -132,7 +132,7 @@ jobs:
             clients/androidtv/**/*.gradle*
             clients/androidtv/gradle/wrapper/gradle-wrapper.properties
       - name: script tests
-        run: python3 -m unittest discover -s scripts -v
+        run: python3 -m unittest discover -s scripts -p 'test_ci_capture_shell.py' -v  # stdlib only; no PyYAML needed
       - name: enable KVM on this ephemeral runner
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

@@ -81,6 +81,7 @@ APPROVAL_SEQUENCE = (
     "\u2022 Show its screens on this device",
     TEXT["default_off"],
 )
+ADB_HOST = "127.0.0.1"
 ADB_PORT = 15037  # private adb server port for this run; the default 5037 is never used or killed
 CONSOLE_PORTS = (cc.PORT, cc.PORT + 1)
 # Smallest-width rule the app uses (ShellActivity.formFactor): TV by UI mode, else sw >= 600dp is a tablet.
@@ -189,16 +190,17 @@ UI_MODE_TOKENS = {"television": 4, "desk": 2, "car": 3, "appliance": 5, "watch":
 
 
 def parse_ui_mode(am_config: str) -> dict:
-    """UI mode type and smallest width dp as the device itself reports them in `am get-config`.
-
-    The configuration string names a non-normal mode ("television") and omits a normal one; it must show swNNNdp.
-    """
-    width = re.search(r"\bsw(\d+)dp\b", am_config)
-    if not width:
-        raise cc.fail("could not read the device smallest width")
-    kind = next((code for token, code in UI_MODE_TOKENS.items() if re.search(rf"(?<![\w-]){token}(?![\w])", am_config)),
-                UI_MODE_NORMAL)
-    return {"ui_mode_type": kind, "smallest_width_dp": int(width.group(1)), "config": am_config.strip()[-200:]}
+    """UI mode type and smallest width dp from `am get-config`, a hyphen-qualified string such as
+    `en-rUS-ldltr-sw540dp-w960dp-h540dp-large-land-television-notnight-...`. A normal mode names no qualifier."""
+    tokens = re.split(r"[-\s]+", am_config.strip())
+    widths = [int(t[2:-2]) for t in tokens if re.fullmatch(r"sw\d+dp", t)]
+    if len(widths) != 1:
+        raise cc.fail("could not read exactly one smallest width from the device configuration")
+    kinds = [code for token, code in UI_MODE_TOKENS.items() if token in tokens]
+    if len(kinds) > 1:
+        raise cc.fail(f"device configuration names several UI modes: {kinds}")
+    return {"ui_mode_type": kinds[0] if kinds else UI_MODE_NORMAL, "smallest_width_dp": widths[0],
+            "config": am_config.strip()[-300:]}
 
 
 def form_matches(form: str, observed: dict) -> bool:
@@ -237,6 +239,61 @@ def fixture_only_in_debug(source_root: pathlib.Path) -> None:
 
 
 # ------------------------------------------------------------------ device driving
+class OwnedDevice(cc.Device):
+    """cc.Device that always talks to the private adb server by numeric address and port."""
+
+    def raw(self, *args: str, timeout: int = 60) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run([str(self.adb), "-H", ADB_HOST, "-P", str(ADB_PORT), "-s", cc.SERIAL, *args],
+                                  capture_output=True, timeout=timeout, check=False, env=owned_env())
+        except subprocess.TimeoutExpired as exc:
+            raise cc.fail(f"adb {' '.join(args[:3])} exceeded {timeout}s") from exc
+
+
+def owned_env() -> dict[str, str]:
+    """Environment without any inherited ADB route, pinned to the private server."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ADB_", "ANDROID_ADB", "ANDROID_SERIAL"))}
+    return env | {"ANDROID_ADB_SERVER_PORT": str(ADB_PORT), "ANDROID_ADB_SERVER_ADDRESS": ADB_HOST}
+
+
+def listening(port: int) -> bool:
+    with socket.socket(socket.AF_INET) as sock:
+        sock.settimeout(1)
+        return sock.connect_ex((ADB_HOST, port)) == 0
+
+
+def start_adb_server(adb: pathlib.Path, log_path: pathlib.Path) -> subprocess.Popen:
+    """Foreground adb server in its own session, listening on tcp:localhost:ADB_PORT; we hold its process handle."""
+    handle = log_path.open("wb")
+    server = subprocess.Popen([str(adb), "-L", f"tcp:{ADB_HOST}:{ADB_PORT}", "server", "nodaemon"],
+                              stdout=handle, stderr=subprocess.STDOUT, start_new_session=True, env=owned_env())
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if server.poll() is not None:
+            raise cc.fail(f"owned adb server exited {server.returncode}")
+        if listening(ADB_PORT):
+            return server
+        time.sleep(0.5)
+    terminate_owned(server)
+    raise cc.fail("owned adb server never listened")
+
+
+def terminate_owned(process: subprocess.Popen | None) -> None:
+    """SIGTERM then SIGKILL the process group of a process this run started and still holds (never reaped, so no pid reuse)."""
+    if process is None or process.poll() is not None:
+        return
+    for sig, wait in ((signal.SIGTERM, 20), (signal.SIGKILL, 20)):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
 class Driver:
     def __init__(self, device: cc.Device, out: pathlib.Path, form: str) -> None:
         self.device, self.out, self.form, self.shots = device, out, form, []
@@ -297,8 +354,13 @@ class Driver:
         data = cc.screencap(self.device)
         width, height, lit = cc.png_stats(data)
         self.foreground(component)
-        if not ok(self.dump()) or lit < MIN_LIT_PIXELS:
+        after = self.dump()
+        if not ok(after) or lit < MIN_LIT_PIXELS:
             raise cc.fail(f"{name}: state changed during capture or nothing drew ({lit} lit pixels)")
+        boxes = lambda ns: [(label, b["box"], b["enabled"]) for label in (TEXT["accept"], TEXT["reject"])
+                            if (b := button(ns, label))]
+        if boxes(nodes) != boxes(after):
+            raise cc.fail(f"{name}: control bounds or enabled state changed across the screenshot")
         (self.out / f"{name}.png").write_bytes(data)
         log(f"captured {name}.png {width}x{height}")
         self.shots.append({"file": f"{name}.png", "state": state, "foreground": component, "width": width,
@@ -333,7 +395,9 @@ class Driver:
             self.foreground(component)
             order = merge_ordered(order, body_texts(nodes))
             accept = button(nodes, TEXT["accept"])
-            if accept and accept["enabled"] and not sequence_problem(order):
+            if accept and accept["enabled"]:
+                if sequence_problem(order):
+                    raise cc.fail("Accept enabled before the rows were observed: " + sequence_problem(order))
                 break
             if self.form == "tv":
                 self.device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
@@ -348,20 +412,22 @@ class Driver:
             nodes = self.dump()
             self.foreground(component)
             accept, reject = button(nodes, TEXT["accept"]), button(nodes, TEXT["reject"])
-            if not (accept and reject and accept["enabled"] and on_screen(accept, width, height)
+            if not (accept and reject and accept["enabled"] and reject["enabled"] and on_screen(accept, width, height)
                     and on_screen(reject, width, height)):
                 raise cc.fail("approval controls not stable, enabled and on screen after reading")
             controls.append((accept["box"], reject["box"]))
         if controls[0] != controls[1]:
             raise cc.fail("approval controls moved between final dumps")
         return {"accept_enabled_before_reading": before, "read_steps": steps, "rows_in_order": order,
-                "controls_stable": True}
+                "controls_stable": True,
+                "coverage_proof": "limited: uiautomator text dump with clipped bounds, not the app's own view bounds; "
+                                  "not a certification of full rights exposure"}
 
 
 def approval_ok(width: int, height: int):
     def check(nodes: list[dict]) -> bool:
         accept, reject = button(nodes, TEXT["accept"]), button(nodes, TEXT["reject"])
-        return bool(accept and reject and accept["enabled"] and on_screen(accept, width, height)
+        return bool(accept and reject and accept["enabled"] and reject["enabled"] and on_screen(accept, width, height)
                     and on_screen(reject, width, height) and not is_linked(nodes))
     return check
 
@@ -463,20 +529,19 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
                     "-k", profile["image"], "-d", profile["device"]], input="no\n", text=True, timeout=120, check=True)
     # Ownership: this must be a fresh runner. Any existing adb server, device or emulator console port is a failure and
     # is never killed. The run then uses a private adb server port, so it can only ever stop its own server.
+    for key in [k for k in os.environ if k.startswith(("ADB_", "ANDROID_ADB", "ANDROID_SERIAL"))]:
+        log(f"scrubbed inherited {key}")
     if not port_free(5037) or not all(port_free(p) for p in (ADB_PORT, *CONSOLE_PORTS)):
         raise cc.fail("an adb server or emulator already exists on this runner; refusing to touch it")
-    os.environ["ANDROID_ADB_SERVER_PORT"] = str(ADB_PORT)
-    device = cc.Device(sdk)
-    emulator = None
-    server_started = False
+    device = OwnedDevice(sdk)
+    emulator = server = None
     try:
-        subprocess.run([str(device.adb), "start-server"], timeout=60, check=True)
-        server_started = True
+        server = start_adb_server(device.adb, work / "adb-server.log")
         with (work / "emulator.log").open("wb") as emulator_log:
             emulator = subprocess.Popen(
                 [str(sdk / "emulator/emulator"), "-avd", f"conspect-{form}-ci", "-port", str(cc.PORT), "-accel", "on",
                  "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot", "-no-metrics", "-gpu", "swiftshader_indirect"],
-                stdout=emulator_log, stderr=subprocess.STDOUT, start_new_session=True)
+                stdout=emulator_log, stderr=subprocess.STDOUT, start_new_session=True, env=owned_env())
             cc.wait_for_boot(device, emulator)
             prepare_screen(device)
             drv = Driver(device, staged, form)
@@ -493,8 +558,8 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
             resolved = device.shell("cmd", "package", "resolve-activity", "--brief", "-a", es.MAIN_ACTION, "-c", category, es.APP_ID)
             if not resolved.endswith(wanted):
                 raise cc.fail(f"release launcher resolves to {resolved!r}, expected {wanted}")
-            launcher = {"category": category, "component": wanted,
-                        "shell_start": "launcher" if form != "tv" else "explicit component (TV launcher stays MainActivity)"}
+            launcher = {"explicit_start": f"am start -n {SHELL}", "resolved_launcher_category": category,
+                        "resolved_launcher_component": wanted}
             drv.launch(SHELL)
             drv.shot(f"{form}-release-unlinked", SHELL,
                      "release launcher shell: unlinked, unconfigured, no fixture", unlinked_ok)
@@ -526,27 +591,17 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
                 (logs / "crash.log").write_bytes(device.checked("logcat", "-d", "-s", "AndroidRuntime:E", timeout=30)[-65536:])
             except es.Fail as exc:
                 log(f"no crash log: {exc}")
+        if (work / "adb-server.log").exists():
+            (logs / "adb-server.log").write_bytes((work / "adb-server.log").read_bytes()[-65536:])
         raise
     finally:
-        stop_owned(device, emulator, server_started)
+        stop_owned(emulator, server)
 
 
-def stop_owned(device: cc.Device, emulator: subprocess.Popen | None, server_started: bool) -> None:
-    """Stop only the emulator process group started here and the private adb server on ADB_PORT; each step is bounded."""
-    if emulator is not None:
-        try:
-            device.raw("emu", "kill", timeout=30)
-            emulator.wait(timeout=30)
-        except (es.Fail, subprocess.TimeoutExpired):
-            pass
-        if emulator.poll() is None:
-            try:
-                os.killpg(emulator.pid, signal.SIGKILL)
-                emulator.wait(timeout=30)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                pass
-    if server_started:
-        subprocess.run([str(device.adb), "kill-server"], timeout=30, check=False)
+def stop_owned(emulator: subprocess.Popen | None, server: subprocess.Popen | None) -> None:
+    """Stop only the emulator and adb server processes started here, emulator first. Bounded; no broad cleanup."""
+    terminate_owned(emulator)
+    terminate_owned(server)
 
 
 def require_attested(record: dict, staged: pathlib.Path) -> None:
