@@ -91,7 +91,7 @@ class ShellScreen(
         root.setPadding(0, safe.top, 0, 0)
         scrollView?.setPadding(safe.left, 0, safe.right, 0)
         if (barPinned) barOuter?.setPadding(pad + safe.left, dp(10), pad + safe.right, dp(10) + safe.bottom)
-        else barOuter?.setPadding(0, dp(16), 0, 0)
+        else barOuter?.setPadding(0, dp(16), 0, safe.bottom)
     }
 
     /** [reviewing] shows the exact-rights approval; otherwise a pending link shows a card that opens it. */
@@ -137,7 +137,7 @@ class ShellScreen(
     }
 
     /** Enables or disables Accept in place so revealing a row never rebuilds the scroll position. */
-    fun updateAccept(enabled: Boolean) { accept?.isEnabled = enabled; hint?.visibility = if (enabled) View.GONE else View.VISIBLE }
+    fun updateAccept(enabled: Boolean) { accept?.isEnabled = enabled; hint?.visibility = if (enabled) View.INVISIBLE else View.VISIBLE }
     private var hint: TextView? = null
     private var summary: LinearLayout? = null
 
@@ -224,7 +224,7 @@ class ShellScreen(
         accept = acc
         // The reason Accept is off sits in the pinned bar, always on screen with the buttons it explains.
         hint = tv(context.getString(R.string.shell_accept_hint), 15f, ACCENT, true).apply {
-            setPadding(0, 0, 0, dp(8)); visibility = if (s.canAccept) View.GONE else View.VISIBLE
+            setPadding(0, 0, 0, dp(8)); visibility = if (s.canAccept) View.INVISIBLE else View.VISIBLE
         }
         (bar.parent as LinearLayout).addView(hint, 0)
         if (tv) tvKeys(body, reject, acc)
@@ -452,7 +452,7 @@ class ShellScreen(
     }
 
     private val coverage = Coverage()
-    private var lastSize = 0 to 0
+    private var lastSize = Triple(0, 0, 0)
 
     /** Bumped by every [render] and [detach]. A tracker callback from an older generation does nothing at all. */
     private var generation = 0
@@ -470,13 +470,14 @@ class ShellScreen(
      * scroll positions). Evidence resets, and earlier reading is withdrawn, whenever the layout size changes.
      */
     private fun trackReading(scroll: ScrollView, body: LinearLayout, s: LinkState) {
-        coverage.reset(); lastSize = 0 to 0
+        coverage.reset(); lastSize = Triple(0, 0, 0)
         val reported = HashSet<ReviewItem>(s.reviewed)
         val mine = generation
         var baselined = false
         fun check() {
             if (mine != generation || scroll !== scrollView) return // stale renderer: never credit a newer screen
-            val size = scroll.width to scroll.height
+            // Effective viewport: content width/height after insets, plus the edge offsets that insets or the bar change.
+            val size = Triple(scroll.width - scroll.paddingLeft - scroll.paddingRight, scroll.height - scroll.paddingTop - scroll.paddingBottom, scroll.paddingLeft * 31 + scroll.paddingTop * 17 + scroll.paddingBottom * 7 + body.paddingBottom + (barOuter?.height ?: 0))
             if (lastSize != size) {
                 lastSize = size
                 if (size.first != 0 || size.second != 0) {
@@ -486,7 +487,7 @@ class ShellScreen(
                 }
                 if (mine != generation) return
             }
-            val top = scroll.scrollY; val bottom = top + scroll.height
+            val top = scroll.scrollY + scroll.paddingTop; val bottom = scroll.scrollY + scroll.height - scroll.paddingBottom
             val fresh = HashSet<ReviewItem>()
             fun visit(g: ViewGroup) {
                 for (n in 0 until g.childCount) {
