@@ -38,8 +38,8 @@ tracing = { workspace = true }
 multiview-webrtc = { workspace = true, optional = true }
 listenfd = "1.0.2"
 
-# `SO_ATTACH_REUSEPORT_CBPF` (validated-flow steering) and `SO_RCVBUFFORCE`:
-# two `setsockopt` calls that neither std nor socket2 expose. Already in
+# `SO_ATTACH_REUSEPORT_CBPF` (validated-flow steering), `SO_RCVBUFFORCE` and
+# `SO_MEMINFO` (drop counts): socket options that neither std nor socket2 expose. Already in
 # Cargo.lock (MIT OR Apache-2.0); used only in `src/sys.rs`, Linux only.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.186"
@@ -71,7 +71,7 @@ anyhow = "1"
 # `unsafe_code`, and a `forbid` cannot be relaxed by an inner attribute, so this
 # crate restates the workspace lint set verbatim with the single change of
 # `unsafe_code` from `forbid` to `deny`. The only `unsafe` is in `src/sys.rs`
-# (two `setsockopt` calls), each block `#[allow(unsafe_code)]` with a
+# (two `setsockopt` calls and one `getsockopt`), each block `#[allow(unsafe_code)]` with a
 # `// SAFETY:` note. Keep in sync with the root Cargo.toml `[workspace.lints]`.
 [lints.rust]
 unsafe_code = "deny"

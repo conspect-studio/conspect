@@ -95,7 +95,7 @@ pub const DEFAULT_MAX_QUIC_PEERS: usize = 1024;
 /// How long the steering updater waits after a change before compiling, so a
 /// burst of joins becomes one program (design: at most 20 ms).
 pub const STEERING_DEBOUNCE: Duration = Duration::from_millis(20);
-/// How often the kernel-drop sampler reads `/proc/net/udp6`.
+/// How often the kernel-drop sampler reads the sockets' drop counts.
 pub const KERNEL_DROP_SAMPLE: Duration = Duration::from_secs(1);
 /// Least interval between two kernel-drop (or steering-error) warnings.
 const WARN_INTERVAL: Duration = Duration::from_secs(10);
@@ -200,7 +200,7 @@ pub struct Stats {
     pub steering_update_errors: AtomicU64,
     /// Gauge: peers the current program steers.
     pub steered_peers: AtomicU64,
-    /// Gauge: kernel receive drops on the listener socket (`/proc/net/udp6`).
+    /// Gauge: kernel receive drops on the listener socket (`SO_MEMINFO`).
     pub kernel_drops_listener: AtomicU64,
     /// Gauge: kernel receive drops on the established socket.
     pub kernel_drops_established: AtomicU64,
@@ -1287,25 +1287,15 @@ async fn steering_updater(
 /// [`KERNEL_DROP_SAMPLE`] into the stats gauges, and warn (at most once per
 /// 10 s) when they grow.
 async fn kernel_drop_sampler(socket: Arc<SharedSocket>, stats: Arc<Stats>) {
-    let (listener, established) = socket.inodes();
     let mut tick = tokio::time::interval(KERNEL_DROP_SAMPLE);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last = (0u64, 0u64);
     let mut last_warn: Option<Instant> = None;
     loop {
         tick.tick().await;
-        // procfs read on the blocking pool, never on a worker.
-        let Ok(Ok(table)) =
-            tokio::task::spawn_blocking(|| std::fs::read_to_string("/proc/net/udp6")).await
-        else {
-            continue;
-        };
-        let l = listener
-            .and_then(|i| parse_udp_drops(&table, i))
-            .unwrap_or(0);
-        let e = established
-            .and_then(|i| parse_udp_drops(&table, i))
-            .unwrap_or(0);
+        // Two non-blocking `getsockopt` calls: cheap enough for a worker.
+        let (l, e) = socket.kernel_drops();
+        let (l, e) = (l.unwrap_or(0), e.unwrap_or(0));
         stats.kernel_drops_listener.store(l, Ordering::Relaxed);
         stats.kernel_drops_established.store(e, Ordering::Relaxed);
         if (l > last.0 || e > last.1) && last_warn.is_none_or(|t| t.elapsed() >= WARN_INTERVAL) {

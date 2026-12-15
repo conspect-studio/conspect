@@ -1,5 +1,5 @@
-//! The crate's only `unsafe`: two Linux `setsockopt` calls that neither std
-//! nor socket2 expose. Each is a safe function over a borrowed descriptor; the
+//! The crate's only `unsafe`: two Linux `setsockopt` calls and one
+//! `getsockopt` call that neither std nor socket2 expose. Each is a safe function over a borrowed descriptor; the
 //! pointers handed to the kernel point at locals that outlive the call, and the
 //! kernel copies what it needs before returning. No callback crosses the FFI
 //! boundary, so a Rust panic can never unwind through it.
@@ -93,4 +93,45 @@ pub(crate) fn set_recv_buffer_force(fd: BorrowedFd<'_>, bytes: usize) -> io::Res
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Words in the `SO_MEMINFO` answer up to and including `SK_MEMINFO_DROPS`.
+const MEMINFO_WORDS: usize = 9;
+
+/// `SO_MEMINFO`: the socket's receive-drop count (`sk_drops`, the `drops`
+/// column of `/proc/net/udp6`), asked of the socket itself. A walk of that
+/// table can skip a live socket's row while other sockets open and close.
+///
+/// # Errors
+///
+/// The `getsockopt` error (`ENOPROTOOPT` before Linux 4.12), or
+/// `Unsupported` when the kernel's answer has no drop counter.
+#[allow(unsafe_code)]
+pub(crate) fn socket_drops(fd: BorrowedFd<'_>) -> io::Result<u32> {
+    let mut words = [0u32; MEMINFO_WORDS];
+    let mut optlen = libc::socklen_t::try_from(std::mem::size_of_val(&words))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "meminfo size"))?;
+    // SAFETY: `fd` is a live descriptor borrowed for the call. The option value
+    // points at `words`, a writable `u32` array on this stack frame, and
+    // `optlen` holds its exact size in bytes, so the kernel writes at most that
+    // much and stores the written length in `optlen`. No pointer is kept.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MEMINFO,
+            words.as_mut_ptr().cast::<libc::c_void>(),
+            std::ptr::from_mut(&mut optlen),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let written = usize::try_from(optlen).unwrap_or(0);
+    usize::try_from(libc::SK_MEMINFO_DROPS)
+        .ok()
+        .filter(|i| written >= (i + 1) * std::mem::size_of::<u32>())
+        .and_then(|i| words.get(i))
+        .copied()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no drop counter"))
 }

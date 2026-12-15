@@ -28200,6 +28200,64 @@ loop_default = true
         MultiviewConfig::load_from_toml(doc).expect("parse media-player config")
     }
 
+    /// Probe the player audio rail for the PCM at `frame`, running `idle`
+    /// between attempts until it is audible above `floor` (`None` once
+    /// `expired`).
+    ///
+    /// The rail publishes its window from the store's read cursor, and a read
+    /// consumes. Each attempt therefore parks the cursor back on `frame` before
+    /// it waits, so the rail's next window contains the frame being probed.
+    #[cfg(feature = "ffmpeg")]
+    fn published_sample(
+        store: &multiview_audio::store::AudioStore,
+        frame: i64,
+        floor: f32,
+        mut idle: impl FnMut(),
+        mut expired: impl FnMut() -> bool,
+    ) -> Option<f32> {
+        loop {
+            store.seek_to(frame);
+            let block = store.read(1);
+            store.seek_to(frame);
+            let value = block.interleaved().first().copied().unwrap_or(0.0);
+            if value.abs() > floor {
+                return Some(value);
+            }
+            if expired() {
+                return None;
+            }
+            idle();
+        }
+    }
+
+    /// The loaded-host schedule that made CI report `A PCM missing`: the audio
+    /// rail runs only between two probe attempts, never inside one. It
+    /// publishes its window from the read cursor, so a probe that consumes the
+    /// frame it waits for moves the window past that frame for ever.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn audio_probe_observes_a_rail_that_only_runs_between_attempts() {
+        use multiview_audio::store::AudioStore;
+        let format =
+            multiview_audio::AudioFormat::new(48_000, multiview_audio::ChannelLayout::Stereo);
+        let store = AudioStore::new(format, 96_000);
+        // Before the probe: a window from the cursor's start, short of `frame`.
+        let window = vec![0.5_f32; 24_000 * 2];
+        store.publish_window(0, &window).unwrap();
+        let mut attempts = 0;
+        let sample = published_sample(
+            &store,
+            25_760,
+            0.01,
+            || store.publish_window(store.read_cursor(), &window).unwrap(),
+            || {
+                attempts += 1;
+                attempts > 8
+            },
+        );
+        assert_eq!(sample, Some(0.5));
+    }
+
     #[cfg(feature = "ffmpeg")]
     #[test]
     #[allow(clippy::too_many_lines)] // one end-to-end scenario: NA → A → failed load → B
@@ -28311,24 +28369,17 @@ loop_default = true
                 crate::player::AudioTransport::Vamping
             )
         });
-        let mut a_pcm = None;
-        while a_pcm.is_none() {
-            audio_store.seek_to(24_000);
-            let block = audio_store.read(32);
-            if block.interleaved().iter().any(|sample| sample.abs() > 0.1) {
-                a_pcm = Some(block.interleaved()[0]);
-            }
-            assert!(
-                guard.elapsed() < Duration::from_secs(3),
-                "A PCM missing: control={:?} cursor={} opener={:?} charge={} first={:?}",
-                handle.control_bus.load(),
-                audio_store.read_cursor(),
-                runtime.opener.status(),
-                crate::player::player_audio_budget().used(),
-                block.interleaved().first()
-            );
-            std::thread::yield_now();
-        }
+        let a_pcm = published_sample(&audio_store, 24_000, 0.1, std::thread::yield_now, || {
+            guard.elapsed() >= Duration::from_secs(3)
+        });
+        assert!(
+            a_pcm.is_some() && guard.elapsed() < Duration::from_secs(3),
+            "A PCM missing: control={:?} cursor={} opener={:?} charge={} got={a_pcm:?}",
+            handle.control_bus.load(),
+            audio_store.read_cursor(),
+            runtime.opener.status(),
+            crate::player::player_audio_budget().used(),
+        );
         let a_sample = a_pcm.unwrap();
         assert!((a_sample - 0.25).abs() < 0.08, "A PCM sample={a_sample}");
         runtime
@@ -28368,22 +28419,19 @@ loop_default = true
         });
         let b_sample_frame =
             (b_anchor.as_nanos().saturating_mul(48_000) / 1_000_000_000).saturating_add(500);
-        let mut b_pcm = None;
-        while b_pcm.is_none() {
-            audio_store.seek_to(b_sample_frame);
-            let block = audio_store.read(32);
-            let value = block.interleaved().first().copied().unwrap_or(0.0);
-            if value.abs() > 0.5 {
-                b_pcm = Some(value);
-            }
-            assert!(
-                guard.elapsed() < Duration::from_secs(5),
-                "B PCM missing: control={:?} cursor={} got={value}",
-                handle.control_bus.load(),
-                audio_store.read_cursor()
-            );
-            std::thread::yield_now();
-        }
+        let b_pcm = published_sample(
+            &audio_store,
+            b_sample_frame,
+            0.5,
+            std::thread::yield_now,
+            || guard.elapsed() >= Duration::from_secs(5),
+        );
+        assert!(
+            b_pcm.is_some() && guard.elapsed() < Duration::from_secs(5),
+            "B PCM missing: control={:?} cursor={} got={b_pcm:?}",
+            handle.control_bus.load(),
+            audio_store.read_cursor()
+        );
         assert!((b_pcm.unwrap() - 0.75).abs() < 0.08);
         audio_stop.store(true, Ordering::Release);
         audio_worker.join().unwrap();
@@ -28496,21 +28544,18 @@ loop_default = true
         // earlier ramp position here.
         let offset: i64 = 20_000;
         let head = anchor.as_nanos().saturating_mul(48_000) / 1_000_000_000;
-        let mut pcm = None;
-        while pcm.is_none() {
-            audio_store.seek_to(head + offset);
-            let block = audio_store.read(1);
-            let value = block.interleaved().first().copied().unwrap_or(0.0);
-            if value.abs() > 0.01 {
-                pcm = Some(value);
-            }
-            assert!(
-                guard.elapsed() < Duration::from_secs(5),
-                "A PCM missing: control={:?} got={value}",
-                handle.control_bus.load()
-            );
-            std::thread::yield_now();
-        }
+        let pcm = published_sample(
+            &audio_store,
+            head + offset,
+            0.01,
+            std::thread::yield_now,
+            || guard.elapsed() >= Duration::from_secs(5),
+        );
+        assert!(
+            pcm.is_some() && guard.elapsed() < Duration::from_secs(5),
+            "A PCM missing: control={:?} got={pcm:?}",
+            handle.control_bus.load()
+        );
         let expected =
             f64::from(u32::try_from(offset).unwrap()) / f64::from(u32::try_from(total).unwrap());
         assert!(offset < i64::try_from(total).unwrap(), "inside one lap");

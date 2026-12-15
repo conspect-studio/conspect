@@ -7264,7 +7264,7 @@ export interface components {
         NetworkCapability: {
             /**
              * @description Whether the kernel-drop gauges are sampled on this platform (Linux
-             *     `/proc/net/udp6` only).
+             *     only).
              */
             kernel_drops_supported: boolean;
             /**
