@@ -57,12 +57,22 @@ class ShellScreen(
     /** Applies the platform insets as padding so no text or action sits under a bar, cutout or gesture area. */
     fun applyInsets(ins: WindowInsets) {
         var l: Int; var tp: Int; var r: Int; var bt: Int
-        if (Build.VERSION.SDK_INT >= 30) {
-            val i = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.systemGestures())
-            l = i.left; tp = i.top; r = i.right; bt = i.bottom
-        } else {
-            @Suppress("DEPRECATION")
-            run { l = ins.systemWindowInsetLeft; tp = ins.systemWindowInsetTop; r = ins.systemWindowInsetRight; bt = ins.systemWindowInsetBottom }
+        @Suppress("DEPRECATION")
+        when {
+            Build.VERSION.SDK_INT >= 30 -> {
+                val i = ins.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.systemGestures())
+                l = i.left; tp = i.top; r = i.right; bt = i.bottom
+            }
+            else -> {
+                l = ins.systemWindowInsetLeft; tp = ins.systemWindowInsetTop; r = ins.systemWindowInsetRight; bt = ins.systemWindowInsetBottom
+                if (Build.VERSION.SDK_INT >= 29) { // API 29 has gesture insets as their own field
+                    val g = ins.systemGestureInsets
+                    l = maxOf(l, g.left); tp = maxOf(tp, g.top); r = maxOf(r, g.right); bt = maxOf(bt, g.bottom)
+                }
+                if (Build.VERSION.SDK_INT >= 28) ins.displayCutout?.let {
+                    l = maxOf(l, it.safeInsetLeft); tp = maxOf(tp, it.safeInsetTop); r = maxOf(r, it.safeInsetRight); bt = maxOf(bt, it.safeInsetBottom)
+                }
+            }
         }
         val safeH = if (tv) dp(48) else 0; val safeV = if (tv) dp(27) else 0
         root.setPadding(maxOf(l, safeH), maxOf(tp, safeV), maxOf(r, safeH), maxOf(bt, safeV))
@@ -222,12 +232,13 @@ class ShellScreen(
                     setText(name); setTextColor(FG); setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(18f))
                     isChecked = key in s.selected
                     isEnabled = k in s.inventory.sources && key !in s.denied && s.active == null
-                    background = card(); setPadding(dp(14), dp(12), dp(14), dp(12)); minHeight = dp(56)
+                    background = cardRing(); isFocusable = true; setPadding(dp(14), dp(12), dp(14), dp(12)); minHeight = dp(56)
                     setOnCheckedChangeListener { _, on -> if (on != (key in s.selected)) sink(LinkEvent.Select(key, on)) }
                 }
                 right.addView(sw, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
                 // Explicit default: every source is off until chosen, and nothing runs until Start.
                 text(right, context.getString(when {
+                    s.active?.let { it.instanceId == i.id && k in it.sources } == true -> R.string.shell_running
                     k !in s.inventory.sources -> R.string.shell_source_unavailable
                     key in s.denied -> R.string.shell_denied
                     key in s.selected -> R.string.shell_selected_not_started
@@ -257,10 +268,8 @@ class ShellScreen(
             action(bar, button(context.getString(R.string.shell_stop), primary = true) { sink(LinkEvent.Stop(StopReason.LOCAL_STOP)) })
         } else {
             val dest = g.instances.firstOrNull { it.id == s.destination }
-            val start = button(
-                if (dest != null) context.getString(R.string.shell_start_to, dest.label, dest.id) else context.getString(R.string.shell_start),
-                primary = true,
-            ) { dest?.let { sink(LinkEvent.Start(it.id, true)) } }
+            if (dest != null) right.addView(card(R.string.shell_label_start_to, context.getString(R.string.shell_instance_id, dest.label, dest.id), null, bold = true))
+            val start = button(context.getString(R.string.shell_start), primary = true) { dest?.let { sink(LinkEvent.Start(it.id, true)) } }
             start.isEnabled = captureAvailable && dest != null
             if (!captureAvailable) text(right, R.string.shell_capture_unavailable)
             action(bar, button(context.getString(R.string.shell_forget)) {
@@ -277,7 +286,7 @@ class ShellScreen(
             .setPositiveButton(action) { _, _ -> run() }.create()
         d.show()
         val cancel = d.getButton(AlertDialog.BUTTON_NEGATIVE); val ok = d.getButton(AlertDialog.BUTTON_POSITIVE)
-        for (b in listOfNotNull(cancel, ok)) { b.isAllCaps = false; b.setTextColor(FG); b.background = ring(false); b.minHeight = dp(48); b.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(16f)) }
+        for (b in listOfNotNull(cancel, ok)) { b.isAllCaps = false; b.setTextColor(if (b === ok) ON_PRIMARY else FG); b.background = ring(false); b.minHeight = dp(48); b.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(16f)) }
         ok?.background = ring(true)
         cancel?.requestFocus()
     }
@@ -381,6 +390,13 @@ class ShellScreen(
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
     }
 
+    /** A card that shows the same thick white focus ring as a button when D-pad focus lands on it. */
+    private fun cardRing() = StateListDrawable().apply {
+        fun shape(stroke: Int, w: Int) = GradientDrawable().apply { setColor(CARD); cornerRadius = dp(12).toFloat(); setStroke(dp(w), stroke) }
+        addState(intArrayOf(android.R.attr.state_focused), shape(Color.WHITE, if (tv) 6 else 4))
+        addState(intArrayOf(), shape(0xFF2B3340.toInt(), 1))
+    }
+
     private fun card() = GradientDrawable().apply { setColor(CARD); cornerRadius = dp(12).toFloat(); setStroke(dp(1), 0xFF2B3340.toInt()) }
 
     private fun tv(s: String, size: Float, color: Int, bold: Boolean) = TextView(context).apply {
@@ -392,7 +408,7 @@ class ShellScreen(
 
     private fun button(label: String, primary: Boolean = false, onClick: () -> Unit) = Button(context).apply {
         text = label; isAllCaps = false; gravity = Gravity.CENTER
-        setTextColor(if (primary) 0xFF08111F.toInt() else FG); setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(17f))
+        setTextColor(if (primary) ON_PRIMARY else FG); setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(17f))
         background = ring(primary); minHeight = dp(if (tv) 64 else 52); minimumHeight = dp(if (tv) 64 else 52)
         setPadding(dp(16), dp(10), dp(16), dp(10))
         isFocusable = true
@@ -402,7 +418,7 @@ class ShellScreen(
 
     /** Focus is a thick white ring inside a dark halo, not only a colour change. */
     private fun ring(primary: Boolean) = StateListDrawable().apply {
-        val fill = if (primary) 0xFF6AA6FF.toInt() else FILL
+        val fill = if (primary) PRIMARY else FILL
         fun shape(f: Int, stroke: Int, w: Int) = GradientDrawable().apply {
             setColor(f); cornerRadius = dp(12).toFloat(); setStroke(dp(w), stroke)
         }
@@ -419,6 +435,8 @@ class ShellScreen(
         const val ACCENT = 0xFF6AA6FF.toInt()
         const val FILL = 0xFF1E2430.toInt()
         const val CARD = 0xFF141A24.toInt()
+        const val PRIMARY = 0xFF6AA6FF.toInt()
+        const val ON_PRIMARY = 0xFF08111F.toInt()
     }
 }
 

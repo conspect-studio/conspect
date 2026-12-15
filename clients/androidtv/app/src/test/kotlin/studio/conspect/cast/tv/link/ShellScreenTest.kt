@@ -66,8 +66,10 @@ class ShellScreenTest {
         val st = LinkMachine.reduce(LinkFixtures.linked(), LinkEvent.Select(LinkFixtures.camera, true)).state
         val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) {}
         s.render(st, false)
-        val start = all(s.root).filterIsInstance<Button>().first { it.text.startsWith("Start") }
-        assertTrue(start.text.contains("Studio A") && start.text.contains("inst-a")); assertTrue(start.isEnabled)
+        val start = all(s.root).filterIsInstance<Button>().first { it.text == "Start" }
+        assertTrue(start.isEnabled)
+        val t = texts(s).joinToString("\n")
+        assertTrue(t.contains("START WILL SHARE TO") && t.contains("Studio A") && t.contains("ID: inst-a"))
     }
 
     @Test fun forgetAsksFirstWithCancelAndOnlyThenEmits() {
@@ -182,5 +184,51 @@ class ShellScreenTest {
         all(s.root).filterIsInstance<Button>().first { it.text == "Clear block" }.performClick()
         val msg = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().findViewById<TextView>(android.R.id.message).text.toString()
         assertTrue(msg.contains("No camera or microphone opens") && msg.contains("explicit Start") && msg.contains("Settings"))
+    }
+
+    @Test fun activeSourceNeverSaysNotRunning() {
+        var st = LinkMachine.reduce(LinkFixtures.linked(), LinkEvent.Select(LinkFixtures.camera, true)).state
+        st = LinkMachine.reduce(st, LinkEvent.Start("inst-a", true)).state
+        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) {}; s.render(st, false)
+        val t = texts(s).joinToString("\n")
+        assertTrue(t.contains("is sharing to this destination now")); assertFalse(t.contains("not running"))
+        assertTrue(t.contains("Sharing Camera to Studio A (inst-a)"))
+    }
+
+    @Test fun maximalDestinationIsCompleteInScrollAndStartIsShortAndPinned200() {
+        RuntimeEnvironment.setFontScale(2f)
+        val label = "L".repeat(256); val id = "I".repeat(256)
+        val inst = InstanceOffer(id, label, setOf(Right.SCREEN, Right.CAMERA))
+        val st = LinkState(grant = Grant("a@example.test", "Org", listOf(inst)),
+            inventory = LinkFixtures.inventory, selected = setOf(SourceKey(id, SourceKind.CAMERA)))
+        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) {}; s.render(st, false)
+        s.root.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY))
+        s.root.layout(0, 0, 320, 480)
+        val start = all(s.root).filterIsInstance<Button>().first { it.text == "Start" }
+        assertTrue("short action stays inside the screen", (start.parent as View).bottom <= 480)
+        val scroll = s.root.getChildAt(0) as ViewGroup
+        val t = all(scroll).filterIsInstance<TextView>().map { it.text.toString() }
+        assertTrue(t.any { it.contains("START WILL SHARE TO") && it.contains(label) && it.contains(id) })
+    }
+
+    @Test fun switchShowsADistinctFocusRingOnItsCard() {
+        val s = screen(FormFactor.TV); s.render(LinkFixtures.linked(), false)
+        val sw = all(s.root).filterIsInstance<android.widget.Switch>().first()
+        assertTrue(sw.isFocusable)
+        sw.background.state = intArrayOf(android.R.attr.state_focused); val focused = sw.background.current
+        sw.background.state = intArrayOf(); val plain = sw.background.current
+        assertTrue(focused !== plain)
+    }
+
+    @Test fun confirmationPositiveButtonMeetsContrastAndCancelIsFirst() {
+        val s = screen(FormFactor.PHONE); s.render(LinkFixtures.linked(), false)
+        all(s.root).filterIsInstance<Button>().first { it.text == "Forget this link" }.performClick()
+        val d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        val ok = d.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+        assertEquals(ShellScreen.ON_PRIMARY, ok.currentTextColor)
+        assertTrue(Contrast.ratio(ShellScreen.ON_PRIMARY, ShellScreen.PRIMARY) >= 4.5)
+        assertTrue(Contrast.ratio(ShellScreen.FG, ShellScreen.CARD) >= 4.5)
+        assertTrue(Contrast.ratio(ShellScreen.MUTED, ShellScreen.CARD) >= 4.5)
+        assertTrue(Contrast.ratio(ShellScreen.ACCENT, ShellScreen.BG) >= 4.5)
     }
 }
