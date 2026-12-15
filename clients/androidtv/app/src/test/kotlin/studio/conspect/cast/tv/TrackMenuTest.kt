@@ -28,4 +28,28 @@ class TrackMenuTest {
         ) as LadderAnswer.Srt
         assertEquals(listOf(AudioSlot("Program", "eng"), AudioSlot("NewsOne", null), AudioSlot("x", null)), a.audio)
     }
+
+    @Test fun languageNamesAreReadable() {
+        assertEquals("English", TrackMenu.languageName("en"))
+        assertEquals("English", TrackMenu.languageName("eng"))
+        assertEquals("Spanish", TrackMenu.languageName("es-MX"))
+        assertEquals("French", TrackMenu.languageName("fra"))
+        assertEquals(null, TrackMenu.languageName("und"))
+        assertEquals(null, TrackMenu.languageName(null))
+        assertEquals(null, TrackMenu.languageName("qqq"))
+    }
+
+    @Test fun audioRowsNeverShowRawCodes() {
+        assertEquals(
+            listOf("English \u2014 Program", "English \u2014 NewsOne", "French \u2014 Commentary"),
+            TrackMenu.audioRows(listOf("eng", "eng", "fra"), slots),
+        )
+        assertEquals(listOf("English", "Audio 2"), TrackMenu.audioRows(listOf("eng", null), slots))
+        assertEquals(listOf("Spanish"), TrackMenu.audioRows(listOf("es"), emptyList()))
+    }
+
+    @Test fun subtitleRowsFallBackToOrdinal() {
+        assertEquals("Spanish", TrackMenu.subtitleRowLabel(0, "spa"))
+        assertEquals("Subtitles 2", TrackMenu.subtitleRowLabel(1, null))
+    }
 }
