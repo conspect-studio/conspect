@@ -1,5 +1,6 @@
 """Local single-flight worker. No bearer tokens, web listener or media writes."""
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -27,23 +28,23 @@ class Service:
         # small and short-lived because callers may submit unrelated live frames.
         self.descriptions = OrderedDict()
 
-    def describe(self, jpeg, options):
-        key = hashlib.sha256(jpeg).digest(), json.dumps(
+    def describe(self, jpeg, options, source, actor):
+        key = (source, actor, hashlib.sha256(jpeg).digest(), json.dumps(
             [options.get('labels', []), options.get('fields', False),
-             options.get('language') or 'en'], separators=(',', ':'))
+             options.get('language') or 'en'], separators=(',', ':')))
         now = time.monotonic()
         cached = self.descriptions.get(key)
         if cached and cached[0] > now:
             self.descriptions.move_to_end(key)
-            return dict(cached[1])
+            return copy.deepcopy(cached[1])
         self.descriptions.pop(key, None)
         result = self.models.describe(jpeg, options.get('labels', []),
                                       fields=options.get('fields', False),
                                       language=options.get('language') or 'en')
-        self.descriptions[key] = (now + 30, dict(result))
+        self.descriptions[key] = (now + 30, copy.deepcopy(result))
         while len(self.descriptions) > 16:
             self.descriptions.popitem(last=False)
-        return result
+        return copy.deepcopy(result)
 
     def save(self, item):
         return self.store.add(item['source'], item['epoch'], int(item['pts_ns']), item['utc_ms'],
@@ -62,7 +63,7 @@ class Service:
             epoch = data['epoch']
             if options.get('save') and self.store.contains(source, epoch, stamp):
                 return {'error': 'expired'}
-            result = self.describe(jpeg, options)
+            result = self.describe(jpeg, options, source, actor)
             if not result['summary'].strip():
                 result['summary'] = 'No scene details detected'
             item = dict(source=source, epoch=epoch, pts_ns=stamp, utc_ms=data['utc_ms'], record=result)
@@ -96,6 +97,8 @@ class Service:
         if op == 'clear':
             for token in [t for t, (_, _, item) in self.pending.items() if item['source'] == source]:
                 del self.pending[token]
+            self.descriptions = OrderedDict(
+                (key, value) for key, value in self.descriptions.items() if key[0] != source)
             return dict(source=source, deleted=self.store.clear(source))
         if op == 'segment':
             epoch = options['epoch']

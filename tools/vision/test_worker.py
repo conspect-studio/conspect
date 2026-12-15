@@ -70,10 +70,20 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(len(self.service.descriptions), 1)
         self.assertNotIn(b'pixels', repr(self.service.descriptions).encode())
 
+    def test_description_cache_is_source_scoped_and_cleared(self):
+        self.ask('inspect')
+        self.ask('inspect', source='other')
+        self.assertEqual(self.models.calls, 2)
+        self.ask('clear')
+        self.ask('inspect')
+        self.assertEqual(self.models.calls, 3)
+
     def test_description_cache_distinguishes_options_and_is_bounded(self):
         self.ask('inspect', labels=['ball'])
         self.ask('inspect', labels=['person'])
-        self.assertEqual(self.models.calls, 2)
+        self.ask('inspect', labels=['ball'], fields=True)
+        self.ask('inspect', labels=['ball'], language='de')
+        self.assertEqual(self.models.calls, 4)
         for index in range(20):
             self.ask('inspect', pts=str(index), labels=[f'label-{index}'])
         self.assertLessEqual(len(self.service.descriptions), 16)
