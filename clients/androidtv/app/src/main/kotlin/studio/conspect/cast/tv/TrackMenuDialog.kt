@@ -231,10 +231,18 @@ class TrackMenuDialog(private val activity: Activity) {
          * whole row to the direction of travel takes it, so CENTER can never activate a row that is not on screen.
          */
         private fun pageTo(forward: Boolean): Boolean {
-            val target = TrackMenu.pageTarget(spans(), list.height, height, scrollY, forward)
-            if (target == scrollY) return false
+            val max = TrackMenu.maxScroll(list.height, height)
+            val first = TrackMenu.pageTarget(spans(), list.height, height, scrollY, forward)
+            // The whole-row window first; when it holds no focusable row (a heading alone fits), keep searching in the
+            // direction of travel at row starts, so a tiny viewport still crosses between groups. Only no-op at the end.
+            val rowStarts = (0 until list.childCount).map { list.getChildAt(it) }.filter { it.isFocusable }
+                .map { minOf(it.top, max) }.distinct()
+                .filter { if (forward) it > scrollY else it < scrollY }
+                .let { if (forward) it.sorted() else it.sortedDescending() }
+            val target = (listOf(first) + rowStarts).firstOrNull {
+                it != scrollY && (it > scrollY) == forward && wholeRows(it).isNotEmpty()
+            } ?: return false
             val rows = wholeRows(target)
-            if (rows.isEmpty()) return false
             val keep = focusedRow()?.takeIf { it in rows }
             scrollTo(0, target)
             clip()

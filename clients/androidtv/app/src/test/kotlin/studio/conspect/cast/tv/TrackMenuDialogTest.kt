@@ -168,4 +168,52 @@ class TrackMenuDialogTest {
         scroll.performAccessibilityAction(AccessibilityNodeInfo.ACTION_FOCUS, null)
         assertEquals(y, scroll.scrollY)
     }
+
+    private fun group(scroll: ScrollView): String {
+        var row = scroll.findFocus()
+        while (row != null && row.parent !== list(scroll)) row = row.parent as? View
+        return row!!.contentDescription.toString().substringBefore(":")
+    }
+
+    @Test fun tinyViewportCrossesAudioToSubtitlesAndBackWithEveryPageRoute() {
+        val routes = listOf<Pair<String, (Dialog, ScrollView, Boolean) -> Unit>>(
+            "page keys" to { d, _, fwd -> d.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN,
+                if (fwd) KeyEvent.KEYCODE_PAGE_DOWN else KeyEvent.KEYCODE_PAGE_UP)); Unit },
+            "generic actions" to { _, sc, fwd -> sc.performAccessibilityAction(if (fwd) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD, null); Unit },
+            "directional actions" to { _, sc, fwd -> sc.performAccessibilityAction(if (fwd) android.R.id.accessibilityActionScrollDown
+                else android.R.id.accessibilityActionScrollUp, null); Unit },
+        )
+        for ((name, page) in routes) {
+            picked.clear()
+            val (dialog, scroll) = open()
+            val list = list(scroll)
+            resizeTo(scroll, list.getChildAt(1).height + list.getChildAt(0).height - 2) // heading and row never fit together
+            assertEquals(name, "Audio", group(scroll))
+            var crossed = false
+            repeat(40) {
+                if (crossed) return@repeat
+                page(dialog, scroll, true); idle()
+                assertSettled(scroll); focusedWhollyVisible(scroll)
+                crossed = group(scroll) == "Subtitles"
+            }
+            assertTrue("$name crosses Audio to Subtitles going forward", crossed)
+            dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER))
+            dialog.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER))
+            assertEquals("$name activates the visible focused row", 1, picked.size)
+            assertTrue(picked[0].startsWith("Subtitles"))
+            val (d2, s2) = open()
+            resizeTo(s2, list(s2).getChildAt(1).height + list(s2).getChildAt(0).height - 2)
+            repeat(60) { page(d2, s2, true); idle() } // to the end
+            assertEquals("$name reaches the last group", "Subtitles", group(s2))
+            var back = false
+            repeat(60) {
+                if (back) return@repeat
+                page(d2, s2, false); idle()
+                assertSettled(s2); focusedWhollyVisible(s2)
+                back = group(s2) == "Audio"
+            }
+            assertTrue("$name crosses Subtitles to Audio going back", back)
+        }
+    }
 }
