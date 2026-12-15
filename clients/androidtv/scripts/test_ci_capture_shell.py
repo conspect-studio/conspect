@@ -182,6 +182,15 @@ class RuntimeProfileTests(unittest.TestCase):
     PHONE = "config: en-rUS-ldltr-sw411dp-w411dp-h866dp-normal-long-port-notnight-420dpi-finger"
     TABLET = "config: en-rUS-ldltr-sw800dp-w1280dp-h800dp-xlarge-land-notnight-xhdpi-finger"
 
+    def test_literal_hosted_tv_config(self):
+        literal = ("config: en-rUS-ldltr-sw540dp-w960dp-h540dp-large-long-notround-nowidecg-lowdr-land-television-night-"
+                   "xhdpi-finger-keysexposed-qwerty-navexposed-dpad-1920x1080-v36")
+        observed = cs.parse_ui_mode(literal)
+        self.assertEqual((observed["ui_mode_type"], observed["smallest_width_dp"]), (4, 540))
+        self.assertTrue(cs.form_matches("tv", observed))
+        self.assertFalse(cs.form_matches("tablet", observed))
+        self.assertFalse(cs.form_matches("phone", observed))
+
     def test_real_hyphen_configs(self):
         tv = cs.parse_ui_mode(self.TV)
         self.assertEqual((tv["ui_mode_type"], tv["smallest_width_dp"]), (4, 540))
