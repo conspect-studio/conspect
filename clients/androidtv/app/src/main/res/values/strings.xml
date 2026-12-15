@@ -32,9 +32,9 @@
     <string name="shell_approve_default_off">Camera and microphone stay off. You choose each one, and start it, separately.</string>
     <string name="shell_accept">Accept</string>
     <string name="shell_reject">Reject</string>
-    <string name="shell_right_screen">Show its screens on this device</string>
-    <string name="shell_right_camera">May ask to use this device’s camera</string>
-    <string name="shell_right_mic">May ask to use this device’s microphone</string>
+    <string name="shell_right_screen">Show screens (receive)</string>
+    <string name="shell_right_camera">Share camera (send), asking first</string>
+    <string name="shell_right_mic">Share microphone (send), asking first</string>
     <string name="shell_linked_title">Linked</string>
     <string name="shell_linked_org">%1$s · approved by %2$s</string>
     <string name="shell_screens">Screens</string>
@@ -63,4 +63,12 @@
     <string name="shell_forget_confirm">Forget</string>
     <string name="shell_stop">Stop</string>
     <string name="shell_forget">Forget this link</string>
+    <string name="shell_label_approved_by">Approved by</string>
+    <string name="shell_label_org">Organisation</string>
+    <string name="shell_label_instance">Instance</string>
+    <string name="shell_label_may">This device may</string>
+    <string name="shell_label_destination">Destination</string>
+    <string name="shell_accept_hint">Accept turns on once every line above has been shown.</string>
+    <string name="shell_off_default">%1$s is off. It stays off until you choose it and press Start.</string>
+    <string name="shell_selected_not_started">%1$s is chosen but not running. Nothing starts until you press Start.</string>
 </resources>

@@ -39,7 +39,7 @@ class ShellScreenTest {
             val t = texts(s).joinToString("\n")
             assertTrue(t.contains("Example Org")); assertTrue(t.contains("ops@example.test"))
             assertTrue(t.contains("Studio A")); assertTrue(t.contains("Studio B"))
-            assertEquals(2, Regex("May ask to use").findAll(t).count()); assertEquals(2, Regex("Show its screens").findAll(t).count())
+            assertEquals(2, Regex("Share (camera|microphone) \\(send\\)").findAll(t).count()); assertEquals(2, Regex("Show screens \\(receive\\)").findAll(t).count())
             val accept = all(s.root).filterIsInstance<Button>().first { it.text == "Accept" }
             assertFalse(accept.isEnabled)
             s.updateAccept(true); assertTrue(accept.isEnabled)
@@ -141,5 +141,28 @@ class ShellScreenTest {
         while (y <= total) { scroll.scrollTo(0, y); y += scroll.height / 2 }
         scroll.scrollTo(0, total - scroll.height)
         assertTrue(st.canAccept)
+    }
+
+    @Test fun systemBarCutoutAndGestureInsetsBecomePadding() {
+        val s = screen(FormFactor.PHONE); s.render(LinkFixtures.linked(), false)
+        val ins = android.view.WindowInsets.Builder()
+            .setInsets(android.view.WindowInsets.Type.systemBars(), android.graphics.Insets.of(0, 90, 0, 60))
+            .setInsets(android.view.WindowInsets.Type.displayCutout(), android.graphics.Insets.of(30, 120, 0, 0))
+            .build()
+        s.applyInsets(ins)
+        assertTrue(s.root.paddingTop >= 120); assertTrue(s.root.paddingBottom >= 60); assertTrue(s.root.paddingLeft >= 30)
+    }
+
+    @Test fun phoneActionsArePinnedStackedAndFullWidthAt200Percent() {
+        RuntimeEnvironment.setFontScale(2f)
+        val s = screen(FormFactor.PHONE); s.render(LinkFixtures.pending(), true)
+        s.root.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY))
+        s.root.layout(0, 0, 360, 640)
+        val buttons = all(s.root).filterIsInstance<Button>()
+        assertEquals(2, buttons.size)
+        val bar = buttons[0].parent as View
+        assertTrue("actions are inside the viewport", bar.bottom <= 640 - s.root.paddingBottom)
+        for (b in buttons) assertEquals("full width", (bar as ViewGroup).width - bar.paddingLeft - bar.paddingRight, b.width)
+        assertTrue("Reject precedes Accept", buttons[0].text == "Reject" && buttons[1].text == "Accept")
     }
 }
