@@ -108,14 +108,20 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(cs.SHELL.endswith(".link.ShellActivity"))
 
     def test_workflow_is_manual_secretless_and_uploads_only_on_success(self):
-        path = ROOT / ".github/workflows/android-shell-capture.yml"
+        path = ROOT / ".github/workflows/android-tv-capture.yml"
         text = path.read_text()
         workflow = yaml.safe_load(text)
-        self.assertEqual(list(workflow[True]), ["workflow_dispatch"])
+        job = workflow["jobs"]["shell"]
+        self.assertIn("inputs.shell_form != 'none'", job["if"])
+        self.assertIn("workflow_dispatch", job["if"])  # never on pull_request
+        capture = workflow["jobs"]["capture"]["if"]
+        self.assertIn("inputs.shell_form == 'none'", capture)  # the TV job is skipped for a shell dispatch
+        self.assertEqual(workflow[True]["workflow_dispatch"]["inputs"]["shell_form"]["default"], "none")
         self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertNotIn("secrets.", text)
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertNotIn("--licenses", text)
-        steps = workflow["jobs"]["capture"]["steps"]
+        steps = workflow["jobs"]["shell"]["steps"]
         uploads = {s["if"]: s["with"]["path"] for s in steps if "upload-artifact" in s.get("uses", "")}
         self.assertEqual(sorted(uploads), ["failure()", "success()"])
         self.assertTrue(uploads["success()"].endswith("/evidence"))
