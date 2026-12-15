@@ -184,7 +184,8 @@ def wait_for_boot(device: Device, emulator: subprocess.Popen) -> None:
 
 
 def screencap(device: Device) -> bytes:
-    return device.checked("exec-out", "screencap", "-p")
+    # Not `exec-out`: it exits 0 whatever screencap did. `shell -T` (no PTY, binary stdout) returns the remote status.
+    return device.checked("shell", "-T", "screencap", "-p")
 
 
 def capture_app(device: Device, out: pathlib.Path, name: str, how: str) -> dict:

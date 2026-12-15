@@ -82,7 +82,7 @@ class FakeDevice(cc.Device):
     def raw(self, *args, timeout=60):
         self.calls.append(args)
         code, out = self.answer(args)
-        return subprocess.CompletedProcess(args, code, out.encode(), b"")
+        return subprocess.CompletedProcess(args, code, out if isinstance(out, bytes) else out.encode(), b"")
 
 
 class Clock:
@@ -116,6 +116,34 @@ class StatusTests(unittest.TestCase):
             with self.subTest(out=out), self.assertRaises(cc.es.Fail):
                 FakeDevice(lambda args: (0, out)).start("-n", cc.es.ACTIVITY)
         FakeDevice(lambda args: (0, "Status: ok\r\nComplete\r\n")).start("-n", cc.es.ACTIVITY)
+
+
+class ScreencapTests(unittest.TestCase):
+    def capture(self, exit_code):
+        image = png(32, [(0, WHITE * 32)] * 18)  # 576 lit pixels, landscape
+        node = f'<node text="{cc.IDLE_TEXT}" package="{cc.es.APP_ID}" />'
+
+        def answer(args):
+            if args == ("shell", "-T", "screencap", "-p"):
+                return exit_code, image
+            if args[1] == "dumpsys":
+                return 0, resumed(cc.es.ACTIVITY)
+            return 0, node if args[1] == "cat" else ""
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cc, "time", Clock()):
+            try:
+                cc.capture_app(FakeDevice(answer), pathlib.Path(tmp), "shot", "state")
+            finally:
+                self.written = sorted(p.name for p in pathlib.Path(tmp).iterdir())
+
+    def test_valid_png_with_zero_exit_is_kept(self):
+        self.capture(0)
+        self.assertEqual(self.written, ["shot.png"])
+
+    def test_valid_png_with_non_zero_exit_is_rejected(self):
+        with self.assertRaisesRegex(cc.es.Fail, "exited 1"):
+            self.capture(1)
+        self.assertEqual(self.written, [])
 
 
 class HomeTests(unittest.TestCase):
