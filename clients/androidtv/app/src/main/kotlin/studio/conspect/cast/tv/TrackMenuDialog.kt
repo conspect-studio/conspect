@@ -73,6 +73,7 @@ class TrackMenuDialog(private val activity: Activity) {
         group("Audio", audio)
         group("Subtitles", subtitles)
         val scroll = ScrollView(activity).apply {
+            id = R.id.track_menu_scroll
             isVerticalFadingEdgeEnabled = false
             isVerticalScrollBarEnabled = true
             scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
@@ -83,6 +84,7 @@ class TrackMenuDialog(private val activity: Activity) {
         val footer = text("", 17f, MUTED, bold = true).apply {
             setPadding(dpi(28f), dpi(12f), dpi(28f), dpi(12f))
             visibility = View.GONE
+            id = R.id.track_menu_footer
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         root.addView(View(activity).apply { setBackgroundColor(LINE) }, LinearLayout.LayoutParams(-1, 1))

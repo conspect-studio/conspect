@@ -165,9 +165,7 @@ class PlaybackCaptureInstrumentedTest {
             assertTrue("the Spanish subtitle row is the last of ${tracks.size} rows", tracks.last() === row)
             var scroll: android.view.View? = row.parent as? android.view.View
             while (scroll != null && scroll !is android.widget.ScrollView) scroll = scroll.parent as? android.view.View
-            val footer = views.firstOrNull {
-                it is android.widget.TextView && it.text.contains("more below") && it.visibility == android.view.View.VISIBLE
-            }
+            val footer = root.findViewById<android.view.View>(idOf("track_menu_footer"))?.takeIf { it.isShown }
             val loc = IntArray(2)
             row.getLocationOnScreen(loc); val top = loc[1]
             scroll!!.getLocationOnScreen(loc); val viewTop = loc[1]
@@ -178,28 +176,47 @@ class PlaybackCaptureInstrumentedTest {
         found ?: throw AssertionError("no Subtitles: Spanish row in any window")
     }
 
-    /** Footer state of the open track dialog, read from its own window: visible?, its text, and the row count. */
+    private fun idOf(name: String): Int =
+        instrumentation.targetContext.resources.getIdentifier(name, "id", instrumentation.targetContext.packageName)
+
+    /**
+     * Footer state of the open track dialog, found by view id (not by its displayed copy): whether it is really shown, its
+     * text, and the rows measured from full screen bounds against the scroll viewport: partly or fully hidden below it
+     * (the production rule counts a row as hidden when its bottom is below the viewport bottom).
+     */
     @android.annotation.TargetApi(29)
     private fun footerState(): Array<Pair<String, String>> = onMain {
         val roots = android.view.inspector.WindowInspector.getGlobalWindowViews()
-        fun all(v: android.view.View, out: MutableList<android.view.View>) {
-            out += v
-            if (v is android.view.ViewGroup) for (i in 0 until v.childCount) all(v.getChildAt(i), out)
-        }
-        var rows = 0
-        var footer: android.widget.TextView? = null
+        var rows = 0; var partly = 0; var fully = 0
+        var footer: android.view.View? = null
         for (root in roots) {
-            val views = ArrayList<android.view.View>().also { all(root, it) }
-            val tracks = views.count { ROW_DESC.matches(it.contentDescription ?: "") }
-            if (tracks == 0) continue
-            rows = tracks
-            footer = views.filterIsInstance<android.widget.TextView>().firstOrNull { it.text.contains("more below") }
+            val footerView = root.findViewById<android.view.View>(idOf("track_menu_footer")) ?: continue
+            val scroll = root.findViewById<android.view.View>(idOf("track_menu_scroll"))
+                ?: throw AssertionError("track menu scroll view id missing")
+            footer = footerView
+            val loc = IntArray(2)
+            scroll.getLocationOnScreen(loc)
+            val viewportTop = loc[1]; val viewportBottom = loc[1] + scroll.height
+            val views = ArrayList<android.view.View>()
+            fun all(v: android.view.View) {
+                views += v
+                if (v is android.view.ViewGroup) for (i in 0 until v.childCount) all(v.getChildAt(i))
+            }
+            all(scroll)
+            for (v in views.filter { ROW_DESC.matches(it.contentDescription ?: "") }) {
+                v.getLocationOnScreen(loc)
+                val top = loc[1]; val bottom = loc[1] + v.height
+                rows++
+                if (bottom > viewportBottom + 1) { if (top >= viewportBottom) fully++ else partly++ }
+            }
         }
-        val visible = footer != null && footer.visibility == android.view.View.VISIBLE
+        val f = footer ?: throw AssertionError("no track menu footer view in any window")
+        val shown = f.isShown
         arrayOf(
-            "footer_visible" to "$visible",
-            "footer_text" to (if (visible) footer!!.text.toString() else ""),
+            "footer_visible" to "$shown",
+            "footer_text" to ((f as? android.widget.TextView)?.text?.toString() ?: ""),
             "rows" to "$rows",
+            "rows_hidden_partly" to "$partly", "rows_hidden_fully" to "$fully",
         )
     }
 

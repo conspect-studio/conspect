@@ -404,17 +404,26 @@ def enlarged_menu_problem(hierarchy: str) -> str:
 
 
 def footer_problem(state: dict[str, str], *, overflowing: bool) -> str:
-    """"" when the dialog's footer matches the scroll position: before any scroll it is visible and counts the hidden rows
-    (the list genuinely overflows); at the end it is hidden."""
+    """"" when the footer (found by view id, so independent of its copy) matches the measured geometry. The production rule
+    counts every row whose bottom is below the viewport (partly or fully hidden): the footer must be shown with exactly
+    "\u25bc N more below" for that N when rows overflow, and really not shown (and no row below) at the end."""
+    partly, fully = int(state["rows_hidden_partly"]), int(state["rows_hidden_fully"])
+    hidden = partly + fully
     if overflowing:
-        match = re.fullmatch(r"\u25bc (\d+) more below", state.get("footer_text", ""))
-        if state.get("footer_visible") != "true" or not match or int(match.group(1)) < 1:
-            return f"expected a visible 'N more below' footer, got {state.get('footer_visible')!r} {state.get('footer_text')!r}"
-        if int(match.group(1)) >= int(state["rows"]):
-            return "footer counts more hidden rows than the list has"
+        if hidden < 1:
+            return "the list does not overflow the viewport (no row below it)"
+        if state["footer_visible"] != "true":
+            return "rows are below the viewport but the footer is not shown"
+        expected = f"\u25bc {hidden} more below"
+        if state["footer_text"] != expected:
+            return f"footer says {state['footer_text']!r}, expected {expected!r} ({partly} partly and {fully} fully hidden)"
+        if hidden >= int(state["rows"]):
+            return "every row is below the viewport"
         return ""
-    if state.get("footer_visible") != "false" or state.get("footer_text"):
-        return f"footer still shows at the end: {state.get('footer_text')!r}"
+    if hidden:
+        return f"{hidden} rows are still below the viewport at the end"
+    if state["footer_visible"] != "false":
+        return f"the footer is still shown at the end: {state['footer_text']!r}"
     return ""
 
 
@@ -660,7 +669,7 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
         shots.append(capture_player(device, out, PLAYBACK_SHOTS[4],
                                     f"track menu at font scale {FONT_SCALES[1]}, ringed row inside the scroll area", big,
                                     rows=menu_rows(big), ring=ring_rows(big), font_scale=FONT_SCALES[1],
-                                    footer_before_scroll={k: opened[k] for k in ("footer_visible", "footer_text", "rows")}))
+                                    footer_before_scroll={k: opened[k] for k in ("footer_visible", "footer_text", "rows", "rows_hidden_partly", "rows_hidden_fully")}))
         for _ in range(8):  # more than the rows: the ring stops on the last one (genuine overflow is allowed)
             device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
             time.sleep(0.5)
@@ -676,7 +685,8 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
                                     last, rows=menu_rows(last), ring=ring_rows(last), font_scale=FONT_SCALES[1],
                                     row_fit={k: fit[k] for k in ("row", "row_top", "row_bottom", "viewport_top",
                                                                  "viewport_bottom", "footer_top", "footer_visible",
-                                                                 "footer_text", "rows")}))
+                                                                 "footer_text", "rows", "rows_hidden_partly",
+                                                                 "rows_hidden_fully")}))
         device.shell("input", "keyevent", "KEYCODE_BACK")
         acknowledge_capture(device)  # lets the test, and the activity, finish
         instrument.finish()

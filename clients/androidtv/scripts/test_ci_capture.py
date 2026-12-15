@@ -448,18 +448,42 @@ class PlaybackTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertNotEqual(cc.row_fit_problem(self.FIT | change), "")
 
-    def test_footer_matches_the_scroll_position(self):
-        top = {"footer_visible": "true", "footer_text": "\u25bc 3 more below", "rows": "9"}
+    def test_footer_matches_the_measured_geometry(self):
+        top = {"footer_visible": "true", "footer_text": "\u25bc 3 more below", "rows": "9",
+               "rows_hidden_partly": "1", "rows_hidden_fully": "2"}
         self.assertEqual(cc.footer_problem(top, overflowing=True), "")
-        for name, change in {"hidden": {"footer_visible": "false", "footer_text": ""},
-                             "no count": {"footer_text": "\u25bc more below"},
-                             "zero": {"footer_text": "\u25bc 0 more below"},
-                             "more than rows": {"footer_text": "\u25bc 9 more below"}}.items():
+        for name, change in {
+            "wrong count": {"footer_text": "\u25bc 2 more below"},
+            "count ignores partly hidden": {"rows_hidden_partly": "0", "footer_text": "\u25bc 3 more below"},
+            "other copy": {"footer_text": "Scroll for more"},
+            "not shown": {"footer_visible": "false"},
+            "no overflow": {"rows_hidden_partly": "0", "rows_hidden_fully": "0", "footer_text": "\u25bc 0 more below"},
+            "everything hidden": {"rows_hidden_partly": "5", "rows_hidden_fully": "4", "footer_text": "\u25bc 9 more below"},
+        }.items():
             with self.subTest(name):
                 self.assertNotEqual(cc.footer_problem(top | change, overflowing=True), "")
-        end = {"footer_visible": "false", "footer_text": "", "rows": "9"}
+
+    def test_terminal_footer_must_be_really_hidden_with_nothing_below(self):
+        end = {"footer_visible": "false", "footer_text": "", "rows": "9", "rows_hidden_partly": "0", "rows_hidden_fully": "0"}
         self.assertEqual(cc.footer_problem(end, overflowing=False), "")
-        self.assertNotEqual(cc.footer_problem(top, overflowing=False), "")
+        for name, change in {
+            "visible with other text": {"footer_visible": "true", "footer_text": "Scroll for more"},
+            "visible empty": {"footer_visible": "true"},
+            "row still below": {"rows_hidden_partly": "1"},
+            "hidden row below": {"rows_hidden_fully": "1"},
+        }.items():
+            with self.subTest(name):
+                self.assertNotEqual(cc.footer_problem(end | change, overflowing=False), "")
+
+    def test_footer_and_scroll_have_stable_ids_and_the_test_reads_them(self):
+        base = pathlib.Path(__file__).resolve().parents[1] / "app/src"
+        self.assertIn("track_menu_footer", (base / "main/res/values/ids.xml").read_text())
+        dialog = (base / "main/kotlin/studio/conspect/cast/tv/TrackMenuDialog.kt").read_text()
+        self.assertIn("R.id.track_menu_footer", dialog)
+        self.assertIn("R.id.track_menu_scroll", dialog)
+        test = (base / "androidTest/kotlin/studio/conspect/cast/tv/PlaybackCaptureInstrumentedTest.kt").read_text()
+        self.assertIn('idOf("track_menu_footer")', test)
+        self.assertNotIn('contains("more below")', test)
 
     def test_long_list_feed_adds_subtitles_before_spanish_and_keeps_the_fixture(self):
         files = pf.verified_fixture()

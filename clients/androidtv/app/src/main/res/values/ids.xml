@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Stable view identities of the track menu (#849), so tests find them without depending on displayed copy. -->
+    <item name="track_menu_scroll" type="id" />
+    <item name="track_menu_footer" type="id" />
+</resources>
