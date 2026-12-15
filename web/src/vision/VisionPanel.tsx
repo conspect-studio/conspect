@@ -78,24 +78,14 @@ function Workspace({ inputs }: { inputs: readonly string[] }): JSX.Element {
           </select>
         </label>
         <Button
+          type="button"
+          className="ms-auto"
           disabled={locked}
-          aria-pressed={!search}
-          variant={search ? 'outline' : 'default'}
-          onClick={() => {
-            setSearch(false);
-          }}
+          variant="outline"
+          onClick={() => { setSearch(!search); }}
         >
-          <Trans>Inspect</Trans>
-        </Button>
-        <Button
-          disabled={locked}
-          aria-pressed={search}
-          variant={search ? 'default' : 'outline'}
-          onClick={() => {
-            setSearch(true);
-          }}
-        >
-          <Trans>Search metadata</Trans>
+          {search ? <Trans>Back to inspector</Trans> : <Trans>Search saved metadata</Trans>}
+          <span aria-hidden="true" className="rtl:rotate-180">{search ? '←' : '→'}</span>
         </Button>
       </div>
       {!source || !inputs.includes(source) ? (
