@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import pathlib
+import queue
 import re
 import secrets
 import shutil
@@ -29,11 +30,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ElementTree
 import zlib
 
 import emulator_smoke as es
+import playback_fixture as pf
 
 IMAGE = "system-images;android-36;android-tv;x86_64"
 AVD = "conspect-tv-ci"
@@ -65,9 +68,20 @@ HOME_DEADLINE = 60
 SHOTS = ("01-idle-cold-start", "02-idle-resumed", "03-idle-cast-launch", "04-idle-font-1.3")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MIN_LIT_PIXELS = 500
+PLAYBACK_SHOTS = ("05-playback", "06-track-menu", "07-audio-switched")
+PLAYBACK_TEST_CLASS = "studio.conspect.cast.tv.PlaybackCaptureInstrumentedTest"
+PLAYBACK_PHASE_DEADLINE = 240
+# Row labels are the app's own: "● "/"○ " + "Audio: <language>" per audio group, then "Subtitles: off" and one per text group.
+MENU_ROWS = ("Audio: <lang> (selected)", "Audio: <lang>", "Subtitles: off", "Subtitles: <lang>", "Subtitles: <lang>")
 UNREACHED = [
-    "Player surface (SRT and HLS): needs a real Cast sender's LOAD and a running Conspect engine.",
-    "Track menu: opens only while a player with selectable tracks exists.",
+    "Cast sender: no sender, no Cast LOAD, no https LOAD check, no Play services. The 05-07 captures start the app's own "
+    "HLS playback path through an instrumentation hand-off (PlaybackCaptureInstrumentedTest), so they are NOT end-to-end "
+    "Cast sender proof.",
+    "Conspect engine: the feed is scripts/playback_fixture.py serving scripts/fixtures/hls (synthetic ffmpeg test "
+    "pattern and tones). The engine's ladder, SRT rung and its audio slot names are not exercised; the app falls to HLS "
+    "on the fixture's 404 ladder answer.",
+    "Release build: 05-07 are the debuggable debug APK (debug-only loopback cleartext network config), not the "
+    "release-configuration APK of 01-04.",
 ]
 
 
@@ -312,6 +326,242 @@ def captures(device: Device, out: pathlib.Path) -> list[dict]:
     return shots + [scaled | {"font_scale": large}]
 
 
+# ------------------------------------------------------------------ playback and track menu (#848)
+def instrument_statuses(lines: list[str]) -> list[dict[str, str]]:
+    """The `conspect_*` keys of each INSTRUMENTATION_STATUS block that ends in a status code, in order."""
+    blocks, current = [], {}
+    for line in (raw.rstrip("\r") for raw in lines):
+        match = re.match(r"INSTRUMENTATION_STATUS: (conspect_\w+)=(.*)$", line)
+        if match:
+            current[match.group(1).removeprefix("conspect_")] = match.group(2)
+        elif line.startswith("INSTRUMENTATION_STATUS_CODE:"):
+            blocks.append(current)
+            current = {}
+    return blocks
+
+
+def phase_of(lines: list[str], phase: str) -> dict[str, str] | None:
+    return next((block for block in instrument_statuses(lines) if block.get("phase") == phase), None)
+
+
+def menu_rows(hierarchy: str) -> list[str]:
+    try:
+        root = ElementTree.fromstring(hierarchy)
+    except ElementTree.ParseError:
+        return []
+    return [node.get("text", "") for node in root.iter("node")
+            if node.get("package") == es.APP_ID and re.match("[\u25cf\u25cb] (Audio|Subtitles): ", node.get("text", ""))]
+
+
+def menu_problem(hierarchy: str) -> str:
+    """"" when this app's dialog shows the title, two audio rows (the first marked), subtitles off and two subtitle rows."""
+    try:
+        titled = any(node.get("text") == "Tracks" and node.get("package") == es.APP_ID
+                     for node in ElementTree.fromstring(hierarchy).iter("node"))
+    except ElementTree.ParseError:
+        return "hierarchy is not XML"
+    rows = menu_rows(hierarchy)
+    if not titled:
+        return "no 'Tracks' title"
+    kinds = [row[2:].split(":")[0] + (":off" if row.endswith("Subtitles: off") else "") for row in rows]
+    if kinds != ["Audio", "Audio", "Subtitles:off", "Subtitles", "Subtitles"]:
+        return f"unexpected rows {rows}"
+    if not rows[0].startswith("\u25cf ") or not rows[1].startswith("\u25cb ") or not rows[2].startswith("\u25cf "):
+        return f"unexpected selection marks {rows}"
+    return ""
+
+
+def selected_rows(hierarchy: str) -> list[str]:
+    """Track rows of this app that uiautomator reports selected (a ListView's selection, which is not its focus)."""
+    try:
+        root = ElementTree.fromstring(hierarchy)
+    except ElementTree.ParseError:
+        return []
+    return [node.get("text", "") for node in root.iter("node")
+            if node.get("package") == es.APP_ID and node.get("selected") == "true"
+            and re.match("[\u25cf\u25cb] (Audio|Subtitles): ", node.get("text", ""))]
+
+
+def dump_ui(device: Device) -> str:
+    device.shell("rm", "-f", "/sdcard/ui.xml")
+    device.shell("uiautomator", "dump", "/sdcard/ui.xml")
+    return device.shell("cat", "/sdcard/ui.xml")
+
+
+def wait_ui(device: Device, what: str, accept) -> str:
+    """The first uiautomator dump of this app in the foreground for which accept(dump) is true, within the deadline."""
+    deadline, why = time.monotonic() + RENDER_DEADLINE, "never checked"
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        try:
+            if device.foreground() != es.ACTIVITY:
+                why = "app not in the foreground"
+                continue
+            dump = dump_ui(device)
+        except es.Fail as exc:
+            why = str(exc)
+            continue
+        why = accept(dump)
+        if not why:
+            return dump
+    raise fail(f"{what}: {why}")
+
+
+def capture_player(device: Device, out: pathlib.Path, name: str, how: str, hierarchy: str, **extra) -> dict:
+    data = screencap(device)
+    width, height, lit = png_stats(data)
+    if device.foreground() != es.ACTIVITY or lit < MIN_LIT_PIXELS or width <= height:
+        raise fail(f"{name}: foreground or image not usable ({width}x{height}, {lit} lit pixels)")
+    if shows_idle_screen(hierarchy):
+        raise fail(f"{name}: the idle screen is showing")
+    (out / f"{name}.png").write_bytes(data)
+    log(f"captured {name}.png {width}x{height}")
+    return {"file": f"{name}.png", "state": how, "width": width, "height": height, "lit_pixels": lit,
+            "sha256": hashlib.sha256(data).hexdigest()} | extra
+
+
+class Instrument:
+    """`am instrument` streamed line by line, so the host can act between the test's phases."""
+
+    def __init__(self, device: Device, port: int, token: str) -> None:
+        # The token of the local synthetic feed is on this command line only; no log or artifact records the command.
+        self.lines: list[str] = []
+        self.queue: queue.Queue = queue.Queue()
+        self.proc = subprocess.Popen(
+            [str(device.adb), "-s", SERIAL, "shell", "am", "instrument", "-w", "-r",
+             "-e", "class", PLAYBACK_TEST_CLASS, "-e", "feedPort", str(port), "-e", "feedToken", token,
+             f"{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self) -> None:
+        for line in self.proc.stdout:
+            self.lines.append(line)
+            self.queue.put(line)
+        self.queue.put(None)
+
+    def wait_phase(self, phase: str, seconds: int = PLAYBACK_PHASE_DEADLINE) -> dict[str, str]:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            block = phase_of(self.lines, phase)
+            if block is not None:
+                return block
+            try:
+                if self.queue.get(timeout=2) is None and phase_of(self.lines, phase) is None:
+                    raise fail(f"instrumentation ended before phase {phase!r}")
+            except queue.Empty:
+                pass
+        raise fail(f"no phase {phase!r} within {seconds}s")
+
+    def finish(self) -> None:
+        try:
+            self.proc.wait(timeout=120)
+        except subprocess.TimeoutExpired as exc:
+            self.proc.kill()
+            raise fail("instrumentation did not finish") from exc
+        out = [line.rstrip("\r\n") for line in self.lines]
+        tail = [line.strip() for line in out if line.strip()]
+        if (self.proc.returncode != 0 or not tail or tail[-1] != "INSTRUMENTATION_CODE: -1"
+                or not any(re.fullmatch(r"OK \(1 test\)", line.strip()) for line in out)):
+            raise fail("PlaybackCaptureInstrumentedTest did not finish with OK (1 test)")
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+
+
+ACK_PATH = "files/capture-ack"
+
+
+def acknowledge_capture(device: Device) -> None:
+    """Touch the test's acknowledgement file in the debug target app's files dir (the test creates the directory).
+
+    One plain argv with no shell syntax: `adb shell` joins its arguments into one remote command line, so a quoted
+    `sh -c` payload would lose its quotes. A non-zero remote exit is a failure (Device.shell checks it).
+    """
+    device.shell("run-as", es.APP_ID, "touch", ACK_PATH)
+
+
+def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run_feed=pf.Feed) -> dict:
+    """Play the synthetic feed in the real activity, open the track menu with real TV keys, switch audio.
+
+    Needs the debug pair (instrumentation runs only against a debuggable app), so the release APK is replaced first.
+    """
+    feed = run_feed().start()
+    instrument = None
+    try:
+        for package in (es.TEST_APP_ID, es.APP_ID):
+            device.raw("uninstall", package)
+        for name in (es.APP_APK, es.TEST_APK):
+            if b"Success" not in device.checked("install", "-r", str(apks / name), timeout=es.INSTALL_TIMEOUT):
+                raise fail(f"install of {name} did not report Success")
+        device.checked("reverse", f"tcp:{feed.port}", f"tcp:{feed.port}")
+        instrument = Instrument(device, feed.port, feed.token)
+        playing = instrument.wait_phase("playing")
+        if not (int(playing["position_ms_2"]) - int(playing["position_ms_1"]) >= 2000
+                and int(playing["frames_2"]) > int(playing["frames_1"])
+                and (playing["audio_tracks"], playing["text_tracks"], playing["selected_audio"]) == ("2", "2", "0")):
+            raise fail(f"player did not report advancing playback with 2 audio and 2 text tracks: {playing}")
+        view = wait_ui(device, "playback view", lambda d: "idle screen showing" if shows_idle_screen(d) else "")
+        first = screencap(device)
+        time.sleep(2)
+        second = screencap(device)
+        if hashlib.sha256(first).digest() == hashlib.sha256(second).digest():
+            raise fail("two playback screencaps 2 s apart are identical: the picture is not advancing")
+        shots = [capture_player(device, out, PLAYBACK_SHOTS[0], "feed playing; position and rendered frames advance",
+                                view, frames_seen=[int(playing["frames_1"]), int(playing["frames_2"])],
+                                position_ms=[int(playing["position_ms_1"]), int(playing["position_ms_2"])],
+                                screencaps_differ_2s_apart=True)]
+
+        device.shell("input", "keyevent", "KEYCODE_MENU")
+        instrument.wait_phase("menu-open", 60)
+        menu = wait_ui(device, "track menu", menu_problem)
+        shots.append(capture_player(device, out, PLAYBACK_SHOTS[1],
+                                    "KEYCODE_MENU sent by adb: track dialog open, first (default) audio row selected", menu,
+                                    rows=menu_rows(menu)))
+
+        # A dialog ListView opens with its first row selected; one DOWN selects the second audio row, then CENTER picks it.
+        # Which row is selected is an observation (uiautomator "selected"), not a gate: the gate is the player's own
+        # report below that the second audio track is the selected one.
+        device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
+        time.sleep(1)
+        before_pick = selected_rows(dump_ui(device))
+        if before_pick and not (len(before_pick) == 1 and before_pick[0].startswith("\u25cb Audio: ")):
+            raise fail(f"after one DOWN the selected row is {before_pick}, expected the unselected audio row")
+        device.shell("input", "keyevent", "KEYCODE_DPAD_CENTER")
+        switched = instrument.wait_phase("switched", 120)
+        if switched["selected_audio"] != "1":
+            raise fail(f"selected audio after the switch is {switched['selected_audio']!r}, expected '1'")
+        if not (int(switched["position_ms"]) - int(switched["position_ms_at_switch"]) >= 2000
+                and int(switched["frames"]) > int(switched["frames_at_switch"])):
+            raise fail(f"position or frames did not advance after the switch: {switched}")
+        after = wait_ui(device, "playback after the switch",
+                        lambda d: "the track dialog is still showing" if "Tracks" in d or shows_idle_screen(d) else "")
+        shots.append(capture_player(device, out, PLAYBACK_SHOTS[2],
+                                    "one D-pad DOWN and CENTER sent by adb: second audio rendition selected, playing",
+                                    after, selected_audio_index=1, position_ms=int(switched["position_ms"]),
+                                    position_ms_at_switch=int(switched["position_ms_at_switch"]),
+                                    frames=[int(switched["frames_at_switch"]), int(switched["frames"])],
+                                    selected_row_observed_before_pick=before_pick))
+        acknowledge_capture(device)  # lets the test, and the activity, finish
+        instrument.finish()
+        return {
+            "kind": "Android-local controlled input; NOT end-to-end Cast sender proof",
+            "build": "debug APK (debuggable) with debug-only loopback cleartext network config; see smoke.apk_sha256",
+            "input": "adb shell input keyevent KEYCODE_MENU, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_CENTER on the emulator",
+            "feed": "scripts/fixtures/hls: ffmpeg lavfi test pattern and tones, 1 video, 2 audio (eng, spa), 2 WebVTT; "
+                    "served from the runner's loopback through adb reverse; token random per run, never recorded",
+            "feed_file_sha256": feed.digests(),
+            "feed_requests": dict(sorted(feed.counts.items())),
+            "screenshots": shots,
+        }
+    finally:
+        if instrument is not None:
+            instrument.kill()
+        device.raw("reverse", "--remove", f"tcp:{feed.port}")
+        feed.stop()
+
+
 # ------------------------------------------------------------------ release-configuration APK
 def tool(*args: str, env: dict[str, str] | None = None) -> str:
     result = subprocess.run(list(args), capture_output=True, text=True, timeout=120, check=False, env=env)
@@ -415,7 +665,10 @@ def require_attested(record: dict, staged: pathlib.Path) -> None:
     shots = record["screenshots"]
     if [shot["file"] for shot in shots] != [f"{name}.png" for name in SHOTS]:
         raise fail("screenshot set is incomplete")
-    for shot in shots:
+    playback = record["playback"]["screenshots"]
+    if [shot["file"] for shot in playback] != [f"{name}.png" for name in PLAYBACK_SHOTS]:
+        raise fail("playback screenshot set is incomplete")
+    for shot in shots + playback:
         if hashlib.sha256((staged / shot["file"]).read_bytes()).hexdigest() != shot["sha256"]:
             raise fail(f"{shot['file']} changed after capture")
 
@@ -480,6 +733,8 @@ def collect(head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.P
             if smoke.returncode != 0:
                 raise fail("emulator_smoke.py failed (see smoke.log)")
             install_release(device, signed, release["signed_apk_sha256"])
+            idle_shots = captures(device, staged)
+            playback = playback_captures(device, staged, apks)
             return {
                 "head_sha": head, "run_url": os.environ.get("RUN_URL", ""),
                 "captured_build": release,
@@ -489,7 +744,8 @@ def collect(head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.P
                 "smoke": {"result": "passed", "variant": "debug (not the captured build)",
                           "apk_sha256": (apks / es.CHECKSUMS).read_text().splitlines(),
                           "tests": es.EXPECTED_TESTS, "log": "smoke.log"},
-                "screenshots": captures(device, staged),
+                "screenshots": idle_shots,
+                "playback": playback,
                 "unreached_states": UNREACHED,
             }
     except BaseException:

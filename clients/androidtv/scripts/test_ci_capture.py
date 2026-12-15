@@ -18,6 +18,7 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import ci_capture as cc  # noqa: E402
+import playback_fixture as pf  # noqa: E402
 
 
 def chunk(kind: bytes, body: bytes) -> bytes:
@@ -262,8 +263,12 @@ def complete_record(staged):
     for name in cc.SHOTS:
         (staged / f"{name}.png").write_bytes(name.encode())
         shots.append({"file": f"{name}.png", "sha256": cc.hashlib.sha256(name.encode()).hexdigest()})
+    playback = []
+    for name in cc.PLAYBACK_SHOTS:
+        (staged / f"{name}.png").write_bytes(name.encode())
+        playback.append({"file": f"{name}.png", "sha256": cc.hashlib.sha256(name.encode()).hexdigest()})
     return {"run_url": "u", "device": {"leanback": "true", "locale": "en-US", "play_services_installed": False},
-            "smoke": {"result": "passed"}, "screenshots": shots}
+            "smoke": {"result": "passed"}, "screenshots": shots, "playback": {"kind": "k", "screenshots": playback}}
 
 
 class PublicationTests(unittest.TestCase):
@@ -292,7 +297,7 @@ class PublicationTests(unittest.TestCase):
         code, files = self.run_main(self.collector())
         self.assertEqual(code, 0)
         self.assertEqual(files, sorted(["logs/smoke.log", "evidence/smoke.log", "evidence/provenance.json",
-                                        *(f"evidence/{name}.png" for name in cc.SHOTS)]))
+                                        *(f"evidence/{name}.png" for name in cc.SHOTS + cc.PLAYBACK_SHOTS)]))
 
     def test_any_failure_or_missing_attestation_leaves_logs_only(self):
         def drop(record, staged):
@@ -306,6 +311,8 @@ class PublicationTests(unittest.TestCase):
             "not leanback": self.collector(lambda r, s: r["device"].update(leanback="false")),
             "smoke failed": self.collector(lambda r, s: r["smoke"].update(result="failed")),
             "missing shot": self.collector(drop),
+            "missing playback shot": self.collector(lambda r, s: r["playback"]["screenshots"].pop()),
+            "changed playback image": self.collector(lambda r, s: (s / f"{cc.PLAYBACK_SHOTS[1]}.png").write_bytes(b"x")),
             "changed image": self.collector(lambda r, s: (s / f"{cc.SHOTS[0]}.png").write_bytes(b"other")),
         }
         for name, collect in cases.items():
@@ -351,6 +358,185 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(uploads["success()"].endswith("/evidence"))
         self.assertTrue(uploads["failure()"].endswith("/logs/*.log"))
         self.assertNotIn("secrets.", path.read_text())
+
+
+def menu_dump(selected=None, rows=("\u25cf Audio: eng", "\u25cb Audio: spa", "\u25cf Subtitles: off", "\u25cb Subtitles: eng",
+                    "\u25cb Subtitles: spa"), title="Tracks", package=None):
+    package = package or cc.es.APP_ID
+    nodes = [title, *rows]
+    body = "".join(f'<node text="{t}" package="{package}" selected="{"true" if t == selected else "false"}" />'
+                   for t in nodes)
+    return f"<hierarchy>{body}</hierarchy>"
+
+
+def status_lines(*blocks):
+    lines = []
+    for block in blocks:
+        lines += [f"INSTRUMENTATION_STATUS: conspect_{k}={v}" for k, v in block.items()]
+        lines += ["INSTRUMENTATION_STATUS_CODE: 1"]
+    return lines
+
+
+class PlaybackTests(unittest.TestCase):
+    def test_complete_track_menu_is_accepted(self):
+        self.assertEqual(cc.menu_problem(menu_dump()), "")
+        self.assertEqual(len(cc.menu_rows(menu_dump())), 5)
+
+    def test_incomplete_or_foreign_menu_is_refused(self):
+        bad = {
+            "no title": menu_dump(title="Other"),
+            "other package": menu_dump(package="com.other"),
+            "one audio row": menu_dump(rows=("\u25cf Audio: eng", "\u25cf Subtitles: off")),
+            "default not marked": menu_dump(rows=("\u25cb Audio: eng", "\u25cb Audio: spa", "\u25cf Subtitles: off",
+                                                  "\u25cb Subtitles: eng", "\u25cb Subtitles: spa")),
+            "not xml": "nope",
+        }
+        for name, dump in bad.items():
+            with self.subTest(name):
+                self.assertNotEqual(cc.menu_problem(dump), "")
+
+    def test_selected_row_is_a_listview_selection_of_this_app_only(self):
+        self.assertEqual(cc.selected_rows(menu_dump(selected="\u25cb Audio: spa")), ["\u25cb Audio: spa"])
+        self.assertEqual(cc.selected_rows(menu_dump(package="com.other", selected="\u25cb Audio: spa")), [])
+        self.assertEqual(cc.selected_rows(menu_dump(selected="Tracks")), [])
+        self.assertEqual(cc.selected_rows(menu_dump()), [])
+
+    def test_status_blocks_are_read_in_order(self):
+        lines = status_lines({"phase": "playing", "frames_1": "3"}, {"phase": "menu-open"})
+        self.assertEqual(cc.phase_of(lines, "menu-open"), {"phase": "menu-open"})
+        self.assertEqual(cc.phase_of(lines, "playing")["frames_1"], "3")
+        self.assertIsNone(cc.phase_of(lines, "switched"))
+        self.assertIsNone(cc.phase_of(["INSTRUMENTATION_STATUS: conspect_phase=playing"], "playing"))  # unfinished block
+
+    def test_unreached_states_say_this_is_not_cast_sender_proof(self):
+        self.assertIn("NOT end-to-end", " ".join(cc.UNREACHED))
+
+
+class FeedTests(unittest.TestCase):
+    def test_committed_fixture_matches_its_manifest_and_has_the_tracks(self):
+        files = pf.verified_fixture()
+        master = files["master.m3u8"].decode()
+        self.assertEqual(master.count("TYPE=AUDIO"), 2)
+        self.assertEqual(master.count("TYPE=SUBTITLES"), 2)
+
+    def test_tampered_or_extra_fixture_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "a.m3u8").write_bytes(b"x")
+            manifest = root / "m.json"
+            manifest.write_text('{"a.m3u8": "%s"}' % cc.hashlib.sha256(b"y").hexdigest())
+            with self.assertRaises(pf.FixtureError):
+                pf.verified_fixture(root, manifest)
+
+    def test_serves_only_the_token_route_and_counts_without_logging_it(self):
+        import urllib.error
+        import urllib.request
+        feed = pf.Feed({"master.m3u8": b"#EXTM3U\n"}).start()
+        self.addCleanup(feed.stop)
+        base = f"http://127.0.0.1:{feed.port}/cast/"
+        self.assertEqual(len(feed.token), 43)
+        ok = urllib.request.urlopen(f"{base}{feed.token}/master.m3u8")
+        self.assertEqual((ok.status, ok.read()), (200, b"#EXTM3U\n"))
+        for path in (f"{base}{'A' * 43}/master.m3u8", f"{base}{feed.token}/other.m3u8", "http://127.0.0.1:%d/x" % feed.port):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(path)
+            self.assertEqual(caught.exception.code, 404)
+        report = urllib.request.Request(f"{base}{feed.token}/report", data=b"{}", method="POST")
+        self.assertEqual(urllib.request.urlopen(report).status, 204)
+        self.assertEqual(feed.counts, {"m3u8": 1, "not_found": 3, "post_report": 1})
+
+    def exchange(self, feed, request: bytes) -> bytes:
+        import socket
+        with socket.create_connection(("127.0.0.1", feed.port), timeout=5) as sock:
+            sock.sendall(request)
+            data = b""
+            while chunk := sock.recv(4096):
+                data += chunk
+        return data
+
+    def test_post_routes_length_and_counter_keys_are_exact(self):
+        feed = pf.Feed({"master.m3u8": b"#EXTM3U\n"}).start()
+        self.addCleanup(feed.stop)
+        base = f"/cast/{feed.token}"
+
+        def post(path, length="2"):
+            raw = f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{{}}"
+            return self.exchange(feed, raw.encode()).split(b"\r\n", 1)[0]
+
+        self.assertIn(b" 204 ", post(f"{base}/report"))
+        self.assertIn(b" 404 ", post(f"{base}/ladder"))
+        for path in (f"{base}/report?x=1", f"{base}/report/", f"{base}/master.m3u8", f"{base}/evil",
+                     f"/cast/{'A' * 43}/report", "/report", f"{base}/report#f"):
+            with self.subTest(path=path):
+                self.assertIn(b" 404 ", post(path))
+        for length in ("-1", "abc", "", "65537", "9999999", "1.5", "+2", "2 2"):
+            with self.subTest(length=length):
+                self.assertIn(b" 400 ", post(f"{base}/report", length))
+        self.assertEqual(feed.counts["post_report"], 1)
+        self.assertEqual(feed.counts["post_ladder"], 1)
+        self.assertLessEqual(set(feed.counts), set(pf.COUNTER_KEYS))
+        self.assertNotIn(feed.token, " ".join(feed.counts))
+        with self.assertRaises(ValueError):
+            feed.count(f"post_{feed.token}")
+
+    def test_get_with_query_or_extra_path_is_not_served(self):
+        feed = pf.Feed({"master.m3u8": b"#EXTM3U\n"}).start()
+        self.addCleanup(feed.stop)
+        for path in (f"/cast/{feed.token}/master.m3u8?a=1", f"/cast/{feed.token}/master.m3u8/", f"/cast/{feed.token}//master.m3u8"):
+            with self.subTest(path=path):
+                reply = self.exchange(feed, f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+                self.assertIn(b" 404 ", reply.split(b"\r\n", 1)[0])
+        self.assertEqual(feed.counts, {"not_found": 3})
+
+    def test_capture_script_acknowledges_after_the_switch_capture(self):
+        import inspect
+        source = inspect.getsource(cc.playback_captures)
+        self.assertLess(source.index("PLAYBACK_SHOTS[2]"), source.index("acknowledge_capture(device)"))
+        self.assertLess(source.index("acknowledge_capture(device)"), source.index("instrument.finish()"))
+        self.assertNotIn("focused", source)
+        self.assertIn("acknowledge_capture(device)", source)
+        test = (pathlib.Path(__file__).resolve().parents[1] / "app/src/androidTest/kotlin/studio/conspect/cast/tv/"
+                "PlaybackCaptureInstrumentedTest.kt").read_text()
+        self.assertIn("instrumentation.targetContext.filesDir", test)
+        self.assertNotIn("instrumentation.context.filesDir", test)
+
+
+class AcknowledgementTests(unittest.TestCase):
+    """Models `adb shell`: the arguments are joined with spaces into one remote line, which the device's sh re-splits."""
+
+    def run_ack(self, files_exist=True, package_ok=True):
+        remote = []
+
+        def answer(args):
+            self.assertEqual(args[0], "shell")
+            line = " ".join(args[1:])  # quotes are gone by here
+            remote.append(line)
+            words = line.split()
+            if len(words) != 4 or words[:3] != ["run-as", cc.es.APP_ID, "touch"] or not package_ok:
+                return 1, ""
+            return (0, "") if files_exist and words[3] == "files/capture-ack" else (1, "")
+
+        cc.acknowledge_capture(FakeDevice(answer))
+        return remote
+
+    def test_one_plain_run_as_touch_for_the_debug_target_package(self):
+        self.assertEqual(self.run_ack(), [f"run-as {cc.es.APP_ID} touch files/capture-ack"])
+        self.assertNotEqual(cc.es.APP_ID, cc.es.TEST_APP_ID)
+
+    def test_no_shell_syntax_that_adb_would_unquote(self):
+        line = self.run_ack()[0]
+        for token in ("sh -c", "&&", ";", "|", '"', "'"):
+            self.assertNotIn(token, line)
+
+    def test_remote_failure_is_a_failure(self):
+        with self.assertRaises(cc.es.Fail):
+            self.run_ack(files_exist=False)
+
+    def test_wrong_package_or_shell_chained_form_fails_the_model(self):
+        for argv in (("run-as", cc.es.TEST_APP_ID, "touch", "files/capture-ack"),
+                     ("run-as", cc.es.APP_ID, "sh", "-c", "mkdir -p files && touch files/capture-ack")):
+            words = " ".join(argv).split()
+            self.assertFalse(len(words) == 4 and words[:3] == ["run-as", cc.es.APP_ID, "touch"])
 
 
 class RefusalTests(unittest.TestCase):
