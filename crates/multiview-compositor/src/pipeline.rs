@@ -1193,7 +1193,7 @@ pub fn composite_with(
     )
 }
 
-/// The automatic worker count is `available_parallelism` clamped to `[1, 8]`.
+/// The automatic worker count uses `available_parallelism` clamped to `[1, 8]`.
 /// If the count is unavailable, it defaults to 1. The explicit
 /// [`composite_with_threads`] argument has a separate `[1, 64]` clamp.
 ///
@@ -1213,7 +1213,16 @@ mod cpu_budget_tests {
 
     #[test]
     fn automatic_worker_count_clamps_to_supported_range() {
-        for (available, expected) in [(1, 1), (2, 2), (3, 3), (4, 4), (10, 8), (11, 8), (64, 8)] {
+        for (available, expected) in [
+            (0, 1),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 4),
+            (8, 8),
+            (9, 8),
+            (64, 8),
+        ] {
             assert_eq!(
                 auto_thread_count_for(available),
                 expected,
