@@ -305,6 +305,14 @@ class ApprovalDriverTests(unittest.TestCase):
         with self.assertRaises(cs.es.Fail):
             self.run_driver([screen(self.SEQ[:3], False, False)] + [full] * 10)
 
+    def test_accept_enabled_with_only_the_default_off_note_unobserved_fails_closed(self):
+        # Hosted run 49632202047: every tracked row seen, Accept on, but the untracked default-off note never in a dump.
+        without_note = self.SEQ[:-1]
+        with self.assertRaises(cs.es.Fail) as ctx:
+            self.run_driver([screen(self.SEQ[:3], False, False), screen(without_note[2:], True, False)])
+        self.assertIn("stay off", str(ctx.exception))
+        self.assertNotIn("ops@example", str(ctx.exception).split("last dump")[-1])
+
     def test_never_enabled_fails_closed(self):
         with self.assertRaises(cs.es.Fail):
             self.run_driver([screen(self.SEQ[:3], False, False)] * 3)
@@ -366,6 +374,25 @@ class ViewportPredicateTests(unittest.TestCase):
         self.assertNotIn("Weird", out)
         self.assertIn("forget_button", out)
         self.assertIn("other", out)
+
+
+class TvInitialTests(unittest.TestCase):
+    def test_initial_needs_review_focus_and_no_enabled_accept_but_not_offscreen_controls(self):
+        focused = (f'<hierarchy><node text="" class="android.widget.ScrollView" package="{APP}" focused="true" enabled="true" bounds="[0,0][9,9]"/>'
+                   f'<node text="Approve this link?" class="android.widget.TextView" package="{APP}" enabled="true" bounds="[0,0][9,9]"/></hierarchy>')
+        driver = FakeDriver([cs.ui_nodes(focused)], form="tv")
+        captured = []
+        driver.shot = lambda name, component, state, ok, extra=None, ignore_enabled=False, seek=False: (
+            captured.append((name, ok)), driver.shots.append({"file": name}), driver.dumps[0])[2]
+        with mock.patch.object(cs.time, "sleep"), self.assertRaises(cs.es.Fail):
+            driver.read_approval(cs.FIXTURE, "tv-100", "1.0")  # stops at the unscripted dump, after the initial predicate
+        name, ok = captured[0]
+        self.assertEqual(name, "tv-100-approval-initial")
+        self.assertTrue(ok(cs.ui_nodes(focused)))
+        unfocused = focused.replace('focused="true"', 'focused="false"')
+        self.assertFalse(ok(cs.ui_nodes(unfocused)))
+        early = focused.replace("</hierarchy>", f'<node text="Accept" class="android.widget.Button" package="{APP}" enabled="true" bounds="[0,0][9,9]"/></hierarchy>')
+        self.assertFalse(ok(cs.ui_nodes(early)))
 
 
 class NotClaimedTests(unittest.TestCase):

@@ -266,6 +266,10 @@ class RowCoverage:
             if len(later) == 1:
                 self.start[c] = later[0]
 
+    def summary(self) -> dict:
+        """Indices only (no text): which expected rows of each column were credited out of how many."""
+        return {f"col{c}": {"covered": sorted(self.covered[c]), "of": len(self.expected[c])} for c in range(len(self.expected))}
+
     def problem(self) -> str:
         missing = [self.expected[c][i] for c in range(len(self.expected)) for i in range(len(self.expected[c]))
                    if i not in self.covered[c]]
@@ -400,6 +404,7 @@ class Driver:
     def __init__(self, device: cc.Device, out: pathlib.Path, form: str) -> None:
         self.device, self.out, self.form, self.shots = device, out, form, []
         self.seen: set[str] = set()
+        self.last_nodes: list[dict] = []
 
     def foreground(self, component: str) -> None:
         now = self.device.foreground()
@@ -419,12 +424,13 @@ class Driver:
             try:
                 self.foreground(component)
                 nodes = self.dump()
+                self.last_nodes = nodes
                 if nodes and ok(nodes):
                     return nodes
                 last = "state not reached"
             except es.Fail as exc:
                 last = str(exc)
-        raise cc.fail(f"{why}: {last}")
+        raise cc.fail(f"{why}: {last}; last dump {self.metrics(self.last_nodes)}")
 
     def tap(self, node: dict) -> None:
         x, y = center(node)
@@ -469,7 +475,7 @@ class Driver:
         bottoms = [n["box"][3] for n in nodes] or [0]
         return json.dumps({"nodes": len(nodes), "textviews": sum(n["class"].endswith("TextView") for n in nodes),
                            "buttons": [vocabulary.get(norm(n["text"]).casefold(), "other") for n in nodes if n["class"].endswith("Button")],
-                           "known_text_keys": known, "span_px": [min(tops), max(bottoms)],
+                           "known_text_keys": known, "focus": focus_label(nodes), "span_px": [min(tops), max(bottoms)],
                            "partial_text_hits": {k: any(v.casefold() in n["text"].casefold() for n in nodes)
                                                  for k, v in TEXT.items() if k in ("denied", "linked_title", "forget_button", "clear_button")},
                            "ids": sorted({n["id"].split("/")[-1] for n in nodes if n["id"]})[:20]}, sort_keys=True)
@@ -549,9 +555,22 @@ class Driver:
         width, height = self.size()
         split = width * 2 // 5 if tv else None  # TV right column starts near mid-screen; left content near the margin
         state = f"fixture approval, font scale {scale}, "
-        first = self.shot(f"{tag}-approval-initial", component, state + "first screenful: title shown, Reject and Accept present",
-                          lambda n: TEXT["approve_title"] in body_texts(n) and button(n, TEXT["accept"]) is not None
-                          and button(n, TEXT["reject"]) is not None, ignore_enabled=True)
+        def initial_ok(n: list[dict]) -> bool:
+            if TEXT["approve_title"] not in body_texts(n):
+                return False
+            accept_now = button(n, TEXT["accept"])
+            if accept_now is not None and accept_now["enabled"]:
+                return False  # nothing has been read yet: an enabled Accept on the first screen is never acceptable
+            if tv:
+                # TV has no pinned footer: its actions end the content and are off-screen here. Require the safe initial
+                # focus on the Review panel instead, and look for the controls only in the later reading and final states.
+                return focus_label(n) == "review-panel"
+            return accept_now is not None and button(n, TEXT["reject"]) is not None
+
+        first = self.shot(f"{tag}-approval-initial", component,
+                          state + ("first screenful: title shown, Review panel holds the initial focus, actions not yet in view"
+                                   if tv else "first screenful: title shown, Reject and Accept present, Accept off"),
+                          initial_ok, ignore_enabled=True)
         accept0 = button(first, TEXT["accept"])
         shots = [self.shots[-1]]
         rows = RowCoverage(tv)
@@ -563,7 +582,8 @@ class Driver:
             accept = button(nodes, TEXT["accept"])
             if accept and accept["enabled"]:
                 if rows.problem():
-                    raise cc.fail("Accept enabled before the rows were observed: " + rows.problem())
+                    raise cc.fail("Accept enabled before the rows were observed: " + rows.problem()
+                                  + f"; coverage {rows.summary()}; last dump {self.metrics(nodes)}")
                 break
             # The hint sits after the last rows inside the scroll, so it may be out of view until then. It is required
             # only once every expected row has been observed and Accept is still off: absent for more than
@@ -607,7 +627,7 @@ class Driver:
         final = self.shot(f"{tag}-approval-final", component,
                           state + f"expected rows observed in order via UI automation, then enabled Reject/Accept ({layout}) with "
                           "unchanged reported bounds (bounds may be clipped); limited proof, not full-rights measurement",
-                          approval_ok(width, height), {"accept_enabled_in_first_screenful": bool(accept0["enabled"]),
+                          approval_ok(width, height), {"accept_enabled_in_first_screenful": bool(accept0 and accept0["enabled"]),
                           "read_steps": steps, "rows_in_order": observed, "action_layout": layout,
                           "intermediate_shot": intermediate, "controls_stable": True, "font_scale": scale,
                           "focus_at_final": focus_label(self.dump()),
