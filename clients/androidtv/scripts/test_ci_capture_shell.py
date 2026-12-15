@@ -164,6 +164,18 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(cs.expected_shots("tv")[0], "tv-release-unlinked.png")
 
 
+class CaptionTests(unittest.TestCase):
+    def test_approval_caption_makes_no_full_coverage_claim(self):
+        text = cs.APPROVAL_CAPTION.format(scale="1.0").lower()
+        self.assertIn("limited proof", text)
+        self.assertIn("may be clipped", text)
+        for overclaim in ("every row was read", "after every row", "on screen"):
+            self.assertNotIn(overclaim, text)
+        source = pathlib.Path(cs.__file__).read_text().lower()
+        for overclaim in ("after every row was read", "reject/accept on screen", "reading every row"):
+            self.assertNotIn(overclaim, source.replace("not " + overclaim, ""))
+
+
 class UiModeTests(unittest.TestCase):
     def test_reads_observed_mode_and_width(self):
         tv = cs.parse_ui_mode("config: mcc310 en-US ldltr sw540dp w960dp h540dp 213dpi television finger")

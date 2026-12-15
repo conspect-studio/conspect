@@ -88,6 +88,12 @@ CONSOLE_PORTS = (cc.PORT, cc.PORT + 1)
 UI_MODE_TV, UI_MODE_NORMAL = 4, 1
 
 
+# One honest description for the approval capture; `coverage_proof` in provenance carries the same limit.
+APPROVAL_CAPTION = ("fixture approval: UI-automation text dump showed the expected rows in sequence, then enabled "
+                    "Reject/Accept with unchanged reported bounds (bounds may be clipped); limited proof, not a "
+                    "certification that every row was fully visible, font scale {scale}")
+
+
 def expected_shots(form: str) -> list[str]:
     names = ["release-unlinked", "100-pending-card", "100-approval-reviewed", "100-after-back-pending"]
     if PROFILES[form]["large_text"]:
@@ -418,7 +424,7 @@ class Driver:
                 self.swipe_up(width, height)
             time.sleep(1)
         else:
-            raise cc.fail(f"Accept never became enabled after reading every row: {sequence_problem(order) or 'rows complete'}")
+            raise cc.fail(f"Accept never became enabled after the expected rows were observed: {sequence_problem(order) or 'rows complete'}")
         controls = []
         for _ in range(2):
             time.sleep(1)
@@ -476,7 +482,7 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
         drv.tap(button(nodes, TEXT["review"]))
         reading = drv.read_approval(FIXTURE)
         drv.shot(f"{tag}-approval-reviewed", FIXTURE,
-                 f"fixture approval after every row was read, Accept enabled, Reject/Accept on screen, font scale {scale}",
+                 APPROVAL_CAPTION.format(scale=scale),
                  approve, reading | {"font_scale": scale, "expected_rows": list(APPROVAL_SEQUENCE)})
         drv.back()  # Back must leave the approval with the link still pending: never approve
         drv.shot(f"{tag}-after-back-pending", FIXTURE,
