@@ -4,6 +4,7 @@ media3 = "1.8.0"
 castTv = "21.1.1"
 srtdroid = "1.10.1"
 junit = "4.13.2"
+robolectric = "4.18.1"
 orgJson = "20240303"
 androidxTestExt = "1.2.1"
 androidxTestRunner = "1.6.2"
@@ -19,6 +20,7 @@ media3-ui = { module = "androidx.media3:media3-ui", version.ref = "media3" }
 play-services-cast-tv = { module = "com.google.android.gms:play-services-cast-tv", version.ref = "castTv" }
 srtdroid-core = { module = "io.github.thibaultbee.srtdroid:srtdroid-core", version.ref = "srtdroid" }
 junit = { module = "junit:junit", version.ref = "junit" }
+robolectric = { module = "org.robolectric:robolectric", version.ref = "robolectric" }
 org-json = { module = "org.json:json", version.ref = "orgJson" }
 androidx-test-ext-junit = { module = "androidx.test.ext:junit", version.ref = "androidxTestExt" }
 androidx-test-runner = { module = "androidx.test:runner", version.ref = "androidxTestRunner" }

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The sender's button glyph: "Cast" from lucide-react 1.88.0 (ISC), inline in the idle screen's step 2. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M2,8 V6 a2,2 0 0 1 2,-2 h16 a2,2 0 0 1 2,2 v12 a2,2 0 0 1 -2,2 h-6"
+        android:strokeColor="#e8ecf1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2" />
+    <path
+        android:pathData="M2,12 a9,9 0 0 1 8,8"
+        android:strokeColor="#e8ecf1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2" />
+    <path
+        android:pathData="M2,16 a5,5 0 0 1 4,4"
+        android:strokeColor="#e8ecf1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2" />
+    <path
+        android:pathData="M2,20 L2.01,20"
+        android:strokeColor="#e8ecf1"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2" />
+</vector>

@@ -1,4 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Conspect Cast</string>
+
+    <!-- Idle screen (#844). No-break spaces keep each phrase on one line. -->
+    <string name="idle_wordmark" translatable="false">Conspect</string>
+    <string name="idle_headline">Cast to this TV</string>
+    <string name="idle_sender">Use a supported browser on the same network as this TV</string>
+    <string name="idle_step_1_number" translatable="false">1</string>
+    <string name="idle_step_1">Open Conspect in your\u00A0browser</string>
+    <string name="idle_step_2_number" translatable="false">2</string>
+    <!-- %1$s is the sender's Cast button: its glyph and idle_cast_button. -->
+    <string name="idle_step_2">Select %1$s, then choose what to\u00A0show</string>
+    <string name="idle_cast_button">Cast</string>
+    <string name="idle_step_3_number" translatable="false">3</string>
+    <!-- %1$s is the sender's idle_choose_tv_button. -->
+    <string name="idle_step_3">Select %1$s and pick this\u00A0TV</string>
+    <string name="idle_choose_tv_button">Choose\u00A0a\u00A0TV\u2026</string>
+    <string name="idle_version">Version %1$s</string>
 </resources>

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Brand mark, geometry and colours from the web receiver (crates/multiview-control/src/cast_receiver).
+     The green dot is part of the brand, not a status light. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="56dp"
+    android:height="56dp"
+    android:viewportWidth="64"
+    android:viewportHeight="64">
+    <path
+        android:fillColor="#10131a"
+        android:pathData="M18,2 H46 A16,16 0 0 1 62,18 V46 A16,16 0 0 1 46,62 H18 A16,16 0 0 1 2,46 V18 A16,16 0 0 1 18,2 Z"
+        android:strokeColor="#2e3947"
+        android:strokeWidth="2" />
+    <path
+        android:pathData="M42,21.5 A15,15 0 1 0 42,42.5"
+        android:strokeColor="#6aa6ff"
+        android:strokeLineCap="round"
+        android:strokeWidth="6" />
+    <path
+        android:fillColor="#3dd68c"
+        android:pathData="M42,32 a4,4 0 1 0 8,0 a4,4 0 1 0 -8,0 Z" />
+</vector>
