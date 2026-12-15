@@ -1,7 +1,7 @@
 name: Android TV capture
 
 # Verification only (#838): boot the official Android TV image on a GitHub-hosted KVM runner, smoke the real app
-# and keep screenshots of it. Opt-in per PR: label `android-tv-capture`, or a `ship/android-visual-*` branch.
+# and keep screenshots of its release configuration (throwaway test signature). Opt-in per PR: label `android-tv-capture`, or a `ship/android-visual-*` branch.
 # No secrets, no APK artifact. It accepts no SDK licence: a package the runner has no acceptance for is a failure.
 on:
   pull_request:
@@ -58,18 +58,28 @@ jobs:
             test -f "$ANDROID_HOME/$package/source.properties" || { echo "::error::SDK package not installed: $package"; exit 1; }
           done
           "$ANDROID_HOME/emulator/emulator" -accel-check
-      - name: build the debug and instrumentation APKs
-        run: python3 scripts/emulator_smoke.py build
+      - name: build the debug, instrumentation and unsigned release APKs
+        run: |
+          python3 scripts/emulator_smoke.py build
+          ./gradlew --no-daemon assembleRelease
       - name: boot, smoke and capture
         timeout-minutes: 40
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/ci_capture.py "$RUNNER_TEMP/android-tv-capture"
-      - name: upload screenshots and provenance
-        if: always()
+      - name: upload screenshots and provenance (full success only)
+        if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-tv-capture-${{ env.HEAD_SHA }}
-          path: ${{ runner.temp }}/android-tv-capture
-          if-no-files-found: warn
+          path: ${{ runner.temp }}/android-tv-capture/evidence
+          if-no-files-found: error
           retention-days: 90
+      - name: upload diagnostic logs (failure only)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-tv-capture-logs-${{ env.HEAD_SHA }}
+          path: ${{ runner.temp }}/android-tv-capture/logs/*.log
+          if-no-files-found: warn
+          retention-days: 14

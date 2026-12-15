@@ -5,10 +5,15 @@ For a disposable GitHub-hosted runner only. Unlike the attach-only `emulator_smo
 server and the emulator it starts, and stops both when it exits. Never run it on an operator or shared host.
 
 It installs no SDK package and accepts no licence. It creates an AVD from an already installed official image,
-boots it within a deadline, runs `emulator_smoke.py` (install, launch, instrumentation) against it, then captures
-the running app with `adb screencap`. Nothing is rendered, edited or mocked here.
+boots it within a deadline and runs `emulator_smoke.py` (install, launch, instrumentation) on the debug APKs.
+It then removes them, installs the release-configuration APK signed with a throwaway key made for this run, and
+captures that running app with `adb screencap`. Nothing is rendered, edited or mocked here. The throwaway
+signature is a test signature: the captured APK is not the Play-signed or Play-delivered build.
 
-  ci_capture.py <out-dir>     needs ANDROID_HOME and HEAD_SHA, and built debug APKs
+`<out-dir>/evidence` (screenshots, provenance.json, smoke.log) exists only when every step succeeded and every
+attestation is present. A failed run leaves only `<out-dir>/logs`. No APK or key is ever written under <out-dir>.
+
+  ci_capture.py <out-dir>     needs ANDROID_HOME and HEAD_SHA, and built debug and unsigned release APKs
 """
 from __future__ import annotations
 
@@ -17,6 +22,8 @@ import json
 import os
 import pathlib
 import re
+import secrets
+import shutil
 import signal
 import struct
 import subprocess
@@ -36,6 +43,10 @@ BOOT_DEADLINE = 600
 RENDER_DEADLINE = 90
 IDLE_TEXT = "Cast from Conspect to this TV"
 CAST_LAUNCH = "com.google.android.gms.cast.tv.action.LAUNCH"
+BUILD_TOOLS = "36.0.0"
+RELEASE_APK = es.ROOT / "app/build/outputs/apk/release/app-release-unsigned.apk"
+HOME_DEADLINE = 60
+SHOTS = ("01-idle-cold-start", "02-idle-resumed", "03-idle-cast-launch")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MIN_LIT_PIXELS = 500
 UNREACHED = [
@@ -137,8 +148,21 @@ class Device:
         except subprocess.TimeoutExpired as exc:
             raise fail(f"adb {' '.join(args[:3])} exceeded {timeout}s") from exc
 
+    def checked(self, *args: str, timeout: int = 60) -> bytes:
+        """stdout of an adb call that exited 0; any other exit is a failure, whatever it printed."""
+        result = self.raw(*args, timeout=timeout)
+        if result.returncode != 0:
+            raise fail(f"adb {' '.join(args[:4])} exited {result.returncode}")
+        return result.stdout
+
     def shell(self, *args: str, timeout: int = 60) -> str:
-        return self.raw("shell", *args, timeout=timeout).stdout.decode("utf-8", "replace").strip()
+        return self.checked("shell", *args, timeout=timeout).decode("utf-8", "replace").strip()
+
+    def start(self, *args: str) -> None:
+        """`am start -W` exits 0 for some refused launches, so its own status line is required too."""
+        out = self.shell("am", "start", "-W", *args)
+        if not re.search(r"^Status: ok\r?$", out, re.M) or re.search(r"^Error", out, re.M):
+            raise fail(f"am start {' '.join(args)} did not report Status: ok")
 
     def foreground(self) -> str:
         return resumed_component(self.shell("dumpsys", "activity", "activities"))
@@ -159,21 +183,29 @@ def wait_for_boot(device: Device, emulator: subprocess.Popen) -> None:
     raise fail(f"no boot within {BOOT_DEADLINE}s")
 
 
+def screencap(device: Device) -> bytes:
+    return device.checked("exec-out", "screencap", "-p")
+
+
 def capture_app(device: Device, out: pathlib.Path, name: str, how: str) -> dict:
     """Wait until this app draws its idle screen, then take one screencap with the foreground checked around it."""
     deadline, why = time.monotonic() + RENDER_DEADLINE, "never checked"
     while time.monotonic() < deadline:
         time.sleep(3)
-        before = device.foreground()
-        device.shell("uiautomator", "dump", "/sdcard/ui.xml")
-        hierarchy = device.shell("cat", "/sdcard/ui.xml")
-        device.shell("rm", "-f", "/sdcard/ui.xml")
-        if before != es.ACTIVITY or not shows_idle_screen(hierarchy):
-            why = f"foreground {before!r}, idle text not on screen"
+        try:
+            before = device.foreground()
+            device.shell("rm", "-f", "/sdcard/ui.xml")
+            device.shell("uiautomator", "dump", "/sdcard/ui.xml")
+            hierarchy = device.shell("cat", "/sdcard/ui.xml")
+            if before != es.ACTIVITY or not shows_idle_screen(hierarchy):
+                why = f"foreground {before!r}, idle text not on screen"
+                continue
+            data = screencap(device)
+            width, height, lit = png_stats(data)
+            after = device.foreground()
+        except es.Fail as exc:
+            why = str(exc)  # a failed call is retried within the deadline, never accepted
             continue
-        data = device.raw("exec-out", "screencap", "-p").stdout
-        width, height, lit = png_stats(data)
-        after = device.foreground()
         if after != es.ACTIVITY or lit < MIN_LIT_PIXELS or width <= height:
             why = f"foreground {after!r}, {width}x{height}, {lit} lit pixels"
             continue
@@ -184,25 +216,97 @@ def capture_app(device: Device, out: pathlib.Path, name: str, how: str) -> dict:
     raise fail(f"{name}: {why}")
 
 
-def captures(device: Device, out: pathlib.Path) -> list[dict]:
-    shots = []
-    device.shell("am", "force-stop", es.APP_ID)
-    device.shell("am", "start", "-W", "-n", es.ACTIVITY)
-    shots.append(capture_app(device, out, "01-idle-cold-start", "cold start of the Leanback launcher activity"))
-
+def leave_to_home(device: Device) -> str:
+    """Press HOME and return the other app's resumed component, seen twice. An unreadable foreground is not 'away'."""
     device.shell("input", "keyevent", "KEYCODE_HOME")
-    time.sleep(8)
-    if device.foreground() == es.ACTIVITY:
-        log("HOME did not leave the app; the resumed state is not captured")
-    else:
-        device.shell("am", "start", "-W", "-n", es.ACTIVITY)
-        shots.append(capture_app(device, out, "02-idle-resumed", "returned to the app from system home"))
+    deadline, previous = time.monotonic() + HOME_DEADLINE, ""
+    while time.monotonic() < deadline:
+        time.sleep(3)
+        current = device.foreground()
+        away = bool(current) and current.split("/")[0] != es.APP_ID
+        if away and current == previous:
+            return current
+        previous = current if away else ""
+    raise fail(f"HOME was not confirmed: no other app stayed resumed within {HOME_DEADLINE}s")
+
+
+def captures(device: Device, out: pathlib.Path) -> list[dict]:
+    device.shell("am", "force-stop", es.APP_ID)
+    device.start("-n", es.ACTIVITY)
+    shots = [capture_app(device, out, SHOTS[0], "cold start of the Leanback launcher activity")]
+
+    away = leave_to_home(device)
+    device.start("-n", es.ACTIVITY)
+    resumed = capture_app(device, out, SHOTS[1], "returned to the app from system home")
+    shots.append(resumed | {"left_to": away})
 
     device.shell("am", "force-stop", es.APP_ID)
-    device.shell("am", "start", "-W", "-a", CAST_LAUNCH, "-c", "android.intent.category.DEFAULT", "-n", es.ACTIVITY)
-    shots.append(capture_app(device, out, "03-idle-cast-launch",
-                             "cold start by the Cast TV LAUNCH intent (no sender, no LOAD)"))
+    device.start("-a", CAST_LAUNCH, "-c", "android.intent.category.DEFAULT", "-n", es.ACTIVITY)
+    shots.append(capture_app(device, out, SHOTS[2], "cold start by the Cast TV LAUNCH intent (no sender, no LOAD)"))
     return shots
+
+
+# ------------------------------------------------------------------ release-configuration APK
+def tool(*args: str, env: dict[str, str] | None = None) -> str:
+    result = subprocess.run(list(args), capture_output=True, text=True, timeout=120, check=False, env=env)
+    if result.returncode != 0:
+        raise fail(f"{pathlib.Path(args[0]).name} exited {result.returncode}: {result.stderr.strip()[-500:]}")
+    return result.stdout
+
+
+def release_identity(badging: str) -> dict:
+    """versionCode and versionName of `aapt2 dump badging` output for this app, refused if debuggable."""
+    match = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", badging, re.M)
+    if not match or match.group(1) != es.APP_ID:
+        raise fail("release APK has no readable identity for this app")
+    if re.search(r"^application-debuggable", badging, re.M):
+        raise fail("release APK is debuggable")
+    return {"version_code": match.group(2), "version_name": match.group(3)}
+
+
+def sign_release(sdk: pathlib.Path, work: pathlib.Path) -> tuple[pathlib.Path, dict]:
+    """Sign the unsigned release APK with a key generated here and deleted before returning. No Play key."""
+    tools = sdk / "build-tools" / BUILD_TOOLS
+    if not RELEASE_APK.is_file():
+        raise fail(f"{RELEASE_APK} is not built (run gradlew assembleRelease)")
+    identity = release_identity(tool(str(tools / "aapt2"), "dump", "badging", str(RELEASE_APK)))
+    keystore, signed = work / "test-only.p12", work / "app-release-testsigned.apk"
+    env = os.environ | {"CI_CAPTURE_PASS": secrets.token_hex(24)}
+    keytool = pathlib.Path(os.environ["JAVA_HOME"]) / "bin" / "keytool"
+    try:
+        tool(str(keytool), "-genkeypair", "-keystore", str(keystore), "-storetype", "PKCS12", "-alias", "test",
+             "-keyalg", "RSA", "-keysize", "2048", "-validity", "2", "-dname", "CN=Conspect CI test only",
+             "-storepass:env", "CI_CAPTURE_PASS", env=env)
+        tool(str(tools / "apksigner"), "sign", "--ks", str(keystore), "--ks-pass", "env:CI_CAPTURE_PASS",
+             "--out", str(signed), str(RELEASE_APK), env=env)
+    finally:
+        keystore.unlink(missing_ok=True)
+    certs = tool(str(tools / "apksigner"), "verify", "--print-certs", str(signed))
+    cert = re.search(r"certificate SHA-256 digest: ([0-9a-f]{64})", certs)
+    if not cert:
+        raise fail("apksigner reported no signer certificate")
+    return signed, identity | {
+        "variant": "release", "debuggable": False,
+        "signer": "ephemeral test-only key generated for this run; NOT the Play upload or app signing key",
+        "play_build": False, "test_certificate_sha256": cert.group(1),
+        "unsigned_apk_sha256": hashlib.sha256(RELEASE_APK.read_bytes()).hexdigest(),
+        "signed_apk_sha256": hashlib.sha256(signed.read_bytes()).hexdigest(),
+    }
+
+
+def install_release(device: Device, signed: pathlib.Path, expected_sha256: str) -> None:
+    """Replace the debug pair with the release APK and prove that the installed file is that APK."""
+    for package in (es.TEST_APP_ID, es.APP_ID):
+        if b"Success" not in device.checked("uninstall", package):
+            raise fail(f"uninstall of {package} did not report Success")
+    if b"Success" not in device.checked("install", str(signed), timeout=es.INSTALL_TIMEOUT):
+        raise fail("install of the release APK did not report Success")
+    paths = device.shell("pm", "path", es.APP_ID).splitlines()
+    if len(paths) != 1 or not paths[0].startswith("package:"):
+        raise fail(f"unexpected installed package paths {paths}")
+    installed = device.shell("sha256sum", paths[0].removeprefix("package:")).split()
+    if installed[:1] != [expected_sha256]:
+        raise fail("installed APK is not the signed release APK")
 
 
 def properties(path: pathlib.Path) -> dict[str, str]:
@@ -220,8 +324,34 @@ def device_record(device: Device) -> dict:
                   "system": device.shell("cmd", "uimode", "night")},
         "size": device.shell("wm", "size"), "density": device.shell("wm", "density"),
         "leanback": device.shell("pm", "has-feature", "android.software.leanback"),
-        "play_services_installed": device.shell("pm", "path", "com.google.android.gms").startswith("package:"),
+        # `pm path` exits non-zero when the package is absent, which is a valid answer here.
+        "play_services_installed": device.raw("shell", "pm", "path", "com.google.android.gms")
+                                         .stdout.startswith(b"package:"),
     }
+
+
+def require_attested(record: dict, staged: pathlib.Path) -> None:
+    """Refuse to publish unless every provenance field is present and the staged images are the ones recorded."""
+    empty: list[str] = []
+
+    def walk(value, path: str) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                walk(item, f"{path}.{key}")
+        elif value is None or value == "" or value == [] or value == {}:
+            empty.append(path)
+
+    walk(record, "provenance")
+    if empty:
+        raise fail(f"missing attestations: {empty}")
+    if record["device"]["leanback"] != "true" or record["smoke"]["result"] != "passed":
+        raise fail("leanback or smoke result not attested")
+    shots = record["screenshots"]
+    if [shot["file"] for shot in shots] != [f"{name}.png" for name in SHOTS]:
+        raise fail("screenshot set is incomplete")
+    for shot in shots:
+        if hashlib.sha256((staged / shot["file"]).read_bytes()).hexdigest() != shot["sha256"]:
+            raise fail(f"{shot['file']} changed after capture")
 
 
 def run(out: pathlib.Path) -> None:
@@ -233,11 +363,28 @@ def run(out: pathlib.Path) -> None:
     checkout = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=es.ROOT, text=True).strip()
     if checkout != head:
         raise fail(f"checkout {checkout} is not HEAD_SHA {head}")
-    sdk = pathlib.Path(os.environ["ANDROID_HOME"])
-    image_dir = sdk.joinpath(*IMAGE.split(";"))
-    image = properties(image_dir / "source.properties")
-    out.mkdir(parents=True, exist_ok=True)
+    logs, evidence = out / "logs", out / "evidence"
+    if evidence.exists():
+        raise fail(f"{evidence} already exists")
+    logs.mkdir(parents=True, exist_ok=True)
     work = pathlib.Path(tempfile.mkdtemp(prefix="conspect-tv-ci-"))
+    try:
+        staged = work / "evidence"
+        staged.mkdir()
+        record = collect(head, work, staged, logs)
+        require_attested(record, staged)
+        (staged / "provenance.json").write_text(json.dumps(record, indent=2) + "\n")
+        shutil.copy(logs / "smoke.log", staged / "smoke.log")
+        shutil.move(staged, evidence)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)  # APKs, AVD and unpublished screenshots
+
+
+def collect(head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.Path) -> dict:
+    """Own the emulator for one smoke and capture run; screenshots go to `staged`, diagnostics to `logs`."""
+    sdk = pathlib.Path(os.environ["ANDROID_HOME"])
+    image = properties(sdk.joinpath(*IMAGE.split(";")) / "source.properties")
+    signed, release = sign_release(sdk, work)
     os.environ["ANDROID_AVD_HOME"] = str(work / "avd")
     (work / "avd").mkdir()
     avdmanager = sdk / "cmdline-tools" / "latest" / "bin" / "avdmanager"
@@ -262,31 +409,31 @@ def run(out: pathlib.Path) -> None:
                 [sys.executable, str(es.ROOT / "scripts/emulator_smoke.py"), "smoke", str(apks),
                  "--serial", SERIAL, "--avd", AVD],
                 capture_output=True, text=True, timeout=1500, check=False)
-            (out / "smoke.log").write_text(smoke.stdout + smoke.stderr)
+            (logs / "smoke.log").write_text(smoke.stdout + smoke.stderr)
             print(smoke.stdout + smoke.stderr, flush=True)
-            record = {
+            if smoke.returncode != 0:
+                raise fail("emulator_smoke.py failed (see smoke.log)")
+            install_release(device, signed, release["signed_apk_sha256"])
+            return {
                 "head_sha": head, "run_url": os.environ.get("RUN_URL", ""),
-                "apk_sha256": (apks / es.CHECKSUMS).read_text().split("\n")[:2],
+                "captured_build": release,
                 "system_image": {"package": IMAGE, "revision": image.get("Pkg.Revision", "")},
                 "emulator_revision": properties(sdk / "emulator" / "source.properties").get("Pkg.Revision", ""),
                 "device": device_record(device),
-                # A failed smoke still records what the app shows; the job fails after the capture.
-                "smoke": {"result": "passed" if smoke.returncode == 0 else "failed",
-                          "expected_tests": es.EXPECTED_TESTS, "log": "smoke.log"},
-                "screenshots": captures(device, out),
+                "smoke": {"result": "passed", "variant": "debug (not the captured build)",
+                          "apk_sha256": (apks / es.CHECKSUMS).read_text().splitlines(),
+                          "tests": es.EXPECTED_TESTS, "log": "smoke.log"},
+                "screenshots": captures(device, staged),
                 "unreached_states": UNREACHED,
             }
-            (out / "provenance.json").write_text(json.dumps(record, indent=2) + "\n")
-            if smoke.returncode != 0:
-                raise fail("emulator_smoke.py failed (see smoke.log)")
     except BaseException:
         # Diagnostics on failure only: crash records (no general logcat) and the emulator's own output.
         if (work / "emulator.log").exists():
-            (out / "emulator.log").write_bytes((work / "emulator.log").read_bytes()[-65536:])
+            (logs / "emulator.log").write_bytes((work / "emulator.log").read_bytes()[-65536:])
         if emulator is not None and emulator.poll() is None:
             try:
-                crash = device.raw("logcat", "-d", "-s", "AndroidRuntime:E", timeout=30).stdout
-                (out / "crash.log").write_bytes(crash[-65536:])
+                (logs / "crash.log").write_bytes(
+                    device.checked("logcat", "-d", "-s", "AndroidRuntime:E", timeout=30)[-65536:])
             except es.Fail as exc:
                 log(f"no crash log: {exc}")
         raise
@@ -312,8 +459,12 @@ def main(argv: list[str]) -> int:
     if len(argv) != 1:
         print("usage: ci_capture.py <out-dir>", file=sys.stderr)
         return 2
+    out = pathlib.Path(argv[0])
     try:
-        run(pathlib.Path(argv[0]))
+        run(out)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[ci-capture] FAIL[system]: {exc}", file=sys.stderr)
+        return 1
     except es.Fail as exc:
         print(f"[ci-capture] FAIL[{exc.code}]: {exc}", file=sys.stderr)
         return 1

@@ -153,11 +153,14 @@ passed on. Each failure has a stable code (for example `no-server`, `serial`, `i
 
 `.github/workflows/android-tv-capture.yml` runs on a PR labelled `android-tv-capture`, or from a `ship/android-visual-*`
 branch. On a GitHub-hosted x86_64 KVM runner, `scripts/ci_capture.py` boots the official
-`system-images;android-36;android-tv;x86_64` image, runs `smoke` above and takes `adb screencap` images of the running
-app. The `android-tv-capture-<sha>` artifact holds the images, `provenance.json` and the logs, and no APK. The script
-owns and stops the adb server and emulator, so it refuses to run outside CI. The workflow accepts no SDK licence.
-Player and track-menu states need a real Cast sender and engine and are not captured. The artifact is evidence only
-after a run has passed and its images have been reviewed.
+`system-images;android-36;android-tv;x86_64` image and runs `smoke` above on the debug APKs. It then installs the
+non-debuggable release configuration, signed with a throwaway key made for that run, and takes `adb screencap` images of
+it. That APK is not the Play-signed or Play-delivered build, and no Play key is used.
+
+The `android-tv-capture-<sha>` artifact (images, `provenance.json`, `smoke.log`) is uploaded only when every step and
+attestation succeeded. A failed run uploads logs only. Neither holds an APK. The script owns and stops the adb server and
+emulator, so it refuses to run outside CI. The workflow accepts no SDK licence. Player and track-menu states need a real
+Cast sender and engine and are not captured. The images are evidence only after they have been reviewed.
 
 ### Tests
 
