@@ -360,11 +360,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("secrets.", path.read_text())
 
 
-def menu_dump(rows=("\u25cf Audio: eng", "\u25cb Audio: spa", "\u25cf Subtitles: off", "\u25cb Subtitles: eng",
-                    "\u25cb Subtitles: spa"), title="Tracks", package=None, focus=None):
+def menu_dump(selected=None, rows=("\u25cf Audio: eng", "\u25cb Audio: spa", "\u25cf Subtitles: off", "\u25cb Subtitles: eng",
+                    "\u25cb Subtitles: spa"), title="Tracks", package=None):
     package = package or cc.es.APP_ID
     nodes = [title, *rows]
-    body = "".join(f'<node text="{t}" package="{package}" focused="{"true" if t == focus else "false"}" />'
+    body = "".join(f'<node text="{t}" package="{package}" selected="{"true" if t == selected else "false"}" />'
                    for t in nodes)
     return f"<hierarchy>{body}</hierarchy>"
 
@@ -395,9 +395,11 @@ class PlaybackTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertNotEqual(cc.menu_problem(dump), "")
 
-    def test_focus_is_read_from_this_app_only(self):
-        self.assertEqual(cc.focused_text(menu_dump(focus="\u25cb Audio: spa")), "\u25cb Audio: spa")
-        self.assertEqual(cc.focused_text(menu_dump(package="com.other", focus="\u25cb Audio: spa")), "")
+    def test_selected_row_is_a_listview_selection_of_this_app_only(self):
+        self.assertEqual(cc.selected_rows(menu_dump(selected="\u25cb Audio: spa")), ["\u25cb Audio: spa"])
+        self.assertEqual(cc.selected_rows(menu_dump(package="com.other", selected="\u25cb Audio: spa")), [])
+        self.assertEqual(cc.selected_rows(menu_dump(selected="Tracks")), [])
+        self.assertEqual(cc.selected_rows(menu_dump()), [])
 
     def test_status_blocks_are_read_in_order(self):
         lines = status_lines({"phase": "playing", "frames_1": "3"}, {"phase": "menu-open"})
@@ -442,6 +444,56 @@ class FeedTests(unittest.TestCase):
         report = urllib.request.Request(f"{base}{feed.token}/report", data=b"{}", method="POST")
         self.assertEqual(urllib.request.urlopen(report).status, 204)
         self.assertEqual(feed.counts, {"m3u8": 1, "not_found": 3, "post_report": 1})
+
+    def exchange(self, feed, request: bytes) -> bytes:
+        import socket
+        with socket.create_connection(("127.0.0.1", feed.port), timeout=5) as sock:
+            sock.sendall(request)
+            data = b""
+            while chunk := sock.recv(4096):
+                data += chunk
+        return data
+
+    def test_post_routes_length_and_counter_keys_are_exact(self):
+        feed = pf.Feed({"master.m3u8": b"#EXTM3U\n"}).start()
+        self.addCleanup(feed.stop)
+        base = f"/cast/{feed.token}"
+
+        def post(path, length="2"):
+            raw = f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{{}}"
+            return self.exchange(feed, raw.encode()).split(b"\r\n", 1)[0]
+
+        self.assertIn(b" 204 ", post(f"{base}/report"))
+        self.assertIn(b" 404 ", post(f"{base}/ladder"))
+        for path in (f"{base}/report?x=1", f"{base}/report/", f"{base}/master.m3u8", f"{base}/evil",
+                     f"/cast/{'A' * 43}/report", "/report", f"{base}/report#f"):
+            with self.subTest(path=path):
+                self.assertIn(b" 404 ", post(path))
+        for length in ("-1", "abc", "", "65537", "9999999", "1.5", "+2", "2 2"):
+            with self.subTest(length=length):
+                self.assertIn(b" 400 ", post(f"{base}/report", length))
+        self.assertEqual(feed.counts["post_report"], 1)
+        self.assertEqual(feed.counts["post_ladder"], 1)
+        self.assertLessEqual(set(feed.counts), set(pf.COUNTER_KEYS))
+        self.assertNotIn(feed.token, " ".join(feed.counts))
+        with self.assertRaises(ValueError):
+            feed.count(f"post_{feed.token}")
+
+    def test_get_with_query_or_extra_path_is_not_served(self):
+        feed = pf.Feed({"master.m3u8": b"#EXTM3U\n"}).start()
+        self.addCleanup(feed.stop)
+        for path in (f"/cast/{feed.token}/master.m3u8?a=1", f"/cast/{feed.token}/master.m3u8/", f"/cast/{feed.token}//master.m3u8"):
+            with self.subTest(path=path):
+                reply = self.exchange(feed, f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".encode())
+                self.assertIn(b" 404 ", reply.split(b"\r\n", 1)[0])
+        self.assertEqual(feed.counts, {"not_found": 3})
+
+    def test_capture_script_acknowledges_after_the_switch_capture(self):
+        import inspect
+        source = inspect.getsource(cc.playback_captures)
+        self.assertLess(source.index("PLAYBACK_SHOTS[2]"), source.index("capture-ack"))
+        self.assertLess(source.index("capture-ack"), source.index("instrument.finish()"))
+        self.assertNotIn("focused", source)
 
 
 class RefusalTests(unittest.TestCase):

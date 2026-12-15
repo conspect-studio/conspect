@@ -371,13 +371,15 @@ def menu_problem(hierarchy: str) -> str:
     return ""
 
 
-def focused_text(hierarchy: str) -> str:
+def selected_rows(hierarchy: str) -> list[str]:
+    """Track rows of this app that uiautomator reports selected (a ListView's selection, which is not its focus)."""
     try:
         root = ElementTree.fromstring(hierarchy)
     except ElementTree.ParseError:
-        return ""
-    return next((node.get("text", "") for node in root.iter("node")
-                 if node.get("package") == es.APP_ID and node.get("focused") == "true"), "")
+        return []
+    return [node.get("text", "") for node in root.iter("node")
+            if node.get("package") == es.APP_ID and node.get("selected") == "true"
+            and re.match("[\u25cf\u25cb] (Audio|Subtitles): ", node.get("text", ""))]
 
 
 def dump_ui(device: Device) -> str:
@@ -506,23 +508,30 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
                                     "KEYCODE_MENU sent by adb: track dialog open, first (default) audio row selected", menu,
                                     rows=menu_rows(menu)))
 
-        for _ in range(len(MENU_ROWS)):  # D-pad DOWN until the Audio: spa row has focus, then CENTER
-            focus = focused_text(dump_ui(device))
-            if focus.startswith("\u25cb Audio: "):  # the unselected audio row, i.e. the second rendition
-                break
-            device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
-            time.sleep(1)
-        else:
-            raise fail("the second audio row never took focus")
+        # A dialog ListView opens with its first row selected; one DOWN selects the second audio row, then CENTER picks it.
+        # Which row is selected is an observation (uiautomator "selected"), not a gate: the gate is the player's own
+        # report below that the second audio track is the selected one.
+        device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
+        time.sleep(1)
+        before_pick = selected_rows(dump_ui(device))
+        if before_pick and not (len(before_pick) == 1 and before_pick[0].startswith("\u25cb Audio: ")):
+            raise fail(f"after one DOWN the selected row is {before_pick}, expected the unselected audio row")
         device.shell("input", "keyevent", "KEYCODE_DPAD_CENTER")
-        switched = instrument.wait_phase("switched", 60)
+        switched = instrument.wait_phase("switched", 120)
         if switched["selected_audio"] != "1":
             raise fail(f"selected audio after the switch is {switched['selected_audio']!r}, expected '1'")
+        if not (int(switched["position_ms"]) - int(switched["position_ms_at_switch"]) >= 2000
+                and int(switched["frames"]) > int(switched["frames_at_switch"])):
+            raise fail(f"position or frames did not advance after the switch: {switched}")
         after = wait_ui(device, "playback after the switch",
                         lambda d: "the track dialog is still showing" if "Tracks" in d or shows_idle_screen(d) else "")
         shots.append(capture_player(device, out, PLAYBACK_SHOTS[2],
-                                    "D-pad DOWN and CENTER sent by adb: second audio rendition selected, playing",
-                                    after, selected_audio_index=1, position_ms=int(switched["position_ms"])))
+                                    "one D-pad DOWN and CENTER sent by adb: second audio rendition selected, playing",
+                                    after, selected_audio_index=1, position_ms=int(switched["position_ms"]),
+                                    position_ms_at_switch=int(switched["position_ms_at_switch"]),
+                                    frames=[int(switched["frames_at_switch"]), int(switched["frames"])],
+                                    selected_row_observed_before_pick=before_pick))
+        device.shell("run-as", es.TEST_APP_ID, "touch", "files/capture-ack")  # lets the test, and the activity, finish
         instrument.finish()
         return {
             "kind": "Android-local controlled input; NOT end-to-end Cast sender proof",

@@ -19,7 +19,11 @@ HERE = pathlib.Path(__file__).resolve().parent
 FIXTURE = HERE / "fixtures" / "hls"
 MANIFEST = HERE / "fixtures" / "fixture-manifest.json"
 TYPES = {".m3u8": "application/vnd.apple.mpegurl", ".ts": "video/mp2t", ".vtt": "text/vtt"}
-ROUTE = re.compile(r"^/cast/([A-Za-z0-9_-]{43})/([A-Za-z0-9_.-]+)$")
+ROUTE = re.compile(r"/cast/([A-Za-z0-9_-]{43})/([A-Za-z0-9_.-]{1,64})")
+POST_ROUTES = ("ladder", "report")
+MAX_POST_BODY = 65536
+# Counter keys are this fixed set: nothing a client sends (path, query, token, header, body) becomes a key.
+COUNTER_KEYS = ("m3u8", "ts", "vtt", "post_ladder", "post_report", "not_found", "bad_request")
 
 
 class FixtureError(Exception):
@@ -62,27 +66,44 @@ class Feed:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _route(self) -> tuple[str, str] | None:
+                """(kind, name) for an exact `/cast/<this feed's token>/<name>` path, else None. No query, no extras."""
+                match = ROUTE.fullmatch(self.path)
+                if not match or not secrets.compare_digest(match.group(1), feed.token):
+                    return None
+                return match.group(2), ""
+
             def do_GET(self) -> None:
-                match = ROUTE.match(self.path)
-                name = match.group(2) if match else ""
-                if not match or not secrets.compare_digest(match.group(1), feed.token) or name not in feed.files:
+                route = self._route()
+                name = route[0] if route else ""
+                if name not in feed.files:
                     feed.count("not_found")
                     return self._answer(404)
                 feed.count(pathlib.PurePosixPath(name).suffix.lstrip("."))
-                self._answer(200, feed.files[name], TYPES.get(pathlib.PurePosixPath(name).suffix, "application/octet-stream"))
+                self._answer(200, feed.files[name], TYPES[pathlib.PurePosixPath(name).suffix])
 
             def do_POST(self) -> None:
-                length = min(int(self.headers.get("Content-Length") or 0), 65536)
-                self.rfile.read(length)
-                tail = self.path.rsplit("/", 1)[-1]
-                feed.count(f"post_{tail}")
-                self._answer(204 if tail == "report" else 404)
+                route = self._route()
+                name = route[0] if route else ""
+                if name not in POST_ROUTES:
+                    feed.count("not_found")
+                    return self._answer(404)
+                raw = self.headers.get("Content-Length", "")
+                if not re.fullmatch(r"[0-9]{1,6}", raw) or int(raw) > MAX_POST_BODY:
+                    feed.count("bad_request")
+                    self.close_connection = True
+                    return self._answer(400)
+                self.rfile.read(int(raw))
+                feed.count(f"post_{name}")
+                self._answer(204 if name == "report" else 404)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
     def count(self, kind: str) -> None:
+        if kind not in COUNTER_KEYS:
+            raise ValueError("unlisted counter key")
         with self._lock:
             self.counts[kind] = self.counts.get(kind, 0) + 1
 

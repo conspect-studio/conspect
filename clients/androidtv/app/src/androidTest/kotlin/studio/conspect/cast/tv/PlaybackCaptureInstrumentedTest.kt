@@ -10,7 +10,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -33,6 +32,10 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PlaybackCaptureInstrumentedTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
+
+    companion object {
+        const val ACK_FILE = "capture-ack"
+    }
 
     private fun status(phase: String, vararg extra: Pair<String, String>) {
         val b = Bundle()
@@ -79,6 +82,7 @@ class PlaybackCaptureInstrumentedTest {
         val token = requireNotNull(args().getString("feedToken"))
         val load = ParsedLoad("http://127.0.0.1:$port", token) // the debug network config allows this host only
 
+        java.io.File(instrumentation.context.filesDir, ACK_FILE).delete() // a stale acknowledgement never counts
         val target = instrumentation.targetContext
         val activity: Activity = instrumentation.startActivitySync(
             Intent(target, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
@@ -118,14 +122,29 @@ class PlaybackCaptureInstrumentedTest {
             waitFor("the track menu to take window focus", 180) { !onMain { activity.hasWindowFocus() } }
             status("menu-open")
 
-            // The host sends D-pad DOWN and CENTER on the dialog; the second audio row must become the selection.
+            // The host sends one D-pad DOWN (a ListView opens on its first row, so DOWN moves its selection to the
+            // second audio row) and CENTER. The player must then really select the second audio track.
             waitFor("the second audio track to be selected", 180) { onMain { snapshot(p).selectedAudio } == 1 }
             waitFor("the dialog to close", 30) { onMain { activity.hasWindowFocus() } }
-            Thread.sleep(2500) // let the switched audio render before the host captures
+            val atSwitch = onMain { snapshot(p) }
+            // Fresh samples taken after the switch itself, not reused from before it.
+            waitFor("position and frames to advance after the switch", 60) {
+                val s = onMain { snapshot(p) }
+                s.state == Player.STATE_READY && s.selectedAudio == 1 &&
+                    s.positionMs - atSwitch.positionMs >= 2000 && s.rendered > atSwitch.rendered
+            }
             val after = onMain { snapshot(p) }
-            assertNotNull(after)
-            assertTrue("playback continues after the switch", after.positionMs > second.positionMs)
-            status("switched", "selected_audio" to "${after.selectedAudio}", "position_ms" to "${after.positionMs}")
+            status(
+                "switched",
+                "selected_audio" to "${after.selectedAudio}",
+                "position_ms_at_switch" to "${atSwitch.positionMs}", "position_ms" to "${after.positionMs}",
+                "frames_at_switch" to "${atSwitch.rendered}", "frames" to "${after.rendered}",
+            )
+            // The activity stays open until the host has taken its screenshot and touched the acknowledgement file
+            // (`run-as` this test package), or 120 s pass. Nothing here is read from the app or the network.
+            val ack = java.io.File(instrumentation.context.filesDir, ACK_FILE)
+            waitFor("the host's capture acknowledgement", 120) { ack.exists() }
+            ack.delete()
         } finally {
             activity.finish()
         }
