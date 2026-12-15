@@ -2038,6 +2038,10 @@ msgstr ""
 msgid "Back to dashboard"
 msgstr ""
 
+#: src/vision/VisionPanel.tsx
+msgid "Back to inspector"
+msgstr ""
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Back to review"
 msgstr ""
@@ -6939,12 +6943,12 @@ msgstr ""
 msgid "Inside a production network that already speaks it: NDI."
 msgstr ""
 
-#: src/vision/VisionPanel.tsx
-msgid "Inspect"
+#: src/vision/Inspector.tsx
+msgid "Inspect frame"
 msgstr ""
 
 #: src/vision/Inspector.tsx
-msgid "Inspect frame"
+msgid "Inspect one frame from {source}. Results appear here in about 10–30 seconds."
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
@@ -6953,6 +6957,10 @@ msgstr ""
 
 #: src/iptv/NetworkDialog.tsx
 msgid "Inspecting the network path…"
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "Inspecting…"
 msgstr ""
 
 #: src/vision/Inspector.tsx
@@ -12387,12 +12395,15 @@ msgid "Search locations"
 msgstr ""
 
 #: src/vision/SearchMetadata.tsx
-#: src/vision/VisionPanel.tsx
 msgid "Search metadata"
 msgstr ""
 
 #: src/pages/docs/DocsSearch.tsx
 msgid "Search results"
+msgstr ""
+
+#: src/vision/VisionPanel.tsx
+msgid "Search saved metadata"
 msgstr ""
 
 #: src/pages/approved/SourcesSurface.tsx
