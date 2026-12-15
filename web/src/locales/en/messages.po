@@ -2038,6 +2038,10 @@ msgstr "Avoiding for now:"
 msgid "Back to dashboard"
 msgstr "Back to dashboard"
 
+#: src/vision/VisionPanel.tsx
+msgid "Back to inspector"
+msgstr "Back to inspector"
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Back to review"
 msgstr "Back to review"
@@ -6939,13 +6943,13 @@ msgstr "inputs on the mix: {included} of {0} · muted: {muted}"
 msgid "Inside a production network that already speaks it: NDI."
 msgstr "Inside a production network that already speaks it: NDI."
 
-#: src/vision/VisionPanel.tsx
-msgid "Inspect"
-msgstr "Inspect"
-
 #: src/vision/Inspector.tsx
 msgid "Inspect frame"
 msgstr "Inspect frame"
+
+#: src/vision/Inspector.tsx
+msgid "Inspect one frame from {source}. Results appear here in about 10–30 seconds."
+msgstr "Inspect one frame from {source}. Results appear here in about 10–30 seconds."
 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Inspect the cached elementary-stream inventory of a configured input (read-only). A bindable stream above becomes an input id once you bind it as a source."
@@ -6954,6 +6958,10 @@ msgstr "Inspect the cached elementary-stream inventory of a configured input (re
 #: src/iptv/NetworkDialog.tsx
 msgid "Inspecting the network path…"
 msgstr "Inspecting the network path…"
+
+#: src/vision/Inspector.tsx
+msgid "Inspecting…"
+msgstr "Inspecting…"
 
 #: src/vision/Inspector.tsx
 msgid "Inspection failed. No stale frame is shown."
@@ -12388,13 +12396,16 @@ msgid "Search locations"
 msgstr "Search locations"
 
 #: src/vision/SearchMetadata.tsx
-#: src/vision/VisionPanel.tsx
 msgid "Search metadata"
 msgstr "Search metadata"
 
 #: src/pages/docs/DocsSearch.tsx
 msgid "Search results"
 msgstr "Search results"
+
+#: src/vision/VisionPanel.tsx
+msgid "Search saved metadata"
+msgstr "Search saved metadata"
 
 #: src/pages/approved/SourcesSurface.tsx
 msgid "Search sources by name"
