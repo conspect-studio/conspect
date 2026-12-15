@@ -255,4 +255,26 @@ class TrackMenuDialogTest {
             }
         }
     }
+
+    @Test fun terminalPageBelowMaxScrollWithBothLastRowsShownLeavesScrollAndFocusAlone() {
+        for (route in listOf("keys", "generic", "directional")) {
+            val (dialog, scroll) = open()
+            val list = list(scroll)
+            val rows = (0 until list.childCount).map { list.getChildAt(it) }.filter { it.isFocusable }
+            val earlier = rows[rows.size - 2]; val last = rows.last()
+            resizeTo(scroll, last.bottom - earlier.top + 2) // the last two rows fit with 2px to spare
+            val max = TrackMenu.maxScroll(list.height, scroll.height)
+            scroll.scrollTo(0, earlier.top) // staged: last two rows wholly shown, and short of the end of the range
+            idle()
+            assertTrue("staged below max: ${scroll.scrollY} < $max", scroll.scrollY < max)
+            assertTrue(last.bottom <= scroll.scrollY + scroll.clipBounds!!.bottom && earlier.top >= scroll.scrollY)
+            earlier.requestFocus(); idle()
+            val y = scroll.scrollY
+            repeat(3) {
+                pageBy(route, dialog, scroll, true)
+                assertEquals("$route scroll unchanged", y, scroll.scrollY)
+                assertTrue("$route focus unchanged", scroll.findFocus() === earlier)
+            }
+        }
+    }
 }
