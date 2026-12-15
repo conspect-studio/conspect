@@ -21716,7 +21716,7 @@
         "properties": {
           "kernel_drops_supported": {
             "type": "boolean",
-            "description": "Whether the kernel-drop gauges are sampled on this platform (Linux\n`/proc/net/udp6` only)."
+            "description": "Whether the kernel-drop gauges are sampled on this platform (Linux\nonly)."
           },
           "nft_floor": {
             "$ref": "#/components/schemas/NftFloorStatus",

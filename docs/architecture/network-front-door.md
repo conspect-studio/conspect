@@ -1249,8 +1249,9 @@ reports `usable` (Linux: half of what `getsockopt` returns). A warning names the
 grant, `net.core.rmem_max` and the fix (`docs/runbooks/udp-443-flood.md`, slice 3 PR B).
 `FrontDoor::buffer_report()` returns the shallower of the pair.
 
-**Kernel drops.** A sampler task reads `/proc/net/udp6` every second (dual-stack sockets are
-listed there), matches each socket's inode (`/proc/self/fd/<fd>`) and stores the `drops` column in
+**Kernel drops.** A sampler task asks each socket for its drop count every second
+(`getsockopt(SO_MEMINFO)`, `SK_MEMINFO_DROPS`; not a `/proc/net/udp6` walk, which can skip a live
+socket while others open and close) and stores it in
 `kernel_drops_listener` / `kernel_drops_established`, warning at most every 10 s when they grow.
 Off Linux the gauges stay 0 and `kernel_drops_supported()` is false.
 

@@ -393,11 +393,11 @@ impl SharedSocket {
         crate::steering::attach_to(&self.io, set)
     }
 
-    /// The socket inodes (listener, established) for the kernel-drop sampler.
-    pub(crate) fn inodes(&self) -> (Option<u64>, Option<u64>) {
+    /// The kernel drop counts (listener, established) for the sampler.
+    pub(crate) fn kernel_drops(&self) -> (Option<u64>, Option<u64>) {
         (
-            socket_inode(&self.io),
-            self.established.as_ref().and_then(|e| socket_inode(&e.io)),
+            drops_of(&self.io),
+            self.established.as_ref().and_then(|e| drops_of(&e.io)),
         )
     }
 
@@ -611,29 +611,21 @@ impl std::task::Wake for Blocked {
     }
 }
 
-/// The inode of a socket (`/proc/self/fd/<fd>` -> `socket:[<inode>]`).
 #[cfg(target_os = "linux")]
-fn socket_inode(socket: &impl std::os::fd::AsRawFd) -> Option<u64> {
-    let link = std::fs::read_link(format!("/proc/self/fd/{}", socket.as_raw_fd())).ok()?;
-    let link = link.to_str()?;
-    link.strip_prefix("socket:[")?
-        .strip_suffix(']')?
-        .parse()
-        .ok()
+fn drops_of(socket: &impl std::os::fd::AsFd) -> Option<u64> {
+    crate::sys::socket_drops(socket.as_fd()).ok().map(u64::from)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn socket_inode<T>(_socket: &T) -> Option<u64> {
+fn drops_of<T>(_socket: &T) -> Option<u64> {
     None
 }
 
-/// The kernel receive-drop count of `socket` (Linux `/proc/net/udp6`, where
-/// dual-stack IPv6 sockets are listed). `None` off Linux or when not found.
+/// The kernel receive-drop count of `socket` (Linux `SO_MEMINFO`). `None` off
+/// Linux or when the kernel does not report it.
 #[must_use]
 pub fn kernel_drops(socket: &std::net::UdpSocket) -> Option<u64> {
-    let inode = socket_inode(socket)?;
-    let table = std::fs::read_to_string("/proc/net/udp6").ok()?;
-    parse_udp_drops(&table, inode)
+    drops_of(socket)
 }
 
 /// Whether [`kernel_drops`] can work on this platform.
@@ -711,5 +703,35 @@ mod tests {
         assert_eq!(kernel_drops(&s), Some(0));
         assert_eq!(report.usable * 2, report.granted);
         assert_eq!(report.requested, 65_536);
+    }
+
+    /// A `/proc/net/udp6` walk can skip a live socket's row while other sockets
+    /// open and close, which a loaded host does all the time (issues #480 and
+    /// #487). The counter of a live socket must be readable regardless.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_socket_stays_readable_while_other_sockets_churn() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (s, _) = new_udp_socket("[::1]:0".parse().unwrap(), false, 65_536).unwrap();
+        let stop = AtomicBool::new(false);
+        let missed = std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut pool = std::collections::VecDeque::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        pool.push_back(std::net::UdpSocket::bind("[::1]:0").unwrap());
+                        // Close from the middle so rows move around the table.
+                        if pool.len() > 100 {
+                            pool.swap_remove_front(50);
+                        }
+                    }
+                });
+            }
+            let missed = (0..2_000).filter(|_| kernel_drops(&s) != Some(0)).count();
+            stop.store(true, Ordering::Relaxed);
+            missed
+        });
+        assert_eq!(missed, 0, "reads that lost a live socket");
     }
 }
