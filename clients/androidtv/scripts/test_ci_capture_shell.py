@@ -104,6 +104,18 @@ class ContractTests(unittest.TestCase):
         for key, name in wanted.items():
             self.assertEqual(cs.TEXT[key], strings[name].replace("\\u2019", "\u2019"), key)
         self.assertTrue(strings["shell_denied"].startswith(cs.TEXT["denied"]))
+        self.assertEqual(strings["shell_accept_hint"], cs.HINT)
+        self.assertEqual(strings["shell_forget_confirm"], cs.TEXT["forget_confirm"])
+        self.assertEqual(strings["shell_clear_denial"], cs.TEXT["clear_confirm"])
+        self.assertEqual(strings["shell_stop"], cs.TEXT["stop"])
+        self.assertTrue(strings["shell_sharing"].startswith(cs.TEXT["sharing"]))
+        self.assertTrue(strings["shell_off_default"].startswith("%1$s is off"))
+        for key, name in (("shell_right_screen", cs.APPROVAL_COLUMN_RIGHT[1].split(cs.TICK + " ")[1]),
+                          ("shell_right_camera", cs.APPROVAL_COLUMN_RIGHT[2].split(cs.TICK + " ")[1]),
+                          ("shell_right_mic", cs.APPROVAL_COLUMN_RIGHT[3].split(cs.TICK + " ")[1])):
+            self.assertEqual(strings[key], name)
+        self.assertEqual(f"APPROVED BY {'ops@example.test'}", cs.APPROVAL_COLUMN_LEFT[2])
+        self.assertEqual(strings["shell_label_may"].upper(), "THIS DEVICE MAY")
 
     def test_fixture_activity_exists_only_in_debug_manifest(self):
         self.assertIn("FixtureShellActivity", (ROOT / "clients/androidtv/app/src/debug/AndroidManifest.xml").read_text())
@@ -145,12 +157,48 @@ class ReadingTests(unittest.TestCase):
         self.assertIn(cs.GAP, cs.merge_ordered(a, ["y", "z"]))
 
     def test_sequence_must_match_exactly_in_order(self):
-        good = [cs.norm(t) for t in cs.APPROVAL_SEQUENCE]
-        self.assertEqual(cs.sequence_problem(good), "")
-        swapped = good[:5] + [good[8]] + good[6:8] + [good[5]] + good[9:]
-        self.assertNotEqual(cs.sequence_problem(swapped), "")
-        self.assertNotEqual(cs.sequence_problem(good[:-1]), "")
-        self.assertNotEqual(cs.sequence_problem(good + [cs.GAP]), "")
+        for tv, seq in ((False, cs.APPROVAL_SEQUENCE_ONE_COLUMN), (True, cs.APPROVAL_SEQUENCE)):
+            good = [cs.norm(t) for t in seq]
+            self.assertEqual(cs.sequence_problem(good, tv), "")
+            swapped = good[:5] + [good[8]] + good[6:8] + [good[5]] + good[9:]
+            self.assertNotEqual(cs.sequence_problem(swapped, tv), "")
+            self.assertNotEqual(cs.sequence_problem(good[:-1], tv), "")
+            self.assertNotEqual(cs.sequence_problem(good + [cs.GAP], tv), "")
+        self.assertNotEqual(cs.sequence_problem([cs.norm(t) for t in cs.APPROVAL_SEQUENCE], False), "")
+
+    def test_tv_columns_split_and_hint_is_ignored(self):
+        node = lambda t, x, y: (t, "android.widget.TextView", True, f"[{x},{y}][{x + 9},{y + 9}]")
+        nodes = cs.ui_nodes(dump(node("L1", 10, 10), node("R1", 600, 5), node("L2", 10, 30), node(cs.HINT, 10, 50)))
+        self.assertEqual(cs.body_columns(nodes, 500), [["L1", "L2"], ["R1"]])
+        self.assertEqual(cs.body_columns(nodes, None), [["L1", "L2", "R1"][0:0] or ["R1", "L1", "L2"], []])
+
+    def test_action_layout_stacked_or_side_by_side(self):
+        reject, accept = {"box": (0, 100, 200, 150)}, {"box": (0, 160, 200, 210)}
+        self.assertEqual(cs.action_layout(accept, reject), "stacked")
+        self.assertEqual(cs.action_layout({"box": (210, 100, 400, 150)}, reject), "side-by-side")
+
+    def test_dialog_needs_title_and_platform_buttons(self):
+        def mk(cancel="Cancel", ok="Clear block"):
+            return cs.ui_nodes(
+                '<hierarchy><node text="Clear this block?" class="android.widget.TextView" package="%s" enabled="true" bounds="[0,0][9,9]"/>'
+                '<node text="%s" resource-id="android:id/button2" class="android.widget.Button" package="%s" enabled="true" bounds="[0,0][9,9]"/>'
+                '<node text="%s" resource-id="android:id/button1" class="android.widget.Button" package="%s" enabled="true" bounds="[0,0][9,9]"/></hierarchy>'
+                % (APP, cancel, APP, ok, APP))
+        check = cs.dialog_ok(cs.TEXT["clear_title"], cs.TEXT["clear_confirm"])
+        self.assertTrue(check(mk()))
+        self.assertFalse(check(mk(cancel="Dismiss")))
+        self.assertFalse(check(mk(ok="Forget")))
+
+    def test_post_confirm_predicates(self):
+        tv = lambda *rows: cs.ui_nodes(dump(*[(t, c, True, "[0,0][9,9]") for t, c in rows]))
+        T, B = "android.widget.TextView", "android.widget.Button"
+        cleared = tv(("Linked", T), ("Camera is off. It stays off until you choose it and press Start.", T), ("Forget this link", B))
+        self.assertTrue(cs.linked_cleared_ok(cleared))
+        self.assertFalse(cs.linked_cleared_ok(tv(("Linked", T), ("Blocked here. x", T), ("Clear block", B), ("Forget this link", B))))
+        self.assertTrue(cs.forgotten_ok(tv(("Not linked", T))))
+        self.assertFalse(cs.forgotten_ok(tv(("Linked", T), ("Forget this link", B))))
+        self.assertTrue(cs.sharing_fixture_ok(tv(("Linked", T), ("Sharing Camera to X (fx-a)", T), ("Stop", B))))
+        self.assertFalse(cs.sharing_fixture_ok(tv(("Linked", T), ("Stop", B))))
 
     def test_body_texts_orders_top_to_bottom_and_skips_buttons(self):
         nodes = cs.ui_nodes(dump(("B", "android.widget.TextView", True, "[0,50][9,60]"),
@@ -159,8 +207,13 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(cs.body_texts(nodes), ["A", "B"])
 
     def test_every_form_has_an_exact_shot_set(self):
-        self.assertEqual(len(cs.expected_shots("phone")), 10)
-        self.assertEqual(len(cs.expected_shots("tablet")), 7)
+        self.assertEqual(len(cs.expected_shots("phone")), 17)
+        self.assertEqual(len(cs.expected_shots("tablet")), 13)
+        self.assertEqual(len(cs.expected_shots("phone", True)), 19)
+        self.assertTrue(any("200-approval-final" in n for n in cs.expected_shots("phone")))
+        self.assertFalse(any("200-" in n for n in cs.expected_shots("tablet")))
+        self.assertTrue(cs.any_optional_subset("phone", cs.expected_shots("phone")))
+        self.assertFalse(cs.any_optional_subset("phone", cs.expected_shots("phone")[:-1]))
         self.assertEqual(cs.expected_shots("tv")[0], "tv-release-unlinked.png")
 
 

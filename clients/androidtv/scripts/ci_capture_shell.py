@@ -66,21 +66,33 @@ TEXT = {
     "forget_button": "Forget this link",
     "forget_title": "Forget this link?",
     "cancel": "Cancel",
+    "clear_confirm": "Clear block",
+    "forget_confirm": "Forget",
+    "stop": "Stop",
+    "start": "Start",
+    "sharing": "Sharing",
 }
-# The approval body in reading order, one entry per TextView, grouped per instance (whitespace-normalised).
-APPROVAL_SEQUENCE = (
+# Approval body per column in reading order, one entry per TextView (labels upper-cased by the app, whitespace
+# normalised). Phone and tablet use one column; TV puts identity and the notes left and instances/rights right.
+TICK = "\u2713"
+APPROVAL_COLUMN_LEFT = (
     "Approve this link?",
     "Read every line. Accept stays off until all of it has been shown.",
-    "Approved by ops@example.test",
-    "Organisation: Example Org (fixture)",
-    "Studio A (fixture) ID: fx-a",
-    "\u2022 Show its screens on this device",
-    "\u2022 May ask to use this device\u2019s camera",
-    "\u2022 May ask to use this device\u2019s microphone",
-    "Studio B (fixture) ID: fx-b",
-    "\u2022 Show its screens on this device",
-    TEXT["default_off"],
+    "APPROVED BY ops@example.test",
+    "ORGANISATION Example Org (fixture)",
 )
+APPROVAL_COLUMN_RIGHT = (
+    "INSTANCE Studio A (fixture) ID: fx-a",
+    f"THIS DEVICE MAY {TICK} Show screens (receive)",
+    f"{TICK} Share camera (send), asking first",
+    f"{TICK} Share microphone (send), asking first",
+    "INSTANCE Studio B (fixture) ID: fx-b",
+    f"THIS DEVICE MAY {TICK} Show screens (receive)",
+)
+APPROVAL_NOTE = TEXT["default_off"]
+APPROVAL_SEQUENCE = APPROVAL_COLUMN_LEFT + (APPROVAL_NOTE,) + APPROVAL_COLUMN_RIGHT  # TV reading order (left, then right)
+APPROVAL_SEQUENCE_ONE_COLUMN = APPROVAL_COLUMN_LEFT + APPROVAL_COLUMN_RIGHT + (APPROVAL_NOTE,)
+HINT = "Accept turns on once every line above has been shown."
 ADB_HOST = "127.0.0.1"
 ADB_PORT = 15037  # private adb server port for this run; the default 5037 is never used or killed
 CONSOLE_PORTS = (cc.PORT, cc.PORT + 1)
@@ -94,11 +106,19 @@ APPROVAL_CAPTION = ("fixture approval: UI-automation text dump showed the expect
                     "certification that every row was fully visible, font scale {scale}")
 
 
-def expected_shots(form: str) -> list[str]:
-    names = ["release-unlinked", "100-pending-card", "100-approval-reviewed", "100-after-back-pending"]
+OPTIONAL_SHOT = "approval-intermediate"  # exists only when the body needed scrolling and Accept was still off
+
+
+def expected_shots(form: str, with_optional: bool = False) -> list[str]:
+    def approval(tag: str) -> list[str]:
+        mid = [f"{tag}-{OPTIONAL_SHOT}"] if with_optional else []
+        return [f"{tag}-pending-card", f"{tag}-approval-initial", *mid, f"{tag}-approval-final", f"{tag}-after-back-pending"]
+
+    names = ["release-unlinked", *approval("100")]
     if PROFILES[form]["large_text"]:
-        names += ["200-pending-card", "200-approval-reviewed", "200-after-back-pending"]
-    names += ["denied", "clear-block-confirm", "forget-confirm"]
+        names += approval("200")
+    names += ["denied", "clear-block-confirm", "clear-block-cancelled", "clear-block-cleared",
+              "forget-confirm", "forget-cancelled", "forget-forgotten", "fixture-sharing-state"]
     return [f"{form}-{n}.png" for n in names]
 
 
@@ -107,7 +127,12 @@ NOT_CLAIMED = [
     "No camera or microphone was opened or streamed; the fixture sharing state is never captured or labelled sharing.",
     "Not end-to-end proof of the approved screen route or a locally enabled source (gate 2 stays open).",
     "The release APK carries a throwaway test signature; it is not the Play-signed or Play-delivered build.",
-    "TV Accept-hold (1 s press guard) and phone/tablet Accept-by-touch are not exercised: Accept is never pressed.",
+    "Accept is never pressed on any form: a TV press needs a fresh, non-repeat key down and up after at least 1 s of focus dwell "
+    "(NOT a held OK) and was not validated safely here, so no TV approval automation exists; this limit stands.",
+    "The fixture-sharing-state capture is a presented fixture state only: no camera or microphone was opened, the app "
+    "requests neither permission, and it is not camera streaming or sharing.",
+    "Rights coverage is limited proof: uiautomator reports clipped bounds, so full exposure of every rights row is not measured.",
+    "Dark dialog styling and system-bar appearance are judged from the images; only observable bars are recorded.",
     "On TV the shell is started by explicit component; the real Leanback launcher stays MainActivity and is covered by the TV idle capture.",
 ]
 
@@ -132,6 +157,7 @@ def ui_nodes(hierarchy: str) -> list[dict]:
             continue
         left, top, right, bottom = map(int, box.groups())
         out.append({"text": re.sub(r"[ \u00a0]+", " ", node.get("text", "")), "class": node.get("class", ""),
+                    "id": node.get("resource-id", ""),
                     "enabled": node.get("enabled") == "true", "box": (left, top, right, bottom)})
     return out
 
@@ -163,10 +189,20 @@ def norm(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("\u00a0", " ")).strip()
 
 
+def body_columns(nodes: list[dict], split_x: int | None) -> list[list[str]]:
+    """Non-button TextView texts per column, top to bottom. `split_x` (TV) puts nodes starting right of it in column 2.
+
+    The Accept hint is dropped: it is visible only while Accept is off and is asserted separately.
+    """
+    columns: list[list[dict]] = [[], []]
+    for n in nodes:
+        if n["class"].endswith("TextView") and not n["class"].endswith("Button") and norm(n["text"]) and norm(n["text"]) != HINT:
+            columns[1 if split_x is not None and n["box"][0] >= split_x else 0].append(n)
+    return [[norm(n["text"]) for n in sorted(col, key=lambda n: n["box"][1])] for col in columns]
+
+
 def body_texts(nodes: list[dict]) -> list[str]:
-    """Non-button TextView texts, top to bottom: the reading order of a scrolling body."""
-    rows = [n for n in nodes if n["class"].endswith("TextView") and not n["class"].endswith("Button") and norm(n["text"])]
-    return [norm(n["text"]) for n in sorted(rows, key=lambda n: (n["box"][1], n["box"][0]))]
+    return body_columns(nodes, None)[0]
 
 
 GAP = "<gap: rows scrolled past unseen>"
@@ -186,9 +222,9 @@ def merge_ordered(seen: list[str], view: list[str]) -> list[str]:
     return seen + [GAP] + view
 
 
-def sequence_problem(observed: list[str]) -> str:
+def sequence_problem(observed: list[str], tv: bool = False) -> str:
     """"" if the observed approval body is exactly the expected rows, in order and grouped per instance."""
-    expected = [norm(t) for t in APPROVAL_SEQUENCE]
+    expected = [norm(t) for t in (APPROVAL_SEQUENCE if tv else APPROVAL_SEQUENCE_ONE_COLUMN)]
     return "" if observed == expected else f"approval rows {observed} != expected {expected}"
 
 
@@ -367,7 +403,8 @@ class Driver:
             time.sleep(1)
         raise cc.fail(f"{label} button never became reachable")
 
-    def shot(self, name: str, component: str, state: str, ok, extra: dict | None = None) -> list[dict]:
+    def shot(self, name: str, component: str, state: str, ok, extra: dict | None = None,
+             ignore_enabled: bool = False) -> list[dict]:
         """Wait for the intended state, screencap once, then require the same state and foreground afterwards."""
         nodes = self.wait(component, ok, name)
         data = cc.screencap(self.device)
@@ -376,15 +413,32 @@ class Driver:
         after = self.dump()
         if not ok(after) or lit < MIN_LIT_PIXELS:
             raise cc.fail(f"{name}: state changed during capture or nothing drew ({lit} lit pixels)")
-        boxes = lambda ns: [(label, b["box"], b["enabled"]) for label in (TEXT["accept"], TEXT["reject"])
+        boxes = lambda ns: [(label, b["box"], b["enabled"] or ignore_enabled) for label in (TEXT["accept"], TEXT["reject"])
                             if (b := button(ns, label))]
         if boxes(nodes) != boxes(after):
             raise cc.fail(f"{name}: control bounds or enabled state changed across the screenshot")
         (self.out / f"{name}.png").write_bytes(data)
         log(f"captured {name}.png {width}x{height}")
         self.shots.append({"file": f"{name}.png", "state": state, "foreground": component, "width": width,
+                           "bars": self.bars(after, height),
                            "height": height, "lit_pixels": lit, "sha256": hashlib.sha256(data).hexdigest()} | (extra or {}))
         return nodes
+
+    def bars(self, nodes: list[dict], height: int) -> dict:
+        """What is observable about the system bars: where the app's own content starts and ends. Not a bar measurement."""
+        content = [n for n in nodes if n["class"].endswith(("TextView", "Button"))] or nodes  # not the full-screen containers
+        top = min(n["box"][1] for n in content)
+        bottom = max(n["box"][3] for n in content)
+        if top <= 0 and self.form != "tv":
+            raise cc.fail("app content starts at the very top: it sits under the status bar or cutout")
+        return {"first_content_top_px": top, "last_content_bottom_px": bottom, "screen_height_px": height,
+                "note": "content offset from the screen edges by the app's insets; bar drawing itself is judged from the image"}
+
+    def tap_id(self, nodes: list[dict], resource_id: str) -> None:
+        node = next((n for n in nodes if n["id"] == resource_id and n["enabled"]), None)
+        if node is None:
+            raise cc.fail(f"no enabled {resource_id} to tap")
+        self.tap(node)
 
     def launch(self, component: str, scenario: str | None = None) -> None:
         self.device.shell("am", "force-stop", es.APP_ID)
@@ -396,35 +450,51 @@ class Driver:
     def back(self) -> None:
         self.device.shell("input", "keyevent", "KEYCODE_BACK")
 
-    def read_approval(self, component: str) -> dict:
-        """Read the whole body (swipe, or D-pad Down on TV) until Accept is enabled, accumulating rows in order.
+    def read_approval(self, component: str, tag: str, scale: str) -> list[dict]:
+        """Capture the initial, (when scrolling leaves Accept off) one intermediate, and the final approval state.
 
-        The title must be on the first screenful. The reading order must then be exactly APPROVAL_SEQUENCE, and the
-        Reject/Accept controls must be on screen, enabled and unmoved across two dumps, after reading finished.
+        The title must be on the first screenful; Accept must not be enabled before the expected rows were observed
+        (per column: TV has two); the final controls must be enabled, on screen, and unmoved across two dumps. On TV the
+        body is read with D-pad Down. Accept is never pressed. This is limited proof: uiautomator bounds may be clipped.
         """
+        tv = self.form == "tv"
         width, height = self.size()
-        first = self.wait(component, lambda n: button(n, TEXT["accept"]) is not None, "approval screen")
-        if TEXT["approve_title"] not in body_texts(first):
-            raise cc.fail("approval title not on the first screenful")
-        before = button(first, TEXT["accept"])["enabled"]
-        order: list[str] = []
-        steps = 0
+        split = width // 2 if tv else None
+        state = f"fixture approval, font scale {scale}, "
+        first = self.shot(f"{tag}-approval-initial", component, state + "first screenful: title shown, Reject and Accept present",
+                          lambda n: TEXT["approve_title"] in body_texts(n) and button(n, TEXT["accept"]) is not None
+                          and button(n, TEXT["reject"]) is not None, ignore_enabled=True)
+        accept0 = button(first, TEXT["accept"])
+        shots = [self.shots[-1]]
+        orders: list[list[str]] = [[], []]
+        intermediate, steps = False, 0
         for steps in range(SCROLL_STEPS + 1):
             nodes = self.dump()
             self.foreground(component)
-            order = merge_ordered(order, body_texts(nodes))
+            for i, col in enumerate(body_columns(nodes, split)):
+                orders[i] = merge_ordered(orders[i], col)
+            observed = orders[0] + orders[1] if tv else orders[0]
             accept = button(nodes, TEXT["accept"])
             if accept and accept["enabled"]:
-                if sequence_problem(order):
-                    raise cc.fail("Accept enabled before the rows were observed: " + sequence_problem(order))
+                if sequence_problem(observed, tv):
+                    raise cc.fail("Accept enabled before the rows were observed: " + sequence_problem(observed, tv))
                 break
-            if self.form == "tv":
+            if not has_text(nodes, HINT):
+                raise cc.fail("Accept is off but its hint is not shown")
+            if steps >= 1 and not intermediate:
+                intermediate = True
+                self.shot(f"{tag}-{OPTIONAL_SHOT}", component, state + "after scrolling, Accept still off with its hint shown",
+                          lambda n: (b := button(n, TEXT["accept"])) is not None and not b["enabled"] and has_text(n, HINT),
+                          ignore_enabled=False)
+                shots.append(self.shots[-1])
+            if tv:
                 self.device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
             else:
                 self.swipe_up(width, height)
             time.sleep(1)
         else:
-            raise cc.fail(f"Accept never became enabled after the expected rows were observed: {sequence_problem(order) or 'rows complete'}")
+            raise cc.fail("Accept never became enabled after the expected rows were observed: "
+                          f"{sequence_problem(orders[0] + orders[1] if tv else orders[0], tv) or 'rows complete'}")
         controls = []
         for _ in range(2):
             time.sleep(1)
@@ -437,10 +507,29 @@ class Driver:
             controls.append((accept["box"], reject["box"]))
         if controls[0] != controls[1]:
             raise cc.fail("approval controls moved between final dumps")
-        return {"accept_enabled_before_reading": before, "read_steps": steps, "rows_in_order": order,
-                "controls_stable": True,
-                "coverage_proof": "limited: uiautomator text dump with clipped bounds, not the app's own view bounds; "
-                                  "not a certification of full rights exposure"}
+        layout = action_layout(accept, reject)
+        if layout != ("stacked" if self.form == "phone" else "side-by-side"):
+            raise cc.fail(f"approval actions are {layout} on {self.form}")
+        observed = orders[0] + orders[1] if tv else orders[0]
+        final = self.shot(f"{tag}-approval-final", component,
+                          state + f"expected rows observed in order via UI automation, then enabled Reject/Accept ({layout}) with "
+                          "unchanged reported bounds (bounds may be clipped); limited proof, not full-rights measurement",
+                          approval_ok(width, height), {"accept_enabled_in_first_screenful": bool(accept0["enabled"]),
+                          "read_steps": steps, "rows_in_order": observed, "action_layout": layout,
+                          "intermediate_shot": intermediate, "controls_stable": True, "font_scale": scale,
+                          "coverage_proof": COVERAGE_PROOF})
+        return final
+
+
+def action_layout(accept: dict, reject: dict) -> str:
+    """"stacked" when Accept sits wholly below Reject, "side-by-side" when they share a row."""
+    if accept["box"][1] >= reject["box"][3]:
+        return "stacked"
+    return "side-by-side" if abs((accept["box"][1] + accept["box"][3]) - (reject["box"][1] + reject["box"][3])) <= 8 else "other"
+
+
+COVERAGE_PROOF = ("limited: uiautomator text dump with clipped bounds, not the app's own view bounds; "
+                  "not a certification of full rights exposure")
 
 
 def approval_ok(width: int, height: int):
@@ -468,22 +557,40 @@ def linked_denied_ok(nodes: list[dict]) -> bool:
             and not has_text(nodes, TEXT["clear_title"]) and not has_text(nodes, TEXT["forget_title"]))
 
 
-def dialog_ok(title: str):
-    return lambda nodes: has_text(nodes, title) and button(nodes, TEXT["cancel"]) is not None
+def linked_cleared_ok(nodes: list[dict]) -> bool:
+    """Linked, the block gone (no Clear block button, no blocked text) and the camera back to its off default."""
+    return (is_linked(nodes) and not has_text(nodes, TEXT["denied"]) and button(nodes, TEXT["clear_button"]) is None
+            and has_text(nodes, "Camera is off") and button(nodes, TEXT["forget_button"]) is not None
+            and not has_text(nodes, TEXT["clear_title"]))
+
+
+def forgotten_ok(nodes: list[dict]) -> bool:
+    return (has_text(nodes, TEXT["unlinked_title"]) and not is_linked(nodes) and button(nodes, TEXT["forget_button"]) is None
+            and not has_text(nodes, TEXT["forget_title"]))
+
+
+def sharing_fixture_ok(nodes: list[dict]) -> bool:
+    return (is_linked(nodes) and has_text(nodes, TEXT["sharing"]) and button(nodes, TEXT["stop"]) is not None
+            and not has_text(nodes, TEXT["forget_title"]))
+
+
+def dialog_ok(title: str, confirm: str):
+    """The dialog's own title and its two buttons by platform id: Cancel (button2) and the named action (button1)."""
+    def check(nodes: list[dict]) -> bool:
+        ids = {n["id"]: n["text"] for n in nodes if n["id"] in ("android:id/button1", "android:id/button2")}
+        return (has_text(nodes, title) and norm(ids.get("android:id/button2", "")).casefold() == TEXT["cancel"].casefold()
+                and norm(ids.get("android:id/button1", "")).casefold() == confirm.casefold())
+    return check
 
 
 def run_fixture_states(drv: Driver, large_text: bool) -> None:
     width, height = drv.size()
-    approve = approval_ok(width, height)
 
     def approval_flow(tag: str, scale: str) -> None:
         drv.launch(FIXTURE, "pending")
         nodes = drv.shot(f"{tag}-pending-card", FIXTURE, f"fixture pending link card, font scale {scale}", pending_ok)
         drv.tap(button(nodes, TEXT["review"]))
-        reading = drv.read_approval(FIXTURE)
-        drv.shot(f"{tag}-approval-reviewed", FIXTURE,
-                 APPROVAL_CAPTION.format(scale=scale),
-                 approve, reading | {"font_scale": scale, "expected_rows": list(APPROVAL_SEQUENCE)})
+        drv.read_approval(FIXTURE, tag, scale)
         drv.back()  # Back must leave the approval with the link still pending: never approve
         drv.shot(f"{tag}-after-back-pending", FIXTURE,
                  "Back from the approval: pending card, not linked, Accept never pressed", pending_ok)
@@ -495,20 +602,35 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
         approval_flow(f"{drv.form}-200", "2.0")
         cc.set_font_scale(drv.device, "1.0")
 
+    f = drv.form
     drv.launch(FIXTURE, "denied")
-    drv.shot(f"{drv.form}-denied", FIXTURE, "fixture linked state with a locally blocked source", linked_denied_ok)
+    drv.shot(f"{f}-denied", FIXTURE, "fixture linked state with a locally blocked camera", linked_denied_ok)
     clear = drv.reveal(FIXTURE, TEXT["clear_button"])
     drv.tap(clear)
-    drv.shot(f"{drv.form}-clear-block-confirm", FIXTURE, "clear-block confirmation open, nothing cleared",
-             dialog_ok(TEXT["clear_title"]))
-    drv.back()
-    drv.wait(FIXTURE, linked_denied_ok, "Back dismissed the clear-block dialog without clearing")
-    forget = drv.reveal(FIXTURE, TEXT["forget_button"])
-    drv.tap(forget)
-    drv.shot(f"{drv.form}-forget-confirm", FIXTURE, "forget confirmation open, nothing forgotten",
-             dialog_ok(TEXT["forget_title"]))
-    drv.back()
-    drv.wait(FIXTURE, linked_denied_ok, "Back dismissed the forget dialog without forgetting")
+    dialog = dialog_ok(TEXT["clear_title"], TEXT["clear_confirm"])
+    nodes = drv.shot(f"{f}-clear-block-confirm", FIXTURE, "clear-block confirmation open (dark dialog), nothing cleared", dialog)
+    drv.tap_id(nodes, "android:id/button2")  # Cancel
+    drv.shot(f"{f}-clear-block-cancelled", FIXTURE, "after Cancel: still blocked, nothing cleared", linked_denied_ok)
+    drv.tap(drv.reveal(FIXTURE, TEXT["clear_button"]))
+    nodes = drv.wait(FIXTURE, dialog, "second clear-block confirmation")
+    drv.tap_id(nodes, "android:id/button1")  # Clear block
+    drv.shot(f"{f}-clear-block-cleared", FIXTURE,
+             "after confirming: Conspect's block removed, camera back to its off default, still linked; no source opened",
+             linked_cleared_ok)
+    drv.tap(drv.reveal(FIXTURE, TEXT["forget_button"]))
+    dialog = dialog_ok(TEXT["forget_title"], TEXT["forget_confirm"])
+    nodes = drv.shot(f"{f}-forget-confirm", FIXTURE, "forget confirmation open (dark dialog), nothing forgotten", dialog)
+    drv.tap_id(nodes, "android:id/button2")
+    drv.shot(f"{f}-forget-cancelled", FIXTURE, "after Cancel: still linked, nothing forgotten", linked_cleared_ok)
+    drv.tap(drv.reveal(FIXTURE, TEXT["forget_button"]))
+    nodes = drv.wait(FIXTURE, dialog, "second forget confirmation")
+    drv.tap_id(nodes, "android:id/button1")
+    drv.shot(f"{f}-forget-forgotten", FIXTURE, "after confirming: link removed locally, unlinked state", forgotten_ok)
+
+    drv.launch(FIXTURE, "sharing")
+    drv.shot(f"{f}-fixture-sharing-state", FIXTURE,
+             "FIXTURE-ONLY presented sharing state with Stop; no camera or microphone is open and none was requested",
+             sharing_fixture_ok)
 
 
 # ------------------------------------------------------------------ run
@@ -637,13 +759,24 @@ def require_attested(record: dict, staged: pathlib.Path) -> None:
     if empty:
         raise cc.fail(f"missing attestations: {empty}")
     got = [s["file"] for s in record["screenshots"]]
-    if got != expected_shots(record["form_factor"]):
-        raise cc.fail(f"screenshot set {got} is not the expected {expected_shots(record['form_factor'])}")
+    form = record["form_factor"]
+    candidates = [expected_shots(form, False), expected_shots(form, True)]
+    if got not in candidates and not any_optional_subset(form, got):
+        raise cc.fail(f"screenshot set {got} is not an expected set {candidates}")
     if not form_matches(record["form_factor"], record["observed_device"]):
         raise cc.fail("observed device does not match the form factor")
     for shot in record["screenshots"]:
         if hashlib.sha256((staged / shot["file"]).read_bytes()).hexdigest() != shot["sha256"]:
             raise cc.fail(f"{shot['file']} changed after capture")
+
+
+def any_optional_subset(form: str, got: list[str]) -> bool:
+    """True when `got` is the full set with the intermediate approval shot present for any of the approval flows."""
+    full = expected_shots(form, True)
+    optional = [n for n in full if OPTIONAL_SHOT in n]
+    remaining = [n for n in full if n not in optional]
+    kept = [n for n in full if n in got]
+    return len(got) == len(set(got)) and kept == got and all(n in got for n in remaining)
 
 
 def write_sums(staged: pathlib.Path) -> None:
