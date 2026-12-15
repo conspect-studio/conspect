@@ -149,8 +149,19 @@ passed on. Each failure has a stable code (for example `no-server`, `serial`, `i
 - The harness does not claim to disable USB or mDNS discovery on a server it does not own.
 - Live proof is **pending**: no emulator boot, install, launch or instrumented run has been performed on any host yet.
 
+### CI screenshot capture (#838)
+
+`.github/workflows/android-tv-capture.yml` runs on a PR labelled `android-tv-capture`, or from a `ship/android-visual-*`
+branch. On a GitHub-hosted x86_64 KVM runner, `scripts/ci_capture.py` boots the official
+`system-images;android-36;android-tv;x86_64` image, runs `smoke` above and takes `adb screencap` images of the running
+app. The `android-tv-capture-<sha>` artifact holds the images, `provenance.json` and the logs, and no APK. The script
+owns and stops the adb server and emulator, so it refuses to run outside CI. The workflow accepts no SDK licence.
+Player and track-menu states need a real Cast sender and engine and are not captured. The artifact is evidence only
+after a run has passed and its images have been reviewed.
+
 ### Tests
 
+`python3 -m unittest discover -s scripts` also runs the capture script's checks.
 `python3 -m unittest -q scripts/test_emulator_smoke.py` runs 42 protocol-fixture cases with a loopback smart-socket fixture and
 a recording fake `adb`. No SDK, emulator or device is used. The cases cover transfer verification (including symlink, FIFO,
 oversize and checksum refusals), private staging, endpoint validation, the no-server path, the no-kill/no-start guarantee,
