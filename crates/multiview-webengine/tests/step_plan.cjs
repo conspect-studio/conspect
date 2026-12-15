@@ -164,7 +164,7 @@ test('forecast uses actual nearest model frame, rejects history and short calend
   assert.strictEqual(sp.currentWeather(calendar,'observed',NOW),NOW);
 });
 test('quiescence requires requested actual product readback', () => {
-  const state={timestamp:NOW,tilesPending:0,noData:false,overlay:'wind',model:'gfs'};
+  const state={timestamp:NOW,tilesPending:0,noData:false,overlay:'wind',model:'gfs',mapReady:true};
   assert.strictEqual(sp.stepQuiet(state,NOW,'wind',0,'ecmwf'),false);
   assert.strictEqual(sp.stepQuiet(state,NOW,'wind',0,'gfs'),true);
 });
@@ -198,4 +198,10 @@ test('public satellite excludes hatched archive, even inside the provider histor
  const shots=sp.weatherSteps(c,{...req,history_minutes:0},'observed',NOW);
  assert.equal(shots[0],NOW);
  assert.equal(shots.at(-1),NOW+60*MIN);
+});
+
+test('a missing or stale active Windy renderer prevents release even at the correct time',()=>{
+ const state={timestamp:NOW,overlay:'radar',model:'radar',tilesPending:0,noData:false};
+ for(const mapReady of [false,undefined])assert.equal(sp.stepQuiet({...state,mapReady},NOW,'radar',0,'radar'),false);
+ assert.equal(sp.stepQuiet({...state,mapReady:true},NOW,'radar',0,'radar'),true);
 });

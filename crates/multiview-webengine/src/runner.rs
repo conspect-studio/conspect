@@ -721,6 +721,56 @@ pub fn run_capture_observed(
     .map(|(artifact, _)| artifact)
 }
 
+// Only exact host constants cross the producer boundary. The journal and
+// API receive stable reason codes, never an untrusted line or its prefix.
+#[derive(Debug)]
+pub(crate) struct WindyFailure(pub(crate) &'static str);
+impl std::fmt::Display for WindyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for WindyFailure {}
+const WINDY_ERRORS: &[(&[u8], &str)] = &[
+    (
+        b"Windy requested layer unavailable",
+        "windy_map_unavailable",
+    ),
+    (b"Windy map requests did not settle", "windy_tiles_pending"),
+    (b"radar step did not settle", "windy_frame_timeout"),
+    (
+        b"Windy changed or incomplete during capture",
+        "windy_frame_changed",
+    ),
+    (
+        b"weather timeline unavailable",
+        "windy_timeline_unavailable",
+    ),
+    (b"weather range unavailable", "windy_range_unavailable"),
+    (
+        b"Windy page chrome visible in capture",
+        "windy_controls_visible",
+    ),
+    (b"Windy login rejected", "windy_login_rejected"),
+    (b"Windy login did not complete", "windy_login_incomplete"),
+    (b"Windy login form unavailable", "windy_login_incomplete"),
+    (b"Windy Premium session lost", "windy_premium_lost"),
+    (b"Windy account has no Premium", "windy_premium_required"),
+    (b"Windy history requires Premium", "windy_premium_required"),
+    (
+        b"radar loop has fewer than 2 distinct frames",
+        "windy_static",
+    ),
+    (
+        b"radar layer did not render (GL unavailable?)",
+        "windy_gl_unavailable",
+    ),
+];
+pub(crate) fn known_windy_code(code: &str) -> Option<&'static str> {
+    WINDY_ERRORS
+        .iter()
+        .find_map(|&(_, name)| (name == code).then_some(name))
+}
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_capture_with_origin(
     store: &mut ArtifactStore,
@@ -754,6 +804,15 @@ pub(crate) fn run_capture_with_origin(
     )?;
     let (wrote, tail, exit) = (run.wrote, run.sink, run.exit);
     if !exit.success() {
+        if capture.windy.is_some() {
+            if let Some(code) = tail.finish().and_then(|line| {
+                WINDY_ERRORS
+                    .iter()
+                    .find_map(|&(raw, name)| (line == raw).then_some(name))
+            }) {
+                return Err(io::Error::other(WindyFailure(code)));
+            }
+        }
         return Err(io::Error::other("capture producer failed"));
     }
     let line = tail

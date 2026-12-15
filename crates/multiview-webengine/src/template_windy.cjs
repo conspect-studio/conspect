@@ -77,7 +77,20 @@ function statusExpression(overlay, isWindy = true) {
   return `JSON.stringify((()=>{
     const active=window.W?.store?.get?.('overlay');
     const text=document.body?.innerText||'';
-    return {overlay:active||null,model:window.W?.store?.get?.('product')??null,acRange:window.W?.store?.get?.('acRange')??null,timestamp:window.W?.store?.get?.('${clockKey(isWindy ? overlay : null)}')??null,noData:/No data!/i.test(text),
+    // Windy 52 draws the map in MapLibre. A canvas by itself can also be
+    // the startup weather card, so validate the active map and its tiles.
+    const mapReady=(()=>{
+      try {
+        const gl=window.W?.map?.map?._maplibreMap;
+        const canvas=document.querySelector('canvas.maplibregl-canvas');
+        if(!gl&&!canvas)return document.querySelectorAll('.leaflet-tile-loaded').length>0;
+        if(!gl||!canvas?.isConnected||gl.getCanvas()!==canvas||!canvas.width||!canvas.height)return false;
+        const rect=canvas.getBoundingClientRect();
+        return rect.width>0 && rect.height>0 && gl.isStyleLoaded()===true && gl.areTilesLoaded()===true
+          && gl.loaded()===true && gl.isMoving()===false;
+      }catch{return false;}
+    })();
+    return {mapReady,overlay:active||null,model:window.W?.store?.get?.('product')??null,acRange:window.W?.store?.get?.('acRange')??null,timestamp:window.W?.store?.get?.('${clockKey(isWindy ? overlay : null)}')??null,noData:/No data!/i.test(text),
       loginVisible:!!document.querySelector('.rhpane__top-icons__login'),
       loginFailed:/Login failed/i.test(text),
       user:(()=>{try{return !!localStorage.getItem('settings_user');}catch{return false;}})(),

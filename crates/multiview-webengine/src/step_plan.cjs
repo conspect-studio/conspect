@@ -162,7 +162,7 @@ function clockMatches(text,t) {
 }
 function stepQuiet(state, t, overlay, inflight, model = null) {
   return !!state && state.timestamp === t && state.tilesPending === 0 && !state.noData
-    && (overlay === null || state.overlay === overlay) && (model === null || state.model === model) && inflight === 0;
+    && (overlay === null || state.overlay === overlay) && (model === null || (state.model === model && state.mapReady === true)) && inflight === 0;
 }
 // Quiescence must hold CONTINUOUSLY for settleMs. A non-quiet observation or any
 // network activity after the window opened restarts it. The host resets network

@@ -7230,12 +7230,12 @@ msgstr ""
 msgid "Last received image — live video cannot be verified"
 msgstr ""
 
-#: src/pages/WindyFillDialog.tsx
-msgid "Last refresh failed"
-msgstr ""
-
 #: src/pages/FillRefreshStatus.tsx
 msgid "Last refresh failed (previous clip kept)"
+msgstr ""
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Last refresh failed. The previous clip may be stale."
 msgstr ""
 
 #: src/pages/SettingsPage.tsx
@@ -7262,6 +7262,7 @@ msgid "Last session ended: {0}"
 msgstr ""
 
 #: src/pages/FillRefreshStatus.tsx
+#: src/pages/WindyFillDialog.tsx
 msgid "Last success"
 msgstr ""
 
@@ -14013,6 +14014,10 @@ msgid "The building blocks of a Conspect deployment, and what each one does."
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
+msgid "The capture browser could not render the weather layer. Check WebGL on the server."
+msgstr ""
+
+#: src/pages/WindyFillDialog.tsx
 msgid "The capture result is unknown. Check job status before trying again."
 msgstr ""
 
@@ -14648,12 +14653,20 @@ msgstr ""
 msgid "The watch status is unavailable."
 msgstr ""
 
+#: src/pages/WindyFillDialog.tsx
+msgid "The weather frame did not settle in time. Try a smaller capture or fewer steps."
+msgstr ""
+
 #: src/pages/SettingsPage.tsx
 msgid "The Windy account store is not configured on this server (CONSPECT_WINDY_MASTER_KEY_FILE)."
 msgstr ""
 
 #: src/pages/SettingsPage.tsx
 msgid "The Windy account used for Premium captures. Stored encrypted on the server and never shown again; only administrators can change it."
+msgstr ""
+
+#: src/pages/WindyFillDialog.tsx
+msgid "The Windy map did not finish loading. Check the selected layer and map coverage, then retry."
 msgstr ""
 
 #: src/pages/docs/ConfigPage.tsx
@@ -16232,8 +16245,16 @@ msgstr ""
 msgid "Windy account saved"
 msgstr ""
 
+#: src/pages/WindyFillDialog.tsx
+msgid "Windy controls were visible in the frame. The clip was rejected."
+msgstr ""
+
 #: src/pages/SettingsPage.tsx
 msgid "Windy email"
+msgstr ""
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Windy has no usable frames for that time range. Check the layer, model and interval."
 msgstr ""
 
 #: src/pages/WindyWeather.tsx
@@ -16242,6 +16263,14 @@ msgstr ""
 
 #: src/pages/SettingsPage.tsx
 msgid "Windy password"
+msgstr ""
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Windy Premium could not be verified. Check the Windy account in Settings."
+msgstr ""
+
+#: src/pages/WindyFillDialog.tsx
+msgid "Windy returned fewer than two distinct frames. Choose a longer time range."
 msgstr ""
 
 #: src/pages/approved/MediaSurface.tsx

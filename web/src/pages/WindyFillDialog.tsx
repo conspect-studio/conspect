@@ -704,12 +704,39 @@ export function WindyFillDialog({
     );
   };
   const blockedId = `windy-delivery-${playerId}`;
+  const failureReason = (code: string | undefined): string => {
+    switch (code) {
+      case 'windy_map_unavailable':
+        return t`The Windy map did not finish loading. Check the selected layer and map coverage, then retry.`;
+      case 'windy_tiles_pending':
+      case 'windy_frame_changed':
+      case 'windy_frame_timeout':
+      case 'timeout':
+        return t`The weather frame did not settle in time. Try a smaller capture or fewer steps.`;
+      case 'windy_timeline_unavailable':
+      case 'windy_range_unavailable':
+        return t`Windy has no usable frames for that time range. Check the layer, model and interval.`;
+      case 'windy_login_incomplete':
+      case 'windy_login_rejected':
+      case 'windy_premium_required':
+      case 'windy_premium_lost':
+        return t`Windy Premium could not be verified. Check the Windy account in Settings.`;
+      case 'windy_static':
+        return t`Windy returned fewer than two distinct frames. Choose a longer time range.`;
+      case 'windy_gl_unavailable':
+        return t`The capture browser could not render the weather layer. Check WebGL on the server.`;
+      case 'windy_controls_visible':
+        return t`Windy controls were visible in the frame. The clip was rejected.`;
+      default:
+        return code ?? t`Capture failed. Check the Windy account and map settings, then capture a new preview.`;
+    }
+  };
   const reason = needsPremium
     ? t`Enable Premium or select a shorter history before capturing.`
     : job.data?.failure === 'storage_full'
       ? t`Capture storage is full. No clip was loaded. Free capture space or ask an administrator, then capture a new preview.`
       : status === 'failed'
-        ? t`Capture failed. Check the Windy account and map settings, then capture a new preview.`
+        ? failureReason(job.data?.failure ?? undefined)
         : status === 'uncertain'
           ? t`The capture result is unknown. Check job status before trying again.`
           : job.isError
@@ -745,6 +772,14 @@ export function WindyFillDialog({
       data-testid="windy-capture-studio"
     >
       <nav className="wx-session-bar">
+        {activeSchedule?.last_error && (
+          <p role="alert" className="vt-warning w-full">
+            <Trans>Last refresh failed. The previous clip may be stale.</Trans> {player.name} · {t`Last success`}:{' '}
+            {activeSchedule.last_success_at?.replace('T', ' ').replace('Z', ' UTC') ?? '—'} ·{' '}
+            {failureReason(activeSchedule.last_error.replace(/^capture failed: /, ''))} ×
+            {activeSchedule.consecutive_failures}
+          </p>
+        )}
         <input
           maxLength={70}
           value={sessionName}
@@ -1435,11 +1470,6 @@ export function WindyFillDialog({
             <Trans>Next refresh</Trans> · {activeSchedule.next_due.replace('T', ' ').replace('Z', ' UTC')}
           </p>
         ) : null}
-        {activeSchedule?.last_error ? (
-          <p role="alert">
-            <Trans>Last refresh failed</Trans> · {activeSchedule.last_error}
-          </p>
-        ) : null}
         {activeSchedule?.source === 'config' ? (
           <p>
             <Trans>Managed by configuration</Trans>
@@ -1542,7 +1572,8 @@ export function WindyFillDialog({
                 {t`Every ${minutes} min`}
               </DialogDescription>
               <p>
-                {layerOf(draft.overlay)?.name} · {draft.model ? (productOf(draft.model)?.name ?? draft.model) + ' · ' : ''}
+                {layerOf(draft.overlay)?.name} ·{' '}
+                {draft.model ? (productOf(draft.model)?.name ?? draft.model) + ' · ' : ''}
                 {draft.lat}, {draft.lon} · {t`Zoom ${draft.zoom}`} · {width} × {width === 1920 ? 1080 : 720}
               </p>
               <p>{weatherSummary}</p>

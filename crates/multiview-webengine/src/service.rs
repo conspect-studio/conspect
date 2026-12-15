@@ -249,6 +249,8 @@ pub struct Status {
     /// Latest 1 Hz process-tree resource sample of the running producer
     /// (descendants included); the final sample is kept after the job ends.
     pub resource: Option<ResourceSample>,
+    /// Allowlisted diagnostic only for a failed Windy producer.
+    pub failure_code: Option<&'static str>,
     /// CPU and memory values are process-tree estimates in this implementation.
     pub accounting: Accounting,
 }
@@ -356,6 +358,7 @@ struct Entry {
     payload: Option<Payload>,
     progress: Option<FetchProgress>,
     resource: Option<ResourceSample>,
+    failure_code: Option<&'static str>,
     meta: Option<FetchMeta>,
     preview: Option<Arc<crate::preview::Preview>>,
     correlation: Option<String>,
@@ -993,6 +996,7 @@ impl Service {
                 payload: Some(request),
                 progress: None,
                 resource: None,
+                failure_code: None,
                 meta: None,
                 preview: None,
                 correlation,
@@ -1033,6 +1037,7 @@ impl Service {
             finished_age: e.finished.map(|f| now.saturating_duration_since(f)),
             progress: e.progress,
             resource: e.resource.clone(),
+            failure_code: e.failure_code,
             accounting: Accounting::current(),
         })
     }
@@ -1604,30 +1609,41 @@ fn settle(
                 history,
             );
         }
-        Done::Failed(e) => {
-            let cancelled = flag.load(Ordering::Acquire);
-            let rec = if cancelled {
-                Rec::Cancelled
-            } else {
-                Rec::Failed {
-                    kind: kind_name(e.kind()).to_owned(),
-                }
-            };
-            // Best effort: an unrecorded outcome stays `Running` in the journal
-            // and is resolved (never as success without an artifact) at boot.
-            let _ = persist(inner, |d| set_job(d, id.raw(), rec));
-            let mut shared = lock(inner);
-            shared.running = None;
-            let state = if cancelled {
-                State::Cancelled
-            } else {
-                State::Failed {
-                    kind: kind_from(kind_name(e.kind())),
-                }
-            };
-            shared.finish(id, state, history);
-        }
+        Done::Failed(e) => finish_failed(inner, id, flag, &e, history),
     }
+}
+
+fn finish_failed(inner: &Inner, id: JobId, flag: &AtomicBool, e: &io::Error, history: usize) {
+    let failure_code = e
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<crate::runner::WindyFailure>())
+        .map(|reason| reason.0);
+    let cancelled = flag.load(Ordering::Acquire);
+    let rec = if cancelled {
+        Rec::Cancelled
+    } else {
+        Rec::Failed {
+            kind: failure_code
+                .unwrap_or_else(|| kind_name(e.kind()))
+                .to_owned(),
+        }
+    };
+    // Best effort: an unrecorded outcome stays `Running` in the journal
+    // and is resolved (never as success without an artifact) at boot.
+    let _ = persist(inner, |d| set_job(d, id.raw(), rec));
+    let mut shared = lock(inner);
+    shared.running = None;
+    let state = if cancelled {
+        State::Cancelled
+    } else {
+        if let Some(entry) = shared.jobs.get_mut(&id) {
+            entry.failure_code = failure_code;
+        }
+        State::Failed {
+            kind: kind_from(kind_name(e.kind())),
+        }
+    };
+    shared.finish(id, state, history);
 }
 
 /// Report `Uncertain`. The journal is only moved to `Uncertain` when it does not
@@ -1852,6 +1868,10 @@ fn recover(
                 payload: None,
                 progress: None,
                 resource: None,
+                failure_code: match &j.state {
+                    Rec::Failed { kind } => crate::runner::known_windy_code(kind),
+                    _ => None,
+                },
                 meta: None,
                 preview: None,
                 correlation: j.correlation.clone(),

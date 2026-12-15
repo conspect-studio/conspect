@@ -107,3 +107,16 @@ test('observed calendar reads the layer-specific service with its history bounda
   assert.deepEqual(JSON.parse(vm.runInNewContext(t.calendarExpression({lat:0,lon:0,zoom:4,overlay}),{window})),c);
  }
 });
+
+test('Windy 52 accepts only a loaded attached map canvas and never falls back to stale Leaflet tiles',()=>{
+  const canvas={isConnected:true,width:1920,height:1080,getBoundingClientRect:()=>({width:1920,height:1080})};
+  const ready={getCanvas:()=>canvas,loaded:()=>true,areTilesLoaded:()=>true,isStyleLoaded:()=>true,isMoving:()=>false};
+  function check(gl,legacy=0){
+    const document={querySelector:s=>s==='canvas.maplibregl-canvas'&&gl?canvas:null,querySelectorAll:s=>s==='canvas'?[canvas]:s==='.leaflet-tile-loaded'?Array(legacy):[]};
+    const window={W:{map:{map:{_maplibreMap:gl}},store:{get:k=>['overlay','product'].includes(k)?'radar':null}}};
+    return JSON.parse(vm.runInNewContext(t.statusExpression('radar'),{document,window})).mapReady;
+  }
+  assert.equal(check(ready),true);
+  for(const bad of [{isStyleLoaded:()=>false},{loaded:()=>false},{isMoving:()=>true},{areTilesLoaded:()=>false},{getCanvas:()=>({...canvas,isConnected:false})},{getCanvas:()=>null},{loaded:()=>{throw Error('switching')}}])assert.equal(check({...ready,...bad},3),false);
+  assert.equal(check(null,2),true);assert.equal(check(null,0),false);
+});

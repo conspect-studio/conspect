@@ -705,6 +705,44 @@ impl Durable {
 }
 
 #[test]
+fn windy_failure_code_is_allowlisted_and_survives_restart() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let service = d.start().unwrap();
+    let fail = |message: &str| {
+        exe(
+            &d.node,
+            &format!("#!/bin/sh\ncat >/dev/null\necho '{message}' >&2\nexit 1\n"),
+        );
+        let mut req = request("radar");
+        req.capture=serde_json::from_value(serde_json::json!({"width":1280,"height":720,"fps":10,"frames":10,"document":"","windy":{"lat":-33.87,"lon":151.21,"zoom":9,"overlay":"radar","terms_accepted":true,"require_premium":false}})).unwrap();
+        let id = accepted(service.submit(req).unwrap());
+        assert!(matches!(
+            wait(&service, id, terminal).state,
+            State::Failed { .. }
+        ));
+        id
+    };
+    let failure = fail("Windy requested layer unavailable");
+    let unknown = fail("Windy requested layer unavailable private-data");
+    let check = |s: &Service| {
+        assert_eq!(
+            s.status("o", failure).unwrap().failure_code,
+            Some("windy_map_unavailable")
+        );
+        assert_eq!(s.status("o", unknown).unwrap().failure_code, None);
+        assert!(s.status("other", failure).is_none());
+    };
+    check(&service);
+    service.shutdown();
+    drop(service);
+    check(&d.start().unwrap());
+    assert!(!std::fs::read_to_string(d.journal())
+        .unwrap()
+        .contains("private-data"));
+}
+
+#[test]
 fn radar_recording_is_owner_scoped_and_survives_restart() {
     let _g = SERIAL.lock().unwrap();
     let d = Durable::new();
