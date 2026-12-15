@@ -35,7 +35,7 @@ describe('Inspector', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Inspect frame' }));
       await Promise.resolve();
     });
-    expect(inspect).toHaveBeenCalledWith('cam1', [], false, expect.any(AbortSignal));
+    expect(inspect).toHaveBeenCalledWith('cam1', [], false, expect.any(AbortSignal), false, 'en', expect.any(Function));
     expect(screen.getByAltText('Frozen inspection frame')).toBeTruthy();
     expect(saveInspection).not.toHaveBeenCalled();
     await act(async () => {
@@ -55,7 +55,7 @@ describe('Inspector', () => {
         await Promise.resolve();
       });
       expect(inspect).toHaveBeenCalledTimes(1);
-      expect(inspect).toHaveBeenLastCalledWith('cam1', [], true, expect.any(AbortSignal));
+      expect(inspect).toHaveBeenLastCalledWith('cam1', [], true, expect.any(AbortSignal), false, 'en', expect.any(Function));
       expect(screen.getByText(/Alert · .*score detected/i)).toBeTruthy();
       expect(lock).toHaveBeenLastCalledWith(true);
       await act(async () => {
