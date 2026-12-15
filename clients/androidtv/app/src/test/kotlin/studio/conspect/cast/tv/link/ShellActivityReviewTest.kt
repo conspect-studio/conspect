@@ -110,14 +110,45 @@ class ShellActivityReviewTest {
         assertTrue(accept(a).isEnabled)
     }
 
-    @Test fun tvFinalActionsAreAboveTheBottomInsetWithoutAFooter() {
-        val ui = org.robolectric.shadows.ShadowUIModeManager::class
-        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.TV, false, {}) {}
-        s.render(LinkFixtures.pending(), true)
+    private fun tvScreen(events: MutableList<LinkEvent>): ShellScreen {
+        RuntimeEnvironment.setFontScale(2f)
+        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.TV, false, {}) { events += it }
+        s.render(LinkFixtures.pending(), true); return s
+    }
+
+    private fun layoutScreen(s: ShellScreen, w: Int, h: Int) {
+        s.root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+        s.root.layout(0, 0, w, h); (s.root.getChildAt(0) as ScrollView).viewTreeObserver.dispatchOnGlobalLayout()
+    }
+
+    @Test fun sameSizeInsetCollisionStillWithdrawsCredit() {
+        val ev = mutableListOf<LinkEvent>()
+        val s = tvScreen(ev); layoutScreen(s, 800, 400)
+        val sv = s.root.getChildAt(0) as ScrollView
+        sv.setPadding(0, 0, 1, 31); layoutScreen(s, 800, 400)
+        ev.clear()
+        sv.setPadding(1, 31, 0, 0) // (0,0,1,31) -> (1,31,0,0): same effective dimensions, different edges
+        layoutScreen(s, 800, 400)
+        assertTrue("exact-field geometry sees the change", ev.any { it is LinkEvent.ReviewReset })
+    }
+
+    @Test fun tvInlineActionsAreInsideTheSafeViewportAndRowsCrossingTheInsetAreNotCredited() {
+        val ev = mutableListOf<LinkEvent>()
+        val s = tvScreen(ev)
         s.applyInsets(android.view.WindowInsets.Builder().setInsets(android.view.WindowInsets.Type.systemBars(), android.graphics.Insets.of(0, 0, 0, 80)).build())
-        assertEquals(1, s.root.childCount)
-        val sv = s.root.getChildAt(0) as ViewGroup
+        layoutScreen(s, 1280, 360)
+        val sv = s.root.getChildAt(0) as ScrollView
+        assertEquals("viewport itself excludes the unsafe strip", 80, sv.paddingBottom)
+        assertTrue(sv.clipToPadding)
         val outer = all(sv).filterIsInstance<Button>().first().parent.parent as View
-        assertTrue("inline TV actions keep the resolved bottom inset", outer.paddingBottom >= 80)
+        assertEquals("no second padding on the inline actions", 0, outer.paddingBottom)
+        // Coverage is measured inside the padded viewport, so a row crossing the unsafe strip is only credited once the safe part shows all of it.
+        val total = sv.getChildAt(0).height
+        var y = 0
+        while (y <= total) { sv.scrollTo(0, y); y += 20 }
+        val safeBottom = sv.height - sv.paddingBottom
+        sv.scrollTo(0, total)
+        val bar = outer
+        assertTrue("last action bounds end above the unsafe strip", (bar.bottom - sv.scrollY) <= safeBottom)
     }
 }

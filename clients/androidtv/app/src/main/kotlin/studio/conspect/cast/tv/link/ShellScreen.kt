@@ -89,9 +89,12 @@ class ShellScreen(
 
     private fun applySafe() {
         root.setPadding(0, safe.top, 0, 0)
-        scrollView?.setPadding(safe.left, 0, safe.right, 0)
+        // Inline TV actions: the unsafe bottom strip is excluded from the viewport itself (clipping and coverage),
+        // so the action container adds no second bottom padding.
+        scrollView?.setPadding(safe.left, 0, safe.right, if (barPinned) 0 else safe.bottom)
+        scrollView?.clipToPadding = true
         if (barPinned) barOuter?.setPadding(pad + safe.left, dp(10), pad + safe.right, dp(10) + safe.bottom)
-        else barOuter?.setPadding(0, dp(16), 0, safe.bottom)
+        else barOuter?.setPadding(0, dp(16), 0, 0)
     }
 
     /** [reviewing] shows the exact-rights approval; otherwise a pending link shows a card that opens it. */
@@ -452,7 +455,14 @@ class ShellScreen(
     }
 
     private val coverage = Coverage()
-    private var lastSize = Triple(0, 0, 0)
+    /** Exact review geometry: every field that changes what a row shows. Equality is field-wise, never a hash. */
+    data class Geometry(
+        val width: Int, val height: Int,
+        val padLeft: Int, val padTop: Int, val padRight: Int, val padBottom: Int,
+        val bodyPadBottom: Int, val barHeight: Int, val fontScale: Float,
+    )
+
+    private var lastSize: Geometry? = null
 
     /** Bumped by every [render] and [detach]. A tracker callback from an older generation does nothing at all. */
     private var generation = 0
@@ -470,17 +480,20 @@ class ShellScreen(
      * scroll positions). Evidence resets, and earlier reading is withdrawn, whenever the layout size changes.
      */
     private fun trackReading(scroll: ScrollView, body: LinearLayout, s: LinkState) {
-        coverage.reset(); lastSize = Triple(0, 0, 0)
+        coverage.reset(); lastSize = null
         val reported = HashSet<ReviewItem>(s.reviewed)
         val mine = generation
         var baselined = false
         fun check() {
             if (mine != generation || scroll !== scrollView) return // stale renderer: never credit a newer screen
-            // Effective viewport: content width/height after insets, plus the edge offsets that insets or the bar change.
-            val size = Triple(scroll.width - scroll.paddingLeft - scroll.paddingRight, scroll.height - scroll.paddingTop - scroll.paddingBottom, scroll.paddingLeft * 31 + scroll.paddingTop * 17 + scroll.paddingBottom * 7 + body.paddingBottom + (barOuter?.height ?: 0))
+            val size = Geometry(
+                scroll.width - scroll.paddingLeft - scroll.paddingRight, scroll.height - scroll.paddingTop - scroll.paddingBottom,
+                scroll.paddingLeft, scroll.paddingTop, scroll.paddingRight, scroll.paddingBottom,
+                body.paddingBottom, barOuter?.height ?: 0, context.resources.configuration.fontScale,
+            )
             if (lastSize != size) {
                 lastSize = size
-                if (size.first != 0 || size.second != 0) {
+                if (size.width != 0 || size.height != 0) {
                     // First sizing is the baseline; a later change withdraws earlier evidence and credit.
                     if (baselined) { coverage.reset(); reported.clear(); sink(LinkEvent.ReviewReset) }
                     baselined = true
