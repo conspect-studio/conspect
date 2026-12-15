@@ -59,6 +59,92 @@ class PngStatsTests(unittest.TestCase):
                 cc.png_stats(data)
 
 
+def idle_dump(sender_height=52, package=None, **change):
+    """A uiautomator dump of the idle screen as a 1080p TV reports it; `change` replaces (text, bounds) by id."""
+    package = package or cc.es.APP_ID
+    nodes = {}
+    for row, (name, text) in enumerate(cc.IDLE_COPY.items()):
+        top = 100 + row * 80
+        nodes[name] = (text, f"[200,{top}][900,{top + 60}]")
+    nodes["idle_sender"] = (cc.IDLE_COPY["idle_sender"], f"[400,260][1520,{260 + sender_height}]")
+    nodes["idle_step_2"] = ("Select\xa0\xa0\xa0Cast, then choose what to\xa0show", nodes["idle_step_2"][1])
+    nodes["idle_version"] = ("Version 0.1.0", "[880,970][1040,1000]")
+    nodes |= change
+    body = "".join(
+        f'<node text="{text.replace(chr(160), "&#160;")}" resource-id="{cc.es.APP_ID}:id/{name}" '
+        f'package="{package}" bounds="{bounds}" />'
+        for name, (text, bounds) in nodes.items() if text is not None)
+    return f"<?xml version='1.0' encoding='UTF-8' ?><hierarchy>{body}</hierarchy>"
+
+
+class IdleLayoutTests(unittest.TestCase):
+    def test_full_copy_inside_the_safe_area_is_accepted(self):
+        self.assertEqual(cc.idle_layout(idle_dump())[0], "")
+        self.assertEqual(cc.idle_layout(idle_dump(sender_height=68))[1], 68)
+
+    def test_each_problem_is_refused(self):
+        cases = {
+            "idle_step_3 missing": idle_dump(idle_step_3=(None, "")),
+            "idle_sender text": idle_dump(idle_sender=("Ready to cast", "[200,400][900,460]")),
+            "idle_step_2 text": idle_dump(idle_step_2=("Select Cast", "[200,400][900,460]")),
+            "idle_version text": idle_dump(idle_version=("0.1.0", "[880,970][1040,1000]")),
+            "idle_wordmark outside": idle_dump(idle_wordmark=("Conspect", "[95,100][900,160]")),
+            "idle_version outside": idle_dump(idle_version=("Version 0.1.0", "[880,970][1040,1027]")),
+            "idle_step_1 outside": idle_dump(idle_step_1=(cc.IDLE_COPY["idle_step_1"], "[200,500][200,560]")),
+            "idle_wordmark missing": idle_dump(package="android"),
+        }
+        for why, dump in cases.items():
+            with self.subTest(why):
+                self.assertIn(why, cc.idle_layout(dump)[0])
+        self.assertTrue(cc.idle_layout("not xml")[0])
+
+
+class FontScaleTests(unittest.TestCase):
+    def device(self, reported=None, grows=True):
+        state = {"scale": "1.0"}
+        image = png(32, [(0, WHITE * 32)] * 18)
+
+        def answer(args):
+            if args[1:4] == ("settings", "put", "system"):
+                state["scale"] = args[-1]
+                return 0, ""
+            if args[1:4] == ("settings", "get", "system"):
+                return 0, reported or state["scale"]
+            if args == ("shell", "-T", "screencap", "-p"):
+                return 0, image
+            if args[1] == "am":
+                return 0, "Status: ok\n"
+            if args[1] == "dumpsys":
+                return 0, resumed(self.foreground)
+            if args[1] == "input":
+                self.foreground = LAUNCHER
+            if args[1] == "cat":
+                return 0, idle_dump(sender_height=68 if grows and state["scale"] == "1.3" else 52)
+            return 0, ""
+
+        class Device(FakeDevice):
+            def start(device, *args):
+                self.foreground = cc.es.ACTIVITY
+
+        self.foreground = cc.es.ACTIVITY
+        return Device(answer)
+
+    def captures(self, device):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cc, "time", Clock()):
+            return cc.captures(device, pathlib.Path(tmp))
+
+    def test_original_states_at_1_0_then_a_cold_start_at_1_3(self):
+        shots = self.captures(self.device())
+        self.assertEqual([(s["file"], s["font_scale"]) for s in shots], [
+            ("01-idle-cold-start.png", "1.0"), ("02-idle-resumed.png", "1.0"),
+            ("03-idle-cast-launch.png", "1.0"), ("04-idle-font-1.3.png", "1.3")])
+
+    def test_a_scale_that_is_not_set_or_not_drawn_is_refused(self):
+        for device, why in ((self.device(reported="1.0"), "font_scale"), (self.device(grows=False), "not larger")):
+            with self.subTest(why), self.assertRaisesRegex(cc.es.Fail, why):
+                self.captures(device)
+
+
 class IdentityTests(unittest.TestCase):
     def test_resumed_component(self):
         dump = "  topResumedActivity=ActivityRecord{1a2 u0 studio.conspect.cast.tv/.MainActivity t12}\n"
@@ -66,7 +152,7 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(cc.resumed_component("nothing resumed"), "")
 
     def test_idle_text_must_belong_to_the_app(self):
-        node = '<node index="0" text="Cast from Conspect to this TV&#10;Version 0.1.0" package="{}" />'
+        node = '<node index="0" text="Cast to this TV" package="{}" />'
         self.assertTrue(cc.shows_idle_screen(node.format(cc.es.APP_ID)))
         self.assertFalse(cc.shows_idle_screen(node.format("android")))
         self.assertFalse(cc.shows_idle_screen(f'<node text="Keeps stopping" package="{cc.es.APP_ID}" />'))
@@ -121,7 +207,7 @@ class StatusTests(unittest.TestCase):
 class ScreencapTests(unittest.TestCase):
     def capture(self, exit_code):
         image = png(32, [(0, WHITE * 32)] * 18)  # 576 lit pixels, landscape
-        node = f'<node text="{cc.IDLE_TEXT}" package="{cc.es.APP_ID}" />'
+        node = idle_dump()
 
         def answer(args):
             if args == ("shell", "-T", "screencap", "-p"):

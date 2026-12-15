@@ -3,16 +3,15 @@ package studio.conspect.cast.tv
 import android.app.Activity
 import android.app.AlertDialog
 import android.view.KeyEvent
+import android.view.View
 import androidx.media3.common.C
 import androidx.media3.common.TrackSelectionOverride
 import android.content.Intent
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
-import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.FrameLayout
-import android.widget.TextView
 import android.support.v4.media.session.MediaSessionCompat
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -28,7 +27,7 @@ import com.google.android.gms.tasks.Tasks
 @UnstableApi
 class MainActivity : Activity(), PlayerHost {
     private lateinit var playerView: PlayerView
-    private lateinit var idle: TextView
+    private lateinit var idle: View
     private var session: PlaybackSession? = null
     private var mediaSession: MediaSession? = null
 
@@ -36,12 +35,7 @@ class MainActivity : Activity(), PlayerHost {
         super.onCreate(savedInstanceState)
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         playerView = PlayerView(this).apply { useController = false; visibility = android.view.View.GONE }
-        idle = TextView(this).apply {
-            text = "Cast from Conspect to this TV\nVersion ${BuildConfig.VERSION_NAME}"
-            setTextColor(Color.WHITE)
-            textSize = 28f
-            gravity = Gravity.CENTER
-        }
+        idle = IdleScreen.create(this)
         val mp = ViewGroup.LayoutParams.MATCH_PARENT
         root.addView(playerView, FrameLayout.LayoutParams(mp, mp))
         root.addView(idle, FrameLayout.LayoutParams(mp, mp))

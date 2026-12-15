@@ -3,7 +3,9 @@
 Cast Connect receiver for Android TV and Google TV, `studio.conspect.cast.tv`. ADR-0114 slice 6 (app half),
 decision 7. Two rungs: SRT (AES-256, MPEG-TS) and HLS. Not a Cargo workspace member.
 
-Opened by hand it shows "Cast from Conspect to this TV" and the app version. Launched by a cast, it validates
+Opened by hand it shows the idle screen: "Cast to this TV", the three steps in the sender's browser and the app
+version (static, with no readiness or device state; `IdleScreenTest` lays it out at font scale 1.0 and 1.3 under
+Robolectric). Launched by a cast, it validates
 the LOAD URL (https, `/cast/<token>/master.m3u8`, 43-char token, no credentials, query or fragment), asks
 `POST /cast/<token>/ladder`, tries SRT (5 s to the first frame, two automatic retries with 1 s / 3 s backoff on a fresh
 negotiation), else plays HLS and remembers the SRT failure for that engine origin for 60 seconds (cleared at
@@ -156,6 +158,11 @@ branch. On a GitHub-hosted x86_64 KVM runner, `scripts/ci_capture.py` boots the 
 `system-images;android-36;android-tv;x86_64` image and runs `smoke` above on the debug APKs. It then installs the
 non-debuggable release configuration, signed with a throwaway key made for that run, and takes `adb screencap` images of
 it. That APK is not the Play-signed or Play-delivered build, and no Play key is used.
+
+Images `01`–`03` are the cold start, resume and Cast LAUNCH states at font scale 1.0; `04-idle-font-1.3` is a cold start
+after `settings put system font_scale 1.3`. Before each screencap the `uiautomator` dump must hold every `idle_*`
+resource id with its exact text inside the 96,54–1824,1026 safe area, and the 1.3 sender line must be taller than at 1.0.
+The dump cannot show ellipsis or overlap; the image review covers those.
 
 The `android-tv-capture-<sha>` artifact (images, `provenance.json`, `smoke.log`) is uploaded only when every step and
 attestation succeeded. A failed run uploads logs only. Neither holds an APK. The script owns and stops the adb server and

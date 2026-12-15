@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ElementTree
 import zlib
 
 import emulator_smoke as es
@@ -41,12 +42,27 @@ PORT = 5554
 SERIAL = f"emulator-{PORT}"
 BOOT_DEADLINE = 600
 RENDER_DEADLINE = 90
-IDLE_TEXT = "Cast from Conspect to this TV"
+IDLE_TEXT = "Cast to this TV"
+# The idle screen (#844) by resource id, in reading order, with no-break spaces read as spaces. The version is a pattern.
+IDLE_COPY = {
+    "idle_wordmark": "Conspect",
+    "idle_headline": IDLE_TEXT,
+    "idle_sender": "Use a supported browser on the same network as this TV",
+    "idle_step_1_number": "1",
+    "idle_step_1": "Open Conspect in your browser",
+    "idle_step_2_number": "2",
+    "idle_step_2": "Select Cast, then choose what to show",
+    "idle_step_3_number": "3",
+    "idle_step_3": "Select Choose a TV\u2026 and pick this TV",
+    "idle_version": r"Version \S+",
+}
+SAFE_AREA = (96, 54, 1824, 1026)  # TV overscan margin on the 1920x1080 profile
+FONT_SCALES = ("1.0", "1.3")
 CAST_LAUNCH = "com.google.android.gms.cast.tv.action.LAUNCH"
 BUILD_TOOLS = "36.0.0"
 RELEASE_APK = es.ROOT / "app/build/outputs/apk/release/app-release-unsigned.apk"
 HOME_DEADLINE = 60
-SHOTS = ("01-idle-cold-start", "02-idle-resumed", "03-idle-cast-launch")
+SHOTS = ("01-idle-cold-start", "02-idle-resumed", "03-idle-cast-launch", "04-idle-font-1.3")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MIN_LIT_PIXELS = 500
 UNREACHED = [
@@ -136,6 +152,33 @@ def shows_idle_screen(hierarchy: str) -> bool:
                for node in re.findall(r"<node\b[^>]*>", hierarchy))
 
 
+def idle_layout(hierarchy: str) -> tuple[str, int]:
+    """("", sender line height) for a complete idle screen inside the safe area, else (the first problem, 0).
+
+    Bounds come from uiautomator, which does not see ellipsis or overlap: those stay with the image review.
+    The sender line is the height that shows the font scale: Android 14+ barely scales the large headline.
+    """
+    try:
+        root = ElementTree.fromstring(hierarchy)
+    except ElementTree.ParseError:
+        return "hierarchy is not XML", 0
+    nodes = {node.get("resource-id"): node for node in root.iter("node") if node.get("package") == es.APP_ID}
+    heights = {}
+    for name, expected in IDLE_COPY.items():
+        node = nodes.get(f"{es.APP_ID}:id/{name}")
+        if node is None:
+            return f"{name} missing", 0
+        text = re.sub(" +", " ", node.get("text", "").replace("\u00a0", " "))
+        if not (re.fullmatch(expected, text) if name == "idle_version" else text == expected):
+            return f"{name} text {text!r}", 0
+        box = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+        left, top, right, bottom = map(int, box.groups()) if box else (0, 0, 0, 0)
+        if not (SAFE_AREA[0] <= left < right <= SAFE_AREA[2] and SAFE_AREA[1] <= top < bottom <= SAFE_AREA[3]):
+            return f"{name} outside the safe area: {node.get('bounds')}", 0
+        heights[name] = bottom - top
+    return "", heights["idle_sender"]
+
+
 # ------------------------------------------------------------------ owned device
 class Device:
     def __init__(self, sdk: pathlib.Path) -> None:
@@ -201,6 +244,10 @@ def capture_app(device: Device, out: pathlib.Path, name: str, how: str) -> dict:
             if before != es.ACTIVITY or not shows_idle_screen(hierarchy):
                 why = f"foreground {before!r}, idle text not on screen"
                 continue
+            problem, sender_height = idle_layout(hierarchy)
+            if problem:
+                why = problem
+                continue
             data = screencap(device)
             width, height, lit = png_stats(data)
             after = device.foreground()
@@ -213,7 +260,8 @@ def capture_app(device: Device, out: pathlib.Path, name: str, how: str) -> dict:
         (out / f"{name}.png").write_bytes(data)
         log(f"captured {name}.png {width}x{height}")
         return {"file": f"{name}.png", "state": how, "foreground": after, "width": width, "height": height,
-                "lit_pixels": lit, "sha256": hashlib.sha256(data).hexdigest()}
+                "lit_pixels": lit, "sender_height_px": sender_height,
+                "sha256": hashlib.sha256(data).hexdigest()}
     raise fail(f"{name}: {why}")
 
 
@@ -231,7 +279,16 @@ def leave_to_home(device: Device) -> str:
     raise fail(f"HOME was not confirmed: no other app stayed resumed within {HOME_DEADLINE}s")
 
 
+def set_font_scale(device: Device, scale: str) -> None:
+    device.shell("settings", "put", "system", "font_scale", scale)
+    actual = device.shell("settings", "get", "system", "font_scale")
+    if actual != scale:
+        raise fail(f"font_scale is {actual!r}, expected {scale}")
+
+
 def captures(device: Device, out: pathlib.Path) -> list[dict]:
+    normal, large = FONT_SCALES
+    set_font_scale(device, normal)
     device.shell("am", "force-stop", es.APP_ID)
     device.start("-n", es.ACTIVITY)
     shots = [capture_app(device, out, SHOTS[0], "cold start of the Leanback launcher activity")]
@@ -244,7 +301,15 @@ def captures(device: Device, out: pathlib.Path) -> list[dict]:
     device.shell("am", "force-stop", es.APP_ID)
     device.start("-a", CAST_LAUNCH, "-c", "android.intent.category.DEFAULT", "-n", es.ACTIVITY)
     shots.append(capture_app(device, out, SHOTS[2], "cold start by the Cast TV LAUNCH intent (no sender, no LOAD)"))
-    return shots
+    shots = [shot | {"font_scale": normal} for shot in shots]
+
+    set_font_scale(device, large)
+    device.shell("am", "force-stop", es.APP_ID)
+    device.start("-n", es.ACTIVITY)
+    scaled = capture_app(device, out, SHOTS[3], f"cold start at font scale {large}")
+    if scaled["sender_height_px"] <= shots[0]["sender_height_px"]:
+        raise fail(f"{SHOTS[3]}: text is not larger than at font scale {normal}")
+    return shots + [scaled | {"font_scale": large}]
 
 
 # ------------------------------------------------------------------ release-configuration APK
