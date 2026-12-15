@@ -119,6 +119,7 @@ class ContractTests(unittest.TestCase):
                          cs.TEXT["start_target"])
         self.assertTrue(strings["shell_off_default"].startswith("%1$s is off"))
         self.assertEqual(strings["shell_accept_ready"], cs.TEXT["ready"])
+        self.assertEqual(strings["shell_start_needs_camera"], cs.TEXT["needs_camera"])
         self.assertEqual(strings["shell_simulated_tag"], cs.TEXT["simulated_tag"])
         self.assertTrue(strings["shell_running_simulated"].startswith(cs.TEXT["simulated_prefix"]))
         self.assertEqual(strings["shell_source_unavailable"], cs.TEXT["unavailable"])
@@ -217,11 +218,11 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(cs.body_texts(nodes), ["A", "B"])
 
     def test_every_form_has_an_exact_shot_set(self):
-        self.assertEqual(len(cs.expected_shots("phone")), 25)
-        self.assertEqual(len(cs.expected_shots("tablet")), 18)
-        self.assertEqual(len(cs.expected_shots("tv")), 27)
-        self.assertEqual(len(cs.expected_shots("phone", True)), 28)
-        self.assertEqual(len(cs.expected_shots("tv", True)), 30)
+        self.assertEqual(len(cs.expected_shots("phone")), 24)
+        self.assertEqual(len(cs.expected_shots("tablet")), 20)
+        self.assertEqual(len(cs.expected_shots("tv")), 29)
+        self.assertEqual(len(cs.expected_shots("phone", True)), 27)
+        self.assertEqual(len(cs.expected_shots("tv", True)), 32)
         self.assertTrue(all(any(k in n for n in cs.expected_shots("tv")) for k in ("focus-reject", "focus-accept", "will-share-to")))
         self.assertFalse(any("focus-" in n for n in cs.expected_shots("phone")))
         self.assertTrue(any("200-approval-final" in n for n in cs.expected_shots("phone")))
@@ -441,10 +442,18 @@ class NewStateTests(unittest.TestCase):
         self.assertFalse(any("camera (send)" in r or "microphone (send)" in r for r in left + right))
 
     def test_unavailable_needs_both_sources_and_a_disabled_start(self):
-        two = [(cs.TEXT["unavailable"], T, True)] * 2
+        two = [(cs.TEXT["unavailable"], T, True)] * 2 + [(cs.TEXT["needs_camera"], T, True)]
         self.assertTrue(cs.unavailable_ok(self.nodes(*two, ("Start", B, False))))
         self.assertFalse(cs.unavailable_ok(self.nodes(*two, ("Start", B, True))))
-        self.assertFalse(cs.unavailable_ok(self.nodes(two[0], ("Start", B, False))))
+        self.assertFalse(cs.unavailable_ok(self.nodes(two[0], two[2], ("Start", B, False))))
+
+    def test_denied_start_must_be_disabled_with_its_reason_and_never_enabled(self):
+        reason = (cs.TEXT["needs_camera"], T, True)
+        self.assertTrue(cs.denied_start_blocked_ok(self.nodes(reason, ("Start", B, False))))
+        self.assertFalse(cs.denied_start_blocked_ok(self.nodes(reason, ("Start", B, True))))   # enabled Start: refused
+        self.assertFalse(cs.denied_start_blocked_ok(self.nodes(("Start", B, False))))          # no reason shown
+        self.assertFalse(cs.denied_start_blocked_ok(self.nodes(reason)))                       # no Start at all
+        self.assertFalse(cs.denied_start_blocked_ok(self.nodes(reason, ("Start", B, False), ("Start sharing?", T, True))))
 
     def test_camera_only_keeps_the_microphone_off(self):
         rows = [("Camera is chosen but not running. x", T, True), ("Microphone is off. x", T, True), ("Start", B, True)]

@@ -88,6 +88,7 @@ TEXT = {
     "simulated_tag": "(SIMULATED, no media)",
     "simulated_prefix": "SIMULATED (debug fixture):",
     "unavailable": "Not available on this device.",
+    "needs_camera": "Start needs the camera chosen and available. Microphone alone is not offered yet.",
     "no_sources": "No instance has asked for a camera or microphone.",
 }
 # The approval body, one entry per TextView (labels are separate small upper-case TextViews; whitespace normalised).
@@ -141,11 +142,9 @@ def expected_shots(form: str, with_optional: bool = False) -> list[str]:
         names += ["receive-approval-initial", *([f"receive-{OPTIONAL_SHOT}"] if with_optional else []), "receive-approval-final",
                   "receive-focus-reject", "receive-focus-accept", "receive-after-back-pending",
                   "receive-linked-top", "receive-linked-no-sources"]
-    names += ["unavailable"]
-    if form == "phone":
-        names += ["camera-only", "camera-only-start-confirm", "camera-only-start-cancelled"]
-    names += ["linked-top", "denied", "clear-block-confirm", "clear-block-cancelled", "clear-block-cleared",
-              "will-share-to", "start-confirm", "start-cancelled", "forget-confirm", "forget-cancelled", "forget-forgotten", "fixture-sharing-state"]
+    names += ["unavailable", "camera-only", "will-share-to", "start-confirm", "start-cancelled",
+              "linked-top", "denied", "denied-start-blocked", "clear-block-confirm", "clear-block-cancelled", "clear-block-cleared",
+              "forget-confirm", "forget-cancelled", "forget-forgotten", "fixture-sharing-state"]
     return [f"{form}-{n}.png" for n in names]
 
 
@@ -937,10 +936,24 @@ def camera_only_ok(nodes: list[dict]) -> bool:
             and not has_text(nodes, TEXT["simulated_tag"]) and not has_text(nodes, TEXT["unlinked_title"]))
 
 
+def start_blocked_ok(nodes: list[dict]) -> bool:
+    """Start is offered but disabled, with its reason on screen; no dialog and nothing running."""
+    start = button(nodes, TEXT["start"])
+    return (start is not None and not start["enabled"] and has_text(nodes, TEXT["needs_camera"])
+            and button(nodes, TEXT["stop"]) is None and not has_text(nodes, TEXT["running"]) and no_dialog(nodes)
+            and not has_text(nodes, TEXT["unlinked_title"]))
+
+
+def denied_start_blocked_ok(nodes: list[dict]) -> bool:
+    """The denied fixture (camera blocked, microphone alone chosen): Start disabled with its reason, the block still shown."""
+    return start_blocked_ok(nodes)
+
+
 def unavailable_ok(nodes: list[dict]) -> bool:
-    """Both sources report absent hardware and Start cannot be pressed."""
+    """Both sources report absent hardware, and Start cannot be pressed (its reason is shown)."""
     start = button(nodes, TEXT["start"])
     return (body_texts(nodes).count(TEXT["unavailable"]) == 2 and start is not None and not start["enabled"]
+            and has_text(nodes, TEXT["needs_camera"])
             and button(nodes, TEXT["stop"]) is None and no_dialog(nodes) and not has_text(nodes, TEXT["unlinked_title"]))
 
 
@@ -1043,23 +1056,30 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
                  receive_only_ok, seek=True)
     drv.launch(FIXTURE, "unavailable")
     drv.shot(f"{f}-unavailable", FIXTURE,
-             "FIXTURE-ONLY hardware absent: both sources unavailable, Start disabled", unavailable_ok, seek=True)
-    if f == "phone":
-        drv.launch(FIXTURE, "camera-only")
-        drv.shot(f"{f}-camera-only", FIXTURE,
-                 "FIXTURE-ONLY camera chosen, microphone off; nothing running, no camera opened", camera_only_ok, seek=True)
-        drv.tap(drv.reveal(FIXTURE, TEXT["start"]))
-        nodes = drv.shot(f"{f}-camera-only-start-confirm", FIXTURE,
-                         "FIXTURE-ONLY Start confirmation for camera only; Start is never confirmed, no camera opened" + how,
-                         opened(lambda n: start_dialog_ok(n, "start_sources_camera")))
-        drv.tap_id(nodes, "android:id/button2")  # Cancel
-        drv.shot(f"{f}-camera-only-start-cancelled", FIXTURE, "after Cancel: camera chosen, not running, microphone off",
-                 camera_only_ok, seek=True)
+             "FIXTURE-ONLY hardware absent: both sources unavailable, Start disabled with its reason", unavailable_ok, seek=True)
+    # First slice: Start needs the camera. Its confirmation is captured on every form from the camera-only fixture, and is only
+    # ever cancelled; Start is never confirmed.
+    drv.launch(FIXTURE, "camera-only")
+    drv.shot(f"{f}-camera-only", FIXTURE,
+             "FIXTURE-ONLY camera chosen, microphone off; nothing running, no camera opened", camera_only_ok, seek=True)
+    drv.shot(f"{f}-will-share-to", FIXTURE,
+             "FIXTURE-ONLY destination card: the exact target Start would share to; Start offered, nothing running",
+             destination_card_ok, seek=True)
+    drv.tap(drv.reveal(FIXTURE, TEXT["start"]))
+    nodes = drv.shot(f"{f}-start-confirm", FIXTURE,
+                     "FIXTURE-ONLY Start confirmation for the camera: visible target and chosen source; Start is never confirmed, "
+                     "no camera or microphone opened, no capture active" + how,
+                     opened(lambda n: start_dialog_ok(n, "start_sources_camera")))
+    drv.tap_id(nodes, "android:id/button2")  # Cancel
+    drv.shot(f"{f}-start-cancelled", FIXTURE, "after Cancel on Start: chosen but not running, no sharing, no Stop", started_nothing_ok, seek=True)
     drv.launch(FIXTURE, "denied")
     drv.shot(f"{f}-linked-top", FIXTURE,
              "fixture linked page, top: Linked title and the pinned Forget action; no dialog, not unlinked or pending",
              linked_top_ok)
     drv.shot(f"{f}-denied", FIXTURE, "fixture linked state with a locally blocked camera", linked_denied_ok, seek=True)
+    drv.shot(f"{f}-denied-start-blocked", FIXTURE,
+             "FIXTURE-ONLY denied camera with the microphone alone chosen: Start is disabled and says why; it is not pressed",
+             denied_start_blocked_ok, seek=True)
     clear = drv.reveal(FIXTURE, TEXT["clear_button"])
     drv.tap(clear)
     dialog = dialog_ok(TEXT["clear_title"], TEXT["clear_confirm"])
@@ -1072,16 +1092,6 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
     drv.shot(f"{f}-clear-block-cleared", FIXTURE,
              "after confirming: Conspect's block removed, camera back to its off default, still linked; no source opened",
              linked_cleared_ok, seek=True)
-    # Start dialog, fixture only: Cancel is chosen, so no start is ever issued and nothing is claimed as sharing.
-    drv.shot(f"{f}-will-share-to", FIXTURE,
-             "FIXTURE-ONLY destination card: the exact target Start would share to; Start offered, nothing running",
-             destination_card_ok, seek=True)
-    drv.tap(drv.reveal(FIXTURE, TEXT["start"]))
-    nodes = drv.shot(f"{f}-start-confirm", FIXTURE,
-                     "FIXTURE-ONLY Start confirmation: visible target and chosen source, Cancel first; Start is never confirmed, "
-                     "no camera or microphone opened, no capture active" + how, opened(start_dialog_ok))
-    drv.tap_id(nodes, "android:id/button2")  # Cancel
-    drv.shot(f"{f}-start-cancelled", FIXTURE, "after Cancel on Start: chosen but not running, no sharing, no Stop", started_nothing_ok, seek=True)
     drv.tap(drv.reveal(FIXTURE, TEXT["forget_button"]))
     dialog = dialog_ok(TEXT["forget_title"], TEXT["forget_confirm"])
     nodes = drv.shot(f"{f}-forget-confirm", FIXTURE, "forget confirmation open (dark dialog), nothing forgotten" + how, opened(dialog))
