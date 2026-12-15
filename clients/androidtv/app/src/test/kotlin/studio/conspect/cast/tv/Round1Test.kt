@@ -270,6 +270,22 @@ internal class SlowHttp : Http {
 }
 
 class NetWorkerTest {
+    @Test fun disposeNeverEndsTheWorkerWithAnUncaughtInterruptedException() {
+        val crashes = AtomicInteger(0)
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, _ -> crashes.incrementAndGet() }
+        try {
+            repeat(300) {
+                val w = NetWorker(GenerationGate(), SlowHttp())
+                w.dispose()
+                assertTrue(w.awaitTermination(2000))
+            }
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previous)
+        }
+        assertEquals(0, crashes.get())
+    }
+
     @Test fun staleGenerationIsDroppedBeforeTheRequestStarts() {
         val gate = GenerationGate()
         val http = SlowHttp()
