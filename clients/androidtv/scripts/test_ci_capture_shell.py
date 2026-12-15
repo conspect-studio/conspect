@@ -112,6 +112,10 @@ class ContractTests(unittest.TestCase):
         self.assertTrue(strings["shell_running"].endswith(cs.TEXT["running"]))
         self.assertEqual(strings["shell_label_start_to"], cs.TEXT["start_to"])
         self.assertEqual(strings["shell_start"], cs.TEXT["start"])
+        self.assertEqual(strings["shell_start_confirm_title"], cs.TEXT["start_title"])
+        self.assertEqual(strings["shell_start_confirm_sources"].replace("%1$s", "Microphone"), cs.TEXT["start_sources"])
+        self.assertEqual(strings["shell_start_confirm_target"].replace("\\n", " ").replace("%1$s", "Studio A (fixture)").replace("%2$s", "fx-a"),
+                         cs.TEXT["start_target"])
         self.assertTrue(strings["shell_off_default"].startswith("%1$s is off"))
         for key, name in (("shell_right_screen", cs.APPROVAL_COLUMN_RIGHT[1].split(cs.TICK + " ")[1]),
                           ("shell_right_camera", cs.APPROVAL_COLUMN_RIGHT[2].split(cs.TICK + " ")[1]),
@@ -192,6 +196,26 @@ class ReadingTests(unittest.TestCase):
         self.assertFalse(check(mk(cancel="Dismiss")))
         self.assertFalse(check(mk(ok="Forget")))
 
+    def test_start_dialog_and_cancel_predicates(self):
+        T = "android.widget.TextView"
+        def dlg(cancel="Cancel", ok="Start", sources=cs.TEXT["start_sources"], target=cs.TEXT["start_target"]):
+            return cs.ui_nodes(
+                '<hierarchy>' + "".join(f'<node text="{t}" class="{T}" package="{APP}" enabled="true" bounds="[0,{i}][9,{i + 5}]"/>'
+                                        for i, t in enumerate((cs.TEXT["start_title"], sources, target)))
+                + f'<node text="{cancel}" resource-id="android:id/button2" class="android.widget.Button" package="{APP}" enabled="true" bounds="[0,0][9,9]"/>'
+                f'<node text="{ok}" resource-id="android:id/button1" class="android.widget.Button" package="{APP}" enabled="false" bounds="[0,0][9,9]"/></hierarchy>')
+        self.assertTrue(cs.start_dialog_ok(dlg()))
+        self.assertFalse(cs.start_dialog_ok(dlg(sources="Sharing: Camera. Nothing else on this device is used.")))
+        self.assertFalse(cs.start_dialog_ok(dlg(target="To: Other ID: x")))
+        self.assertFalse(cs.start_dialog_ok(dlg(cancel="Dismiss")))
+        tv = lambda *rows: cs.ui_nodes(dump(*[(t, c, True, "[0,0][9,9]") for t, c in rows]))
+        B = "android.widget.Button"
+        ok = [("Linked", T), ("Microphone is chosen but not running. Nothing starts until you press Start.", T), ("Start", B)]
+        self.assertTrue(cs.started_nothing_ok(tv(*ok)))
+        self.assertFalse(cs.started_nothing_ok(tv(*ok, ("Stop", B))))
+        self.assertFalse(cs.started_nothing_ok(tv(*ok, ("Start sharing?", T))))
+        self.assertFalse(cs.started_nothing_ok(tv(*ok, ("Microphone is sharing to this destination now. Press Stop to end it.", T))))
+
     def test_post_confirm_predicates(self):
         tv = lambda *rows: cs.ui_nodes(dump(*[(t, c, True, "[0,0][9,9]") for t, c in rows]))
         T, B = "android.widget.TextView", "android.widget.Button"
@@ -213,9 +237,9 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(cs.body_texts(nodes), ["A", "B"])
 
     def test_every_form_has_an_exact_shot_set(self):
-        self.assertEqual(len(cs.expected_shots("phone")), 17)
-        self.assertEqual(len(cs.expected_shots("tablet")), 13)
-        self.assertEqual(len(cs.expected_shots("phone", True)), 19)
+        self.assertEqual(len(cs.expected_shots("phone")), 19)
+        self.assertEqual(len(cs.expected_shots("tablet")), 15)
+        self.assertEqual(len(cs.expected_shots("phone", True)), 21)
         self.assertTrue(any("200-approval-final" in n for n in cs.expected_shots("phone")))
         self.assertFalse(any("200-" in n for n in cs.expected_shots("tablet")))
         self.assertTrue(cs.any_optional_subset("phone", cs.expected_shots("phone")))

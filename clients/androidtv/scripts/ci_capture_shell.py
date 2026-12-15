@@ -73,6 +73,9 @@ TEXT = {
     "sharing": "Sharing",
     "running": "is sharing to this destination now. Press Stop to end it.",
     "start_to": "Start will share to",
+    "start_title": "Start sharing?",
+    "start_sources": "Sharing: Microphone. Nothing else on this device is used.",
+    "start_target": "To: Studio A (fixture) ID: fx-a",
 }
 # Approval body per column in reading order, one entry per TextView (labels upper-cased by the app, whitespace
 # normalised). Phone and tablet use one column; TV puts identity and the notes left and instances/rights right.
@@ -120,7 +123,7 @@ def expected_shots(form: str, with_optional: bool = False) -> list[str]:
     if PROFILES[form]["large_text"]:
         names += approval("200")
     names += ["denied", "clear-block-confirm", "clear-block-cancelled", "clear-block-cleared",
-              "forget-confirm", "forget-cancelled", "forget-forgotten", "fixture-sharing-state"]
+              "start-confirm", "start-cancelled", "forget-confirm", "forget-cancelled", "forget-forgotten", "fixture-sharing-state"]
     return [f"{form}-{n}.png" for n in names]
 
 
@@ -566,6 +569,25 @@ def linked_cleared_ok(nodes: list[dict]) -> bool:
             and not has_text(nodes, TEXT["clear_title"]))
 
 
+def start_dialog_ok(nodes: list[dict]) -> bool:
+    """The Start confirmation by its own title, chosen sources, visible target and platform buttons.
+
+    Its Start button (button1) may be disabled until the target was scrolled into view; that state is recorded, never forced.
+    """
+    ids = {n["id"]: n["text"] for n in nodes if n["id"] in ("android:id/button1", "android:id/button2")}
+    texts = body_texts(nodes)
+    return (TEXT["start_title"] in texts and TEXT["start_sources"] in texts and TEXT["start_target"] in texts
+            and norm(ids.get("android:id/button2", "")).casefold() == TEXT["cancel"].casefold()
+            and norm(ids.get("android:id/button1", "")).casefold() == TEXT["start"].casefold())
+
+
+def started_nothing_ok(nodes: list[dict]) -> bool:
+    """Back on the linked screen after Cancel: no dialog, no sharing or running copy, no Stop, the Start button still offered."""
+    return (is_linked(nodes) and not has_text(nodes, TEXT["start_title"]) and not has_text(nodes, TEXT["running"])
+            and not has_text(nodes, TEXT["sharing"] + " ") and button(nodes, TEXT["stop"]) is None
+            and button(nodes, TEXT["start"]) is not None and has_text(nodes, "is chosen but not running"))
+
+
 def forgotten_ok(nodes: list[dict]) -> bool:
     return (has_text(nodes, TEXT["unlinked_title"]) and not is_linked(nodes) and button(nodes, TEXT["forget_button"]) is None
             and not has_text(nodes, TEXT["forget_title"]))
@@ -620,6 +642,13 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
     drv.shot(f"{f}-clear-block-cleared", FIXTURE,
              "after confirming: Conspect's block removed, camera back to its off default, still linked; no source opened",
              linked_cleared_ok)
+    # Start dialog, fixture only: Cancel is chosen, so no start is ever issued and nothing is claimed as sharing.
+    drv.tap(drv.reveal(FIXTURE, TEXT["start"]))
+    nodes = drv.shot(f"{f}-start-confirm", FIXTURE,
+                     "FIXTURE-ONLY Start confirmation: visible target and chosen source, Cancel first; Start is never confirmed, "
+                     "no camera or microphone opened, no capture active", start_dialog_ok)
+    drv.tap_id(nodes, "android:id/button2")  # Cancel
+    drv.shot(f"{f}-start-cancelled", FIXTURE, "after Cancel on Start: chosen but not running, no sharing, no Stop", started_nothing_ok)
     drv.tap(drv.reveal(FIXTURE, TEXT["forget_button"]))
     dialog = dialog_ok(TEXT["forget_title"], TEXT["forget_confirm"])
     nodes = drv.shot(f"{f}-forget-confirm", FIXTURE, "forget confirmation open (dark dialog), nothing forgotten", dialog)
