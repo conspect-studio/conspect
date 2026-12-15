@@ -86,6 +86,50 @@ def test_oversized_image_rejected_before_inference(monkeypatch: pytest.MonkeyPat
         model.describe(oversized.getvalue(), [])
 
 
+def test_prepares_rgb_bytes_once_for_both_wrapper_calls() -> None:
+    class MirageStub:
+        def __init__(self) -> None:
+            self.describe_call = None
+            self.extract_call = None
+
+        def describe(self, image: bytes, **kwargs: object) -> list[str]:
+            self.describe_call = (image, kwargs)
+            return []
+
+        def extract(self, image: bytes, schema: dict[str, object], **kwargs: object) -> dict[str, object]:
+            self.extract_call = (image, schema, kwargs)
+            return {"form": {}}
+
+    model = object.__new__(Models)
+    stub = MirageStub()
+    model._mirage = stub
+    result = model.describe(_jpeg(), ["label"], fields=True)
+
+    assert stub.describe_call is not None and stub.extract_call is not None
+    packed, describe_args = stub.describe_call
+    extract_packed, _schema, extract_args = stub.extract_call
+    assert packed is extract_packed
+    assert isinstance(packed, bytes) and len(packed) == 48 * 32 * 3
+    assert (describe_args["width"], describe_args["height"]) == (48, 32)
+    assert (extract_args["width"], extract_args["height"]) == (48, 32)
+    assert result["classification"] == {"value": None, "probabilities": {"label": 0.0}}
+
+
+def test_non_dict_mirage_results_are_handled() -> None:
+    class MirageStub:
+        def describe(self, image: bytes, **kwargs: object) -> list[str]:
+            return []
+
+        def extract(self, image: bytes, schema: dict[str, object], **kwargs: object) -> list[str]:
+            return []
+
+    model = object.__new__(Models)
+    model._mirage = MirageStub()
+    result = model.describe(_jpeg(), ["label"])
+    assert result["classification"] == {"value": None, "probabilities": {"label": 0.0}}
+    assert result["objects"] == [] and result["text"] == []
+
+
 def test_invalid_text_rejected() -> None:
     model = object.__new__(Models)
     for text in ("", " " , "x" * 32769, None):

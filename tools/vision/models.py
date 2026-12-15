@@ -139,10 +139,20 @@ class Models:
                     raise ValueError("input must be JPEG")
                 if im.width * im.height > MAX_IMAGE_PIXELS:
                     raise ValueError("image exceeds pixel limit")
-                image = ImageOps.exif_transpose(im).convert("RGB")
+                # Pillow 13 supports an in-place EXIF transpose. Avoid its
+                # unconditional copy (including the no-EXIF case) before RGB
+                # conversion and packing the pixels once for both wrapper calls.
+                oriented = ImageOps.exif_transpose(im, in_place=True)
+                source = oriented if oriented is not None else im
+                image = source if source.mode == "RGB" else source.convert("RGB")
+                width, height = image.size
+                packed = image.tobytes()
         except (UnidentifiedImageError, OSError) as exc:
             raise ValueError("invalid JPEG image") from exc
-        raw = self._mirage.describe(image, max_objects=24, max_text_lines=24, max_tokens=512, mask_format="polygons", language=language)
+        try:
+            raw = self._mirage.describe(packed, width=width, height=height, max_objects=24, max_text_lines=24, max_tokens=512, mask_format="polygons", language=language)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid JPEG image data") from exc
         if not isinstance(raw, dict):
             raw = {}
         classification = None
@@ -154,7 +164,10 @@ class Models:
             schema["headline"] = {"type": "string"}
             schema["people"] = {"type": "integer", "minimum": 0, "maximum": 32}
         if schema:
-            choices = self._mirage.extract(image, schema)
+            try:
+                choices = self._mirage.extract(packed, schema, width=width, height=height)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("invalid JPEG image data") from exc
             form = choices.get("form", {}) if isinstance(choices, dict) else {}
         if labels:
             picked = form.get("classification", {}) if isinstance(form, dict) else {}
