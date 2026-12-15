@@ -264,6 +264,85 @@ class CaptionTests(unittest.TestCase):
             self.assertNotIn(overclaim, source.replace("not " + overclaim, ""))
 
 
+class FakeDriver(cs.Driver):
+    """Driver over scripted uiautomator dumps: no device, no sleeps, no screenshots."""
+
+    def __init__(self, dumps, form="phone"):
+        super().__init__(mock.Mock(), pathlib.Path("."), form)
+        self.dumps, self.index, self.shot_names, self.swipes = dumps, 0, [], 0
+
+    def size(self): return 1000, 2000
+    def foreground(self, component): pass
+
+    def dump(self):
+        nodes = self.dumps[min(self.index, len(self.dumps) - 1)]
+        self.index += 1
+        return nodes
+
+    def swipe_up(self, width, height): self.swipes += 1
+
+    def shot(self, name, component, state, ok, extra=None, ignore_enabled=False):
+        nodes = self.dumps[min(self.index, len(self.dumps) - 1)]
+        if not ok(nodes):
+            raise cs.es.Fail("capture", f"{name}: predicate failed")
+        self.shot_names.append(name)
+        self.shots.append({"file": name})
+        return nodes
+
+
+T, B = "android.widget.TextView", "android.widget.Button"
+
+
+def screen(rows, accept_enabled, hint, top=100):
+    items = [(t, T, True, f"[10,{top + i * 100}][900,{top + i * 100 + 60}]") for i, t in enumerate(rows)]
+    if hint:
+        items.append((cs.HINT, T, True, "[10,1500][900,1560]"))
+    items += [(cs.TEXT["reject"], B, True, "[10,1700][990,1800]"), (cs.TEXT["accept"], B, accept_enabled, "[10,1810][990,1910]")]
+    return cs.ui_nodes(dump(*items))
+
+
+class ApprovalDriverTests(unittest.TestCase):
+    SEQ = list(cs.APPROVAL_SEQUENCE_ONE_COLUMN)
+
+    def run_driver(self, dumps):
+        driver = FakeDriver(dumps)
+        with mock.patch.object(cs.time, "sleep"):
+            driver.read_approval(cs.FIXTURE, "phone-200", "2.0")
+        return driver
+
+    def test_valid_200_percent_run_has_no_hint_until_its_scroll_position(self):
+        dumps = [screen(self.SEQ[:3], False, False), screen(self.SEQ[:3], False, False), screen(self.SEQ[2:7], False, False),
+                 screen(self.SEQ[6:], False, True), screen(self.SEQ[6:], True, False), screen(self.SEQ[6:], True, False),
+                 screen(self.SEQ[6:], True, False)]
+        driver = self.run_driver(dumps)
+        self.assertEqual(driver.shot_names[0], "phone-200-approval-initial")
+        self.assertIn("phone-200-approval-intermediate", driver.shot_names)
+        self.assertEqual(driver.shot_names[-1], "phone-200-approval-final")
+        self.assertGreaterEqual(driver.swipes, 2)
+
+    def test_early_accept_still_fails_closed(self):
+        with self.assertRaises(cs.es.Fail):
+            self.run_driver([screen(self.SEQ[:3], False, False), screen(self.SEQ[:3], True, False)])
+
+    def test_complete_rows_and_disabled_accept_with_no_hint_fails_closed(self):
+        full = screen(self.SEQ, False, False)
+        with self.assertRaises(cs.es.Fail):
+            self.run_driver([screen(self.SEQ[:3], False, False)] + [full] * 10)
+
+    def test_never_enabled_fails_closed(self):
+        with self.assertRaises(cs.es.Fail):
+            self.run_driver([screen(self.SEQ[:3], False, False)] * 3)
+
+
+class NotClaimedTests(unittest.TestCase):
+    def test_sharing_fixture_wording_matches_the_required_capture(self):
+        text = " ".join(cs.NOT_CLAIMED).lower()
+        self.assertNotIn("never captured", text)
+        self.assertIn("presentation-only fixture", text)
+        self.assertIn("no camera or microphone was opened or streamed", text)
+        self.assertTrue(any("fixture-sharing-state" in n for n in cs.expected_shots("phone")))
+
+
 class UiModeTests(unittest.TestCase):
     def test_reads_observed_mode_and_width(self):
         tv = cs.parse_ui_mode("config: mcc310 en-US ldltr sw540dp w960dp h540dp 213dpi television finger")

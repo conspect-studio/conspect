@@ -45,6 +45,7 @@ FIXTURE_CLASS = b"FixtureShellActivity"
 DEBUG_APK = es.APKS[es.APP_APK]
 STEP_DEADLINE = 60
 SCROLL_STEPS = 30
+HINT_GRACE_STEPS = 2
 MIN_LIT_PIXELS = 500
 FIXTURE_ROOT = es.ROOT / "app/src"
 
@@ -129,7 +130,7 @@ def expected_shots(form: str, with_optional: bool = False) -> list[str]:
 
 NOT_CLAIMED = [
     "Fixture states are non-live presentation: not a live link, not web#580 grant API, not engine inventory.",
-    "No camera or microphone was opened or streamed; the fixture sharing state is never captured or labelled sharing.",
+    "The fixture-sharing-state capture is a presentation-only fixture: no camera or microphone was opened or streamed, and it is never labelled as real sharing.",
     "Not end-to-end proof of the approved screen route or a locally enabled source (gate 2 stays open).",
     "The release APK carries a throwaway test signature; it is not the Play-signed or Play-delivered build.",
     "Accept is never pressed on any form: a TV press needs a fresh, non-repeat key down and up after at least 1 s of focus dwell "
@@ -472,7 +473,7 @@ class Driver:
         accept0 = button(first, TEXT["accept"])
         shots = [self.shots[-1]]
         orders: list[list[str]] = [[], []]
-        intermediate, steps = False, 0
+        intermediate, steps, hint_missing = False, 0, 0
         for steps in range(SCROLL_STEPS + 1):
             nodes = self.dump()
             self.foreground(component)
@@ -484,13 +485,20 @@ class Driver:
                 if sequence_problem(observed, tv):
                     raise cc.fail("Accept enabled before the rows were observed: " + sequence_problem(observed, tv))
                 break
-            if not has_text(nodes, HINT):
-                raise cc.fail("Accept is off but its hint is not shown")
+            # The hint sits after the last rows inside the scroll, so it may be out of view until then. It is required
+            # only once every expected row has been observed and Accept is still off: absent for more than
+            # HINT_GRACE_STEPS such dumps fails closed.
+            complete = not sequence_problem(observed, tv)
+            hint_missing = hint_missing + 1 if complete and not has_text(nodes, HINT) else 0
+            if hint_missing > HINT_GRACE_STEPS:
+                raise cc.fail("every expected row was observed and Accept is still off, but its hint never appeared")
             if steps >= 1 and not intermediate:
                 intermediate = True
-                self.shot(f"{tag}-{OPTIONAL_SHOT}", component, state + "after scrolling, Accept still off with its hint shown",
-                          lambda n: (b := button(n, TEXT["accept"])) is not None and not b["enabled"] and has_text(n, HINT),
-                          ignore_enabled=False)
+                self.shot(f"{tag}-{OPTIONAL_SHOT}", component,
+                          state + "after scrolling, expected rows not yet all observed or Accept still off; Accept disabled "
+                          "(hint shown only if its scroll position is in view)",
+                          lambda n: (b := button(n, TEXT["accept"])) is not None and not b["enabled"],
+                          {"hint_in_view": has_text(nodes, HINT)})
                 shots.append(self.shots[-1])
             if tv:
                 self.device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
