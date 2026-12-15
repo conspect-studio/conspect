@@ -105,6 +105,17 @@ class PlaybackCaptureInstrumentedTest {
         return Started(activity, session, p)
     }
 
+    private fun mainActivities(): List<Activity> = onMain {
+        val reg = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
+        androidx.test.runner.lifecycle.Stage.values().flatMap { reg.getActivitiesInStage(it) }
+            .filterIsInstance<MainActivity>().filter { !it.isDestroyed }
+    }
+
+    private fun finishAllMainActivities() {
+        onMain { mainActivities().forEach { it.finish() } }
+        waitFor("every MainActivity to be destroyed", 30) { mainActivities().isEmpty() }
+    }
+
     private fun awaitAck() {
         val ack = ackFile()
         waitFor("the host's capture acknowledgement", 120) { ack.exists() }
@@ -220,8 +231,9 @@ class PlaybackCaptureInstrumentedTest {
 
             // The host raises the font scale (a configuration change recreates the activity), then acknowledges.
             awaitAck()
-            activity.finish()
-            waitFor("the old activity to be destroyed", 30) { onMain { activity.isDestroyed } }
+            // The font change itself recreates the activity: finish every MainActivity instance (the stale reference and
+            // its recreated successor), wait until none is left, then start a clean one at the new scale.
+            finishAllMainActivities()
             started = startPlaying(load)
             p = started.player
             activity = started.activity
@@ -248,7 +260,7 @@ class PlaybackCaptureInstrumentedTest {
             // The host captures, closes the dialog with BACK and acknowledges.
             awaitAck()
         } finally {
-            started.activity.finish()
+            runCatching { finishAllMainActivities() }
         }
     }
 }
