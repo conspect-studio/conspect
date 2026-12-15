@@ -71,6 +71,8 @@ TEXT = {
     "stop": "Stop",
     "start": "Start",
     "sharing": "Sharing",
+    "running": "is sharing to this destination now. Press Stop to end it.",
+    "start_to": "Start will share to",
 }
 # Approval body per column in reading order, one entry per TextView (labels upper-cased by the app, whitespace
 # normalised). Phone and tablet use one column; TV puts identity and the notes left and instances/rights right.
@@ -570,8 +572,9 @@ def forgotten_ok(nodes: list[dict]) -> bool:
 
 
 def sharing_fixture_ok(nodes: list[dict]) -> bool:
-    return (is_linked(nodes) and has_text(nodes, TEXT["sharing"]) and button(nodes, TEXT["stop"]) is not None
-            and not has_text(nodes, TEXT["forget_title"]))
+    return (is_linked(nodes) and has_text(nodes, TEXT["sharing"]) and has_text(nodes, TEXT["running"])
+            and button(nodes, TEXT["stop"]) is not None and button(nodes, TEXT["start"]) is None
+            and not has_text(nodes, TEXT["start_to"]) and not has_text(nodes, TEXT["forget_title"]))
 
 
 def dialog_ok(title: str, confirm: str):
@@ -629,7 +632,7 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
 
     drv.launch(FIXTURE, "sharing")
     drv.shot(f"{f}-fixture-sharing-state", FIXTURE,
-             "FIXTURE-ONLY presented sharing state with Stop; no camera or microphone is open and none was requested",
+             "FIXTURE-ONLY presented sharing copy and Stop, no Start; NO camera or microphone is open, none was requested, and nothing is streamed",
              sharing_fixture_ok)
 
 

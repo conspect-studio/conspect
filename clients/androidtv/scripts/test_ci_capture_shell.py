@@ -109,6 +109,9 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(strings["shell_clear_denial"], cs.TEXT["clear_confirm"])
         self.assertEqual(strings["shell_stop"], cs.TEXT["stop"])
         self.assertTrue(strings["shell_sharing"].startswith(cs.TEXT["sharing"]))
+        self.assertTrue(strings["shell_running"].endswith(cs.TEXT["running"]))
+        self.assertEqual(strings["shell_label_start_to"], cs.TEXT["start_to"])
+        self.assertEqual(strings["shell_start"], cs.TEXT["start"])
         self.assertTrue(strings["shell_off_default"].startswith("%1$s is off"))
         for key, name in (("shell_right_screen", cs.APPROVAL_COLUMN_RIGHT[1].split(cs.TICK + " ")[1]),
                           ("shell_right_camera", cs.APPROVAL_COLUMN_RIGHT[2].split(cs.TICK + " ")[1]),
@@ -197,7 +200,10 @@ class ReadingTests(unittest.TestCase):
         self.assertFalse(cs.linked_cleared_ok(tv(("Linked", T), ("Blocked here. x", T), ("Clear block", B), ("Forget this link", B))))
         self.assertTrue(cs.forgotten_ok(tv(("Not linked", T))))
         self.assertFalse(cs.forgotten_ok(tv(("Linked", T), ("Forget this link", B))))
-        self.assertTrue(cs.sharing_fixture_ok(tv(("Linked", T), ("Sharing Camera to X (fx-a)", T), ("Stop", B))))
+        live = [("Linked", T), ("Sharing Camera to X (fx-a)", T), ("Camera is sharing to this destination now. Press Stop to end it.", T), ("Stop", B)]
+        self.assertTrue(cs.sharing_fixture_ok(tv(*live)))
+        self.assertFalse(cs.sharing_fixture_ok(tv(*live, ("Start", B))))
+        self.assertFalse(cs.sharing_fixture_ok(tv(*live, ("Start will share to", T))))
         self.assertFalse(cs.sharing_fixture_ok(tv(("Linked", T), ("Stop", B))))
 
     def test_body_texts_orders_top_to_bottom_and_skips_buttons(self):
@@ -218,6 +224,11 @@ class ReadingTests(unittest.TestCase):
 
 
 class CaptionTests(unittest.TestCase):
+    def test_sharing_fixture_caption_says_no_media(self):
+        source = pathlib.Path(cs.__file__).read_text()
+        self.assertIn("NO camera or microphone is open", source)
+        self.assertIn("nothing is streamed", source)
+
     def test_approval_caption_makes_no_full_coverage_claim(self):
         text = cs.APPROVAL_CAPTION.format(scale="1.0").lower()
         self.assertIn("limited proof", text)
