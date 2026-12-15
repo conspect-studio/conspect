@@ -50,4 +50,9 @@ class TvInputTest {
         g.onFocus(0); g.onKeyDown(1500, false, 1, ok); g.onKeyDown(1600, true, 1, ok)
         assertFalse(g.onKeyUp(1, ok))
     }
+
+    @Test fun cancelDropsAnOpenPress() {
+        val g = PressGuard(1000)
+        g.onFocus(0); g.onKeyDown(1500, false, 1, ok); g.cancel(); assertFalse(g.onKeyUp(1, ok))
+    }
 }

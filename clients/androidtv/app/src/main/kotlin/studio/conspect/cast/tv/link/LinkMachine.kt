@@ -1,13 +1,15 @@
 package studio.conspect.cast.tv.link
 
 enum class BackKind { PHONE, TV }
-enum class StopReason { LOCAL_STOP, BACKGROUND, SCREEN_LOCK, FOCUS_LOST, REVOKED, FORGET }
+enum class StopReason { NEW_OFFER, LOCAL_STOP, BACKGROUND, SCREEN_LOCK, FOCUS_LOST, REVOKED, FORGET }
 enum class Refusal { WRONG_ORG, REVOKED, OTHER_DESTINATION, MALFORMED, NOT_GRANTED, UNAVAILABLE, DENIED, NOT_FOREGROUND, NOTHING_SELECTED, BUSY }
 
 sealed interface LinkEvent {
     /** A future accepted web contract or a fixture delivered an approval. */
     data class OfferReceived(val offer: Offer) : LinkEvent
     data class ItemsRevealed(val items: Set<ReviewItem>) : LinkEvent
+    /** Layout changed: earlier evidence of reading no longer holds. */
+    data object ReviewReset : LinkEvent
     data object Accept : LinkEvent
     data object Reject : LinkEvent
     data class Back(val kind: BackKind) : LinkEvent
@@ -46,6 +48,7 @@ object LinkMachine {
             val o = s.offer
             if (o == null) Transition(s) else Transition(s.copy(reviewed = s.reviewed + (e.items intersect o.reviewItems().toSet())))
         }
+        LinkEvent.ReviewReset -> Transition(s.copy(reviewed = emptySet()))
         LinkEvent.Accept -> accept(s)
         LinkEvent.Reject -> {
             val o = s.offer
@@ -73,6 +76,13 @@ object LinkMachine {
         if (!o.isWellFormed()) return Transition(s, listOf(LinkEffect.Refused(Refusal.MALFORMED)))
         val g = s.grant
         if (g != null && g.org != o.org) return Transition(s, listOf(LinkEffect.Refused(Refusal.WRONG_ORG)))
+        // A valid offer while sharing ends all sharing and the selection in this same transition (no widening in place).
+        if (s.active != null) {
+            return Transition(
+                s.copy(offer = o, reviewed = emptySet(), active = null, selected = emptySet()),
+                listOf(LinkEffect.StopCapture(StopReason.NEW_OFFER)),
+            )
+        }
         return Transition(s.copy(offer = o, reviewed = emptySet()))
     }
 

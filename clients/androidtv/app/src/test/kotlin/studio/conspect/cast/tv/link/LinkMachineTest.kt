@@ -295,4 +295,36 @@ class LinkMachineTest {
         assertEquals(Refusal.OTHER_DESTINATION, (step(s, LinkEvent.Select(SourceKey("inst-c", SourceKind.CAMERA), true)).effects.single() as LinkEffect.Refused).why)
         assertEquals("inst-a", s.destination)
     }
+
+    private fun sharing() = step(selectedBoth(), LinkEvent.Start("inst-a", true)).state
+    private val more = offer.copy(approvalId = "appr-7", instances = listOf(InstanceOffer("inst-c", "C", setOf(Right.CAMERA))))
+
+    @Test fun validOfferWhileSharingStopsEverythingInTheSameTransition() {
+        val t = step(sharing(), LinkEvent.OfferReceived(more))
+        assertNull(t.state.active); assertTrue(t.state.selected.isEmpty())
+        assertEquals(Phase.PENDING, t.state.phase)
+        assertEquals(listOf<LinkEffect>(LinkEffect.StopCapture(StopReason.NEW_OFFER)), t.effects)
+    }
+
+    @Test fun invalidOffersDoNotDisturbASharingSession() {
+        val bad = more.copy(instances = emptyList())
+        for (o in listOf(bad, more.copy(org = "Other Org"))) {
+            val t = step(sharing(), LinkEvent.OfferReceived(o))
+            assertTrue(t.state.active != null); assertTrue(t.effects.single() is LinkEffect.Refused)
+        }
+        val rev = step(step(sharing(), LinkEvent.Revoked(null, setOf("appr-7"))).state, LinkEvent.OfferReceived(more))
+        assertEquals(Refusal.REVOKED, (rev.effects.single() as LinkEffect.Refused).why)
+    }
+
+    @Test fun backFromThatOfferDoesNotRestartSharing() {
+        val pending = step(sharing(), LinkEvent.OfferReceived(more)).state
+        val t = step(pending, LinkEvent.Back(BackKind.PHONE))
+        assertNull(t.state.active); assertTrue(t.state.selected.isEmpty())
+        assertTrue(t.effects.none { it is LinkEffect.StartCapture })
+    }
+
+    @Test fun reviewResetWithdrawsReading() {
+        assertTrue(LinkFixtures.reviewedAll().canAccept)
+        assertFalse(step(LinkFixtures.reviewedAll(), LinkEvent.ReviewReset).state.canAccept)
+    }
 }

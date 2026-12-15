@@ -129,7 +129,11 @@ class ShellScreen(
             }
             if (from == TvFocus.ACCEPT && (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER)) {
                 if (e.action == KeyEvent.ACTION_DOWN) guard.onKeyDown(SystemClock.uptimeMillis(), e.repeatCount > 0, e.deviceId, code)
-                else if (e.action == KeyEvent.ACTION_UP && guard.onKeyUp(e.deviceId, code) && acc.isEnabled) sink(LinkEvent.Accept)
+                else if (e.action == KeyEvent.ACTION_UP) {
+                    // A cancelled up never completes a press.
+                    if (e.isCanceled) guard.cancel()
+                    else if (guard.onKeyUp(e.deviceId, code) && acc.isEnabled) sink(LinkEvent.Accept)
+                }
                 return@OnKeyListener true
             }
             // Any other key on Accept (space, A, numpad enter...) is swallowed: it must not click.
@@ -216,14 +220,28 @@ class ShellScreen(
         d.getButton(AlertDialog.BUTTON_NEGATIVE)?.requestFocus()
     }
 
+    private val coverage = Coverage()
+    private var lastSize = 0 to 0
+
+    /**
+     * A row counts only when its whole height was seen across the observed viewport spans (tall rows need several
+     * scroll positions). Evidence resets, and earlier reading is withdrawn, whenever the layout size changes.
+     */
     private fun trackReading(scroll: ScrollView, body: LinearLayout, s: LinkState) {
-        val seen = HashSet<ReviewItem>(s.reviewed)
+        coverage.reset(); lastSize = 0 to 0
+        val reported = HashSet<ReviewItem>(s.reviewed)
         fun check() {
-            val top = scroll.scrollY; val limit = scroll.scrollY + scroll.height - scroll.paddingBottom
+            val size = scroll.width to scroll.height
+            if (lastSize != size) {
+                if (lastSize != 0 to 0) { coverage.reset(); reported.clear(); sink(LinkEvent.ReviewReset) }
+                lastSize = size
+            }
+            val top = scroll.scrollY; val bottom = top + scroll.height
             val fresh = HashSet<ReviewItem>()
             for (n in 0 until body.childCount) {
                 val v = body.getChildAt(n); val k = v.tag as? ReviewItem ?: continue
-                if (v.height > 0 && v.top >= top && v.bottom <= limit && seen.add(k)) fresh += k
+                coverage.observe(k, v.height, top - v.top, bottom - v.top)
+                if (coverage.isRead(k) && reported.add(k)) fresh += k
             }
             if (fresh.isNotEmpty()) sink(LinkEvent.ItemsRevealed(fresh))
         }
