@@ -572,6 +572,43 @@ def acknowledge_capture(device: Device) -> None:
     device.shell("run-as", es.APP_ID, "touch", ACK_PATH)
 
 
+def settled_focus(sequence: list[str], rows: int) -> str:
+    """"" when a D-pad DOWN walk ended on the last row and stayed there after one more DOWN: the ring visited rows in
+    order without repeating until it stopped, then the final two observations are the same row, and the walk covered
+    every row (headings are not focusable, so each press moves to the next row)."""
+    if len(sequence) < 2 or sequence[-1] != sequence[-2]:
+        return f"the ring never settled: {sequence}"
+    visited = sequence[:-1]
+    if len(set(visited)) != len(visited):
+        return f"the ring revisited a row before settling: {sequence}"
+    if len(visited) != rows:
+        return f"the ring settled after {len(visited)} rows of {rows}: {sequence}"
+    if not visited[-1].startswith("Subtitles: Spanish"):
+        return f"the ring settled on {visited[-1]!r}, not the final Spanish subtitle row"
+    return ""
+
+
+def traverse_down(device: Device, rows: int) -> list[str]:
+    """Press DOWN until the ring stops moving (at most rows + 2 presses), then once more to show it keeps the last row.
+
+    Returns the observed ring rows: the starting row, then the row after each press. Fails with that sequence otherwise."""
+    def ring() -> str:
+        found = ring_rows(dump_ui(device))
+        return found[0] if len(found) == 1 else f"<{len(found)} rows ringed>"
+
+    sequence = [ring()]
+    for _ in range(rows + 2):
+        device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
+        time.sleep(0.7)
+        sequence.append(ring())
+        if sequence[-1] == sequence[-2]:
+            break
+    problem = settled_focus(sequence, rows)
+    if problem:
+        raise fail(f"font scale {FONT_SCALES[1]} D-pad walk: {problem}")
+    return sequence
+
+
 def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run_feed=pf.Feed) -> dict:
     """Play the synthetic feed in the real activity, open the track menu with real TV keys, switch audio.
 
@@ -670,9 +707,7 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
                                     f"track menu at font scale {FONT_SCALES[1]}, ringed row inside the scroll area", big,
                                     rows=menu_rows(big), ring=ring_rows(big), font_scale=FONT_SCALES[1],
                                     footer_before_scroll={k: opened[k] for k in ("footer_visible", "footer_text", "rows", "rows_hidden_partly", "rows_hidden_fully")}))
-        for _ in range(8):  # more than the rows: the ring stops on the last one (genuine overflow is allowed)
-            device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
-            time.sleep(0.5)
+        sequence = traverse_down(device, int(opened["rows"]))
         acknowledge_capture(device)  # the test now measures the exact final Spanish subtitle row
         fit = instrument.wait_phase("last-row", 60)
         problem = row_fit_problem(fit) or footer_problem(fit, overflowing=False)
@@ -683,6 +718,7 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
                                     f"font scale {FONT_SCALES[1]}: D-pad DOWN to the final Spanish subtitle row, inside the "
                                     "scroll viewport and clear of the footer (view bounds from instrumentation)",
                                     last, rows=menu_rows(last), ring=ring_rows(last), font_scale=FONT_SCALES[1],
+                                    focus_sequence=sequence,
                                     row_fit={k: fit[k] for k in ("row", "row_top", "row_bottom", "viewport_top",
                                                                  "viewport_bottom", "footer_top", "footer_visible",
                                                                  "footer_text", "rows", "rows_hidden_partly",

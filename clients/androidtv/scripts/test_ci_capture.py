@@ -475,6 +475,23 @@ class PlaybackTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertNotEqual(cc.footer_problem(end | change, overflowing=False), "")
 
+    def test_down_walk_must_cover_every_row_and_keep_the_last(self):
+        rows = ["Audio: English, selected", "Audio: Spanish, not selected", "Subtitles: Off, selected",
+                "Subtitles: English, not selected", "Subtitles: French, not selected", "Subtitles: Spanish, not selected"]
+        ok = rows + [rows[-1]]
+        self.assertEqual(cc.settled_focus(ok, 6), "")
+        self.assertNotEqual(cc.settled_focus(rows, 6), "")                # never pressed past the end: not shown to stay
+        self.assertNotEqual(cc.settled_focus(ok[:-2] + [rows[-2]], 6), "")  # stopped one row early (the eight-press bug)
+        self.assertNotEqual(cc.settled_focus(rows[:2] + rows[:2] + [rows[1]], 6), "")  # revisits a row
+        self.assertNotEqual(cc.settled_focus(rows[:-1] + [rows[-2]], 6), "")  # settled on a non-final row
+        self.assertNotEqual(cc.settled_focus(ok, 7), "")                  # walk shorter than the list
+
+    def test_capture_walks_by_observed_focus_not_a_fixed_key_count(self):
+        import inspect
+        source = inspect.getsource(cc.playback_captures)
+        self.assertIn("traverse_down(device", source)
+        self.assertNotIn("range(8)", source)
+
     def test_footer_and_scroll_have_stable_ids_and_the_test_reads_them(self):
         base = pathlib.Path(__file__).resolve().parents[1] / "app/src"
         self.assertIn("track_menu_footer", (base / "main/res/values/ids.xml").read_text())
