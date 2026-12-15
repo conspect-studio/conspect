@@ -1,0 +1,179 @@
+package studio.conspect.cast.tv
+
+import android.app.Activity
+import android.app.Dialog
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+
+/**
+ * The TV track menu (#849): a native dialog of two labelled groups (Audio, Subtitles incl. Off) in a scroll area, a
+ * focus ring distinct from the selected check mark, and a footer outside the scroll area that counts the rows still
+ * below. Sizes are dp/sp so the enlarged-text setting grows rows and the list scrolls instead of clipping.
+ */
+class TrackMenuDialog(private val activity: Activity) {
+    class Entry(val group: String, val row: TrackMenu.Row, val onPick: () -> Unit)
+
+    private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, activity.resources.displayMetrics)
+    private fun dpi(v: Float) = dp(v).toInt()
+
+    private fun text(s: String, sp: Float, color: Int, bold: Boolean = false) = TextView(activity).apply {
+        this.text = s
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+        setTextColor(color)
+        includeFontPadding = false
+        if (bold) setTypeface(Typeface.DEFAULT_BOLD)
+    }
+
+    fun show(audio: List<Entry>, subtitles: List<Entry>): Dialog {
+        val dialog = Dialog(activity)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val metrics = activity.resources.displayMetrics
+        val scale = activity.resources.configuration.fontScale.coerceAtLeast(1f)
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply { setColor(BG); cornerRadius = dp(14f) }
+        }
+        root.addView(text("Tracks", 26f, TEXT, bold = true).apply {
+            setPadding(dpi(28f), dpi(18f), dpi(28f), dpi(14f))
+        })
+        root.addView(View(activity).apply { setBackgroundColor(LINE) }, LinearLayout.LayoutParams(-1, 1))
+
+        val list = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpi(8f), dpi(6f), dpi(8f), dpi(6f))
+        }
+        val rows = ArrayList<View>()
+        var firstFocus: View? = null
+        fun group(title: String, entries: List<Entry>) {
+            if (entries.isEmpty()) return
+            list.addView(text(title.uppercase(), 15f, MUTED, bold = true).apply {
+                letterSpacing = 0.15f
+                setPadding(dpi(20f), dpi(14f), dpi(20f), dpi(4f))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
+            entries.forEach { e ->
+                val row = row(e, dialog)
+                rows += row
+                list.addView(row)
+                if (firstFocus == null && e.group == "Audio" && e.row.selected) firstFocus = row
+            }
+        }
+        group("Audio", audio)
+        group("Subtitles", subtitles)
+        val scroll = ScrollView(activity).apply {
+            isVerticalFadingEdgeEnabled = false
+            isVerticalScrollBarEnabled = true
+            scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
+            addView(list)
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val footer = text("", 17f, MUTED, bold = true).apply {
+            setPadding(dpi(28f), dpi(12f), dpi(28f), dpi(12f))
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        root.addView(View(activity).apply { setBackgroundColor(LINE) }, LinearLayout.LayoutParams(-1, 1))
+        root.addView(footer, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val line = root.getChildAt(root.childCount - 2)
+        line.visibility = View.GONE
+
+        fun refreshFooter() {
+            val viewport = scroll.scrollY + scroll.height
+            val hidden = rows.count { it.bottom + list.top > viewport + 1 }
+            val message = TrackMenu.moreBelow(hidden)
+            footer.visibility = if (message == null) View.GONE else View.VISIBLE
+            line.visibility = footer.visibility
+            if (message != null) footer.text = "\u25BC $message"
+        }
+        scroll.viewTreeObserver.addOnScrollChangedListener { refreshFooter() }
+        scroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> refreshFooter() }
+
+        dialog.setContentView(root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            val width = (dp(520f) * scale).coerceAtMost(metrics.widthPixels * 0.8f).toInt()
+            setLayout(width, (metrics.heightPixels * 0.84f).toInt())
+        }
+        // The dialog is as tall as its content up to the cap: shrink the window to the content when it fits.
+        root.measure(
+            View.MeasureSpec.makeMeasureSpec(
+                (dp(520f) * scale).coerceAtMost(metrics.widthPixels * 0.8f).toInt(), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val wanted = root.measuredHeight + dpi(8f)
+        val cap = (metrics.heightPixels * 0.84f).toInt()
+        dialog.window?.setLayout(
+            (dp(520f) * scale).coerceAtMost(metrics.widthPixels * 0.8f).toInt(), wanted.coerceAtMost(cap))
+        dialog.show()
+        (firstFocus ?: rows.firstOrNull())?.requestFocus()
+        return dialog
+    }
+
+    private fun row(e: Entry, dialog: Dialog): View {
+        val r = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isClickable = true
+            setOnClickListener { e.onPick(); dialog.dismiss() }
+            isFocusableInTouchMode = true
+            minimumHeight = dpi(52f)
+            setPadding(dpi(12f), dpi(6f), dpi(16f), dpi(6f))
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), GradientDrawable().apply {
+                    setColor(FOCUS_BG); setStroke(dpi(3f), FOCUS_RING); cornerRadius = dp(10f)
+                })
+                addState(intArrayOf(), GradientDrawable().apply { setColor(Color.TRANSPARENT); cornerRadius = dp(10f) })
+            }
+            contentDescription = TrackMenu.describe(e.group, e.row)
+        }
+        val mark = text(if (e.row.selected) "\u2713" else "", 18f, BG, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                if (e.row.selected) setColor(TEXT) else { setColor(Color.TRANSPARENT); setStroke(dpi(2f), MUTED) }
+            }
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        r.addView(mark, LinearLayout.LayoutParams(dpi(26f), dpi(26f)).apply { rightMargin = dpi(14f) })
+        val label = text(e.row.label, 22f, TEXT, bold = e.row.selected).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        r.addView(label)
+        e.row.code?.let {
+            r.addView(text(it, 16f, MUTED).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dpi(10f) })
+        }
+        if (e.row.selected) {
+            r.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+            r.addView(text("Selected", 18f, TEXT, bold = true).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            })
+        }
+        r.layoutParams = LinearLayout.LayoutParams(-1, -2)
+        return r
+    }
+
+    private companion object {
+        val BG = Color.parseColor("#141a24")
+        val LINE = Color.parseColor("#2a3342")
+        val TEXT = Color.parseColor("#eef2f7")
+        val MUTED = Color.parseColor("#a8b2c0")
+        val FOCUS_BG = Color.parseColor("#23324d")
+        val FOCUS_RING = Color.parseColor("#5b9bff")
+    }
+}

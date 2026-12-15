@@ -1,7 +1,6 @@
 package studio.conspect.cast.tv
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.view.KeyEvent
 import android.view.View
 import androidx.media3.common.C
@@ -80,40 +79,34 @@ class MainActivity : Activity(), PlayerHost {
         val audio = groups.filter { it.type == C.TRACK_TYPE_AUDIO && it.isSupported }
         val text = groups.filter { it.type == C.TRACK_TYPE_TEXT }
         if (audio.size < 2 && text.isEmpty()) return false
-        val labels = ArrayList<String>()
-        val actions = ArrayList<() -> Unit>()
-        val audioNames = TrackMenu.audioLabels(
+        val audioRows = TrackMenu.audioRows(
             audio.map { it.mediaTrackGroup.getFormat(0).language },
             session?.audioSlots ?: emptyList(),
+            audio.indexOfFirst { it.isSelected },
         )
-        audio.forEachIndexed { i, g ->
-            labels += (if (g.isSelected) "● " else "○ ") + "Audio: " + audioNames[i]
-            actions += {
+        val audioEntries = audio.mapIndexed { i, g ->
+            TrackMenuDialog.Entry("Audio", audioRows[i]) {
                 player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                     .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, 0)).build()
             }
         }
-        if (text.isNotEmpty()) {
-            val anyOn = text.any { it.isSelected }
-            labels += (if (!anyOn) "● " else "○ ") + "Subtitles: off"
-            actions += {
-                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
-            }
-            text.forEachIndexed { i, g ->
-                val lang = g.mediaTrackGroup.getFormat(0).language
-                labels += (if (g.isSelected) "● " else "○ ") + "Subtitles: " + (lang ?: "Track ${i + 1}")
-                actions += {
-                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                        .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, 0)).build()
+        val subtitleEntries = if (text.isEmpty()) emptyList() else {
+            val rows = TrackMenu.subtitleRows(
+                text.map { it.mediaTrackGroup.getFormat(0).language }, text.indexOfFirst { it.isSelected },
+            )
+            rows.mapIndexed { i, row ->
+                TrackMenuDialog.Entry("Subtitles", row) {
+                    player.trackSelectionParameters = if (i == 0) {
+                        player.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                    } else {
+                        player.trackSelectionParameters.buildUpon()
+                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                            .setOverrideForType(TrackSelectionOverride(text[i - 1].mediaTrackGroup, 0)).build()
+                    }
                 }
             }
         }
-        AlertDialog.Builder(this)
-            .setTitle("Tracks")
-            .setItems(labels.toTypedArray()) { d, which -> actions[which](); d.dismiss() }
-            .show()
+        TrackMenuDialog(this).show(audioEntries, subtitleEntries)
         return true
     }
 

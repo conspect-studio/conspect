@@ -68,11 +68,13 @@ HOME_DEADLINE = 60
 SHOTS = ("01-idle-cold-start", "02-idle-resumed", "03-idle-cast-launch", "04-idle-font-1.3")
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MIN_LIT_PIXELS = 500
-PLAYBACK_SHOTS = ("05-playback", "06-track-menu", "07-audio-switched")
+PLAYBACK_SHOTS = ("05-playback", "06-track-menu", "07-audio-switched", "08-track-menu-reopened-spanish",
+                  "09-track-menu-font-1.3", "10-track-menu-font-1.3-last-row")
 PLAYBACK_TEST_CLASS = "studio.conspect.cast.tv.PlaybackCaptureInstrumentedTest"
 PLAYBACK_PHASE_DEADLINE = 240
-# Row labels are the app's own: "● "/"○ " + "Audio: <language>" per audio group, then "Subtitles: off" and one per text group.
-MENU_ROWS = ("Audio: <lang> (selected)", "Audio: <lang>", "Subtitles: off", "Subtitles: <lang>", "Subtitles: <lang>")
+# Row selectors (#849): each row's content description is "<Group>: <label>, selected|not selected" (Audio rows, then
+# Subtitles: Off and one per text group); the focus ring is the node's `focused` attribute, separate from "selected".
+ROW_DESC = re.compile(r"(Audio|Subtitles): (.+), (selected|not selected)")
 UNREACHED = [
     "Cast sender: no sender, no Cast LOAD, no https LOAD check, no Play services. The 05-07 captures start the app's own "
     "HLS playback path through an instrumentation hand-off (PlaybackCaptureInstrumentedTest), so they are NOT end-to-end "
@@ -344,42 +346,79 @@ def phase_of(lines: list[str], phase: str) -> dict[str, str] | None:
     return next((block for block in instrument_statuses(lines) if block.get("phase") == phase), None)
 
 
-def menu_rows(hierarchy: str) -> list[str]:
+def _nodes(hierarchy: str) -> list:
     try:
         root = ElementTree.fromstring(hierarchy)
     except ElementTree.ParseError:
         return []
-    return [node.get("text", "") for node in root.iter("node")
-            if node.get("package") == es.APP_ID and re.match("[\u25cf\u25cb] (Audio|Subtitles): ", node.get("text", ""))]
+    return [node for node in root.iter("node") if node.get("package") == es.APP_ID]
 
 
-def menu_problem(hierarchy: str) -> str:
-    """"" when this app's dialog shows the title, two audio rows (the first marked), subtitles off and two subtitle rows."""
-    try:
-        titled = any(node.get("text") == "Tracks" and node.get("package") == es.APP_ID
-                     for node in ElementTree.fromstring(hierarchy).iter("node"))
-    except ElementTree.ParseError:
-        return "hierarchy is not XML"
-    rows = menu_rows(hierarchy)
-    if not titled:
+def menu_rows(hierarchy: str) -> list[str]:
+    """Content descriptions of this app's track rows, in screen order."""
+    return [node.get("content-desc", "") for node in _nodes(hierarchy) if ROW_DESC.fullmatch(node.get("content-desc", ""))]
+
+
+def menu_problem(hierarchy: str, audio_selected: int = 0, subtitle_selected: int = 0) -> str:
+    """"" when the dialog shows the title, both group headers, two audio rows, Off and two subtitle rows, with exactly
+    the expected row of each group marked selected (subtitle index 0 is Off)."""
+    nodes = _nodes(hierarchy)
+    texts = {node.get("text") for node in nodes}
+    if "Tracks" not in texts:
         return "no 'Tracks' title"
-    kinds = [row[2:].split(":")[0] + (":off" if row.endswith("Subtitles: off") else "") for row in rows]
-    if kinds != ["Audio", "Audio", "Subtitles:off", "Subtitles", "Subtitles"]:
+    if not {"AUDIO", "SUBTITLES"} <= texts:
+        return "no AUDIO / SUBTITLES group headers"
+    rows = menu_rows(hierarchy)
+    parsed = [ROW_DESC.fullmatch(row).groups() for row in rows]
+    if [g[0] for g in parsed] != ["Audio", "Audio", "Subtitles", "Subtitles", "Subtitles"]:
         return f"unexpected rows {rows}"
-    if not rows[0].startswith("\u25cf ") or not rows[1].startswith("\u25cb ") or not rows[2].startswith("\u25cf "):
-        return f"unexpected selection marks {rows}"
+    if parsed[2][1] != "Off":
+        return f"subtitle group does not start with Off: {rows}"
+    if any(re.fullmatch(r"[a-z]{2,3}", g[1]) for g in parsed):
+        return f"raw language codes as row names: {rows}"
+    chosen = [i for i, g in enumerate(parsed) if g[2] == "selected"]
+    if chosen != [audio_selected, 2 + subtitle_selected]:
+        return f"unexpected selected rows {chosen} in {rows}"
     return ""
 
 
-def selected_rows(hierarchy: str) -> list[str]:
-    """Track rows of this app that uiautomator reports selected (a ListView's selection, which is not its focus)."""
-    try:
-        root = ElementTree.fromstring(hierarchy)
-    except ElementTree.ParseError:
-        return []
-    return [node.get("text", "") for node in root.iter("node")
-            if node.get("package") == es.APP_ID and node.get("selected") == "true"
-            and re.match("[\u25cf\u25cb] (Audio|Subtitles): ", node.get("text", ""))]
+def ring_rows(hierarchy: str) -> list[str]:
+    """Track rows that hold the D-pad focus (the focus ring), which is not the same as selected."""
+    return [node.get("content-desc", "") for node in _nodes(hierarchy)
+            if node.get("focused") == "true" and ROW_DESC.fullmatch(node.get("content-desc", ""))]
+
+
+def _bounds(node) -> tuple[int, int, int, int]:
+    return tuple(int(v) for v in re.findall(r"\d+", node.get("bounds", "[0,0][0,0]")))
+
+
+def layout_problem(hierarchy: str, *, last_row: bool = False) -> str:
+    """"" when the focused row is fully inside the dialog's scroll area (below the title, above any footer) and, for
+    the terminal case, is the last row with no 'more below' footer left. Works on a uiautomator dump only."""
+    nodes = _nodes(hierarchy)
+    rows = [n for n in nodes if ROW_DESC.fullmatch(n.get("content-desc", ""))]
+    focused = [n for n in rows if n.get("focused") == "true"]
+    if len(focused) != 1:
+        return f"expected exactly one focused row, found {len(focused)}"
+    row = focused[0]
+    left, top, right, bottom = _bounds(row)
+    title = next((n for n in nodes if n.get("text") == "Tracks"), None)
+    if title is None:
+        return "no 'Tracks' title"
+    if top < _bounds(title)[3]:
+        return "focused row overlaps the title"
+    footer = next((n for n in nodes if "more below" in n.get("text", "")), None)
+    if footer is not None and bottom > _bounds(footer)[1]:
+        return "focused row overlaps the footer"
+    if last_row:
+        if row is not rows[-1]:
+            return f"focus is on {row.get('content-desc')!r}, not the last row"
+        if footer is not None:
+            return "footer still says more below at the last row"
+    width, height = 1920, 1080
+    if left < 0 or top < 0 or right > width or bottom > height:
+        return "focused row is outside the screen"
+    return ""
 
 
 def dump_ui(device: Device) -> str:
@@ -517,17 +556,17 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
         instrument.wait_phase("menu-open", 60)
         menu = wait_ui(device, "track menu", menu_problem)
         shots.append(capture_player(device, out, PLAYBACK_SHOTS[1],
-                                    "KEYCODE_MENU sent by adb: track dialog open, first (default) audio row selected", menu,
-                                    rows=menu_rows(menu)))
+                                    "KEYCODE_MENU sent by adb: track dialog open, first (default) audio row selected "
+                                    "and ringed, subtitles Off selected", menu,
+                                    rows=menu_rows(menu), ring=ring_rows(menu)))
 
-        # A dialog ListView opens with its first row selected; one DOWN selects the second audio row, then CENTER picks it.
-        # Which row is selected is an observation (uiautomator "selected"), not a gate: the gate is the player's own
-        # report below that the second audio track is the selected one.
+        # The dialog opens with the D-pad ring on the selected audio row; one DOWN moves the ring (not the
+        # selection) to the second audio row, then CENTER picks it. The gate is the player's own report below.
         device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
         time.sleep(1)
-        before_pick = selected_rows(dump_ui(device))
-        if before_pick and not (len(before_pick) == 1 and before_pick[0].startswith("\u25cb Audio: ")):
-            raise fail(f"after one DOWN the selected row is {before_pick}, expected the unselected audio row")
+        before_pick = ring_rows(dump_ui(device))
+        if before_pick != ["Audio: Spanish, not selected"]:
+            raise fail(f"after one DOWN the ring is on {before_pick}, expected the unselected Spanish audio row")
         device.shell("input", "keyevent", "KEYCODE_DPAD_CENTER")
         switched = instrument.wait_phase("switched", 120)
         if switched["selected_audio"] != "1":
@@ -542,13 +581,46 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
                                     after, selected_audio_index=1, position_ms=int(switched["position_ms"]),
                                     position_ms_at_switch=int(switched["position_ms_at_switch"]),
                                     frames=[int(switched["frames_at_switch"]), int(switched["frames"])],
-                                    selected_row_observed_before_pick=before_pick))
+                                    ring_observed_before_pick=before_pick))
+        acknowledge_capture(device)  # the test goes on to wait for the reopened menu
+
+        device.shell("input", "keyevent", "KEYCODE_MENU")
+        instrument.wait_phase("menu-reopened", 60)
+        reopened = wait_ui(device, "reopened track menu", lambda d: menu_problem(d, audio_selected=1))
+        if ring_rows(reopened) != ["Audio: Spanish, selected"]:
+            raise fail(f"reopened menu ring is on {ring_rows(reopened)}, expected the selected Spanish row")
+        shots.append(capture_player(device, out, PLAYBACK_SHOTS[3],
+                                    "KEYCODE_MENU again after the Spanish switch: Spanish selected and ringed", reopened,
+                                    rows=menu_rows(reopened), ring=ring_rows(reopened)))
+        device.shell("input", "keyevent", "KEYCODE_BACK")
+        instrument.wait_phase("menu-closed", 60)
+        set_font_scale(device, FONT_SCALES[1])
+        acknowledge_capture(device)  # the test restarts the activity (the font change recreates it) and plays again
+        enlarged = instrument.wait_phase("playing-enlarged", PLAYBACK_PHASE_DEADLINE)
+        if not (int(enlarged["position_ms_2"]) - int(enlarged["position_ms_1"]) >= 2000
+                and int(enlarged["frames_2"]) > int(enlarged["frames_1"])):
+            raise fail(f"playback after the enlarged-text restart did not advance: {enlarged}")
+        device.shell("input", "keyevent", "KEYCODE_MENU")
+        instrument.wait_phase("menu-open-enlarged", 60)
+        big = wait_ui(device, "track menu at font scale 1.3", lambda d: menu_problem(d) or layout_problem(d))
+        shots.append(capture_player(device, out, PLAYBACK_SHOTS[4],
+                                    f"track menu at font scale {FONT_SCALES[1]}, ringed row inside the scroll area", big,
+                                    rows=menu_rows(big), ring=ring_rows(big), font_scale=FONT_SCALES[1]))
+        for _ in range(8):  # more than the rows: the ring stops on the last one
+            device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
+            time.sleep(0.5)
+        last = wait_ui(device, "last row ringed at font scale 1.3",
+                       lambda d: layout_problem(d, last_row=True))
+        shots.append(capture_player(device, out, PLAYBACK_SHOTS[5],
+                                    f"font scale {FONT_SCALES[1]}: D-pad DOWN to the terminal row, fully visible, footer clear",
+                                    last, rows=menu_rows(last), ring=ring_rows(last), font_scale=FONT_SCALES[1]))
+        device.shell("input", "keyevent", "KEYCODE_BACK")
         acknowledge_capture(device)  # lets the test, and the activity, finish
         instrument.finish()
         return {
             "kind": "Android-local controlled input; NOT end-to-end Cast sender proof",
             "build": "debug APK (debuggable) with debug-only loopback cleartext network config; see smoke.apk_sha256",
-            "input": "adb shell input keyevent KEYCODE_MENU, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_CENTER on the emulator",
+            "input": "adb shell input keyevent KEYCODE_MENU, KEYCODE_DPAD_DOWN, KEYCODE_DPAD_CENTER, KEYCODE_BACK on the emulator",
             "feed": "scripts/fixtures/hls: ffmpeg lavfi test pattern and tones, 1 video, 2 audio (eng, spa), 2 WebVTT; "
                     "served from the runner's loopback through adb reverse; token random per run, never recorded",
             "feed_file_sha256": feed.digests(),

@@ -180,10 +180,14 @@ needs a hand-off the Cast LOAD would otherwise give (test reflection on the acti
 `127.0.0.1`), allowed only by `app/src/debug` (a debug-only network security config). No `main` source or release manifest changed.
 
 `05-playback` is taken after the player reports a position and rendered-frame count that advanced and two screencaps 2 s apart
-differ. `06-track-menu` follows a real `adb shell input keyevent KEYCODE_MENU` and shows the app's own dialog (two audio rows,
-subtitles off, two subtitle rows, default audio marked). `07-audio-switched` follows one D-pad DOWN (a ListView's selection, not
-focus) and CENTER and needs the player to report the second audio rendition selected and position and frames to advance by fresh
-samples after the switch; the activity stays open until the host touches a test-only acknowledgement file after the capture (120 s bound). `provenance.json` records the feed digests, request counts, key events and these
+differ. `06-track-menu` follows a real `adb shell input keyevent KEYCODE_MENU` and shows the app's own dialog (#849): AUDIO and SUBTITLES
+groups (Off first), language display names with the tag beside them, a check and "Selected" on the playing rows, and a separate
+focus ring on the D-pad row. Rows are found by content description (`<Group>: <label>, selected|not selected`) and the ring by
+`focused`. `07-audio-switched` follows one D-pad DOWN and CENTER and needs the player to report the second audio rendition selected and position and
+frames to advance by fresh samples; `08-track-menu-reopened-spanish` reopens the menu and shows Spanish selected. The host then
+sets font scale 1.3 and the test restarts the activity and plays again (position and frames gated again); `09-track-menu-font-1.3`
+and `10-track-menu-font-1.3-last-row` (D-pad DOWN to the terminal row, fully inside the scroll area, no "more below" footer)
+follow. The activity stays open between phases until the host touches a test-only acknowledgement file (120 s bound each). `provenance.json` records the feed digests, request counts, key events and these
 limits. They are the debuggable debug APK, not the release configuration of `01`–`04`; the Cast sender, the https LOAD check,
 the engine ladder, SRT and Play services are not exercised. Subtitle rendering is not shown (the app never selects a text track
 by default, and the dialog only lists them).

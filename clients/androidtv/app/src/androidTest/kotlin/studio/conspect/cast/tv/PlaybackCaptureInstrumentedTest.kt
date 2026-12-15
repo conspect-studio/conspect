@@ -83,6 +83,45 @@ class PlaybackCaptureInstrumentedTest {
         )
     }
 
+    private data class Started(val activity: Activity, val session: PlaybackSession, val player: ExoPlayer)
+
+    /** Start the real activity and its HLS session against the feed; returns once frames render. */
+    private fun startPlaying(load: ParsedLoad): Started {
+        val target = instrumentation.targetContext
+        val activity: Activity = instrumentation.startActivitySync(
+            Intent(target, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        assertTrue("MainActivity expected", activity is MainActivity)
+        val sessionField = MainActivity::class.java.getDeclaredField("session").apply { isAccessible = true }
+        val session = sessionField.get(activity) as PlaybackSession
+        onMain { session.start(load) }
+        var player: ExoPlayer? = null
+        waitFor("a player", 60) { player = onMain { session.player0 }; player != null }
+        val p = player!!
+        waitFor("playback to render frames", 90) {
+            val s = onMain { snapshot(p) }
+            s.state == Player.STATE_READY && s.positionMs > 1000 && s.rendered > 0
+        }
+        return Started(activity, session, p)
+    }
+
+    private fun awaitAck() {
+        val ack = ackFile()
+        waitFor("the host's capture acknowledgement", 120) { ack.exists() }
+        ack.delete()
+    }
+
+    private fun advancing(p: ExoPlayer): Pair<Snapshot, Snapshot> {
+        val first = onMain { snapshot(p) }
+        Thread.sleep(3000)
+        val second = onMain { snapshot(p) }
+        assertTrue("position must advance: ${first.positionMs} -> ${second.positionMs}",
+            second.positionMs - first.positionMs >= 2000)
+        assertTrue("rendered frames must advance: ${first.rendered} -> ${second.rendered}",
+            second.rendered > first.rendered)
+        return first to second
+    }
+
     @Test
     fun playsTheSyntheticFeedOpensTheTrackMenuAndSwitchesAudio() {
         val port = requireNotNull(args().getString("feedPort")).toInt()
@@ -90,30 +129,11 @@ class PlaybackCaptureInstrumentedTest {
         val load = ParsedLoad("http://127.0.0.1:$port", token) // the debug network config allows this host only
 
         ackFile().delete() // a stale acknowledgement never counts
-        val target = instrumentation.targetContext
-        val activity: Activity = instrumentation.startActivitySync(
-            Intent(target, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-        )
-        assertTrue("MainActivity expected", activity is MainActivity)
+        var started = startPlaying(load)
         try {
-            val sessionField = MainActivity::class.java.getDeclaredField("session").apply { isAccessible = true }
-            val session = sessionField.get(activity) as PlaybackSession
-            onMain { session.start(load) }
-
-            var player: ExoPlayer? = null
-            waitFor("a player", 60) { player = onMain { session.player0 }; player != null }
-            val p = player!!
-            waitFor("playback to render frames", 90) {
-                val s = onMain { snapshot(p) }
-                s.state == Player.STATE_READY && s.positionMs > 1000 && s.rendered > 0
-            }
-            val first = onMain { snapshot(p) }
-            Thread.sleep(3000)
-            val second = onMain { snapshot(p) }
-            assertTrue("position must advance: ${first.positionMs} -> ${second.positionMs}",
-                second.positionMs - first.positionMs >= 2000)
-            assertTrue("rendered frames must advance: ${first.rendered} -> ${second.rendered}",
-                second.rendered > first.rendered)
+            var p = started.player
+            var activity = started.activity
+            val (first, second) = advancing(p)
             assertEquals("two audio renditions", 2, second.audio)
             assertEquals("two subtitle renditions", 2, second.text)
             assertEquals("the default audio rendition plays", 0, second.selectedAudio)
@@ -129,8 +149,7 @@ class PlaybackCaptureInstrumentedTest {
             waitFor("the track menu to take window focus", 180) { !onMain { activity.hasWindowFocus() } }
             status("menu-open")
 
-            // The host sends one D-pad DOWN (a ListView opens on its first row, so DOWN moves its selection to the
-            // second audio row) and CENTER. The player must then really select the second audio track.
+            // The host sends one D-pad DOWN (the focus ring moves to the second audio row) and CENTER.
             waitFor("the second audio track to be selected", 180) { onMain { snapshot(p).selectedAudio } == 1 }
             waitFor("the dialog to close", 30) { onMain { activity.hasWindowFocus() } }
             val atSwitch = onMain { snapshot(p) }
@@ -149,11 +168,35 @@ class PlaybackCaptureInstrumentedTest {
             )
             // The activity stays open until the host has taken its screenshot and touched the acknowledgement file
             // (`run-as` the debug target package), or 120 s pass. Nothing here is read from the app or the network.
-            val ack = ackFile()
-            waitFor("the host's capture acknowledgement", 120) { ack.exists() }
-            ack.delete()
-        } finally {
+            awaitAck()
+
+            // Reopened after the Spanish switch: the menu must show the new selection and the audio must stay Spanish.
+            waitFor("the reopened track menu to take window focus", 180) { !onMain { activity.hasWindowFocus() } }
+            assertEquals("the switched audio is still selected", 1, onMain { snapshot(p).selectedAudio })
+            status("menu-reopened")
+            waitFor("the reopened dialog to close", 60) { onMain { activity.hasWindowFocus() } }
+            assertEquals("closing the menu does not change audio", 1, onMain { snapshot(p).selectedAudio })
+            status("menu-closed")
+
+            // The host raises the font scale (a configuration change recreates the activity), then acknowledges.
+            awaitAck()
             activity.finish()
+            waitFor("the old activity to be destroyed", 30) { onMain { activity.isDestroyed } }
+            started = startPlaying(load)
+            p = started.player
+            activity = started.activity
+            val (e1, e2) = advancing(p)
+            status(
+                "playing-enlarged",
+                "position_ms_1" to "${e1.positionMs}", "position_ms_2" to "${e2.positionMs}",
+                "frames_1" to "${e1.rendered}", "frames_2" to "${e2.rendered}",
+            )
+            waitFor("the enlarged track menu to take window focus", 180) { !onMain { activity.hasWindowFocus() } }
+            status("menu-open-enlarged")
+            // The host walks DOWN to the last row and captures, then closes the dialog with BACK and acknowledges.
+            awaitAck()
+        } finally {
+            started.activity.finish()
         }
     }
 }
