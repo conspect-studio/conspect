@@ -206,10 +206,32 @@ class TrackMenuDialog(private val activity: Activity) {
 
         fun windowBottom() = TrackMenu.visibleBottom(spans(), list.height, height, scrollY)
 
+        init {
+            // Every move is a synchronous scrollTo from current geometry. The framework's animated paths (e.g. the one
+            // onSizeChanged starts before the new layout exists) would otherwise run on and overwrite a corrected position.
+            isSmoothScrollingEnabled = false
+        }
+
+        private fun focusedRow(): View? {
+            var row = findFocus()
+            while (row != null && row.parent !== list) row = row.parent as? View
+            return row
+        }
+
+        /** Move input focus to a row wholly inside the current window (the focused one if it already is). */
+        private fun focusVisibleRow() {
+            val bottom = windowBottom()
+            fun whole(v: View) = v.isFocusable && v.top >= scrollY && v.bottom <= bottom
+            focusedRow()?.takeIf(::whole)?.let { return }
+            (0 until list.childCount).map { list.getChildAt(it) }.firstOrNull(::whole)?.requestFocus()
+        }
+
         private fun pageTo(forward: Boolean): Boolean {
             val target = TrackMenu.pageTarget(spans(), list.height, height, scrollY, forward)
             if (target == scrollY) return false
-            smoothScrollTo(0, target)
+            scrollTo(0, target)
+            clip()
+            focusVisibleRow()
             return true
         }
 
