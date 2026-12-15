@@ -231,4 +231,71 @@ class ShellScreenTest {
         assertTrue(Contrast.ratio(ShellScreen.MUTED, ShellScreen.CARD) >= 4.5)
         assertTrue(Contrast.ratio(ShellScreen.ACCENT, ShellScreen.BG) >= 4.5)
     }
+
+    private fun selectedLong(): Pair<LinkState, InstanceOffer> {
+        val inst = InstanceOffer("I".repeat(256), "L".repeat(256), setOf(Right.SCREEN, Right.CAMERA))
+        return LinkState(grant = Grant("a@example.test", "Org", listOf(inst)), inventory = LinkFixtures.inventory,
+            selected = setOf(SourceKey(inst.id, SourceKind.CAMERA))) to inst
+    }
+
+    @Test fun startOpensCancelFirstConfirmationAndEmitsNothingOnCancelOrChange() {
+        RuntimeEnvironment.setFontScale(2f)
+        val ev = mutableListOf<LinkEvent>()
+        val (st, inst) = selectedLong()
+        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) { ev += it }; s.render(st, false)
+        val start = all(s.root).filterIsInstance<Button>().first { it.text == "Start" }
+        assertTrue(start.contentDescription.toString().contains(inst.label) && start.contentDescription.toString().contains(inst.id))
+        start.performClick()
+        assertTrue(ev.isEmpty())
+        val d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        assertTrue(d.isShowing)
+        val ok = d.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+        val msg = all(d.window!!.decorView).filterIsInstance<TextView>().joinToString("\n") { it.text }
+        assertTrue(msg.contains(inst.label) && msg.contains(inst.id) && msg.contains("Camera"))
+        d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+        assertTrue(ev.isEmpty())
+        // A rebuild (state change) closes any open confirmation without an effect.
+        start.performClick(); val d2 = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        s.render(st.copy(selected = emptySet()), false)
+        assertFalse(d2.isShowing); assertTrue(ev.isEmpty())
+        assertFalse(ok.isEnabled)
+    }
+
+    @Test fun confirmedStartCommitsOnlyForTheShownSelection() {
+        val ev = mutableListOf<LinkEvent>()
+        val st = LinkMachine.reduce(LinkFixtures.linked(), LinkEvent.Select(LinkFixtures.camera, true)).state
+        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) { ev += it }; s.render(st, false)
+        all(s.root).filterIsInstance<Button>().first { it.text == "Start" }.performClick()
+        val d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        val ok = d.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+        // Short body: fully visible on layout, so the final action becomes available.
+        val sv = targetScroll(d)
+        sv.measure(View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY))
+        sv.layout(0, 0, 600, 900); sv.viewTreeObserver.dispatchOnGlobalLayout()
+        assertTrue(ok.isEnabled)
+        ok.performClick(); org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals(listOf<LinkEvent>(LinkEvent.Start("inst-a", true)), ev)
+    }
+
+    @Test fun confirmationFinalActionNeedsTheWholeTargetViewed() {
+        RuntimeEnvironment.setFontScale(2f)
+        val (st, _) = selectedLong()
+        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) {}; s.render(st, false)
+        all(s.root).filterIsInstance<Button>().first { it.text == "Start" }.performClick()
+        val d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        val ok = d.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+        val sv = targetScroll(d)
+        sv.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(60, View.MeasureSpec.EXACTLY))
+        sv.layout(0, 0, 320, 60); sv.viewTreeObserver.dispatchOnGlobalLayout()
+        val total = sv.getChildAt(0).height
+        assertTrue("total=$total", total > 60); assertFalse(ok.isEnabled)
+        sv.scrollTo(0, total) // jumping to the end skips the target's top
+        assertFalse(ok.isEnabled)
+        var y = 0; while (y <= total) { sv.scrollTo(0, y); y += 60 }
+        assertTrue(ok.isEnabled)
+    }
+}
+private fun targetScroll(d: android.app.AlertDialog): android.widget.ScrollView {
+    fun all(v: View): List<View> = listOf(v) + ((v as? ViewGroup)?.let { g -> (0 until g.childCount).flatMap { all(g.getChildAt(it)) } } ?: emptyList())
+    return all(d.window!!.decorView).filterIsInstance<android.widget.ScrollView>().first { sv -> all(sv).any { it.tag == "target" } }
 }

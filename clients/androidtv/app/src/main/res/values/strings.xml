@@ -73,4 +73,7 @@
     <string name="shell_selected_not_started">%1$s is chosen but not running. Nothing starts until you press Start.</string>
     <string name="shell_running">%1$s is sharing to this destination now. Press Stop to end it.</string>
     <string name="shell_label_start_to">Start will share to</string>
+    <string name="shell_start_confirm_title">Start sharing?</string>
+    <string name="shell_start_confirm_sources">Sharing: %1$s. Nothing else on this device is used.</string>
+    <string name="shell_start_confirm_target">To: %1$s\nID: %2$s</string>
 </resources>

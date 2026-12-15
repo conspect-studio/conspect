@@ -81,6 +81,7 @@ class ShellScreen(
     /** [reviewing] shows the exact-rights approval; otherwise a pending link shows a card that opens it. */
     fun render(s: LinkState, reviewing: Boolean) {
         detach()
+        current = s
         root.removeAllViews(); accept = null; rejectButton = null; scrollView = null
         val scroll = ScrollView(context).apply { isFillViewport = true; isVerticalScrollBarEnabled = true }
         scrollView = scroll
@@ -269,14 +270,57 @@ class ShellScreen(
         } else {
             val dest = g.instances.firstOrNull { it.id == s.destination }
             if (dest != null) right.addView(card(R.string.shell_label_start_to, context.getString(R.string.shell_instance_id, dest.label, dest.id), null, bold = true))
-            val start = button(context.getString(R.string.shell_start), primary = true) { dest?.let { sink(LinkEvent.Start(it.id, true)) } }
+            val chosen = s.selected.filter { it.instanceId == s.destination }.map { it.kind }.toSet()
+            val start = button(context.getString(R.string.shell_start), primary = true) { dest?.let { confirmStart(it, chosen) } }
             start.isEnabled = captureAvailable && dest != null
+            // The short pinned label keeps the target in its accessible name.
+            if (dest != null) start.contentDescription = context.getString(R.string.shell_start_to, dest.label, dest.id)
             if (!captureAvailable) text(right, R.string.shell_capture_unavailable)
             action(bar, button(context.getString(R.string.shell_forget)) {
                 confirm(R.string.shell_forget_title, context.getString(R.string.shell_forget_body, g.instances.joinToString("; ") { "${it.label} (${it.id})" }), R.string.shell_forget_confirm) { sink(LinkEvent.Forget) }
             })
             action(bar, start)
         }
+    }
+
+    private var current = LinkState()
+    private var startDialog: AlertDialog? = null
+
+    /**
+     * Start asks first. The dialog shows the exact label, ID and chosen sources in a scrolling body; its Start button
+     * stays disabled until the whole destination block has been in view, and it commits only if the selection is
+     * still the one it showed. Cancel (focused first), a rebuild or any change emits nothing.
+     */
+    private fun confirmStart(dest: InstanceOffer, sources: Set<SourceKind>) {
+        startDialog?.dismiss()
+        val names = sources.joinToString(" + ") { context.getString(if (it == SourceKind.CAMERA) R.string.shell_camera else R.string.shell_microphone) }
+        val target = tv(context.getString(R.string.shell_start_confirm_target, dest.label, dest.id), 18f, FG, true).apply { tag = "target" }
+        val what = tv(context.getString(R.string.shell_start_confirm_sources, names), 16f, MUTED, false)
+        val col = column().apply { setPadding(dp(20), dp(8), dp(20), dp(8)); addView(what); addView(target) }
+        val scroll = ScrollView(context).apply { addView(col) }
+        val d = AlertDialog.Builder(context, R.style.ShellDialog).setTitle(R.string.shell_start_confirm_title).setView(scroll)
+            .setNegativeButton(R.string.shell_cancel, null)
+            .setPositiveButton(R.string.shell_start) { _, _ ->
+                val c = current
+                val same = c.destination == dest.id &&
+                    c.selected.filter { it.instanceId == dest.id }.map { it.kind }.toSet() == sources && c.active == null
+                if (same) sink(LinkEvent.Start(dest.id, true))
+            }.create()
+        d.setOnDismissListener { if (startDialog === d) startDialog = null }
+        startDialog = d
+        d.show()
+        val cancel = d.getButton(AlertDialog.BUTTON_NEGATIVE); val ok = d.getButton(AlertDialog.BUTTON_POSITIVE)
+        for (b in listOfNotNull(cancel, ok)) { b.isAllCaps = false; b.setTextColor(if (b === ok) ON_PRIMARY else FG); b.background = ring(b === ok); b.minHeight = dp(48) }
+        ok.isEnabled = false
+        val seen = Coverage(); val key = ReviewItem(ReviewKind.INSTANCE, dest.id)
+        fun check() {
+            if (startDialog !== d) return
+            seen.observe(key, target.height, scroll.scrollY - col.top - target.top, scroll.scrollY + scroll.height - col.top - target.top)
+            if (seen.isRead(key)) ok.isEnabled = true
+        }
+        scroll.setOnScrollChangeListener { _, _, _, _, _ -> check() }
+        scroll.viewTreeObserver.addOnGlobalLayoutListener { check() }
+        cancel?.requestFocus()
     }
 
     /** Dark, Cancel-first confirmation; the action needs a second, deliberate choice. */
@@ -301,6 +345,7 @@ class ShellScreen(
     /** Unregisters the review tracker and invalidates every callback it handed out. Safe to call repeatedly. */
     fun detach() {
         generation++
+        startDialog?.dismiss(); startDialog = null
         detachTracker?.invoke(); detachTracker = null
     }
 
