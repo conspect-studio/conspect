@@ -74,31 +74,29 @@ TEXT = {
     "start": "Start",
     "sharing": "Sharing",
     "running": "is sharing to this destination now. Press Stop to end it.",
-    "start_to": "Start will share to",
+    "start_to": "Will share to",
     "start_title": "Start sharing?",
     "start_sources": "Sharing: Microphone. Nothing else on this device is used.",
     "start_target": "To: Studio A (fixture) ID: fx-a",
 }
-# Approval body per column in reading order, one entry per TextView (labels upper-cased by the app, whitespace
-# normalised). Phone and tablet use one column; TV puts identity and the notes left and instances/rights right.
+# The approval body, one entry per TextView (labels are separate small upper-case TextViews; whitespace normalised).
+# Phone and tablet read as one column. TV is one summary panel: identity across the top (account left, organisation
+# right), then one row per instance with the instance on the left and its rights on the right, then the default-off note.
 TICK = "\u2713"
-APPROVAL_COLUMN_LEFT = (
-    "Approve this link?",
-    "Read every line. Accept stays off until all of it has been shown.",
-    "APPROVED BY ops@example.test",
-    "ORGANISATION Example Org (fixture)",
-)
-APPROVAL_COLUMN_RIGHT = (
-    "INSTANCE Studio A (fixture) ID: fx-a",
-    f"THIS DEVICE MAY {TICK} Show screens (receive)",
-    f"{TICK} Share camera (send), asking first",
-    f"{TICK} Share microphone (send), asking first",
-    "INSTANCE Studio B (fixture) ID: fx-b",
-    f"THIS DEVICE MAY {TICK} Show screens (receive)",
-)
+MAY = "THIS DEVICE MAY"
+INSTANCE_A = "Studio A (fixture) ID: fx-a"
+INSTANCE_B = "Studio B (fixture) ID: fx-b"
+SCREENS, CAMERA, MIC = (f"{TICK} Show screens (receive)", f"{TICK} Share camera (send), asking first",
+                        f"{TICK} Share microphone (send), asking first")
 APPROVAL_NOTE = TEXT["default_off"]
-APPROVAL_SEQUENCE = APPROVAL_COLUMN_LEFT + (APPROVAL_NOTE,) + APPROVAL_COLUMN_RIGHT  # TV reading order (left, then right)
-APPROVAL_SEQUENCE_ONE_COLUMN = APPROVAL_COLUMN_LEFT + APPROVAL_COLUMN_RIGHT + (APPROVAL_NOTE,)
+TITLE_ROWS = ("Approve this link?", "Read every line. Accept stays off until all of it has been shown.")
+APPROVAL_COLUMN_LEFT = TITLE_ROWS + ("APPROVED BY", "ops@example.test")
+APPROVAL_COLUMN_RIGHT = ("ORGANISATION", "Example Org (fixture)", MAY, SCREENS, CAMERA, MIC, MAY, SCREENS)
+TV_LEFT = APPROVAL_COLUMN_LEFT + ("INSTANCE", INSTANCE_A, "INSTANCE", INSTANCE_B, APPROVAL_NOTE)
+TV_RIGHT = APPROVAL_COLUMN_RIGHT
+APPROVAL_SEQUENCE = TV_LEFT + TV_RIGHT  # TV reading order (left column, then right)
+APPROVAL_SEQUENCE_ONE_COLUMN = APPROVAL_COLUMN_LEFT + ("ORGANISATION", "Example Org (fixture)",
+    "INSTANCE", INSTANCE_A, MAY, SCREENS, CAMERA, MIC, "INSTANCE", INSTANCE_B, MAY, SCREENS, APPROVAL_NOTE)
 HINT = "Accept turns on once every line above has been shown."
 ADB_HOST = "127.0.0.1"
 ADB_PORT = 15037  # private adb server port for this run; the default 5037 is never used or killed
@@ -119,13 +117,14 @@ OPTIONAL_SHOT = "approval-intermediate"  # exists only when the body needed scro
 def expected_shots(form: str, with_optional: bool = False) -> list[str]:
     def approval(tag: str) -> list[str]:
         mid = [f"{tag}-{OPTIONAL_SHOT}"] if with_optional else []
-        return [f"{tag}-pending-card", f"{tag}-approval-initial", *mid, f"{tag}-approval-final", f"{tag}-after-back-pending"]
+        focus = [f"{tag}-focus-reject", f"{tag}-focus-accept"] if form == "tv" else []
+        return [f"{tag}-pending-card", f"{tag}-approval-initial", *mid, f"{tag}-approval-final", *focus, f"{tag}-after-back-pending"]
 
     names = ["release-unlinked", *approval("100")]
     if PROFILES[form]["large_text"]:
         names += approval("200")
     names += ["linked-top", "denied", "clear-block-confirm", "clear-block-cancelled", "clear-block-cleared",
-              "start-confirm", "start-cancelled", "forget-confirm", "forget-cancelled", "forget-forgotten", "fixture-sharing-state"]
+              "will-share-to", "start-confirm", "start-cancelled", "forget-confirm", "forget-cancelled", "forget-forgotten", "fixture-sharing-state"]
     return [f"{form}-{n}.png" for n in names]
 
 
@@ -134,6 +133,8 @@ NOT_CLAIMED = [
     "The fixture-sharing-state capture is a presentation-only fixture: no camera or microphone was opened or streamed, and it is never labelled as real sharing.",
     "Not end-to-end proof of the approved screen route or a locally enabled source (gate 2 stays open).",
     "The release APK carries a throwaway test signature; it is not the Play-signed or Play-delivered build.",
+    "On TV the approval is one summary panel with the actions at the end of the content, not a pinned footer; focus is shown on "
+    "Review, then Reject (D-pad Down), then Accept (D-pad Right), and OK/Enter is never sent.",
     "Accept is never pressed on any form: a TV press needs a fresh, non-repeat key down and up after at least 1 s of focus dwell "
     "(NOT a held OK) and was not validated safely here, so no TV approval automation exists; this limit stands.",
     "The fixture-sharing-state capture is a presented fixture state only: no camera or microphone was opened, the app "
@@ -164,7 +165,7 @@ def ui_nodes(hierarchy: str) -> list[dict]:
             continue
         left, top, right, bottom = map(int, box.groups())
         out.append({"text": re.sub(r"[ \u00a0]+", " ", node.get("text", "")), "class": node.get("class", ""),
-                    "id": node.get("resource-id", ""),
+                    "id": node.get("resource-id", ""), "focused": node.get("focused") == "true",
                     "enabled": node.get("enabled") == "true", "box": (left, top, right, bottom)})
     return out
 
@@ -180,6 +181,21 @@ def is_linked(nodes: list[dict]) -> bool:
 
 def button(nodes: list[dict], label: str) -> dict | None:
     return next((n for n in nodes if n["text"].casefold() == label.casefold() and n["class"].endswith("Button")), None)
+
+
+def focus_label(nodes: list[dict]) -> str:
+    """What holds D-pad focus in the dump: a button's own label, "review-panel" for the focused scroller, else "none"."""
+    for n in nodes:
+        if n["focused"] and n["class"].endswith("Button"):
+            return norm(n["text"])
+    return "review-panel" if any(n["focused"] and n["class"].endswith("ScrollView") for n in nodes) else "none"
+
+
+def instance_rows_aligned(nodes: list[dict]) -> bool:
+    """TV: each INSTANCE label shares its row (same top) with the THIS DEVICE MAY label of its own rights. Vacuous if none visible."""
+    inst = sorted(n["box"][1] for n in nodes if norm(n["text"]) == "INSTANCE")
+    may = sorted(n["box"][1] for n in nodes if norm(n["text"]) == MAY)
+    return len(inst) == len(may) and all(abs(a - b) <= 6 for a, b in zip(inst, may))
 
 
 def center(node: dict) -> tuple[int, int]:
@@ -216,7 +232,7 @@ def expected_columns(tv: bool) -> list[list[str]]:
     """Expected rows per scrolling column. TV: identity then the default-off note on the left, instances and rights on
     the right (the note is the last child of the left list). One column elsewhere."""
     if tv:
-        return [[norm(t) for t in APPROVAL_COLUMN_LEFT + (APPROVAL_NOTE,)], [norm(t) for t in APPROVAL_COLUMN_RIGHT]]
+        return [[norm(t) for t in TV_LEFT], [norm(t) for t in TV_RIGHT]]
     return [[norm(t) for t in APPROVAL_SEQUENCE_ONE_COLUMN]]
 
 
@@ -244,9 +260,11 @@ class RowCoverage:
             if not fits:
                 raise cc.fail(f"approval column {c} shows rows that are not a window of the expected rows: {view}")
             later = [i for i in fits if i >= self.start[c]] or fits
-            at = min(later, key=lambda i: (len(set(range(i, i + n)) - self.covered[c]), i))
-            self.covered[c] |= set(range(at, at + n))
-            self.start[c] = at
+            # An ambiguous window (a repeated label or right) credits only the rows common to every place it could be.
+            common = set.intersection(*(set(range(i, i + n)) for i in later))
+            self.covered[c] |= common
+            if len(later) == 1:
+                self.start[c] = later[0]
 
     def problem(self) -> str:
         missing = [self.expected[c][i] for c in range(len(self.expected)) for i in range(len(self.expected[c]))
@@ -529,7 +547,7 @@ class Driver:
         """
         tv = self.form == "tv"
         width, height = self.size()
-        split = width // 2 if tv else None
+        split = width * 2 // 5 if tv else None  # TV right column starts near mid-screen; left content near the margin
         state = f"fixture approval, font scale {scale}, "
         first = self.shot(f"{tag}-approval-initial", component, state + "first screenful: title shown, Reject and Accept present",
                           lambda n: TEXT["approve_title"] in body_texts(n) and button(n, TEXT["accept"]) is not None
@@ -592,8 +610,36 @@ class Driver:
                           approval_ok(width, height), {"accept_enabled_in_first_screenful": bool(accept0["enabled"]),
                           "read_steps": steps, "rows_in_order": observed, "action_layout": layout,
                           "intermediate_shot": intermediate, "controls_stable": True, "font_scale": scale,
+                          "focus_at_final": focus_label(self.dump()),
+                          "tv_instance_rows_aligned": instance_rows_aligned(nodes) if tv else None,
                           "coverage_proof": COVERAGE_PROOF})
+        if tv:
+            self.tv_focus_path(component, tag, state)
         return final
+
+    def tv_focus_path(self, component: str, tag: str, state: str) -> None:
+        """The real TV key path with visible focus: Down from Review to Reject, then Right to Accept. Accept is never pressed.
+
+        Only D-pad Down and Right are sent, each a single press, never OK or Enter. Each step must report the expected
+        focused control, and Accept must be enabled before Right can land on it. Accept's 1 s hold guard and its press
+        are deliberately not exercised: a safe press needs a fresh non-repeat key down and up after >= 1 s of focus dwell
+        (not a held OK) and a verified fixture workflow, which is not available here, so the limit is recorded.
+        """
+        for _ in range(SEEK_STEPS):
+            self.device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
+            time.sleep(1)
+            self.foreground(component)
+            if focus_label(self.dump()) == TEXT["reject"]:
+                break
+        else:
+            raise cc.fail("D-pad Down never moved focus to Reject")
+        self.shot(f"{tag}-focus-reject", component, state + "D-pad Down reached Reject: it holds visible focus, Accept not pressed",
+                  lambda n: focus_label(n) == TEXT["reject"] and (b := button(n, TEXT["accept"])) is not None and b["enabled"],
+                  {"focus": TEXT["reject"], "keys_sent": ["KEYCODE_DPAD_DOWN"]})
+        self.device.shell("input", "keyevent", "KEYCODE_DPAD_RIGHT")
+        self.shot(f"{tag}-focus-accept", component, state + "D-pad Right reached enabled Accept: it holds visible focus, NOT pressed",
+                  lambda n: focus_label(n) == TEXT["accept"] and (b := button(n, TEXT["accept"])) is not None and b["enabled"],
+                  {"focus": TEXT["accept"], "keys_sent": ["KEYCODE_DPAD_DOWN", "KEYCODE_DPAD_RIGHT"], "accept_pressed": False})
 
 
 def action_layout(accept: dict, reject: dict) -> str:
@@ -677,6 +723,16 @@ def start_dialog_ok(nodes: list[dict]) -> bool:
             and norm(ids.get("android:id/button1", "")).casefold() == TEXT["start"].casefold())
 
 
+DESTINATION_CARD = "WILL SHARE TO Studio A (fixture) ID: fx-a"
+
+
+def destination_card_ok(nodes: list[dict]) -> bool:
+    """The destination card (exact label and target) with Start offered and nothing running."""
+    return (any(norm(n["text"]) == DESTINATION_CARD for n in nodes) and button(nodes, TEXT["start"]) is not None
+            and not has_text(nodes, TEXT["running"]) and button(nodes, TEXT["stop"]) is None and no_dialog(nodes)
+            and not has_text(nodes, TEXT["unlinked_title"]))
+
+
 def started_nothing_ok(nodes: list[dict]) -> bool:
     """Back on the linked screen after Cancel: no dialog, no sharing or running copy, no Stop, the Start button still offered."""
     return (not has_text(nodes, TEXT["unlinked_title"]) and not has_text(nodes, TEXT["start_title"])
@@ -732,6 +788,9 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
              "after confirming: Conspect's block removed, camera back to its off default, still linked; no source opened",
              linked_cleared_ok, seek=True)
     # Start dialog, fixture only: Cancel is chosen, so no start is ever issued and nothing is claimed as sharing.
+    drv.shot(f"{f}-will-share-to", FIXTURE,
+             "FIXTURE-ONLY destination card: the exact target Start would share to; Start offered, nothing running",
+             destination_card_ok, seek=True)
     drv.tap(drv.reveal(FIXTURE, TEXT["start"]))
     nodes = drv.shot(f"{f}-start-confirm", FIXTURE,
                      "FIXTURE-ONLY Start confirmation: visible target and chosen source, Cancel first; Start is never confirmed, "

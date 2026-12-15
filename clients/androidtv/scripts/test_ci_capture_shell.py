@@ -117,11 +117,12 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(strings["shell_start_confirm_target"].replace("\\n", " ").replace("%1$s", "Studio A (fixture)").replace("%2$s", "fx-a"),
                          cs.TEXT["start_target"])
         self.assertTrue(strings["shell_off_default"].startswith("%1$s is off"))
-        for key, name in (("shell_right_screen", cs.APPROVAL_COLUMN_RIGHT[1].split(cs.TICK + " ")[1]),
-                          ("shell_right_camera", cs.APPROVAL_COLUMN_RIGHT[2].split(cs.TICK + " ")[1]),
-                          ("shell_right_mic", cs.APPROVAL_COLUMN_RIGHT[3].split(cs.TICK + " ")[1])):
-            self.assertEqual(strings[key], name)
-        self.assertEqual(f"APPROVED BY {'ops@example.test'}", cs.APPROVAL_COLUMN_LEFT[2])
+        for key, name in (("shell_right_screen", cs.SCREENS), ("shell_right_camera", cs.CAMERA), ("shell_right_mic", cs.MIC)):
+            self.assertEqual(strings[key], name.split(cs.TICK + " ")[1])
+        self.assertEqual(strings["shell_label_approved_by"].upper(), "APPROVED BY")
+        self.assertEqual(strings["shell_label_org"].upper(), "ORGANISATION")
+        self.assertEqual(strings["shell_label_instance"].upper(), "INSTANCE")
+        self.assertEqual(f'{strings["shell_label_start_to"].upper()} Studio A (fixture) ID: fx-a', cs.DESTINATION_CARD)
         self.assertEqual(strings["shell_label_may"].upper(), "THIS DEVICE MAY")
 
     def test_fixture_activity_exists_only_in_debug_manifest(self):
@@ -178,9 +179,9 @@ class ReadingTests(unittest.TestCase):
         # because the right column holds the instances. All expected rows were present, in order.
         left, right = cs.expected_columns(True)
         cov = cs.RowCoverage(True)
-        cov.observe([left[:4], right[:3]])
+        cov.observe([left[:6], right[:3]])
         self.assertIn("not yet observed", cov.problem())
-        cov.observe([left[2:], right[2:]])
+        cov.observe([left[4:], right[2:]])
         self.assertEqual(cov.problem(), "")
         self.assertEqual(cov.observed(), left + right)
 
@@ -188,15 +189,19 @@ class ReadingTests(unittest.TestCase):
         left, right = cs.expected_columns(True)
         cov = cs.RowCoverage(True)
         cov.observe([left[:4], right[:3]])
-        self.assertIn(left[4], cov.problem())
-        self.assertIn(right[5], cov.problem())
+        self.assertIn(left[-1][:20], cov.problem())
+        self.assertIn(right[-1][:10], cov.problem())
 
-    def test_repeated_right_is_not_double_credited(self):
-        right = cs.expected_columns(True)[1]
-        self.assertEqual(right[1], right[5])
-        cov = cs.RowCoverage(True)
-        cov.observe([[], [right[5]]])
-        self.assertEqual(len(cov.covered[1]), 1)
+    def test_ambiguous_repeated_rows_credit_only_what_every_placement_shares(self):
+        exp = cs.expected_columns(False)[0]
+        screens = exp.index(cs.norm(cs.SCREENS))
+        cov = cs.RowCoverage(False)
+        cov.observe([[cs.norm(cs.SCREENS)]])      # appears twice (instance A and B): ambiguous alone
+        self.assertEqual(cov.covered[0], set())
+        cov.observe([[cs.norm(cs.MAY), cs.norm(cs.SCREENS)]])
+        self.assertEqual(cov.covered[0], set())   # the pair also repeats
+        cov.observe([[cs.norm(cs.INSTANCE_A), cs.norm(cs.MAY), cs.norm(cs.SCREENS)]])
+        self.assertTrue({screens - 2, screens - 1, screens} <= cov.covered[0])
 
     def test_body_texts_orders_top_to_bottom_and_skips_buttons(self):
         nodes = cs.ui_nodes(dump(("B", "android.widget.TextView", True, "[0,50][9,60]"),
@@ -205,9 +210,12 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(cs.body_texts(nodes), ["A", "B"])
 
     def test_every_form_has_an_exact_shot_set(self):
-        self.assertEqual(len(cs.expected_shots("phone")), 20)
-        self.assertEqual(len(cs.expected_shots("tablet")), 16)
-        self.assertEqual(len(cs.expected_shots("phone", True)), 22)
+        self.assertEqual(len(cs.expected_shots("phone")), 21)
+        self.assertEqual(len(cs.expected_shots("tablet")), 17)
+        self.assertEqual(len(cs.expected_shots("tv")), 19)
+        self.assertEqual(len(cs.expected_shots("phone", True)), 23)
+        self.assertTrue(all(any(k in n for n in cs.expected_shots("tv")) for k in ("focus-reject", "focus-accept", "will-share-to")))
+        self.assertFalse(any("focus-" in n for n in cs.expected_shots("phone")))
         self.assertTrue(any("200-approval-final" in n for n in cs.expected_shots("phone")))
         self.assertFalse(any("200-" in n for n in cs.expected_shots("tablet")))
         self.assertTrue(cs.any_optional_subset("phone", cs.expected_shots("phone")))
