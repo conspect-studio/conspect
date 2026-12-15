@@ -392,6 +392,33 @@ def _bounds(node) -> tuple[int, int, int, int]:
     return tuple(int(v) for v in re.findall(r"\d+", node.get("bounds", "[0,0][0,0]")))
 
 
+def enlarged_menu_problem(hierarchy: str) -> str:
+    """Enlarged text may genuinely overflow, so rows below the viewport may be absent: only the frame is required."""
+    nodes = _nodes(hierarchy)
+    texts = {node.get("text") for node in nodes}
+    if "Tracks" not in texts or "AUDIO" not in texts:
+        return "no 'Tracks' title or AUDIO header"
+    if not menu_rows(hierarchy):
+        return "no track rows"
+    return ""
+
+
+def row_fit_problem(fit: dict[str, str]) -> str:
+    """"" when the final Spanish subtitle row (exact, not the last visible one) is focused and wholly inside the scroll
+    viewport and above the footer, by the instrumentation's own view bounds."""
+    if not fit["row"].startswith("Subtitles: Spanish"):
+        return f"measured row is {fit['row']!r}, not the final Spanish subtitle row"
+    if fit["row_focused"] != "true":
+        return "the final Spanish subtitle row does not hold the focus"
+    top, bottom, v_top, v_bottom, footer = (int(fit[k]) for k in
+                                            ("row_top", "row_bottom", "viewport_top", "viewport_bottom", "footer_top"))
+    if top < v_top or bottom > v_bottom:
+        return f"row {top}-{bottom} is outside the viewport {v_top}-{v_bottom}"
+    if bottom > footer:
+        return f"row bottom {bottom} overlaps the footer at {footer}"
+    return ""
+
+
 def layout_problem(hierarchy: str, *, last_row: bool = False) -> str:
     """"" when the focused row is fully inside the dialog's scroll area (below the title, above any footer) and, for
     the terminal case, is the last row with no 'more below' footer left. Works on a uiautomator dump only."""
@@ -535,8 +562,11 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
             if b"Success" not in device.checked("install", "-r", str(apks / name), timeout=es.INSTALL_TIMEOUT):
                 raise fail(f"install of {name} did not report Success")
         device.checked("reverse", f"tcp:{feed.port}", f"tcp:{feed.port}")
+        set_font_scale(device, FONT_SCALES[0])  # the idle captures leave 1.3 set: reset before the first playback
         instrument = Instrument(device, feed.port, feed.token)
         playing = instrument.wait_phase("playing")
+        if float(playing["font_scale"]) != float(FONT_SCALES[0]):
+            raise fail(f"activity effective font scale is {playing['font_scale']}, expected {FONT_SCALES[0]}")
         if not (int(playing["position_ms_2"]) - int(playing["position_ms_1"]) >= 2000
                 and int(playing["frames_2"]) > int(playing["frames_1"])
                 and (playing["audio_tracks"], playing["text_tracks"], playing["selected_audio"]) == ("2", "2", "0")):
@@ -600,20 +630,29 @@ def playback_captures(device: Device, out: pathlib.Path, apks: pathlib.Path, run
         if not (int(enlarged["position_ms_2"]) - int(enlarged["position_ms_1"]) >= 2000
                 and int(enlarged["frames_2"]) > int(enlarged["frames_1"])):
             raise fail(f"playback after the enlarged-text restart did not advance: {enlarged}")
+        if float(enlarged["font_scale"]) != float(FONT_SCALES[1]):
+            raise fail(f"activity effective font scale is {enlarged['font_scale']}, expected {FONT_SCALES[1]}")
         device.shell("input", "keyevent", "KEYCODE_MENU")
         instrument.wait_phase("menu-open-enlarged", 60)
-        big = wait_ui(device, "track menu at font scale 1.3", lambda d: menu_problem(d) or layout_problem(d))
+        big = wait_ui(device, "track menu at font scale 1.3", lambda d: enlarged_menu_problem(d) or layout_problem(d))
         shots.append(capture_player(device, out, PLAYBACK_SHOTS[4],
                                     f"track menu at font scale {FONT_SCALES[1]}, ringed row inside the scroll area", big,
                                     rows=menu_rows(big), ring=ring_rows(big), font_scale=FONT_SCALES[1]))
-        for _ in range(8):  # more than the rows: the ring stops on the last one
+        for _ in range(8):  # more than the rows: the ring stops on the last one (genuine overflow is allowed)
             device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
             time.sleep(0.5)
-        last = wait_ui(device, "last row ringed at font scale 1.3",
-                       lambda d: layout_problem(d, last_row=True))
+        acknowledge_capture(device)  # the test now measures the exact final Spanish subtitle row
+        fit = instrument.wait_phase("last-row", 60)
+        problem = row_fit_problem(fit)
+        if problem:
+            raise fail(f"font scale {FONT_SCALES[1]} last row: {problem}")
+        last = wait_ui(device, "last row at font scale 1.3", lambda d: "" if "Subtitles: Spanish" in d else "not shown")
         shots.append(capture_player(device, out, PLAYBACK_SHOTS[5],
-                                    f"font scale {FONT_SCALES[1]}: D-pad DOWN to the terminal row, fully visible, footer clear",
-                                    last, rows=menu_rows(last), ring=ring_rows(last), font_scale=FONT_SCALES[1]))
+                                    f"font scale {FONT_SCALES[1]}: D-pad DOWN to the final Spanish subtitle row, inside the "
+                                    "scroll viewport and clear of the footer (view bounds from instrumentation)",
+                                    last, rows=menu_rows(last), ring=ring_rows(last), font_scale=FONT_SCALES[1],
+                                    row_fit={k: fit[k] for k in ("row", "row_top", "row_bottom", "viewport_top",
+                                                                 "viewport_bottom", "footer_top")}))
         device.shell("input", "keyevent", "KEYCODE_BACK")
         acknowledge_capture(device)  # lets the test, and the activity, finish
         instrument.finish()

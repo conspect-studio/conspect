@@ -73,4 +73,12 @@ class TrackMenuTest {
         assertEquals("1 more below", TrackMenu.moreBelow(1))
         assertEquals("2 more below", TrackMenu.moreBelow(2))
     }
+
+    @Test fun maxLengthEngineSlotNameIsKeptWholeForTheViewToWrap() {
+        val name = "N".repeat(64)
+        val rows = TrackMenu.audioRows(listOf("eng"), listOf(AudioSlot(name, "eng")), selected = 0)
+        assertEquals(name, rows[0].label)
+        assertEquals("en", rows[0].code?.take(2) ?: "")
+        assertEquals("Audio: $name, selected", TrackMenu.describe("Audio", rows[0]))
+    }
 }

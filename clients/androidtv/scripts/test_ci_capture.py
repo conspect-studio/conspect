@@ -428,6 +428,43 @@ class PlaybackTests(unittest.TestCase):
         self.assertNotEqual(cc.layout_problem(menu_dump()), "")  # nothing focused
         self.assertNotEqual(cc.layout_problem(menu_dump(focused=ROWS[4], footer="\u25bc 2 more below", footer_top=700)), "")  # overlaps footer
 
+    def test_enlarged_menu_may_overflow_but_needs_frame_and_rows(self):
+        self.assertEqual(cc.enlarged_menu_problem(menu_dump(rows=ROWS[:2])), "")
+        self.assertNotEqual(cc.enlarged_menu_problem(menu_dump(rows=())), "")
+        self.assertNotEqual(cc.enlarged_menu_problem(menu_dump(title="x")), "")
+
+    FIT = {"row": "Subtitles: Spanish, not selected", "row_focused": "true", "row_top": "700", "row_bottom": "800",
+           "viewport_top": "200", "viewport_bottom": "850", "footer_top": "2147483647"}
+
+    def test_exact_final_row_must_sit_inside_viewport_and_above_footer(self):
+        self.assertEqual(cc.row_fit_problem(self.FIT), "")
+        for name, change in {
+            "wrong row": {"row": "Subtitles: English, not selected"},
+            "unfocused": {"row_focused": "false"},
+            "clipped below": {"row_bottom": "900"},
+            "clipped above": {"row_top": "100"},
+            "over footer": {"footer_top": "780"},
+        }.items():
+            with self.subTest(name):
+                self.assertNotEqual(cc.row_fit_problem(self.FIT | change), "")
+
+    def test_font_scale_is_reset_and_verified_by_the_activity(self):
+        import inspect
+        source = inspect.getsource(cc.playback_captures)
+        self.assertLess(source.index("set_font_scale(device, FONT_SCALES[0])"), source.index('wait_phase("playing")'))
+        self.assertEqual(source.count("effective font scale"), 2)
+        test = (pathlib.Path(__file__).resolve().parents[1] / "app/src/androidTest/kotlin/studio/conspect/cast/tv/"
+                "PlaybackCaptureInstrumentedTest.kt").read_text()
+        self.assertEqual(test.count('"font_scale" to fontScale(activity)'), 2)
+        self.assertIn("configuration.fontScale", test)
+
+    def test_row_layout_reserves_room_for_tag_and_selected(self):
+        src = (pathlib.Path(__file__).resolve().parents[1] / "app/src/main/kotlin/studio/conspect/cast/tv/"
+               "TrackMenuDialog.kt").read_text()
+        self.assertIn("LinearLayout.LayoutParams(0, -2, 1f)", src)  # name takes the remaining width
+        self.assertIn("TruncateAt.END", src)
+        self.assertNotIn("LinearLayout.LayoutParams(0, 1, 1f)", src)
+
     def test_terminal_row_needs_last_row_and_no_footer(self):
         self.assertEqual(cc.layout_problem(menu_dump(focused=ROWS[4]), last_row=True), "")
         self.assertNotEqual(cc.layout_problem(menu_dump(focused=ROWS[3]), last_row=True), "")

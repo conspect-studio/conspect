@@ -122,6 +122,45 @@ class PlaybackCaptureInstrumentedTest {
         return first to second
     }
 
+    /** The activity's effective font scale, as the app itself sees it (not just the system setting). */
+    private fun fontScale(activity: Activity): String =
+        onMain { activity.resources.configuration.fontScale }.toString()
+
+    private data class RowFit(val top: Int, val bottom: Int, val viewTop: Int, val viewBottom: Int, val footerTop: Int,
+                              val focused: Boolean, val desc: String)
+
+    /**
+     * Full view-tree bounds of the exact final Spanish subtitle row against its scroll viewport and footer, read from
+     * the dialog's own window (the test process reads the app's views; nothing is added to the shipped app).
+     */
+    private fun lastRowFit(): RowFit = onMain {
+        val global = Class.forName("android.view.WindowManagerGlobal")
+        val wm = global.getMethod("getInstance").invoke(null)
+        val field = global.getDeclaredField("mViews").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST") val roots = field.get(wm) as List<android.view.View>
+        fun all(v: android.view.View, out: MutableList<android.view.View>) {
+            out += v
+            if (v is android.view.ViewGroup) for (i in 0 until v.childCount) all(v.getChildAt(i), out)
+        }
+        var found: RowFit? = null
+        for (root in roots) {
+            val views = ArrayList<android.view.View>().also { all(root, it) }
+            val row = views.firstOrNull { (it.contentDescription ?: "").startsWith("Subtitles: Spanish") } ?: continue
+            var scroll: android.view.View? = row.parent as? android.view.View
+            while (scroll != null && scroll !is android.widget.ScrollView) scroll = scroll.parent as? android.view.View
+            val footer = views.firstOrNull {
+                it is android.widget.TextView && it.text.contains("more below") && it.visibility == android.view.View.VISIBLE
+            }
+            val loc = IntArray(2)
+            row.getLocationOnScreen(loc); val top = loc[1]
+            scroll!!.getLocationOnScreen(loc); val viewTop = loc[1]
+            footer?.getLocationOnScreen(loc)
+            found = RowFit(top, top + row.height, viewTop, viewTop + scroll.height,
+                if (footer == null) Int.MAX_VALUE else loc[1], row.isFocused, row.contentDescription.toString())
+        }
+        found ?: throw AssertionError("no Subtitles: Spanish row in any window")
+    }
+
     @Test
     fun playsTheSyntheticFeedOpensTheTrackMenuAndSwitchesAudio() {
         val port = requireNotNull(args().getString("feedPort")).toInt()
@@ -143,6 +182,7 @@ class PlaybackCaptureInstrumentedTest {
                 "frames_1" to "${first.rendered}", "frames_2" to "${second.rendered}",
                 "audio_tracks" to "${second.audio}", "text_tracks" to "${second.text}",
                 "selected_audio" to "${second.selectedAudio}",
+                "font_scale" to fontScale(activity),
             )
 
             // The host now sends KEYCODE_MENU. Focus leaves the activity window only when the track dialog is shown.
@@ -190,10 +230,22 @@ class PlaybackCaptureInstrumentedTest {
                 "playing-enlarged",
                 "position_ms_1" to "${e1.positionMs}", "position_ms_2" to "${e2.positionMs}",
                 "frames_1" to "${e1.rendered}", "frames_2" to "${e2.rendered}",
+                "font_scale" to fontScale(activity),
             )
             waitFor("the enlarged track menu to take window focus", 180) { !onMain { activity.hasWindowFocus() } }
             status("menu-open-enlarged")
-            // The host walks DOWN to the last row and captures, then closes the dialog with BACK and acknowledges.
+            // The host walks DOWN to the end and acknowledges; the exact final Spanish subtitle row is then measured
+            // against its scroll viewport and footer with real view bounds, and reported for the host's screenshot.
+            awaitAck()
+            val fit = lastRowFit()
+            status(
+                "last-row",
+                "row" to fit.desc, "row_focused" to "${fit.focused}",
+                "row_top" to "${fit.top}", "row_bottom" to "${fit.bottom}",
+                "viewport_top" to "${fit.viewTop}", "viewport_bottom" to "${fit.viewBottom}",
+                "footer_top" to "${fit.footerTop}",
+            )
+            // The host captures, closes the dialog with BACK and acknowledges.
             awaitAck()
         } finally {
             started.activity.finish()

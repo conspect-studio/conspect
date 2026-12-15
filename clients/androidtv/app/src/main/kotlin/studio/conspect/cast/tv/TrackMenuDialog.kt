@@ -149,20 +149,26 @@ class TrackMenuDialog(private val activity: Activity) {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         r.addView(mark, LinearLayout.LayoutParams(dpi(26f), dpi(26f)).apply { rightMargin = dpi(14f) })
+        // The name takes the remaining width and wraps (two lines) or ellipsizes; the tag and "Selected" never shrink,
+        // so a 64-character slot name cannot push them out of the row.
         val label = text(e.row.label, 22f, TEXT, bold = e.row.selected).apply {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            minWidth = dpi(80f)
         }
-        r.addView(label)
+        r.addView(label, LinearLayout.LayoutParams(0, -2, 1f))
         e.row.code?.let {
             r.addView(text(it, 16f, MUTED).apply {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                maxLines = 1
             }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dpi(10f) })
         }
         if (e.row.selected) {
-            r.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
             r.addView(text("Selected", 18f, TEXT, bold = true).apply {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            })
+                maxLines = 1
+            }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dpi(14f) })
         }
         r.layoutParams = LinearLayout.LayoutParams(-1, -2)
         return r
