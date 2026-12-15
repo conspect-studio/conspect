@@ -462,6 +462,38 @@ class ShellScreenTest {
         }
     }
 
+    @Test fun startIsDisabledWithoutAnAvailableUnblockedChosenCamera() {
+        val cam = LinkFixtures.camera; val mic = LinkFixtures.mic
+        fun startEnabled(st: LinkState): Boolean {
+            val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) {}; s.render(st, false)
+            return all(s.root).filterIsInstance<Button>().first { it.text == "Start" }.isEnabled
+        }
+        val base = LinkFixtures.linked()
+        assertFalse(startEnabled(base))
+        assertFalse(startEnabled(base.copy(selected = setOf(mic))))
+        assertFalse(startEnabled(base.copy(selected = setOf(mic), denied = setOf(cam))))
+        assertFalse(startEnabled(base.copy(selected = setOf(cam), inventory = Inventory(base.inventory.screens, setOf(SourceKind.MICROPHONE)))))
+        assertTrue(startEnabled(base.copy(selected = setOf(cam))))
+        assertTrue(startEnabled(base.copy(selected = setOf(cam, mic))))
+    }
+
+    @Test @org.robolectric.annotation.Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun tvDialogButtonsAndClearBlockMeetTypeAndPadding() {
+        val st = LinkFixtures.linked().copy(denied = setOf(LinkFixtures.camera))
+        val s = screen(FormFactor.TV); s.render(st, false)
+        val clear = all(s.root).filterIsInstance<Button>().first { it.text.toString().startsWith("Clear") }
+        assertTrue(clear.paddingLeft >= 32 && clear.paddingRight >= 32)
+        clear.performClick()
+        var d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        for (b in listOf(d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE), d.getButton(android.app.AlertDialog.BUTTON_POSITIVE))) assertTrue("${b.text} ${b.textSize}px", b.textSize >= 30f)
+        d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+        val ok = LinkFixtures.linked().copy(selected = setOf(LinkFixtures.camera))
+        val s2 = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.TV, true, {}) {}; s2.render(ok, false)
+        all(s2.root).filterIsInstance<Button>().first { it.text == "Start" }.performClick()
+        d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        for (b in listOf(d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE), d.getButton(android.app.AlertDialog.BUTTON_POSITIVE))) assertTrue("${b.text} ${b.textSize}px", b.textSize >= 30f)
+    }
+
     @Test fun receiveOnlyGrantShowsNoSensorControlsOrStart() {
         val g = Grant("ops@example.test", "Org", listOf(InstanceOffer("r1", "Receive A", setOf(Right.SCREEN))))
         val s = screen(FormFactor.TV); s.render(LinkState(grant = g, inventory = Inventory(listOf(LocalScreen("d0", "Built-in display", Availability.AVAILABLE)), setOf(SourceKind.CAMERA, SourceKind.MICROPHONE))), false)

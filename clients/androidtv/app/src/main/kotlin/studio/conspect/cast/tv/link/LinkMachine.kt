@@ -2,7 +2,7 @@ package studio.conspect.cast.tv.link
 
 enum class BackKind { PHONE, TV }
 enum class StopReason { NEW_OFFER, LOCAL_STOP, BACKGROUND, SCREEN_LOCK, FOCUS_LOST, REVOKED, FORGET }
-enum class Refusal { WRONG_ORG, REVOKED, OTHER_DESTINATION, MALFORMED, NOT_GRANTED, UNAVAILABLE, DENIED, NOT_FOREGROUND, NOTHING_SELECTED, BUSY }
+enum class Refusal { WRONG_ORG, REVOKED, OTHER_DESTINATION, MALFORMED, NOT_GRANTED, UNAVAILABLE, DENIED, NOT_FOREGROUND, NOTHING_SELECTED, CAMERA_REQUIRED, BUSY }
 
 sealed interface LinkEvent {
     /** A future accepted web contract or a fixture delivered an approval. */
@@ -132,6 +132,10 @@ object LinkMachine {
             g == null -> refuse(s, Refusal.NOT_GRANTED)
             chosen.isEmpty() -> refuse(s, Refusal.NOTHING_SELECTED)
             chosen.any { it.right !in g.rightsOf(e.instanceId) } -> refuse(s, Refusal.NOT_GRANTED)
+            // First slice: a share always includes the camera; microphone alone is deferred. Mic stays optional beside it.
+            SourceKind.CAMERA !in chosen -> refuse(s, Refusal.CAMERA_REQUIRED)
+            SourceKind.CAMERA !in s.inventory.sources -> refuse(s, Refusal.UNAVAILABLE)
+            SourceKey(e.instanceId, SourceKind.CAMERA) in s.denied -> refuse(s, Refusal.DENIED)
             else -> Transition(s.copy(active = ActiveShare(e.instanceId, chosen)), listOf(LinkEffect.StartCapture(e.instanceId, chosen)))
         }
     }
