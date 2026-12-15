@@ -55,8 +55,8 @@ class Store:
     def _vector(vector: bytes) -> tuple[bytes, list[float]]:
         if not isinstance(vector, bytes) or len(vector) != _VECTOR_BYTES:
             raise ValueError("vector must be exactly 3072 little-endian float32 values")
-        values = list(struct.unpack("<3072f", vector))
-        if any(not math.isfinite(x) for x in values):
+        values = struct.unpack("<3072f", vector)
+        if not all(map(math.isfinite, values)):
             raise ValueError("vector values must be finite")
         norm2 = sum(x * x for x in values)
         if not 0.99 <= norm2 <= 1.01:
@@ -98,6 +98,8 @@ class Store:
 
     def search(self, source: str, query: str, vector: bytes | None, *, start_ms: int | None = None, end_ms: int | None = None, limit: int = 20) -> list[dict]:
         limit = max(0, min(int(limit), 1000))
+        if limit == 0:
+            return []
         columns = "id,source,epoch,pts_ns,utc_ms,summary"
         if vector is not None:
             columns += ",vector"
@@ -120,16 +122,21 @@ class Store:
                 if not q or q in row[5].casefold():
                     hits.append({**self._decode(row), "score": 0.0})
             return hits
-        _, qvec = self._vector(vector)
+        qbytes, qvalues = self._vector(vector)
+        if sys.version_info >= (3, 12) and sys.byteorder == 'little':
+            qvec = memoryview(qbytes).cast('f')
+        else:
+            qvec = None
 
         def candidates():
             for row in rows:
                 if len(row[6]) != _VECTOR_BYTES:
                     continue
-                if sys.version_info >= (3, 12) and sys.byteorder == 'little':
+                if qvec is not None:
                     cosine = math.sumprod(qvec, memoryview(row[6]).cast('f'))
                 else:
-                    cosine = sum(a * b for a, b in zip(qvec, struct.unpack("<3072f", row[6])))
+                    values = struct.unpack("<3072f", row[6])
+                    cosine = sum(a * b for a, b in zip(qvalues, values))
                 if not math.isfinite(cosine):
                     continue
                 boost = 0.25 if q and q in row[5].casefold() else 0.0
