@@ -360,13 +360,30 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("secrets.", path.read_text())
 
 
-def menu_dump(selected=None, rows=("\u25cf Audio: eng", "\u25cb Audio: spa", "\u25cf Subtitles: off", "\u25cb Subtitles: eng",
-                    "\u25cb Subtitles: spa"), title="Tracks", package=None):
+ROWS = ("Audio: English, not selected", "Audio: Spanish, selected", "Subtitles: Off, selected",
+        "Subtitles: English, not selected", "Subtitles: Spanish, not selected")
+
+
+def menu_dump(rows=ROWS, focused=None, title="Tracks", package=None, headers=("AUDIO", "SUBTITLES"), footer=None, footer_top=900):
     package = package or cc.es.APP_ID
-    nodes = [title, *rows]
-    body = "".join(f'<node text="{t}" package="{package}" selected="{"true" if t == selected else "false"}" />'
-                   for t in nodes)
-    return f"<hierarchy>{body}</hierarchy>"
+    y = [200]
+
+    def node(text="", desc="", foc=False, top=None, bottom=None):
+        top = y[0] if top is None else top
+        bottom = top + 100 if bottom is None else bottom
+        y[0] = bottom
+        return (f'<node text="{text}" content-desc="{desc}" package="{package}" '
+                f'focused="{"true" if foc else "false"}" bounds="[300,{top}][1500,{bottom}]" />')
+
+    parts = [node(title, top=100, bottom=190), node(headers[0], top=200, bottom=240)]
+    y[0] = 240
+    for i, r in enumerate(rows):
+        if i == 2:
+            parts.append(node(headers[1]))
+        parts.append(node(desc=r, foc=(r == focused)))
+    if footer:
+        parts.append(node(footer, top=footer_top, bottom=footer_top + 60))
+    return "<hierarchy>" + "".join(parts) + "</hierarchy>"
 
 
 def status_lines(*blocks):
@@ -379,27 +396,194 @@ def status_lines(*blocks):
 
 class PlaybackTests(unittest.TestCase):
     def test_complete_track_menu_is_accepted(self):
-        self.assertEqual(cc.menu_problem(menu_dump()), "")
+        self.assertEqual(cc.menu_problem(menu_dump(), audio_selected=1), "")
         self.assertEqual(len(cc.menu_rows(menu_dump())), 5)
 
     def test_incomplete_or_foreign_menu_is_refused(self):
+        raw = ("Audio: en, selected", "Audio: es, not selected") + ROWS[2:]
         bad = {
             "no title": menu_dump(title="Other"),
             "other package": menu_dump(package="com.other"),
-            "one audio row": menu_dump(rows=("\u25cf Audio: eng", "\u25cf Subtitles: off")),
-            "default not marked": menu_dump(rows=("\u25cb Audio: eng", "\u25cb Audio: spa", "\u25cf Subtitles: off",
-                                                  "\u25cb Subtitles: eng", "\u25cb Subtitles: spa")),
+            "no headers": menu_dump(headers=("X", "Y")),
+            "one audio row": menu_dump(rows=("Audio: English, selected", "Subtitles: Off, selected")),
+            "no Off": menu_dump(rows=ROWS[:2] + ("Subtitles: English, selected",) + ROWS[3:]),
+            "raw language codes": menu_dump(rows=raw),
             "not xml": "nope",
         }
         for name, dump in bad.items():
             with self.subTest(name):
-                self.assertNotEqual(cc.menu_problem(dump), "")
+                self.assertNotEqual(cc.menu_problem(dump, audio_selected=1), "")
+        # default audio expected selected but Spanish is the marked one, and vice versa
+        self.assertNotEqual(cc.menu_problem(menu_dump()), "")
+        self.assertNotEqual(cc.menu_problem(menu_dump(), audio_selected=1, subtitle_selected=1), "")
 
-    def test_selected_row_is_a_listview_selection_of_this_app_only(self):
-        self.assertEqual(cc.selected_rows(menu_dump(selected="\u25cb Audio: spa")), ["\u25cb Audio: spa"])
-        self.assertEqual(cc.selected_rows(menu_dump(package="com.other", selected="\u25cb Audio: spa")), [])
-        self.assertEqual(cc.selected_rows(menu_dump(selected="Tracks")), [])
-        self.assertEqual(cc.selected_rows(menu_dump()), [])
+    def test_focus_ring_is_separate_from_selected(self):
+        dump = menu_dump(focused=ROWS[0])
+        self.assertEqual(cc.ring_rows(dump), [ROWS[0]])
+        self.assertEqual(cc.ring_rows(menu_dump(focused=ROWS[0], package="com.other")), [])
+        self.assertEqual(cc.ring_rows(menu_dump()), [])
+
+    def test_layout_requires_one_focused_row_clear_of_title_and_footer(self):
+        self.assertEqual(cc.layout_problem(menu_dump(focused=ROWS[2])), "")
+        self.assertNotEqual(cc.layout_problem(menu_dump()), "")  # nothing focused
+        self.assertNotEqual(cc.layout_problem(menu_dump(focused=ROWS[4], footer="\u25bc 2 more below", footer_top=700)), "")  # overlaps footer
+
+    def test_enlarged_menu_may_overflow_but_needs_frame_and_rows(self):
+        self.assertEqual(cc.enlarged_menu_problem(menu_dump(rows=ROWS[:2])), "")
+        self.assertNotEqual(cc.enlarged_menu_problem(menu_dump(rows=())), "")
+        self.assertNotEqual(cc.enlarged_menu_problem(menu_dump(title="x")), "")
+
+    FIT = {"row": "Subtitles: Spanish, not selected", "row_focused": "true", "row_top": "700", "row_bottom": "800",
+           "viewport_top": "200", "viewport_bottom": "850", "footer_top": "2147483647"}
+
+    def test_exact_final_row_must_sit_inside_viewport_and_above_footer(self):
+        self.assertEqual(cc.row_fit_problem(self.FIT), "")
+        for name, change in {
+            "wrong row": {"row": "Subtitles: English, not selected"},
+            "unfocused": {"row_focused": "false"},
+            "clipped below": {"row_bottom": "900"},
+            "clipped above": {"row_top": "100"},
+            "over footer": {"footer_top": "780"},
+        }.items():
+            with self.subTest(name):
+                self.assertNotEqual(cc.row_fit_problem(self.FIT | change), "")
+
+    def test_footer_matches_the_measured_geometry(self):
+        top = {"footer_visible": "true", "footer_text": "\u25bc 3 more below", "rows": "9",
+               "rows_hidden_partly": "1", "rows_hidden_fully": "2"}
+        self.assertEqual(cc.footer_problem(top, overflowing=True), "")
+        for name, change in {
+            "wrong count": {"footer_text": "\u25bc 2 more below"},
+            "count ignores partly hidden": {"rows_hidden_partly": "0", "footer_text": "\u25bc 3 more below"},
+            "other copy": {"footer_text": "Scroll for more"},
+            "not shown": {"footer_visible": "false"},
+            "no overflow": {"rows_hidden_partly": "0", "rows_hidden_fully": "0", "footer_text": "\u25bc 0 more below"},
+            "everything hidden": {"rows_hidden_partly": "5", "rows_hidden_fully": "4", "footer_text": "\u25bc 9 more below"},
+        }.items():
+            with self.subTest(name):
+                self.assertNotEqual(cc.footer_problem(top | change, overflowing=True), "")
+
+    def test_terminal_footer_must_be_really_hidden_with_nothing_below(self):
+        end = {"footer_visible": "false", "footer_text": "", "rows": "9", "rows_hidden_partly": "0", "rows_hidden_fully": "0"}
+        self.assertEqual(cc.footer_problem(end, overflowing=False), "")
+        for name, change in {
+            "visible with other text": {"footer_visible": "true", "footer_text": "Scroll for more"},
+            "visible empty": {"footer_visible": "true"},
+            "row still below": {"rows_hidden_partly": "1"},
+            "hidden row below": {"rows_hidden_fully": "1"},
+        }.items():
+            with self.subTest(name):
+                self.assertNotEqual(cc.footer_problem(end | change, overflowing=False), "")
+
+    def test_down_walk_must_cover_every_row_and_keep_the_last(self):
+        rows = ["Audio: English, selected", "Audio: Spanish, not selected", "Subtitles: Off, selected",
+                "Subtitles: English, not selected", "Subtitles: French, not selected", "Subtitles: Spanish, not selected"]
+        ok = rows + [rows[-1]]
+        self.assertEqual(cc.settled_focus(ok, 6), "")
+        self.assertNotEqual(cc.settled_focus(rows, 6), "")                # never pressed past the end: not shown to stay
+        self.assertNotEqual(cc.settled_focus(ok[:-2] + [rows[-2]], 6), "")  # stopped one row early (the eight-press bug)
+        self.assertNotEqual(cc.settled_focus(rows[:2] + rows[:2] + [rows[1]], 6), "")  # revisits a row
+        self.assertNotEqual(cc.settled_focus(rows[:-1] + [rows[-2]], 6), "")  # settled on a non-final row
+        self.assertNotEqual(cc.settled_focus(ok, 7), "")                  # walk shorter than the list
+
+    def test_sentinels_are_never_valid_observations(self):
+        rows = ["Audio: English, selected", "Audio: Spanish, not selected", "Subtitles: Off, selected",
+                "Subtitles: Spanish, not selected"]
+        for bad in ("<0 rows ringed>", "<2 rows ringed>", ""):
+            with self.subTest(bad):
+                self.assertNotEqual(cc.settled_focus(rows + [bad, bad], 5), "")
+                self.assertNotEqual(cc.settled_focus([bad] + rows + [rows[-1]], 5), "")
+
+    def test_ring_observation_needs_exactly_one_row_after_bounded_retries(self):
+        device = mock.Mock()
+        device.shell.return_value = ""
+        # A transient dump with no ring is re-dumped; the walk then proceeds only on exactly-one observations.
+        steps = [ROWS[0], None, ROWS[1], ROWS[1]]  # start, (press 1 -> transient empty dump, then row 1), press 2 -> same
+        dumps = iter([menu_dump(focused=ROWS[0]), menu_dump(), menu_dump(focused=ROWS[1]), menu_dump(focused=ROWS[1])])
+        with mock.patch.object(cc, "dump_ui", side_effect=lambda d: next(dumps)), mock.patch.object(cc.time, "sleep"):
+            with self.assertRaises(cc.es.Fail) as ctx:  # settles after 2 rows, but the list has 5
+                cc.traverse_down(device, 5)
+            self.assertIn("settled after 2 rows of 5", str(ctx.exception))
+        multi = "<hierarchy>" + "".join(
+            f'<node content-desc="{r}" package="{cc.es.APP_ID}" focused="true" bounds="[0,0][1,1]" />' for r in ROWS[:2]
+        ) + "</hierarchy>"
+        with mock.patch.object(cc, "dump_ui", return_value=multi), mock.patch.object(cc.time, "sleep"):
+            with self.assertRaises(cc.es.Fail):
+                cc.traverse_down(device, 5)
+        with mock.patch.object(cc, "dump_ui", return_value=menu_dump()), mock.patch.object(cc.time, "sleep"):
+            with self.assertRaises(cc.es.Fail):
+                cc.traverse_down(device, 5)
+
+    def test_capture_walks_by_observed_focus_not_a_fixed_key_count(self):
+        import inspect
+        source = inspect.getsource(cc.playback_captures)
+        self.assertIn("traverse_down(device", source)
+        self.assertNotIn("range(8)", source)
+
+    def test_menu_pages_by_whole_rows_without_racing_scroll_callbacks(self):
+        base = pathlib.Path(__file__).resolve().parents[1] / "app/src/main/kotlin/studio/conspect/cast/tv/"
+        dialog = (base / "TrackMenuDialog.kt").read_text()
+        self.assertIn("computeScrollDeltaToGetChildRectOnScreen", dialog)
+        self.assertIn("TrackMenu.pageForward(action)", dialog)  # directional and generic actions share one page path
+        self.assertIn("override fun pageScroll", dialog)
+        self.assertIn("override fun arrowScroll", dialog)
+        self.assertIn("TrackMenu.endPadding", dialog)   # re-derived from the current viewport on every layout
+        self.assertNotIn("scrollTo(0, cut.bottom)", dialog)  # the old post-hoc snap is gone
+        self.assertNotIn("scroll.post", dialog)
+
+    def test_footer_and_scroll_have_stable_ids_and_the_test_reads_them(self):
+        base = pathlib.Path(__file__).resolve().parents[1] / "app/src"
+        self.assertIn("track_menu_footer", (base / "main/res/values/ids.xml").read_text())
+        dialog = (base / "main/kotlin/studio/conspect/cast/tv/TrackMenuDialog.kt").read_text()
+        self.assertIn("R.id.track_menu_footer", dialog)
+        self.assertIn("R.id.track_menu_scroll", dialog)
+        test = (base / "androidTest/kotlin/studio/conspect/cast/tv/PlaybackCaptureInstrumentedTest.kt").read_text()
+        self.assertIn('idOf("track_menu_footer")', test)
+        self.assertNotIn('contains("more below")', test)
+
+    def test_long_list_feed_adds_subtitles_before_spanish_and_keeps_the_fixture(self):
+        files = pf.verified_fixture()
+        master, extra = pf.long_master(files)
+        media = [l for l in master.decode().splitlines() if "TYPE=SUBTITLES" in l]
+        self.assertEqual(len(media), 2 + len(pf.EXTRA_SUBTITLES))
+        self.assertIn('NAME="English"', media[0])
+        self.assertIn('LANGUAGE="spa"', media[-1])
+        self.assertEqual(set(extra), {f"sub_x{i}.m3u8" for i in range(len(pf.EXTRA_SUBTITLES))})
+        self.assertEqual(files["master.m3u8"], pf.verified_fixture()["master.m3u8"])  # committed master unchanged
+        feed = pf.Feed().start()
+        try:
+            feed.long_subtitles = True
+            import urllib.request
+            url = f"http://127.0.0.1:{feed.port}/cast/{feed.token}/"
+            self.assertEqual(urllib.request.urlopen(url + "master.m3u8").read(), master)
+            self.assertEqual(urllib.request.urlopen(url + "sub_x0.m3u8").read(), files["sub_eng.m3u8"])
+            feed.long_subtitles = False
+            with self.assertRaises(Exception):
+                urllib.request.urlopen(url + "sub_x0.m3u8")
+        finally:
+            feed.stop()
+
+    def test_font_scale_is_reset_and_verified_by_the_activity(self):
+        import inspect
+        source = inspect.getsource(cc.playback_captures)
+        self.assertLess(source.index("set_font_scale(device, FONT_SCALES[0])"), source.index('wait_phase("playing")'))
+        self.assertEqual(source.count("effective font scale"), 2)
+        test = (pathlib.Path(__file__).resolve().parents[1] / "app/src/androidTest/kotlin/studio/conspect/cast/tv/"
+                "PlaybackCaptureInstrumentedTest.kt").read_text()
+        self.assertEqual(test.count('"font_scale" to fontScale(activity)'), 2)
+        self.assertIn("configuration.fontScale", test)
+
+    def test_row_layout_reserves_room_for_tag_and_selected(self):
+        src = (pathlib.Path(__file__).resolve().parents[1] / "app/src/main/kotlin/studio/conspect/cast/tv/"
+               "TrackMenuDialog.kt").read_text()
+        self.assertIn("LinearLayout.LayoutParams(0, -2, 1f)", src)  # name takes the remaining width
+        self.assertIn("TruncateAt.END", src)
+        self.assertNotIn("LinearLayout.LayoutParams(0, 1, 1f)", src)
+
+    def test_terminal_row_needs_last_row_and_no_footer(self):
+        self.assertEqual(cc.layout_problem(menu_dump(focused=ROWS[4]), last_row=True), "")
+        self.assertNotEqual(cc.layout_problem(menu_dump(focused=ROWS[3]), last_row=True), "")
+        self.assertNotEqual(cc.layout_problem(menu_dump(focused=ROWS[4], footer="\u25bc 1 more below"), last_row=True), "")
 
     def test_status_blocks_are_read_in_order(self):
         lines = status_lines({"phase": "playing", "frames_1": "3"}, {"phase": "menu-open"})
@@ -493,6 +677,9 @@ class FeedTests(unittest.TestCase):
         source = inspect.getsource(cc.playback_captures)
         self.assertLess(source.index("PLAYBACK_SHOTS[2]"), source.index("acknowledge_capture(device)"))
         self.assertLess(source.index("acknowledge_capture(device)"), source.index("instrument.finish()"))
+        for name in ("PLAYBACK_SHOTS[3]", "PLAYBACK_SHOTS[4]", "PLAYBACK_SHOTS[5]"):
+            self.assertIn(name, source)
+        self.assertIn("frames_2", source)  # position and frames still gated after the enlarged restart
         self.assertNotIn("focused", source)
         self.assertIn("acknowledge_capture(device)", source)
         test = (pathlib.Path(__file__).resolve().parents[1] / "app/src/androidTest/kotlin/studio/conspect/cast/tv/"

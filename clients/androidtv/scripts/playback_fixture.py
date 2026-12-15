@@ -45,6 +45,26 @@ def verified_fixture(root: pathlib.Path = FIXTURE, manifest: pathlib.Path = MANI
     return files
 
 
+# Test-only controlled data for the enlarged-text overflow capture (#849): after `Feed.long_subtitles = True` the master
+# playlist lists these extra subtitle renditions between English and Spanish (Spanish stays last), each a copy of the
+# committed English subtitle playlist under its own name. The committed fixture and its manifest are not touched.
+EXTRA_SUBTITLES = (("French", "fra"), ("German", "deu"), ("Italian", "ita"), ("Portuguese", "por"), ("Japanese", "jpn"))
+
+
+def long_master(files: dict[str, bytes]) -> tuple[bytes, dict[str, bytes]]:
+    """(master playlist with EXTRA_SUBTITLES before the Spanish rendition, the extra subtitle playlists by name)."""
+    extra, lines = {}, []
+    for line in files["master.m3u8"].decode().splitlines():
+        if line.startswith("#EXT-X-MEDIA:TYPE=SUBTITLES") and 'LANGUAGE="spa"' in line:
+            for i, (name, lang) in enumerate(EXTRA_SUBTITLES):
+                uri = f"sub_x{i}.m3u8"
+                lines.append(f'#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="sub",NAME="{name}",LANGUAGE="{lang}",'
+                             f'DEFAULT=NO,AUTOSELECT=NO,URI="{uri}"')
+                extra[uri] = files["sub_eng.m3u8"]
+        lines.append(line)
+    return ("\n".join(lines) + "\n").encode(), extra
+
+
 class Feed:
     """A running feed. `counts` maps a request kind to a count; the token is never logged or recorded."""
 
@@ -52,6 +72,7 @@ class Feed:
         self.files = files if files is not None else verified_fixture()
         self.token = secrets.token_urlsafe(32)  # 43 base64url characters, as the app's LOAD check requires
         self.counts: dict[str, int] = {}
+        self.long_subtitles = False  # test-only: serve the longer subtitle list (see EXTRA_SUBTITLES)
         self._lock = threading.Lock()
         feed = self
 
@@ -76,11 +97,15 @@ class Feed:
             def do_GET(self) -> None:
                 route = self._route()
                 name = route[0] if route else ""
-                if name not in feed.files:
+                served = feed.files
+                if feed.long_subtitles and "master.m3u8" in feed.files:
+                    master, extra = long_master(feed.files)
+                    served = feed.files | extra | {"master.m3u8": master}
+                if name not in served:
                     feed.count("not_found")
                     return self._answer(404)
                 feed.count(pathlib.PurePosixPath(name).suffix.lstrip("."))
-                self._answer(200, feed.files[name], TYPES[pathlib.PurePosixPath(name).suffix])
+                self._answer(200, served[name], TYPES[pathlib.PurePosixPath(name).suffix])
 
             def do_POST(self) -> None:
                 route = self._route()
