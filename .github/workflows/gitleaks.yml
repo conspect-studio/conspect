@@ -41,4 +41,7 @@ jobs:
           tar -xzf "${tarball}" gitleaks
       - name: Scan full history
         # .gitleaks.toml carries the curated false-positive allowlist (ADR-G006).
-        run: ./gitleaks git --config .gitleaks.toml --redact --verbose .   # fetch-depth: 0 gives full history
+        # Limit the scan to commits reachable from the checked-out ref. `fetch-depth: 0`
+        # also fetches other branches; gitleaks otherwise scans those refs using
+        # this ref's config/ignore list and unrelated findings can fail this run.
+        run: ./gitleaks git --log-opts=HEAD --config .gitleaks.toml --redact --verbose .
