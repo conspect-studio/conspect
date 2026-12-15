@@ -264,7 +264,7 @@ class ShellScreen(
             start.isEnabled = captureAvailable && dest != null
             if (!captureAvailable) text(right, R.string.shell_capture_unavailable)
             action(bar, button(context.getString(R.string.shell_forget)) {
-                confirm(R.string.shell_forget_title, context.getString(R.string.shell_forget_body), R.string.shell_forget_confirm) { sink(LinkEvent.Forget) }
+                confirm(R.string.shell_forget_title, context.getString(R.string.shell_forget_body, g.instances.joinToString("; ") { "${it.label} (${it.id})" }), R.string.shell_forget_confirm) { sink(LinkEvent.Forget) }
             })
             action(bar, start)
         }

@@ -165,4 +165,22 @@ class ShellScreenTest {
         for (b in buttons) assertEquals("full width", (bar as ViewGroup).width - bar.paddingLeft - bar.paddingRight, b.width)
         assertTrue("Reject precedes Accept", buttons[0].text == "Reject" && buttons[1].text == "Accept")
     }
+
+    @Test fun forgetNamesExactDestinationsAndExpiryAndCancelIsFirst() {
+        val s = screen(FormFactor.PHONE); s.render(LinkFixtures.linked(), false)
+        all(s.root).filterIsInstance<Button>().first { it.text == "Forget this link" }.performClick()
+        val d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        val msg = d.findViewById<TextView>(android.R.id.message).text.toString()
+        assertTrue(msg.contains("Studio A (inst-a)") && msg.contains("Studio B (inst-b)"))
+        assertTrue(msg.contains("expire") && msg.contains("dashboard"))
+        assertEquals("Cancel", d.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).text.toString())
+    }
+
+    @Test fun clearBlockSaysNoSensorOpensAndOnlyLaterExplicitStartMayAsk() {
+        val st = LinkFixtures.linked().copy(denied = setOf(LinkFixtures.camera))
+        val s = screen(FormFactor.PHONE); s.render(st, false)
+        all(s.root).filterIsInstance<Button>().first { it.text == "Clear block" }.performClick()
+        val msg = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().findViewById<TextView>(android.R.id.message).text.toString()
+        assertTrue(msg.contains("No camera or microphone opens") && msg.contains("explicit Start") && msg.contains("Settings"))
+    }
 }
