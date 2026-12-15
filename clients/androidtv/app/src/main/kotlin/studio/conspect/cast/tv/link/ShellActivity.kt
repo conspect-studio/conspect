@@ -51,7 +51,8 @@ open class ShellActivity : Activity() {
             is LinkEffect.LeaveApproval -> reviewing = false
             else -> Unit // no media, sensor, storage or network side effect exists in this slice
         }
-        if (e is LinkEvent.ItemsRevealed) { screen.updateAccept(state.canAccept); return }
+        // Review-only events never rebuild the viewport: the live tracker would otherwise be replaced mid-callback.
+        if (e is LinkEvent.ItemsRevealed || e is LinkEvent.ReviewReset) { screen.updateAccept(state.canAccept); return }
         if (state != before || t.effects.isNotEmpty()) { if (state.phase != Phase.PENDING) reviewing = false; draw() }
     }
 
@@ -67,6 +68,11 @@ open class ShellActivity : Activity() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = super.onKeyDown(keyCode, event)
 
     /** Leaving the foreground, including the screen locking, ends any share. Nothing resumes on return. */
+    override fun onDestroy() {
+        screen.detach()
+        super.onDestroy()
+    }
+
     override fun onStop() {
         dispatch(LinkEvent.Stop(StopReason.BACKGROUND))
         super.onStop()

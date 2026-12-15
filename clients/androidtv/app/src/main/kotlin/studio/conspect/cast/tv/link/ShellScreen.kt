@@ -45,6 +45,7 @@ class ShellScreen(
 
     /** [reviewing] shows the exact-rights approval; otherwise a pending link shows a card that opens it. */
     fun render(s: LinkState, reviewing: Boolean) {
+        detach()
         root.removeAllViews(); accept = null; rejectButton = null; scrollView = null
         val scroll = ScrollView(context).apply { isFillViewport = true; isVerticalScrollBarEnabled = true }
         scrollView = scroll
@@ -223,6 +224,16 @@ class ShellScreen(
     private val coverage = Coverage()
     private var lastSize = 0 to 0
 
+    /** Bumped by every [render] and [detach]. A tracker callback from an older generation does nothing at all. */
+    private var generation = 0
+    private var detachTracker: (() -> Unit)? = null
+
+    /** Unregisters the review tracker and invalidates every callback it handed out. Safe to call repeatedly. */
+    fun detach() {
+        generation++
+        detachTracker?.invoke(); detachTracker = null
+    }
+
     /**
      * A row counts only when its whole height was seen across the observed viewport spans (tall rows need several
      * scroll positions). Evidence resets, and earlier reading is withdrawn, whenever the layout size changes.
@@ -230,11 +241,19 @@ class ShellScreen(
     private fun trackReading(scroll: ScrollView, body: LinearLayout, s: LinkState) {
         coverage.reset(); lastSize = 0 to 0
         val reported = HashSet<ReviewItem>(s.reviewed)
+        val mine = generation
+        var baselined = false
         fun check() {
+            if (mine != generation || scroll !== scrollView) return // stale renderer: never credit a newer screen
             val size = scroll.width to scroll.height
             if (lastSize != size) {
-                if (lastSize != 0 to 0) { coverage.reset(); reported.clear(); sink(LinkEvent.ReviewReset) }
                 lastSize = size
+                if (size.first != 0 || size.second != 0) {
+                    // First sizing is the baseline; a later change withdraws earlier evidence and credit.
+                    if (baselined) { coverage.reset(); reported.clear(); sink(LinkEvent.ReviewReset) }
+                    baselined = true
+                }
+                if (mine != generation) return
             }
             val top = scroll.scrollY; val bottom = top + scroll.height
             val fresh = HashSet<ReviewItem>()
@@ -246,7 +265,13 @@ class ShellScreen(
             if (fresh.isNotEmpty()) sink(LinkEvent.ItemsRevealed(fresh))
         }
         scroll.setOnScrollChangeListener { _, _, _, _, _ -> check() }
-        scroll.viewTreeObserver.addOnGlobalLayoutListener { check() }
+        val layout = android.view.ViewTreeObserver.OnGlobalLayoutListener { check() }
+        scroll.viewTreeObserver.addOnGlobalLayoutListener(layout)
+        detachTracker = {
+            scroll.setOnScrollChangeListener(null)
+            val vto = scroll.viewTreeObserver
+            if (vto.isAlive) vto.removeOnGlobalLayoutListener(layout)
+        }
     }
 
     private fun rightLabel(r: Right) = when (r) {
