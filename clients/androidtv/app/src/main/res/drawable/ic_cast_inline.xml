@@ -1,32 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The sender's button glyph: "Cast" from lucide-react 1.88.0 (ISC), inline in the idle screen's step 2. -->
+<!-- The usual Cast signifier (a screen with waves at its lower left), drawn for this app.
+     Inline in the idle screen's step 2, where it stands for the sender's Cast button. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <!-- Screen outline, open at the lower left for the waves. -->
     <path
-        android:pathData="M2,8 V6 a2,2 0 0 1 2,-2 h16 a2,2 0 0 1 2,2 v12 a2,2 0 0 1 -2,2 h-6"
+        android:pathData="M5,17 V12 Q5,8 9,8 H39 Q43,8 43,12 V36 Q43,40 39,40 H29"
         android:strokeColor="#e8ecf1"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:strokeWidth="2" />
+        android:strokeWidth="4" />
+    <!-- Two waves and their source, all centred on the screen's lower left corner (5,40). -->
     <path
-        android:pathData="M2,12 a9,9 0 0 1 8,8"
+        android:pathData="M5,25 A15,15 0 0 1 20,40"
         android:strokeColor="#e8ecf1"
         android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="2" />
+        android:strokeWidth="4" />
     <path
-        android:pathData="M2,16 a5,5 0 0 1 4,4"
+        android:pathData="M5,32.5 A7.5,7.5 0 0 1 12.5,40"
         android:strokeColor="#e8ecf1"
         android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="2" />
+        android:strokeWidth="4" />
     <path
-        android:pathData="M2,20 L2.01,20"
-        android:strokeColor="#e8ecf1"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="2" />
+        android:fillColor="#e8ecf1"
+        android:pathData="M3,40 a2.5,2.5 0 1 0 5,0 a2.5,2.5 0 1 0 -5,0 Z" />
 </vector>
