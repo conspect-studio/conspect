@@ -75,4 +75,49 @@ class ShellActivityReviewTest {
         s.detach()
         assertEquals(0, events.size)
     }
+
+    private fun insets(a: ShellActivity, l: Int, tp: Int, r: Int, b: Int) {
+        val root = a.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
+        root.dispatchApplyWindowInsets(android.view.WindowInsets.Builder()
+            .setInsets(android.view.WindowInsets.Type.systemBars(), android.graphics.Insets.of(l, tp, r, b)).build())
+        layout(a, root.width, root.height)
+    }
+
+    private fun launch() = Robolectric.buildActivity(FixtureShellActivity::class.java, Intent().putExtra("scenario", "approval")).setup().get()
+
+    @Test fun multiScreenReadKeepsAcceptEnabledAndHintOnlyTogglesVisibility() {
+        RuntimeEnvironment.setFontScale(2f)
+        val a = launch(); layout(a, 400, 420)
+        val hint = all(a.findViewById(android.R.id.content)).filterIsInstance<android.widget.TextView>().first { it.text.toString().contains("Accept turns on once") }
+        val before = scroll(a).height
+        assertEquals(View.VISIBLE, hint.visibility)
+        readThrough(a); layout(a, 400, 420) // enabling must not resize the viewport
+        assertTrue(accept(a).isEnabled)
+        assertEquals(View.INVISIBLE, hint.visibility)
+        assertEquals("hint space is reserved: viewport unchanged", before, scroll(a).height)
+        assertTrue("credit survives the enable", accept(a).isEnabled)
+    }
+
+    @Test fun insetOnlyChangeDropsCreditAndTerminalJumpDoesNotRestore() {
+        RuntimeEnvironment.setFontScale(2f)
+        val a = launch(); layout(a, 400, 420)
+        readThrough(a); assertTrue(accept(a).isEnabled)
+        insets(a, 0, 60, 0, 90) // same window size, new effective viewport
+        assertFalse("inset-only change withdraws credit", accept(a).isEnabled)
+        scroll(a).scrollTo(0, scroll(a).getChildAt(0).height)
+        assertFalse("terminal jump restores nothing", accept(a).isEnabled)
+        readThrough(a)
+        assertTrue(accept(a).isEnabled)
+    }
+
+    @Test fun tvFinalActionsAreAboveTheBottomInsetWithoutAFooter() {
+        val ui = org.robolectric.shadows.ShadowUIModeManager::class
+        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.TV, false, {}) {}
+        s.render(LinkFixtures.pending(), true)
+        s.applyInsets(android.view.WindowInsets.Builder().setInsets(android.view.WindowInsets.Type.systemBars(), android.graphics.Insets.of(0, 0, 0, 80)).build())
+        assertEquals(1, s.root.childCount)
+        val sv = s.root.getChildAt(0) as ViewGroup
+        val outer = all(sv).filterIsInstance<Button>().first().parent.parent as View
+        assertTrue("inline TV actions keep the resolved bottom inset", outer.paddingBottom >= 80)
+    }
 }
