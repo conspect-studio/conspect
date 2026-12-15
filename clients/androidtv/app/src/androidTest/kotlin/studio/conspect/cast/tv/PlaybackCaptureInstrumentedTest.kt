@@ -153,11 +153,7 @@ class PlaybackCaptureInstrumentedTest {
             waitFor("the host's capture acknowledgement", 120) { ack.exists() }
             ack.delete()
         } finally {
-            // Deliberately not finishing the activity: finishing runs onDestroy -> PlaybackSession.dispose() -> NetWorker.dispose(),
-            // whose thread.interrupt() hits `lock.wait()` in NetWorker.loop outside its try/catch and kills the process
-            // with an uncaught InterruptedException (#848 run 49558044130 crash.log), which fails this instrumentation
-            // after every assertion passed. That is a production defect (owner: the app); this harness must not alter
-            // production code, so the activity is left to the instrumentation's own process teardown.
+            activity.finish()
         }
     }
 }

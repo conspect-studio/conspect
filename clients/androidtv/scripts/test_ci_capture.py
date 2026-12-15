@@ -499,8 +499,6 @@ class FeedTests(unittest.TestCase):
                 "PlaybackCaptureInstrumentedTest.kt").read_text()
         self.assertIn("instrumentation.targetContext.filesDir", test)
         self.assertNotIn("instrumentation.context.filesDir", test)
-        # finish() would run NetWorker.dispose() and crash the process on its interrupted wait (run 49558044130).
-        self.assertNotIn("activity.finish()", test)
 
 
 class AcknowledgementTests(unittest.TestCase):
