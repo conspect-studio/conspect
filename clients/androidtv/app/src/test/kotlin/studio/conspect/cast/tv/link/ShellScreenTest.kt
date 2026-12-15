@@ -294,7 +294,55 @@ class ShellScreenTest {
         var y = 0; while (y <= total) { sv.scrollTo(0, y); y += 60 }
         assertTrue(ok.isEnabled)
     }
+
+    private fun lay(sv: android.widget.ScrollView, w: Int, h: Int) {
+        sv.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+        sv.layout(0, 0, w, h); sv.viewTreeObserver.dispatchOnGlobalLayout()
+    }
+
+    @Test fun resizeLosesCreditAndSkippedRowsDoNotRecover() {
+        RuntimeEnvironment.setFontScale(2f)
+        val (st, _) = selectedLong()
+        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) {}; s.render(st, false)
+        all(s.root).filterIsInstance<Button>().first { it.text == "Start" }.performClick()
+        val d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        val ok = d.getButton(android.app.AlertDialog.BUTTON_POSITIVE); val sv = targetScroll(d)
+        lay(sv, 320, 60)
+        var y = 0; val total = sv.getChildAt(0).height
+        while (y <= total) { sv.scrollTo(0, y); y += 30 }
+        assertTrue(ok.isEnabled)
+        lay(sv, 320, 50) // real resize: old evidence no longer describes what is on screen
+        assertFalse("credit lost on resize", ok.isEnabled)
+        sv.scrollTo(0, sv.getChildAt(0).height)
+        assertFalse("jump to end recovers nothing", ok.isEnabled)
+        y = 0; while (y <= sv.getChildAt(0).height) { sv.scrollTo(0, y); y += 25 }
+        assertTrue("restored only by new full evidence", ok.isEnabled)
+        lay(sv, 320, 45); assertFalse(ok.isEnabled) // reversible
+    }
+
+    @Test fun queuedOkAfterReRenderWithSameIdsEmitsNothing() {
+        val ev = mutableListOf<LinkEvent>()
+        val st = LinkMachine.reduce(LinkFixtures.linked(), LinkEvent.Select(LinkFixtures.camera, true)).state
+        val s = ShellScreen(RuntimeEnvironment.getApplication(), FormFactor.PHONE, true, {}) { ev += it }; s.render(st, false)
+        all(s.root).filterIsInstance<Button>().first { it.text == "Start" }.performClick()
+        val d = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        val ok = d.getButton(android.app.AlertDialog.BUTTON_POSITIVE); lay(targetScroll(d), 600, 900)
+        assertTrue(ok.isEnabled)
+        val queued = Runnable { ok.performClick() } // a click already in flight when the screen is replaced
+        s.render(st, false) // identical IDs and sources, new render generation
+        queued.run()
+        assertTrue(ev.isEmpty())
+        // Replaced by a second dialog: the stale first one cannot commit either, and the second commits once.
+        all(s.root).filterIsInstance<Button>().first { it.text == "Start" }.performClick()
+        val d2 = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()
+        lay(targetScroll(d2), 600, 900)
+        ok.performClick(); assertTrue(ev.isEmpty())
+        d2.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+        d2.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+        assertEquals(1, ev.count { it is LinkEvent.Start })
+    }
 }
+
 private fun targetScroll(d: android.app.AlertDialog): android.widget.ScrollView {
     fun all(v: View): List<View> = listOf(v) + ((v as? ViewGroup)?.let { g -> (0 until g.childCount).flatMap { all(g.getChildAt(it)) } } ?: emptyList())
     return all(d.window!!.decorView).filterIsInstance<android.widget.ScrollView>().first { sv -> all(sv).any { it.tag == "target" } }
