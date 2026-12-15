@@ -238,7 +238,7 @@ export function Inspector({
           }}
           disabled={locked || !validLabels}
         >
-          <Trans>Inspect frame</Trans>
+          {busy && !watching ? <Trans>Inspecting…</Trans> : <Trans>Inspect frame</Trans>}
         </Button>
         {frame && (
           <Button
@@ -270,6 +270,11 @@ export function Inspector({
           </Button>
         )}
       </div>
+      {!busy && !error && !frame && validLabels && (
+        <p className="text-sm text-muted-foreground">
+          <Trans>Inspect one frame from {source}. Results appear here in about 10–30 seconds.</Trans>
+        </p>
+      )}
       {!validLabels && (
         <p role="alert" className="vision-error">
           <Trans>Choose at most eight short class names, up to 48 bytes each.</Trans>
@@ -387,9 +392,9 @@ export function Inspector({
         </div>
       )}
       <section className="rounded-lg border bg-card p-4">
-        <div className="flex flex-wrap items-end gap-4">
+        <div className="space-y-3">
           <h2 className="text-lg font-semibold">
-            <Trans>Watch</Trans>
+            <Trans>Watch</Trans> · <bdi>{source}</bdi>
           </h2>
           {watching ? (
             <span><Trans>Alert phrase (optional)</Trans>: <bdi>{phrase || "—"}</bdi></span>
@@ -398,6 +403,7 @@ export function Inspector({
               <label htmlFor="vision-interval" className="grid gap-1 text-sm">
                 <Trans>Interval (10–300 seconds)</Trans>
                 <Input
+                  disabled={locked}
                   id="vision-interval"
                   type="number"
                   min={10}
@@ -411,6 +417,7 @@ export function Inspector({
               <label htmlFor="vision-alert-phrase" className="grid gap-1 text-sm">
                 <Trans>Alert phrase (optional)</Trans>
                 <Input
+                  disabled={locked}
                   id="vision-alert-phrase"
                   value={phrase}
                   onChange={(e) => {
@@ -419,6 +426,7 @@ export function Inspector({
                 />
               </label>
               <Button
+                variant="outline"
                 disabled={
                   locked || !validLabels || !Number.isInteger(interval) || interval < 10 || interval > 300
                 }
