@@ -194,4 +194,4 @@ BLOCKED: web capture and verification bursts in live host admission (#797)
 Evidence: this run had no access to mda001 or to a running dense Program. The acceptance requires live process-tree, PSS, GPU, spool and tick measurements, which cannot be produced from this worktree.
 Tried: read the job queue, artifact stream bounds and browser host spool settings; recorded the bounds and the measurement protocol above.
 Unblock: an operator run of steps 1–4 on mda001 under a dense Program, with the results attached to #797.
-Key: 797-live-measurement
+Record-ID: 797-live-measurement
