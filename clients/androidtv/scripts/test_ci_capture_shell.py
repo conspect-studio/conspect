@@ -53,7 +53,8 @@ class ParseTests(unittest.TestCase):
     def test_approval_requires_enabled_accept_on_screen(self):
         check = cs.approval_ok(100, 200)
         rows = [(cs.TEXT["approve_title"], "android.widget.TextView", True, "[0,0][9,9]"),
-                (cs.TEXT["reject"], "android.widget.Button", True, "[0,150][40,190]")]
+                (cs.TEXT["reject"], "android.widget.Button", True, "[0,150][40,190]"),
+                (cs.TEXT["ready"], "android.widget.TextView", True, "[0,140][9,149]")]
         for enabled, expect in ((True, True), (False, False)):
             nodes = cs.ui_nodes(dump(*rows, (cs.TEXT["accept"], "android.widget.Button", enabled, "[50,150][90,190]")))
             self.assertEqual(check(nodes), expect)
@@ -117,6 +118,12 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(strings["shell_start_confirm_target"].replace("\\n", " ").replace("%1$s", "Studio A (fixture)").replace("%2$s", "fx-a"),
                          cs.TEXT["start_target"])
         self.assertTrue(strings["shell_off_default"].startswith("%1$s is off"))
+        self.assertEqual(strings["shell_accept_ready"], cs.TEXT["ready"])
+        self.assertEqual(strings["shell_simulated_tag"], cs.TEXT["simulated_tag"])
+        self.assertTrue(strings["shell_running_simulated"].startswith(cs.TEXT["simulated_prefix"]))
+        self.assertEqual(strings["shell_source_unavailable"], cs.TEXT["unavailable"])
+        self.assertEqual(strings["shell_no_sources"], cs.TEXT["no_sources"])
+        self.assertEqual(strings["shell_start_confirm_sources"].replace("%1$s", "Camera"), cs.TEXT["start_sources_camera"])
         for key, name in (("shell_right_screen", cs.SCREENS), ("shell_right_camera", cs.CAMERA), ("shell_right_mic", cs.MIC)):
             self.assertEqual(strings[key], name.split(cs.TICK + " ")[1])
         self.assertEqual(strings["shell_label_approved_by"].upper(), "APPROVED BY")
@@ -210,10 +217,11 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(cs.body_texts(nodes), ["A", "B"])
 
     def test_every_form_has_an_exact_shot_set(self):
-        self.assertEqual(len(cs.expected_shots("phone")), 21)
-        self.assertEqual(len(cs.expected_shots("tablet")), 17)
-        self.assertEqual(len(cs.expected_shots("tv")), 19)
-        self.assertEqual(len(cs.expected_shots("phone", True)), 23)
+        self.assertEqual(len(cs.expected_shots("phone")), 25)
+        self.assertEqual(len(cs.expected_shots("tablet")), 18)
+        self.assertEqual(len(cs.expected_shots("tv")), 27)
+        self.assertEqual(len(cs.expected_shots("phone", True)), 27)
+        self.assertEqual(len(cs.expected_shots("tv", True)), 29)
         self.assertTrue(all(any(k in n for n in cs.expected_shots("tv")) for k in ("focus-reject", "focus-accept", "will-share-to")))
         self.assertFalse(any("focus-" in n for n in cs.expected_shots("phone")))
         self.assertTrue(any("200-approval-final" in n for n in cs.expected_shots("phone")))
@@ -269,10 +277,12 @@ class FakeDriver(cs.Driver):
 T, B = "android.widget.TextView", "android.widget.Button"
 
 
-def screen(rows, accept_enabled, hint, top=100):
+def screen(rows, accept_enabled, hint, top=100, ready=True):
     items = [(t, T, True, f"[10,{top + i * 100}][900,{top + i * 100 + 60}]") for i, t in enumerate(rows)]
     if hint:
         items.append((cs.HINT, T, True, "[10,1500][900,1560]"))
+    if accept_enabled and ready:
+        items.append((cs.TEXT["ready"], T, True, "[10,1600][900,1660]"))
     items += [(cs.TEXT["reject"], B, True, "[10,1700][990,1800]"), (cs.TEXT["accept"], B, accept_enabled, "[10,1810][990,1910]")]
     return cs.ui_nodes(dump(*items))
 
@@ -377,22 +387,87 @@ class ViewportPredicateTests(unittest.TestCase):
 
 
 class TvInitialTests(unittest.TestCase):
-    def test_initial_needs_review_focus_and_no_enabled_accept_but_not_offscreen_controls(self):
-        focused = (f'<hierarchy><node text="" class="android.widget.ScrollView" package="{APP}" focused="true" enabled="true" bounds="[0,0][9,9]"/>'
-                   f'<node text="Approve this link?" class="android.widget.TextView" package="{APP}" enabled="true" bounds="[0,0][9,9]"/></hierarchy>')
-        driver = FakeDriver([cs.ui_nodes(focused)], form="tv")
+    """The TV approval has a fixed header and pinned actions, so both are in the first dump."""
+
+    def view(self, rows=("Approve this link?",), accept=False, focus=True, buttons=True):
+        nodes = f'<node text="" class="android.widget.ScrollView" package="{APP}" focused="{"true" if focus else "false"}" enabled="true" bounds="[0,0][9,9]"/>'
+        for i, row in enumerate(rows):
+            nodes += f'<node text="{row}" class="android.widget.TextView" package="{APP}" enabled="true" bounds="[{0},{i}][9,{i + 1}]"/>'
+        if buttons:
+            for label, on in (("Reject", True), ("Accept", accept)):
+                nodes += f'<node text="{label}" class="android.widget.Button" package="{APP}" enabled="{"true" if on else "false"}" bounds="[0,90][9,99]"/>'
+        return cs.ui_nodes(f"<hierarchy>{nodes}</hierarchy>")
+
+    def initial(self, expected=None, fits=False):
+        driver = FakeDriver([self.view()], form="tv")
         captured = []
         driver.shot = lambda name, component, state, ok, extra=None, ignore_enabled=False, seek=False: (
-            captured.append((name, ok)), driver.shots.append({"file": name}), driver.dumps[0])[2]
+            captured.append(ok), driver.shots.append({"file": name}), driver.dumps[0])[2]
         with mock.patch.object(cs.time, "sleep"), self.assertRaises(cs.es.Fail):
-            driver.read_approval(cs.FIXTURE, "tv-100", "1.0")  # stops at the unscripted dump, after the initial predicate
-        name, ok = captured[0]
-        self.assertEqual(name, "tv-100-approval-initial")
-        self.assertTrue(ok(cs.ui_nodes(focused)))
-        unfocused = focused.replace('focused="true"', 'focused="false"')
-        self.assertFalse(ok(cs.ui_nodes(unfocused)))
-        early = focused.replace("</hierarchy>", f'<node text="Accept" class="android.widget.Button" package="{APP}" enabled="true" bounds="[0,0][9,9]"/></hierarchy>')
-        self.assertFalse(ok(cs.ui_nodes(early)))
+            driver.read_approval(cs.FIXTURE, "tv-100", "1.0", expected, may_fit_one_screen=fits)
+        return captured[0]
+
+    def test_initial_needs_title_pinned_actions_and_review_focus(self):
+        ok = self.initial()
+        self.assertTrue(ok(self.view()))
+        self.assertFalse(ok(self.view(focus=False)))
+        self.assertFalse(ok(self.view(buttons=False)))
+        self.assertFalse(ok(self.view(rows=())))
+
+    def test_accept_open_on_first_screen_is_refused_unless_that_dump_shows_every_row(self):
+        self.assertFalse(self.initial()(self.view(accept=True)))
+        expected = (("only row",), ())
+        self.assertFalse(self.initial(expected)(self.view(("Approve this link?", "only row"), accept=True)))
+        fits = self.initial(expected, fits=True)
+        self.assertTrue(fits(self.view(("Approve this link?", "only row"), accept=True)))
+        self.assertFalse(fits(self.view(("Approve this link?",), accept=True)))
+
+    def test_final_needs_the_ready_label(self):
+        check = cs.approval_ok(10, 100)
+        self.assertFalse(check(self.view(accept=True)))
+        self.assertTrue(check(self.view(("Approve this link?", cs.TEXT["ready"]), accept=True)))
+
+
+class NewStateTests(unittest.TestCase):
+    def nodes(self, *items, extra=""):
+        return cs.ui_nodes(dump(*[(t, c, e, "[0,0][9,9]") for t, c, e in items]).replace("</hierarchy>", extra + "</hierarchy>"))
+
+    def test_receive_only_has_no_sensor_control_or_start(self):
+        base = [(cs.TEXT["no_sources"], T, True), ("Forget this link", B, True)]
+        self.assertTrue(cs.receive_only_ok(self.nodes(*base)))
+        self.assertFalse(cs.receive_only_ok(self.nodes(*base, ("Start", B, False))))
+        self.assertFalse(cs.receive_only_ok(self.nodes(*base, ("Camera", "android.widget.Switch", True))))
+        left, right = cs.RECEIVE_TV
+        self.assertFalse(any("camera (send)" in r or "microphone (send)" in r for r in left + right))
+
+    def test_unavailable_needs_both_sources_and_a_disabled_start(self):
+        two = [(cs.TEXT["unavailable"], T, True)] * 2
+        self.assertTrue(cs.unavailable_ok(self.nodes(*two, ("Start", B, False))))
+        self.assertFalse(cs.unavailable_ok(self.nodes(*two, ("Start", B, True))))
+        self.assertFalse(cs.unavailable_ok(self.nodes(two[0], ("Start", B, False))))
+
+    def test_camera_only_keeps_the_microphone_off(self):
+        rows = [("Camera is chosen but not running. x", T, True), ("Microphone is off. x", T, True), ("Start", B, True)]
+        self.assertTrue(cs.camera_only_ok(self.nodes(*rows)))
+        self.assertFalse(cs.camera_only_ok(self.nodes(rows[0], ("Microphone is chosen but not running. x", T, True), rows[2])))
+
+    def test_sharing_must_be_labelled_simulated_and_never_uses_live_copy(self):
+        rows = [("Sharing Camera to Studio A (SIMULATED, no media)", T, True),
+                ("SIMULATED (debug fixture): Camera is shown as sharing, but no media is captured or sent.", T, True), ("Stop", B, True)]
+        self.assertTrue(cs.sharing_fixture_ok(self.nodes(*rows)))
+        self.assertFalse(cs.sharing_fixture_ok(self.nodes(("Sharing Camera to Studio A", T, True), rows[2])))
+        self.assertFalse(cs.sharing_fixture_ok(self.nodes(*rows, ("Camera " + cs.TEXT["running"], T, True))))
+
+    def dialog(self, cancel_focused, cancel_box="[0,0][40,9]", ok_box="[50,0][90,9]"):
+        def b(i, box, focused):
+            return f'<node text="x" resource-id="android:id/button{i}" class="android.widget.Button" package="{APP}" enabled="true" focused="{"true" if focused else "false"}" bounds="{box}"/>'
+        return cs.ui_nodes(f"<hierarchy>{b(2, cancel_box, cancel_focused)}{b(1, ok_box, not cancel_focused)}</hierarchy>")
+
+    def test_dialogs_need_cancel_first_and_on_tv_cancel_focused(self):
+        self.assertTrue(cs.cancel_first(self.dialog(True), True))
+        self.assertFalse(cs.cancel_first(self.dialog(False), True))
+        self.assertTrue(cs.cancel_first(self.dialog(False), False))
+        self.assertFalse(cs.cancel_first(self.dialog(True, "[50,0][90,9]", "[0,0][40,9]"), True))
 
 
 class ScrollGeometryTests(unittest.TestCase):
@@ -442,16 +517,15 @@ class StuckScrollTests(unittest.TestCase):
         self.assertIn("coverage", message)
         self.assertNotIn("ops@example", message)
 
-    def test_tv_intermediate_allows_offscreen_controls_with_safe_focus_but_never_an_enabled_accept(self):
+    def test_tv_intermediate_needs_pinned_disabled_accept_and_review_focus(self):
         check = cs.intermediate_ok(True)
-        panel = lambda extra="": cs.ui_nodes(
-            f'<hierarchy><node text="" class="android.widget.ScrollView" package="{APP}" focused="true" enabled="true" bounds="[0,0][9,9]"/>{extra}</hierarchy>')
-        self.assertTrue(check(panel()))
-        self.assertFalse(check(panel(f'<node text="Accept" class="android.widget.Button" package="{APP}" enabled="true" bounds="[0,0][9,9]"/>')))
-        self.assertTrue(check(panel(f'<node text="Accept" class="android.widget.Button" package="{APP}" enabled="false" bounds="[0,0][9,9]"/>')))
-        self.assertFalse(check(cs.ui_nodes(f'<hierarchy><node text="" class="android.widget.ScrollView" package="{APP}" focused="false" enabled="true" bounds="[0,0][9,9]"/></hierarchy>')))
-        phone = cs.intermediate_ok(False)
-        self.assertFalse(phone(panel()))  # phone still requires its pinned, disabled Accept
+        def panel(focus, accept):
+            return cs.ui_nodes(
+                f'<hierarchy><node text="" class="android.widget.ScrollView" package="{APP}" focused="{focus}" enabled="true" bounds="[0,0][9,9]"/>'
+                f'<node text="Accept" class="android.widget.Button" package="{APP}" enabled="{accept}" bounds="[0,0][9,9]"/></hierarchy>')
+        self.assertTrue(check(panel("true", "false")))
+        self.assertFalse(check(panel("true", "true")))
+        self.assertFalse(check(panel("false", "false")))
 
 
 class TvFocusPathTests(unittest.TestCase):
@@ -490,6 +564,30 @@ class TvFocusPathTests(unittest.TestCase):
         with self.assertRaises(cs.es.Fail) as ctx:
             self.run_path([self.view("panel")])
         self.assertIn("trail", str(ctx.exception))
+
+
+class FlowOrderTests(unittest.TestCase):
+    """The driven flow must produce exactly the attested shot set, and never confirm a Start."""
+
+    def test_each_form_drives_its_exact_shot_set_and_cancels_every_start(self):
+        for form, large in (("phone", True), ("tablet", False), ("tv", False)):
+            names, taps = ["release-unlinked"], []
+            drv = mock.Mock(form=form)
+            drv.size.return_value = (1000, 2000)
+            drv.shot.side_effect = lambda name, *a, **k: names.append(name.removeprefix(form + "-")) or []
+            drv.tap_id.side_effect = lambda nodes, ident: taps.append((names[-1], ident))
+
+            def read(component, tag, scale, expected=None, may_fit_one_screen=False):
+                t = tag.removeprefix(form + "-")
+                focus = [f"{t}-focus-reject", f"{t}-focus-accept"] if form == "tv" else []
+                names.extend([f"{t}-approval-initial", f"{t}-approval-final", *focus])
+            drv.read_approval.side_effect = read
+            with mock.patch.object(cs.cc, "set_font_scale"), mock.patch.object(cs, "button", return_value={}):
+                cs.run_fixture_states(drv, large)
+            self.assertEqual([f"{form}-{n}.png" for n in names], cs.expected_shots(form), form)
+            for shot, ident in taps:
+                if "start-confirm" in shot:
+                    self.assertEqual(ident, "android:id/button2", shot)
 
 
 class NotClaimedTests(unittest.TestCase):

@@ -80,6 +80,13 @@ TEXT = {
     "start_title": "Start sharing?",
     "start_sources": "Sharing: Microphone. Nothing else on this device is used.",
     "start_target": "To: Studio A (fixture) ID: fx-a",
+    "start_sources_camera": "Sharing: Camera. Nothing else on this device is used.",
+    "ready": "Every line has been shown. Accept is ready.",
+    "wordmark": "Conspect",
+    "simulated_tag": "(SIMULATED, no media)",
+    "simulated_prefix": "SIMULATED (debug fixture):",
+    "unavailable": "Not available on this device.",
+    "no_sources": "No instance has asked for a camera or microphone.",
 }
 # The approval body, one entry per TextView (labels are separate small upper-case TextViews; whitespace normalised).
 # Phone and tablet read as one column. TV is one summary panel: identity across the top (account left, organisation
@@ -125,6 +132,13 @@ def expected_shots(form: str, with_optional: bool = False) -> list[str]:
     names = ["release-unlinked", *approval("100")]
     if PROFILES[form]["large_text"]:
         names += approval("200")
+    if form == "tv":
+        names += ["receive-approval-initial", *([f"receive-{OPTIONAL_SHOT}"] if with_optional else []), "receive-approval-final",
+                  "receive-focus-reject", "receive-focus-accept", "receive-after-back-pending",
+                  "receive-linked-top", "receive-linked-no-sources"]
+    names += ["unavailable"]
+    if form == "phone":
+        names += ["camera-only", "camera-only-start-confirm", "camera-only-start-cancelled"]
     names += ["linked-top", "denied", "clear-block-confirm", "clear-block-cancelled", "clear-block-cleared",
               "will-share-to", "start-confirm", "start-cancelled", "forget-confirm", "forget-cancelled", "forget-forgotten", "fixture-sharing-state"]
     return [f"{form}-{n}.png" for n in names]
@@ -135,8 +149,9 @@ NOT_CLAIMED = [
     "The fixture-sharing-state capture is a presentation-only fixture: no camera or microphone was opened or streamed, and it is never labelled as real sharing.",
     "Not end-to-end proof of the approved screen route or a locally enabled source (gate 2 stays open).",
     "The release APK carries a throwaway test signature; it is not the Play-signed or Play-delivered build.",
-    "On TV the approval is one summary panel with the actions at the end of the content, not a pinned footer; focus is shown on "
-    "Review, then Reject (D-pad Down), then Accept (D-pad Right), and OK/Enter is never sent.",
+    "On TV approval focus is shown on Review, then Reject (D-pad Down), then Accept (D-pad Right); OK/Enter is never sent. "
+    "Confirmation dialogs are opened and dismissed by injected taps; only their initial focus and order are read.",
+    "Stop to Stopped to fresh setup, and offline Forget, need the live runtime and are not captured.",
     "Accept is never pressed on any form: a TV press needs a fresh, non-repeat key down and up after at least 1 s of focus dwell "
     "(NOT a held OK) and was not validated safely here, so no TV approval automation exists; this limit stands.",
     "The fixture-sharing-state capture is a presented fixture state only: no camera or microphone was opened, the app "
@@ -244,14 +259,23 @@ def norm(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("\u00a0", " ")).strip()
 
 
+# Receive-only fixture (TV): two instances with the screen right only, so no sensor row, control or Start may exist.
+RECEIVE_A, RECEIVE_B = "Receive A (fixture) ID: fx-r1", "Receive B (fixture) ID: fx-r2"
+RECEIVE_TV = (("Read every line. Accept stays off until all of it has been shown.", "APPROVED BY", "ops@example.test",
+               "INSTANCE", RECEIVE_A, "INSTANCE", RECEIVE_B, APPROVAL_NOTE),
+              ("ORGANISATION", "Example Org (fixture)", MAY, SCREENS, MAY, SCREENS))
+
+
 def body_columns(nodes: list[dict], split_x: int | None) -> list[list[str]]:
     """Non-button TextView texts per column, top to bottom. `split_x` (TV) puts nodes starting right of it in column 2.
 
-    The Accept hint is dropped: it is visible only while Accept is off and is asserted separately.
+    The pinned Accept hint / ready label (asserted separately) and the brand wordmark are dropped. With `split_x` (TV)
+    the approval title is dropped too: it sits in a fixed header above the scroller, not among the scrolled rows.
     """
     columns: list[list[dict]] = [[], []]
+    skip = {HINT, TEXT["ready"], TEXT["wordmark"]} | ({TEXT["approve_title"]} if split_x is not None else set())
     for n in nodes:
-        if n["class"].endswith("TextView") and not n["class"].endswith("Button") and norm(n["text"]) and norm(n["text"]) != HINT:
+        if n["class"].endswith("TextView") and not n["class"].endswith("Button") and norm(n["text"]) and norm(n["text"]) not in skip:
             columns[1 if split_x is not None and n["box"][0] >= split_x else 0].append(n)
     return [[norm(n["text"]) for n in sorted(col, key=lambda n: n["box"][1])] for col in columns]
 
@@ -263,8 +287,8 @@ def body_texts(nodes: list[dict]) -> list[str]:
 def expected_columns(tv: bool) -> list[list[str]]:
     """Expected rows per scrolling column. TV: identity then the default-off note on the left, instances and rights on
     the right (the note is the last child of the left list). One column elsewhere."""
-    if tv:
-        return [[norm(t) for t in TV_LEFT], [norm(t) for t in TV_RIGHT]]
+    if tv:  # the title is in the fixed header, asserted separately
+        return [[norm(t) for t in column if t != TEXT["approve_title"]] for column in (TV_LEFT, TV_RIGHT)]
     return [[norm(t) for t in APPROVAL_SEQUENCE_ONE_COLUMN]]
 
 
@@ -278,8 +302,8 @@ class RowCoverage:
     Coverage is of the text dump only (bounds may be clipped).
     """
 
-    def __init__(self, tv: bool) -> None:
-        self.expected = expected_columns(tv)
+    def __init__(self, tv: bool, expected: tuple | None = None) -> None:
+        self.expected = [[norm(t) for t in c] for c in expected] if expected else expected_columns(tv)
         self.covered: list[set[int]] = [set() for _ in self.expected]
         self.start = [0] * len(self.expected)
 
@@ -589,7 +613,8 @@ class Driver:
     def back(self) -> None:
         self.device.shell("input", "keyevent", "KEYCODE_BACK")
 
-    def read_approval(self, component: str, tag: str, scale: str) -> list[dict]:
+    def read_approval(self, component: str, tag: str, scale: str, expected: tuple | None = None,
+                      may_fit_one_screen: bool = False) -> list[dict]:
         """Capture the initial, (when scrolling leaves Accept off) one intermediate, and the final approval state.
 
         The title must be on the first screenful; Accept must not be enabled before the expected rows were observed
@@ -601,24 +626,24 @@ class Driver:
         split = width * 2 // 5 if tv else None  # TV right column starts near mid-screen; left content near the margin
         state = f"fixture approval, font scale {scale}, "
         def initial_ok(n: list[dict]) -> bool:
-            if TEXT["approve_title"] not in body_texts(n):
-                return False
-            accept_now = button(n, TEXT["accept"])
-            if accept_now is not None and accept_now["enabled"]:
-                return False  # nothing has been read yet: an enabled Accept on the first screen is never acceptable
-            if tv:
-                # TV has no pinned footer: its actions end the content and are off-screen here. Require the safe initial
-                # focus on the Review panel instead, and look for the controls only in the later reading and final states.
-                return focus_label(n) == "review-panel"
-            return accept_now is not None and button(n, TEXT["reject"]) is not None
+            accept_now, reject_now = button(n, TEXT["accept"]), button(n, TEXT["reject"])
+            if TEXT["approve_title"] not in body_texts(n) or accept_now is None or reject_now is None:
+                return False  # title and the pinned actions are on the first screen on every form
+            if accept_now["enabled"]:
+                # Only a body that fits one screen may open ready: then this very dump must show every expected row.
+                seen = RowCoverage(tv, expected)
+                seen.observe(body_columns(n, split))
+                if not may_fit_one_screen or seen.problem():
+                    return False
+            return not tv or focus_label(n) == "review-panel"
 
         first = self.shot(f"{tag}-approval-initial", component,
-                          state + ("first screenful: title shown, Review panel holds the initial focus, actions not yet in view"
-                                   if tv else "first screenful: title shown, Reject and Accept present, Accept off"),
+                          state + "first screenful: title and pinned Reject/Accept shown"
+                          + (", Review panel holds the initial focus" if tv else ""),
                           initial_ok, ignore_enabled=True)
         accept0 = button(first, TEXT["accept"])
         shots = [self.shots[-1]]
-        rows = RowCoverage(tv)
+        rows = RowCoverage(tv, expected)
         intermediate, steps, hint_missing = False, 0, 0
         stuck, previous = 0, None
         for steps in range(SCROLL_STEPS + 1):
@@ -649,7 +674,7 @@ class Driver:
                 self.shot(f"{tag}-{OPTIONAL_SHOT}", component,
                           state + "after scrolling, expected rows not yet all observed or Accept still off; Accept disabled "
                           "(hint shown only if its scroll position is in view)",
-                          intermediate_ok(tv), {"hint_in_view": has_text(nodes, HINT), "tv_actions_in_view": button(nodes, TEXT["accept"]) is not None})
+                          intermediate_ok(tv), {"hint_in_view": has_text(nodes, HINT)})
                 shots.append(self.shots[-1])
             if tv:
                 self.device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
@@ -682,7 +707,7 @@ class Driver:
                           "read_steps": steps, "rows_in_order": observed, "action_layout": layout,
                           "intermediate_shot": intermediate, "controls_stable": True, "font_scale": scale,
                           "focus_at_final": focus_label(self.dump()),
-                          "tv_instance_rows_aligned": instance_rows_aligned(nodes) if tv else None,
+                          "accept_ready_label": True, "tv_instance_rows_aligned": instance_rows_aligned(nodes) if tv else None,
                           "coverage_proof": COVERAGE_PROOF})
         if tv:
             self.tv_focus_path(component, tag, state)
@@ -742,13 +767,10 @@ COVERAGE_PROOF = ("limited: uiautomator text dump with clipped bounds, not the a
 
 
 def intermediate_ok(tv: bool):
-    """Mid-reading state. Phone/tablet: pinned Accept present and disabled. TV has no pinned footer, so its controls may be
-    off-screen: require focus still safely on the Review panel and no enabled Accept in view."""
+    """Mid-reading state: the pinned Accept is present and disabled; on TV, focus is also still on the Review panel."""
     def check(nodes: list[dict]) -> bool:
         accept = button(nodes, TEXT["accept"])
-        if tv:
-            return focus_label(nodes) == "review-panel" and not (accept is not None and accept["enabled"])
-        return accept is not None and not accept["enabled"]
+        return accept is not None and not accept["enabled"] and (not tv or focus_label(nodes) == "review-panel")
     return check
 
 
@@ -756,7 +778,8 @@ def approval_ok(width: int, height: int):
     def check(nodes: list[dict]) -> bool:
         accept, reject = button(nodes, TEXT["accept"]), button(nodes, TEXT["reject"])
         return bool(accept and reject and accept["enabled"] and reject["enabled"] and on_screen(accept, width, height)
-                    and on_screen(reject, width, height) and not is_linked(nodes))
+                    and on_screen(reject, width, height) and not is_linked(nodes)
+                    and has_text(nodes, TEXT["ready"]) and not has_text(nodes, HINT))
     return check
 
 
@@ -804,20 +827,57 @@ def forgotten_ok(nodes: list[dict]) -> bool:
 
 
 def sharing_fixture_ok(nodes: list[dict]) -> bool:
-    """The fixture sharing region: sharing copy and running copy, Stop pinned, no Start, not unlinked."""
-    return (has_text(nodes, TEXT["sharing"]) and has_text(nodes, TEXT["running"])
+    """The fixture's explicitly SIMULATED sharing state: both simulated labels, Stop pinned, no Start, never the live copy."""
+    texts = body_texts(nodes)
+    return (any(t.startswith(TEXT["sharing"] + " ") and t.endswith(TEXT["simulated_tag"]) for t in texts)
+            and any(t.startswith(TEXT["simulated_prefix"]) for t in texts) and not has_text(nodes, TEXT["running"])
             and button(nodes, TEXT["stop"]) is not None and button(nodes, TEXT["start"]) is None
             and not has_text(nodes, TEXT["start_to"]) and no_dialog(nodes) and not has_text(nodes, TEXT["unlinked_title"]))
 
 
-def start_dialog_ok(nodes: list[dict]) -> bool:
+def camera_only_ok(nodes: list[dict]) -> bool:
+    """Camera chosen and not running, microphone off, Start offered; nothing shared."""
+    texts = body_texts(nodes)
+    start = button(nodes, TEXT["start"])
+    return (any(t.startswith("Camera is chosen but not running") for t in texts)
+            and any(t.startswith("Microphone is off") for t in texts) and start is not None and start["enabled"]
+            and button(nodes, TEXT["stop"]) is None and not has_text(nodes, TEXT["running"]) and no_dialog(nodes)
+            and not has_text(nodes, TEXT["simulated_tag"]) and not has_text(nodes, TEXT["unlinked_title"]))
+
+
+def unavailable_ok(nodes: list[dict]) -> bool:
+    """Both sources report absent hardware and Start cannot be pressed."""
+    start = button(nodes, TEXT["start"])
+    return (body_texts(nodes).count(TEXT["unavailable"]) == 2 and start is not None and not start["enabled"]
+            and button(nodes, TEXT["stop"]) is None and no_dialog(nodes) and not has_text(nodes, TEXT["unlinked_title"]))
+
+
+def receive_only_ok(nodes: list[dict]) -> bool:
+    """Receive-only grant: says no source was asked for; no switch, Start, Stop or Clear block; Forget pinned."""
+    return (has_text(nodes, TEXT["no_sources"]) and button(nodes, TEXT["forget_button"]) is not None
+            and not any(n["class"].endswith("Switch") for n in nodes)
+            and all(button(nodes, TEXT[k]) is None for k in ("start", "stop", "clear_button"))
+            and no_dialog(nodes) and not has_text(nodes, TEXT["unlinked_title"]))
+
+
+def cancel_first(nodes: list[dict], tv: bool) -> bool:
+    """The open dialog puts Cancel (button2) before the action (button1); on TV, Cancel also holds the initial focus."""
+    ids = {n["id"]: n for n in nodes if n["id"] in ("android:id/button1", "android:id/button2")}
+    if len(ids) != 2:
+        return False
+    cancel, action = ids["android:id/button2"], ids["android:id/button1"]
+    ordered = cancel["box"][2] <= action["box"][0] or cancel["box"][3] <= action["box"][1]
+    return ordered and (not tv or (cancel["focused"] and not action["focused"]))
+
+
+def start_dialog_ok(nodes: list[dict], sources: str = "start_sources") -> bool:
     """The Start confirmation by its own title, chosen sources, visible target and platform buttons.
 
     Its Start button (button1) may be disabled until the target was scrolled into view; that state is recorded, never forced.
     """
     ids = {n["id"]: n["text"] for n in nodes if n["id"] in ("android:id/button1", "android:id/button2")}
     texts = body_texts(nodes)
-    return (TEXT["start_title"] in texts and TEXT["start_sources"] in texts and TEXT["start_target"] in texts
+    return (TEXT["start_title"] in texts and TEXT[sources] in texts and TEXT["start_target"] in texts
             and norm(ids.get("android:id/button2", "")).casefold() == TEXT["cancel"].casefold()
             and norm(ids.get("android:id/button1", "")).casefold() == TEXT["start"].casefold())
 
@@ -835,7 +895,7 @@ def destination_card_ok(nodes: list[dict]) -> bool:
 def started_nothing_ok(nodes: list[dict]) -> bool:
     """Back on the linked screen after Cancel: no dialog, no sharing or running copy, no Stop, the Start button still offered."""
     return (not has_text(nodes, TEXT["unlinked_title"]) and not has_text(nodes, TEXT["start_title"])
-            and not has_text(nodes, TEXT["running"])
+            and not has_text(nodes, TEXT["running"]) and not has_text(nodes, TEXT["simulated_tag"])
             and not has_text(nodes, TEXT["sharing"] + " ") and button(nodes, TEXT["stop"]) is None
             and button(nodes, TEXT["start"]) is not None and has_text(nodes, "is chosen but not running"))
 
@@ -869,6 +929,40 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
         cc.set_font_scale(drv.device, "1.0")
 
     f = drv.form
+    tv = f == "tv"
+
+    def opened(check):
+        return lambda nodes: check(nodes) and cancel_first(nodes, tv)
+
+    how = ("; Cancel first" + (" and holding initial focus" if tv else "")
+           + "; dialog opened and dismissed by injected taps, not a remote")
+    if tv:
+        # Receive-only TV fixture: rendering only, no sensor right, source control or Start.
+        drv.launch(FIXTURE, "receive-approval")
+        drv.read_approval(FIXTURE, "tv-receive", "1.0", RECEIVE_TV, may_fit_one_screen=True)
+        drv.back()
+        drv.shot("tv-receive-after-back-pending", FIXTURE,
+                 "Back from the receive-only approval: pending card, not linked, Accept never pressed", pending_ok)
+        drv.launch(FIXTURE, "receive-linked")
+        drv.shot("tv-receive-linked-top", FIXTURE, "FIXTURE-ONLY receive-only linked page, top; no media rendered or captured",
+                 linked_top_ok)
+        drv.shot("tv-receive-linked-no-sources", FIXTURE,
+                 "FIXTURE-ONLY receive-only grant: no camera or microphone asked for, no source control, no Start",
+                 receive_only_ok, seek=True)
+    drv.launch(FIXTURE, "unavailable")
+    drv.shot(f"{f}-unavailable", FIXTURE,
+             "FIXTURE-ONLY hardware absent: both sources unavailable, Start disabled", unavailable_ok, seek=True)
+    if f == "phone":
+        drv.launch(FIXTURE, "camera-only")
+        drv.shot(f"{f}-camera-only", FIXTURE,
+                 "FIXTURE-ONLY camera chosen, microphone off; nothing running, no camera opened", camera_only_ok, seek=True)
+        drv.tap(drv.reveal(FIXTURE, TEXT["start"]))
+        nodes = drv.shot(f"{f}-camera-only-start-confirm", FIXTURE,
+                         "FIXTURE-ONLY Start confirmation for camera only; Start is never confirmed, no camera opened" + how,
+                         opened(lambda n: start_dialog_ok(n, "start_sources_camera")))
+        drv.tap_id(nodes, "android:id/button2")  # Cancel
+        drv.shot(f"{f}-camera-only-start-cancelled", FIXTURE, "after Cancel: camera chosen, not running, microphone off",
+                 camera_only_ok, seek=True)
     drv.launch(FIXTURE, "denied")
     drv.shot(f"{f}-linked-top", FIXTURE,
              "fixture linked page, top: Linked title and the pinned Forget action; no dialog, not unlinked or pending",
@@ -877,7 +971,7 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
     clear = drv.reveal(FIXTURE, TEXT["clear_button"])
     drv.tap(clear)
     dialog = dialog_ok(TEXT["clear_title"], TEXT["clear_confirm"])
-    nodes = drv.shot(f"{f}-clear-block-confirm", FIXTURE, "clear-block confirmation open (dark dialog), nothing cleared", dialog)
+    nodes = drv.shot(f"{f}-clear-block-confirm", FIXTURE, "clear-block confirmation open (dark dialog), nothing cleared" + how, opened(dialog))
     drv.tap_id(nodes, "android:id/button2")  # Cancel
     drv.shot(f"{f}-clear-block-cancelled", FIXTURE, "after Cancel: still blocked, nothing cleared", linked_denied_ok, seek=True)
     drv.tap(drv.reveal(FIXTURE, TEXT["clear_button"]))
@@ -893,12 +987,12 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
     drv.tap(drv.reveal(FIXTURE, TEXT["start"]))
     nodes = drv.shot(f"{f}-start-confirm", FIXTURE,
                      "FIXTURE-ONLY Start confirmation: visible target and chosen source, Cancel first; Start is never confirmed, "
-                     "no camera or microphone opened, no capture active", start_dialog_ok)
+                     "no camera or microphone opened, no capture active" + how, opened(start_dialog_ok))
     drv.tap_id(nodes, "android:id/button2")  # Cancel
     drv.shot(f"{f}-start-cancelled", FIXTURE, "after Cancel on Start: chosen but not running, no sharing, no Stop", started_nothing_ok, seek=True)
     drv.tap(drv.reveal(FIXTURE, TEXT["forget_button"]))
     dialog = dialog_ok(TEXT["forget_title"], TEXT["forget_confirm"])
-    nodes = drv.shot(f"{f}-forget-confirm", FIXTURE, "forget confirmation open (dark dialog), nothing forgotten", dialog)
+    nodes = drv.shot(f"{f}-forget-confirm", FIXTURE, "forget confirmation open (dark dialog), nothing forgotten" + how, opened(dialog))
     drv.tap_id(nodes, "android:id/button2")
     drv.shot(f"{f}-forget-cancelled", FIXTURE, "after Cancel: still linked, nothing forgotten", linked_cleared_ok, seek=True)
     drv.tap(drv.reveal(FIXTURE, TEXT["forget_button"]))
@@ -908,7 +1002,7 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
 
     drv.launch(FIXTURE, "sharing")
     drv.shot(f"{f}-fixture-sharing-state", FIXTURE,
-             "FIXTURE-ONLY presented sharing copy and Stop, no Start; NO camera or microphone is open, none was requested, and nothing is streamed",
+             "FIXTURE-ONLY explicitly SIMULATED sharing state and Stop, no Start; NO camera or microphone is open, none was requested, and nothing is streamed",
              sharing_fixture_ok, seek=True)
 
 
