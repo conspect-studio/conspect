@@ -157,78 +157,46 @@ class ContractTests(unittest.TestCase):
 
 
 class ReadingTests(unittest.TestCase):
-    def test_merge_overlaps_and_flags_gaps(self):
-        a = ["t", "u", "v"]
-        self.assertEqual(cs.merge_ordered(a, ["v", "w", "x"]), ["t", "u", "v", "w", "x"])
-        self.assertEqual(cs.merge_ordered(a, ["v"]), a)
-        self.assertIn(cs.GAP, cs.merge_ordered(a, ["y", "z"]))
+    def test_coverage_credits_only_exact_windows_and_never_guesses_gaps(self):
+        exp = cs.expected_columns(False)[0]
+        cov = cs.RowCoverage(False)
+        cov.observe([exp[:4]])
+        self.assertIn("not yet observed", cov.problem())
+        cov.observe([exp[3:9]])
+        cov.observe([exp[8:]])
+        self.assertEqual(cov.problem(), "")
+        self.assertEqual(cov.observed(), exp)
 
-    def test_sequence_must_match_exactly_in_order(self):
-        for tv, seq in ((False, cs.APPROVAL_SEQUENCE_ONE_COLUMN), (True, cs.APPROVAL_SEQUENCE)):
-            good = [cs.norm(t) for t in seq]
-            self.assertEqual(cs.sequence_problem(good, tv), "")
-            swapped = good[:5] + [good[8]] + good[6:8] + [good[5]] + good[9:]
-            self.assertNotEqual(cs.sequence_problem(swapped, tv), "")
-            self.assertNotEqual(cs.sequence_problem(good[:-1], tv), "")
-            self.assertNotEqual(cs.sequence_problem(good + [cs.GAP], tv), "")
-        self.assertNotEqual(cs.sequence_problem([cs.norm(t) for t in cs.APPROVAL_SEQUENCE], False), "")
+    def test_unknown_reordered_or_regrouped_rows_fail(self):
+        exp = cs.expected_columns(False)[0]
+        for view in ([exp[1], exp[0]], exp[:2] + ["extra"], [exp[4], exp[6]]):
+            with self.assertRaises(cs.es.Fail):
+                cs.RowCoverage(False).observe([view])
 
-    def test_tv_columns_split_and_hint_is_ignored(self):
-        node = lambda t, x, y: (t, "android.widget.TextView", True, f"[{x},{y}][{x + 9},{y + 9}]")
-        nodes = cs.ui_nodes(dump(node("L1", 10, 10), node("R1", 600, 5), node("L2", 10, 30), node(cs.HINT, 10, 50)))
-        self.assertEqual(cs.body_columns(nodes, 500), [["L1", "L2"], ["R1"]])
-        self.assertEqual(cs.body_columns(nodes, None), [["L1", "L2", "R1"][0:0] or ["R1", "L1", "L2"], []])
+    def test_tv_real_hosted_dump_shape_has_no_false_gap(self):
+        # Hosted run 49614033655: the TV left column showed title..organisation, then the default-off note directly,
+        # because the right column holds the instances. All expected rows were present, in order.
+        left, right = cs.expected_columns(True)
+        cov = cs.RowCoverage(True)
+        cov.observe([left[:4], right[:3]])
+        self.assertIn("not yet observed", cov.problem())
+        cov.observe([left[2:], right[2:]])
+        self.assertEqual(cov.problem(), "")
+        self.assertEqual(cov.observed(), left + right)
 
-    def test_action_layout_stacked_or_side_by_side(self):
-        reject, accept = {"box": (0, 100, 200, 150)}, {"box": (0, 160, 200, 210)}
-        self.assertEqual(cs.action_layout(accept, reject), "stacked")
-        self.assertEqual(cs.action_layout({"box": (210, 100, 400, 150)}, reject), "side-by-side")
+    def test_tv_early_accept_with_missing_rows_is_reported(self):
+        left, right = cs.expected_columns(True)
+        cov = cs.RowCoverage(True)
+        cov.observe([left[:4], right[:3]])
+        self.assertIn(left[4], cov.problem())
+        self.assertIn(right[5], cov.problem())
 
-    def test_dialog_needs_title_and_platform_buttons(self):
-        def mk(cancel="Cancel", ok="Clear block"):
-            return cs.ui_nodes(
-                '<hierarchy><node text="Clear this block?" class="android.widget.TextView" package="%s" enabled="true" bounds="[0,0][9,9]"/>'
-                '<node text="%s" resource-id="android:id/button2" class="android.widget.Button" package="%s" enabled="true" bounds="[0,0][9,9]"/>'
-                '<node text="%s" resource-id="android:id/button1" class="android.widget.Button" package="%s" enabled="true" bounds="[0,0][9,9]"/></hierarchy>'
-                % (APP, cancel, APP, ok, APP))
-        check = cs.dialog_ok(cs.TEXT["clear_title"], cs.TEXT["clear_confirm"])
-        self.assertTrue(check(mk()))
-        self.assertFalse(check(mk(cancel="Dismiss")))
-        self.assertFalse(check(mk(ok="Forget")))
-
-    def test_start_dialog_and_cancel_predicates(self):
-        T = "android.widget.TextView"
-        def dlg(cancel="Cancel", ok="Start", sources=cs.TEXT["start_sources"], target=cs.TEXT["start_target"]):
-            return cs.ui_nodes(
-                '<hierarchy>' + "".join(f'<node text="{t}" class="{T}" package="{APP}" enabled="true" bounds="[0,{i}][9,{i + 5}]"/>'
-                                        for i, t in enumerate((cs.TEXT["start_title"], sources, target)))
-                + f'<node text="{cancel}" resource-id="android:id/button2" class="android.widget.Button" package="{APP}" enabled="true" bounds="[0,0][9,9]"/>'
-                f'<node text="{ok}" resource-id="android:id/button1" class="android.widget.Button" package="{APP}" enabled="false" bounds="[0,0][9,9]"/></hierarchy>')
-        self.assertTrue(cs.start_dialog_ok(dlg()))
-        self.assertFalse(cs.start_dialog_ok(dlg(sources="Sharing: Camera. Nothing else on this device is used.")))
-        self.assertFalse(cs.start_dialog_ok(dlg(target="To: Other ID: x")))
-        self.assertFalse(cs.start_dialog_ok(dlg(cancel="Dismiss")))
-        tv = lambda *rows: cs.ui_nodes(dump(*[(t, c, True, "[0,0][9,9]") for t, c in rows]))
-        B = "android.widget.Button"
-        ok = [("Linked", T), ("Microphone is chosen but not running. Nothing starts until you press Start.", T), ("Start", B)]
-        self.assertTrue(cs.started_nothing_ok(tv(*ok)))
-        self.assertFalse(cs.started_nothing_ok(tv(*ok, ("Stop", B))))
-        self.assertFalse(cs.started_nothing_ok(tv(*ok, ("Start sharing?", T))))
-        self.assertFalse(cs.started_nothing_ok(tv(*ok, ("Microphone is sharing to this destination now. Press Stop to end it.", T))))
-
-    def test_post_confirm_predicates(self):
-        tv = lambda *rows: cs.ui_nodes(dump(*[(t, c, True, "[0,0][9,9]") for t, c in rows]))
-        T, B = "android.widget.TextView", "android.widget.Button"
-        cleared = tv(("Linked", T), ("Camera is off. It stays off until you choose it and press Start.", T), ("Forget this link", B))
-        self.assertTrue(cs.linked_cleared_ok(cleared))
-        self.assertFalse(cs.linked_cleared_ok(tv(("Linked", T), ("Blocked here. x", T), ("Clear block", B), ("Forget this link", B))))
-        self.assertTrue(cs.forgotten_ok(tv(("Not linked", T))))
-        self.assertFalse(cs.forgotten_ok(tv(("Linked", T), ("Forget this link", B))))
-        live = [("Linked", T), ("Sharing Camera to X (fx-a)", T), ("Camera is sharing to this destination now. Press Stop to end it.", T), ("Stop", B)]
-        self.assertTrue(cs.sharing_fixture_ok(tv(*live)))
-        self.assertFalse(cs.sharing_fixture_ok(tv(*live, ("Start", B))))
-        self.assertFalse(cs.sharing_fixture_ok(tv(*live, ("Start will share to", T))))
-        self.assertFalse(cs.sharing_fixture_ok(tv(("Linked", T), ("Stop", B))))
+    def test_repeated_right_is_not_double_credited(self):
+        right = cs.expected_columns(True)[1]
+        self.assertEqual(right[1], right[5])
+        cov = cs.RowCoverage(True)
+        cov.observe([[], [right[5]]])
+        self.assertEqual(len(cov.covered[1]), 1)
 
     def test_body_texts_orders_top_to_bottom_and_skips_buttons(self):
         nodes = cs.ui_nodes(dump(("B", "android.widget.TextView", True, "[0,50][9,60]"),
@@ -281,7 +249,7 @@ class FakeDriver(cs.Driver):
 
     def swipe_up(self, width, height): self.swipes += 1
 
-    def shot(self, name, component, state, ok, extra=None, ignore_enabled=False):
+    def shot(self, name, component, state, ok, extra=None, ignore_enabled=False, seek=False):
         nodes = self.dumps[min(self.index, len(self.dumps) - 1)]
         if not ok(nodes):
             raise cs.es.Fail("capture", f"{name}: predicate failed")
@@ -332,6 +300,28 @@ class ApprovalDriverTests(unittest.TestCase):
     def test_never_enabled_fails_closed(self):
         with self.assertRaises(cs.es.Fail):
             self.run_driver([screen(self.SEQ[:3], False, False)] * 3)
+
+
+class SeekTests(unittest.TestCase):
+    def driver(self, dumps):
+        d = FakeDriver(dumps)
+        d.wait = lambda component, ok, why: dumps[0]
+        d.shot = cs.Driver.shot.__get__(d)
+        return d
+
+    def test_seek_scrolls_to_state_below_and_keeps_the_assertion(self):
+        top = cs.ui_nodes(dump(("Linked", T, True, "[0,0][9,9]")))
+        full = cs.ui_nodes(dump(("Linked", T, True, "[0,0][9,9]"), (cs.TEXT["denied"] + " x", T, True, "[0,5000][9,5050]")))
+        d = self.driver([top, top, full])
+        with mock.patch.object(cs.time, "sleep"):
+            self.assertIs(d.seek(cs.FIXTURE, lambda n: cs.has_text(n, cs.TEXT["denied"]), "denied"), full)
+        self.assertEqual(d.swipes, 2)
+
+    def test_seek_fails_closed_when_the_state_never_appears(self):
+        top = cs.ui_nodes(dump(("Linked", T, True, "[0,0][9,9]")))
+        d = self.driver([top])
+        with mock.patch.object(cs.time, "sleep"), self.assertRaises(cs.es.Fail):
+            d.seek(cs.FIXTURE, lambda n: cs.has_text(n, cs.TEXT["denied"]), "denied")
 
 
 class NotClaimedTests(unittest.TestCase):

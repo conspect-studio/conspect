@@ -46,6 +46,7 @@ DEBUG_APK = es.APKS[es.APP_APK]
 STEP_DEADLINE = 60
 SCROLL_STEPS = 30
 HINT_GRACE_STEPS = 2
+SEEK_STEPS = 8
 MIN_LIT_PIXELS = 500
 FIXTURE_ROOT = es.ROOT / "app/src"
 
@@ -211,27 +212,49 @@ def body_texts(nodes: list[dict]) -> list[str]:
     return body_columns(nodes, None)[0]
 
 
-GAP = "<gap: rows scrolled past unseen>"
+def expected_columns(tv: bool) -> list[list[str]]:
+    """Expected rows per scrolling column. TV: identity then the default-off note on the left, instances and rights on
+    the right (the note is the last child of the left list). One column elsewhere."""
+    if tv:
+        return [[norm(t) for t in APPROVAL_COLUMN_LEFT + (APPROVAL_NOTE,)], [norm(t) for t in APPROVAL_COLUMN_RIGHT]]
+    return [[norm(t) for t in APPROVAL_SEQUENCE_ONE_COLUMN]]
 
 
-def merge_ordered(seen: list[str], view: list[str]) -> list[str]:
-    """Append one screenful to the running reading order via its longest overlap with the tail.
+class RowCoverage:
+    """Which expected rows were each independently observed, from windows of visible rows.
 
-    No overlap with a non-empty history means rows may have scrolled past unseen: a GAP marker is inserted, which
-    can never equal the expected sequence.
+    Every dump's visible rows of a column must be exactly a contiguous window of that column's expected list, so an
+    unknown, reordered or regrouped row fails at once. A window that fits at several places (a right repeated for two
+    instances) is credited at the place that adds the fewest new rows, never earlier than the last credited window when
+    possible, so ambiguity cannot invent coverage. Rows scrolled out of view are simply not credited: no gap is guessed.
+    Coverage is of the text dump only (bounds may be clipped).
     """
-    if not seen:
-        return list(view)
-    for k in range(min(len(seen), len(view)), 0, -1):
-        if seen[-k:] == view[:k]:
-            return seen + view[k:]
-    return seen + [GAP] + view
 
+    def __init__(self, tv: bool) -> None:
+        self.expected = expected_columns(tv)
+        self.covered: list[set[int]] = [set() for _ in self.expected]
+        self.start = [0] * len(self.expected)
 
-def sequence_problem(observed: list[str], tv: bool = False) -> str:
-    """"" if the observed approval body is exactly the expected rows, in order and grouped per instance."""
-    expected = [norm(t) for t in (APPROVAL_SEQUENCE if tv else APPROVAL_SEQUENCE_ONE_COLUMN)]
-    return "" if observed == expected else f"approval rows {observed} != expected {expected}"
+    def observe(self, columns: list[list[str]]) -> None:
+        for c, view in enumerate(columns[:len(self.expected)]):
+            if not view:
+                continue
+            want, n = self.expected[c], len(view)
+            fits = [i for i in range(len(want) - n + 1) if want[i:i + n] == view]
+            if not fits:
+                raise cc.fail(f"approval column {c} shows rows that are not a window of the expected rows: {view}")
+            later = [i for i in fits if i >= self.start[c]] or fits
+            at = min(later, key=lambda i: (len(set(range(i, i + n)) - self.covered[c]), i))
+            self.covered[c] |= set(range(at, at + n))
+            self.start[c] = at
+
+    def problem(self) -> str:
+        missing = [self.expected[c][i] for c in range(len(self.expected)) for i in range(len(self.expected[c]))
+                   if i not in self.covered[c]]
+        return f"expected rows not yet observed: {missing}" if missing else ""
+
+    def observed(self) -> list[str]:
+        return [self.expected[c][i] for c in range(len(self.expected)) for i in sorted(self.covered[c])]
 
 
 UI_MODE_TOKENS = {"television": 4, "desk": 2, "car": 3, "appliance": 5, "watch": 6, "vrheadset": 7}
@@ -393,26 +416,50 @@ class Driver:
         self.device.shell("input", "swipe", str(width // 2), str(height * 7 // 10), str(width // 2),
                           str(height * 3 // 10), "300")
 
+    def swipe_down(self, width: int, height: int) -> None:
+        self.device.shell("input", "swipe", str(width // 2), str(height * 3 // 10), str(width // 2),
+                          str(height * 7 // 10), "300")
+
+    def seek(self, component: str, ok, why: str) -> list[dict]:
+        """Bounded, supported scrolling (touch swipes) to bring a state's evidence into the dump, then return its nodes.
+
+        A uiautomator dump omits rows scrolled out of view, so a state judged by text further down (a phone's blocked
+        notice, a source's off default) is first looked for where it is, then down the page, then back up. Every assertion
+        stays; only where the screen is scrolled to changes. Never used for approval reading, which accumulates rows.
+        """
+        width, height = self.size()
+        self.wait(component, lambda n: bool(n), why)
+        for direction in (self.swipe_up, self.swipe_down):
+            for _ in range(SEEK_STEPS + 1):
+                self.foreground(component)
+                nodes = self.dump()
+                if ok(nodes):
+                    return nodes
+                direction(width, height)
+                time.sleep(1)
+        raise cc.fail(f"{why}: state not reached by scrolling either way")
+
     def size(self) -> tuple[int, int]:
         width, height, _ = cc.png_stats(cc.screencap(self.device))
         return width, height
 
     def reveal(self, component: str, label: str) -> dict:
-        """Scroll (bounded) until the labelled button is on screen and return its node."""
+        """Scroll (bounded, down the page then back up) until the labelled button is on screen and return its node."""
         width, height = self.size()
-        for _ in range(SCROLL_STEPS):
-            self.foreground(component)
-            node = button(self.dump(), label)
-            if node and on_screen(node, width, height):
-                return node
-            self.swipe_up(width, height)
-            time.sleep(1)
+        for direction in (self.swipe_up, self.swipe_down):
+            for _ in range(SEEK_STEPS + 1):
+                self.foreground(component)
+                node = button(self.dump(), label)
+                if node and on_screen(node, width, height):
+                    return node
+                direction(width, height)
+                time.sleep(1)
         raise cc.fail(f"{label} button never became reachable")
 
     def shot(self, name: str, component: str, state: str, ok, extra: dict | None = None,
-             ignore_enabled: bool = False) -> list[dict]:
+             ignore_enabled: bool = False, seek: bool = False) -> list[dict]:
         """Wait for the intended state, screencap once, then require the same state and foreground afterwards."""
-        nodes = self.wait(component, ok, name)
+        nodes = self.seek(component, ok, name) if seek else self.wait(component, ok, name)
         data = cc.screencap(self.device)
         width, height, lit = cc.png_stats(data)
         self.foreground(component)
@@ -472,23 +519,21 @@ class Driver:
                           and button(n, TEXT["reject"]) is not None, ignore_enabled=True)
         accept0 = button(first, TEXT["accept"])
         shots = [self.shots[-1]]
-        orders: list[list[str]] = [[], []]
+        rows = RowCoverage(tv)
         intermediate, steps, hint_missing = False, 0, 0
         for steps in range(SCROLL_STEPS + 1):
             nodes = self.dump()
             self.foreground(component)
-            for i, col in enumerate(body_columns(nodes, split)):
-                orders[i] = merge_ordered(orders[i], col)
-            observed = orders[0] + orders[1] if tv else orders[0]
+            rows.observe(body_columns(nodes, split))
             accept = button(nodes, TEXT["accept"])
             if accept and accept["enabled"]:
-                if sequence_problem(observed, tv):
-                    raise cc.fail("Accept enabled before the rows were observed: " + sequence_problem(observed, tv))
+                if rows.problem():
+                    raise cc.fail("Accept enabled before the rows were observed: " + rows.problem())
                 break
             # The hint sits after the last rows inside the scroll, so it may be out of view until then. It is required
             # only once every expected row has been observed and Accept is still off: absent for more than
             # HINT_GRACE_STEPS such dumps fails closed.
-            complete = not sequence_problem(observed, tv)
+            complete = not rows.problem()
             hint_missing = hint_missing + 1 if complete and not has_text(nodes, HINT) else 0
             if hint_missing > HINT_GRACE_STEPS:
                 raise cc.fail("every expected row was observed and Accept is still off, but its hint never appeared")
@@ -507,7 +552,7 @@ class Driver:
             time.sleep(1)
         else:
             raise cc.fail("Accept never became enabled after the expected rows were observed: "
-                          f"{sequence_problem(orders[0] + orders[1] if tv else orders[0], tv) or 'rows complete'}")
+                          f"{rows.problem() or 'rows complete'}")
         controls = []
         for _ in range(2):
             time.sleep(1)
@@ -523,7 +568,7 @@ class Driver:
         layout = action_layout(accept, reject)
         if layout != ("stacked" if self.form == "phone" else "side-by-side"):
             raise cc.fail(f"approval actions are {layout} on {self.form}")
-        observed = orders[0] + orders[1] if tv else orders[0]
+        observed = rows.observed()
         final = self.shot(f"{tag}-approval-final", component,
                           state + f"expected rows observed in order via UI automation, then enabled Reject/Accept ({layout}) with "
                           "unchanged reported bounds (bounds may be clipped); limited proof, not full-rights measurement",
@@ -637,31 +682,31 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
 
     f = drv.form
     drv.launch(FIXTURE, "denied")
-    drv.shot(f"{f}-denied", FIXTURE, "fixture linked state with a locally blocked camera", linked_denied_ok)
+    drv.shot(f"{f}-denied", FIXTURE, "fixture linked state with a locally blocked camera", linked_denied_ok, seek=True)
     clear = drv.reveal(FIXTURE, TEXT["clear_button"])
     drv.tap(clear)
     dialog = dialog_ok(TEXT["clear_title"], TEXT["clear_confirm"])
     nodes = drv.shot(f"{f}-clear-block-confirm", FIXTURE, "clear-block confirmation open (dark dialog), nothing cleared", dialog)
     drv.tap_id(nodes, "android:id/button2")  # Cancel
-    drv.shot(f"{f}-clear-block-cancelled", FIXTURE, "after Cancel: still blocked, nothing cleared", linked_denied_ok)
+    drv.shot(f"{f}-clear-block-cancelled", FIXTURE, "after Cancel: still blocked, nothing cleared", linked_denied_ok, seek=True)
     drv.tap(drv.reveal(FIXTURE, TEXT["clear_button"]))
     nodes = drv.wait(FIXTURE, dialog, "second clear-block confirmation")
     drv.tap_id(nodes, "android:id/button1")  # Clear block
     drv.shot(f"{f}-clear-block-cleared", FIXTURE,
              "after confirming: Conspect's block removed, camera back to its off default, still linked; no source opened",
-             linked_cleared_ok)
+             linked_cleared_ok, seek=True)
     # Start dialog, fixture only: Cancel is chosen, so no start is ever issued and nothing is claimed as sharing.
     drv.tap(drv.reveal(FIXTURE, TEXT["start"]))
     nodes = drv.shot(f"{f}-start-confirm", FIXTURE,
                      "FIXTURE-ONLY Start confirmation: visible target and chosen source, Cancel first; Start is never confirmed, "
                      "no camera or microphone opened, no capture active", start_dialog_ok)
     drv.tap_id(nodes, "android:id/button2")  # Cancel
-    drv.shot(f"{f}-start-cancelled", FIXTURE, "after Cancel on Start: chosen but not running, no sharing, no Stop", started_nothing_ok)
+    drv.shot(f"{f}-start-cancelled", FIXTURE, "after Cancel on Start: chosen but not running, no sharing, no Stop", started_nothing_ok, seek=True)
     drv.tap(drv.reveal(FIXTURE, TEXT["forget_button"]))
     dialog = dialog_ok(TEXT["forget_title"], TEXT["forget_confirm"])
     nodes = drv.shot(f"{f}-forget-confirm", FIXTURE, "forget confirmation open (dark dialog), nothing forgotten", dialog)
     drv.tap_id(nodes, "android:id/button2")
-    drv.shot(f"{f}-forget-cancelled", FIXTURE, "after Cancel: still linked, nothing forgotten", linked_cleared_ok)
+    drv.shot(f"{f}-forget-cancelled", FIXTURE, "after Cancel: still linked, nothing forgotten", linked_cleared_ok, seek=True)
     drv.tap(drv.reveal(FIXTURE, TEXT["forget_button"]))
     nodes = drv.wait(FIXTURE, dialog, "second forget confirmation")
     drv.tap_id(nodes, "android:id/button1")
@@ -670,7 +715,7 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
     drv.launch(FIXTURE, "sharing")
     drv.shot(f"{f}-fixture-sharing-state", FIXTURE,
              "FIXTURE-ONLY presented sharing copy and Stop, no Start; NO camera or microphone is open, none was requested, and nothing is streamed",
-             sharing_fixture_ok)
+             sharing_fixture_ok, seek=True)
 
 
 # ------------------------------------------------------------------ run
