@@ -219,7 +219,7 @@ class ShellScreen(
             body.addView(idCard)
             for (i in o.instances) body.addView(instanceGroup(i, true))
         }
-        body.addView(note(R.string.shell_approve_default_off))
+        body.addView(note(R.string.shell_approve_default_off).apply { tag = ReviewItem(ReviewKind.DISCLOSURE, "") })
         val reject = button(context.getString(R.string.shell_reject)) { sink(LinkEvent.Reject) }
         rejectButton = reject
         val acc = button(context.getString(R.string.shell_accept), primary = true) { if (!tv) sink(LinkEvent.Accept) }

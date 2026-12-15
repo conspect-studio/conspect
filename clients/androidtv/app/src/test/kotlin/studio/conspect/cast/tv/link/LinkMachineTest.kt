@@ -40,6 +40,17 @@ class LinkMachineTest {
         assertEquals(1, kinds.count { it.kind == ReviewKind.ORG })
         assertEquals(2, kinds.count { it.kind == ReviewKind.INSTANCE })
         assertEquals(4, kinds.count { it.kind == ReviewKind.RIGHT })
+        assertEquals(1, kinds.count { it.kind == ReviewKind.DISCLOSURE })
+    }
+
+    @Test fun identityAndRightsWithoutTheDisclosureLeaveAcceptDisabledUntilItIsRead() {
+        val noNote = offer.reviewItems().filter { it.kind != ReviewKind.DISCLOSURE }.toSet()
+        var s = step(LinkFixtures.pending(), LinkEvent.ItemsRevealed(noNote)).state
+        assertFalse(s.canAccept)
+        assertTrue(step(s, LinkEvent.Accept).effects.isEmpty())
+        s = step(s, LinkEvent.ItemsRevealed(setOf(ReviewItem(ReviewKind.DISCLOSURE, "")))).state
+        assertTrue(s.canAccept)
+        assertFalse(step(s, LinkEvent.ReviewReset).state.canAccept)
     }
 
     @Test fun revealingRowsOutsideTheOfferDoesNotCount() {

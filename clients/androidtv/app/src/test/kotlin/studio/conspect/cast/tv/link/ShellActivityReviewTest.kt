@@ -121,15 +121,57 @@ class ShellActivityReviewTest {
         s.root.layout(0, 0, w, h); (s.root.getChildAt(0) as ScrollView).viewTreeObserver.dispatchOnGlobalLayout()
     }
 
+    /** The old lossy signature (L*31 + T*17 + B*7), kept here only to prove the chosen case really collides under it. */
+    private fun legacy(l: Int, tp: Int, b: Int) = l * 31 + tp * 17 + b * 7
+
     @Test fun sameSizeInsetCollisionStillWithdrawsCredit() {
+        // L/T/R/B (0,31,10,0) -> (10,0,0,31): legacy value is 527 for both and effective width/height are equal.
+        assertEquals(527, legacy(0, 31, 0)); assertEquals(527, legacy(10, 0, 31))
+        assertEquals(800 - 10, 800 - 0 - 10); assertEquals(400 - 31, 400 - 0 - 31) // both: 790 x 369 -> dimensions equal
+        assertEquals(legacy(0, 31, 0), legacy(10, 0, 31)) // old code would have seen "no change" and kept the credit
         val ev = mutableListOf<LinkEvent>()
         val s = tvScreen(ev); layoutScreen(s, 800, 400)
         val sv = s.root.getChildAt(0) as ScrollView
-        sv.setPadding(0, 0, 1, 31); layoutScreen(s, 800, 400)
+        sv.setPadding(0, 31, 10, 0); layoutScreen(s, 800, 400)
         ev.clear()
-        sv.setPadding(1, 31, 0, 0) // (0,0,1,31) -> (1,31,0,0): same effective dimensions, different edges
+        sv.setPadding(10, 0, 0, 31)
         layoutScreen(s, 800, 400)
         assertTrue("exact-field geometry sees the change", ev.any { it is LinkEvent.ReviewReset })
+    }
+
+    private fun offsetIn(v: View, ancestor: View): Int {
+        var y = 0; var p = v
+        while (p !== ancestor) { y += p.top; p = p.parent as View }
+        return y
+    }
+
+    @Test fun rowCrossingTheUnsafeTvStripIsNotCreditedButASafeRowIs() {
+        val ev = mutableListOf<LinkEvent>()
+        val s = tvScreen(ev)
+        s.applyInsets(android.view.WindowInsets.Builder().setInsets(android.view.WindowInsets.Type.systemBars(), android.graphics.Insets.of(0, 0, 0, 80)).build())
+        layoutScreen(s, 1280, 360)
+        val sv = s.root.getChildAt(0) as ScrollView
+        val body = sv.getChildAt(0) as ViewGroup
+        val safeH = sv.height - sv.paddingBottom
+        val rows = all(body).filter { it.tag is ReviewItem && it.height > 0 }
+        val target = rows.last()
+        val key = target.tag as ReviewItem
+        val top = offsetIn(target, body); val bottom = top + target.height
+        fun revealed() = ev.filterIsInstance<LinkEvent.ItemsRevealed>().flatMap { it.items }.toSet()
+
+        // Place the row so its bottom sits 40 px inside the clipped strip (visible only to the unsafe area).
+        ev.clear(); (sv.viewTreeObserver).dispatchOnGlobalLayout()
+        sv.scrollTo(0, (bottom + 40 - sv.height).coerceAtLeast(0))
+        assertFalse("row crossing the unsafe strip is not credited", key in revealed())
+        assertTrue("no Accept event is possible from it", ev.none { it is LinkEvent.Accept })
+
+        // A row wholly inside the safe area is credited: put the same row exactly inside it.
+        sv.scrollTo(0, (bottom - safeH).coerceAtLeast(0))
+        if (target.height <= safeH) assertTrue("row wholly in the safe area is credited", key in revealed())
+        // Accept only comes from the reducer's canAccept after every row; one cut row keeps it off.
+        var st = LinkFixtures.pending()
+        st = LinkMachine.reduce(st, LinkEvent.ItemsRevealed(revealed() - key)).state
+        assertFalse(st.canAccept)
     }
 
     @Test fun tvInlineActionsAreInsideTheSafeViewportAndRowsCrossingTheInsetAreNotCredited() {
@@ -150,5 +192,21 @@ class ShellActivityReviewTest {
         sv.scrollTo(0, total)
         val bar = outer
         assertTrue("last action bounds end above the unsafe strip", (bar.bottom - sv.scrollY) <= safeBottom)
+    }
+
+    @Test fun acceptStaysOffUntilTheDisclosureNoteItselfIsCovered() {
+        RuntimeEnvironment.setFontScale(2f)
+        val a = launch(); layout(a, 400, 420)
+        val s = scroll(a); val body = s.getChildAt(0) as ViewGroup
+        val note = all(body).first { (it.tag as? ReviewItem)?.kind == ReviewKind.DISCLOSURE }
+        fun noteTop(): Int { var y = 0; var p: View = note; while (p !== body) { y += p.top; p = p.parent as View }; return y }
+        // Read everything above the note in steps, stopping while the note is still (mostly) below the fold.
+        var y = 0; val stop = noteTop() - s.height
+        while (y < stop) { s.scrollTo(0, y); y += s.height / 2 }
+        s.scrollTo(0, stop.coerceAtLeast(0))
+        assertFalse("identity and rights alone do not enable Accept", accept(a).isEnabled)
+        var z = stop.coerceAtLeast(0)
+        while (z <= s.getChildAt(0).height) { s.scrollTo(0, z); z += s.height / 4 }
+        assertTrue("enabled once the note was actually covered", accept(a).isEnabled)
     }
 }
