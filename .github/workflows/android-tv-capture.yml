@@ -127,6 +127,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            clients/androidtv/**/*.gradle*
+            clients/androidtv/gradle/wrapper/gradle-wrapper.properties
       - name: script tests
         run: python3 -m unittest discover -s scripts -v
       - name: enable KVM on this ephemeral runner

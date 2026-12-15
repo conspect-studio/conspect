@@ -10,7 +10,10 @@ import unittest
 import zipfile
 from unittest import mock
 
-import yaml
+try:
+    import yaml
+except ImportError:  # the shell tests stay stdlib-only; workflow wiring is checked where PyYAML exists (CI)
+    yaml = None
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import ci_capture_shell as cs  # noqa: E402
@@ -107,6 +110,7 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("Fixture", (ROOT / "clients/androidtv/app/src/main/AndroidManifest.xml").read_text())
         self.assertTrue(cs.SHELL.endswith(".link.ShellActivity"))
 
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_workflow_is_manual_secretless_and_uploads_only_on_success(self):
         path = ROOT / ".github/workflows/android-tv-capture.yml"
         text = path.read_text()
@@ -131,6 +135,62 @@ class ContractTests(unittest.TestCase):
     def test_profiles_are_official_images(self):
         for profile in cs.PROFILES.values():
             self.assertRegex(profile["image"], r"^system-images;android-36;(google_apis|google_apis_tablet|android-tv);x86_64$")
+
+
+class ReadingTests(unittest.TestCase):
+    def test_merge_overlaps_and_flags_gaps(self):
+        a = ["t", "u", "v"]
+        self.assertEqual(cs.merge_ordered(a, ["v", "w", "x"]), ["t", "u", "v", "w", "x"])
+        self.assertEqual(cs.merge_ordered(a, ["v"]), a)
+        self.assertIn(cs.GAP, cs.merge_ordered(a, ["y", "z"]))
+
+    def test_sequence_must_match_exactly_in_order(self):
+        good = [cs.norm(t) for t in cs.APPROVAL_SEQUENCE]
+        self.assertEqual(cs.sequence_problem(good), "")
+        swapped = good[:5] + [good[8]] + good[6:8] + [good[5]] + good[9:]
+        self.assertNotEqual(cs.sequence_problem(swapped), "")
+        self.assertNotEqual(cs.sequence_problem(good[:-1]), "")
+        self.assertNotEqual(cs.sequence_problem(good + [cs.GAP]), "")
+
+    def test_body_texts_orders_top_to_bottom_and_skips_buttons(self):
+        nodes = cs.ui_nodes(dump(("B", "android.widget.TextView", True, "[0,50][9,60]"),
+                                 ("A", "android.widget.TextView", True, "[0,10][9,20]"),
+                                 ("Accept", "android.widget.Button", True, "[0,90][9,99]")))
+        self.assertEqual(cs.body_texts(nodes), ["A", "B"])
+
+    def test_every_form_has_an_exact_shot_set(self):
+        self.assertEqual(len(cs.expected_shots("phone")), 10)
+        self.assertEqual(len(cs.expected_shots("tablet")), 7)
+        self.assertEqual(cs.expected_shots("tv")[0], "tv-release-unlinked.png")
+
+
+class UiModeTests(unittest.TestCase):
+    def test_reads_observed_mode_and_width(self):
+        tv = cs.parse_ui_mode("config: mcc310 en-US ldltr sw540dp w960dp h540dp 213dpi television finger")
+        self.assertEqual((tv["ui_mode_type"], tv["smallest_width_dp"]), (4, 540))
+        self.assertTrue(cs.form_matches("tv", tv))
+        tablet = cs.parse_ui_mode("config: sw800dp w1280dp h800dp xhdpi finger")
+        self.assertTrue(cs.form_matches("tablet", tablet))
+        self.assertFalse(cs.form_matches("phone", tablet))
+        self.assertTrue(cs.form_matches("phone", cs.parse_ui_mode("sw411dp w411dp")))
+        with self.assertRaises(cs.es.Fail):
+            cs.parse_ui_mode("nothing")
+
+
+class OwnershipTests(unittest.TestCase):
+    def test_port_free_detects_a_listener(self):
+        import socket
+        with socket.socket() as srv:
+            srv.bind(("127.0.0.1", 0)); srv.listen(1)
+            self.assertFalse(cs.port_free(srv.getsockname()[1]))
+
+    def test_stop_kills_only_what_was_started(self):
+        device = mock.Mock(); device.adb = pathlib.Path("adb")
+        with mock.patch.object(cs.subprocess, "run") as run:
+            cs.stop_owned(device, None, False)
+            run.assert_not_called()
+            cs.stop_owned(device, None, True)
+            run.assert_called_once()
 
 
 class RefusalTests(unittest.TestCase):

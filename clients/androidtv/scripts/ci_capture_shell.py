@@ -27,6 +27,8 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ElementTree
+import signal
+import socket
 import zipfile
 
 import ci_capture as cc
@@ -65,20 +67,41 @@ TEXT = {
     "forget_title": "Forget this link?",
     "cancel": "Cancel",
 }
-APPROVAL_ROWS = (
-    "Approved by ops@example.test", "Organisation: Example Org (fixture)",
-    "Studio A (fixture)", "ID: fx-a", "Studio B (fixture)", "ID: fx-b",
+# The approval body in reading order, one entry per TextView, grouped per instance (whitespace-normalised).
+APPROVAL_SEQUENCE = (
+    "Approve this link?",
+    "Read every line. Accept stays off until all of it has been shown.",
+    "Approved by ops@example.test",
+    "Organisation: Example Org (fixture)",
+    "Studio A (fixture) ID: fx-a",
     "\u2022 Show its screens on this device",
     "\u2022 May ask to use this device\u2019s camera",
     "\u2022 May ask to use this device\u2019s microphone",
+    "Studio B (fixture) ID: fx-b",
+    "\u2022 Show its screens on this device",
     TEXT["default_off"],
 )
+ADB_PORT = 15037  # private adb server port for this run; the default 5037 is never used or killed
+CONSOLE_PORTS = (cc.PORT, cc.PORT + 1)
+# Smallest-width rule the app uses (ShellActivity.formFactor): TV by UI mode, else sw >= 600dp is a tablet.
+UI_MODE_TV, UI_MODE_NORMAL = 4, 1
+
+
+def expected_shots(form: str) -> list[str]:
+    names = ["release-unlinked", "100-pending-card", "100-approval-reviewed", "100-after-back-pending"]
+    if PROFILES[form]["large_text"]:
+        names += ["200-pending-card", "200-approval-reviewed", "200-after-back-pending"]
+    names += ["denied", "clear-block-confirm", "forget-confirm"]
+    return [f"{form}-{n}.png" for n in names]
+
+
 NOT_CLAIMED = [
     "Fixture states are non-live presentation: not a live link, not web#580 grant API, not engine inventory.",
     "No camera or microphone was opened or streamed; the fixture sharing state is never captured or labelled sharing.",
     "Not end-to-end proof of the approved screen route or a locally enabled source (gate 2 stays open).",
     "The release APK carries a throwaway test signature; it is not the Play-signed or Play-delivered build.",
     "TV Accept-hold (1 s press guard) and phone/tablet Accept-by-touch are not exercised: Accept is never pressed.",
+    "On TV the shell is started by explicit component; the real Leanback launcher stays MainActivity and is covered by the TV idle capture.",
 ]
 
 
@@ -127,6 +150,74 @@ def center(node: dict) -> tuple[int, int]:
 def on_screen(node: dict, width: int, height: int) -> bool:
     left, top, right, bottom = node["box"]
     return 0 <= left < right <= width and 0 <= top < bottom <= height
+
+
+def norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text.replace("\u00a0", " ")).strip()
+
+
+def body_texts(nodes: list[dict]) -> list[str]:
+    """Non-button TextView texts, top to bottom: the reading order of a scrolling body."""
+    rows = [n for n in nodes if n["class"].endswith("TextView") and not n["class"].endswith("Button") and norm(n["text"])]
+    return [norm(n["text"]) for n in sorted(rows, key=lambda n: (n["box"][1], n["box"][0]))]
+
+
+GAP = "<gap: rows scrolled past unseen>"
+
+
+def merge_ordered(seen: list[str], view: list[str]) -> list[str]:
+    """Append one screenful to the running reading order via its longest overlap with the tail.
+
+    No overlap with a non-empty history means rows may have scrolled past unseen: a GAP marker is inserted, which
+    can never equal the expected sequence.
+    """
+    if not seen:
+        return list(view)
+    for k in range(min(len(seen), len(view)), 0, -1):
+        if seen[-k:] == view[:k]:
+            return seen + view[k:]
+    return seen + [GAP] + view
+
+
+def sequence_problem(observed: list[str]) -> str:
+    """"" if the observed approval body is exactly the expected rows, in order and grouped per instance."""
+    expected = [norm(t) for t in APPROVAL_SEQUENCE]
+    return "" if observed == expected else f"approval rows {observed} != expected {expected}"
+
+
+UI_MODE_TOKENS = {"television": 4, "desk": 2, "car": 3, "appliance": 5, "watch": 6, "vrheadset": 7}
+
+
+def parse_ui_mode(am_config: str) -> dict:
+    """UI mode type and smallest width dp as the device itself reports them in `am get-config`.
+
+    The configuration string names a non-normal mode ("television") and omits a normal one; it must show swNNNdp.
+    """
+    width = re.search(r"\bsw(\d+)dp\b", am_config)
+    if not width:
+        raise cc.fail("could not read the device smallest width")
+    kind = next((code for token, code in UI_MODE_TOKENS.items() if re.search(rf"(?<![\w-]){token}(?![\w])", am_config)),
+                UI_MODE_NORMAL)
+    return {"ui_mode_type": kind, "smallest_width_dp": int(width.group(1)), "config": am_config.strip()[-200:]}
+
+
+def form_matches(form: str, observed: dict) -> bool:
+    kind, width = observed["ui_mode_type"], observed["smallest_width_dp"]
+    if form == "tv":
+        return kind == UI_MODE_TV
+    return kind != UI_MODE_TV and (width >= 600) == (form == "tablet")
+
+
+def port_free(port: int) -> bool:
+    for host, family in (("127.0.0.1", socket.AF_INET), ("::1", socket.AF_INET6)):
+        with socket.socket(family) as sock:
+            sock.settimeout(1)
+            try:
+                if sock.connect_ex((host, port)) == 0:
+                    return False
+            except OSError:
+                pass
+    return True
 
 
 def release_is_fixture_free(apk: pathlib.Path) -> None:
@@ -225,18 +316,24 @@ class Driver:
         self.device.shell("input", "keyevent", "KEYCODE_BACK")
 
     def read_approval(self, component: str) -> dict:
-        """Read every row (swipe, or D-pad Down on TV) until Accept is enabled; all rows must have been on screen."""
+        """Read the whole body (swipe, or D-pad Down on TV) until Accept is enabled, accumulating rows in order.
+
+        The title must be on the first screenful. The reading order must then be exactly APPROVAL_SEQUENCE, and the
+        Reject/Accept controls must be on screen, enabled and unmoved across two dumps, after reading finished.
+        """
         width, height = self.size()
         first = self.wait(component, lambda n: button(n, TEXT["accept"]) is not None, "approval screen")
+        if TEXT["approve_title"] not in body_texts(first):
+            raise cc.fail("approval title not on the first screenful")
         before = button(first, TEXT["accept"])["enabled"]
-        self.seen = {n["text"] for n in first}
+        order: list[str] = []
         steps = 0
         for steps in range(SCROLL_STEPS + 1):
             nodes = self.dump()
             self.foreground(component)
-            self.seen |= {n["text"] for n in nodes}
+            order = merge_ordered(order, body_texts(nodes))
             accept = button(nodes, TEXT["accept"])
-            if accept and accept["enabled"]:
+            if accept and accept["enabled"] and not sequence_problem(order):
                 break
             if self.form == "tv":
                 self.device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
@@ -244,18 +341,28 @@ class Driver:
                 self.swipe_up(width, height)
             time.sleep(1)
         else:
-            raise cc.fail("Accept never became enabled by reading")
-        missing = [row for row in APPROVAL_ROWS if not any(row in text for text in self.seen)]
-        if missing:
-            raise cc.fail(f"approval rows never shown: {missing}")
-        return {"accept_enabled_before_reading": before, "read_steps": steps}
+            raise cc.fail(f"Accept never became enabled after reading every row: {sequence_problem(order) or 'rows complete'}")
+        controls = []
+        for _ in range(2):
+            time.sleep(1)
+            nodes = self.dump()
+            self.foreground(component)
+            accept, reject = button(nodes, TEXT["accept"]), button(nodes, TEXT["reject"])
+            if not (accept and reject and accept["enabled"] and on_screen(accept, width, height)
+                    and on_screen(reject, width, height)):
+                raise cc.fail("approval controls not stable, enabled and on screen after reading")
+            controls.append((accept["box"], reject["box"]))
+        if controls[0] != controls[1]:
+            raise cc.fail("approval controls moved between final dumps")
+        return {"accept_enabled_before_reading": before, "read_steps": steps, "rows_in_order": order,
+                "controls_stable": True}
 
 
 def approval_ok(width: int, height: int):
     def check(nodes: list[dict]) -> bool:
         accept, reject = button(nodes, TEXT["accept"]), button(nodes, TEXT["reject"])
         return bool(accept and reject and accept["enabled"] and on_screen(accept, width, height)
-                    and on_screen(reject, width, height) and has_text(nodes, TEXT["approve_title"]))
+                    and on_screen(reject, width, height) and not is_linked(nodes))
     return check
 
 
@@ -291,7 +398,7 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
         reading = drv.read_approval(FIXTURE)
         drv.shot(f"{tag}-approval-reviewed", FIXTURE,
                  f"fixture approval after every row was read, Accept enabled, Reject/Accept on screen, font scale {scale}",
-                 approve, reading | {"font_scale": scale, "rows_seen": list(APPROVAL_ROWS)})
+                 approve, reading | {"font_scale": scale, "expected_rows": list(APPROVAL_SEQUENCE)})
         drv.back()  # Back must leave the approval with the link still pending: never approve
         drv.shot(f"{tag}-after-back-pending", FIXTURE,
                  "Back from the approval: pending card, not linked, Accept never pressed", pending_ok)
@@ -354,10 +461,17 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
     (work / "avd").mkdir()
     subprocess.run([str(sdk / "cmdline-tools/latest/bin/avdmanager"), "create", "avd", "-n", f"conspect-{form}-ci",
                     "-k", profile["image"], "-d", profile["device"]], input="no\n", text=True, timeout=120, check=True)
+    # Ownership: this must be a fresh runner. Any existing adb server, device or emulator console port is a failure and
+    # is never killed. The run then uses a private adb server port, so it can only ever stop its own server.
+    if not port_free(5037) or not all(port_free(p) for p in (ADB_PORT, *CONSOLE_PORTS)):
+        raise cc.fail("an adb server or emulator already exists on this runner; refusing to touch it")
+    os.environ["ANDROID_ADB_SERVER_PORT"] = str(ADB_PORT)
     device = cc.Device(sdk)
-    subprocess.run([str(device.adb), "start-server"], timeout=60, check=True)
     emulator = None
+    server_started = False
     try:
+        subprocess.run([str(device.adb), "start-server"], timeout=60, check=True)
+        server_started = True
         with (work / "emulator.log").open("wb") as emulator_log:
             emulator = subprocess.Popen(
                 [str(sdk / "emulator/emulator"), "-avd", f"conspect-{form}-ci", "-port", str(cc.PORT), "-accel", "on",
@@ -371,11 +485,16 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
             install(device, signed, release["signed_apk_sha256"])
             if "FixtureShellActivity" in device.shell("dumpsys", "package", es.APP_ID):
                 raise cc.fail("release package registers the fixture activity")
-            if form != "tv":
-                resolved = device.shell("cmd", "package", "resolve-activity", "--brief", "-a", es.MAIN_ACTION,
-                                        "-c", "android.intent.category.LAUNCHER", es.APP_ID)
-                if not resolved.endswith(SHELL):
-                    raise cc.fail(f"release launcher resolves to {resolved!r}, expected {SHELL}")
+            observed = parse_ui_mode(device.shell("am", "get-config"))
+            if not form_matches(form, observed):
+                raise cc.fail(f"device reports {observed}, which is not a {form} by the app's own rule")
+            category = "android.intent.category.LEANBACK_LAUNCHER" if form == "tv" else "android.intent.category.LAUNCHER"
+            wanted = es.APP_ID + ("/.MainActivity" if form == "tv" else "/.link.ShellActivity")
+            resolved = device.shell("cmd", "package", "resolve-activity", "--brief", "-a", es.MAIN_ACTION, "-c", category, es.APP_ID)
+            if not resolved.endswith(wanted):
+                raise cc.fail(f"release launcher resolves to {resolved!r}, expected {wanted}")
+            launcher = {"category": category, "component": wanted,
+                        "shell_start": "launcher" if form != "tv" else "explicit component (TV launcher stays MainActivity)"}
             drv.launch(SHELL)
             drv.shot(f"{form}-release-unlinked", SHELL,
                      "release launcher shell: unlinked, unconfigured, no fixture", unlinked_ok)
@@ -387,6 +506,7 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
             run_fixture_states(drv, profile["large_text"])
             return {
                 "head_sha": head, "run_url": os.environ.get("RUN_URL", ""), "form_factor": form,
+                "observed_device": observed | {"form_matches_app_rule": True}, "launcher": launcher,
                 "release_build": release | {"fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": release_shots},
                 "debug_build": {"variant": "debug, fixture source set src/debug only", "apk_sha256": debug_sha},
                 "system_image": {"package": profile["image"], "revision": image.get("Pkg.Revision", "")},
@@ -408,7 +528,25 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
                 log(f"no crash log: {exc}")
         raise
     finally:
-        cc.stop(device, emulator)
+        stop_owned(device, emulator, server_started)
+
+
+def stop_owned(device: cc.Device, emulator: subprocess.Popen | None, server_started: bool) -> None:
+    """Stop only the emulator process group started here and the private adb server on ADB_PORT; each step is bounded."""
+    if emulator is not None:
+        try:
+            device.raw("emu", "kill", timeout=30)
+            emulator.wait(timeout=30)
+        except (es.Fail, subprocess.TimeoutExpired):
+            pass
+        if emulator.poll() is None:
+            try:
+                os.killpg(emulator.pid, signal.SIGKILL)
+                emulator.wait(timeout=30)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
+    if server_started:
+        subprocess.run([str(device.adb), "kill-server"], timeout=30, check=False)
 
 
 def require_attested(record: dict, staged: pathlib.Path) -> None:
@@ -424,9 +562,11 @@ def require_attested(record: dict, staged: pathlib.Path) -> None:
     walk(record, "provenance")
     if empty:
         raise cc.fail(f"missing attestations: {empty}")
-    names = {s["file"] for s in record["screenshots"]}
-    if f"{record['form_factor']}-release-unlinked.png" not in names or len(names) != len(record["screenshots"]):
-        raise cc.fail("release unlinked capture missing or duplicated")
+    got = [s["file"] for s in record["screenshots"]]
+    if got != expected_shots(record["form_factor"]):
+        raise cc.fail(f"screenshot set {got} is not the expected {expected_shots(record['form_factor'])}")
+    if not form_matches(record["form_factor"], record["observed_device"]):
+        raise cc.fail("observed device does not match the form factor")
     for shot in record["screenshots"]:
         if hashlib.sha256((staged / shot["file"]).read_bytes()).hexdigest() != shot["sha256"]:
             raise cc.fail(f"{shot['file']} changed after capture")
