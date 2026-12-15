@@ -68,9 +68,12 @@
     <string name="shell_label_instance">Instance</string>
     <string name="shell_label_may">This device may</string>
     <string name="shell_label_destination">Destination</string>
+    <string name="shell_accept_ready">Every line has been shown. Accept is ready.</string>
     <string name="shell_accept_hint">Accept turns on once every line above has been shown.</string>
     <string name="shell_off_default">%1$s is off. It stays off until you choose it and press Start.</string>
     <string name="shell_selected_not_started">%1$s is chosen but not running. Nothing starts until you press Start.</string>
+    <string name="shell_simulated_tag">(SIMULATED, no media)</string>
+    <string name="shell_running_simulated">SIMULATED (debug fixture): %1$s is shown as sharing, but no media is captured or sent.</string>
     <string name="shell_running">%1$s is sharing to this destination now. Press Stop to end it.</string>
     <string name="shell_label_start_to">Will share to</string>
     <string name="shell_start_confirm_title">Start sharing?</string>

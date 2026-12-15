@@ -11,6 +11,7 @@ import android.text.style.StyleSpan
 import android.view.WindowInsets
 import android.content.res.ColorStateList
 import android.widget.ImageView
+import android.widget.FrameLayout
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -40,6 +41,8 @@ class ShellScreen(
     private val form: FormFactor,
     private val captureAvailable: Boolean,
     private val onReview: () -> Unit,
+    /** True only for the debug fixture: its active state is a pure simulation and must say so. */
+    private val simulated: Boolean = false,
     private val sink: (LinkEvent) -> Unit,
 ) {
     val root = LinearLayout(context).apply {
@@ -86,9 +89,11 @@ class ShellScreen(
     var safe = Safe(); private set
     private var barOuter: LinearLayout? = null
     private var barPinned = true
+    private var headerView: LinearLayout? = null
 
     private fun applySafe() {
         root.setPadding(0, safe.top, 0, 0)
+        headerView?.setPadding(pad + safe.left, dp(8), pad + safe.right, dp(4))
         // Inline TV actions: the unsafe bottom strip is excluded from the viewport itself (clipping and coverage),
         // so the action container adds no second bottom padding.
         scrollView?.setPadding(safe.left, 0, safe.right, if (barPinned) 0 else safe.bottom)
@@ -101,7 +106,7 @@ class ShellScreen(
     fun render(s: LinkState, reviewing: Boolean) {
         detach()
         current = s
-        root.removeAllViews(); accept = null; rejectButton = null; scrollView = null; hint = null; barOuter = null
+        root.removeAllViews(); headerView = null; accept = null; rejectButton = null; scrollView = null; hint = null; ready = null; barOuter = null
         val scroll = ScrollView(context).apply { isFillViewport = true; isVerticalScrollBarEnabled = true }
         scrollView = scroll
         val body = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, dp(12), pad, dp(12)) }
@@ -111,6 +116,12 @@ class ShellScreen(
         }
         val outer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BAR); addView(bar, LinearLayout.LayoutParams(-1, -2)) }
         barOuter = outer
+        val fixedHeader = tv && s.phase == Phase.PENDING && reviewing
+        if (fixedHeader) {
+            // TV: brand and title stay put above the scroller, inside the title-safe insets, outside the fade.
+            val header = column().apply { setPadding(pad, dp(8), pad, dp(4)); addView(brandRow()); addView(tv(context.getString(R.string.shell_approve_title), 30f, FG, true).apply { setPadding(0, dp(6), 0, 0) }) }
+            headerView = header; root.addView(header, LinearLayout.LayoutParams(-1, -2))
+        } else if (s.phase == Phase.LINKED || (s.phase == Phase.PENDING && reviewing)) body.addView(brandRow().apply { setPadding(0, 0, 0, dp(8)) })
         when {
             s.phase == Phase.PENDING && reviewing -> approval(s, body, bar)
             s.phase == Phase.PENDING -> pendingCard(s, body, bar)
@@ -121,11 +132,9 @@ class ShellScreen(
         scroll.addView(body)
         scroll.isVerticalFadingEdgeEnabled = true; scroll.setFadingEdgeLength(dp(28)) // a cut row reads as "more below"
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        // TV approval: the actions end the content instead of a pinned footer, so no row is ever cut by a bar fragment.
-        barPinned = !(tv && s.phase == Phase.PENDING && reviewing)
+        barPinned = true
         if (bar.childCount > 0) {
-            if (barPinned) root.addView(outer, LinearLayout.LayoutParams(-1, -2))
-            else { outer.setBackgroundColor(Color.TRANSPARENT); body.addView(outer, LinearLayout.LayoutParams(-1, -2)) }
+            root.addView(outer, LinearLayout.LayoutParams(-1, -2))
         } else barOuter = null
         applySafe()
         if (s.phase == Phase.PENDING && reviewing) trackReading(scroll, body, s)
@@ -135,22 +144,31 @@ class ShellScreen(
     /** Adds an action to the pinned bar: full width and stacked on phones, equal and large side by side elsewhere. */
     private fun action(bar: LinearLayout, b: Button) {
         b.layoutParams = if (form == FormFactor.PHONE) LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
-        else LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(12) }
+        else LinearLayout.LayoutParams(0, -2, 1f).apply { if (bar.childCount > 0) marginStart = dp(12) }
         bar.addView(b)
     }
 
     /** Enables or disables Accept in place so revealing a row never rebuilds the scroll position. */
-    fun updateAccept(enabled: Boolean) { accept?.isEnabled = enabled; hint?.visibility = if (enabled) View.INVISIBLE else View.VISIBLE }
+    fun updateAccept(enabled: Boolean) { accept?.isEnabled = enabled; showAcceptLabel(enabled) }
+
+    private fun showAcceptLabel(enabled: Boolean) {
+        hint?.visibility = if (enabled) View.INVISIBLE else View.VISIBLE
+        ready?.visibility = if (enabled) View.VISIBLE else View.INVISIBLE
+    }
+    private var ready: TextView? = null
     private var hint: TextView? = null
     private var summary: LinearLayout? = null
 
+    /** The Conspect identity (mark + wordmark), shared by every screen. */
+    private fun brandRow() = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        addView(ImageView(context).apply { setImageResource(R.drawable.conspect_mark); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
+            LinearLayout.LayoutParams(dp(if (tv) 48 else 36), dp(if (tv) 48 else 36)).apply { marginEnd = dp(12) })
+        addView(tv(context.getString(R.string.idle_wordmark), if (tv) 24f else 20f, FG, true))
+    }
+
     private fun unlinked(body: LinearLayout) {
-        body.addView(LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(ImageView(context).apply { setImageResource(R.drawable.conspect_mark); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
-                LinearLayout.LayoutParams(dp(if (tv) 56 else 40), dp(if (tv) 56 else 40)).apply { marginEnd = dp(12) })
-            addView(tv(context.getString(R.string.idle_wordmark), 24f, FG, true))
-        })
+        body.addView(brandRow())
         title(body, R.string.shell_unlinked_title)
         text(body, R.string.shell_unlinked_body)
         // Truthful empty state: nothing can be linked from this build, so say exactly that and offer no control.
@@ -183,11 +201,11 @@ class ShellScreen(
 
     private fun small(id: Int) = tv(context.getString(id).uppercase(), 13f, MUTED, false)
     private fun line(s: String, key: ReviewItem?, bold: Boolean = false) =
-        tv(s, 18f, FG, bold).apply { tag = key; setPadding(0, dp(4), 0, dp(4)) }
+        tv(s, 18f, FG, bold).apply { tag = key; setPadding(0, dp(if (tv) 1 else 4), 0, dp(if (tv) 1 else 4)) }
 
     private fun approval(s: LinkState, body: LinearLayout, bar: LinearLayout) {
         val o = s.offer!!
-        title(body, R.string.shell_approve_title)
+        if (!tv) title(body, R.string.shell_approve_title)
         if (s.grant != null) text(body, R.string.shell_approve_adds)
         text(body, R.string.shell_approve_lead)
         val identity = LinearLayout(context).apply { orientation = if (tv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL }
@@ -198,11 +216,11 @@ class ShellScreen(
             if (tv) LinearLayout.LayoutParams(0, -2, 1f) else LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         if (tv) {
             // One summary panel (the Review focus target): identity across the top, then each instance beside its rights.
-            val panel = column().apply { background = summaryRing(); setPadding(dp(24), dp(16), dp(24), dp(16)) }
+            val panel = column().apply { background = summaryRing(); setPadding(dp(20), dp(10), dp(20), dp(10)) }
             panel.layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
             panel.addView(identity)
             for (i in o.instances) {
-                val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(14), 0, 0) }
+                val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
                 row.addView(column().apply { addView(small(R.string.shell_label_instance)); addView(line(context.getString(R.string.shell_instance_id, i.label, i.id), ReviewItem(ReviewKind.INSTANCE, i.id), bold = true)) }, LinearLayout.LayoutParams(0, -2, 1f))
                 row.addView(column().apply {
                     addView(small(R.string.shell_label_may))
@@ -226,10 +244,13 @@ class ShellScreen(
         acc.isEnabled = s.canAccept
         accept = acc
         // The reason Accept is off sits in the pinned bar, always on screen with the buttons it explains.
-        hint = tv(context.getString(R.string.shell_accept_hint), 15f, ACCENT, true).apply {
-            setPadding(0, 0, 0, dp(8)); visibility = if (s.canAccept) View.INVISIBLE else View.VISIBLE
-        }
-        (bar.parent as LinearLayout).addView(hint, 0)
+        fun slotLabel(id: Int, color: Int) = tv(context.getString(id), if (tv) 18f else 15f, color, true).apply { setPadding(0, 0, 0, dp(8)) }
+        hint = slotLabel(R.string.shell_accept_hint, ACCENT)
+        ready = slotLabel(R.string.shell_accept_ready, FG)
+        // Both labels share one frame, so its height is the taller one and enabling never moves the footer.
+        val slot = FrameLayout(context).apply { addView(hint); addView(ready) }
+        (bar.parent as LinearLayout).addView(slot, 0)
+        showAcceptLabel(s.canAccept)
         if (tv) tvKeys(body, reject, acc)
         action(bar, reject); action(bar, acc)
     }
@@ -240,7 +261,7 @@ class ShellScreen(
      */
     private fun tvKeys(body: LinearLayout, reject: Button, acc: Button) {
         val scroll = scrollView!!
-        scroll.isFocusable = true; scroll.isFocusableInTouchMode = false
+        scroll.isFocusable = true; scroll.isFocusableInTouchMode = true
         fun view(f: TvFocus): View = when (f) { TvFocus.REVIEW -> scroll; TvFocus.REJECT -> reject; TvFocus.ACCEPT -> acc }
         fun nav(from: TvFocus): View.OnKeyListener = View.OnKeyListener { _, code, e ->
             val d = when (code) {
@@ -306,7 +327,7 @@ class ShellScreen(
                 right.addView(sw, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
                 // Explicit default: every source is off until chosen, and nothing runs until Start.
                 text(right, context.getString(when {
-                    s.active?.let { it.instanceId == i.id && k in it.sources } == true -> R.string.shell_running
+                    s.active?.let { it.instanceId == i.id && k in it.sources } == true -> if (simulated) R.string.shell_running_simulated else R.string.shell_running
                     k !in s.inventory.sources -> R.string.shell_source_unavailable
                     key in s.denied -> R.string.shell_denied
                     key in s.selected -> R.string.shell_selected_not_started
@@ -332,7 +353,7 @@ class ShellScreen(
         if (a != null) {
             val dest = g.instances.firstOrNull { it.id == a.instanceId }?.let { "${it.label} (${it.id})" } ?: a.instanceId
             val what = a.sources.joinToString(" + ") { context.getString(if (it == SourceKind.CAMERA) R.string.shell_camera else R.string.shell_microphone) }
-            right.addView(tv(context.getString(R.string.shell_sharing, what, dest), 20f, ACCENT, true).apply { setPadding(0, dp(16), 0, 0) })
+            right.addView(tv(context.getString(R.string.shell_sharing, what, dest) + if (simulated) " " + context.getString(R.string.shell_simulated_tag) else "", 20f, ACCENT, true).apply { setPadding(0, dp(16), 0, 0) })
             action(bar, button(context.getString(R.string.shell_stop), primary = true) { sink(LinkEvent.Stop(StopReason.LOCAL_STOP)) })
         } else {
             val dest = g.instances.firstOrNull { it.id == s.destination }
@@ -342,11 +363,11 @@ class ShellScreen(
             start.isEnabled = captureAvailable && dest != null
             // The short pinned label keeps the target in its accessible name.
             if (dest != null) start.contentDescription = context.getString(R.string.shell_start_to, dest.label, dest.id)
-            if (!captureAvailable) text(right, R.string.shell_capture_unavailable)
+            if (!captureAvailable && sharable.isNotEmpty()) text(right, R.string.shell_capture_unavailable)
             action(bar, button(context.getString(R.string.shell_forget)) {
                 confirm(R.string.shell_forget_title, context.getString(R.string.shell_forget_body, g.instances.joinToString("; ") { "${it.label} (${it.id})" }), R.string.shell_forget_confirm, danger = true) { sink(LinkEvent.Forget) }
             })
-            action(bar, start)
+            if (sharable.isNotEmpty()) action(bar, start) // a receive-only grant has nothing to start
         }
     }
 
@@ -427,13 +448,24 @@ class ShellScreen(
     /** Equal-width buttons with a gap, Cancel first; title and body share one left edge. */
     private fun polishDialog(d: AlertDialog) {
         val cancel = d.getButton(AlertDialog.BUTTON_NEGATIVE); val ok = d.getButton(AlertDialog.BUTTON_POSITIVE)
+        if (tv) cancel?.isFocusableInTouchMode = true // a TV dialog always opens with visible focus on Cancel
+        cancel?.let { if (it.id == View.NO_ID) it.id = View.generateViewId() }; ok?.let { if (it.id == View.NO_ID) it.id = View.generateViewId() }
         for (b in listOfNotNull(cancel, ok)) {
             b.minWidth = dp(112); b.minimumWidth = dp(112)
             (b.layoutParams as? ViewGroup.MarginLayoutParams)?.let { it.marginStart = dp(12); it.marginEnd = dp(4); b.layoutParams = it }
         }
-        (cancel?.parent as? View)?.setPadding(dp(20), dp(8), dp(20), dp(16))
+        (cancel?.parent as? ViewGroup)?.let { row ->
+            // Never rely on the platform's button order: Cancel is first in focus and in reading order.
+            if (cancel != null && ok != null && row.indexOfChild(ok) < row.indexOfChild(cancel)) {
+                val at = row.indexOfChild(ok); row.removeView(cancel); row.addView(cancel, at)
+            }
+            row.setPadding(dp(24), dp(8), dp(24), dp(16))
+        }
+        d.findViewById<View>(android.R.id.message)?.setPadding(dp(24), dp(4), dp(24), dp(12))
+        cancel?.nextFocusRightId = ok?.id ?: View.NO_ID; ok?.nextFocusLeftId = cancel?.id ?: View.NO_ID
         val titleId = context.resources.getIdentifier("alertTitle", "id", "android")
         d.findViewById<View>(titleId)?.setPadding(dp(24), dp(20), dp(24), dp(8))
+        (d.findViewById<View>(titleId)?.parent as? View)?.setPadding(0, 0, 0, 0)
     }
 
     private fun closeStartDialog() {
@@ -560,7 +592,7 @@ class ShellScreen(
         }
     }
 
-    private fun note(id: Int) = tv(context.getString(id), 16f, MUTED, false).apply {
+    private fun note(id: Int) = tv(context.getString(id), 18f, MUTED, false).apply {
         background = card(); setPadding(dp(14), dp(12), dp(14), dp(12))
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
     }
@@ -592,7 +624,7 @@ class ShellScreen(
         text = label; isAllCaps = false; gravity = Gravity.CENTER
         setTextColor(ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
             intArrayOf(DISABLED_TEXT, if (primary) ON_PRIMARY else FG)))
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(17f))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(if (tv) 20f else 17f))
         background = ring(primary); minHeight = dp(if (tv) 64 else 52); minimumHeight = dp(if (tv) 64 else 52)
         setPadding(dp(16), dp(10), dp(16), dp(10))
         isFocusable = true

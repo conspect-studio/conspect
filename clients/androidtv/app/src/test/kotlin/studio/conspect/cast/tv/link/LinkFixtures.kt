@@ -20,3 +20,10 @@ object LinkFixtures {
         return LinkMachine.reduce(s, LinkEvent.InventoryChanged(inventory)).state
     }
 }
+
+/** The review scroller regardless of any fixed header above it. */
+fun scrollOf(root: android.view.View): android.widget.ScrollView {
+    fun find(v: android.view.View): android.widget.ScrollView? =
+        (v as? android.widget.ScrollView) ?: (v as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { find(g.getChildAt(it)) } }
+    return find(root)!!
+}
