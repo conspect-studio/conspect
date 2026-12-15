@@ -52,7 +52,7 @@ class Store:
             raise ValueError("Index larger than configured limit")
 
     @staticmethod
-    def _vector(vector: bytes) -> tuple[bytes, list[float]]:
+    def _vector(vector: bytes) -> tuple[bytes, tuple[float, ...]]:
         if not isinstance(vector, bytes) or len(vector) != _VECTOR_BYTES:
             raise ValueError("vector must be exactly 3072 little-endian float32 values")
         values = struct.unpack("<3072f", vector)
@@ -122,18 +122,16 @@ class Store:
                 if not q or q in row[5].casefold():
                     hits.append({**self._decode(row), "score": 0.0})
             return hits
-        qbytes, qvalues = self._vector(vector)
-        if sys.version_info >= (3, 12) and sys.byteorder == 'little':
-            qvec = memoryview(qbytes).cast('f')
-        else:
-            qvec = None
+        # Keep the already-unpacked query. Only the candidate changes per row.
+        _, qvalues = self._vector(vector)
+        native = sys.version_info >= (3, 12) and sys.byteorder == 'little'
 
         def candidates():
             for row in rows:
                 if len(row[6]) != _VECTOR_BYTES:
                     continue
-                if qvec is not None:
-                    cosine = math.sumprod(qvec, memoryview(row[6]).cast('f'))
+                if native:
+                    cosine = math.sumprod(qvalues, memoryview(row[6]).cast('f'))
                 else:
                     values = struct.unpack("<3072f", row[6])
                     cosine = sum(a * b for a, b in zip(qvalues, values))

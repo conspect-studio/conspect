@@ -1544,6 +1544,10 @@ msgstr ""
 msgid "Analysis failed"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Analysis timed out. Check the input and retry."
+msgstr ""
+
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "Analysis unavailable — stale, unbound or invalid measured data."
 msgstr ""
@@ -6945,10 +6949,6 @@ msgstr ""
 
 #: src/vision/Inspector.tsx
 msgid "Inspect frame"
-msgstr ""
-
-#: src/vision/Inspector.tsx
-msgid "Inspect one frame from {source}. Results appear here in about 10–30 seconds."
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
@@ -12850,6 +12850,10 @@ msgstr ""
 msgid "Skip cue"
 msgstr ""
 
+#: src/vision/Inspector.tsx
+msgid "Skip text for faster manual inspection"
+msgstr ""
+
 #: src/app/AppLayout.tsx
 msgid "Skip to content"
 msgstr ""
@@ -13947,6 +13951,10 @@ msgstr ""
 msgid "Text"
 msgstr ""
 
+#: src/vision/RecordView.tsx
+msgid "Text recognition was off for this frame."
+msgstr ""
+
 #: src/vision/Inspector.tsx
 msgid "Text regions"
 msgstr ""
@@ -14429,6 +14437,10 @@ msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "The patch readback could not be read."
+msgstr ""
+
+#: src/vision/Inspector.tsx
+msgid "The picture from {source} appears first. Analysis follows on the same frame."
 msgstr ""
 
 #: src/pages/approved/RoutingSurface.tsx

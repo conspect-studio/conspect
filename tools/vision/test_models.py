@@ -135,3 +135,51 @@ def test_invalid_text_rejected() -> None:
     for text in ("", " " , "x" * 32769, None):
         with pytest.raises(ValueError):
             model.embed(text)
+
+
+def test_no_native_models_resident_until_needed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+    import cactus
+    vision = Mock()
+    vision.return_value.describe.return_value = {'scene': {'setting': 'studio'}}
+    text = Mock()
+    text.return_value.embed.return_value = [1.0] + [0.0] * 3071
+    monkeypatch.setattr(cactus, 'Mirage', vision)
+    monkeypatch.setattr(cactus, 'Needle', text)
+    model = _models()
+    vision.assert_not_called()
+    text.assert_not_called()
+    for _ in range(2):
+        model.describe(_jpeg(), [])
+    vision.assert_called_once()
+    text.assert_not_called()
+    for _ in range(2):
+        model.embed('sports')
+    text.assert_called_once()
+
+
+def test_embedding_process_failure_releases_dead_instance(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+    import cactus
+    dead, healthy = Mock(), Mock()
+    dead.embed.side_effect = RuntimeError('worker stopped')
+    healthy.embed.return_value = [1.0] + [0.0] * 3071
+    monkeypatch.setattr(cactus, 'Needle', Mock(side_effect=[dead, healthy]))
+    model = _models()
+    with pytest.raises(RuntimeError, match='worker stopped'):
+        model.embed('first')
+    dead.close.assert_called_once()
+    assert len(model.embed('second')) == 12288
+
+
+def test_manual_no_ocr_omits_native_section_and_marks_metadata() -> None:
+    from unittest.mock import Mock
+    model = object.__new__(Models)
+    model._mirage = Mock()
+    model._mirage.describe.return_value = {'scene': {'setting': 'studio'}}
+    quick = model.describe(_jpeg(), [], skip_ocr=True)
+    assert 'text' not in model._mirage.describe.call_args.kwargs['sections']
+    assert quick['ocr_skipped'] and quick['text'] == []
+    full = model.describe(_jpeg(), [])
+    assert 'text' in model._mirage.describe.call_args.kwargs['sections']
+    assert 'ocr_skipped' not in full

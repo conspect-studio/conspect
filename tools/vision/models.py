@@ -99,7 +99,6 @@ class Models:
         os.environ["CACTUS_MIRAGE_WEIGHTS"] = str(self.model_dir / "mirage.cact")
         os.environ["CACTUS_NEEDLE_WEIGHTS"] = str(self.model_dir / "needle3.cact")
         import cactus
-        from cactus import Mirage, Needle
         from cactus.agent import fetch
         from cactus.agent import runtime
 
@@ -110,8 +109,10 @@ class Models:
         if not lib_path.is_file():
             raise FileNotFoundError("Cactus native runtime is not installed; run tools/vision/install.py")
         cactus.set_threads(2)
-        self._mirage = Mirage(weights=self.model_dir / "mirage.cact")
-        self._needle = Needle(weights=self.model_dir / "needle3.cact", stateless=True)
+        # The service is single-flight. Verify both artifacts at startup, but
+        # do not load weights or start the Needle subprocess for plain reads.
+        self._mirage = None
+        self._needle = None
         if cactus.__version__ != "4.2.2":
             raise RuntimeError(f"unsupported cactus-compute version {cactus.__version__}")
 
@@ -126,7 +127,7 @@ class Models:
         fetch._artifact = offline
         fetch._register_download = offline
 
-    def describe(self, jpeg: bytes, labels: list[str], *, fields=False, language="en") -> dict[str, Any]:
+    def describe(self, jpeg: bytes, labels: list[str], *, fields=False, language="en", skip_ocr=False) -> dict[str, Any]:
         if not isinstance(jpeg, bytes) or not jpeg or len(jpeg) > MAX_JPEG_BYTES:
             raise ValueError(f"jpeg must be nonempty bytes no larger than {MAX_JPEG_BYTES}")
         if not isinstance(labels, list) or len(labels) > MAX_LABELS or any(
@@ -142,17 +143,21 @@ class Models:
                 # Pillow 13 supports an in-place EXIF transpose. Avoid its
                 # unconditional copy (including the no-EXIF case) before RGB
                 # conversion and packing the pixels once for both wrapper calls.
-                oriented = ImageOps.exif_transpose(im, in_place=True)
-                source = oriented if oriented is not None else im
-                image = source if source.mode == "RGB" else source.convert("RGB")
+                ImageOps.exif_transpose(im, in_place=True)
+                image = im if im.mode == "RGB" else im.convert("RGB")
                 width, height = image.size
                 packed = image.tobytes()
         except (UnidentifiedImageError, OSError) as exc:
             raise ValueError("invalid JPEG image") from exc
-        try:
-            raw = self._mirage.describe(packed, width=width, height=height, max_objects=24, max_text_lines=24, max_tokens=512, mask_format="polygons", language=language)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("invalid JPEG image data") from exc
+        if self._mirage is None:
+            from cactus import Mirage
+            self._mirage = Mirage(weights=self.model_dir / "mirage.cact")
+        raw = self._mirage.describe(
+            packed, width=width, height=height, max_objects=24, max_text_lines=24,
+            max_tokens=512, mask_format="polygons", language=language,
+            sections=["scene", "objects", "relations", "events"] if skip_ocr else
+                     ["scene", "objects", "text", "relations", "events"],
+        )
         if not isinstance(raw, dict):
             raw = {}
         classification = None
@@ -164,11 +169,9 @@ class Models:
             schema["headline"] = {"type": "string"}
             schema["people"] = {"type": "integer", "minimum": 0, "maximum": 32}
         if schema:
-            try:
-                choices = self._mirage.extract(packed, schema, width=width, height=height)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("invalid JPEG image data") from exc
-            form = choices.get("form", {}) if isinstance(choices, dict) else {}
+            choices = self._mirage.extract(packed, schema, width=width, height=height)
+            if isinstance(choices, dict) and isinstance(choices.get("form"), dict):
+                form = choices["form"]
         if labels:
             picked = form.get("classification", {}) if isinstance(form, dict) else {}
             if isinstance(picked, str):
@@ -238,14 +241,24 @@ class Models:
                     extra[key] = _text(value, 256) or None
                 if extra[key] is not None:
                     summary_parts.append(f"{key}: {extra[key]}")
-        return {**({"fields": extra} if fields else {}), "scene": scene, "objects": objects, "text": text, "relations": relations,
+        return {**({"ocr_skipped": True} if skip_ocr else {}),
+                **({"fields": extra} if fields else {}), "scene": scene, "objects": objects, "text": text, "relations": relations,
                 "events": events, "classification": classification,
                 "summary": _text(". ".join(part for part in summary_parts if part), 4000)}
 
     def embed(self, text: str) -> bytes:
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_LENGTH:
             raise ValueError(f"text must be nonempty and at most {MAX_TEXT_LENGTH} characters")
-        vector = self._needle.embed(text)
+        if self._needle is None:
+            from cactus import Needle
+            self._needle = Needle(weights=self.model_dir / "needle3.cact", stateless=True)
+        try:
+            vector = self._needle.embed(text)
+        except Exception:
+            # A dead embedding subprocess must not poison subsequent requests.
+            failed, self._needle = self._needle, None
+            failed.close()
+            raise
         if len(vector) != EMBEDDING_DIMENSION:
             raise RuntimeError(f"expected 3072 embedding dimensions, got {len(vector)}")
         norm = math.sqrt(sum(float(value) ** 2 for value in vector))
