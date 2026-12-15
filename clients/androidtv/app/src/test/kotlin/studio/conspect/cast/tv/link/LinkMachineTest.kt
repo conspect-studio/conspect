@@ -338,4 +338,22 @@ class LinkMachineTest {
         assertTrue(LinkFixtures.reviewedAll().canAccept)
         assertFalse(step(LinkFixtures.reviewedAll(), LinkEvent.ReviewReset).state.canAccept)
     }
+
+    @Test fun startRequiresTheCameraAndMicIsOptionalBesideIt() {
+        val micOnly = step(LinkFixtures.linked(), LinkEvent.Select(mic, true)).state
+        assertEquals(listOf<LinkEffect>(LinkEffect.Refused(Refusal.CAMERA_REQUIRED)), step(micOnly, LinkEvent.Start("inst-a", true)).effects)
+        val camOnly = step(LinkFixtures.linked(), LinkEvent.Select(LinkFixtures.camera, true)).state
+        assertEquals(setOf(SourceKind.CAMERA), step(camOnly, LinkEvent.Start("inst-a", true)).state.active?.sources)
+        val both = step(camOnly, LinkEvent.Select(mic, true)).state
+        assertEquals(setOf(SourceKind.CAMERA, SourceKind.MICROPHONE), step(both, LinkEvent.Start("inst-a", true)).state.active?.sources)
+    }
+
+    @Test fun startIsRefusedWhenTheCameraIsBlockedOrAbsentEvenWithMicSelected() {
+        val cam = LinkFixtures.camera
+        val blocked = LinkFixtures.linked().copy(selected = setOf(cam, mic), denied = setOf(cam))
+        assertTrue(step(blocked, LinkEvent.Start("inst-a", true)).effects.single() is LinkEffect.Refused)
+        val absent = LinkFixtures.linked().copy(selected = setOf(cam, mic), inventory = Inventory(LinkFixtures.inventory.screens, setOf(SourceKind.MICROPHONE)))
+        assertTrue(step(absent, LinkEvent.Start("inst-a", true)).effects.single() is LinkEffect.Refused)
+        assertNull(step(absent, LinkEvent.Start("inst-a", true)).state.active)
+    }
 }

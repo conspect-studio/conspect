@@ -337,6 +337,8 @@ class ShellScreen(
                     val clear = button(context.getString(R.string.shell_clear_denial)) {
                         confirm(R.string.shell_clear_title, context.getString(R.string.shell_clear_body, cleanText(i.label), context.getString(name)), R.string.shell_clear_denial) { sink(LinkEvent.ClearDenial(key)) }
                     }
+                    clear.setPadding(dp(if (tv) 32 else 20), dp(10), dp(if (tv) 32 else 20), dp(10))
+                    clear.setPadding(dp(if (tv) 32 else 20), dp(10), dp(if (tv) 32 else 20), dp(10))
                     clear.layoutParams = LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(6) }
                     right.addView(clear)
                 }
@@ -360,7 +362,10 @@ class ShellScreen(
             if (dest != null) right.addView(card(R.string.shell_label_start_to, context.getString(R.string.shell_instance_id, dest.label, dest.id), null, bold = true))
             val chosen = s.selected.filter { it.instanceId == s.destination }.map { it.kind }.toSet()
             val start = button(context.getString(R.string.shell_start), primary = true) { dest?.let { confirmStart(it, chosen) } }
-            start.isEnabled = captureAvailable && dest != null
+            val camKey = dest?.let { SourceKey(it.id, SourceKind.CAMERA) }
+            val startable = dest != null && camKey != null && SourceKind.CAMERA in chosen && SourceKind.CAMERA in s.inventory.sources && camKey !in s.denied
+            start.isEnabled = captureAvailable && startable
+            if (captureAvailable && sharable.isNotEmpty() && !startable) text(right, R.string.shell_start_needs_camera)
             // The short pinned label keeps the target in its accessible name.
             if (dest != null) start.contentDescription = context.getString(R.string.shell_start_to, dest.label, dest.id)
             if (!captureAvailable && sharable.isNotEmpty()) text(right, R.string.shell_capture_unavailable)
@@ -402,7 +407,7 @@ class ShellScreen(
         d.setOnDismissListener { if (startDialog === d) { dialogToken++; startDialog = null } }
         d.show()
         val cancel = d.getButton(AlertDialog.BUTTON_NEGATIVE); val ok = d.getButton(AlertDialog.BUTTON_POSITIVE)
-        for (b in listOfNotNull(cancel, ok)) { b.isAllCaps = false; b.setTextColor(if (b === ok) ON_PRIMARY else FG); b.background = ring(b === ok); b.minHeight = dp(48) }
+        for (b in listOfNotNull(cancel, ok)) { b.isAllCaps = false; b.setTextColor(if (b === ok) ON_PRIMARY else FG); b.background = ring(b === ok); b.minHeight = dp(48); b.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(20f)) }
         fun live() = startDialog === d && dialogToken == token && shownGeneration == generation && d.isShowing
         polishDialog(d)
         ok.isEnabled = false
@@ -449,6 +454,7 @@ class ShellScreen(
     private fun polishDialog(d: AlertDialog) {
         val cancel = d.getButton(AlertDialog.BUTTON_NEGATIVE); val ok = d.getButton(AlertDialog.BUTTON_POSITIVE)
         if (tv) cancel?.isFocusableInTouchMode = true // a TV dialog always opens with visible focus on Cancel
+        for (b in listOfNotNull(cancel, ok)) b.setPadding(dp(if (tv) 28 else 16), dp(10), dp(if (tv) 28 else 16), dp(10))
         cancel?.let { if (it.id == View.NO_ID) it.id = View.generateViewId() }; ok?.let { if (it.id == View.NO_ID) it.id = View.generateViewId() }
         for (b in listOfNotNull(cancel, ok)) {
             b.minWidth = dp(112); b.minimumWidth = dp(112)
@@ -480,7 +486,7 @@ class ShellScreen(
             .setPositiveButton(action) { _, _ -> run() }.create()
         d.show()
         val cancel = d.getButton(AlertDialog.BUTTON_NEGATIVE); val ok = d.getButton(AlertDialog.BUTTON_POSITIVE)
-        for (b in listOfNotNull(cancel, ok)) { b.isAllCaps = false; b.setTextColor(if (b === ok) ON_PRIMARY else FG); b.background = ring(false); b.minHeight = dp(48); b.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(16f)) }
+        for (b in listOfNotNull(cancel, ok)) { b.isAllCaps = false; b.setTextColor(if (b === ok) ON_PRIMARY else FG); b.background = ring(false); b.minHeight = dp(48); b.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(20f)) }
         ok?.background = ring(true, danger)
         polishDialog(d)
         cancel?.requestFocus()
