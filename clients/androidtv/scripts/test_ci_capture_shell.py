@@ -454,6 +454,44 @@ class StuckScrollTests(unittest.TestCase):
         self.assertFalse(phone(panel()))  # phone still requires its pinned, disabled Accept
 
 
+class TvFocusPathTests(unittest.TestCase):
+    """Hosted run 49641909475: the reading loop's own Down presses had already handed focus from Review to Reject, so the
+    old walk (which pressed Down again, consumed by Reject) never saw a change and failed."""
+
+    def view(self, focused):
+        def btn(label):
+            return (f'<node text="{label}" class="android.widget.Button" package="{APP}" enabled="true" '
+                    f'focused="{"true" if focused == label else "false"}" bounds="[0,900][9,1000]"/>')
+        panel = f'<node text="" class="android.widget.ScrollView" package="{APP}" focused="{"true" if focused == "panel" else "false"}" enabled="true" bounds="[0,0][9,9]"/>'
+        return cs.ui_nodes(f"<hierarchy>{panel}{btn('Reject')}{btn('Accept')}</hierarchy>")
+
+    def run_path(self, dumps):
+        driver = FakeDriver(dumps, form="tv")
+        keys = []
+        driver.device.shell = lambda *a, **k: keys.append(a[-1]) if a[:2] == ("input", "keyevent") else ""
+        driver.shot = lambda name, component, state, ok, extra=None, **kw: driver.shot_names.append((name, extra))
+        with mock.patch.object(cs.time, "sleep"):
+            driver.tv_focus_path(cs.FIXTURE, "tv-100", "s ")
+        return driver, keys
+
+    def test_focus_already_on_reject_sends_no_extra_down(self):
+        driver, keys = self.run_path([self.view("Reject")] * 3)
+        self.assertEqual(keys, ["KEYCODE_DPAD_RIGHT"])
+        self.assertEqual(driver.shot_names[0][1]["keys_sent_to_reach_reject"], [])
+
+    def test_review_panel_needs_real_down_presses_until_reject(self):
+        driver, keys = self.run_path([self.view("panel"), self.view("panel"), self.view("Reject"), self.view("Reject")])
+        self.assertEqual(keys[0], "KEYCODE_DPAD_DOWN")
+        self.assertEqual(keys[-1], "KEYCODE_DPAD_RIGHT")
+        self.assertNotIn("KEYCODE_DPAD_CENTER", keys)
+        self.assertNotIn("KEYCODE_ENTER", keys)
+
+    def test_never_reaching_reject_fails_with_sanitized_trail(self):
+        with self.assertRaises(cs.es.Fail) as ctx:
+            self.run_path([self.view("panel")])
+        self.assertIn("trail", str(ctx.exception))
+
+
 class NotClaimedTests(unittest.TestCase):
     def test_sharing_fixture_wording_matches_the_required_capture(self):
         text = " ".join(cs.NOT_CLAIMED).lower()

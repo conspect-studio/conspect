@@ -696,21 +696,38 @@ class Driver:
         are deliberately not exercised: a safe press needs a fresh non-repeat key down and up after >= 1 s of focus dwell
         (not a held OK) and a verified fixture workflow, which is not available here, so the limit is recorded.
         """
-        for _ in range(SEEK_STEPS):
-            self.device.shell("input", "keyevent", "KEYCODE_DPAD_DOWN")
-            time.sleep(1)
+        # The reading loop already pressed Down on the Review panel, which scrolls first and then hands focus to Reject, so
+        # focus may already be there. Look before pressing; only real key presses are ever counted as sent.
+        sent: list[str] = []
+        trail: list[dict] = []
+        for _ in range(SEEK_STEPS + 1):
+            nodes = self.dump()
             self.foreground(component)
-            if focus_label(self.dump()) == TEXT["reject"]:
+            reject = button(nodes, TEXT["reject"])
+            trail.append({"focus": focus_label(nodes), "reject_in_view": reject is not None,
+                          "reject_focused": bool(reject and reject["focused"]), "span": first_last(nodes)})
+            if focus_label(nodes) == TEXT["reject"]:
                 break
+            if focus_label(nodes) not in ("review-panel", TEXT["accept"]):
+                raise cc.fail("TV focus is on neither the Review panel nor an action: " + json.dumps(trail[-3:], sort_keys=True))
+            if len(sent) >= SEEK_STEPS:
+                break
+            # From Accept the table's only way back is Left; from Review it is Down (which first reads further).
+            key = "KEYCODE_DPAD_LEFT" if focus_label(nodes) == TEXT["accept"] else "KEYCODE_DPAD_DOWN"
+            self.device.shell("input", "keyevent", key)
+            sent.append(key)
+            time.sleep(1)
         else:
-            raise cc.fail("D-pad Down never moved focus to Reject")
+            raise cc.fail("D-pad never moved focus to Reject")
+        if trail[-1]["focus"] != TEXT["reject"]:
+            raise cc.fail(f"D-pad Down never moved focus to Reject after {len(sent)} presses; trail {json.dumps(trail, sort_keys=True)}")
         self.shot(f"{tag}-focus-reject", component, state + "D-pad Down reached Reject: it holds visible focus, Accept not pressed",
                   lambda n: focus_label(n) == TEXT["reject"] and (b := button(n, TEXT["accept"])) is not None and b["enabled"],
-                  {"focus": TEXT["reject"], "keys_sent": ["KEYCODE_DPAD_DOWN"]})
+                  {"focus": TEXT["reject"], "keys_sent_to_reach_reject": sent, "focus_trail": trail})
         self.device.shell("input", "keyevent", "KEYCODE_DPAD_RIGHT")
         self.shot(f"{tag}-focus-accept", component, state + "D-pad Right reached enabled Accept: it holds visible focus, NOT pressed",
                   lambda n: focus_label(n) == TEXT["accept"] and (b := button(n, TEXT["accept"])) is not None and b["enabled"],
-                  {"focus": TEXT["accept"], "keys_sent": ["KEYCODE_DPAD_DOWN", "KEYCODE_DPAD_RIGHT"], "accept_pressed": False})
+                  {"focus": TEXT["accept"], "keys_sent": sent + ["KEYCODE_DPAD_RIGHT"], "accept_pressed": False})
 
 
 def action_layout(accept: dict, reject: dict) -> str:
