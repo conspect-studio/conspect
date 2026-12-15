@@ -9,6 +9,8 @@ import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.StyleSpan
 import android.view.WindowInsets
+import android.content.res.ColorStateList
+import android.widget.ImageView
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -75,30 +77,54 @@ class ShellScreen(
             }
         }
         val safeH = if (tv) dp(48) else 0; val safeV = if (tv) dp(27) else 0
-        root.setPadding(maxOf(l, safeH), maxOf(tp, safeV), maxOf(r, safeH), maxOf(bt, safeV))
+        safe = Safe(maxOf(l, safeH), maxOf(tp, safeV), maxOf(r, safeH), maxOf(bt, safeV))
+        applySafe()
+    }
+
+    /** Resolved safe-area insets. The action bar spans the full width; only its content is inset. */
+    data class Safe(val left: Int = 0, val top: Int = 0, val right: Int = 0, val bottom: Int = 0)
+    var safe = Safe(); private set
+    private var barOuter: LinearLayout? = null
+    private var barPinned = true
+
+    private fun applySafe() {
+        root.setPadding(0, safe.top, 0, 0)
+        scrollView?.setPadding(safe.left, 0, safe.right, 0)
+        if (barPinned) barOuter?.setPadding(pad + safe.left, dp(10), pad + safe.right, dp(10) + safe.bottom)
+        else barOuter?.setPadding(0, dp(16), 0, 0)
     }
 
     /** [reviewing] shows the exact-rights approval; otherwise a pending link shows a card that opens it. */
     fun render(s: LinkState, reviewing: Boolean) {
         detach()
         current = s
-        root.removeAllViews(); accept = null; rejectButton = null; scrollView = null
+        root.removeAllViews(); accept = null; rejectButton = null; scrollView = null; hint = null; barOuter = null
         val scroll = ScrollView(context).apply { isFillViewport = true; isVerticalScrollBarEnabled = true }
         scrollView = scroll
         val body = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, dp(12), pad, dp(12)) }
         val bar = LinearLayout(context).apply {
             orientation = if (form == FormFactor.PHONE) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-            gravity = Gravity.END; setPadding(pad, dp(10), pad, dp(10)); setBackgroundColor(BAR)
+            gravity = Gravity.END
         }
+        val outer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(BAR); addView(bar, LinearLayout.LayoutParams(-1, -2)) }
+        barOuter = outer
         when {
             s.phase == Phase.PENDING && reviewing -> approval(s, body, bar)
             s.phase == Phase.PENDING -> pendingCard(s, body, bar)
             s.phase == Phase.LINKED -> linked(s, body, bar)
             else -> unlinked(body)
         }
+        body.setPadding(pad, dp(12), pad, dp(28))
         scroll.addView(body)
+        scroll.isVerticalFadingEdgeEnabled = true; scroll.setFadingEdgeLength(dp(28)) // a cut row reads as "more below"
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        if (bar.childCount > 0) root.addView(bar, LinearLayout.LayoutParams(-1, -2))
+        // TV approval: the actions end the content instead of a pinned footer, so no row is ever cut by a bar fragment.
+        barPinned = !(tv && s.phase == Phase.PENDING && reviewing)
+        if (bar.childCount > 0) {
+            if (barPinned) root.addView(outer, LinearLayout.LayoutParams(-1, -2))
+            else { outer.setBackgroundColor(Color.TRANSPARENT); body.addView(outer, LinearLayout.LayoutParams(-1, -2)) }
+        } else barOuter = null
+        applySafe()
         if (s.phase == Phase.PENDING && reviewing) trackReading(scroll, body, s)
         root.requestApplyInsets()
     }
@@ -113,11 +139,24 @@ class ShellScreen(
     /** Enables or disables Accept in place so revealing a row never rebuilds the scroll position. */
     fun updateAccept(enabled: Boolean) { accept?.isEnabled = enabled; hint?.visibility = if (enabled) View.GONE else View.VISIBLE }
     private var hint: TextView? = null
+    private var summary: LinearLayout? = null
 
     private fun unlinked(body: LinearLayout) {
+        body.addView(LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(ImageView(context).apply { setImageResource(R.drawable.conspect_mark); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
+                LinearLayout.LayoutParams(dp(if (tv) 56 else 40), dp(if (tv) 56 else 40)).apply { marginEnd = dp(12) })
+            addView(tv(context.getString(R.string.idle_wordmark), 24f, FG, true))
+        })
         title(body, R.string.shell_unlinked_title)
         text(body, R.string.shell_unlinked_body)
-        status(body, R.string.shell_unconfigured)
+        // Truthful empty state: nothing can be linked from this build, so say exactly that and offer no control.
+        val panel = column().apply {
+            background = card(); setPadding(dp(16), dp(14), dp(16), dp(14))
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20) }
+            addView(tv(context.getString(R.string.shell_unconfigured), 18f, ACCENT, true))
+        }
+        body.addView(panel)
     }
 
     private fun pendingCard(s: LinkState, body: LinearLayout, bar: LinearLayout) {
@@ -127,42 +166,68 @@ class ShellScreen(
         bar.addView(button(context.getString(R.string.shell_review)) { onReview() })
     }
 
+    /** One labelled card per instance with all of its rights; every row is its own tracked line of evidence. */
+    private fun instanceGroup(i: InstanceOffer, review: Boolean): LinearLayout {
+        fun key(k: ReviewKind, s: String) = if (review) ReviewItem(k, s) else null
+        val c = column().apply { background = card(); setPadding(dp(14), dp(10), dp(14), dp(10)) }
+        c.layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+        c.addView(small(R.string.shell_label_instance))
+        c.addView(line(context.getString(R.string.shell_instance_id, i.label, i.id), key(ReviewKind.INSTANCE, i.id), bold = true))
+        c.addView(small(R.string.shell_label_may).apply { setPadding(0, dp(8), 0, 0) })
+        for (r in Right.values()) if (r in i.rights) c.addView(line("\u2713 " + context.getString(rightLabel(r)), key(ReviewKind.RIGHT, "${i.id}/${r.name}")))
+        return c
+    }
+
+    private fun small(id: Int) = tv(context.getString(id).uppercase(), 13f, MUTED, false)
+    private fun line(s: String, key: ReviewItem?, bold: Boolean = false) =
+        tv(s, 18f, FG, bold).apply { tag = key; setPadding(0, dp(4), 0, dp(4)) }
+
     private fun approval(s: LinkState, body: LinearLayout, bar: LinearLayout) {
         val o = s.offer!!
         title(body, R.string.shell_approve_title)
         if (s.grant != null) text(body, R.string.shell_approve_adds)
         text(body, R.string.shell_approve_lead)
-        val who = column(); val what = column()
-        who.addView(card(R.string.shell_label_approved_by, cleanText(o.account), ReviewItem(ReviewKind.ACCOUNT, "")))
-        who.addView(card(R.string.shell_label_org, cleanText(o.org), ReviewItem(ReviewKind.ORG, "")))
-        for (i in o.instances) {
-            what.addView(card(R.string.shell_label_instance, context.getString(R.string.shell_instance_id, i.label, i.id), ReviewItem(ReviewKind.INSTANCE, i.id), bold = true))
-            var first = true
-            for (r in Right.values()) if (r in i.rights) {
-                what.addView(card(if (first) R.string.shell_label_may else 0, "\u2713 " + context.getString(rightLabel(r)), ReviewItem(ReviewKind.RIGHT, "${i.id}/${r.name}")))
-                first = false
-            }
-        }
+        val identity = LinearLayout(context).apply { orientation = if (tv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL }
+        fun idCol(label: Int, value: String, k: ReviewItem) = column().apply { addView(small(label)); addView(line(value, k)) }
+        identity.addView(idCol(R.string.shell_label_approved_by, cleanText(o.account), ReviewItem(ReviewKind.ACCOUNT, "")),
+            if (tv) LinearLayout.LayoutParams(0, -2, 1f) else LinearLayout.LayoutParams(-1, -2))
+        identity.addView(idCol(R.string.shell_label_org, cleanText(o.org), ReviewItem(ReviewKind.ORG, "")),
+            if (tv) LinearLayout.LayoutParams(0, -2, 1f) else LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         if (tv) {
-            // One summary panel (the Review focus target): identity on the left, instances and rights on the right.
-            body.addView(LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                addView(who, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = pad })
-                addView(what, LinearLayout.LayoutParams(0, -2, 1f))
-            })
-        } else { body.addView(who); body.addView(what) }
+            // One summary panel (the Review focus target): identity across the top, then each instance beside its rights.
+            val panel = column().apply { background = summaryRing(); setPadding(dp(24), dp(16), dp(24), dp(16)) }
+            panel.layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
+            panel.addView(identity)
+            for (i in o.instances) {
+                val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(14), 0, 0) }
+                row.addView(column().apply { addView(small(R.string.shell_label_instance)); addView(line(context.getString(R.string.shell_instance_id, i.label, i.id), ReviewItem(ReviewKind.INSTANCE, i.id), bold = true)) }, LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(column().apply {
+                    addView(small(R.string.shell_label_may))
+                    for (r in Right.values()) if (r in i.rights) addView(line("\u2713 " + context.getString(rightLabel(r)), ReviewItem(ReviewKind.RIGHT, "${i.id}/${r.name}")))
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                panel.addView(row)
+            }
+            summary = panel
+            body.addView(panel)
+        } else {
+            val idCard = column().apply { background = card(); setPadding(dp(14), dp(10), dp(14), dp(10)) }
+            idCard.layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+            idCard.addView(identity)
+            body.addView(idCard)
+            for (i in o.instances) body.addView(instanceGroup(i, true))
+        }
         body.addView(note(R.string.shell_approve_default_off))
         val reject = button(context.getString(R.string.shell_reject)) { sink(LinkEvent.Reject) }
         rejectButton = reject
         val acc = button(context.getString(R.string.shell_accept), primary = true) { if (!tv) sink(LinkEvent.Accept) }
         acc.isEnabled = s.canAccept
         accept = acc
+        // The reason Accept is off sits in the pinned bar, always on screen with the buttons it explains.
         hint = tv(context.getString(R.string.shell_accept_hint), 15f, ACCENT, true).apply {
-            setPadding(0, dp(12), 0, 0); visibility = if (s.canAccept) View.GONE else View.VISIBLE
+            setPadding(0, 0, 0, dp(8)); visibility = if (s.canAccept) View.GONE else View.VISIBLE
         }
-        body.addView(hint)
+        (bar.parent as LinearLayout).addView(hint, 0)
         if (tv) tvKeys(body, reject, acc)
-        // Reject first and focused-first (r4): equal weight, Accept never implied.
         action(bar, reject); action(bar, acc)
     }
 
@@ -203,7 +268,9 @@ class ShellScreen(
         }
         scroll.setOnKeyListener(nav(TvFocus.REVIEW)); reject.setOnKeyListener(nav(TvFocus.REJECT)); acc.setOnKeyListener(nav(TvFocus.ACCEPT))
         acc.setOnFocusChangeListener { _, has -> if (has) guard.onFocus(SystemClock.uptimeMillis()) else guard.onFocusLost() }
+        scroll.setOnFocusChangeListener { _, has -> summary?.isActivated = has }
         scroll.requestFocus()
+        summary?.isActivated = scroll.hasFocus()
     }
 
     private fun linked(s: LinkState, body: LinearLayout, bar: LinearLayout) {
@@ -211,10 +278,7 @@ class ShellScreen(
         val left = column(); val right = column()
         title(left, R.string.shell_linked_title)
         left.addView(card(R.string.shell_label_org, context.getString(R.string.shell_linked_org, cleanText(g.org), cleanText(g.account)), null))
-        for (i in g.instances) {
-            left.addView(card(R.string.shell_label_instance, context.getString(R.string.shell_instance_id, i.label, i.id), null, bold = true))
-            left.addView(card(R.string.shell_label_may, i.rights.joinToString("\n") { "\u2713 " + context.getString(rightLabel(it)) }, null))
-        }
+        for (i in g.instances) left.addView(instanceGroup(i, false))
         heading(right, R.string.shell_screens)
         if (s.inventory.screens.isEmpty()) text(right, R.string.shell_no_screens)
         for (d in s.inventory.screens) {
@@ -277,7 +341,7 @@ class ShellScreen(
             if (dest != null) start.contentDescription = context.getString(R.string.shell_start_to, dest.label, dest.id)
             if (!captureAvailable) text(right, R.string.shell_capture_unavailable)
             action(bar, button(context.getString(R.string.shell_forget)) {
-                confirm(R.string.shell_forget_title, context.getString(R.string.shell_forget_body, g.instances.joinToString("; ") { "${it.label} (${it.id})" }), R.string.shell_forget_confirm) { sink(LinkEvent.Forget) }
+                confirm(R.string.shell_forget_title, context.getString(R.string.shell_forget_body, g.instances.joinToString("; ") { "${it.label} (${it.id})" }), R.string.shell_forget_confirm, danger = true) { sink(LinkEvent.Forget) }
             })
             action(bar, start)
         }
@@ -304,7 +368,7 @@ class ShellScreen(
         val snapshotText = context.getString(R.string.shell_start_confirm_target, dest.label, dest.id)
         val target = tv(snapshotText, 18f, FG, true).apply { tag = "target" }
         val what = tv(context.getString(R.string.shell_start_confirm_sources, names), 16f, MUTED, false)
-        val col = column().apply { setPadding(dp(20), dp(8), dp(20), dp(8)); addView(what); addView(target) }
+        val col = column().apply { setPadding(dp(24), dp(8), dp(24), dp(8)); addView(what); addView(target) }
         val scroll = ScrollView(context).apply { addView(col) }
         val d = AlertDialog.Builder(context, R.style.ShellDialog).setTitle(R.string.shell_start_confirm_title).setView(scroll)
             .setNegativeButton(R.string.shell_cancel, null)
@@ -316,6 +380,7 @@ class ShellScreen(
         val cancel = d.getButton(AlertDialog.BUTTON_NEGATIVE); val ok = d.getButton(AlertDialog.BUTTON_POSITIVE)
         for (b in listOfNotNull(cancel, ok)) { b.isAllCaps = false; b.setTextColor(if (b === ok) ON_PRIMARY else FG); b.background = ring(b === ok); b.minHeight = dp(48) }
         fun live() = startDialog === d && dialogToken == token && shownGeneration == generation && d.isShowing
+        polishDialog(d)
         ok.isEnabled = false
         val seen = Coverage(); val key = ReviewItem(ReviewKind.INSTANCE, dest.id)
         var size = Triple(0, 0, 0)
@@ -356,20 +421,33 @@ class ShellScreen(
         cancel?.requestFocus()
     }
 
+    /** Equal-width buttons with a gap, Cancel first; title and body share one left edge. */
+    private fun polishDialog(d: AlertDialog) {
+        val cancel = d.getButton(AlertDialog.BUTTON_NEGATIVE); val ok = d.getButton(AlertDialog.BUTTON_POSITIVE)
+        for (b in listOfNotNull(cancel, ok)) {
+            b.minWidth = dp(112); b.minimumWidth = dp(112)
+            (b.layoutParams as? ViewGroup.MarginLayoutParams)?.let { it.marginStart = dp(12); it.marginEnd = dp(4); b.layoutParams = it }
+        }
+        (cancel?.parent as? View)?.setPadding(dp(20), dp(8), dp(20), dp(16))
+        val titleId = context.resources.getIdentifier("alertTitle", "id", "android")
+        d.findViewById<View>(titleId)?.setPadding(dp(24), dp(20), dp(24), dp(8))
+    }
+
     private fun closeStartDialog() {
         val d = startDialog; startDialog = null; dialogToken++
         d?.dismiss()
     }
 
     /** Dark, Cancel-first confirmation; the action needs a second, deliberate choice. */
-    private fun confirm(title: Int, body: String, action: Int, run: () -> Unit) {
+    private fun confirm(title: Int, body: String, action: Int, danger: Boolean = false, run: () -> Unit) {
         val d = AlertDialog.Builder(context, R.style.ShellDialog).setTitle(title).setMessage(body)
             .setNegativeButton(R.string.shell_cancel, null)
             .setPositiveButton(action) { _, _ -> run() }.create()
         d.show()
         val cancel = d.getButton(AlertDialog.BUTTON_NEGATIVE); val ok = d.getButton(AlertDialog.BUTTON_POSITIVE)
         for (b in listOfNotNull(cancel, ok)) { b.isAllCaps = false; b.setTextColor(if (b === ok) ON_PRIMARY else FG); b.background = ring(false); b.minHeight = dp(48); b.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(16f)) }
-        ok?.background = ring(true)
+        ok?.background = ring(true, danger)
+        polishDialog(d)
         cancel?.requestFocus()
     }
 
@@ -480,6 +558,13 @@ class ShellScreen(
         addState(intArrayOf(), shape(0xFF2B3340.toInt(), 1))
     }
 
+    /** Summary panel: a strong white ring while the Review panel holds focus (activated), a quiet border otherwise. */
+    private fun summaryRing() = StateListDrawable().apply {
+        fun shape(stroke: Int, w: Int) = GradientDrawable().apply { setColor(0xFF152036.toInt()); cornerRadius = dp(16).toFloat(); setStroke(dp(w), stroke) }
+        addState(intArrayOf(android.R.attr.state_activated), shape(Color.WHITE, 6))
+        addState(intArrayOf(), shape(0xFF3A5A9A.toInt(), 2))
+    }
+
     private fun card() = GradientDrawable().apply { setColor(CARD); cornerRadius = dp(12).toFloat(); setStroke(dp(1), 0xFF2B3340.toInt()) }
 
     private fun tv(s: String, size: Float, color: Int, bold: Boolean) = TextView(context).apply {
@@ -491,7 +576,9 @@ class ShellScreen(
 
     private fun button(label: String, primary: Boolean = false, onClick: () -> Unit) = Button(context).apply {
         text = label; isAllCaps = false; gravity = Gravity.CENTER
-        setTextColor(if (primary) ON_PRIMARY else FG); setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(17f))
+        setTextColor(ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
+            intArrayOf(DISABLED_TEXT, if (primary) ON_PRIMARY else FG)))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, sp(17f))
         background = ring(primary); minHeight = dp(if (tv) 64 else 52); minimumHeight = dp(if (tv) 64 else 52)
         setPadding(dp(16), dp(10), dp(16), dp(10))
         isFocusable = true
@@ -500,13 +587,13 @@ class ShellScreen(
     }
 
     /** Focus is a thick white ring inside a dark halo, not only a colour change. */
-    private fun ring(primary: Boolean) = StateListDrawable().apply {
-        val fill = if (primary) PRIMARY else FILL
+    private fun ring(primary: Boolean, danger: Boolean = false) = StateListDrawable().apply {
+        val fill = if (danger) DANGER else if (primary) PRIMARY else FILL
         fun shape(f: Int, stroke: Int, w: Int) = GradientDrawable().apply {
             setColor(f); cornerRadius = dp(12).toFloat(); setStroke(dp(w), stroke)
         }
         addState(intArrayOf(android.R.attr.state_focused, android.R.attr.state_enabled), shape(fill, Color.WHITE, if (tv) 6 else 4))
-        addState(intArrayOf(-android.R.attr.state_enabled), shape(0xFF1B1F27.toInt(), 0xFF3A4352.toInt(), 1))
+        addState(intArrayOf(-android.R.attr.state_enabled), shape(DISABLED_FILL, 0xFF3A4352.toInt(), 1))
         addState(intArrayOf(), shape(fill, if (primary) fill else 0xFF4A5566.toInt(), 1))
     }
 
@@ -519,6 +606,9 @@ class ShellScreen(
         const val FILL = 0xFF1E2430.toInt()
         const val CARD = 0xFF141A24.toInt()
         const val PRIMARY = 0xFF6AA6FF.toInt()
+        const val DANGER = 0xFFFF9C94.toInt()
+        const val DISABLED_FILL = 0xFF1B1F27.toInt()
+        const val DISABLED_TEXT = 0xFFA9B3C2.toInt()
         const val ON_PRIMARY = 0xFF08111F.toInt()
     }
 }
