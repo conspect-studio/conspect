@@ -43,6 +43,10 @@ SHELL = es.APP_ID + "/.link.ShellActivity"
 FIXTURE = es.APP_ID + "/.link.FixtureShellActivity"
 FIXTURE_CLASS = b"FixtureShellActivity"
 DEBUG_APK = es.APKS[es.APP_APK]
+RELEASE_STATE = "release launcher shell: unlinked, unconfigured, no fixture"
+DEBUG_VARIANT = "debug, fixture source set src/debug only"
+# Exactly what ci_capture.sign_release records (a contract test keeps the two equal).
+TEST_SIGNER = "ephemeral test-only key generated for this run; NOT the Play upload or app signing key"
 STEP_DEADLINE = 60
 SCROLL_STEPS = 30
 HINT_GRACE_STEPS = 2
@@ -1244,6 +1248,15 @@ def prepare_screen(device: cc.Device) -> None:
     device.raw("shell", "wm", "dismiss-keyguard")
 
 
+def launcher_evidence(form: str) -> dict:
+    """How the release shell is reached: started by explicit component on every form; the resolved launcher is separate
+    (on TV it stays MainActivity, so nothing here says the Leanback launcher opens the shell)."""
+    tv = form == "tv"
+    return {"explicit_start": f"am start -n {SHELL}",
+            "resolved_launcher_category": "android.intent.category." + ("LEANBACK_LAUNCHER" if tv else "LAUNCHER"),
+            "resolved_launcher_component": es.APP_ID + ("/.MainActivity" if tv else "/.link.ShellActivity")}
+
+
 def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.Path) -> dict:
     profile = PROFILES[form]
     sdk = pathlib.Path(os.environ["ANDROID_HOME"])
@@ -1282,16 +1295,13 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
             observed = parse_ui_mode(device.shell("am", "get-config"))
             if not form_matches(form, observed):
                 raise cc.fail(f"device reports {observed}, which is not a {form} by the app's own rule")
-            category = "android.intent.category.LEANBACK_LAUNCHER" if form == "tv" else "android.intent.category.LAUNCHER"
-            wanted = es.APP_ID + ("/.MainActivity" if form == "tv" else "/.link.ShellActivity")
+            launcher = launcher_evidence(form)
+            category, wanted = launcher["resolved_launcher_category"], launcher["resolved_launcher_component"]
             resolved = device.shell("cmd", "package", "resolve-activity", "--brief", "-a", es.MAIN_ACTION, "-c", category, es.APP_ID)
             if not resolved.endswith(wanted):
                 raise cc.fail(f"release launcher resolves to {resolved!r}, expected {wanted}")
-            launcher = {"explicit_start": f"am start -n {SHELL}", "resolved_launcher_category": category,
-                        "resolved_launcher_component": wanted}
             drv.launch(SHELL)
-            drv.shot(f"{form}-release-unlinked", SHELL,
-                     "release launcher shell: unlinked, unconfigured, no fixture", unlinked_ok)
+            drv.shot(f"{form}-release-unlinked", SHELL, RELEASE_STATE, unlinked_ok)
             release_shots = len(drv.shots)
             uninstall(device)
 
@@ -1302,7 +1312,7 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
                 "head_sha": head, "run_url": os.environ.get("RUN_URL", ""), "form_factor": form,
                 "observed_device": observed | {"form_matches_app_rule": True}, "launcher": launcher,
                 "release_build": release | {"fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": release_shots},
-                "debug_build": {"variant": "debug, fixture source set src/debug only", "apk_sha256": debug_sha},
+                "debug_build": {"variant": DEBUG_VARIANT, "apk_sha256": debug_sha},
                 "system_image": {"package": profile["image"], "revision": image.get("Pkg.Revision", "")},
                 "emulator_revision": cc.properties(sdk / "emulator/source.properties").get("Pkg.Revision", ""),
                 "device": {"avd_profile": profile["device"], "api": device.shell("getprop", "ro.build.version.sdk"),
@@ -1425,6 +1435,32 @@ def require_focus(tag: str, shot: dict, accept: bool) -> None:
         raise cc.fail(f"{where}: a key other than D-pad navigation was sent")
 
 
+RELEASE_KEYS = {"version_code": str, "version_name": str, "variant": str, "debuggable": bool, "signer": str, "play_build": bool,
+                "test_certificate_sha256": str, "unsigned_apk_sha256": str, "signed_apk_sha256": str,
+                "fixture_in_dex_or_manifest": bool, "launcher_unlinked_shots": int}
+
+
+def require_builds(record: dict, form: str, shots: dict) -> None:
+    """The release claim must be what it says (a fixture-free, non-Play, test-signed release) and the images must match it:
+    only the release shot shows the release shell, every other shot shows the debug-only fixture activity."""
+    release, debug = record["release_build"], record["debug_build"]
+    require_typed(release, RELEASE_KEYS, "release_build")
+    require_typed(debug, {"variant": str, "apk_sha256": str}, "debug_build")
+    hashes = [release["test_certificate_sha256"], release["unsigned_apk_sha256"], release["signed_apk_sha256"], debug["apk_sha256"]]
+    if (release["variant"] != "release" or release["debuggable"] or release["play_build"] or release["signer"] != TEST_SIGNER
+            or release["fixture_in_dex_or_manifest"] or debug["variant"] != DEBUG_VARIANT
+            or not all(re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes) or len(set(hashes)) != len(hashes)):
+        raise cc.fail("release/debug build evidence contradicts a fixture-free, test-signed, non-Play release")
+    if record["launcher"] != launcher_evidence(form):
+        raise cc.fail("launcher evidence is not the explicit shell start and this form's resolved launcher")
+    released = [name for name, shot in shots.items() if shot["foreground"] == SHELL or shot["state"] == RELEASE_STATE]
+    wanted = f"{form}-release-unlinked.png"
+    if (released != [wanted] or release["launcher_unlinked_shots"] != 1 or shots[wanted]["foreground"] != SHELL
+            or shots[wanted]["state"] != RELEASE_STATE
+            or any(shot["foreground"] != FIXTURE for name, shot in shots.items() if name != wanted)):
+        raise cc.fail("screenshots do not separate the one release shell shot from the debug fixture shots")
+
+
 def require_attested(record: dict, staged: pathlib.Path) -> None:
     empty = empty_paths(record, "provenance")
     if empty:
@@ -1456,6 +1492,7 @@ def require_attested(record: dict, staged: pathlib.Path) -> None:
         raise cc.fail(f"screenshot set {got} is not an expected set {candidates}")
     if not form_matches(form, record["observed_device"]):
         raise cc.fail("observed device does not match the form factor")
+    require_builds(record, form, shots)
     for name, shot in shots.items():
         flow = re.fullmatch(rf"{form}-(100|200|receive)-(approval-final|approval-intermediate|focus-reject|focus-accept)\.png", name)
         if not flow:

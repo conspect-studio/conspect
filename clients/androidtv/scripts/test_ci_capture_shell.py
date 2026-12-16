@@ -908,7 +908,8 @@ def full_record(form: str, staged: pathlib.Path) -> dict:
     for name in names:
         data = name.encode()
         (staged / name).write_bytes(data)
-        shot = {"file": name, "state": "s", "foreground": cs.FIXTURE, "width": 1000, "height": 2000,
+        release = name == f"{form}-release-unlinked.png"
+        shot = {"file": name, "state": cs.RELEASE_STATE if release else "s", "foreground": cs.SHELL if release else cs.FIXTURE, "width": 1000, "height": 2000,
                 "lit_pixels": cs.MIN_LIT_PIXELS, "sha256": cs.hashlib.sha256(data).hexdigest(),
                 "bars": {"first_content_top_px": 0, "last_content_bottom_px": 9, "screen_height_px": 2000, "note": "n"}}
         if "rights-frame" in name:
@@ -935,8 +936,12 @@ def full_record(form: str, staged: pathlib.Path) -> dict:
                 shot |= {"focus": "Accept", "keys_sent": ["KEYCODE_DPAD_RIGHT"], "accept_pressed": False}
         shots.append(shot)
     observed = {"ui_mode_type": 4 if tv else 1, "smallest_width_dp": 800 if form == "tablet" else 411}
-    return {"head_sha": "a" * 40, "run_url": "u", "form_factor": form, "observed_device": observed, "launcher": {"a": "b"},
-            "release_build": {"fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": 1}, "debug_build": {"a": "b"},
+    return {"head_sha": "a" * 40, "run_url": "u", "form_factor": form, "observed_device": observed, "launcher": cs.launcher_evidence(form),
+            "release_build": {"version_code": "1", "version_name": "0.1.0", "variant": "release", "debuggable": False,
+                              "signer": cs.TEST_SIGNER, "play_build": False, "test_certificate_sha256": "1" * 64,
+                              "unsigned_apk_sha256": "2" * 64, "signed_apk_sha256": "3" * 64,
+                              "fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": 1},
+            "debug_build": {"variant": cs.DEBUG_VARIANT, "apk_sha256": "4" * 64},
             "system_image": {"a": "b"}, "emulator_revision": "1", "device": {"a": "b"}, "screenshots": shots,
             "not_claimed": ["x"]}
 
@@ -994,6 +999,38 @@ class AttestationTests(unittest.TestCase):
         self.refused("tv", lambda r, s, d: s[frame]["rights_frame"]["shows_whole"].__setitem__("mic", [10, 880, 400, 900]))
         self.refused("tv", lambda r, s, d: s[frame]["rights_frame"].pop("margin_px"))
         self.refused("tv", lambda r, s, d: s[frame]["rights_frame"].__setitem__("overlap_with_previous_frame_px", 0))
+
+    def test_contradictory_release_build_claims_are_refused(self):
+        bad = (("fixture_in_dex_or_manifest", True), ("debuggable", True), ("play_build", True), ("variant", "debug"),
+               ("signer", "Play app signing key"), ("launcher_unlinked_shots", 0), ("launcher_unlinked_shots", 2),
+               ("signed_apk_sha256", "x"), ("signed_apk_sha256", "4" * 64))  # the last: the debug APK presented as release
+        for form in ("phone", "tablet", "tv"):
+            for key, value in bad:
+                with self.subTest(form=form, key=key, value=value):
+                    self.refused(form, lambda r, s, d: r["release_build"].__setitem__(key, value))
+            for key in cs.RELEASE_KEYS:
+                self.refused(form, lambda r, s, d: r["release_build"].pop(key))
+            self.refused(form, lambda r, s, d: r["debug_build"].__setitem__("variant", "release"))
+
+    def test_release_and_fixture_shots_cannot_swap_roles(self):
+        for form in ("phone", "tablet", "tv"):
+            release = f"{form}-release-unlinked.png"
+            with self.subTest(form=form):
+                self.refused(form, lambda r, s, d: s[release].__setitem__("foreground", cs.FIXTURE))
+                self.refused(form, lambda r, s, d: s[release].__setitem__("state", "s"))
+                self.refused(form, lambda r, s, d: s[f"{form}-denied.png"].__setitem__("foreground", cs.SHELL))
+                self.refused(form, lambda r, s, d: s[f"{form}-denied.png"].__setitem__("state", cs.RELEASE_STATE))
+                self.refused(form, lambda r, s, d: s[f"{form}-denied.png"].__setitem__("foreground", "other/.Activity"))
+
+    def test_launcher_evidence_is_exact_per_form(self):
+        self.assertEqual(cs.launcher_evidence("tv")["resolved_launcher_component"], cs.es.APP_ID + "/.MainActivity")
+        self.assertEqual(cs.launcher_evidence("phone")["resolved_launcher_component"], cs.SHELL)
+        self.refused("tv", lambda r, s, d: r.__setitem__("launcher", cs.launcher_evidence("phone")))
+        self.refused("phone", lambda r, s, d: r["launcher"].__setitem__("explicit_start", "am start -n " + cs.FIXTURE))
+
+    def test_signer_text_is_what_the_signer_records(self):
+        source = pathlib.Path(cs.cc.__file__).read_text(encoding="utf-8")
+        self.assertIn(f'"signer": "{cs.TEST_SIGNER}"', source)
 
     def test_focus_evidence(self):
         for name in ("tv-100-focus-accept.png", "tv-receive-focus-accept.png"):
