@@ -1862,6 +1862,30 @@ async fn return_plan_requires_both_outputs_and_current_and_landed_owners() {
     assert_eq!(json["history_bytes"], 1_382_400);
     assert_eq!(json["end_tick"], 119);
     assert!(!json.to_string().contains("/tmp/"));
+    assert_eq!(json["change_class"], 1);
+    let proof = json["review"].as_str().unwrap();
+    assert_eq!(proof.len(), 64);
+    let again = body_json(send(&rig.router, post(url, token, None, &req)).await).await;
+    assert_eq!(
+        again["review"], proof,
+        "unrelated layout reads must not invalidate review"
+    );
+    let mut shorter = req.clone();
+    shorter["duration"] = json!(99);
+    let changed = body_json(send(&rig.router, post(url, token, None, &shorter)).await).await;
+    assert!(changed["review"].is_string());
+    assert_ne!(changed["review"], proof);
+    {
+        let mut s = rig.fake.state.lock().unwrap();
+        let body = s.takes[0].layout.as_mut().unwrap();
+        Arc::make_mut(&mut body.0).layout.cells[0].source = Some("bars".into());
+    }
+    let changed = body_json(send(&rig.router, post(url, token, None, &req)).await).await;
+    assert!(changed["review"].is_string());
+    assert_ne!(
+        changed["review"], proof,
+        "same revision with different owner"
+    );
     let mut hidden = req.clone();
     hidden["source"] = json!("secret-cam");
     assert_eq!(

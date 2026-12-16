@@ -26424,11 +26424,19 @@
       "ReturnPlan": {
         "type": "object",
         "required": [
+          "change_class",
+          "review",
           "sample",
           "history_bytes",
           "end_tick"
         ],
         "properties": {
+          "change_class": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Class 1: hot wall update, not a controlled engine reset.",
+            "minimum": 0
+          },
           "end_tick": {
             "type": "integer",
             "format": "int64",
@@ -26439,6 +26447,10 @@
             "type": "integer",
             "description": "Full NV12 payload before sharing. No capacity is reserved.",
             "minimum": 0
+          },
+          "review": {
+            "type": "string",
+            "description": "Opaque review of the requested selection, resolved wall and cost.\nThis neither reserves history nor grants authority to take."
           },
           "sample": {
             "$ref": "#/components/schemas/FormattedVideo",

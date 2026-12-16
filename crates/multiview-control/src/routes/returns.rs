@@ -11,7 +11,7 @@ use crate::state::AppState;
 use axum::{extract::State, Json};
 use multiview_config::{LayoutAudio, LayoutDocument};
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub(crate) struct ReturnPatch {
@@ -32,6 +32,11 @@ pub(crate) struct ReturnPatch {
 #[derive(serde::Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub(crate) struct ReturnPlan {
+    /// Class 1: hot wall update, not a controlled engine reset.
+    change_class: u8,
+    /// Opaque review of the requested selection, resolved wall and cost.
+    /// This neither reserves history nor grants authority to take.
+    review: String,
     /// Observed encoder input, not a downstream delivery confirmation.
     sample: FormattedVideo,
     /// Full NV12 payload before sharing. No capacity is reserved.
@@ -44,11 +49,52 @@ fn unavailable() -> ControlError {
     ControlError::Validation("formatted return unavailable for this selection".into())
 }
 
+// A fresh secret per process prevents offline probing of config identifiers
+// (which may contain private output paths). No moving worker counters, sample
+// ticks or library read sequence numbers: advancing the clock isn't an edit.
+fn review(
+    r: &ReturnPatch,
+    ids: (&str, &str),
+    stored: &serde_json::Value,
+    offer: &dyn ReturnOffer,
+) -> ControlResult<String> {
+    use hmac::{Hmac, KeyInit, Mac};
+    use std::fmt::Write as _;
+    static SALT: std::sync::LazyLock<uuid::Uuid> = std::sync::LazyLock::new(uuid::Uuid::new_v4);
+    let wall = &offer.wall().0;
+    let indices: std::collections::BTreeMap<_, _> = wall.cell_indices.iter().collect();
+    let sample = offer.sample();
+    let bytes = serde_json::to_vec(&(
+        r,
+        ids,
+        stored,
+        wall.revision,
+        indices,
+        &wall.layout,
+        &wall.audio,
+        &wall.overlays,
+        &wall.slates,
+        &wall.sampling,
+        sample.width,
+        sample.height,
+        offer.bytes(),
+    ))
+    .map_err(|_| unavailable())?;
+    let mut mac =
+        Hmac::<sha2::Sha256>::new_from_slice(SALT.as_bytes()).map_err(|_| unavailable())?;
+    mac.update(&bytes);
+    let mut proof = String::with_capacity(64);
+    for byte in mac.finalize().into_bytes() {
+        write!(&mut proof, "{byte:02x}").map_err(|_| unavailable())?;
+    }
+    Ok(proof)
+}
+
 async fn prepare(
     state: &AppState,
     p: &Principal,
     r: &ReturnPatch,
-) -> ControlResult<Box<dyn ReturnOffer>> {
+) -> ControlResult<(Box<dyn ReturnOffer>, String)> {
     p.role.require(Action::Write)?;
     p.role.require(Action::Read)?;
     authorize_output_end(p, &r.upstream)?;
@@ -57,8 +103,8 @@ async fn prepare(
     authorize_object(p, &r.layout)?;
     let read = read_layout(state, &r.layout).await?;
     authorize_layout_feed(p, &r.layout, Some(&read))?;
-    let doc = LayoutDocument::from_body(read.body.as_ref().ok_or_else(unavailable)?)
-        .map_err(|_| unavailable())?;
+    let stored = read.body.as_ref().ok_or_else(unavailable)?;
+    let doc = LayoutDocument::from_body(stored).map_err(|_| unavailable())?;
     if r.delay == 0
         || r.duration <= u32::from(r.delay) + 1
         || r.upstream == r.destination
@@ -83,6 +129,7 @@ async fn prepare(
         delay: r.delay,
         duration: r.duration,
     };
+    let ids = (request.upstream.clone(), request.destination.clone());
     let offer = state
         .output_routing
         .as_ref()
@@ -104,7 +151,8 @@ async fn prepare(
     {
         return Err(unavailable());
     }
-    Ok(offer)
+    let proof = review(r, (&ids.0, &ids.1), stored, offer.as_ref())?;
+    Ok((offer, proof))
 }
 
 /// Inspect a delayed video-only return into an empty routed wall cell. No take or reservation.
@@ -118,8 +166,10 @@ pub(crate) async fn plan(
     p: Principal,
     Json(r): Json<ReturnPatch>,
 ) -> ControlResult<Json<ReturnPlan>> {
-    let offer = prepare(&state, &p, &r).await?;
+    let (offer, review) = prepare(&state, &p, &r).await?;
     Ok(Json(ReturnPlan {
+        change_class: 1,
+        review,
         sample: offer.sample(),
         history_bytes: offer.bytes(),
         end_tick: offer.end(),

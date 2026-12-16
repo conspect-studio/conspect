@@ -9367,12 +9367,22 @@ export interface components {
         };
         ReturnPlan: {
             /**
+             * Format: int32
+             * @description Class 1: hot wall update, not a controlled engine reset.
+             */
+            change_class: number;
+            /**
              * Format: int64
              * @description Exclusive upper bound for this observation.
              */
             end_tick: number;
             /** @description Full NV12 payload before sharing. No capacity is reserved. */
             history_bytes: number;
+            /**
+             * @description Opaque review of the requested selection, resolved wall and cost.
+             *     This neither reserves history nor grants authority to take.
+             */
+            review: string;
             /** @description Observed encoder input, not a downstream delivery confirmation. */
             sample: components["schemas"]["FormattedVideo"];
         };
