@@ -5090,6 +5090,89 @@ fn a_cell_edit_fences_queued_and_priming_takes_including_atomic_sets() {
 }
 
 #[test]
+fn cell_edit_after_clock_commit_refreshes_the_landed_member_without_splitting_the_set() {
+    exercise_committed_cell_edit(3);
+}
+
+#[test]
+fn cell_edit_after_clock_commit_keeps_landed_owner_without_overlap_capacity() {
+    exercise_committed_cell_edit(2);
+}
+
+fn exercise_committed_cell_edit(cap: usize) {
+    let mut x = harness(3, 6, None);
+    // Two distinct encoders in the set, plus the make-before-break candidate.
+    x.r.cfg.max_per_principal = cap;
+    let arm = Arc::new(SetArm::new());
+    assert!(arm.switcher_ready());
+    let address = Arc::new(multiview_config::CellFeed {
+        layout: "show".into(),
+        cell: "left".into(),
+    });
+    let binding = |input: &str| multiview_control::output_routing::CellBinding {
+        address: Arc::clone(&address),
+        revision: next_layout_revision(),
+        input: input.into(),
+    };
+    let old = PictureBus::Cell(binding("cam"));
+    x.tick(0);
+    x.h.try_take_set(take_set(
+        "cell-set",
+        "p",
+        &[(1, old.clone()), (2, src())],
+        Some(&arm),
+    ))
+    .unwrap();
+    let mut t = 1;
+    loop {
+        assert!(t < OPEN_DEADLINE_TICKS);
+        x.tick_layouts(t, std::slice::from_ref(&old));
+        let committed = clock_composes(&arm, t);
+        t += 1;
+        if committed {
+            break;
+        }
+    }
+    assert_eq!(
+        x.h.snapshot().outputs[1]
+            .cells
+            .pending
+            .as_ref()
+            .unwrap()
+            .input,
+        "cam"
+    );
+    let target = binding("cam2");
+    let new = PictureBus::Cell(target.clone());
+    x.h.try_layout_change(LayoutChange::CellsOnly {
+        id: "show".into(),
+        revision: target.revision,
+        targets: Arc::from([(1, target)]),
+    })
+    .unwrap();
+    let start = t;
+    while t < start + OPEN_DEADLINE_TICKS && x.r.outputs[1].bus != new {
+        x.tick_layouts(t, &[old.clone(), new.clone()]);
+        t += 1;
+    }
+    let outcomes = x.outcomes.try_iter().collect::<Vec<_>>();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().all(|o| o.operation_id == "cell-set"
+        && o.tick == arm.tick()
+        && o.outcome == TakeResult::Applied));
+    assert_eq!(x.r.outputs[2].bus, src());
+    assert_eq!(x.h.snapshot().set_partial, 0);
+    if cap == 3 {
+        assert_eq!(x.r.outputs[1].bus, new);
+        assert!(x.r.outputs[1].since > arm.tick());
+    } else {
+        assert_eq!(x.r.outputs[1].bus, old);
+        assert_eq!(x.r.outputs[1].since, arm.tick());
+    }
+    program_is_contiguous(&x, t - 1);
+}
+
+#[test]
 fn cell_edit_primes_only_authorized_outputs_and_keeps_old_owner_until_fresh() {
     exercise_cell_refresh(true);
 }

@@ -1635,6 +1635,9 @@ enum Phase {
 }
 
 struct Pending {
+    /// A post-commit cell edit belongs to this exact move. Discard it on
+    /// cancellation; transfer it only when the dispatcher confirms adoption.
+    refresh: Option<multiview_control::output_routing::CellBinding>,
     take: OutputTake,
     started: u64,
     phase: Phase,
@@ -1664,6 +1667,36 @@ struct OutputState {
 }
 
 impl OutputState {
+    fn land(&mut self, key: usize, at: u64, pending: Pending) -> (String, Option<PictureBus>) {
+        let scheduled = pending.take.bus;
+        // Grouped stays receive Applied for the audio fence too. That is
+        // not a new on-air picture interval or a new video owner.
+        if key != self.key || scheduled.as_ref().is_some_and(|bus| *bus != self.bus) {
+            self.since = at;
+        }
+        if let Some(bus) = &scheduled {
+            self.bus.clone_from(bus);
+            self.refresh = pending.refresh;
+            self.principal = Some(pending.take.principal);
+        }
+        self.key = key;
+        (pending.take.operation_id, scheduled)
+    }
+
+    fn stage_cell_edit(&mut self, binding: &multiview_control::output_routing::CellBinding) {
+        let eligible = |bus: &PictureBus| matches!(bus,PictureBus::Cell(old) if old.address==binding.address && old.revision<binding.revision);
+        // The current and the moving cell may be different addresses in
+        // the same layout. Keep both until we know which one survived.
+        if eligible(&self.bus) {
+            self.refresh = Some(binding.clone());
+        }
+        if let Some(pending) = &mut self.pending {
+            if pending.take.bus.as_ref().is_some_and(eligible) {
+                pending.refresh = Some(binding.clone());
+            }
+        }
+    }
+
     fn cell_owners(&self) -> multiview_control::output_routing::CellOwners {
         let cell = |bus: &PictureBus| match bus {
             PictureBus::Cell(binding) => Some(binding.clone()),
@@ -2822,6 +2855,7 @@ impl OutputRouter {
                 continue;
             }
             out.pending = Some(Pending {
+                refresh: None,
                 take,
                 started: tick,
                 phase: Phase::Priming,
@@ -2883,6 +2917,7 @@ impl OutputRouter {
             let take = boot.take.clone();
             if let Some(out) = self.outputs.get_mut(index) {
                 out.pending = Some(Pending {
+                    refresh: None,
                     take,
                     started: tick,
                     phase: Phase::Priming,
@@ -2944,10 +2979,7 @@ impl OutputRouter {
             {
                 for (index, binding) in targets.iter() {
                     if let Some(o) = self.outputs.get_mut(*index) {
-                        if matches!(&o.bus, PictureBus::Cell(old) if old.address == binding.address && old.revision < binding.revision)
-                        {
-                            o.refresh = Some(binding.clone());
-                        }
+                        o.stage_cell_edit(binding);
                     }
                 }
             }
@@ -3043,12 +3075,19 @@ impl OutputRouter {
     // reset, and never redirect an output which has since left the cell.
     fn refresh_cells(&mut self, tick: u64, dispatcher: &mut RenditionDispatcher) {
         for index in 0..self.outputs.len() {
+            let Some(out) = self.outputs.get(index) else {
+                continue;
+            };
+            if out.refresh.is_none()
+                || out.pending.is_some()
+                || out.reformat.is_some()
+                || self.deferred_on(index)
+            {
+                continue;
+            }
             let Some(out) = self.outputs.get_mut(index) else {
                 continue;
             };
-            if out.refresh.is_none() || out.pending.is_some() || out.reformat.is_some() {
-                continue;
-            }
             let Some(next) = out.refresh.take() else {
                 continue;
             };
@@ -3330,6 +3369,7 @@ impl OutputRouter {
             return;
         };
         out.pending = Some(Pending {
+            refresh: None,
             take,
             started: tick,
             phase: Phase::Priming,
@@ -3824,19 +3864,7 @@ impl OutputRouter {
                     let expected = matches!(out.pending.as_ref().map(|p| p.phase), Some(Phase::Moving(k)) if k == key);
                     if expected {
                         if let Some(p) = out.pending.take() {
-                            let scheduled = p.take.bus;
-                            // Grouped stays receive Applied for the audio fence
-                            // too. That is not a new on-air picture interval.
-                            if key != out.key
-                                || scheduled.as_ref().is_some_and(|bus| *bus != out.bus)
-                            {
-                                out.since = at;
-                            }
-                            if let Some(bus) = &scheduled {
-                                out.bus.clone_from(bus);
-                                out.principal = Some(p.take.principal);
-                            }
-                            out.key = key;
+                            let (operation_id, scheduled) = out.land(key, at, p);
                             let landed = out.bus.clone();
                             self.audio_applied(
                                 output_index,
@@ -3845,7 +3873,7 @@ impl OutputRouter {
                                 at,
                                 dispatcher,
                             );
-                            self.emit(p.take.operation_id, output_index, at, TakeResult::Applied);
+                            self.emit(operation_id, output_index, at, TakeResult::Applied);
                         }
                     } else if out.key != key {
                         // A fallback (or a stale, uncancelled) move landing

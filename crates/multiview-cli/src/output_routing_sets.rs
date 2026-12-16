@@ -323,6 +323,13 @@ impl OutputRouter {
         self.dirty = true;
     }
 
+    pub(super) fn deferred_on(&self, index: usize) -> bool {
+        self.sets.deferred.iter().any(|op| match op {
+            DeferredOp::Take(t) => t.output_index == index,
+            DeferredOp::Set(s) => s.members.iter().any(|m| m.output_index == index),
+        })
+    }
+
     /// Supersede every deferred op naming one of `outputs` (newest wins):
     /// each of its members reports `Superseded`, a set's arm is refused.
     pub(super) fn supersede_deferred(&mut self, outputs: &[usize], tick: u64) {
@@ -598,6 +605,7 @@ impl OutputRouter {
                     Phase::Priming
                 };
                 out.pending = Some(Pending {
+                    refresh: None,
                     take: m,
                     started: tick,
                     phase,
