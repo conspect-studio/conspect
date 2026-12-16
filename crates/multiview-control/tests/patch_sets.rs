@@ -456,6 +456,45 @@ fn store_layout(rig: &Rig, id: &str, right: &str) {
 /// switcher `PatchArmed` and one `try_take_set` with every output member,
 /// sharing one arm; the plan reports every member and the set's cost.
 #[tokio::test]
+async fn distinct_audio_choices_survive_one_atomic_video_set() {
+    use multiview_control::output_routing::RoutedAudio;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let request = |source: &str| {
+        let mut audio = follow(0);
+        audio["source"] = json!({"node":"local", "plane":"audio", "producer":{"kind":"source","id":source},"tap":{"stage":"auto"}});
+        set(vec![video(0, bars()), audio, video(1, bars()), follow(1)])
+    };
+    let plan = send(
+        &rig.router,
+        post("/api/v1/patch/plan", OPERATOR_TOKEN, None, &request("vt1")),
+    )
+    .await;
+    assert_eq!(plan.status(), StatusCode::OK);
+    let plan = body_json(plan).await;
+    assert_eq!(plan["crosspoints"][1]["path"], "audio");
+    assert_eq!(plan["can_take"], true);
+    assert_eq!(
+        take(&rig, OPERATOR_TOKEN, "pair", &request("missing"))
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(rig.fake.sets().is_empty());
+    assert_eq!(
+        take(&rig, OPERATOR_TOKEN, "pair", &request("vt1")).await.0,
+        StatusCode::ACCEPTED
+    );
+    let sets = rig.fake.sets();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(
+        sets[0].members[0].audio,
+        Some(RoutedAudio::Source("vt1".into()))
+    );
+    assert_eq!(sets[0].members[1].audio, Some(RoutedAudio::Follow));
+}
+
+#[tokio::test]
 async fn a_mixed_set_is_one_armed_patch_and_one_router_set() {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = rig(&dir.path().join("boot.toml"));

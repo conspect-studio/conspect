@@ -385,7 +385,7 @@ struct ReadyOutput {
     config_id: String,
     feed: RoutedFeed,
     layout: Option<LayoutBody>,
-    audio_follow: bool,
+    audio: Option<RoutedAudio>,
     new_encoder: Option<String>,
 }
 
@@ -420,11 +420,18 @@ fn ready_output(
             return Ok(Err(refusal_problem(status, kind, detail)));
         }
     };
-    if patch.audio_follow {
-        if let Some(refused) = audio_gate(control, &config_id, Some(&feed), &RoutedAudio::Follow) {
+    let audio = if let Some(choice) = &patch.audio {
+        let resolved = match super::output_routing::resolve_audio(state, &output, choice)? {
+            Ok(audio) => audio,
+            Err((response, _)) => return Ok(Err(response)),
+        };
+        if let Some(refused) = audio_gate(control, &config_id, Some(&feed), &resolved) {
             return Ok(Err(refused));
         }
-    }
+        Some(resolved)
+    } else {
+        None
+    };
     let cost = match control.routing.plan(&config_id, &feed) {
         Ok(cost) if cost.fits() => cost,
         Ok(cost) => {
@@ -473,7 +480,7 @@ fn ready_output(
         config_id,
         feed,
         layout,
-        audio_follow: patch.audio_follow,
+        audio,
     }))
 }
 
@@ -726,7 +733,7 @@ pub(crate) fn take_set(
                 operation_id: op.to_string(),
                 output: o.config_id.clone(),
                 video: Some(o.feed.clone()),
-                audio: o.audio_follow.then_some(RoutedAudio::Follow),
+                audio: o.audio.clone(),
                 layout: o.layout.clone(),
                 principal: principal.key_id.clone(),
             })

@@ -32,19 +32,11 @@ pub(crate) fn may_patch_output(principal: &Principal, output: &str) -> bool {
     super::output_routing::authorize_output_end(principal, output).is_ok()
 }
 
-/// One validated output-slot request: the output, its video feed and
-/// whether audio slot 0 `"follow"` was named. Named, it rides the video take
-/// exactly as the alias's `audio: "follow"` does (the output's audio follows
-/// its video from then on, replacing an explicit choice); omitted, the
-/// output keeps its current audio choice, as the alias without `audio`
-/// (#342 review T-M1).
-pub(crate) struct OutputPatch {
-    /// The output API id.
+/// A set member needs a picture; a single destination can change only audio.
+pub(super) struct OutputPatch<V = VideoFeed> {
     pub output: String,
-    /// Video slot 0's feed.
-    pub video: VideoFeed,
-    /// Audio slot 0 `"follow"` was named in the patch.
-    pub audio_follow: bool,
+    pub video: V,
+    pub audio: Option<AudioFeed>,
 }
 
 /// Whether any crosspoint addresses an output slot.
@@ -84,27 +76,21 @@ fn video_feed(xp: &PatchCrosspoint) -> Result<VideoFeed, Box<Response>> {
     }
 }
 
-/// Single-output takes can move either medium or both. Atomic multi-output
-/// sets still only support video with optional follow: never drop a member.
-pub(super) struct SinglePatch {
-    output: String,
-    video: Option<VideoFeed>,
-    audio: Option<AudioFeed>,
-}
+type SinglePatch = OutputPatch<Option<VideoFeed>>;
 
-pub(crate) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
+pub(super) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
     let patch = single_shape(req)?;
-    let (Some(video), None | Some(AudioFeed::Follow)) = (patch.video, &patch.audio) else {
+    let Some(video) = patch.video else {
         return Err(Box::new(problem(
             422,
             "slot-medium-mismatch",
-            "a set needs video with optional audio follow per output",
+            "a set requires a video crosspoint for each output",
         )));
     };
     Ok(OutputPatch {
         output: patch.output,
         video,
-        audio_follow: patch.audio.is_some(),
+        audio: patch.audio,
     })
 }
 
@@ -233,27 +219,28 @@ fn refusal(kind: &str, detail: impl Into<String>) -> PatchRefusal {
 }
 
 /// Plan an output patch (after role, count, authorization and shape).
-pub(crate) fn plan(
+fn video_plan(
     state: &AppState,
     principal: &Principal,
     req: &PatchRequest,
-    patch: &OutputPatch,
+    output: &str,
+    video: &VideoFeed,
     layout: Option<&super::output_routing::LayoutRead>,
 ) -> ControlResult<Result<PatchPlan, Response>> {
     let Some(control) = state.output_routing.as_ref() else {
         return Ok(Err(routing_unavailable()));
     };
-    let Some(config_id) = config_id_of(state, &patch.output)? else {
+    let Some(config_id) = config_id_of(state, output)? else {
         return Err(ControlError::NotFound {
             kind: "output",
-            id: patch.output.clone(),
+            id: output.to_owned(),
         });
     };
     let mut planned_path = "P1";
     let mut passthrough: Option<String> = None;
     let mut cost = None;
     let mut refused: Option<PatchRefusal> = None;
-    match resolve_feed(state, principal, &patch.video, layout)? {
+    match resolve_feed(state, principal, video, layout)? {
         Err((_, "unknown-feed", _)) => {
             refused = Some(refusal(
                 "unknown-source",
@@ -338,6 +325,24 @@ pub(crate) fn plan(
     }))
 }
 
+pub(super) fn plan(
+    state: &AppState,
+    principal: &Principal,
+    req: &PatchRequest,
+    patch: &OutputPatch,
+    layout: Option<&super::output_routing::LayoutRead>,
+) -> ControlResult<Result<PatchPlan, Response>> {
+    plan_slots(
+        state,
+        principal,
+        req,
+        &patch.output,
+        Some(&patch.video),
+        patch.audio.as_ref(),
+        layout,
+    )
+}
+
 pub(super) fn single_plan(
     state: &AppState,
     principal: &Principal,
@@ -345,13 +350,28 @@ pub(super) fn single_plan(
     patch: &SinglePatch,
     layout: Option<&super::output_routing::LayoutRead>,
 ) -> ControlResult<Result<PatchPlan, Response>> {
-    let mut result = if let Some(video) = &patch.video {
-        let linked = OutputPatch {
-            output: patch.output.clone(),
-            video: video.clone(),
-            audio_follow: matches!(patch.audio, Some(AudioFeed::Follow)),
-        };
-        match plan(state, principal, req, &linked, layout)? {
+    plan_slots(
+        state,
+        principal,
+        req,
+        &patch.output,
+        patch.video.as_ref(),
+        patch.audio.as_ref(),
+        layout,
+    )
+}
+
+fn plan_slots(
+    state: &AppState,
+    principal: &Principal,
+    req: &PatchRequest,
+    output_id: &str,
+    video: Option<&VideoFeed>,
+    audio: Option<&AudioFeed>,
+    layout: Option<&super::output_routing::LayoutRead>,
+) -> ControlResult<Result<PatchPlan, Response>> {
+    let mut result = if let Some(feed) = video {
+        match video_plan(state, principal, req, output_id, feed, layout)? {
             Ok(plan) => plan,
             Err(response) => return Ok(Err(response)),
         }
@@ -374,22 +394,19 @@ pub(super) fn single_plan(
                 .collect(),
         }
     };
-    let Some(audio) = &patch.audio else {
+    let Some(audio) = audio else {
         return Ok(Ok(result));
     };
     let Some(control) = &state.output_routing else {
         return Ok(Err(routing_unavailable()));
     };
-    let output = super::output_routing::output_of(state, &patch.output)?.ok_or_else(|| {
+    let output = super::output_routing::output_of(state, output_id)?.ok_or_else(|| {
         ControlError::NotFound {
             kind: "output",
-            id: patch.output.clone(),
+            id: output_id.to_owned(),
         }
     })?;
-    let video = patch
-        .video
-        .as_ref()
-        .and_then(crate::output_routing::RoutedFeed::of);
+    let video = video.and_then(crate::output_routing::RoutedFeed::of);
     let reason = match super::output_routing::resolve_audio(state, &output, audio)? {
         Err((_, r)) => Some(refusal(&r.kind, r.detail)),
         Ok(choice) => match control
