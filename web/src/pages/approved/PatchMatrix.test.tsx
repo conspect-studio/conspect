@@ -747,6 +747,32 @@ describe('E3-09 planned and disabled glyphs', () => {
 });
 
 describe('E3-10 audio and subtitle planes', () => {
+  it('shows only the exact settled audio bus on air and removes the tally during a fade', async () => {
+    const output = { node: 'local', plane: 'audio', producer: { kind: 'output', id: 'hls-1' } };
+    const address = { node: 'local', plane: 'audio', producer: { kind: 'source', id: 'abc-news' } };
+    const route = { label: 'English clean', selectable: false, consumers: [output], address: {
+      ...address, track: 'eng', tap: { stage: 'derived', key: 'audio-route' },
+    } };
+    const sink = { label: 'Output', selectable: false, consumers: [], address: output };
+    availableBuses = [route, sink];
+    const user = userEvent.setup();
+    renderMatrix();
+    await screen.findByTestId('cell-video-source:abc-news-output:hls-1:0');
+    await user.click(screen.getByRole('tab', { name: 'Audio' }));
+    const discrete = await screen.findByTestId('cell-audio-bus:audio:["abc-news","eng"]-output:hls-1:0');
+    const source = screen.getByTestId('cell-audio-source:abc-news-output:hls-1:0');
+    const follow = screen.getByTestId('cell-audio-audio:follow-output:hls-1:0');
+    expect(discrete).toHaveAccessibleName(/on air/);
+    expect(source).toHaveAttribute('data-state', 'available');
+    expect(follow).toHaveAttribute('data-state', 'configured');
+    availableBuses = [{ ...route, consumers: [] }, sink];
+    await waitFor(() => { expect(discrete).toHaveAttribute('data-state', 'unknown'); }, { timeout: 3000 });
+    expect(follow).not.toHaveTextContent('●');
+    availableBuses = [{ ...route, consumers: [] }, { ...route, address }, sink];
+    await waitFor(() => { expect(source).toHaveAccessibleName(/on air/); }, { timeout: 3000 });
+    expect(discrete).toHaveAttribute('data-state', 'available');
+  });
+
   it('retires the whole linked plan when its discrete audio route disappears', async () => {
     const route = { label: 'News English clean', selectable: false, consumers: [], address: {
       node: 'local', producer: { kind: 'source', id: 'abc-news' }, plane: 'audio', track: 'eng', tap: { stage: 'derived', key: 'audio-route' },
@@ -778,7 +804,8 @@ describe('E3-10 audio and subtitle planes', () => {
     renderMatrix();
     await screen.findByTestId('cell-video-source:abc-news-output:hls-1:0');
     await user.click(screen.getByRole('tab', { name: 'Audio' }));
-    expect(screen.getByTestId('cell-audio-audio:follow-output:hls-1:0')).toHaveTextContent('●');
+    expect(screen.getByTestId('cell-audio-audio:follow-output:hls-1:0')).toHaveAccessibleName(/configured/i);
+    expect(screen.getByTestId('cell-audio-audio:follow-output:hls-1:0')).not.toHaveTextContent('●');
     const source = screen.getByTestId('cell-audio-source:abc-news-output:hls-1:0');
     expect(source).toBeEnabled();
     const silence = screen.getByTestId('cell-audio-audio:none-output:hls-1:0');

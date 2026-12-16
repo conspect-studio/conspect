@@ -260,7 +260,7 @@ describe('E3-10 audio plane rows and builders', () => {
     expect(routes).toHaveLength(1);
     const route = routes[0]!;
     expect(route.label).toBe(entry.label);
-    expect(audioCell(route, { slot: 0, source: 'follow' }).state).toBe('available');
+    expect(audioCell(route, { slot: 0, source: 'follow' }, 'audio:program').state).toBe('available');
     expect(audioCell(route, { slot: 1, source: 'follow' }).state).toBe('disabled');
     const column = { kind: 'output', output: 'aux', slot: 0, label: 'Aux' } as const;
     const xp = crosspointOf({ column, rowId: route.id, plane: 'audio' });
@@ -274,9 +274,10 @@ describe('E3-10 audio plane rows and builders', () => {
   });
   it('slot 0: follow and sources are available but silence remains fixed', () => {
     const slot = { slot: 0, source: 'program' };
-    expect(audioCell(rows[0]!, slot)).toEqual({ state: 'available' });
-    expect(audioCell(rows[1]!, slot)).toEqual({ state: 'on-air' });
-    expect(audioCell(rows[3]!, slot)).toEqual({ state: 'available' });
+    expect(audioCell(rows[0]!, slot, 'audio:program')).toEqual({ state: 'available' });
+    expect(audioCell(rows[1]!, slot, 'audio:program')).toEqual({ state: 'on-air' });
+    expect(audioCell(rows[1]!, slot)).toEqual({ state: 'configured' });
+    expect(audioCell(rows[3]!, slot, 'audio:program')).toEqual({ state: 'available' });
     expect(audioCell(rows[2]!, slot)).toEqual({ state: 'disabled', disabledReason: 'audio-fixed' });
   });
   it('a track slot (> 0) is never patchable, even to follow', () => {
@@ -286,12 +287,13 @@ describe('E3-10 audio plane rows and builders', () => {
   it('patches Program mix independently on slot zero but never on a fixed slot', () => {
     const column = { kind: 'output', output: 'hls-1', slot: 0, label: 'hls-1' } as const;
     const selection = { column, rowId: 'audio:program', plane: 'audio' } as const;
-    expect(audioCell(rows[1]!, { slot: 0, source: 'follow' })).toEqual({ state: 'available' });
+    expect(audioCell(rows[1]!, { slot: 0, source: 'follow' }, 'source:cam-1')).toEqual({ state: 'available' });
     expect(crosspointOf(selection)).toEqual({ plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: { bus: 'program' } });
     expect(crosspointOf({ ...selection, column: { ...column, slot: 1 } })).toBeUndefined();
   });
-  it('an on-air follow shows on air', () => {
-    expect(audioCell(rows[0]!, { slot: 0, source: 'follow' })).toEqual({ state: 'on-air' });
+  it('follow is a configured policy, not proof of a live signal', () => {
+    expect(audioCell(rows[0]!, { slot: 0, source: 'follow' })).toEqual({ state: 'configured' });
+    expect(audioCell(rows[3]!, { slot: 0, source: 'follow' })).toEqual({ state: 'unknown' });
   });
   it('emits slot 0 follow or a source; never a plane-video crosspoint for audio', () => {
     const col = { kind: 'output', output: 'hls-1', slot: 0, label: 'hls-1' } as const;
