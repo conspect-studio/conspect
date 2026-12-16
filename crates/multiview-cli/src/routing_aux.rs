@@ -75,6 +75,7 @@ pub struct LayoutRef {
     pub id: String,
     /// The resolved body.
     pub body: Arc<crate::aux_layout::RoutedLayout>,
+    feedback: Option<Arc<FeedbackPlan>>,
 }
 
 impl LayoutRef {
@@ -84,7 +85,125 @@ impl LayoutRef {
         Self {
             id: body.id.clone(),
             body,
+            feedback: None,
         }
+    }
+
+    /// Route prior clean canvases into otherwise unbound cells. The caller
+    /// reserves the aggregate budget across active and priming instances.
+    /// The picture is delayed in output ticks, never source timestamp units.
+    #[must_use]
+    pub fn with_clean_feedback<'a>(
+        mut self,
+        cells: impl IntoIterator<Item = (&'a str, u16)>,
+        budget: usize,
+    ) -> Option<Self> {
+        let mut targets = std::collections::BTreeMap::new();
+        let mut longest = 0;
+        for (id, delay) in cells {
+            let index = *self.body.cell_indices.get(id)?;
+            let depth = std::num::NonZeroU16::new(delay)?;
+            if self.body.layout.cells.get(index)?.source.is_some()
+                || targets.insert(index, (id.to_owned(), depth)).is_some()
+            {
+                return None;
+            }
+            longest = longest.max(delay);
+        }
+        let canvas = &self.body.layout.canvas;
+        let (w, h) = (canvas.width, canvas.height);
+        if longest == 0 || w == 0 || h == 0 || (w | h) & 1 != 0 {
+            return None;
+        }
+        let pixels = usize::try_from(w)
+            .ok()?
+            .checked_mul(usize::try_from(h).ok()?)?;
+        let bytes = pixels
+            .checked_add(pixels / 2)?
+            .checked_mul(usize::from(longest) + 1)?;
+        if bytes > budget {
+            return None;
+        }
+        self.feedback = Some(Arc::new(FeedbackPlan { targets, bytes }));
+        Some(self)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FeedbackPlan {
+    targets: std::collections::BTreeMap<usize, (String, std::num::NonZeroU16)>,
+    bytes: usize,
+}
+
+struct Feedback {
+    run: multiview_compositor::pipeline::history::PictureHistory,
+    indices: Vec<usize>,
+    frames: Vec<Option<Arc<Nv12Image>>>,
+}
+
+impl Feedback {
+    fn compile(plan: &FeedbackPlan, layout: &LayoutRef, inputs: &AuxInputs) -> Option<Self> {
+        use multiview_compositor::pipeline::history::{PictureFormat, PictureHistory};
+        let spec = inputs.layout_canvas;
+        let format = PictureFormat {
+            width: spec.width,
+            height: spec.height,
+            color: spec.tag(),
+            alpha: false,
+        };
+        let mut graph = Graph::default();
+        let mut clean = Bus::local(
+            Producer::Layout {
+                id: layout.id.clone(),
+            },
+            Plane::Video,
+        );
+        clean.tap = Tap::Derived {
+            key: "clean".into(),
+        };
+        let mut order = std::collections::BTreeMap::new();
+        for (&index, (cell, ticks)) in &plan.targets {
+            if layout.body.cell_indices.get(cell) != Some(&index)
+                || layout.body.layout.cells.get(index)?.source.is_some()
+            {
+                return None;
+            }
+            let tap = Bus::local(
+                Producer::Delay {
+                    id: format!("{}:{}{cell}", layout.id.len(), layout.id),
+                    ticks: *ticks,
+                },
+                Plane::Video,
+            );
+            graph.connect(&tap, &clean).ok()?;
+            graph.connect(&clean, &tap).ok()?;
+            order.insert(tap, index);
+        }
+        Some(Self {
+            run: PictureHistory::compile(&graph, inputs.cadence, plan.bytes, |_| Some(format))
+                .ok()?,
+            indices: order.into_values().collect(),
+            frames: vec![None; layout.body.layout.cells.len()],
+        })
+    }
+
+    fn render(
+        &mut self,
+        window: PresentationWindow,
+        mut draw: impl FnMut(&[Option<Arc<Nv12Image>>]) -> Option<Arc<Nv12Image>>,
+    ) -> Option<Arc<Nv12Image>> {
+        let mut result = None;
+        self.run.tick(window, |_, reads| {
+            // Delay nodes are read-only steps. The sole render is the clean
+            // canvas. Inputs iterate in the canonical order captured above.
+            for (&index, (_, frame)) in self.indices.iter().zip(reads.iter()) {
+                *self.frames.get_mut(index)? = frame.cloned();
+            }
+            result = draw(&self.frames);
+            self.frames.fill(None);
+            result.clone()
+        });
+        result
     }
 }
 
@@ -764,7 +883,8 @@ impl LayoutRenderPlan {
     fn compile(feeds: &[AuxFeed], mixer: &[MeLayoutCompose]) -> Self {
         let mut classes: Vec<(&crate::aux_layout::RoutedLayout, usize)> = Vec::new();
         let routed = feeds.iter().map(|feed| match &feed.bus {
-            PictureBus::Layout(layout) => Some(layout.body.as_ref()),
+            // A prior picture belongs to this instance and revision alone.
+            PictureBus::Layout(layout) if layout.feedback.is_none() => Some(layout.body.as_ref()),
             _ => None,
         });
         let mut indices = Vec::with_capacity(feeds.len() + mixer.len());
@@ -923,6 +1043,8 @@ pub const BAKE_THREAD_NAME: &str = "routing-aux-bake";
 
 #[derive(Default)]
 struct FeedState {
+    feedback_plan: Option<Arc<FeedbackPlan>>,
+    feedback: Option<Box<Feedback>>,
     source: Option<Arc<str>>,
     /// Registration identity survives a registry republish, not a body swap.
     registration: Option<std::sync::Weak<TileStore<Nv12Image>>>,
@@ -1145,7 +1267,7 @@ impl AuxState {
         for (index, feed) in feeds.iter().enumerate() {
             if let PictureBus::Layout(layout) = &feed.bus {
                 let slot = self.layout_plan.feeds.get(index).copied().flatten();
-                self.compose_layout(inputs, feed, layout, tick, slot);
+                self.compose_layout(inputs, feed, layout, tick, slot, window);
             }
         }
         if let Some(set) = &me {
@@ -1486,17 +1608,27 @@ impl AuxState {
         layout: &LayoutRef,
         tick: AuxTick,
         slot: Option<usize>,
+        window: PresentationWindow,
     ) {
         let entry = self.per_feed.entry(Arc::clone(&feed.key)).or_default();
         let stale = entry
             .layout
             .as_ref()
-            .is_none_or(|c| !Arc::ptr_eq(c.layout(), &layout.body));
+            .is_none_or(|c| !Arc::ptr_eq(c.layout(), &layout.body))
+            || entry.feedback_plan != layout.feedback;
         if stale {
+            entry.feedback = None;
+            entry.feedback_plan.clone_from(&layout.feedback);
             entry.layout = crate::aux_layout::LayoutCanvas::new(
                 Arc::clone(&layout.body),
                 inputs.layout_canvas,
             );
+            if let (Some(plan), Some(_)) = (&layout.feedback, &entry.layout) {
+                entry.feedback = Feedback::compile(plan, layout, inputs).map(Box::new);
+                if entry.feedback.is_none() {
+                    tracing::warn!(layout=%layout.id,"holding routed layout: frame store unavailable");
+                }
+            }
             entry.generation = entry.generation.wrapping_add(1);
             #[cfg(feature = "overlay")]
             {
@@ -1531,10 +1663,19 @@ impl AuxState {
             Arc::clone(&render.picture)
         } else {
             let before = canvas.counters();
-            let Some(picture) = canvas.compose_with_fits(
-                |id| self.samples.observe(id, inputs, tick),
-                |tile, w, h| cell_fit(&self.fitted, tile, w, h),
-            ) else {
+            let mut draw = |history: &[Option<Arc<Nv12Image>>]| {
+                canvas.compose_with_history(
+                    |id| self.samples.observe(id, inputs, tick),
+                    |tile, w, h| cell_fit(&self.fitted, tile, w, h),
+                    history,
+                )
+            };
+            let picture = match &mut entry.feedback {
+                Some(feedback) => feedback.render(window, draw),
+                None if layout.feedback.is_none() => draw(&[]),
+                None => return, // never retry a failed allocation every tick or bypass the delay
+            };
+            let Some(picture) = picture else {
                 return;
             };
             feed.slot.record_layout(before, canvas.counters());
@@ -2095,6 +2236,79 @@ mod tests {
             me_layouts: Some(Arc::clone(set)),
             #[cfg(feature = "overlay")]
             overlays: None,
+        }
+    }
+
+    #[test]
+    fn routed_clean_feedback_observes_exact_prior_ticks_and_resets_on_edit() {
+        let mut echo = cell(0.5, 0., 0.5, 1., "unused");
+        echo.source = None;
+        echo.z = -1;
+        let mut body = (*wall_body(1, vec![cell(0., 0., 0.5, 1., "cam"), echo])).clone();
+        body.layout.canvas.width = 16;
+        body.layout.canvas.height = 8;
+        body.cell_indices.insert("echo".into(), 1);
+        body.cell_indices.insert("live".into(), 0);
+        body.slates.push(multiview_config::FailoverSlate::Black);
+        let make = |revision| {
+            let mut next = body.clone();
+            next.revision = revision;
+            LayoutRef::new(Arc::new(next))
+        };
+        assert!(make(1).with_clean_feedback([("live", 1)], 384).is_none());
+        assert!(make(1).with_clean_feedback([("echo", 0)], 384).is_none());
+        assert!(make(1).with_clean_feedback([("echo", 1)], 383).is_none());
+        let feed = |revision| {
+            AuxFeed::new(PictureBus::Layout(
+                make(revision)
+                    .with_clean_feedback([("echo", 1)], 384)
+                    .unwrap(),
+            ))
+        };
+        let mut live = feed(1);
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let read = Arc::clone(&cam);
+        let stores: StoreLookup = Arc::new(move |id| {
+            assert_eq!(id, "cam");
+            Some(read.clone())
+        });
+        let (_, rx) = aux_tick_channel();
+        let mut inputs = me_inputs(
+            rx,
+            vec![live.clone()],
+            stores,
+            None,
+            &Arc::new(SwapCell::from_pointee(vec![])),
+        );
+        inputs.layout_canvas.width = 16;
+        inputs.layout_canvas.height = 8;
+        let mut state = AuxState::default();
+        for index in [0_u64, 1, 2, 4, 5, 6, 7] {
+            if index == 2 {
+                inputs.feeds.store(Arc::new(vec![
+                    live.clone(),
+                    AuxFeed::new(PictureBus::Preview),
+                ]));
+            }
+            if index == 6 {
+                live = feed(2);
+                inputs.feeds.store(Arc::new(vec![live.clone()]));
+            }
+            let y = 80 + index.to_le_bytes()[0];
+            cam.publish(
+                Nv12Image::solid(8, 8, y, 128, 128, canvas().color).unwrap(),
+                tick(index).pts,
+            );
+            state.tick(&inputs, tick(index));
+            let current = live.slot.latest.load().unwrap();
+            assert_eq!(current.tick, index);
+            assert_eq!(current.frame.y_plane()[0], y);
+            let expected = if matches!(index, 0 | 4 | 6) {
+                16
+            } else {
+                y - 1
+            };
+            assert_eq!(current.frame.y_plane()[8], expected, "tick {index}");
         }
     }
 

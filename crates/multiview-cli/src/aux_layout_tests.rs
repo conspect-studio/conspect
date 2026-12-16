@@ -25,6 +25,7 @@ fn matching_surface_copies_exact_rows_and_skips_resampling() {
     let mut uv = vec![10; 12 * 4];
     let mut columns = Vec::new();
     let cell = CellPlan {
+        index: 0,
         source: None,
         slate: FailoverSlate::Bars,
         x: 2,

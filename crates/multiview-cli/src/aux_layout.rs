@@ -74,6 +74,8 @@ impl LayoutCanvasSpec {
 /// One cell's precomputed placement.
 #[derive(Debug, Clone)]
 struct CellPlan {
+    /// Original solved index before stable z ordering.
+    index: usize,
     source: Option<Arc<str>>,
     slate: FailoverSlate,
     x: u32,
@@ -212,6 +214,7 @@ impl LayoutCanvas {
                 let cell = layout.layout.cells.get(i)?;
                 let (x, y, w, h) = cell_rect(cell, spec.width, spec.height);
                 Some(CellPlan {
+                    index: i,
                     source: cell.source.as_deref().map(Arc::from),
                     slate: layout.slates.get(i).copied().unwrap_or_default(),
                     x,
@@ -355,8 +358,19 @@ impl LayoutCanvas {
     /// must be byte-identical, including when an output is removed mid-show.
     pub(crate) fn compose_with_fits(
         &mut self,
+        observe: impl FnMut(&Arc<str>) -> multiview_framestore::TileRead<Nv12Image>,
+        fitted: impl FnMut(&Nv12Image, u32, u32) -> Option<Arc<Nv12Image>>,
+    ) -> Option<Arc<Nv12Image>> {
+        self.compose_with_history(observe, fitted, &[])
+    }
+
+    /// Prior clean pictures are indexed in solved order. They are neither
+    /// source observations nor new audio/tally contributors.
+    pub(crate) fn compose_with_history(
+        &mut self,
         mut observe: impl FnMut(&Arc<str>) -> multiview_framestore::TileRead<Nv12Image>,
         mut fitted: impl FnMut(&Nv12Image, u32, u32) -> Option<Arc<Nv12Image>>,
+        history: &[Option<Arc<Nv12Image>>],
     ) -> Option<Arc<Nv12Image>> {
         let use_box = self.layout.sampling == multiview_config::layout_doc::RoutedSampling::Box;
         // Resolve every cell's picture first (store reads are wait-free).
@@ -377,7 +391,10 @@ impl LayoutCanvas {
                     .map_or(SourceState::NoSignal, multiview_framestore::TileRead::state);
                 self.states.push((Arc::clone(source), state));
             }
-            let tile = read.and_then(|read| read.frame().cloned());
+            let tile = match read {
+                Some(read) => read.frame().cloned(),
+                None => history.get(cell.index).cloned().flatten(),
+            };
             if self.keep_frames && cell.source.is_some() {
                 self.frames.push(tile.clone());
             }
