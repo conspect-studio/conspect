@@ -416,6 +416,22 @@ fn draw_cell(
     }
     let (sy, suv) = (src.y_plane(), src.uv_plane());
     let sw_u = to(sw);
+    // An aligned 1:1 placement is a pair of row copies, not a resample.
+    // Odd offsets need the reference bottom-right chroma rule below.
+    if (sw, sh) == (dst_w, dst_h) && (x0 | y0 | vis_w | vis_h) & 1 == 0 {
+        for (src_plane, dst_plane, top, rows) in
+            [(sy, y_plane, y0, vis_h), (suv, uv_plane, y0 / 2, vis_h / 2)]
+        {
+            let from = src_plane.chunks_exact(sw_u).take(rows);
+            let into = dst_plane.chunks_exact_mut(cw).skip(top);
+            for (row, out) in from.zip(into) {
+                if let (Some(s), Some(d)) = (row.get(..vis_w), out.get_mut(x0..x0 + vis_w)) {
+                    d.copy_from_slice(s);
+                }
+            }
+        }
+        return;
+    }
     columns.clear();
     columns.extend((0..dst_w).take(vis_w).map(|dx| map_axis(dx, sw, dst_w)));
     // Luma: every visible pixel of the rect.

@@ -18,6 +18,35 @@ fn color() -> CanvasColor {
     CanvasColor::default()
 }
 
+#[test]
+fn matching_surface_copies_exact_rows_and_skips_resampling() {
+    let image = gradient(8, 4, 7);
+    let mut y = vec![9; 12 * 8];
+    let mut uv = vec![10; 12 * 4];
+    let mut columns = Vec::new();
+    let cell = CellPlan {
+        source: None,
+        slate: FailoverSlate::Bars,
+        x: 2,
+        y: 2,
+        w: 8,
+        h: 4,
+    };
+    draw_cell(&image, &cell, (12, 8), &mut y, &mut uv, &mut columns);
+    assert!(
+        columns.is_empty(),
+        "identity placement must not build a scaler table"
+    );
+    for (plane, src, start) in [(&y, image.y_plane(), 2), (&uv, image.uv_plane(), 1)] {
+        for (row, expected) in src.chunks_exact(8).enumerate() {
+            let i = (start + row) * 12 + 2;
+            assert_eq!(plane.get(i..i + 8), Some(expected));
+        }
+    }
+    assert_eq!(y.iter().filter(|&&v| v == 9).count(), 64);
+    assert_eq!(uv.iter().filter(|&&v| v == 10).count(), 32);
+}
+
 fn background() -> LinearRgba {
     LinearRgba::opaque(0.02, 0.02, 0.05)
 }
