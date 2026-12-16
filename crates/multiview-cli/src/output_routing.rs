@@ -2898,6 +2898,15 @@ impl OutputRouter {
                 LayoutChange::Edited(layout) | LayoutChange::WithCells(layout, _) => {
                     // The revision cache never retains per-output refresh lists.
                     self.remember_state(LayoutChange::Edited(layout.clone()));
+                    if self.composes_layout(&layout.id)
+                        && !self.history_fits(std::iter::once(&layout))
+                    {
+                        // Never keep serving the obsolete content of a replaced
+                        // document, or evict a different on-air writer for it.
+                        tracing::warn!(layout=%layout.id,"edited layout exceeds frame-store capacity");
+                        self.drop_layout(&layout.id, tick, dispatcher);
+                        continue;
+                    }
                     if self.refresh_layout_body(&layout, tick) {
                         self.refollow_layout_audio(&layout, tick, dispatcher);
                     }
@@ -3209,11 +3218,9 @@ impl OutputRouter {
         // §7 rule 1, checked again here (the plan's answer can be stale):
         // a layout not composing yet needs a free aux canvas.
         if let Some(PictureBus::Layout(layout)) = &take.bus {
-            self.remember_state(LayoutChange::Edited(layout.clone()));
-            // A re-take of a composing layout carries its latest body
-            // (an edited layout): the canvas follows it from this tick.
-            let _ = self.refresh_layout_body(layout, tick);
-            if !self.admit_aux_canvas(layout, take.output_index, dispatcher) {
+            if !self.history_fits(std::iter::once(layout))
+                || !self.admit_aux_canvas(layout, take.output_index, dispatcher)
+            {
                 self.emit(
                     take.operation_id,
                     take.output_index,
@@ -3222,6 +3229,9 @@ impl OutputRouter {
                 );
                 return;
             }
+            self.remember_state(LayoutChange::Edited(layout.clone()));
+            // Follow an edited body only after both capacity checks pass.
+            let _ = self.refresh_layout_body(layout, tick);
         }
         // Audio rides the output's program-audio slot (§5.5): a run
         // without program audio, or an output without that slot (NDI,
@@ -4958,6 +4968,54 @@ impl OutputRouter {
             }
         }
         held
+    }
+
+    /// History is per logical canvas, not per consumer. Charge peak overlap
+    /// (including the outgoing writer until retirement), not the settled set.
+    /// A second admission in one drain sees pending work before `sync_feeds`.
+    fn history_fits<'a>(&'a self, proposed: impl Iterator<Item = &'a LayoutRef>) -> bool {
+        let mut proposed = proposed
+            .filter(|layout| layout.history_bytes() != 0)
+            .peekable();
+        if proposed.peek().is_none() {
+            return true;
+        }
+        let mut writers = std::collections::BTreeMap::new();
+        let pending = self
+            .outputs
+            .iter()
+            .filter_map(|o| o.pending.as_ref()?.take.bus.as_ref());
+        // Feed values (not keys) track live edits. A pre-existing dynamic
+        // key or open can retain the older body, but consumes this one feed.
+        let opening = self
+            .opens
+            .values()
+            .map(|o| &o.bus)
+            .chain(self.dynamic.iter().map(|d| &d.bus))
+            .filter(|bus| {
+                matches!(bus, PictureBus::Layout(_))
+                    && !self.feeds.contains_key(&((*bus).clone(), None))
+            });
+        let existing = self
+            .feeds
+            .values()
+            .map(|f| &f.bus)
+            .chain(pending)
+            .chain(opening)
+            .filter_map(|bus| match bus {
+                PictureBus::Layout(layout) => Some(layout),
+                _ => None,
+            });
+        for layout in proposed.chain(existing) {
+            let entry = writers.entry(layout.id.as_str()).or_insert(0usize);
+            *entry = (*entry).max(layout.history_bytes());
+        }
+        writers
+            .values()
+            .try_fold(crate::routing_aux::MAX_HISTORY_BYTES, |left, bytes| {
+                left.checked_sub(*bytes)
+            })
+            .is_some()
     }
 
     /// §7 admission rule 1 for a take of `layout` onto output `index`: the

@@ -6331,6 +6331,85 @@ impl Harness {
     }
 }
 
+#[test]
+fn history_admission_counts_concurrent_primes_and_retains_the_airing_writer() {
+    let mut x = harness(3, 6, None);
+    let wall = |id: &str| {
+        let PictureBus::Layout(mut layout) = layout_bus(id) else {
+            panic!("layout fixture")
+        };
+        let body = Arc::make_mut(&mut layout.body);
+        body.layout.canvas.width = 3840;
+        body.layout.canvas.height = 2160;
+        body.cell_indices.insert("echo".into(), 0);
+        body.layout.cells[0].source = None;
+        // Eleven prior frames and one spare: 149,299,200 B per writer.
+        PictureBus::Layout(
+            layout
+                .with_clean_feedback([("echo", 11)], usize::MAX)
+                .unwrap(),
+        )
+    };
+    let first = wall("first");
+    let second = wall("second");
+    let mut grouped = harness(3, 6, None);
+    grouped.tick(0);
+    grouped
+        .h
+        .try_take_set(take_set(
+            "over-set",
+            "p",
+            &[(1, first.clone()), (2, second.clone())],
+            None,
+        ))
+        .unwrap();
+    grouped.tick(1);
+    assert_eq!(
+        grouped.results(),
+        vec![TakeResult::Refused(RefuseReason::Capacity); 2]
+    );
+    assert!(grouped.r.slot(&first).is_none() && grouped.r.slot(&second).is_none());
+    x.tick(0);
+    x.h.try_take(take("prime", 0, first.clone())).unwrap();
+    x.h.try_take(take("over", 1, second.clone())).unwrap();
+    x.tick(1);
+    assert_eq!(
+        x.results(),
+        vec![TakeResult::Refused(RefuseReason::Capacity)]
+    );
+    assert!(x.r.slot(&second).is_none());
+    let mut t = 2;
+    while x.r.outputs[0].bus != first {
+        assert!(t < OPEN_DEADLINE_TICKS);
+        x.tick_layouts(t, std::slice::from_ref(&first));
+        t += 1;
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    let key = x.d.binding_video_key(0);
+    x.h.try_take(take("replace", 0, second.clone())).unwrap();
+    x.tick_layouts(t, std::slice::from_ref(&first));
+    assert_eq!(
+        x.results(),
+        vec![TakeResult::Refused(RefuseReason::Capacity)]
+    );
+    assert_eq!(x.d.binding_video_key(0), key);
+    assert!(x.r.slot(&second).is_none());
+    for _ in 0..FORCE_FLOOR_TICKS {
+        t += 1;
+        x.tick_layouts(t, std::slice::from_ref(&first));
+    }
+    x.h.try_take(take("share", 2, first.clone())).unwrap();
+    let start = t;
+    while x.r.outputs[2].bus != first {
+        assert!(t < start + OPEN_DEADLINE_TICKS);
+        t += 1;
+        x.tick_layouts(t, std::slice::from_ref(&first));
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    assert_eq!(x.d.binding_video_key(2), key);
+    program_is_contiguous(&x, t);
+}
+
 /// ADR-0108 slice 3 admission and failure (design §7, §4.4): with
 /// `max_aux_canvases = 1`, a second distinct layout is refused `Capacity`
 /// while the first composes; a second output on the SAME layout shares its

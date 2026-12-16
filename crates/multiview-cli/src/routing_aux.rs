@@ -66,6 +66,10 @@ use crate::output_fit::{fit_rects, Rect};
 /// encoder is not reused; with none free the bus holds for that tick.
 pub const AUX_RING_BUFFERS: usize = 4;
 
+/// Maximum detached NV12 history payload per routing-aux worker, including
+/// writer spares. Does not include ordinary compositor or encoder surfaces.
+pub const MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
+
 /// A routed layout on a picture bus: its id and the body resolved by the
 /// control plane at take time. Two refs are the same bus when their ids are
 /// equal (the body is what that bus composes; a re-take may carry a newer one).
@@ -79,6 +83,12 @@ pub struct LayoutRef {
 }
 
 impl LayoutRef {
+    /// Detached storage required by the instance, independent of fan-out.
+    #[must_use]
+    pub fn history_bytes(&self) -> usize {
+        self.feedback.as_ref().map_or(0, |plan| plan.bytes)
+    }
+
     /// A ref to `body`.
     #[must_use]
     pub fn new(body: Arc<crate::aux_layout::RoutedLayout>) -> Self {
@@ -121,7 +131,7 @@ impl LayoutRef {
         let bytes = pixels
             .checked_add(pixels / 2)?
             .checked_mul(usize::from(longest) + 1)?;
-        if bytes > budget {
+        if bytes > budget.min(MAX_HISTORY_BYTES) {
             return None;
         }
         self.feedback = Some(Arc::new(FeedbackPlan { targets, bytes }));
@@ -1121,11 +1131,66 @@ impl SourcePlan {
 }
 
 impl AuxState {
+    /// Defensive admission for direct registry publishers, in addition to
+    /// the router's take/set preflight. Existing writers take precedence.
+    /// A coalesced publication may shrink one writer and grow another:
+    /// release replaced pools before allocating in arbitrary feed order.
+    fn reconcile_history(&mut self, feeds: &[AuxFeed], inputs: &AuxInputs, mut available: usize) {
+        for feed in feeds {
+            let Some(state) = self.per_feed.get_mut(&feed.key) else {
+                continue;
+            };
+            if state.feedback.is_none() {
+                continue;
+            }
+            if let PictureBus::Layout(layout) = &feed.bus {
+                let same_slot = self
+                    .feeds_seen
+                    .as_ref()
+                    .is_some_and(|old| old.iter().any(|f| Arc::ptr_eq(&f.slot, &feed.slot)));
+                if same_slot
+                    && state.feedback_plan == layout.feedback
+                    && state
+                        .layout
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c.layout(), &layout.body))
+                {
+                    available = available.saturating_sub(layout.history_bytes());
+                    continue;
+                }
+            }
+            state.feedback = None;
+        }
+        for feed in feeds {
+            let PictureBus::Layout(layout) = &feed.bus else {
+                continue;
+            };
+            let Some(plan) = &layout.feedback else {
+                continue;
+            };
+            let state = self.per_feed.entry(Arc::clone(&feed.key)).or_default();
+            if state.feedback.is_some() {
+                continue;
+            }
+            let spec = inputs.layout_canvas;
+            let canvas = &layout.body.layout.canvas;
+            if available >= plan.bytes && (spec.width, spec.height) == (canvas.width, canvas.height)
+            {
+                state.feedback = Feedback::compile(plan, layout, inputs).map(Box::new);
+            }
+            if state.feedback.is_some() {
+                available -= plan.bytes;
+            } else {
+                tracing::warn!(layout=%layout.id,available,requested=plan.bytes,"holding routed layout: frame store unavailable");
+            }
+        }
+    }
+
     fn update_demand(
         &mut self,
         feeds: &Arc<Vec<AuxFeed>>,
         me: Option<&Arc<Vec<MeLayoutCompose>>>,
-        cadence: Rational,
+        inputs: &AuxInputs,
     ) -> Result<(), CompileError> {
         let changed = self
             .feeds_seen
@@ -1134,10 +1199,11 @@ impl AuxState {
         if changed {
             // Compile only on revision changes, on routing-aux, never on the
             // program clock. Never execute an old plan against new slots.
-            self.source_plan = Some(SourcePlan::compile(feeds, cadence)?);
+            self.source_plan = Some(SourcePlan::compile(feeds, inputs.cadence)?);
             // Rare (a take or a close): forget state of feeds no longer active.
             self.per_feed
                 .retain(|key, _| feeds.iter().any(|f| f.key == *key));
+            self.reconcile_history(feeds, inputs, MAX_HISTORY_BYTES);
             self.feeds_seen = Some(Arc::clone(feeds));
             #[cfg(feature = "overlay")]
             {
@@ -1219,7 +1285,7 @@ impl AuxState {
         };
         let feeds = inputs.feeds.load();
         let me = inputs.me_layouts.as_ref().map(|set| set.load());
-        if let Err(error) = self.update_demand(&feeds, me.as_ref(), inputs.cadence) {
+        if let Err(error) = self.update_demand(&feeds, me.as_ref(), inputs) {
             tracing::error!(%error, "invalid aux video graph");
             return;
         }
@@ -1617,18 +1683,11 @@ impl AuxState {
             .is_none_or(|c| !Arc::ptr_eq(c.layout(), &layout.body))
             || entry.feedback_plan != layout.feedback;
         if stale {
-            entry.feedback = None;
             entry.feedback_plan.clone_from(&layout.feedback);
             entry.layout = crate::aux_layout::LayoutCanvas::new(
                 Arc::clone(&layout.body),
                 inputs.layout_canvas,
             );
-            if let (Some(plan), Some(_)) = (&layout.feedback, &entry.layout) {
-                entry.feedback = Feedback::compile(plan, layout, inputs).map(Box::new);
-                if entry.feedback.is_none() {
-                    tracing::warn!(layout=%layout.id,"holding routed layout: frame store unavailable");
-                }
-            }
             entry.generation = entry.generation.wrapping_add(1);
             #[cfg(feature = "overlay")]
             {
@@ -2310,6 +2369,26 @@ mod tests {
             };
             assert_eq!(current.frame.y_plane()[8], expected, "tick {index}");
         }
+        let mut newcomer = make(3);
+        newcomer.id = "other".into();
+        Arc::make_mut(&mut newcomer.body)
+            .id
+            .clone_from(&newcomer.id);
+        let other = AuxFeed::new(PictureBus::Layout(
+            newcomer.with_clean_feedback([("echo", 1)], 384).unwrap(),
+        ));
+        state.reconcile_history(&[other.clone(), live.clone()], &inputs, 384);
+        assert!(state.per_feed[&other.key].feedback.is_none());
+        assert!(state.per_feed[&live.key].feedback.is_some());
+        // A remove/re-add coalesced between ticks can have identical body
+        // and address but a different slot; never replay its predecessor.
+        let replacement = AuxFeed::new(live.bus.clone());
+        inputs.feeds.store(Arc::new(vec![replacement.clone()]));
+        state.tick(&inputs, tick(8));
+        assert_eq!(
+            replacement.slot.latest.load().unwrap().frame.y_plane()[8],
+            16
+        );
     }
 
     #[test]

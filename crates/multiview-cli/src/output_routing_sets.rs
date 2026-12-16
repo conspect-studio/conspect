@@ -447,6 +447,13 @@ impl OutputRouter {
             self.refuse_unadmitted(&set, RefuseReason::Unroutable, tick);
             return;
         }
+        if !self.history_fits(set.members.iter().filter_map(|m| match &m.bus {
+            Some(PictureBus::Layout(layout)) => Some(layout),
+            _ => None,
+        })) {
+            self.refuse_unadmitted(&set, RefuseReason::Capacity, tick);
+            return;
+        }
         // Newest wins over older deferred ops on these outputs; while a set
         // the clock owns holds one of them, this set waits for it (A-1).
         let outputs: Vec<usize> = set.members.iter().map(|m| m.output_index).collect();
