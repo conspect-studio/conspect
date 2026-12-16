@@ -52,7 +52,7 @@ SCROLL_STEPS = 30
 HINT_GRACE_STEPS = 2
 SEEK_STEPS = 8
 SWIPE_MS = 700
-ACCEPT_DWELL_S = 3.0  # host-clock wait between press commands: well over the app's 1 s (PressGuard.ACCEPT_HOLD_MS) focus dwell
+ACCEPT_WAIT_S = 3.0  # host-side sleep before the later press commands; it is not a measurement of the app's focus dwell
 FADE_DP = 28  # the app's ScrollView fading edge (setFadingEdgeLength(dp(28))): pixels inside it are partly faded
 FRAME_SLACK_PX = 6
 STUCK_LIMIT = 3
@@ -149,7 +149,8 @@ def expected_shots(form: str, with_optional: bool = False) -> list[str]:
                   "receive-linked-top", "receive-linked-no-sources"]
     if form == "tv":
         names += ["accept-approval-initial", *([f"accept-{OPTIONAL_SHOT}"] if with_optional else []), "accept-approval-final",
-                  "accept-focus-reject", "accept-focus-accept", "accept-early-ignored", "accept-held-ignored", "accept-pressed"]
+                  "accept-focus-reject", "accept-focus-accept", "accept-after-right-center", "accept-after-longpress-center",
+                  "accept-after-center"]
     names += ["unavailable", "camera-only", "will-share-to", "start-confirm", "start-cancelled",
               "linked-top", "denied", "denied-start-blocked", "clear-block-confirm", "clear-block-cancelled", "clear-block-cleared",
               "forget-confirm", "forget-cancelled", "forget-forgotten", "fixture-sharing-state"]
@@ -169,12 +170,11 @@ NOT_CLAIMED = [
     "A row is shown unclipped when its reported bounds lie inside the scroller inset by the 28dp fading edge; UIAutomator bounds "
     "are clipped to the visible part, so this is a bounds proof for those rows only, not a pixel measurement of the image.",
     "Stop to Stopped to fresh setup, and offline Forget, need the live runtime and are not captured.",
-    "Accept is pressed only once, on the TV debug fixture's own approval (tv-accept), by remote key events and never by a tap; on "
-    "every other flow and form it is never pressed. That press changes only the fixture's local state, with no grant, network, "
-    "media or sensor behind it.",
-    "The TV Accept proof covers an early press, a held (repeat) press and one valid press. Not covered: a press interrupted by Back "
-    "or by another key, a key already held when focus arrives, a cancelled key-up, and the exact 1 s boundary. The harness has no "
-    "way to split a key down from its up, and the app's own event times are not observable to it.",
+    "OK/Enter is sent to Accept only in the TV debug fixture's own tv-accept flow, by key commands and never by a tap; a resulting "
+    "Linked state is only the fixture's local state, with no grant, network, media or sensor behind it.",
+    "The TV Accept commands record command order and the screen observed afterwards, nothing more. They do not show the app's "
+    "key callbacks, its focus dwell, whether a repeat was generated, or that the RIGHT CENTER or --longpress CENTER presses were "
+    "delivered to Accept. Guard behaviour for early, held, interrupted or cancelled presses is therefore not proven here.",
     "The fixture-sharing-state capture is a presented fixture state only: no camera or microphone was opened, the app "
     "requests neither permission, and it is not camera streaming or sharing.",
     "Rights coverage is limited proof: uiautomator reports clipped bounds, so full exposure of every rights row is not measured.",
@@ -964,19 +964,15 @@ class Driver:
         return {"dialog_remote": {"answered": button_id.split("/")[-1], "keys_sent": keys}}
 
     def tv_accept_proof(self, component: str, tag: str) -> None:
-        """Device proof of the guarded Accept on the debug FIXTURE only, with remote key injection (no tap, no click).
+        """Key commands against the guarded Accept on the debug FIXTURE only (no tap), recording what is observed afterwards.
 
-        Start: focus is on the enabled Accept (tv_focus_path). Three cases follow, in this order, against the same screen:
-          1. early: Left to Reject (own process), then ONE `input keyevent RIGHT CENTER` process. Focus arrives on Accept and
-             the press follows in the same process, milliseconds later, so the dwell is under 1 s by construction. Ignored.
-          2. held: after a host-measured dwell of >= ACCEPT_DWELL_S since the early case, `input keyevent --longpress CENTER`
-             (a down, repeats, an up). The injected repeat is expected to cancel the press (not observed). Ignored.
-          3. valid: after >= ACCEPT_DWELL_S since the held case, one plain `CENTER` (a fresh non-repeat down, then its up).
-             The fixture's local state becomes Linked. No grant, network, media or sensor exists behind it.
-        Case 3 is also the positive control that this injection reaches the app, so cases 1 and 2 cannot pass vacuously.
+        Start: focus is on the enabled Accept (tv_focus_path). Left to Reject, then, in this order:
+          1. `input keyevent RIGHT CENTER`: the screen is observed still on the approval.
+          2. host sleep, `input keyevent --longpress CENTER`: observed still on the approval.
+          3. host sleep, `input keyevent CENTER`: the fixture is observed Linked. No grant, network, media or sensor is behind it.
+        Only command order and screen states are recorded. The app's callbacks, focus dwell, repeats and whether the first two
+        presses reached Accept are unknown; step 3 is a positive control for the plain CENTER command alone.
         """
-        width, height = self.size()
-
         def on_approval(nodes: list[dict]) -> bool:
             accept = button(nodes, TEXT["accept"])
             return (TEXT["approve_title"] in body_texts(nodes) and accept is not None and accept["enabled"]
@@ -989,45 +985,40 @@ class Driver:
                 raise cc.fail(f"{why}: not on the approval with Accept focused and enabled; {self.metrics(nodes)}")
             return nodes
 
-        require_on_approval("before the Accept proof")
-        cases: list[dict] = []
+        require_on_approval("before the Accept commands")
         self.press("KEYCODE_DPAD_LEFT")
         time.sleep(1)
         nodes = self.dump()
         if focus_label(nodes) != TEXT["reject"]:
             raise cc.fail(f"Left did not move focus to Reject; {self.metrics(nodes)}")
-        _, early_end = self.press("KEYCODE_DPAD_RIGHT", "KEYCODE_DPAD_CENTER")
-        cases.append({"case": "early", "command": "input keyevent KEYCODE_DPAD_RIGHT KEYCODE_DPAD_CENTER",
-                      "dwell": "focus and press injected by one process, milliseconds apart; not clock-measured, under 1 s by construction",
-                      "expected": "ignored"})
+        _, ended = self.press("KEYCODE_DPAD_RIGHT", "KEYCODE_DPAD_CENTER")
+        cases = [{"command": ACCEPT_COMMANDS[0], "observed_after": OBSERVED_APPROVAL}]
         time.sleep(1)
-        require_on_approval("early press was not ignored")
-        self.shot(f"{tag}-early-ignored", component,
-                  "FIXTURE-ONLY: Accept focused and pressed within the same input process as its focus (dwell under 1 s): ignored, "
-                  "still on the approval with Accept enabled; injected key events, no tap",
-                  on_approval, {"accept_proof_case": "early", "accept_pressed": False})
-        time.sleep(ACCEPT_DWELL_S)
-        held_start, held_end = self.press("--longpress", "KEYCODE_DPAD_CENTER")
-        cases.append({"case": "held", "command": "input keyevent --longpress KEYCODE_DPAD_CENTER",
-                      "dwell_lower_bound_s": round(held_start - early_end, 2),
-                      "dwell": "host-measured gap since the previous command; Android's long-press injection is expected to add a repeat of the down, but that repeat is not observed here",
-                      "expected": "ignored"})
+        require_on_approval("after RIGHT CENTER")
+        self.shot(f"{tag}-after-right-center", component,
+                  f"FIXTURE-ONLY: after `{ACCEPT_COMMANDS[0]}` the screen is still the approval with Accept focused and enabled; "
+                  "whether the app received the press is unknown", on_approval, {"accept_command": ACCEPT_COMMANDS[0]})
+        time.sleep(ACCEPT_WAIT_S)
+        previous = ended
+        started, ended = self.press("--longpress", "KEYCODE_DPAD_CENTER")
+        cases.append({"command": ACCEPT_COMMANDS[1], "observed_after": OBSERVED_APPROVAL,
+                      "host_wait_before_s": round(started - previous, 2)})
         time.sleep(1)
-        require_on_approval("held press was not ignored")
-        self.shot(f"{tag}-held-ignored", component,
-                  "FIXTURE-ONLY: Accept held (down, repeat, up) after a dwell of over 1 s: ignored, still on the approval; "
-                  "injected key events, no tap", on_approval, {"accept_proof_case": "held", "accept_pressed": False})
-        time.sleep(ACCEPT_DWELL_S)
-        valid_start, _ = self.press("KEYCODE_DPAD_CENTER")
-        cases.append({"case": "valid", "command": "input keyevent KEYCODE_DPAD_CENTER",
-                      "dwell_lower_bound_s": round(valid_start - held_end, 2),
-                      "dwell": "host-measured gap since the previous command; a fresh non-repeat down then its up",
-                      "expected": "accepted"})
-        self.shot(f"{tag}-pressed", component,
-                  "FIXTURE-ONLY: Accept pressed once after a dwell of over 1 s, by a fresh non-repeat key down and up: the "
-                  "fixture's local state is now Linked. No grant, network, media or sensor is behind it",
+        require_on_approval("after --longpress CENTER")
+        self.shot(f"{tag}-after-longpress-center", component,
+                  f"FIXTURE-ONLY: after a host-side wait and `{ACCEPT_COMMANDS[1]}` the screen is still the approval with Accept "
+                  "focused and enabled; delivery and any repeat are unknown", on_approval, {"accept_command": ACCEPT_COMMANDS[1]})
+        time.sleep(ACCEPT_WAIT_S)
+        previous = ended
+        started, ended = self.press("KEYCODE_DPAD_CENTER")
+        cases.append({"command": ACCEPT_COMMANDS[2], "observed_after": OBSERVED_LINKED,
+                      "host_wait_before_s": round(started - previous, 2)})
+        self.shot(f"{tag}-after-center", component,
+                  f"FIXTURE-ONLY: after a host-side wait and `{ACCEPT_COMMANDS[2]}` the fixture's local state is observed Linked; no "
+                  "grant, network, media or sensor is behind it",
                   lambda n: is_linked(n) and TEXT["approve_title"] not in body_texts(n),
-                  {"accept_pressed": True, "accept_proof": {"cases": cases, "dwell_s": ACCEPT_DWELL_S, "limits": ACCEPT_LIMITS}})
+                  {"accept_command": ACCEPT_COMMANDS[2],
+                   "accept_observations": {"cases": cases, "unknown": list(ACCEPT_UNKNOWN)}})
 
     def tv_focus_path(self, component: str, tag: str, state: str) -> None:
         """The real TV key path with visible focus: Down from Review to Reject, then Right to Accept. Accept is never pressed.
@@ -1079,9 +1070,11 @@ def action_layout(accept: dict, reject: dict) -> str:
     return "side-by-side" if abs((accept["box"][1] + accept["box"][3]) - (reject["box"][1] + reject["box"][3])) <= 8 else "other"
 
 
-ACCEPT_LIMITS = ("Only host-side command start and end times are measured; the app's own event and focus times are not observable "
-                 "to this harness, so each dwell is a lower bound with a margin, never a measurement of 1 s. The early case relies on "
-                 "same-process injection. An ignored press shows no effect, so its delivery is established only by the valid case.")
+ACCEPT_COMMANDS = ("input keyevent KEYCODE_DPAD_RIGHT KEYCODE_DPAD_CENTER",
+                   "input keyevent --longpress KEYCODE_DPAD_CENTER", "input keyevent KEYCODE_DPAD_CENTER")
+OBSERVED_APPROVAL, OBSERVED_LINKED = "approval, Accept focused and enabled", "Linked"
+ACCEPT_UNKNOWN = ("app key callbacks", "app focus dwell", "whether a key repeat was generated",
+                  "delivery of the RIGHT CENTER and --longpress CENTER presses")
 COVERAGE_PROOF = ("limited: uiautomator text dump with clipped bounds, not the app's own view bounds; "
                   "not a certification of full rights exposure")
 
@@ -1577,28 +1570,27 @@ def require_builds(record: dict, form: str, shots: dict) -> None:
         raise cc.fail("screenshots do not separate the one release shell shot from the debug fixture shots")
 
 
-def require_accept_proof(shots: dict) -> None:
-    """The TV guarded-Accept proof: three cases in order, honest dwell lower bounds, key commands only, and the right images."""
-    pressed, where = shots["tv-accept-pressed.png"], "tv-accept-pressed.png"
-    require_typed(pressed, {"accept_pressed": bool, "accept_proof": dict}, where)
-    proof = pressed["accept_proof"]
-    require_typed(proof, {"cases": list, "dwell_s": float, "limits": str}, where)
-    cases = proof["cases"]
-    for case in cases:
-        require_typed(case if isinstance(case, dict) else {}, {"case": str, "command": str, "dwell": str, "expected": str}, where)
-    allowed = {"early": "input keyevent KEYCODE_DPAD_RIGHT KEYCODE_DPAD_CENTER",
-               "held": "input keyevent --longpress KEYCODE_DPAD_CENTER", "valid": "input keyevent KEYCODE_DPAD_CENTER"}
-    if ([c["case"] for c in cases] != list(allowed) or any(c["command"] != allowed[c["case"]] for c in cases)
-            or [c["expected"] for c in cases] != ["ignored", "ignored", "accepted"] or not pressed["accept_pressed"]
-            or proof["limits"] != ACCEPT_LIMITS or proof["dwell_s"] < 1.5):
-        raise cc.fail(f"{where}: Accept proof cases are not the early, held and valid key-event sequence")
-    for case in cases[1:]:
-        if not isinstance(case.get("dwell_lower_bound_s"), float) or case["dwell_lower_bound_s"] < proof["dwell_s"] - 0.5:
-            raise cc.fail(f"{where}: the {case['case']} press has no dwell above the guard's 1 s")
-    for name, case in (("tv-accept-early-ignored.png", "early"), ("tv-accept-held-ignored.png", "held")):
-        require_typed(shots[name], {"accept_proof_case": str, "accept_pressed": bool}, name)
-        if shots[name]["accept_proof_case"] != case or shots[name]["accept_pressed"]:
-            raise cc.fail(f"{name}: does not record an ignored {case} press")
+def require_accept_observations(shots: dict) -> None:
+    """The TV Accept record holds command order, observed states, host waits and the explicit unknowns, and no other claim."""
+    names = ("tv-accept-after-right-center.png", "tv-accept-after-longpress-center.png", "tv-accept-after-center.png")
+    for name, command in zip(names, ACCEPT_COMMANDS):
+        if shots[name].get("accept_command") != command:
+            raise cc.fail(f"{name}: does not record the command that preceded it")
+    where = names[-1]
+    record = shots[where].get("accept_observations")
+    if not isinstance(record, dict) or set(record) != {"cases", "unknown"} or record["unknown"] != list(ACCEPT_UNKNOWN):
+        raise cc.fail(f"{where}: Accept observations must be the cases and the explicit unknowns only")
+    cases = record["cases"]
+    observed = (OBSERVED_APPROVAL, OBSERVED_APPROVAL, OBSERVED_LINKED)
+    if not isinstance(cases, list) or len(cases) != 3:
+        raise cc.fail(f"{where}: expected three commands")
+    for i, case in enumerate(cases):
+        keys = {"command", "observed_after"} | ({"host_wait_before_s"} if i else set())
+        if (not isinstance(case, dict) or set(case) != keys or case["command"] != ACCEPT_COMMANDS[i]
+                or case["observed_after"] != observed[i]):
+            raise cc.fail(f"{where}: command {i + 1} is not the recorded order and observed state")
+        if i and not (type(case["host_wait_before_s"]) is float and case["host_wait_before_s"] >= ACCEPT_WAIT_S):
+            raise cc.fail(f"{where}: command {i + 1} lacks its host-side wait")
 
 
 # TV shot after each answered dialog -> (button answered, the only key sequence that answers it).
@@ -1646,7 +1638,7 @@ def require_attested(record: dict, staged: pathlib.Path) -> None:
         raise cc.fail("observed device does not match the form factor")
     require_builds(record, form, shots)
     if form == "tv":
-        require_accept_proof(shots)
+        require_accept_observations(shots)
         require_dialog_answers(shots)
     for name, shot in shots.items():
         flow = re.fullmatch(rf"{form}-(100|200|receive|accept)-(approval-final|approval-intermediate|focus-reject|focus-accept)\.png", name)
