@@ -974,11 +974,11 @@ type LiveIslandSlot = Arc<multiview_framestore::SwapCell<Option<Arc<LiveIsland>>
 /// on the data plane (inv #1).
 ///
 /// Only a lack of inventory permits default hardware discovery. Once a device
-/// is visible, rejection or a missing target selects CPU composition and
-/// software decode. A resolved target without a CUDA ordinal may still
-/// composite on that target but cannot pin hardware decode.
+/// is visible, exhausting the addressable candidates selects CPU composition
+/// and software decode. A resolved target without a CUDA ordinal may still
+/// composite when no NVENC key is required but cannot pin hardware decode.
 ///
-/// Program-rate NVENC keys require a usable ordinal when inventory is
+/// Program and independent-rate NVENC keys require a usable ordinal when inventory is
 /// available. Their base and live opens share the same admitted configs.
 #[cfg(feature = "gpu")]
 fn select_admission_pick(
@@ -991,10 +991,7 @@ fn select_admission_pick(
 ) -> AdmissionPick {
     use multiview_core::pixel::PixelFormat;
     use multiview_core::traits::BackendKind;
-    use multiview_hal::{
-        select_device, Capability, CostBudget, GpuCandidate, Pins, PlacementPolicy, Resolution,
-        Stage, StageCaps,
-    };
+    use multiview_hal::{Capability, CostBudget, GpuCandidate, Resolution, Stage, StageCaps};
 
     let loads = load_source.poll();
     if loads.is_empty() {
@@ -1054,48 +1051,62 @@ fn select_admission_pick(
         "startup GPU admission: canvas-based payload estimate"
     );
 
-    // Ask the scorer for the single least-contended GPU that can host the whole
-    // island. A reject (no fit / all over the headroom ceiling) → fall back to
-    // CPU composition and software decode, never a stall (inv #1).
-    let selection = match select_device(
-        &candidates,
-        &demand,
+    choose_addressable_island(
+        load_source,
+        candidates,
         &loads,
-        &Pins::none(),
-        PlacementPolicy::default(),
-    ) {
-        Ok(selection) => selection,
-        Err(reason) => {
-            tracing::warn!(
-                ?reason,
-                "load-aware admission found no single GPU to host the pipeline; \
-                 selecting CPU composition and software decode"
-            );
+        &demand,
+        !nvenc_renditions.is_empty(),
+    )
+}
+
+/// Startup only: no device has been pinned or opened yet. Resolve handles
+/// lazily for score winners, never for a rejected GPU. A masked UUID is not
+/// an empty inventory. Remove it and reapply every gate to the same snapshot;
+/// never borrow a different card's ordinal or move an already running island.
+#[cfg(feature = "gpu")]
+fn choose_addressable_island(
+    load_source: &dyn multiview_hal::LoadSource,
+    mut candidates: Vec<multiview_hal::GpuCandidate>,
+    loads: &[multiview_hal::DeviceLoad],
+    demand: &multiview_hal::PipelineDemand,
+    needs_cuda: bool,
+) -> AdmissionPick {
+    use multiview_hal::{select_device, Pins, PlacementPolicy};
+    let (selection, info, target) = loop {
+        let selection = match select_device(
+            &candidates,
+            demand,
+            loads,
+            &Pins::none(),
+            PlacementPolicy::default(),
+        ) {
+            Ok(selection) => selection,
+            Err(reason) => {
+                tracing::warn!(
+                    ?reason,
+                    needs_cuda,
+                    "no addressable GPU fits the pipeline; refusing hardware placement"
+                );
+                return AdmissionPick::default();
+            }
+        };
+        if let Some(info) = load_source.device_target(&selection.device) {
+            let target = gpu_target_from_info(&info);
+            if target.is_some() && (!needs_cuda || info.cuda_ordinal.is_some()) {
+                break (selection, info, target);
+            }
+        }
+        tracing::warn!(
+            stable_id = selection.device.stable_id(),
+            needs_cuda,
+            "excluding unaddressable startup GPU from island placement"
+        );
+        candidates.retain(|candidate| candidate.device_id != selection.device);
+        if candidates.is_empty() {
             return AdmissionPick::default();
         }
     };
-
-    // Resolve the chosen device's hardware-addressing handles so wgpu can pin it
-    // AND NVDEC/NVENC can share its CUDA ordinal — both off the SAME selection
-    // (affinity). Never pick another device implicitly on resolution failure.
-    let Some(info) = load_source.device_target(&selection.device) else {
-        tracing::warn!(
-            device_index = selection.device.index(),
-            "load-aware admission chose a GPU but could not resolve its hardware \
-             handles; selecting CPU composition and software decode"
-        );
-        return AdmissionPick::default();
-    };
-    let target = gpu_target_from_info(&info);
-    if !target.is_some() {
-        tracing::warn!(
-            device_index = selection.device.index(),
-            "load-aware admission chose a GPU but its hardware handles were empty; \
-             selecting CPU composition and software decode"
-        );
-        return AdmissionPick::default();
-    }
-    // The target may be usable even when no CUDA ordinal was resolved.
     tracing::info!(
         device_index = selection.device.index(),
         stable_id = selection.device.stable_id(),
@@ -1391,6 +1402,65 @@ mod admission_target_tests {
             adapter.unwrap().pci_bus_id.as_deref(),
             Some(FakeTwoGpu::GPU1_BUS)
         );
+    }
+
+    #[test]
+    fn masked_leader_yields_to_a_fitting_visible_nvenc_island_only_at_startup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Masked {
+            polls: AtomicUsize,
+            saturated: bool,
+        }
+        impl LoadSource for Masked {
+            fn poll(&self) -> Vec<DeviceLoad> {
+                assert_eq!(
+                    self.polls.fetch_add(1, Ordering::Relaxed),
+                    0,
+                    "one snapshot per decision"
+                );
+                let mut loads = FakeTwoGpu.poll();
+                loads[0].vram_used_bytes = Some(0);
+                if self.saturated {
+                    loads[1].vram_used_bytes = loads[1].vram_total_bytes;
+                }
+                loads
+            }
+            fn device_target(&self, device: &DeviceId) -> Option<GpuTargetInfo> {
+                let mut target = FakeTwoGpu.device_target(device)?;
+                // The only CUDA-visible card is NVML index 1, renumbered to 0.
+                target.cuda_ordinal =
+                    (device.stable_id() == FakeTwoGpu::GPU1_UUID).then(|| "0".into());
+                Some(target)
+            }
+        }
+        let choose = |saturated, keys: &[multiview_hal::TileLoad]| {
+            select_admission_pick(
+                &Masked {
+                    polls: AtomicUsize::new(0),
+                    saturated,
+                },
+                1920,
+                1080,
+                Rational::new(30, 1),
+                4,
+                keys,
+            )
+        };
+        let pick = choose(false, &[HD_ENCODER]);
+        assert_eq!(
+            pick.device.as_ref().map(DeviceId::stable_id),
+            Some(FakeTwoGpu::GPU1_UUID)
+        );
+        assert_eq!(pick.cuda_ordinal.as_deref(), Some("0"));
+        assert_eq!(
+            pick.wgpu_target.unwrap().pci_bus_id.as_deref(),
+            Some(FakeTwoGpu::GPU1_BUS)
+        );
+        let rejected = choose(true, &[HD_ENCODER]);
+        assert!(!rejected.unobserved && rejected.device.is_none());
+        let composite = choose(false, &[]);
+        assert_eq!(composite.device.unwrap().stable_id(), FakeTwoGpu::GPU0_UUID);
+        assert!(composite.cuda_ordinal.is_none());
     }
 
     #[test]
