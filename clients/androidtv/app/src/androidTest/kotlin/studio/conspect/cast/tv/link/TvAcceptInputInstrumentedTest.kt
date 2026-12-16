@@ -47,10 +47,12 @@ class TvAcceptInputInstrumentedTest {
     private val delivered = mutableListOf<Delivered>()
     private var acceptFocusedFrom = -1L
     private var acceptFocusedBy = -1L
+    private var sequence = 0
 
     private data class Delivered(
         val key: String, val action: String, val repeat: Int, val canceled: Boolean, val focus: String,
         val before: Long, val after: Long, val focusFrom: Long, val focusBy: Long,
+        val seq: Int, val downTime: Long, val device: Int,
     ) {
         /** The least dwell the app can have seen; 0 when focus completion was not yet recorded. */
         val lower: Long get() = if (focusBy < 0) 0L else maxOf(0L, before - focusBy)
@@ -73,17 +75,18 @@ class TvAcceptInputInstrumentedTest {
             goToReject()
             clearDelivered()
             tap(KeyEvent.KEYCODE_DPAD_RIGHT)
+            instrumentation.waitForIdleSync()
             tap(KeyEvent.KEYCODE_DPAD_CENTER)
             val outcome = settledOutcome()
             val down = find(CENTER, DOWN)
             record = base("early", outcome).put("attempt", attempt)
             val upper = down?.upper
-            if (down == null || down.focus != accept() || down.focusFrom < 0 || upper == null || upper >= HOLD_MS) {
+            if (down == null || down.focus != accept() || down.focusBy < 0 || upper == null || upper >= HOLD_MS) {
                 record.inconclusive("the press was not delivered to Accept within the guard's dwell")
                 finish()
                 continue
             }
-            record.dwell("down", down.lower, upper)
+            record.dwell("down", down)
             if (outcome != APPROVAL) record.failed("a press under 1 s changed the screen") else record.passed()
             if (outcome == APPROVAL) record.control()
             break
@@ -103,7 +106,7 @@ class TvAcceptInputInstrumentedTest {
         if (down == null || down.focus != accept() || down.lower < HOLD_MS) {
             record.inconclusive("the press was not delivered to Accept after the dwell")
         } else {
-            record.dwell("down", down.lower, down.upper)
+            record.dwell("down", down)
             if (outcome == LINKED) record.passed() else record.failed("a valid press was not accepted")
         }
         report(record)
@@ -125,7 +128,7 @@ class TvAcceptInputInstrumentedTest {
         ) {
             record.inconclusive("the held key was not delivered as down on Reject and up on Accept after the dwell")
         } else {
-            record.dwell("up", up.lower, up.upper)
+            record.dwell("up", up)
             record.ignoredOrFailed(outcome, APPROVAL)
         }
         report(record)
@@ -189,7 +192,7 @@ class TvAcceptInputInstrumentedTest {
         ) {
             record.inconclusive("the key sequence was not delivered on Accept")
         } else {
-            record.dwell("down", down.lower, down.upper)
+            record.dwell("down", down)
             record.put("status", "observed").put("reason", "reported only")
         }
         report(record)
@@ -216,30 +219,34 @@ class TvAcceptInputInstrumentedTest {
         if (!asNeeded || down == null || down.focus != accept() || down.lower < HOLD_MS) {
             record.inconclusive(why)
         } else {
-            record.dwell("down", down.lower, down.upper)
+            record.dwell("down", down)
             record.ignoredOrFailed(outcome, expected)
         }
         report(record)
     }
 
-    private fun base(name: String, outcome: String): JSONObject {
+    private fun base(name: String, outcome: String): JSONObject =
+        JSONObject().put("case", name).put("outcome", outcome).put("events", deliveredEvents())
+
+    /** Everything the host needs to recompute a bound: each event with the Accept focus bracket in force when it arrived. */
+    private fun deliveredEvents(): JSONArray = onMain {
         val events = JSONArray()
-        onMain {
-            for (e in delivered) {
-                events.put(
-                    JSONObject().put("key", e.key).put("action", e.action).put("repeat", e.repeat).put("canceled", e.canceled)
-                        .put("focus", e.focus).put("before_ms", e.before).put("after_ms", e.after),
-                )
-            }
+        for (e in delivered) {
+            events.put(
+                JSONObject().put("seq", e.seq).put("key", e.key).put("action", e.action).put("repeat", e.repeat)
+                    .put("canceled", e.canceled).put("focus", e.focus).put("down_time_ms", e.downTime).put("device_id", e.device)
+                    .put("focus_from_ms", e.focusFrom).put("focus_by_ms", e.focusBy)
+                    .put("before_ms", e.before).put("after_ms", e.after),
+            )
         }
-        return JSONObject().put("case", name).put("outcome", outcome).put("events", events)
+        events
     }
 
     private fun JSONObject.passed() = put("status", "pass").put("reason", "delivered and as expected")
     private fun JSONObject.failed(why: String) = put("status", "fail").put("reason", why)
     private fun JSONObject.inconclusive(why: String) = put("status", "inconclusive").put("reason", why)
-    private fun JSONObject.dwell(at: String, lower: Long, upper: Long) =
-        put("dwell", JSONObject().put("at", at).put("lower_ms", lower).put("upper_ms", upper))
+    private fun JSONObject.dwell(at: String, event: Delivered) =
+        put("dwell", JSONObject().put("at", at).put("seq", event.seq).put("lower_ms", event.lower).put("upper_ms", event.upper))
 
     private fun JSONObject.ignoredOrFailed(outcome: String, expected: String) {
         if (outcome != expected) {
@@ -266,7 +273,7 @@ class TvAcceptInputInstrumentedTest {
         val outcome = settledOutcome()
         val down = find(CENTER, DOWN)
         val lower = if (down == null || down.focus != accept()) 0L else down.lower
-        put("control", JSONObject().put("outcome", outcome).put("dwell_lower_ms", lower))
+        put("control", JSONObject().put("outcome", outcome).put("events", deliveredEvents()))
         if (lower < HOLD_MS) inconclusive("the control press was not delivered after the dwell")
         else if (outcome != LINKED) failed("the control press was not accepted")
     }
@@ -318,9 +325,13 @@ class TvAcceptInputInstrumentedTest {
                 val action = if (event.action == KeyEvent.ACTION_DOWN) DOWN else UP
                 val repeat = event.repeatCount
                 val canceled = event.isCanceled
+                val downTime = event.downTime
+                val device = event.deviceId
                 val before = SystemClock.uptimeMillis()
                 val handled = inner.dispatchKeyEvent(event)
-                delivered.add(Delivered(key, action, repeat, canceled, focus, before, SystemClock.uptimeMillis(), from, by))
+                delivered.add(
+                    Delivered(key, action, repeat, canceled, focus, before, SystemClock.uptimeMillis(), from, by, sequence++, downTime, device),
+                )
                 return handled
             }
         }

@@ -832,23 +832,41 @@ class DialogRemoteTests(unittest.TestCase):
         self.assertEqual((got, calls), ({}, [("tap", "android:id/button2")]))
 
 
+def input_event(seq, key, action, focus, at, bracket, down_time):
+    return {"seq": seq, "key": "KEYCODE_" + ("DPAD_CENTER" if key == "CENTER" else key), "action": action, "repeat": 0,
+            "canceled": False, "focus": focus, "down_time_ms": down_time, "device_id": -1, "focus_from_ms": bracket[0],
+            "focus_by_ms": bracket[1], "before_ms": at, "after_ms": at + 1}
+
+
 def input_case(name, status=None):
     outcome, wanted = cs.INPUT_CASES[name]
-    events = []
+    events, pressed = [], {}
     for i, (key, action, focus) in enumerate(wanted):
-        code = "KEYCODE_" + ("DPAD_CENTER" if key == "CENTER" else key)
-        events.append({"key": code, "action": action, "repeat": 0, "canceled": False, "focus": focus or "Accept",
-                       "before_ms": i, "after_ms": i + 1})
+        at = (20 if name == "early" else 2000) + 10 * i
+        bracket = (21, 22) if name == "early" else (100, 101)
+        if name == "held_before_focus":
+            at, bracket = (50, (-1, -1)) if i == 0 else (60, (-1, -1)) if i == 1 else (2000, (100, 101))
+        if name == "focus_loss" and i == 3:
+            at, bracket = 2500, (2300, 2301)
+        if name == "early" and i == 0:
+            bracket = (-1, -1)
+        if name == "early" and i:
+            at = 30 + 10 * i
+        events.append(input_event(i, key, action, focus or "Accept", at, bracket, pressed.setdefault(key, at)))
     if name == "repeat":
         events[1]["repeat"] = 1
     if name == "cancel":
         events[-1]["canceled"] = True
+    judged = events[-1] if name == "held_before_focus" else next(e for e in events if e["key"] == "KEYCODE_DPAD_CENTER")
     case = {"case": name, "status": status or ("observed" if name == "directional" else "pass"), "reason": "r",
             "outcome": outcome or "approval", "events": events,
-            "dwell": {"at": "down", "lower_ms": 0, "upper_ms": 40} if name == "early" else
-                     {"at": "down", "lower_ms": 1500, "upper_ms": 1600}}
+            "dwell": {"at": "up" if name == "held_before_focus" else "down", "seq": judged["seq"],
+                      "lower_ms": judged["before_ms"] - judged["focus_by_ms"],
+                      "upper_ms": judged["after_ms"] - judged["focus_from_ms"]}}
     if name not in ("valid", "directional"):
-        case["control"] = {"outcome": "linked", "dwell_lower_ms": 1500}
+        case["control"] = {"outcome": "linked", "events": [
+            input_event(50, "CENTER", "down", "Accept", 9000, (7000, 7001), 9000),
+            input_event(51, "CENTER", "up", "Accept", 9010, (7000, 7001), 9000)]}
     return case
 
 
@@ -890,14 +908,49 @@ class AcceptInputEvidenceTests(unittest.TestCase):
         self.refused("focus_loss", lambda c: c["events"][-1].__setitem__("canceled", True))
         self.refused("second_key", lambda c: c["events"][0].__setitem__("repeat", 1))
         self.refused("held_before_focus", lambda c: c["events"][0].__setitem__("focus", "Accept"))
-        self.refused("early", lambda c: c["dwell"].__setitem__("upper_ms", 1000))
-        self.refused("valid", lambda c: c["dwell"].__setitem__("lower_ms", 999))
         self.refused("back", lambda c: c.__setitem__("outcome", "approval"))
         self.refused("focus_loss", lambda c: c.__setitem__("outcome", "linked"))
         self.refused("early", lambda c: c.pop("control"))
-        self.refused("back", lambda c: c["control"].__setitem__("outcome", "pending"))
-        self.refused("back", lambda c: c["control"].__setitem__("dwell_lower_ms", 0))
         self.refused("valid", lambda c: c.pop("dwell"))
+
+    def test_published_bounds_cannot_replace_the_recorded_focus_bracket(self):
+        down = lambda c: next(e for e in c["events"] if e["key"] == "KEYCODE_DPAD_CENTER")
+        self.refused("valid", lambda c: c["dwell"].__setitem__("lower_ms", c["dwell"]["lower_ms"] + 1))
+        self.refused("early", lambda c: c["dwell"].__setitem__("upper_ms", 1))
+        self.refused("valid", lambda c: down(c).pop("focus_by_ms"))
+        self.refused("valid", lambda c: down(c).__setitem__("focus_from_ms", -1))       # negative
+        self.refused("valid", lambda c: down(c).__setitem__("focus_from_ms", 102))      # inverted
+        self.refused("valid", lambda c: down(c).__setitem__("focus_by_ms", 5000))       # completes after dispatch
+        self.refused("valid", lambda c: down(c).__setitem__("after_ms", 0))
+        # A recorded bracket that does not establish the threshold, with a matching published number, is still refused.
+        def late(c, bracket, lower, upper):
+            for e in c["events"]:
+                if e["key"] == "KEYCODE_DPAD_CENTER":
+                    e["focus_from_ms"], e["focus_by_ms"] = bracket
+            c["dwell"] |= {"lower_ms": lower, "upper_ms": upper}
+        self.refused("valid", lambda c: late(c, (1500, 1501), 499, 501))
+
+    def test_the_dwell_is_bound_to_the_exact_matched_event_and_press(self):
+        self.refused("valid", lambda c: c["dwell"].__setitem__("seq", 1))              # the up, not the down
+        self.refused("held_before_focus", lambda c: c["dwell"].__setitem__("at", "down"))
+        for name in ("valid", "second_key", "repeat", "cancel", "held_before_focus", "focus_loss", "back"):
+            self.refused(name, lambda c: c["events"][-1].__setitem__("down_time_ms", 1))  # another press's up
+            self.refused(name, lambda c: c["events"][-1].__setitem__("device_id", 7))
+        self.refused("valid", lambda c: c["events"][1].__setitem__("seq", 0))
+        self.refused("valid", lambda c: c["events"].append(dict(c["events"][1], seq=9, before_ms=4000, after_ms=4001)))
+        self.refused("second_key", lambda c: c["events"][-1].__setitem__("focus_by_ms", 102))  # focus moved mid-press
+        self.refused("focus_loss", lambda c: c["events"][-1].update(focus_from_ms=100, focus_by_ms=101))
+        self.refused("early", lambda c: c["events"][0].__setitem__("before_ms", 25))   # focus predates Right
+
+    def test_the_control_press_is_recomputed_from_its_own_events(self):
+        control = lambda c: c["control"]["events"]
+        self.refused("back", lambda c: c["control"].__setitem__("outcome", "pending"))
+        self.refused("back", lambda c: control(c).pop())
+        self.refused("back", lambda c: control(c)[0].__setitem__("focus", "Reject"))
+        self.refused("back", lambda c: control(c)[0].__setitem__("focus_by_ms", -1))
+        self.refused("back", lambda c: [e.update(focus_from_ms=8500, focus_by_ms=8501) for e in control(c)])
+        self.refused("back", lambda c: control(c)[1].__setitem__("down_time_ms", 1))
+        self.refused("back", lambda c: control(c)[0].__setitem__("seq", 0))
 
     def test_the_case_set_is_exact(self):
         for cases in (input_cases()[1:], input_cases() + [input_case("valid")]):

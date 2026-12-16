@@ -50,7 +50,7 @@ INPUT_TIMEOUT = 600
 INPUT_HOLD_MS = 1000  # PressGuard.ACCEPT_HOLD_MS
 # case -> (screen it must leave, [(key, action, focused control or None for any)] that must be delivered in this order)
 INPUT_CASES = {
-    "early": ("approval", [("CENTER", "down", "Accept"), ("CENTER", "up", None)]),
+    "early": ("approval", [("DPAD_RIGHT", "down", "Reject"), ("CENTER", "down", "Accept"), ("CENTER", "up", None)]),
     "valid": ("linked", [("CENTER", "down", "Accept"), ("CENTER", "up", None)]),
     "held_before_focus": ("approval", [("CENTER", "down", "Reject"), ("DPAD_RIGHT", "down", "Reject"), ("CENTER", "up", "Accept")]),
     "focus_loss": ("approval", [("CENTER", "down", "Accept"), ("DPAD_LEFT", "down", "Accept"), ("DPAD_RIGHT", "down", "Reject"),
@@ -1399,8 +1399,53 @@ def parse_input_cases(out: str) -> list[dict]:
         raise cc.fail(f"unreadable case record: {exc}") from exc
 
 
+EVENT_KEYS = {"seq": int, "key": str, "action": str, "repeat": int, "canceled": bool, "focus": str, "down_time_ms": int,
+              "device_id": int, "focus_from_ms": int, "focus_by_ms": int, "before_ms": int, "after_ms": int}
+
+
+def require_events(events: list, where: str) -> None:
+    """Recorded deliveries in order, each well-typed; one physical press keeps one (downTime, device) identity."""
+    identities: dict = {}
+    previous = None
+    for event in events:
+        require_typed(event if isinstance(event, dict) else {}, EVENT_KEYS, where)
+        if event["seq"] < 0 or not 0 <= event["before_ms"] <= event["after_ms"] or (
+                previous and (event["seq"] <= previous["seq"] or event["before_ms"] < previous["before_ms"])):
+            raise cc.fail(f"{where}: events are not in delivery order")
+        identity = (event["down_time_ms"], event["device_id"])
+        if identities.setdefault(event["key"], identity) != identity:
+            raise cc.fail(f"{where}: {event['key']} events belong to different presses")
+        previous = event
+
+
+def dwell_bounds(event: dict, where: str) -> tuple[int, int]:
+    """The (lower, upper) dwell the app can have seen for this event, from its own focus bracket and dispatch times."""
+    if event["focus"] != "Accept" or not 0 <= event["focus_from_ms"] <= event["focus_by_ms"] <= event["before_ms"] <= event["after_ms"]:
+        raise cc.fail(f"{where}: event {event['seq']} has no valid Accept focus bracket")
+    return event["before_ms"] - event["focus_by_ms"], event["after_ms"] - event["focus_from_ms"]
+
+
+def center_presses(events: list, action: str) -> list:
+    return [e for e in events if e["key"] == "KEYCODE_DPAD_CENTER" and e["action"] == action]
+
+
+def same_focus(a: dict, b: dict) -> bool:
+    return (a["focus_from_ms"], a["focus_by_ms"]) == (b["focus_from_ms"], b["focus_by_ms"])
+
+
+def require_control(control, after_seq: int, where: str) -> None:
+    require_typed(control if isinstance(control, dict) else {}, {"outcome": str, "events": list}, where)
+    events = control["events"]
+    require_events(events, where)
+    downs, ups = center_presses(events, "down"), center_presses(events, "up")
+    if (control["outcome"] != "linked" or len(events) != 2 or len(downs) != 1 or len(ups) != 1 or downs[0]["seq"] <= after_seq
+            or downs[0]["repeat"] or ups[0]["canceled"] or not same_focus(downs[0], ups[0])
+            or dwell_bounds(downs[0], where)[0] < INPUT_HOLD_MS):
+        raise cc.fail(f"{where}: no accepted control press in the same activity")
+
+
 def require_input_case(case: dict) -> None:
-    """Judge one record from its delivered events, not from its own status alone."""
+    """Judge one record from its delivered events and their focus brackets, not from its own status or numbers."""
     require_typed(case, {"case": str, "status": str, "reason": str, "outcome": str, "events": list}, "input case")
     name, status, where = case["case"], case["status"], f"input case {case['case']}"
     if name not in INPUT_CASES:
@@ -1411,9 +1456,7 @@ def require_input_case(case: dict) -> None:
         raise cc.fail(f"{where} is {status}: {case['reason']}")
     outcome, wanted = INPUT_CASES[name]
     events = case["events"]
-    for event in events:
-        require_typed(event if isinstance(event, dict) else {}, {"key": str, "action": str, "repeat": int, "canceled": bool,
-                                                                 "focus": str, "before_ms": int, "after_ms": int}, where)
+    require_events(events, where)
     position, matched = 0, []
     for key, action, focus in wanted:
         key = "KEYCODE_" + (key if key != "CENTER" else "DPAD_CENTER")
@@ -1424,29 +1467,47 @@ def require_input_case(case: dict) -> None:
             raise cc.fail(f"{where}: {key} {action} was not delivered as required")
         matched.append(events[position])
         position += 1
+    downs, ups = center_presses(events, "down"), center_presses(events, "up")
+    if len(downs) != (2 if name == "repeat" else 1) or len(ups) != 1:
+        raise cc.fail(f"{where}: not exactly the one CENTER press")
+    down, up = downs[0], ups[0]
     repeats = [e for e in events if e["repeat"] > 0]
-    if (name == "repeat") != bool(repeats) or (name == "repeat" and matched[1]["repeat"] < 1):
+    if repeats != (downs[1:] if name == "repeat" else []):
         raise cc.fail(f"{where}: delivered repeat flags do not fit the case")
-    if matched[-1]["canceled"] != (name == "cancel"):
+    if [e for e in events if e["canceled"]] != ([up] if name == "cancel" else []):
         raise cc.fail(f"{where}: delivered cancel flag does not fit the case")
     if outcome is None:
         if case["outcome"] not in ("approval", "linked"):
             raise cc.fail(f"{where}: unreadable observation")
     elif case["outcome"] != outcome:
         raise cc.fail(f"{where}: screen is {case['outcome']}, expected {outcome}")
-    dwell = case.get("dwell")
-    require_typed(dwell if isinstance(dwell, dict) else {}, {"at": str, "lower_ms": int, "upper_ms": int}, where)
-    timed = dwell["upper_ms"] < INPUT_HOLD_MS if name == "early" else dwell["lower_ms"] >= INPUT_HOLD_MS
-    if not timed or dwell["lower_ms"] > dwell["upper_ms"]:
+
+    # The dwell is bound to one exact event and recomputed here from that event's own bracket.
+    at, judged = ("up", up) if name == "held_before_focus" else ("down", down)
+    lower, upper = dwell_bounds(judged, where)
+    if case.get("dwell") != {"at": at, "seq": judged["seq"], "lower_ms": lower, "upper_ms": upper}:
+        raise cc.fail(f"{where}: published dwell is not the one recorded for the matched {at}")
+    if not (upper < INPUT_HOLD_MS if name == "early" else lower >= INPUT_HOLD_MS):
         raise cc.fail(f"{where}: dwell bounds do not establish the case")
+    if name in ("valid", "second_key", "repeat", "cancel"):
+        dwell_bounds(up, where)
+        if not same_focus(down, up):
+            raise cc.fail(f"{where}: focus changed between the matched down and up")
+    elif name == "early" and down["focus_from_ms"] < matched[0]["before_ms"]:
+        raise cc.fail(f"{where}: Accept focus does not follow the Right key")
+    elif name == "held_before_focus" and down["after_ms"] > up["focus_from_ms"]:
+        raise cc.fail(f"{where}: the key was not down before Accept focus")
+    elif name == "focus_loss":
+        dwell_bounds(up, where)
+        if up["focus_from_ms"] < down["after_ms"]:
+            raise cc.fail(f"{where}: Accept focus was not left and regained during the press")
+
     control = case.get("control")
     if name in ("valid", "directional"):
         if control is not None:
             raise cc.fail(f"{where}: unexpected control")
         return
-    require_typed(control if isinstance(control, dict) else {}, {"outcome": str, "dwell_lower_ms": int}, where)
-    if control["outcome"] != "linked" or control["dwell_lower_ms"] < INPUT_HOLD_MS:
-        raise cc.fail(f"{where}: no accepted control press in the same activity")
+    require_control(control, events[-1]["seq"], f"{where} control")
 
 
 def input_evidence(cases: list[dict], test_apk_sha256: str) -> dict:
