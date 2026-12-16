@@ -25,6 +25,7 @@ pub(super) struct Landing {
     // Layout id, revision and take tick can all survive a body swap. Keep
     // allocation identity without retaining the layout's live resources.
     body: Weak<crate::aux_layout::RoutedLayout>,
+    start: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Landing {
@@ -35,6 +36,16 @@ impl Landing {
             domain: router.formatted_history.clone(),
             output,
             since,
+            start: router.outputs.get(output).and_then(|o| {
+                if !matches!(o.bus, crate::routing_aux::PictureBus::Layout(_)) {
+                    return None;
+                }
+                router
+                    .dynamic
+                    .iter()
+                    .find(|d| d.key == o.key)
+                    .and_then(|d| d.layout_start.clone())
+            }),
             body: match router.outputs.get(output).map(|o| &o.bus) {
                 Some(crate::routing_aux::PictureBus::Layout(layout)) => {
                     Arc::downgrade(&layout.body)
@@ -49,6 +60,8 @@ impl Landing {
         let view = routes.outputs.get(self.output)?;
         (view.since_tick == self.since
             && view.formatted.0.ptr_eq(worker)
+            && self.start.as_ref().map(Arc::as_ptr)
+                == view.formatted.1.as_ref()?.start.as_ref().map(Arc::as_ptr)
             && self.body.ptr_eq(&view.formatted.1.as_ref()?.body))
         .then_some(routes)
     }
@@ -56,6 +69,12 @@ impl Landing {
     pub(super) fn accepts(&self, worker: &Weak<FormattedMeter>, tick: u64) -> Option<()> {
         if tick < self.since {
             return None;
+        }
+        if let Some(start) = &self.start {
+            let first = start.load(Ordering::Acquire);
+            if first == u64::MAX || tick < first {
+                return None;
+            }
         }
         self.current(worker).map(|_| ())
     }

@@ -221,6 +221,7 @@ impl OutputRouter {
         };
         self.last_forced.insert(key, tick);
         self.push_key(DynamicKey {
+            layout_start: None,
             formatted,
             bus: open.bus.clone(),
             format: open.format,

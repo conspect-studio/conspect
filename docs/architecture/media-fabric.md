@@ -66,7 +66,7 @@ Runtime decode admission rechecks the running island's UUID-to-ordinal mapping a
 
 ### Live layout edits and formatted history
 
-A live routed layout edit can replace the body without changing the output take tick, worker or even the revision number. Formatted picture borrows and delayed readers compare the actual body allocation against the latest routing snapshot. A new body cannot join the old history; release old readers and prime a fresh pool. This invalidates stale handles, not individual frames already queued for encoding. Before exposing such a route, verify the provenance of the actual submitted picture, including any held frame, and all current upstream grants.
+A live routed layout edit can replace the body without changing the output take tick, worker or even the revision number. Formatted picture borrows and delayed readers compare the body and edit generation against the latest routing snapshot. A different body cannot join the old history; release old readers and prime a fresh pool. The edit replaces the publication slot, so an in-flight compositor can only write the retired slot. Each continuing encoder may hold its last picture on air, but its formatted readers reject samples before the first accepted offer of a new publication from the replacement slot. This relies on FIFO offers, monotonically increasing ticks and gap filling from the previous canvas. It does not verify upstream grants or individual sources inside a continuing layout.
 
 ### Paired formatted history witness
 

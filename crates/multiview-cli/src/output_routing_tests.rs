@@ -2119,6 +2119,7 @@ fn inject(
         .unwrap();
     r.holdings_dirty = true;
     r.dynamic.push(DynamicKey {
+        layout_start: None,
         formatted: FormattedTap::default(),
         bus,
         format: None,
@@ -7094,6 +7095,63 @@ fn on_layout(x: &mut Harness, bus: &PictureBus) -> u64 {
 }
 
 #[test]
+fn formatted_edit_waits_for_new_body_not_queued_or_held_submissions() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let first = layout_bus("L1");
+    let t = on_layout(&mut x, &first);
+    let previous = x.r.slot(&first).unwrap();
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.dynamic[0].formatted = FormattedTap::new(&meter);
+    let PictureBus::Layout(edit) = layout_bus("L1") else {
+        panic!("layout fixture")
+    };
+    assert!(x.r.refresh_layout_body(&edit, t + 1));
+    x.r.publish_snapshot_at(t + 1);
+    let snapshot = x.h.snapshot();
+    let tap = &snapshot.outputs[1].formatted;
+    let image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let delayed = tap.subscribe_delay(format, 2, usize::MAX).unwrap();
+    let record = |tick| {
+        meter.record(&BakedTick {
+            tick,
+            canvas: image.clone(),
+        });
+    };
+    let queued = tap.request_picture().unwrap();
+    record(t);
+    assert!(queued.picture().is_none());
+    drop(queued);
+    // The old compositor finishes late, after the edit. The encoder may
+    // legitimately continue airing its previous image while the new one primes.
+    previous
+        .latest
+        .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+            tick: t + 1,
+            generation: 1,
+            frame: canvas(),
+        })));
+    x.tick(t + 1);
+    record(t + 1);
+    assert!(delayed.at(t + 3).is_none());
+    x.tick_layouts(t + 2, &[first]);
+    let fresh = tap.request_picture().unwrap();
+    record(t + 2);
+    assert!(fresh.picture().is_some());
+    assert!(delayed.at(t + 4).is_some());
+    assert!(
+        delayed.at(t + 3).is_none(),
+        "opening the fence never admits the preceding hold"
+    );
+}
+
+#[test]
 fn live_layout_edit_retires_formatted_readers_without_changing_worker_or_take() {
     use multiview_compositor::pipeline::history::PictureFormat;
     let mut x = harness(2, 6, None);
@@ -7120,9 +7178,13 @@ fn live_layout_edit_retires_formatted_readers_without_changing_worker_or_take() 
     });
     assert!(one.picture().is_some());
     assert!(delayed.at(t + 2).is_some());
-    let PictureBus::Layout(edit) = layout_bus("L1") else {
+    let PictureBus::Layout(original) = first else {
         panic!("layout fixture")
     };
+    let PictureBus::Layout(mut edit) = layout_bus("L1") else {
+        panic!("layout fixture")
+    };
+    Arc::get_mut(&mut edit.body).unwrap().revision = original.body.revision;
     assert!(x.r.refresh_layout_body(&edit, t + 1));
     x.r.publish_snapshot_at(t + 1);
     let current = x.h.snapshot();
@@ -7138,6 +7200,12 @@ fn live_layout_edit_retires_formatted_readers_without_changing_worker_or_take() 
     );
     drop(delayed);
     assert!(subscribe(new).unwrap().at(t + 2).is_none());
+    assert!(x.r.refresh_layout_body(&original, t + 2));
+    x.r.publish_snapshot_at(t + 2);
+    assert!(
+        one.picture().is_none(),
+        "restoring the exact body cannot revive a retired handle"
+    );
 }
 
 /// PR 2 (#306): an edit of a stored layout reaches the routed canvas live,

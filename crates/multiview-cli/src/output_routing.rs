@@ -1661,6 +1661,9 @@ enum Reap {
 // conflate orthogonal facts.
 struct DynamicKey {
     formatted: FormattedTap,
+    /// First accepted worker offer from the replacement layout slot. Holds
+    /// and fills before this tick may still show the previous layout.
+    layout_start: Option<Arc<AtomicU64>>,
     bus: PictureBus,
     format: Option<AuxFormat>,
     settings: usize,
@@ -3816,6 +3819,7 @@ impl OutputRouter {
             lingering_since: tick,
             last_fed: None,
             last_aux_tick: None,
+            layout_start: None,
             seen_event: false,
             lost,
             generation,
@@ -4670,6 +4674,16 @@ impl OutputRouter {
             };
             // Never blocks: a full queue drops and the worker gap-fills.
             let offer_result = worker.offer(BakedTick { tick, canvas });
+            // FIFO try_send: a rejected offer may become a gap fill from the
+            // old image. Only a successful offer of a new publication proves
+            // this and all subsequent holds belong to the replacement slot.
+            if new.is_some() && offer_result.is_ok() {
+                if let Some(start) = &d.layout_start {
+                    if start.load(Ordering::Relaxed) == u64::MAX {
+                        start.store(tick, Ordering::Release);
+                    }
+                }
+            }
             let ended = matches!(offer_result, Err(OfferRejection::Ended));
             // The bus's health is its picture's freshness; this KEY's
             // encoder refusing frames is counted on the key itself, so a
@@ -5137,6 +5151,10 @@ impl OutputRouter {
             }
         }
         feed.bus = bus.clone();
+        // An in-flight aux tick may still publish to the old feed. Change
+        // the slot, not the encoder or its last airing canvas, so late work
+        // cannot be mistaken for the first publication of this body.
+        feed.slot = Arc::default();
         for o in &mut self.outputs {
             if o.bus == bus {
                 o.bus = bus.clone();
@@ -5149,9 +5167,12 @@ impl OutputRouter {
         }
         let keys: Vec<usize> = self
             .dynamic
-            .iter()
+            .iter_mut()
             .filter(|d| d.bus == bus)
-            .map(|d| d.key)
+            .map(|d| {
+                d.layout_start = Some(Arc::new(AtomicU64::new(u64::MAX)));
+                d.key
+            })
             .collect();
         for key in keys {
             let _ = self.request_idr(key, tick.saturating_add(1));
