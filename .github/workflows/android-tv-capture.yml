@@ -156,7 +156,10 @@ jobs:
           "$ANDROID_HOME/emulator/emulator" -accel-check
       - name: build the debug and unsigned release APKs
         run: |
-          ./gradlew --no-daemon assembleDebug assembleRelease
+          # TV also builds the debug instrumentation APK for the guarded-Accept input test.
+          tasks=(assembleDebug assembleRelease)
+          if [ "$FORM_FACTOR" = tv ]; then tasks+=(assembleDebugAndroidTest); fi
+          ./gradlew --no-daemon "${tasks[@]}"
       - name: boot and capture
         timeout-minutes: 45
         env:

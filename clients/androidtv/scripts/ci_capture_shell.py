@@ -44,6 +44,29 @@ FIXTURE = es.APP_ID + "/.link.FixtureShellActivity"
 FIXTURE_CLASS = b"FixtureShellActivity"
 DEBUG_APK = es.APKS[es.APP_APK]
 RELEASE_STATE = "release launcher shell: unlinked, unconfigured, no fixture"
+TEST_APK = es.APKS[es.TEST_APK]
+INPUT_TEST_CLASS = es.APP_ID + ".link.TvAcceptInputInstrumentedTest"
+INPUT_TIMEOUT = 600
+INPUT_HOLD_MS = 1000  # PressGuard.ACCEPT_HOLD_MS
+# case -> (screen it must leave, [(key, action, focused control or None for any)] that must be delivered in this order)
+INPUT_CASES = {
+    "early": ("approval", [("CENTER", "down", "Accept"), ("CENTER", "up", None)]),
+    "valid": ("linked", [("CENTER", "down", "Accept"), ("CENTER", "up", None)]),
+    "held_before_focus": ("approval", [("CENTER", "down", "Reject"), ("DPAD_RIGHT", "down", "Reject"), ("CENTER", "up", "Accept")]),
+    "focus_loss": ("approval", [("CENTER", "down", "Accept"), ("DPAD_LEFT", "down", "Accept"), ("DPAD_RIGHT", "down", "Reject"),
+                                ("CENTER", "up", "Accept")]),
+    "back": ("pending", [("CENTER", "down", "Accept"), ("BACK", "down", "Accept"), ("BACK", "up", None), ("CENTER", "up", None)]),
+    "second_key": ("approval", [("CENTER", "down", "Accept"), ("ENTER", "down", "Accept"), ("ENTER", "up", "Accept"),
+                                ("CENTER", "up", "Accept")]),
+    "repeat": ("approval", [("CENTER", "down", "Accept"), ("CENTER", "down", "Accept"), ("CENTER", "up", "Accept")]),
+    "cancel": ("approval", [("CENTER", "down", "Accept"), ("CENTER", "up", "Accept")]),
+    "directional": (None, [("CENTER", "down", "Accept"), ("DPAD_DOWN", "down", "Accept"), ("CENTER", "up", None)]),
+}
+# Injection of these may not reach the app as asked, so they may stay inconclusive; they are then listed as unproven, never passed.
+INPUT_MAY_BE_INCONCLUSIVE = ("repeat", "cancel", "directional")
+INPUT_LIMITS = ("Injected key events on one emulator image against the debug fixture activity; not a physical remote, the release "
+                "activity or a live grant. Dwell is bracketed by test-side focus and dispatch times; the exact 1 s boundary and "
+                "system interruptions are not covered.")
 DEBUG_VARIANT = "debug, fixture source set src/debug only"
 # Exactly what ci_capture.sign_release records (a contract test keeps the two equal).
 TEST_SIGNER = "ephemeral test-only key generated for this run; NOT the Play upload or app signing key"
@@ -174,7 +197,8 @@ NOT_CLAIMED = [
     "Linked state is only the fixture's local state, with no grant, network, media or sensor behind it.",
     "The TV Accept commands record command order and the screen observed afterwards, nothing more. They do not show the app's "
     "key callbacks, its focus dwell, whether a repeat was generated, or that the RIGHT CENTER or --longpress CENTER presses were "
-    "delivered to Accept. Guard behaviour for early, held, interrupted or cancelled presses is therefore not proven here.",
+    "delivered to Accept, so they prove no guard behaviour. On TV, accept_input_instrumentation records separately what injected "
+    "events showed, and only for the cases it lists as passed.",
     "The fixture-sharing-state capture is a presented fixture state only: no camera or microphone was opened, the app "
     "requests neither permission, and it is not camera streaming or sharing.",
     "Rights coverage is limited proof: uiautomator reports clipped bounds, so full exposure of every rights row is not measured.",
@@ -1357,6 +1381,101 @@ def prepare_screen(device: cc.Device) -> None:
     device.raw("shell", "wm", "dismiss-keyguard")
 
 
+def parse_input_cases(out: str) -> list[dict]:
+    """The per-case records of a clean `am instrument -r` run: final code -1, no failure, exactly one JUnit test per case."""
+    lines = [line.rstrip("\r") for line in out.splitlines()]
+    stripped = [line.strip() for line in lines if line.strip()]
+    if not stripped or stripped[-1] != "INSTRUMENTATION_CODE: -1":
+        raise cc.fail("instrumentation did not finish")
+    if any(line.startswith(("INSTRUMENTATION_FAILED", "FAILURES!!!")) or line.strip() in
+           ("INSTRUMENTATION_STATUS_CODE: -1", "INSTRUMENTATION_STATUS_CODE: -2") for line in lines):
+        raise cc.fail("instrumentation reported a failure")
+    if f"OK ({len(INPUT_CASES)} tests)" not in stripped:
+        raise cc.fail(f"instrumentation did not run exactly {len(INPUT_CASES)} tests")
+    prefix = "INSTRUMENTATION_STATUS: conspect_case="
+    try:
+        return [json.loads(line[len(prefix):]) for line in lines if line.startswith(prefix)]
+    except ValueError as exc:
+        raise cc.fail(f"unreadable case record: {exc}") from exc
+
+
+def require_input_case(case: dict) -> None:
+    """Judge one record from its delivered events, not from its own status alone."""
+    require_typed(case, {"case": str, "status": str, "reason": str, "outcome": str, "events": list}, "input case")
+    name, status, where = case["case"], case["status"], f"input case {case['case']}"
+    if name not in INPUT_CASES:
+        raise cc.fail(f"unknown {where}")
+    if status == "inconclusive" and name in INPUT_MAY_BE_INCONCLUSIVE:
+        return
+    if status != ("observed" if name == "directional" else "pass"):
+        raise cc.fail(f"{where} is {status}: {case['reason']}")
+    outcome, wanted = INPUT_CASES[name]
+    events = case["events"]
+    for event in events:
+        require_typed(event if isinstance(event, dict) else {}, {"key": str, "action": str, "repeat": int, "canceled": bool,
+                                                                 "focus": str, "before_ms": int, "after_ms": int}, where)
+    position, matched = 0, []
+    for key, action, focus in wanted:
+        key = "KEYCODE_" + (key if key != "CENTER" else "DPAD_CENTER")
+        while position < len(events) and not (events[position]["key"] == key and events[position]["action"] == action
+                                              and focus in (None, events[position]["focus"])):
+            position += 1
+        if position == len(events):
+            raise cc.fail(f"{where}: {key} {action} was not delivered as required")
+        matched.append(events[position])
+        position += 1
+    repeats = [e for e in events if e["repeat"] > 0]
+    if (name == "repeat") != bool(repeats) or (name == "repeat" and matched[1]["repeat"] < 1):
+        raise cc.fail(f"{where}: delivered repeat flags do not fit the case")
+    if matched[-1]["canceled"] != (name == "cancel"):
+        raise cc.fail(f"{where}: delivered cancel flag does not fit the case")
+    if outcome is None:
+        if case["outcome"] not in ("approval", "linked"):
+            raise cc.fail(f"{where}: unreadable observation")
+    elif case["outcome"] != outcome:
+        raise cc.fail(f"{where}: screen is {case['outcome']}, expected {outcome}")
+    dwell = case.get("dwell")
+    require_typed(dwell if isinstance(dwell, dict) else {}, {"at": str, "lower_ms": int, "upper_ms": int}, where)
+    timed = dwell["upper_ms"] < INPUT_HOLD_MS if name == "early" else dwell["lower_ms"] >= INPUT_HOLD_MS
+    if not timed or dwell["lower_ms"] > dwell["upper_ms"]:
+        raise cc.fail(f"{where}: dwell bounds do not establish the case")
+    control = case.get("control")
+    if name in ("valid", "directional"):
+        if control is not None:
+            raise cc.fail(f"{where}: unexpected control")
+        return
+    require_typed(control if isinstance(control, dict) else {}, {"outcome": str, "dwell_lower_ms": int}, where)
+    if control["outcome"] != "linked" or control["dwell_lower_ms"] < INPUT_HOLD_MS:
+        raise cc.fail(f"{where}: no accepted control press in the same activity")
+
+
+def input_evidence(cases: list[dict], test_apk_sha256: str) -> dict:
+    for case in cases:
+        require_input_case(case)
+    names = [case["case"] for case in cases]
+    if sorted(names) != sorted(INPUT_CASES):
+        raise cc.fail(f"input cases {names} are not exactly {sorted(INPUT_CASES)}")
+    by_status = lambda status: sorted(c["case"] for c in cases if c["status"] == status)
+    summary = {"test_class": INPUT_TEST_CLASS, "test_apk_sha256": test_apk_sha256, "cases": cases,
+               "passed": by_status("pass"), "limits": INPUT_LIMITS}
+    # Empty lists are omitted rather than recorded as gaps.
+    for key, status in (("observed_only", "observed"), ("unproven", "inconclusive")):
+        if by_status(status):
+            summary[key] = by_status(status)
+    return summary
+
+
+def accept_input_instrumentation(device: cc.Device, logs: pathlib.Path) -> dict:
+    """Install the debug instrumentation APK beside the installed debug app and run only the TV Accept input class."""
+    sha = hashlib.sha256(TEST_APK.read_bytes()).hexdigest()
+    if b"Success" not in device.checked("install", str(TEST_APK), timeout=es.INSTALL_TIMEOUT):
+        raise cc.fail("install of the instrumentation APK did not report Success")
+    out = device.shell("am", "instrument", "-w", "-r", "-e", "class", INPUT_TEST_CLASS,
+                       f"{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner", timeout=INPUT_TIMEOUT)
+    (logs / "instrument.log").write_text(out[-65536:])  # fixture-only; uploaded only if the run fails
+    return input_evidence(parse_input_cases(out), sha)
+
+
 def launcher_evidence(form: str) -> dict:
     """How the release shell is reached: started by explicit component on every form; the resolved launcher is separate
     (on TV it stays MainActivity, so nothing here says the Leanback launcher opens the shell)."""
@@ -1417,7 +1536,8 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
             # 2. DEBUG: labelled non-live fixtures drive the implemented approval, denial and confirmation states.
             install(device, DEBUG_APK, debug_sha)
             run_fixture_states(drv, profile["large_text"])
-            return {
+            instrumented = accept_input_instrumentation(device, logs) if form == "tv" else None
+            return ({"accept_input_instrumentation": instrumented} if instrumented else {}) | {
                 "head_sha": head, "run_url": os.environ.get("RUN_URL", ""), "form_factor": form,
                 "observed_device": observed | {"form_matches_app_rule": True}, "launcher": launcher,
                 "release_build": release | {"fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": release_shots},
@@ -1640,6 +1760,15 @@ def require_attested(record: dict, staged: pathlib.Path) -> None:
     if form == "tv":
         require_accept_observations(shots)
         require_dialog_answers(shots)
+    recorded = record.get("accept_input_instrumentation")
+    if (form == "tv") != (recorded is not None):
+        raise cc.fail("the TV record, and only the TV record, carries the input instrumentation")
+    if form == "tv":
+        require_typed(recorded, {"test_class": str, "test_apk_sha256": str, "cases": list, "passed": list, "limits": str},
+                      "accept_input_instrumentation")
+        if (not re.fullmatch(r"[0-9a-f]{64}", recorded["test_apk_sha256"])
+                or recorded != input_evidence(recorded["cases"], recorded["test_apk_sha256"])):
+            raise cc.fail("input instrumentation summary does not follow from its case records")
     for name, shot in shots.items():
         flow = re.fullmatch(rf"{form}-(100|200|receive|accept)-(approval-final|approval-intermediate|focus-reject|focus-accept)\.png", name)
         if not flow:

@@ -832,6 +832,96 @@ class DialogRemoteTests(unittest.TestCase):
         self.assertEqual((got, calls), ({}, [("tap", "android:id/button2")]))
 
 
+def input_case(name, status=None):
+    outcome, wanted = cs.INPUT_CASES[name]
+    events = []
+    for i, (key, action, focus) in enumerate(wanted):
+        code = "KEYCODE_" + ("DPAD_CENTER" if key == "CENTER" else key)
+        events.append({"key": code, "action": action, "repeat": 0, "canceled": False, "focus": focus or "Accept",
+                       "before_ms": i, "after_ms": i + 1})
+    if name == "repeat":
+        events[1]["repeat"] = 1
+    if name == "cancel":
+        events[-1]["canceled"] = True
+    case = {"case": name, "status": status or ("observed" if name == "directional" else "pass"), "reason": "r",
+            "outcome": outcome or "approval", "events": events,
+            "dwell": {"at": "down", "lower_ms": 0, "upper_ms": 40} if name == "early" else
+                     {"at": "down", "lower_ms": 1500, "upper_ms": 1600}}
+    if name not in ("valid", "directional"):
+        case["control"] = {"outcome": "linked", "dwell_lower_ms": 1500}
+    return case
+
+
+def input_cases():
+    return [input_case(name) for name in cs.INPUT_CASES]
+
+
+class AcceptInputEvidenceTests(unittest.TestCase):
+    def refused(self, name, change):
+        case = input_case(name)
+        change(case)
+        with self.assertRaises(cs.es.Fail, msg=name):
+            cs.require_input_case(case)
+
+    def test_every_clean_case_passes_and_summarises_without_gaps(self):
+        summary = cs.input_evidence(input_cases(), "a" * 64)
+        self.assertEqual(summary["observed_only"], ["directional"])
+        self.assertNotIn("unproven", summary)
+        self.assertNotIn("directional", summary["passed"])
+
+    def test_only_repeat_cancel_and_directional_may_be_unproven_and_are_never_passed(self):
+        for name in cs.INPUT_CASES:
+            case = input_case(name, "inconclusive")
+            if name in cs.INPUT_MAY_BE_INCONCLUSIVE:
+                cases = [case if c["case"] == name else c for c in input_cases()]
+                summary = cs.input_evidence(cases, "a" * 64)
+                self.assertIn(name, summary["unproven"])
+                self.assertNotIn(name, summary["passed"])
+            else:
+                with self.assertRaises(cs.es.Fail):
+                    cs.require_input_case(case)
+
+    def test_a_pass_needs_delivered_events_flags_dwell_outcome_and_control(self):
+        for name in cs.INPUT_CASES:
+            self.refused(name, lambda c: c["events"].pop(0))
+            self.refused(name, lambda c: c.__setitem__("status", "fail"))
+        self.refused("repeat", lambda c: c["events"][1].__setitem__("repeat", 0))
+        self.refused("cancel", lambda c: c["events"][-1].__setitem__("canceled", False))
+        self.refused("focus_loss", lambda c: c["events"][-1].__setitem__("canceled", True))
+        self.refused("second_key", lambda c: c["events"][0].__setitem__("repeat", 1))
+        self.refused("held_before_focus", lambda c: c["events"][0].__setitem__("focus", "Accept"))
+        self.refused("early", lambda c: c["dwell"].__setitem__("upper_ms", 1000))
+        self.refused("valid", lambda c: c["dwell"].__setitem__("lower_ms", 999))
+        self.refused("back", lambda c: c.__setitem__("outcome", "approval"))
+        self.refused("focus_loss", lambda c: c.__setitem__("outcome", "linked"))
+        self.refused("early", lambda c: c.pop("control"))
+        self.refused("back", lambda c: c["control"].__setitem__("outcome", "pending"))
+        self.refused("back", lambda c: c["control"].__setitem__("dwell_lower_ms", 0))
+        self.refused("valid", lambda c: c.pop("dwell"))
+
+    def test_the_case_set_is_exact(self):
+        for cases in (input_cases()[1:], input_cases() + [input_case("valid")]):
+            with self.assertRaises(cs.es.Fail):
+                cs.input_evidence(cases, "a" * 64)
+
+    def test_instrument_output(self):
+        def out(tests, extra="", code=-1):
+            body = "".join(f"INSTRUMENTATION_STATUS: conspect_case={json.dumps(c)}\nINSTRUMENTATION_STATUS_CODE: 2\n"
+                           for c in input_cases())
+            return f"{body}{extra}INSTRUMENTATION_RESULT: stream=\nOK ({tests} tests)\nINSTRUMENTATION_CODE: {code}\n"
+        self.assertEqual(cs.parse_input_cases(out(len(cs.INPUT_CASES))), input_cases())
+        for bad in (out(2), out(9, "INSTRUMENTATION_STATUS_CODE: -2\n"), out(9, "FAILURES!!!\n"), out(9, code=0), ""):
+            with self.assertRaises(cs.es.Fail):
+                cs.parse_input_cases(bad)
+
+    def test_smoke_selection_is_unchanged_and_every_case_has_one_test(self):
+        self.assertEqual((cs.es.TEST_CLASS, cs.es.EXPECTED_TESTS), ("studio.conspect.cast.tv.TsExtractorInstrumentedTest", 2))
+        source = (cs.es.ROOT / "app/src/androidTest/kotlin/studio/conspect/cast/tv/link/TvAcceptInputInstrumentedTest.kt").read_text()
+        self.assertEqual(source.count("@Test fun"), len(cs.INPUT_CASES))
+        for name in cs.INPUT_CASES:
+            self.assertIn(f'"{name}"', source)
+
+
 class FlowOrderTests(unittest.TestCase):
     """The driven flow must produce exactly the attested shot set, and never confirm a Start."""
 
@@ -1051,7 +1141,8 @@ def full_record(form: str, staged: pathlib.Path) -> dict:
                 shot |= {"focus": "Accept", "keys_sent": ["KEYCODE_DPAD_RIGHT"], "accept_pressed": False}
         shots.append(shot)
     observed = {"ui_mode_type": 4 if tv else 1, "smallest_width_dp": 800 if form == "tablet" else 411}
-    return {"head_sha": "a" * 40, "run_url": "u", "form_factor": form, "observed_device": observed, "launcher": cs.launcher_evidence(form),
+    extra = {"accept_input_instrumentation": cs.input_evidence(input_cases(), "b" * 64)} if form == "tv" else {}
+    return extra | {"head_sha": "a" * 40, "run_url": "u", "form_factor": form, "observed_device": observed, "launcher": cs.launcher_evidence(form),
             "release_build": {"version_code": "1", "version_name": "0.1.0", "variant": "release", "debuggable": False,
                               "signer": cs.TEST_SIGNER, "play_build": False, "test_certificate_sha256": "1" * 64,
                               "unsigned_apk_sha256": "2" * 64, "signed_apk_sha256": "3" * 64,
@@ -1160,6 +1251,13 @@ class AttestationTests(unittest.TestCase):
         self.refused("tv", lambda r, s, d: rec(s).__setitem__("delivered_repeat", True))        # no extra claims
         self.refused("tv", lambda r, s, d: rec(s)["cases"][0].__setitem__("dwell", "under 1 s"))
         self.refused("tv", lambda r, s, d: s["tv-accept-after-right-center.png"].pop("accept_command"))
+
+    def test_the_tv_record_alone_carries_consistent_input_instrumentation(self):
+        self.refused("tv", lambda r, s, d: r.pop("accept_input_instrumentation"))
+        self.refused("phone", lambda r, s, d: r.__setitem__("accept_input_instrumentation", {}))
+        self.refused("tv", lambda r, s, d: r["accept_input_instrumentation"]["passed"].append("directional"))
+        self.refused("tv", lambda r, s, d: r["accept_input_instrumentation"]["cases"].pop())
+        self.refused("tv", lambda r, s, d: r["accept_input_instrumentation"].__setitem__("test_apk_sha256", "x"))
 
     def test_tv_dialog_answers_must_be_the_remote_keys(self):
         for name in cs.DIALOG_ANSWERS:
