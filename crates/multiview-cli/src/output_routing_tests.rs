@@ -13,6 +13,45 @@ use std::sync::atomic::AtomicUsize;
 
 const CADENCE: Rational = Rational::new(5, 1);
 
+#[test]
+fn formatted_picture_request_borrows_one_submission_without_pinning_the_ring_at_idle() {
+    let meter = Arc::new(FormattedMeter::default());
+    let tap = FormattedTap::new(&meter);
+    let first = BakedTick {
+        tick: 17,
+        canvas: Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap()),
+    };
+    let second = BakedTick {
+        tick: 18,
+        canvas: Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap()),
+    };
+    meter.record(&first);
+    assert_eq!(Arc::strong_count(&first.canvas), 1);
+    drop(tap.request_picture().unwrap());
+    let request = tap.request_picture().unwrap();
+    assert!(request.picture().is_none());
+    assert!(tap.clone().request_picture().is_none());
+    meter.record(&second);
+    for tick in 19..10_019 {
+        meter.record(&BakedTick {
+            tick,
+            canvas: first.canvas.clone(),
+        });
+    }
+    let (tick, picture) = request.picture().unwrap();
+    assert_eq!(tick, 18);
+    assert!(std::ptr::eq(picture, second.canvas.as_ref()));
+    assert_eq!(tap.sample().unwrap().tick, 10_018);
+    assert_eq!(Arc::strong_count(&first.canvas), 1);
+    assert!(tap.request_picture().is_none());
+    drop(request);
+    assert_eq!(Arc::strong_count(&second.canvas), 1);
+    let pending = tap.request_picture().unwrap();
+    drop(meter);
+    assert!(pending.picture().is_none());
+    assert!(tap.request_picture().is_none());
+}
+
 /// A fake live encoder: one packet per tick, keyframe when forced or first.
 struct FakeEnc {
     forced: bool,

@@ -462,10 +462,12 @@ pub(crate) struct FormattedMeter {
     sequence: AtomicU64,
     tick: AtomicU64,
     dimensions: AtomicU64,
+    requested: AtomicBool,
+    reader: std::sync::Mutex<std::sync::Weak<std::sync::OnceLock<BakedTick>>>,
 }
 
 impl FormattedMeter {
-    /// Single worker writer. Do not pin the encoder input or its ring.
+    /// Single encoder worker writer. Metering alone never pins a picture.
     pub(crate) fn record(&self, item: &BakedTick) {
         self.sequence.fetch_add(1, Ordering::SeqCst);
         self.tick.store(item.tick, Ordering::SeqCst);
@@ -474,6 +476,34 @@ impl FormattedMeter {
             Ordering::SeqCst,
         );
         self.sequence.fetch_add(1, Ordering::SeqCst);
+        if self.requested.load(Ordering::Acquire) {
+            // Contention simply defers the optional sample. Never execute
+            // consumer code, wait for a reader, or allocate a picture here.
+            if let Ok(reader) = self.reader.try_lock() {
+                self.requested.store(false, Ordering::Release);
+                if let Some(reply) = reader.upgrade() {
+                    let _ = reply.set(BakedTick {
+                        tick: item.tick,
+                        canvas: Arc::clone(&item.canvas),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// One optional sample of an encoder worker's successful submission. All
+/// consumers of this request borrow the same picture; dropping the last
+/// handle cancels an unanswered request or releases its one ring reference.
+#[derive(Clone)]
+pub struct FormattedPictureRequest(Arc<std::sync::OnceLock<BakedTick>>);
+
+impl FormattedPictureRequest {
+    /// Absolute submission tick and exact immutable input, never a decode
+    /// of the output packets. Returns immediately, including on worker exit.
+    #[must_use]
+    pub fn picture(&self) -> Option<(u64, &Nv12Image)> {
+        self.0.get().map(|item| (item.tick, item.canvas.as_ref()))
     }
 }
 
@@ -489,6 +519,23 @@ impl PartialEq for FormattedTap {
 impl Eq for FormattedTap {}
 
 impl FormattedTap {
+    /// Request the next available submitted picture off clock. At most one
+    /// outstanding sample per worker, including across identical outputs.
+    /// A busy or retired tap refuses instead of queueing. The caller must
+    /// check the landed tap identity again before using a delayed answer.
+    #[must_use]
+    pub fn request_picture(&self) -> Option<FormattedPictureRequest> {
+        let meter = self.0.upgrade()?;
+        let mut reader = meter.reader.try_lock().ok()?;
+        if reader.strong_count() != 0 {
+            return None;
+        }
+        let reply = Arc::new(std::sync::OnceLock::new());
+        *reader = Arc::downgrade(&reply);
+        meter.requested.store(true, Ordering::Release);
+        Some(FormattedPictureRequest(reply))
+    }
+
     pub(crate) fn new(meter: &Arc<FormattedMeter>) -> Self {
         Self(Arc::downgrade(meter))
     }

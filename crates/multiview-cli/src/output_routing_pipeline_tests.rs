@@ -1399,6 +1399,36 @@ fn assert_reset_tap(handle: &super::OutputRoutingHandle, shared: &super::Formatt
 }
 
 #[test]
+fn preencode_request_returns_real_converted_worker_picture() {
+    let run = drive_full(
+        MIXED_FORMAT_CONFIG,
+        false,
+        false,
+        "route_preencode_picture",
+        35,
+        |slot| {
+            let handle = wait_for("routing", Duration::from_secs(10), || slot.load());
+            let tap = wait_for("formatted worker", Duration::from_secs(5), || {
+                let routes = handle.snapshot();
+                let tap = &routes.outputs[1].formatted;
+                tap.sample().map(|_| tap.clone())
+            });
+            let request = tap.request_picture().expect("idle worker");
+            let (tick, picture) = wait_for("converted submission", Duration::from_secs(5), || {
+                request.picture()
+            });
+            assert_eq!((picture.width(), picture.height()), (32, 64));
+            assert_eq!(handle.snapshot().outputs[1].formatted, tap);
+            let latest = wait_for("stable submission meter", Duration::from_secs(5), || {
+                tap.sample()
+            });
+            assert!(latest.tick >= tick);
+        },
+    );
+    assert_eq!(run.frames, 35);
+}
+
+#[test]
 fn formatted_taps_follow_real_encoder_input_and_retire_with_workers() {
     use multiview_control::output_routing::OutputRouting;
     let run = drive_full(
