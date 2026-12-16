@@ -32,10 +32,10 @@ pub(crate) fn may_patch_output(principal: &Principal, output: &str) -> bool {
     super::output_routing::authorize_output_end(principal, output).is_ok()
 }
 
-/// A set member needs a picture; a single destination can change only audio.
-pub(super) struct OutputPatch<V = VideoFeed> {
+/// An output patch changes one or both media; omitted slots stay untouched.
+pub(super) struct OutputPatch {
     pub output: String,
-    pub video: V,
+    pub video: Option<VideoFeed>,
     pub audio: Option<AudioFeed>,
 }
 
@@ -76,24 +76,6 @@ fn video_feed(xp: &PatchCrosspoint) -> Result<VideoFeed, Box<Response>> {
     }
 }
 
-type SinglePatch = OutputPatch<Option<VideoFeed>>;
-
-pub(super) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
-    let patch = single_shape(req)?;
-    let Some(video) = patch.video else {
-        return Err(Box::new(problem(
-            422,
-            "slot-medium-mismatch",
-            "a set requires a video crosspoint for each output",
-        )));
-    };
-    Ok(OutputPatch {
-        output: patch.output,
-        video,
-        audio: patch.audio,
-    })
-}
-
 fn audio_feed(value: &Value) -> Result<AudioFeed, Box<Response>> {
     if value.as_str() == Some("follow") {
         return Ok(AudioFeed::Follow);
@@ -114,7 +96,7 @@ fn audio_feed(value: &Value) -> Result<AudioFeed, Box<Response>> {
         })
 }
 
-pub(super) fn single_shape(req: &PatchRequest) -> Result<SinglePatch, Box<Response>> {
+pub(super) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
     let mut output: Option<&str> = None;
     let mut video: Option<VideoFeed> = None;
     let mut audio = None;
@@ -204,7 +186,7 @@ pub(super) fn single_shape(req: &PatchRequest) -> Result<SinglePatch, Box<Respon
             "an output patch needs its video slot 0 (audio slot 0 follow rides it)",
         )));
     };
-    Ok(SinglePatch {
+    Ok(OutputPatch {
         output: output.to_owned(),
         video,
         audio,
@@ -337,24 +319,6 @@ pub(super) fn plan(
         principal,
         req,
         &patch.output,
-        Some(&patch.video),
-        patch.audio.as_ref(),
-        layout,
-    )
-}
-
-pub(super) fn single_plan(
-    state: &AppState,
-    principal: &Principal,
-    req: &PatchRequest,
-    patch: &SinglePatch,
-    layout: Option<&super::output_routing::LayoutRead>,
-) -> ControlResult<Result<PatchPlan, Response>> {
-    plan_slots(
-        state,
-        principal,
-        req,
-        &patch.output,
         patch.video.as_ref(),
         patch.audio.as_ref(),
         layout,
@@ -443,7 +407,7 @@ pub(super) fn take(
     state: &AppState,
     principal: &Principal,
     idem: &IdempotencyKey,
-    patch: &SinglePatch,
+    patch: &OutputPatch,
     layout: Option<&super::output_routing::LayoutRead>,
 ) -> ControlResult<Result<String, Response>> {
     if idem.0.as_deref().is_none_or(|k| k.trim().is_empty()) {

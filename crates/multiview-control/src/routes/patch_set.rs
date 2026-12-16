@@ -305,7 +305,7 @@ pub(crate) fn plan_set(
     let mut encoders: Vec<String> = Vec::new();
     let mut global = None;
     for (sub, patch) in &shaped.outputs {
-        let layout = layout_for(&patch.video, layouts);
+        let layout = patch.video.as_ref().and_then(|v| layout_for(v, layouts));
         let plan = match super::patch_output::plan(state, principal, sub, patch, layout)? {
             Ok(plan) => plan,
             Err(response) => return Ok(response),
@@ -313,7 +313,7 @@ pub(crate) fn plan_set(
         can_take &= plan.can_take;
         for (xp, member) in sub.crosspoints.iter().zip(&plan.crosspoints) {
             if let Some(cost) = member.cost.as_ref().filter(|c| c.new_encoders == 1) {
-                let feed = RoutedFeed::of(&patch.video);
+                let feed = patch.video.as_ref().and_then(RoutedFeed::of);
                 let output = output_of(state, &patch.output)?;
                 if let (Some(feed), Some(output)) = (feed, output) {
                     let key = encoder_key(state, &output.id(), &feed);
@@ -383,7 +383,7 @@ fn live_sessions(state: &AppState) -> Option<(usize, usize)> {
 struct ReadyOutput {
     api_id: String,
     config_id: String,
-    feed: RoutedFeed,
+    feed: Option<RoutedFeed>,
     layout: Option<LayoutBody>,
     audio: Option<RoutedAudio>,
     new_encoder: Option<String>,
@@ -409,30 +409,37 @@ fn ready_output(
         });
     };
     let config_id = output.id();
-    let (feed, layout) = match resolve_feed(
-        state,
-        principal,
-        &patch.video,
-        layout_for(&patch.video, layouts),
-    )? {
-        Ok(found) => found,
-        Err((status, kind, detail)) => {
-            return Ok(Err(refusal_problem(status, kind, detail)));
+    let (feed, layout) = if let Some(video) = patch.video.as_ref() {
+        match resolve_feed(state, principal, video, layout_for(video, layouts))? {
+            Ok((feed, layout)) => (Some(feed), layout),
+            Err((status, kind, detail)) => return Ok(Err(refusal_problem(status, kind, detail))),
         }
+    } else {
+        (None, None)
     };
     let audio = if let Some(choice) = &patch.audio {
         let resolved = match super::output_routing::resolve_audio(state, &output, choice)? {
             Ok(audio) => audio,
             Err((response, _)) => return Ok(Err(response)),
         };
-        if let Some(refused) = audio_gate(control, &config_id, Some(&feed), &resolved) {
+        if let Some(refused) = audio_gate(control, &config_id, feed.as_ref(), &resolved) {
             return Ok(Err(refused));
         }
         Some(resolved)
     } else {
         None
     };
-    let cost = match control.routing.plan(&config_id, &feed) {
+    let Some(video) = feed.as_ref() else {
+        return Ok(Ok(ReadyOutput {
+            api_id: patch.output.clone(),
+            config_id,
+            feed: None,
+            layout: None,
+            audio,
+            new_encoder: None,
+        }));
+    };
+    let cost = match control.routing.plan(&config_id, video) {
         Ok(cost) if cost.fits() => cost,
         Ok(cost) => {
             return Ok(Err(refusal_problem(
@@ -476,7 +483,7 @@ fn ready_output(
         api_id: patch.output.clone(),
         new_encoder: cost
             .needs_encoder
-            .then(|| encoder_key(state, &config_id, &feed)),
+            .then(|| encoder_key(state, &config_id, video)),
         config_id,
         feed,
         layout,
@@ -732,7 +739,7 @@ pub(crate) fn take_set(
             .map(|o| OutputTakeRequest {
                 operation_id: op.to_string(),
                 output: o.config_id.clone(),
-                video: Some(o.feed.clone()),
+                video: o.feed.clone(),
                 audio: o.audio.clone(),
                 layout: o.layout.clone(),
                 principal: principal.key_id.clone(),
@@ -773,7 +780,7 @@ pub(crate) fn take_set(
             "operation_id": op.to_string(),
             "mixer_inputs": mixer.as_ref().map_or(0, |m| m.members.len()),
             "outputs": outputs.iter().map(|o| Value::String(o.api_id.clone())).collect::<Vec<_>>(),
-            "feeds": outputs.iter().map(|o| Value::String(o.feed.bus_name())).collect::<Vec<_>>(),
+            "feeds": outputs.iter().map(|o| o.feed.as_ref().map(RoutedFeed::bus_name)).collect::<Vec<_>>(),
         })),
     );
     Ok(Ok(op.to_string()))
@@ -827,8 +834,11 @@ pub(crate) fn validate_stored(
         if output_of(state, &patch.output)?.is_none() {
             return refuse(format!("unknown output {:?}", patch.output));
         }
-        if let VideoFeed::Layout(id) = &patch.video {
-            if layout_for(&patch.video, layouts)
+        if let Some(VideoFeed::Layout(id)) = &patch.video {
+            if patch
+                .video
+                .as_ref()
+                .and_then(|v| layout_for(v, layouts))
                 .and_then(|l| l.body.as_ref())
                 .is_none()
             {

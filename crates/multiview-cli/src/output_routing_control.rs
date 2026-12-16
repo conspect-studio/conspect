@@ -717,10 +717,6 @@ impl OutputRouting for OutputRoutingAdapter {
         let handle = self.handle().ok_or(TakeSubmitError::Busy)?;
         let mut members = Vec::with_capacity(set.members.len());
         for member in set.members {
-            // A set member always moves video (audio rides the video move).
-            if member.video.is_none() {
-                return Err(TakeSubmitError::Unroutable);
-            }
             members.push(engine_take(&handle, member)?);
         }
         handle

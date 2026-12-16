@@ -711,13 +711,12 @@ pub(crate) async fn plan_request(
         return super::patch_set::plan_set(state, principal, req, &layouts);
     }
     if super::patch_output::has_output(req) {
-        let patch = match super::patch_output::single_shape(req) {
+        let patch = match super::patch_output::shape(req) {
             Ok(patch) => patch,
             Err(response) => return Ok(*response),
         };
         return Ok(
-            match super::patch_output::single_plan(state, principal, req, &patch, layouts.first())?
-            {
+            match super::patch_output::plan(state, principal, req, &patch, layouts.first())? {
                 Ok(plan) => (StatusCode::OK, Json(plan)).into_response(),
                 Err(response) => response,
             },
@@ -797,7 +796,7 @@ pub(crate) async fn take_patch(
         );
     }
     if super::patch_output::has_output(&req) {
-        let patch = match super::patch_output::single_shape(&req) {
+        let patch = match super::patch_output::shape(&req) {
             Ok(patch) => patch,
             Err(response) => return Ok(*response),
         };

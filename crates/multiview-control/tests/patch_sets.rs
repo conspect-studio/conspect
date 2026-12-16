@@ -456,6 +456,35 @@ fn store_layout(rig: &Rig, id: &str, right: &str) {
 /// switcher `PatchArmed` and one `try_take_set` with every output member,
 /// sharing one arm; the plan reports every member and the set's cost.
 #[tokio::test]
+async fn audio_only_set_never_synthesizes_a_video_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let mut audio = follow(0);
+    audio["source"] = bars();
+    let body = set(vec![audio, follow(1)]);
+    let response = send(
+        &rig.router,
+        post("/api/v1/patch/plan", OPERATOR_TOKEN, None, &body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let plan = body_json(response).await;
+    assert_eq!(plan["set"]["new_encoders"], 0);
+    assert_eq!(plan["can_take"], true);
+    assert_eq!(
+        take(&rig, OPERATOR_TOKEN, "sound", &body).await.0,
+        StatusCode::ACCEPTED
+    );
+    let sets = rig.fake.sets();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].members.len(), 2);
+    assert!(sets[0]
+        .members
+        .iter()
+        .all(|m| m.video.is_none() && m.audio.is_some()));
+}
+
+#[tokio::test]
 async fn distinct_audio_choices_survive_one_atomic_video_set() {
     use multiview_control::output_routing::RoutedAudio;
     let dir = tempfile::tempdir().unwrap();

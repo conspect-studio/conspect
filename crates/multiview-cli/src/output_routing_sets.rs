@@ -417,7 +417,7 @@ impl OutputRouter {
             let stale =
                 matches!(&m.bus, Some(PictureBus::Layout(l)) if self.layout_take_is_stale(l));
             routable &= index < self.outputs.len()
-                && m.bus.is_some()
+                && (m.bus.is_some() || m.audio.is_some())
                 && (!needs_switcher || self.cfg.has_preview)
                 && audio_ok
                 && !stale
@@ -572,10 +572,20 @@ impl OutputRouter {
                 self.pass_take_started(index, bus);
             }
             if let Some(out) = self.outputs.get_mut(index) {
+                // An audio-only take pins the current key for preflight but
+                // does not acquire its video bus or change its owner.
+                let phase = if m.bus.is_none() {
+                    if let Some(audio) = self.audio.as_mut() {
+                        audio.admit(index, &out.bus, m.audio.as_ref(), tick, dispatcher);
+                    }
+                    Phase::Ready { key: out.key }
+                } else {
+                    Phase::Priming
+                };
                 out.pending = Some(Pending {
                     take: m,
                     started: tick,
-                    phase: Phase::Priming,
+                    phase,
                     group: Some(id),
                 });
             }
@@ -961,6 +971,15 @@ impl OutputRouter {
                 );
             }
         }
+        // A fallback since admission must never turn a stay into a video
+        // move back to an obsolete key. Refuse before the mixer can arm.
+        if pending.iter().any(|&(i, phase)| self.outputs.get(i).is_some_and(|out| {
+            out.pending.as_ref().is_some_and(|p| p.take.bus.is_none())
+                && matches!(phase, Phase::Ready { key } if key != out.key || dispatcher.is_key_failed(key))
+        })) {
+            self.end_set(id, TakeResult::Refused(RefuseReason::EncoderNotReady), tick, dispatcher);
+            return;
+        }
         // Members that move (a no-op member already reads its key).
         let moves: Vec<(usize, usize)> = pending
             .iter()
@@ -994,13 +1013,16 @@ impl OutputRouter {
         for &(i, p) in pending {
             let Phase::Ready { key } = p else { continue };
             let Some((current_key, bus, choice)) = self.outputs.get(i).and_then(|o| {
-                o.pending
-                    .as_ref()
-                    .map(|p| (o.key, p.take.bus.clone(), p.take.audio.clone()))
+                o.pending.as_ref().map(|p| {
+                    (
+                        o.key,
+                        p.take.bus.clone().unwrap_or_else(|| o.bus.clone()),
+                        p.take.audio.clone(),
+                    )
+                })
             }) else {
                 continue;
             };
-            let bus = bus.unwrap_or(PictureBus::Program);
             if current_key == key && choice.is_none() {
                 continue;
             }
@@ -1086,8 +1108,15 @@ impl OutputRouter {
             let (bus, choice) = self
                 .outputs
                 .get(index)
-                .and_then(|o| o.pending.as_ref())
-                .map_or((None, None), |p| (p.take.bus.clone(), p.take.audio.clone()));
+                .and_then(|o| {
+                    o.pending.as_ref().map(|p| {
+                        (
+                            Some(p.take.bus.clone().unwrap_or_else(|| o.bus.clone())),
+                            p.take.audio.clone(),
+                        )
+                    })
+                })
+                .unwrap_or_default();
             if let Some(p) = self.outputs.get_mut(index).and_then(|o| o.pending.as_mut()) {
                 p.phase = Phase::Moving(key);
             }

@@ -8555,6 +8555,65 @@ fn a_format_mismatch_is_found_before_the_set_is_proposed() {
     assert_eq!(x.d.move_groups(), 0);
 }
 
+#[test]
+fn atomic_audio_only_stays_on_current_picture_and_fades_at_commit() {
+    let mut x = audio_harness(
+        3,
+        CADENCE,
+        Box::new(|_| panic!("audio-only must not open a video encoder")),
+    );
+    let mut t = x.run(0, 4);
+    let arm = Arc::new(SetArm::new());
+    assert!(arm.switcher_ready());
+    let mut set = take_set("audio-only", "p", &[(1, src()), (2, src())], Some(&arm));
+    for member in &mut set.members {
+        member.bus = None;
+        member.audio = Some(bars_src());
+    }
+    x.h.try_take_set(set).unwrap();
+    let mut outcomes = Vec::new();
+    for _ in 0..120 {
+        x.tick(t);
+        clock_composes(&arm, t);
+        outcomes.extend(x.outcomes.try_iter());
+        t += 1;
+        if outcomes.len() >= 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        arm.state(),
+        ArmState::Committed,
+        "reason={:?}, outcomes={:?}",
+        arm.reason(),
+        outcomes
+            .iter()
+            .map(|o| (o.output_index, o.tick, o.outcome))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(outcomes.len(), 2);
+    for output in [1, 2] {
+        assert!(outcomes.iter().any(|o| o.output_index == output
+            && o.tick == arm.tick()
+            && o.outcome == TakeResult::Applied
+            && o.audio == Some(bars_src())));
+        assert_eq!(x.d.binding_video_key(output), Some(0));
+        let moves: Vec<_> = x
+            .tap
+            .lock()
+            .unwrap()
+            .moves
+            .iter()
+            .filter(|m| m.0 == output)
+            .map(|m| m.1)
+            .collect();
+        assert_eq!(
+            moves,
+            vec![grid_ceil(x.clock.total_at(arm.tick()), AAC_FRAME_SAMPLES)]
+        );
+    }
+}
+
 /// A-3: a member already on its video bus carrying an audio change switches
 /// that audio at the set's `T`, inside the shared decision.
 #[test]
