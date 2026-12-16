@@ -457,6 +457,55 @@ fn typed_cell(id: &str) -> Value {
 }
 
 #[tokio::test]
+async fn reviewed_cell_plans_show_only_the_selected_owner_in_request_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "secret");
+    let direct = set(vec![video(0, typed_cell("l")), follow(0)]);
+    let multi = set(vec![
+        video(1, typed_cell("r")),
+        follow(1),
+        video(0, typed_cell("l")),
+    ]);
+    let salvo = json!({"id":"news","patch":multi["crosspoints"]});
+    assert_eq!(
+        send(&rig.router, put_salvo(OPERATOR_TOKEN, "news", &salvo))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    for (path, body, owners) in [
+        ("/api/v1/patch/plan", direct, vec![Some("bars"), None]),
+        (
+            "/api/v1/patch/plan",
+            multi,
+            vec![Some("secret"), None, Some("bars")],
+        ),
+        (
+            "/api/v1/salvos/news/plan",
+            json!({}),
+            vec![Some("secret"), None, Some("bars")],
+        ),
+    ] {
+        let result = send(&rig.router, post(path, OPERATOR_TOKEN, None, &body)).await;
+        assert!(result.headers().contains_key("x-cell-plan"));
+        let plan = body_json(result).await;
+        let rows = plan["crosspoints"].as_array().unwrap();
+        assert_eq!(rows.len(), owners.len());
+        if owners.len() == 2 {
+            assert!(!plan.to_string().contains("secret"));
+        }
+        for (row, owner) in rows.iter().zip(owners) {
+            assert_eq!(
+                row.get("cell_owner"),
+                owner.map(Value::from).as_ref(),
+                "{plan}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn typed_cell_set_counts_the_bound_encoder_once_and_links_follow() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));

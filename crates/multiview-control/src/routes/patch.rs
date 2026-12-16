@@ -189,6 +189,10 @@ pub struct SlotCost {
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PlannedCrosspoint {
+    /// Authorized source id resolved from a video cell in this plan. Compare
+    /// with the reviewed selection before echoing X-Cell-Plan on take.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell_owner: Option<String>,
     /// The destination as requested.
     pub destination: PatchDestination,
     /// The path this crosspoint takes: `mixer-input`, `P0`, `P1`, `P2`, `P3`
@@ -581,6 +585,7 @@ pub(crate) fn check(
             first_refusal.clone_from(&refusal);
         }
         planned.push(PlannedCrosspoint {
+            cell_owner: None,
             destination: xp.destination.clone(),
             path: "mixer-input",
             passthrough: None,

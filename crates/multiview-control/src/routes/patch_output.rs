@@ -350,6 +350,12 @@ fn video_plan(
     for xp in &req.crosspoints {
         let video = xp.plane == "video";
         crosspoints.push(PlannedCrosspoint {
+            cell_owner: match &owner {
+                Some(crate::output_routing::RoutedFeed::Cell(binding)) if video => {
+                    Some(binding.input.clone())
+                }
+                _ => None,
+            },
             destination: xp.destination.clone(),
             path: if video { planned_path } else { "follow" },
             passthrough: if video { passthrough.clone() } else { None },
@@ -411,6 +417,7 @@ fn plan_slots(
                     .crosspoints
                     .iter()
                     .map(|xp| PlannedCrosspoint {
+                        cell_owner: None,
                         destination: xp.destination.clone(),
                         path: "follow",
                         passthrough: None,

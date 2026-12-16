@@ -232,6 +232,7 @@ pub(crate) fn plan(
             .and_then(|i| checked.per_slot.get(i).cloned())
             .unwrap_or((None, None));
         crosspoints.push(PlannedCrosspoint {
+            cell_owner: None,
             destination: xp.destination.clone(),
             path: "subtitle",
             on_air: false,

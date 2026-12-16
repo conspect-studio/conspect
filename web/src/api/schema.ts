@@ -8412,6 +8412,11 @@ export interface components {
         Plane: "video" | "audio" | "subtitle" | "event" | "metadata" | "timecode";
         /** @description One planned crosspoint. */
         PlannedCrosspoint: {
+            /**
+             * @description Authorized source id resolved from a video cell in this plan. Compare
+             *     with the reviewed selection before echoing X-Cell-Plan on take.
+             */
+            cell_owner?: string | null;
             cost?: components["schemas"]["SlotCost"] | null;
             /** @description The destination as requested. */
             destination: components["schemas"]["PatchDestination"];

@@ -24492,6 +24492,13 @@
           "on_air"
         ],
         "properties": {
+          "cell_owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Authorized source id resolved from a video cell in this plan. Compare\nwith the reviewed selection before echoing X-Cell-Plan on take."
+          },
           "cost": {
             "oneOf": [
               {
