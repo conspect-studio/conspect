@@ -17,6 +17,7 @@ use crate::repository::{LayoutInput, LAYOUT_KIND};
 use crate::state::AppState;
 
 struct Entry {
+    work: Option<crate::output_routing::PictureWork>,
     label: String,
     consumers: BTreeSet<Bus>,
     selectable: bool,
@@ -26,6 +27,7 @@ type Inventory = BTreeMap<Bus, Entry>;
 
 fn entry(label: String, selectable: bool) -> Entry {
     Entry {
+        work: None,
         label,
         selectable,
         consumers: BTreeSet::new(),
@@ -123,6 +125,9 @@ fn source_entries(state: &AppState, principal: &Principal) -> ControlResult<Inve
 #[derive(serde::Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub(crate) struct BusEntry {
+    /// Shared auxiliary feed totals, not additive across outputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    work: Option<crate::output_routing::PictureWork>,
     address: Bus,
     label: String,
     consumers: BTreeSet<Bus>,
@@ -195,6 +200,7 @@ pub(crate) async fn inventory(
     let buses = entries
         .into_iter()
         .map(|(address, row)| BusEntry {
+            work: row.work,
             address,
             label: row.label,
             consumers: row.consumers,
@@ -296,10 +302,11 @@ fn add_outputs(
     entries: &mut Inventory,
 ) -> ControlResult<()> {
     use crate::output_routing::RoutedFeed;
+    let mut work = std::collections::HashMap::new();
     let live = state
         .output_routing
         .as_ref()
-        .and_then(|c| c.routing.snapshot());
+        .and_then(|c| c.routing.snapshot_with_work(Some(&mut work)));
     let outputs = crate::boot_model::accepted_resources(state, "outputs")?
         .map_or_else(|| state.outputs.list(), Ok)?;
     for output in outputs {
@@ -342,10 +349,12 @@ fn add_outputs(
             }
             _ => None,
         };
+        let mut video = entry(id, false);
         if let Some(row) = upstream.and_then(|key| entries.get_mut(&key)) {
             row.consumers.insert(address.clone());
+            video.work = work.get(&body.id()).copied();
         }
-        entries.insert(address, entry(id, false));
+        entries.insert(address, video);
     }
     Ok(())
 }

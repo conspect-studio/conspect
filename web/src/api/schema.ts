@@ -4748,6 +4748,7 @@ export interface components {
             label: string;
             /** @description True if this address may be used for a layout video binding. */
             selectable: boolean;
+            work?: components["schemas"]["PictureWork"] | null;
         };
         BusInventory: {
             buses: components["schemas"]["BusEntry"][];
@@ -8209,6 +8210,63 @@ export interface components {
              * @description Ticks recorded in the window.
              */
             window_ticks: number;
+        };
+        /**
+         * @description Diagnostic sample of a shared auxiliary picture feed, before any encoder
+         *     worker conversion. Counts are approximate slot-lifetime totals, not per
+         *     consumer charges. Neither frames sent nor encoded packets are inferred.
+         */
+        PictureWork: {
+            /**
+             * Format: int64
+             * @description Successful layout overlay bakes.
+             */
+            baked: number;
+            /**
+             * Format: int64
+             * @description Layout cell box-filter operations actually performed.
+             */
+            box_blits: number;
+            /**
+             * Format: int64
+             * @description Source or preview fits actually performed.
+             */
+            fitted: number;
+            /**
+             * Format: int64
+             * @description Layout compositions forwarding a whole surface before overlays.
+             */
+            forwarded: number;
+            /**
+             * Format: int32
+             * @description Feed height.
+             */
+            height: number;
+            /**
+             * Format: int64
+             * @description Frames published, including shared frames.
+             */
+            published: number;
+            /**
+             * Format: int64
+             * @description Whole-picture cache hits, excluding individual cell hits.
+             */
+            reused: number;
+            /**
+             * Format: int64
+             * @description Layout cells using an existing fitted surface.
+             */
+            shared_cells: number;
+            /**
+             * Format: int64
+             * @description Most recent published output tick.
+             */
+            tick: number;
+            /**
+             * Format: int32
+             * @description Feed width, not necessarily the encoded width.
+             */
+            width: number;
         };
         /**
          * @description `OpenAPI` mirror of `multiview_config::placement::PinVendor`.

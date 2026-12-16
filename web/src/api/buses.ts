@@ -44,9 +44,18 @@ function isBusAddress(value: unknown): value is BusAddress {
     : tap.stage === 'auto' || tap.stage === 'original' || tap.stage === 'formatted' || tap.stage === 'encoded';
 }
 
+function isPictureWork(value: unknown): value is components['schemas']['PictureWork'] {
+  if (!isRecord(value)) return false;
+  return ['tick', 'width', 'height', 'published', 'fitted', 'reused', 'shared_cells', 'box_blits', 'forwarded', 'baked'].every((key) => {
+    const count = value[key];
+    return typeof count === 'number' && Number.isSafeInteger(count) && count >= (key === 'width' || key === 'height' ? 1 : 0);
+  });
+}
+
 function parseBusEntry(value: unknown): BusEntry | undefined {
   if (!isRecord(value) || !isBusAddress(value.address) || typeof value.label !== 'string' || typeof value.selectable !== 'boolean' || !Array.isArray(value.consumers) || !value.consumers.every(isBusAddress)) return undefined;
-  return { address: value.address, label: value.label, selectable: value.selectable, consumers: value.consumers };
+  return { address: value.address, label: value.label, selectable: value.selectable, consumers: value.consumers,
+    ...(isPictureWork(value.work) ? { work: value.work } : {}) };
 }
 
 export async function getBuses(client: MultiviewApiClient): Promise<readonly BusEntry[]> {

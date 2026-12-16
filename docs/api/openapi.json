@@ -16817,6 +16817,17 @@
           "selectable": {
             "type": "boolean",
             "description": "True if this address may be used for a layout video binding."
+          },
+          "work": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PictureWork",
+                "description": "Shared auxiliary feed totals, not additive across outputs."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -23971,6 +23982,84 @@
             "type": "integer",
             "format": "int64",
             "description": "Ticks recorded in the window.",
+            "minimum": 0
+          }
+        }
+      },
+      "PictureWork": {
+        "type": "object",
+        "description": "Diagnostic sample of a shared auxiliary picture feed, before any encoder\nworker conversion. Counts are approximate slot-lifetime totals, not per\nconsumer charges. Neither frames sent nor encoded packets are inferred.",
+        "required": [
+          "tick",
+          "width",
+          "height",
+          "published",
+          "fitted",
+          "reused",
+          "shared_cells",
+          "box_blits",
+          "forwarded",
+          "baked"
+        ],
+        "properties": {
+          "baked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Successful layout overlay bakes.",
+            "minimum": 0
+          },
+          "box_blits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Layout cell box-filter operations actually performed.",
+            "minimum": 0
+          },
+          "fitted": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Source or preview fits actually performed.",
+            "minimum": 0
+          },
+          "forwarded": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Layout compositions forwarding a whole surface before overlays.",
+            "minimum": 0
+          },
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Feed height.",
+            "minimum": 0
+          },
+          "published": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Frames published, including shared frames.",
+            "minimum": 0
+          },
+          "reused": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Whole-picture cache hits, excluding individual cell hits.",
+            "minimum": 0
+          },
+          "shared_cells": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Layout cells using an existing fitted surface.",
+            "minimum": 0
+          },
+          "tick": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Most recent published output tick.",
+            "minimum": 0
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Feed width, not necessarily the encoded width.",
             "minimum": 0
           }
         }

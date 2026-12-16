@@ -416,9 +416,28 @@ pub struct PendingView {
     pub held_ticks: u64,
 }
 
+/// Identity of the exact landed feed, without pinning a retired surface or
+/// looking up a replacement with the same name after a reset.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WorkSlot(std::sync::Weak<PictureBusSlot>);
+
+impl PartialEq for WorkSlot {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+impl Eq for WorkSlot {}
+
+impl WorkSlot {
+    pub(crate) fn sample(&self) -> Option<multiview_control::output_routing::PictureWork> {
+        self.0.upgrade()?.work()
+    }
+}
+
 /// One output's routing state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRouteView {
+    pub(crate) work_slot: WorkSlot,
     /// Current bus name (`program`, `preview`, `clean`, `src:<id>`,
     /// `aux:<layout>`).
     pub bus: String,
@@ -4455,6 +4474,14 @@ impl OutputRouter {
             .iter()
             .enumerate()
             .map(|(i, o)| OutputRouteView {
+                work_slot: if aux_composed(&o.bus) && !self.pass.on_key(i, o.key) {
+                    self.feeds
+                        .get(&self.feed_key(i, &o.bus))
+                        .map(|feed| WorkSlot(Arc::downgrade(&feed.slot)))
+                        .unwrap_or_default()
+                } else {
+                    WorkSlot::default()
+                },
                 bus: o.bus.as_str().into_owned(),
                 key: format!("{}/{}", o.bus.as_str(), o.key),
                 since_tick: o.since,

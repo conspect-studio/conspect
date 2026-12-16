@@ -304,6 +304,25 @@ impl OutputRouting for Fake {
     fn snapshot(&self) -> Option<RoutingLive> {
         self.state.lock().unwrap().live.clone()
     }
+    fn snapshot_with_work(
+        &self,
+        work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
+    ) -> Option<RoutingLive> {
+        if let Some(work) = work {
+            work.insert(
+                OUT_B.into(),
+                multiview_control::output_routing::PictureWork {
+                    tick: 42,
+                    width: 1920,
+                    height: 1080,
+                    fitted: 17,
+                    published: 23,
+                    ..Default::default()
+                },
+            );
+        }
+        self.snapshot()
+    }
     fn subscribe_outcomes(&self) -> Option<Receiver<OutputOutcome>> {
         self.rx.lock().unwrap().take()
     }
@@ -394,6 +413,45 @@ async fn take(rig: &Rig, token: &str, key: &str, body: Value) -> (StatusCode, Va
 
 fn alias(output: &str, feed: Value) -> Value {
     json!({ "target": {"kind": "output", "output": output, "stream": "video"}, "feed": feed })
+}
+
+#[tokio::test]
+async fn picture_work_requires_both_output_and_upstream_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+        outputs: HashMap::from([(
+            OUT_B.into(),
+            OutputLive {
+                bus: "src:secret-cam".into(),
+                since_tick: 7,
+                pending: None,
+                degraded: false,
+                audio: Some("src:bars".into()),
+                pending_audio: None,
+                private_audio: false,
+            },
+        )]),
+        ..RoutingLive::default()
+    });
+    for token in [OPERATOR_TOKEN, TRACK_ONLY, NO_OUTPUT_AXIS] {
+        let inventory = body_json(send(&rig.router, get("/api/v1/buses", token)).await).await;
+        let samples: Vec<_> = inventory["buses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row.get("work").is_some())
+            .collect();
+        if token == OPERATOR_TOKEN {
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0]["address"]["plane"], "video");
+            assert_eq!(samples[0]["address"]["producer"]["id"], "output-1");
+            assert_eq!(samples[0]["work"]["tick"], 42);
+            assert_eq!(samples[0]["work"]["fitted"], 17);
+        } else {
+            assert_eq!(samples.len(), 0);
+        }
+    }
 }
 
 #[tokio::test]

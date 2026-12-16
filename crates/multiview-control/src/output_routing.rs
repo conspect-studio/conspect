@@ -401,6 +401,34 @@ pub enum ReformatSubmitError {
     Busy,
 }
 
+/// Diagnostic sample of a shared auxiliary picture feed, before any encoder
+/// worker conversion. Counts are approximate slot-lifetime totals, not per
+/// consumer charges. Neither frames sent nor encoded packets are inferred.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PictureWork {
+    /// Most recent published output tick.
+    pub tick: u64,
+    /// Feed width, not necessarily the encoded width.
+    pub width: u32,
+    /// Feed height.
+    pub height: u32,
+    /// Frames published, including shared frames.
+    pub published: u64,
+    /// Source or preview fits actually performed.
+    pub fitted: u64,
+    /// Whole-picture cache hits, excluding individual cell hits.
+    pub reused: u64,
+    /// Layout cells using an existing fitted surface.
+    pub shared_cells: u64,
+    /// Layout cell box-filter operations actually performed.
+    pub box_blits: u64,
+    /// Layout compositions forwarding a whole surface before overlays.
+    pub forwarded: u64,
+    /// Successful layout overlay bakes.
+    pub baked: u64,
+}
+
 /// One output's live routing readback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputLive {
@@ -595,6 +623,14 @@ pub trait OutputRouting: Send + Sync {
     }
     /// The latest readback (`None` before a run published one).
     fn snapshot(&self) -> Option<RoutingLive>;
+    /// Sample shared auxiliary feeds by output config id from the same route
+    /// revision. Missing data means unobserved, not zero work.
+    fn snapshot_with_work(
+        &self,
+        _work: Option<&mut HashMap<String, PictureWork>>,
+    ) -> Option<RoutingLive> {
+        self.snapshot()
+    }
     /// The outcome stream; `Some` exactly once.
     fn subscribe_outcomes(&self) -> Option<std::sync::mpsc::Receiver<OutputOutcome>>;
     /// Reset `output` live to its new format / video bitrate (#342 B3):

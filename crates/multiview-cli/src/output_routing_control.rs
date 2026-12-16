@@ -760,11 +760,23 @@ impl OutputRouting for OutputRoutingAdapter {
     }
 
     fn snapshot(&self) -> Option<RoutingLive> {
+        self.snapshot_with_work(None)
+    }
+
+    fn snapshot_with_work(
+        &self,
+        mut work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
+    ) -> Option<RoutingLive> {
         let handle = self.handle()?;
         let snapshot = handle.snapshot();
         let mut outputs = HashMap::new();
         for (run_output, view) in handle.outputs().iter().zip(&snapshot.outputs) {
             if let Some(id) = &run_output.id {
+                if let Some(samples) = work.as_deref_mut() {
+                    if let Some(sample) = view.work_slot.sample() {
+                        samples.insert(id.clone(), sample);
+                    }
+                }
                 outputs.insert(
                     id.clone(),
                     OutputLive {
@@ -994,6 +1006,7 @@ mod tests {
         private: bool,
     ) -> crate::output_routing::OutputRouteView {
         crate::output_routing::OutputRouteView {
+            work_slot: crate::output_routing::WorkSlot::default(),
             bus: bus.to_owned(),
             key: String::new(),
             since_tick: 0,

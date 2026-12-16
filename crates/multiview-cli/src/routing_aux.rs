@@ -174,6 +174,45 @@ pub struct PictureBusSlot {
     pub reused: AtomicU64,
     /// Actual source/preview box-filter operations, excluding identity and cache hits.
     pub fitted: AtomicU64,
+    shared_cells: AtomicU64,
+    box_blits: AtomicU64,
+    forwarded: AtomicU64,
+}
+
+impl PictureBusSlot {
+    /// Sample only on request; never republish routing state on every tick.
+    #[must_use]
+    pub fn work(&self) -> Option<multiview_control::output_routing::PictureWork> {
+        let latest = self.latest.load()?;
+        Some(multiview_control::output_routing::PictureWork {
+            tick: latest.tick,
+            width: latest.frame.width(),
+            height: latest.frame.height(),
+            published: self.composed.load(Ordering::Relaxed),
+            fitted: self.fitted.load(Ordering::Relaxed),
+            reused: self.reused.load(Ordering::Relaxed),
+            shared_cells: self.shared_cells.load(Ordering::Relaxed),
+            box_blits: self.box_blits.load(Ordering::Relaxed),
+            forwarded: self.forwarded.load(Ordering::Relaxed),
+            baked: self.baked.load(Ordering::Relaxed),
+        })
+    }
+
+    fn record_layout(
+        &self,
+        before: crate::aux_layout::LayoutCounters,
+        after: crate::aux_layout::LayoutCounters,
+    ) {
+        for (counter, delta) in [
+            (&self.shared_cells, after.shared_fits - before.shared_fits),
+            (&self.box_blits, after.box_blits - before.box_blits),
+            (&self.forwarded, after.forwarded - before.forwarded),
+        ] {
+            if delta != 0 {
+                counter.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// An output picture format a routed feed is composed at (#342): size and fit.
@@ -1212,11 +1251,13 @@ impl AuxState {
             feed.slot.reused.fetch_add(1, Ordering::Relaxed);
             Arc::clone(&render.picture)
         } else {
+            let before = canvas.counters();
             let Some(picture) = canvas.compose_with_fits(&inputs.stores, tick.pts, |tile, w, h| {
                 cell_fit(&self.fitted, tile, w, h)
             }) else {
                 return;
             };
+            feed.slot.record_layout(before, canvas.counters());
             if shared {
                 self.shared_layouts.insert(
                     layout.body.id.clone(),
@@ -1809,11 +1850,25 @@ mod tests {
         assert_eq!(source.slot.fitted.load(Ordering::Relaxed), 1);
         assert_eq!(counts(&state).shared_fits, 1);
         assert_eq!(counts(&state).box_blits, 0);
+        let work = layout.slot.work().unwrap();
+        assert_eq!((work.tick, work.width, work.height), (0, 1920, 1080));
+        assert_eq!(
+            (work.shared_cells, work.box_blits, work.forwarded),
+            (1, 0, 1)
+        );
+        assert_eq!((work.published, work.fitted, work.reused), (1, 0, 0));
+        assert_eq!(source.slot.work().unwrap().fitted, 1);
         inputs.feeds.store(Arc::new(vec![layout.clone()]));
         state.tick(&inputs, tick(1));
         let standalone = layout.slot.latest.load().unwrap();
         assert_eq!(standalone.tick, 1);
         assert_eq!(counts(&state).box_blits, 1);
+        let work = layout.slot.work().unwrap();
+        assert_eq!((work.tick, work.published), (1, 2));
+        assert_eq!(
+            (work.shared_cells, work.box_blits, work.forwarded),
+            (1, 1, 1)
+        );
         assert!(!Arc::ptr_eq(&hd.frame, &standalone.frame));
         assert!(
             hd.frame == standalone.frame,
