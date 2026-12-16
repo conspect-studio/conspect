@@ -22,6 +22,44 @@ fn video(output: &str, source: Value) -> Value {
 }
 
 #[test]
+fn cell_salvo_preserves_logical_address_only_and_refuses_wrong_taps() {
+    let address = multiview_config::CellFeed {
+        layout: "NewsOne".into(),
+        cell: "left".into(),
+    };
+    let bus = serde_json::to_value(address.clone().into_video_bus()).unwrap();
+    let s = salvo(json!([video("output-0", bus.clone())])).unwrap();
+    s.validate().unwrap();
+    let wire = serde_json::to_value(&s).unwrap();
+    assert_eq!(wire["patch"][0]["source"], json!({"cell":address}));
+    assert_eq!(serde_json::from_value::<Salvo>(wire).unwrap(), s);
+    assert_eq!(
+        toml::from_str::<Salvo>(&toml::to_string(&s).unwrap()).unwrap(),
+        s
+    );
+    for (key, value) in [
+        ("node", json!("remote")),
+        ("plane", json!("audio")),
+        ("track", json!("a")),
+        ("tap", json!({"stage":"encoded"})),
+    ] {
+        let mut bad = bus.clone();
+        bad[key] = value;
+        assert!(salvo(json!([video("output-0", bad)])).is_err());
+    }
+    for (plane, destination) in [
+        ("audio", json!({"output":"output-0"})),
+        ("video", json!({"mixer":"me1","input":1})),
+        ("video", json!({"output":"output-0","slot":1})),
+    ] {
+        let bad =
+            salvo(json!([{"plane":plane,"destination":destination,"source":{"cell":address}}]))
+                .unwrap();
+        assert!(bad.validate().is_err());
+    }
+}
+
+#[test]
 fn every_patch_source_shape_round_trips_exactly() {
     let shapes = [
         json!({"source": "cam"}),

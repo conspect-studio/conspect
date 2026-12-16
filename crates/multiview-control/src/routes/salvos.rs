@@ -180,9 +180,10 @@ pub(crate) async fn put_salvo(
     // principal cannot store a salvo it could not take; then the shape and
     // the outputs/layouts it names (the document validation checks sources
     // and mixer inputs).
-    let patch = if salvo.patch.is_empty() {
-        None
-    } else {
+    // Serialize the bounded library reads with durable edits as well as
+    // the commit: no binding may change between authorization and storage.
+    let _mutation = state.lock_config_mutation().await;
+    if !salvo.patch.is_empty() {
         let req = crate::routes::patch_set::salvo_request(&salvo);
         let layouts =
             match crate::routes::patch::read_patch_layouts(&state, &principal, &req).await? {
@@ -190,14 +191,6 @@ pub(crate) async fn put_salvo(
                 Err(response) => return Ok(response),
             };
         crate::routes::patch::authorize(&principal, &req, &layouts)?;
-        Some((req, layouts))
-    };
-
-    // Review H1: serialize with every other durable config mutation and
-    // commit the desired envelope before the store projection changes.
-    let _mutation = state.lock_config_mutation().await;
-    if let Some((req, layouts)) = patch {
-        // Check the discrete owner against the document we are committing to.
         super::patch_set::validate_stored(&state, &principal, &req, &layouts)?;
     }
     let durable = crate::boot_model::config_value(&salvo)?;

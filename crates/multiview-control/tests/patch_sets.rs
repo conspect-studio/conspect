@@ -1426,6 +1426,80 @@ fn discrete_doc() -> String {
     format!("{}\n[audio]\nsample_rate_hz = 48000\n[[audio.routes]]\ninput_id = \"bars\"\nchannels = {{ kind = \"stereo\" }}\ntarget_track = \"eng\"\n", doc())
 }
 
+#[tokio::test]
+async fn cell_salvo_validates_and_reauthorizes_current_binding_on_recall() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let body = |id| json!({"id":"news","patch":[video(0,typed_cell(id)),follow(0)]});
+    assert_eq!(
+        send(
+            &rig.router,
+            put_salvo(OPERATOR_TOKEN, "news", &body("missing"))
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        send(&rig.router, get_salvo("news")).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&rig.router, put_salvo(OPERATOR_TOKEN, "news", &body("r")))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let read =
+        body_json(send(&rig.router, support::get("/api/v1/salvos/news", LIMITED)).await).await;
+    assert_eq!(
+        read["patch"][0]["source"],
+        json!({"cell":{"layout":"NewsOne","cell":"r"}})
+    );
+    let mut wall = rig
+        .state
+        .repository
+        .get_layout("NewsOne")
+        .unwrap()
+        .layout
+        .body;
+    wall["cells"][1]["source"]["input_id"] = "secret".into();
+    let path = "/api/v1/layouts/NewsOne";
+    let etag = support::etag(&send(&rig.router, support::get(path, OPERATOR_TOKEN)).await).unwrap();
+    let update = support::put_json(
+        path,
+        OPERATOR_TOKEN,
+        Some(&etag),
+        &json!({"name":"NewsOne","body":wall}),
+    );
+    let edited = send(&rig.router, update).await;
+    assert_eq!(
+        edited.status(),
+        StatusCode::OK,
+        "{:?}",
+        body_json(edited).await
+    );
+    let plan = |token| post("/api/v1/salvos/news/plan", token, None, &json!({}));
+    let recall = |token| post("/api/v1/salvos/news/take", token, Some("cell"), &json!({}));
+    for req in [
+        support::get("/api/v1/salvos/news", LIMITED),
+        plan(LIMITED),
+        recall(LIMITED),
+    ] {
+        assert_eq!(send(&rig.router, req).await.status(), StatusCode::FORBIDDEN);
+    }
+    assert!(rig.fake.sets().is_empty());
+    let planned = body_json(send(&rig.router, plan(OPERATOR_TOKEN)).await).await;
+    assert_eq!(planned["can_take"], true, "{planned}");
+    assert_eq!(
+        send(&rig.router, recall(OPERATOR_TOKEN)).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let sets = rig.fake.sets();
+    assert!(matches!(&sets[0].members[0].video,Some(RoutedFeed::Cell(b)) if b.input=="secret"));
+}
+
 fn discrete_salvo(input: &str) -> Value {
     let mut audio = follow(0);
     audio["source"] = json!({"source": input, "track": "eng"});

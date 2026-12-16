@@ -867,6 +867,13 @@ pub(crate) fn validate_stored(
                 return refuse(reason.detail);
             }
         }
+        if let Some(video @ VideoFeed::Cell(_)) = &patch.video {
+            if let Err((_, _, detail)) =
+                resolve_feed(state, principal, video, layout_for(video, layouts))?
+            {
+                return refuse(detail);
+            }
+        }
         if let Some(VideoFeed::Layout(id)) = &patch.video {
             if patch
                 .video
