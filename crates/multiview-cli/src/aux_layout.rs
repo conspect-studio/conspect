@@ -82,6 +82,17 @@ struct CellPlan {
     h: u32,
 }
 
+impl CellPlan {
+    fn box_resize(&self, frame: &Nv12Image, spec: LayoutCanvasSpec) -> bool {
+        (self.w, self.h) != (frame.width(), frame.height())
+            && (self.x | self.y | self.w | self.h) & 1 == 0
+            && self.w >= 2
+            && self.h >= 2
+            && self.x.saturating_add(self.w) <= spec.width
+            && self.y.saturating_add(self.h) <= spec.height
+    }
+}
+
 /// Counters a layout canvas keeps (read by tests and diagnostics).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LayoutCounters {
@@ -89,6 +100,10 @@ pub struct LayoutCounters {
     pub composed: u64,
     /// Full-frame identity placements forwarded without a canvas allocation or copy.
     pub forwarded: u64,
+    /// Aligned resized cells supplied by an existing pre-encode fit.
+    pub shared_fits: u64,
+    /// Aligned resized cells drawn directly with the box filter.
+    pub box_blits: u64,
     /// Compatible immutable render used from another canvas this tick.
     pub reused: u64,
     /// Ticks held because every buffer was still in use downstream.
@@ -320,6 +335,18 @@ impl LayoutCanvas {
     /// buffer is still in use downstream). Never blocks: one `read_at` per
     /// bound cell and integer copies into a reused buffer.
     pub fn compose(&mut self, stores: &StoreLookup, pts: MediaTime) -> Option<Arc<Nv12Image>> {
+        self.compose_with_fits(stores, pts, |_, _, _| None)
+    }
+
+    /// Exact box-filter surfaces are optional. The cache miss and hit paths
+    /// must be byte-identical, including when an output is removed mid-show.
+    pub(crate) fn compose_with_fits(
+        &mut self,
+        stores: &StoreLookup,
+        pts: MediaTime,
+        mut fitted: impl FnMut(&Nv12Image, u32, u32) -> Option<Arc<Nv12Image>>,
+    ) -> Option<Arc<Nv12Image>> {
+        let use_box = self.layout.sampling == multiview_config::layout_doc::RoutedSampling::Box;
         // Resolve every cell's picture first (store reads are wait-free).
         let tag = self.spec.tag();
         let mut pictures = std::mem::take(&mut self.pictures);
@@ -370,6 +397,14 @@ impl LayoutCanvas {
                 self.pictures = pictures;
                 return None;
             };
+            let cell = self.cells.get(i)?;
+            if use_box && cell.box_resize(&picture, self.spec) {
+                if let Some(shared) = fitted(&picture, cell.w, cell.h) {
+                    self.counters.shared_fits += 1;
+                    pictures.push(shared);
+                    continue;
+                }
+            }
             pictures.push(picture);
         }
         // Keep the selected picture and all probe metadata from the same read.
@@ -393,6 +428,14 @@ impl LayoutCanvas {
             self.pictures = pictures;
             return None;
         };
+        self.paint(index, &pictures, use_box);
+        // Release the tiles now (last-good retention stays within the tick).
+        pictures.clear();
+        self.pictures = pictures;
+        self.counters.composed += 1;
+        self.ring.get(index).map(Arc::clone)
+    }
+    fn paint(&mut self, index: usize, pictures: &[Arc<Nv12Image>], use_box: bool) {
         let (canvas, background) = ((self.spec.width, self.spec.height), self.spec.background);
         let mut columns = std::mem::take(&mut self.columns);
         if let Some(image) = self.ring.get_mut(index).and_then(Arc::get_mut) {
@@ -402,16 +445,24 @@ impl LayoutCanvas {
             for pair in uv_plane.chunks_exact_mut(2) {
                 pair.copy_from_slice(&chroma);
             }
-            for (cell, picture) in self.cells.iter().zip(&pictures) {
-                draw_cell(picture, cell, canvas, y_plane, uv_plane, &mut columns);
+            for (cell, picture) in self.cells.iter().zip(pictures) {
+                if use_box && cell.box_resize(picture, self.spec) {
+                    use crate::output_fit::Rect;
+                    crate::nv12_blit::blit_region(
+                        picture,
+                        Rect::full(picture.width(), picture.height()),
+                        canvas.0,
+                        y_plane,
+                        uv_plane,
+                        Rect::new(cell.x, cell.y, cell.w, cell.h),
+                    );
+                    self.counters.box_blits += 1;
+                } else {
+                    draw_cell(picture, cell, canvas, y_plane, uv_plane, &mut columns);
+                }
             }
         }
         self.columns = columns;
-        // Release the tiles now (last-good retention stays within the tick).
-        pictures.clear();
-        self.pictures = pictures;
-        self.counters.composed += 1;
-        self.ring.get(index).map(Arc::clone)
     }
 }
 

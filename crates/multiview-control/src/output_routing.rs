@@ -101,6 +101,8 @@ impl RoutedFeed {
 /// composes it (no I/O, no solving off the control plane).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutedLayout {
+    /// Sampling used by the routed integer compositor.
+    pub sampling: multiview_config::layout_doc::RoutedSampling,
     /// The stored layout id (the bus is `aux:<id>`).
     pub id: String,
     /// The solved layout (its canvas is the running canvas).

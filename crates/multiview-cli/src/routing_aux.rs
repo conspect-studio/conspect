@@ -599,13 +599,34 @@ struct FittedPicture {
     tick: u64,
 }
 
+/// Only a full crop filling the entire destination can represent a scaled
+/// cell. Letterbox bars and cropped covers are never interchangeable here.
+fn cell_fit(
+    fitted: &HashMap<(std::num::NonZeroU64, BoxFit), FittedPicture>,
+    tile: &Nv12Image,
+    width: u32,
+    height: u32,
+) -> Option<Arc<Nv12Image>> {
+    let fit = BoxFit {
+        width,
+        height,
+        crop: Rect::full(tile.width(), tile.height()),
+        dst: Rect::full(width, height),
+    };
+    let publication = fitted
+        .get(&(tile.publication_id()?, fit))?
+        .output
+        .upgrade()?;
+    Some(Arc::clone(&publication.frame))
+}
+
 fn same_layout_render(
     a: &crate::aux_layout::RoutedLayout,
     b: &crate::aux_layout::RoutedLayout,
 ) -> bool {
     // Overlay and audio settings do not change the clean pixel render. Each
     // consumer still owns its own bake and current tally snapshot.
-    a.id == b.id && a.layout == b.layout && a.slates == b.slates
+    a.id == b.id && a.layout == b.layout && a.slates == b.slates && a.sampling == b.sampling
 }
 
 fn shared_render_metadata_ok(render: &SharedLayoutRender, needs_frames: bool) -> bool {
@@ -817,11 +838,7 @@ impl AuxState {
         for feed in feeds.iter() {
             let source: Arc<str> = match &feed.bus {
                 // Program and Clean come from the bake consumer, never here.
-                PictureBus::Program | PictureBus::Clean => continue,
-                PictureBus::Layout(layout) => {
-                    self.compose_layout(inputs, feed, layout, tick);
-                    continue;
-                }
+                PictureBus::Program | PictureBus::Clean | PictureBus::Layout(_) => continue,
                 PictureBus::Source(id) => match self.per_feed.get(&feed.key) {
                     Some(FeedState {
                         source: Some(s), ..
@@ -886,6 +903,13 @@ impl AuxState {
             feed.slot.composed.fetch_add(1, Ordering::Relaxed);
         }
         self.fitted.retain(|_, frame| frame.tick == tick.index);
+        // Resolve source fits first regardless of route insertion order. Only
+        // this tick's successful fits may participate in a layout render.
+        for feed in feeds.iter() {
+            if let PictureBus::Layout(layout) = &feed.bus {
+                self.compose_layout(inputs, feed, layout, tick);
+            }
+        }
         if let Some(set) = me {
             self.compose_me_layouts(inputs, tick, &set);
         }
@@ -1091,7 +1115,11 @@ impl AuxState {
                 canvas.note_shared_render();
                 Arc::clone(&render.picture)
             } else {
-                let Some(picture) = canvas.compose(&inputs.stores, tick.pts) else {
+                let Some(picture) =
+                    canvas.compose_with_fits(&inputs.stores, tick.pts, |tile, w, h| {
+                        cell_fit(&self.fitted, tile, w, h)
+                    })
+                else {
                     continue; // every buffer in use downstream: the store holds
                 };
                 if self.shared_ids.contains(cache_key) {
@@ -1184,7 +1212,9 @@ impl AuxState {
             feed.slot.reused.fetch_add(1, Ordering::Relaxed);
             Arc::clone(&render.picture)
         } else {
-            let Some(picture) = canvas.compose(&inputs.stores, tick.pts) else {
+            let Some(picture) = canvas.compose_with_fits(&inputs.stores, tick.pts, |tile, w, h| {
+                cell_fit(&self.fitted, tile, w, h)
+            }) else {
                 return;
             };
             if shared {
@@ -1606,6 +1636,7 @@ mod tests {
             Arc::new(move |id: &str| (id == "cam").then(|| Arc::clone(&lookup_store)));
         let body = |revision: u64| {
             Arc::new(crate::aux_layout::RoutedLayout {
+                sampling: multiview_config::layout_doc::RoutedSampling::Reference,
                 id: "wall".to_owned(),
                 layout: multiview_core::layout::Layout {
                     name: "wall".into(),
@@ -1692,6 +1723,7 @@ mod tests {
         cells: Vec<multiview_core::layout::Cell>,
     ) -> Arc<crate::aux_layout::RoutedLayout> {
         Arc::new(crate::aux_layout::RoutedLayout {
+            sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "wall".to_owned(),
             layout: multiview_core::layout::Layout {
                 name: "wall".into(),
@@ -1746,6 +1778,47 @@ mod tests {
             #[cfg(feature = "overlay")]
             overlays: None,
         }
+    }
+
+    #[test]
+    fn box_layout_reuses_uhd_fit_regardless_of_order_and_matches_standalone() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        cam.publish(gradient(3840, 2160, canvas().color), tick(0).pts);
+        let stores: StoreLookup = Arc::new(move |_| Some(Arc::clone(&cam)));
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let legacy = wall_body(1, vec![cell(0., 0., 1., 1., "cam")]);
+        let mut body = legacy.as_ref().clone();
+        body.sampling = multiview_config::layout_doc::RoutedSampling::Box;
+        let layout = AuxFeed::new(PictureBus::Layout(LayoutRef::new(Arc::new(body.clone()))));
+        let source = AuxFeed::new(PictureBus::Source("cam".into()));
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(rx, vec![layout.clone(), source.clone()], stores, None, &set);
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(0));
+        let hd = source.slot.latest.load().unwrap();
+        let wall = layout.slot.latest.load().unwrap();
+        assert!(Arc::ptr_eq(&hd.frame, &wall.frame));
+        assert!(!same_layout_render(&legacy, &body));
+        let counts = |state: &AuxState| {
+            state.per_feed[&layout.key]
+                .layout
+                .as_ref()
+                .unwrap()
+                .counters()
+        };
+        assert_eq!(source.slot.fitted.load(Ordering::Relaxed), 1);
+        assert_eq!(counts(&state).shared_fits, 1);
+        assert_eq!(counts(&state).box_blits, 0);
+        inputs.feeds.store(Arc::new(vec![layout.clone()]));
+        state.tick(&inputs, tick(1));
+        let standalone = layout.slot.latest.load().unwrap();
+        assert_eq!(standalone.tick, 1);
+        assert_eq!(counts(&state).box_blits, 1);
+        assert!(!Arc::ptr_eq(&hd.frame, &standalone.frame));
+        assert!(
+            hd.frame == standalone.frame,
+            "demand must not change pixels"
+        );
     }
 
     #[test]
@@ -2497,6 +2570,7 @@ codec = "h264"
             ..Cell::default()
         };
         let body = Arc::new(crate::aux_layout::RoutedLayout {
+            sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "news".to_owned(),
             layout: Layout {
                 name: "news".to_owned(),

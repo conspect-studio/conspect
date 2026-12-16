@@ -1925,6 +1925,7 @@ fn two_cell_layout(prefix: &str, order: [&str; 2]) -> PictureBus {
     };
     PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::new(
         crate::aux_layout::RoutedLayout {
+            sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "swapped".to_owned(),
             slates: vec![multiview_config::FailoverSlate::Black; 2],
             audio: multiview_config::LayoutAudio::default(),
@@ -2572,6 +2573,7 @@ fn overlay_layout(prefix: &str, id: &str) -> PictureBus {
     };
     PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::new(
         crate::aux_layout::RoutedLayout {
+            sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: id.to_owned(),
             slates: vec![multiview_config::FailoverSlate::Black; 2],
             audio: multiview_config::LayoutAudio::default(),

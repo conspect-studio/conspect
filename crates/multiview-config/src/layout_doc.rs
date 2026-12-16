@@ -93,6 +93,28 @@ pub struct LayoutDocument {
     /// output routes it. Absent = [`LayoutOverlays::default`] (Program's set).
     #[serde(default, skip_serializing_if = "LayoutOverlays::is_default")]
     pub overlays: LayoutOverlays,
+    /// Sampling for even-aligned opaque routed cells only. Program keeps its
+    /// reference compositor. Omission retains legacy nearest-neighbour pixels.
+    #[serde(default, skip_serializing_if = "RoutedSampling::is_reference")]
+    pub routed_sampling: RoutedSampling,
+}
+
+/// Integer aux layout sampling policy, independent of demand for other feeds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutedSampling {
+    /// Match the legacy integer reference path.
+    #[default]
+    Reference,
+    /// Same box filter as a fitted source output for aligned, resized cells.
+    Box,
+}
+
+impl RoutedSampling {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if borrows the field
+    fn is_reference(&self) -> bool {
+        *self == Self::Reference
+    }
 }
 
 /// Which multiview overlay layers a layout's aux canvas bakes (stored in the
@@ -423,6 +445,19 @@ mod tests {
         assert!(err.to_string().contains("not bound"), "{err}");
 
         body["audio"] = serde_json::json!("follow");
+        assert!(LayoutDocument::from_body(&body).is_err());
+    }
+
+    #[test]
+    fn routed_sampling_is_explicit_and_preserves_legacy_documents() {
+        let mut body = editor_body();
+        let roundtrip = |body: &serde_json::Value| {
+            serde_json::to_value(LayoutDocument::from_body(body).unwrap()).unwrap()
+        };
+        assert!(roundtrip(&body).get("routed_sampling").is_none());
+        body["routed_sampling"] = serde_json::json!("box");
+        assert_eq!(roundtrip(&body)["routed_sampling"], "box");
+        body["routed_sampling"] = serde_json::json!("unknown");
         assert!(LayoutDocument::from_body(&body).is_err());
     }
 

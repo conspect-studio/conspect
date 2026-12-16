@@ -2977,6 +2977,7 @@ mod tests {
         let bus = |audio: multiview_config::LayoutAudio| {
             PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::new(
                 crate::aux_layout::RoutedLayout {
+                    sampling: multiview_config::layout_doc::RoutedSampling::Reference,
                     id: "L".to_owned(),
                     layout: multiview_core::layout::Layout {
                         name: "L".to_owned(),

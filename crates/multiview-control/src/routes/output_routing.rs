@@ -578,6 +578,7 @@ fn resolve_layout(
     let revision = read.map_or(0, |r| r.revision);
     let routed = RoutedLayout {
         id: id.to_owned(),
+        sampling: resolved.document.routed_sampling,
         slates: resolved.document.cell_slates(),
         audio: resolved.document.audio.clone(),
         overlays: resolved.document.overlays,
@@ -663,6 +664,7 @@ pub(crate) fn resolve_me_layout_body(
         })?;
     let routed = RoutedLayout {
         id: id.to_owned(),
+        sampling: resolved.document.routed_sampling,
         slates: resolved.document.cell_slates(),
         audio: resolved.document.audio.clone(),
         overlays: resolved.document.overlays,
@@ -766,6 +768,7 @@ pub(crate) fn notify_layout_change(state: &AppState, id: &str, body: Option<&ser
                 .ok()?;
         let routed = RoutedLayout {
             id: id.to_owned(),
+            sampling: resolved.document.routed_sampling,
             slates: resolved.document.cell_slates(),
             audio: resolved.document.audio.clone(),
             overlays: resolved.document.overlays,
