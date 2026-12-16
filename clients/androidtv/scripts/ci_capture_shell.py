@@ -825,11 +825,15 @@ class Driver:
                     if tv and frames and overlap <= 0:
                         raise cc.fail(f"{tag}: consecutive rights frames do not overlap, so they cannot be tied to one instance")
                     info = {"area": list(area), "margin_px": margin, "scroll_offset_px": tracker.offset,
-                            "shows_whole": {k: list(visible[k]) for k in sorted(visible)}, "newly_proven": new,
-                            "overlap_with_previous_frame_px": overlap}
+                            "shows_whole": {k: list(visible[k]) for k in sorted(visible)}, "newly_proven": new}
+                    if overlap is not None:
+                        info["overlap_with_previous_frame_px"] = overlap
                     if pos in taken:  # already imaged at this position: annotate that image instead of duplicating it
                         image = next(sh for sh in self.shots if sh["file"] == taken[pos])
-                        image.setdefault("rights_frame", info)
+                        kept = image.setdefault("rights_frame", info)
+                        if kept is not info:  # the same view proves more rows: merge, never drop a proof the record cites
+                            kept["shows_whole"].update(info["shows_whole"])
+                            kept["newly_proven"] = sorted(set(kept["newly_proven"]) | set(new))
                     else:
                         name = f"{tag}-{RIGHTS_SHOT}" + (f"-{1 + sum(RIGHTS_SHOT in f['file'] for f in frames)}"
                                                         if any(RIGHTS_SHOT in f["file"] for f in frames) else "")
@@ -903,10 +907,11 @@ class Driver:
                           "unchanged reported bounds (bounds may be clipped); limited proof, not full-rights measurement",
                           approval_ok(width, height), {"accept_enabled_in_first_screenful": bool(accept0 and accept0["enabled"]),
                           "read_steps": steps, "rows_in_order": observed, "action_layout": layout,
-                          "intermediate_shot": intermediate, "rights_frame_required": rights_frame, "rights_rows_proven_in": proven or None, "controls_stable": True, "font_scale": scale,
+                          "intermediate_shot": intermediate, "rights_frame_required": rights_frame, "controls_stable": True, "font_scale": scale,
                           "focus_at_final": focus_label(self.dump()),
-                          "accept_ready_label": True, "tv_instance_rows_aligned": instance_rows_aligned(nodes) if tv else None,
-                          "coverage_proof": COVERAGE_PROOF})
+                          "accept_ready_label": True, "coverage_proof": COVERAGE_PROOF}
+                          | ({"rights_rows_proven_in": proven} if rights_frame else {})
+                          | ({"tv_instance_rows_aligned": instance_rows_aligned(nodes)} if tv else {}))
         if tv:
             self.tv_focus_path(component, tag, state)
         return final
@@ -946,7 +951,8 @@ class Driver:
             raise cc.fail(f"D-pad Down never moved focus to Reject after {len(sent)} presses; trail {json.dumps(trail, sort_keys=True)}")
         self.shot(f"{tag}-focus-reject", component, state + "D-pad Down reached Reject: it holds visible focus, Accept not pressed",
                   lambda n: focus_label(n) == TEXT["reject"] and (b := button(n, TEXT["accept"])) is not None and b["enabled"],
-                  {"focus": TEXT["reject"], "keys_sent_to_reach_reject": sent, "focus_trail": trail})
+                  {"focus": TEXT["reject"], "reach_reject_key_count": len(sent), "focus_trail": trail}
+                  | ({"keys_sent_to_reach_reject": sent} if sent else {}))
         self.device.shell("input", "keyevent", "KEYCODE_DPAD_RIGHT")
         self.shot(f"{tag}-focus-accept", component, state + "D-pad Right reached enabled Accept: it holds visible focus, NOT pressed",
                   lambda n: focus_label(n) == TEXT["accept"] and (b := button(n, TEXT["accept"])) is not None and b["enabled"],
@@ -1327,29 +1333,140 @@ def stop_owned(emulator: subprocess.Popen | None, server: subprocess.Popen | Non
     terminate_owned(server)
 
 
+RECORD_KEYS = {"head_sha": str, "run_url": str, "form_factor": str, "observed_device": dict, "launcher": dict,
+               "release_build": dict, "debug_build": dict, "system_image": dict, "emulator_revision": str, "device": dict,
+               "screenshots": list, "not_claimed": list}
+SHOT_KEYS = {"file": str, "state": str, "foreground": str, "width": int, "height": int, "lit_pixels": int, "sha256": str,
+             "bars": dict}
+FINAL_KEYS = {"accept_enabled_in_first_screenful": bool, "read_steps": int, "rows_in_order": list, "action_layout": str,
+              "intermediate_shot": bool, "rights_frame_required": bool, "controls_stable": bool, "font_scale": str,
+              "focus_at_final": str, "accept_ready_label": bool, "coverage_proof": str}
+
+
+def empty_paths(value, path: str) -> list[str]:
+    """Every None or empty string, list or object at any depth, lists included. False and 0 are values, not gaps."""
+    if isinstance(value, dict):
+        if value:
+            return [p for key, item in value.items() for p in empty_paths(item, f"{path}.{key}")]
+    elif isinstance(value, (list, tuple)):
+        if value:
+            return [p for i, item in enumerate(value) for p in empty_paths(item, f"{path}[{i}]")]
+    elif value is not None and value != "":
+        return []
+    return [path]
+
+
+def require_typed(value: dict, keys: dict, where: str) -> None:
+    """Each key present with exactly that type (a bool is not an int)."""
+    bad = [k for k, kind in keys.items() if type(value.get(k)) is not kind]
+    if bad:
+        raise cc.fail(f"missing or mistyped attestation in {where}: {bad}")
+
+
+def box_ints(value) -> bool:
+    return isinstance(value, (list, tuple)) and len(value) == 4 and all(type(v) is int for v in value)
+
+
+def require_rights_frame(frame, where: str) -> None:
+    require_typed(frame if isinstance(frame, dict) else {},
+                  {"margin_px": int, "scroll_offset_px": int, "shows_whole": dict, "newly_proven": list}, where)
+    area, margin = frame.get("area"), frame["margin_px"]
+    if not box_ints(area) or margin <= 0:
+        raise cc.fail(f"{where}: invalid scroller area or margin")
+    for key, box in frame["shows_whole"].items():
+        if (not box_ints(box) or box[1] < area[1] + margin or box[3] > area[3] - margin or box[0] < area[0]
+                or box[2] > area[2] or box[1] >= box[3]):
+            raise cc.fail(f"{where}: row {key} is not wholly inside the inset scroller")
+    if not set(frame["newly_proven"]) <= set(frame["shows_whole"]):
+        raise cc.fail(f"{where}: claims a row it does not show")
+    if "overlap_with_previous_frame_px" in frame and not (
+            type(frame["overlap_with_previous_frame_px"]) is int and frame["overlap_with_previous_frame_px"] > 0):
+        raise cc.fail(f"{where}: frames do not overlap")
+
+
+def require_final(form: str, tag: str, shot: dict, shots: dict) -> None:
+    """The final approval of one flow: full expected rows, safe controls and, where required, its rights-frame references."""
+    where, tv = shot["file"], form == "tv"
+    require_typed(shot, FINAL_KEYS, where)
+    expected = [[norm(t) for t in c] for c in RECEIVE_TV] if tag == "receive" else expected_columns(tv)
+    required = (form == "tv" and tag == "100") or (form == "phone" and tag == "200")
+    if (shot["rows_in_order"] != [row for column in expected for row in column]
+            or shot["action_layout"] != ("stacked" if form == "phone" else "side-by-side")
+            or not shot["controls_stable"] or not shot["accept_ready_label"]
+            or shot["font_scale"] != ("2.0" if tag == "200" else "1.0") or shot["coverage_proof"] != COVERAGE_PROOF
+            or shot["rights_frame_required"] is not required or shot["read_steps"] < 0
+            or (type(shot.get("tv_instance_rows_aligned")) is bool) is not tv
+            or ("tv_instance_rows_aligned" in shot) is not tv or ("rights_rows_proven_in" in shot) is not required):
+        raise cc.fail(f"{where}: final approval evidence is incomplete or does not fit this flow")
+    if not required:
+        return
+    proven = shot["rights_rows_proven_in"]
+    if not isinstance(proven, dict) or set(proven) != set(rights_wanted(tv)):
+        raise cc.fail(f"{where}: rights rows proven {sorted(proven or {})}, need {sorted(rights_wanted(tv))}")
+    for key, name in proven.items():
+        image = shots.get(name)
+        if image is None or not name.startswith(f"{form}-{tag}-") or key not in image.get("rights_frame", {}).get("newly_proven", []):
+            raise cc.fail(f"{where}: rights row {key} cites an image that does not prove it")
+
+
+def require_focus(tag: str, shot: dict, accept: bool) -> None:
+    where = shot["file"]
+    if accept:
+        require_typed(shot, {"focus": str, "keys_sent": list, "accept_pressed": bool}, where)
+        keys = shot["keys_sent"]
+        if shot["focus"] != TEXT["accept"] or shot["accept_pressed"] or keys[-1:] != ["KEYCODE_DPAD_RIGHT"]:
+            raise cc.fail(f"{where}: Accept focus evidence is not the unpressed D-pad path")
+    else:
+        require_typed(shot, {"focus": str, "reach_reject_key_count": int, "focus_trail": list}, where)
+        keys = shot.get("keys_sent_to_reach_reject", [])
+        if shot["focus"] != TEXT["reject"] or shot["reach_reject_key_count"] != len(keys):
+            raise cc.fail(f"{where}: Reject focus evidence does not match its keys")
+    if not all(k in ("KEYCODE_DPAD_DOWN", "KEYCODE_DPAD_LEFT", "KEYCODE_DPAD_RIGHT") for k in keys):
+        raise cc.fail(f"{where}: a key other than D-pad navigation was sent")
+
+
 def require_attested(record: dict, staged: pathlib.Path) -> None:
-    empty: list[str] = []
-
-    def walk(value, path: str) -> None:
-        if isinstance(value, dict):
-            for key, item in value.items():
-                walk(item, f"{path}.{key}")
-        elif value is None or value == "" or value == [] or value == {}:
-            empty.append(path)
-
-    walk(record, "provenance")
+    empty = empty_paths(record, "provenance")
     if empty:
         raise cc.fail(f"missing attestations: {empty}")
-    got = [s["file"] for s in record["screenshots"]]
+    require_typed(record, RECORD_KEYS, "provenance")
     form = record["form_factor"]
+    if form not in PROFILES:
+        raise cc.fail(f"unknown form factor {form!r}")
+    shots: dict[str, dict] = {}
+    for i, shot in enumerate(record["screenshots"]):
+        require_typed(shot if isinstance(shot, dict) else {}, SHOT_KEYS, f"screenshots[{i}]")
+        name = shot["file"]
+        require_typed(shot["bars"], {"first_content_top_px": int, "last_content_bottom_px": int, "screen_height_px": int,
+                                     "note": str}, name)
+        if (not re.fullmatch(r"[a-z0-9][a-z0-9-]*\.png", name) or name in shots or shot["width"] <= 0 or shot["height"] <= 0
+                or shot["lit_pixels"] < MIN_LIT_PIXELS or not re.fullmatch(r"[0-9a-f]{64}", shot["sha256"])):
+            raise cc.fail(f"invalid screenshot attestation: {name!r}")
+        path = staged / name
+        if path.is_symlink() or not path.is_file():
+            raise cc.fail(f"{name}: no such captured file")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != shot["sha256"]:
+            raise cc.fail(f"{name} changed after capture")
+        if "rights_frame" in shot:
+            require_rights_frame(shot["rights_frame"], name)
+        shots[name] = shot
+    got = list(shots)
     candidates = [expected_shots(form, False), expected_shots(form, True)]
     if got not in candidates and not any_optional_subset(form, got):
         raise cc.fail(f"screenshot set {got} is not an expected set {candidates}")
-    if not form_matches(record["form_factor"], record["observed_device"]):
+    if not form_matches(form, record["observed_device"]):
         raise cc.fail("observed device does not match the form factor")
-    for shot in record["screenshots"]:
-        if hashlib.sha256((staged / shot["file"]).read_bytes()).hexdigest() != shot["sha256"]:
-            raise cc.fail(f"{shot['file']} changed after capture")
+    for name, shot in shots.items():
+        flow = re.fullmatch(rf"{form}-(100|200|receive)-(approval-final|approval-intermediate|focus-reject|focus-accept)\.png", name)
+        if not flow:
+            continue
+        tag, kind = flow.groups()
+        if kind == "approval-final":
+            require_final(form, tag, shot, shots)
+        elif kind == "approval-intermediate":
+            require_typed(shot, {"hint_in_view": bool}, name)
+        else:
+            require_focus(tag, shot, kind == "focus-accept")
 
 
 def any_optional_subset(form: str, got: list[str]) -> bool:

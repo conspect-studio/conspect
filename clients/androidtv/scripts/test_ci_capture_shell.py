@@ -271,7 +271,7 @@ class FakeDriver(cs.Driver):
         if not ok(nodes):
             raise cs.es.Fail("capture", f"{name}: predicate failed")
         self.shot_names.append(name)
-        self.shots.append({"file": name, "sha256": f"sha-{len(self.shots)}-{self.index}"})
+        self.shots.append({"file": name, "sha256": f"sha-{len(self.shots)}-{self.index}"} | (extra or {}))
         return nodes
 
 
@@ -560,7 +560,8 @@ class TvFocusPathTests(unittest.TestCase):
     def test_focus_already_on_reject_sends_no_extra_down(self):
         driver, keys = self.run_path([self.view("Reject")] * 3)
         self.assertEqual(keys, ["KEYCODE_DPAD_RIGHT"])
-        self.assertEqual(driver.shot_names[0][1]["keys_sent_to_reach_reject"], [])
+        self.assertEqual(driver.shot_names[0][1]["reach_reject_key_count"], 0)
+        self.assertNotIn("keys_sent_to_reach_reject", driver.shot_names[0][1])
 
     def test_review_panel_needs_real_down_presses_until_reject(self):
         driver, keys = self.run_path([self.view("panel"), self.view("panel"), self.view("Reject"), self.view("Reject")])
@@ -655,6 +656,16 @@ class RightsAcrossFramesTests(unittest.TestCase):
         driver.tv_focus_path = lambda *a: None
         with mock.patch.object(cs.time, "sleep"):
             driver.read_approval(cs.FIXTURE, "tv-100", "1.0", rights_frame=True)
+        shots = {s["file"] + ".png": s for s in driver.shots}
+        for s in driver.shots:
+            if "rights_rows_proven_in" in s:
+                s["rights_rows_proven_in"] = {k: v + ".png" for k, v in s["rights_rows_proven_in"].items()}
+        final = shots["tv-100-approval-final.png"] | {"file": "tv-100-approval-final.png"}
+        for shot in shots.values():
+            self.assertEqual(cs.empty_paths(shot, "shot"), [])
+            if "rights_frame" in shot:
+                cs.require_rights_frame(shot["rights_frame"], "f")
+        cs.require_final("tv", "100", final, shots)
         frames = [n for n in driver.shot_names if cs.RIGHTS_SHOT in n]
         self.assertGreaterEqual(len(frames), 1)
         self.assertEqual(len({sh["sha256"] for sh in driver.shots}), len(driver.shots))
@@ -883,6 +894,112 @@ class RefusalTests(unittest.TestCase):
             record = {"form_factor": "phone", "screenshots": [{"file": "phone-denied.png", "sha256": "0"}]}
             with self.assertRaises(cs.es.Fail):
                 cs.require_attested(record, staged)
+
+
+def full_record(form: str, staged: pathlib.Path) -> dict:
+    """A complete, valid provenance record for `form`, with real files and hashes."""
+    tv = form == "tv"
+    names = cs.expected_shots(form)
+    if form == "phone":
+        names.insert(names.index("phone-200-approval-final.png"), "phone-200-rights-frame.png")
+    if tv:
+        names.insert(names.index("tv-100-approval-final.png"), "tv-100-rights-frame.png")
+    shots = []
+    for name in names:
+        data = name.encode()
+        (staged / name).write_bytes(data)
+        shot = {"file": name, "state": "s", "foreground": cs.FIXTURE, "width": 1000, "height": 2000,
+                "lit_pixels": cs.MIN_LIT_PIXELS, "sha256": cs.hashlib.sha256(data).hexdigest(),
+                "bars": {"first_content_top_px": 0, "last_content_bottom_px": 9, "screen_height_px": 2000, "note": "n"}}
+        if "rights-frame" in name:
+            keys = list(cs.rights_wanted(tv))
+            shot["rights_frame"] = {"area": [0, 100, 1000, 900], "margin_px": 40, "scroll_offset_px": 0,
+                                    "shows_whole": {k: [10, 200, 400, 260] for k in keys}, "newly_proven": keys}
+        for tag in ("100", "200", "receive"):
+            if name == f"{form}-{tag}-approval-final.png":
+                expected = [[cs.norm(t) for t in c] for c in cs.RECEIVE_TV] if tag == "receive" else cs.expected_columns(tv)
+                required = (tv and tag == "100") or (form == "phone" and tag == "200")
+                shot |= {"accept_enabled_in_first_screenful": False, "read_steps": 0,
+                         "rows_in_order": [r for c in expected for r in c],
+                         "action_layout": "stacked" if form == "phone" else "side-by-side", "intermediate_shot": False,
+                         "rights_frame_required": required, "controls_stable": True,
+                         "font_scale": "2.0" if tag == "200" else "1.0", "focus_at_final": "none",
+                         "accept_ready_label": True, "coverage_proof": cs.COVERAGE_PROOF}
+                if tv:
+                    shot["tv_instance_rows_aligned"] = False  # an observation: False is a value, not a gap
+                if required:
+                    shot["rights_rows_proven_in"] = {k: f"{form}-{tag}-rights-frame.png" for k in cs.rights_wanted(tv)}
+            if name == f"{form}-{tag}-focus-reject.png":
+                shot |= {"focus": "Reject", "reach_reject_key_count": 0, "focus_trail": [{"reject_in_view": False, "span": (0, 0)}]}
+            if name == f"{form}-{tag}-focus-accept.png":
+                shot |= {"focus": "Accept", "keys_sent": ["KEYCODE_DPAD_RIGHT"], "accept_pressed": False}
+        shots.append(shot)
+    observed = {"ui_mode_type": 4 if tv else 1, "smallest_width_dp": 800 if form == "tablet" else 411}
+    return {"head_sha": "a" * 40, "run_url": "u", "form_factor": form, "observed_device": observed, "launcher": {"a": "b"},
+            "release_build": {"fixture_in_dex_or_manifest": False, "launcher_unlinked_shots": 1}, "debug_build": {"a": "b"},
+            "system_image": {"a": "b"}, "emulator_revision": "1", "device": {"a": "b"}, "screenshots": shots,
+            "not_claimed": ["x"]}
+
+
+class AttestationTests(unittest.TestCase):
+    def check(self, form, mutate=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = pathlib.Path(tmp)
+            record = full_record(form, staged)
+            if mutate:
+                mutate(record, {s["file"]: s for s in record["screenshots"]}, staged)
+            cs.require_attested(record, staged)
+
+    def refused(self, form, mutate):
+        with self.assertRaises(cs.es.Fail):
+            self.check(form, mutate)
+
+    def test_complete_records_pass_for_every_form_including_tv_receive_only(self):
+        for form in ("phone", "tablet", "tv"):
+            self.check(form)
+        self.assertIn("tv-receive-approval-final.png", cs.expected_shots("tv"))
+
+    def test_gaps_nested_inside_lists_are_refused(self):
+        for value in (None, "", [], {}):
+            with self.subTest(value=value):
+                self.refused("tablet", lambda r, s, d: r["screenshots"][3].__setitem__("extra", value))
+                self.refused("tablet", lambda r, s, d: r["screenshots"][3].__setitem__("extra", [{"x": value}]))
+                self.refused("tablet", lambda r, s, d: r["not_claimed"].append(value))
+        self.refused("tablet", lambda r, s, d: s["tablet-100-approval-final.png"].__setitem__("tv_instance_rows_aligned", None))
+
+    def test_mandatory_per_shot_keys_types_files_and_hashes(self):
+        for key in cs.SHOT_KEYS:
+            self.refused("phone", lambda r, s, d: r["screenshots"][2].pop(key))
+        for key, value in (("width", True), ("width", 0), ("sha256", "0" * 64), ("file", "../x.png"), ("lit_pixels", 0)):
+            self.refused("phone", lambda r, s, d: r["screenshots"][2].__setitem__(key, value))
+        self.refused("phone", lambda r, s, d: (d / "phone-denied.png").unlink())
+        self.refused("phone", lambda r, s, d: (d / "phone-denied.png").write_bytes(b"other"))
+        self.refused("phone", lambda r, s, d: r.__setitem__("screenshots", ["phone-denied.png"]))
+
+    def test_every_final_approval_needs_its_evidence(self):
+        for form, tag in (("phone", "100"), ("phone", "200"), ("tablet", "100"), ("tv", "100"), ("tv", "receive")):
+            name = f"{form}-{tag}-approval-final.png"
+            for key in cs.FINAL_KEYS:
+                with self.subTest(name=name, key=key):
+                    self.refused(form, lambda r, s, d: s[name].pop(key))
+            self.refused(form, lambda r, s, d: s[name]["rows_in_order"].pop())
+
+    def test_rights_references_must_name_an_image_that_proves_the_row(self):
+        for form, name in (("phone", "phone-200-approval-final.png"), ("tv", "tv-100-approval-final.png")):
+            self.refused(form, lambda r, s, d: s[name].pop("rights_rows_proven_in"))
+            self.refused(form, lambda r, s, d: s[name]["rights_rows_proven_in"].pop("mic"))
+            self.refused(form, lambda r, s, d: s[name]["rights_rows_proven_in"].__setitem__("mic", "missing.png"))
+            self.refused(form, lambda r, s, d: s[name]["rights_rows_proven_in"].__setitem__("mic", f"{form}-release-unlinked.png"))
+        frame = "tv-100-rights-frame.png"
+        self.refused("tv", lambda r, s, d: s[frame]["rights_frame"]["shows_whole"].__setitem__("mic", [10, 880, 400, 900]))
+        self.refused("tv", lambda r, s, d: s[frame]["rights_frame"].pop("margin_px"))
+        self.refused("tv", lambda r, s, d: s[frame]["rights_frame"].__setitem__("overlap_with_previous_frame_px", 0))
+
+    def test_focus_evidence(self):
+        for name in ("tv-100-focus-accept.png", "tv-receive-focus-accept.png"):
+            self.refused("tv", lambda r, s, d: s[name].__setitem__("accept_pressed", True))
+            self.refused("tv", lambda r, s, d: s[name]["keys_sent"].append("KEYCODE_ENTER"))
+        self.refused("tv", lambda r, s, d: s["tv-100-focus-reject.png"].__setitem__("reach_reject_key_count", 1))
 
 
 if __name__ == "__main__":
