@@ -310,27 +310,41 @@ fn cuda_resident_bad_device_keeps_real_software_frames() {
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_resident_nvdec_resize_nvenc_hardware_witness() {
-    use multiview_ffmpeg::hwframe::cuda_transfer_snapshot;
-    use multiview_ffmpeg::{CodecOptions, TileSize, VideoEncodeTarget, VideoEncoder};
     let Ok(ordinal) = std::env::var("CONSPECT_TEST_CUDA_ORDINAL") else {
         return;
     };
     multiview_ffmpeg::ensure_initialized().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let clip = generate_mpeg2_clip(dir.path());
-    let (params, time_base, vidx) = video_params(&clip);
+    let baseline = encode_trial(&clip, &ordinal, false);
+    let candidate = encode_trial(&clip, &ordinal, true);
+    assert_eq!(baseline.len(), candidate.len());
+    for (index, (reference, resident)) in baseline.iter().zip(candidate.iter()).enumerate() {
+        assert!(
+            reference == resident,
+            "encoded payload differs at frame {index}"
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn encode_trial(clip: &Path, ordinal: &str, resident: bool) -> Vec<Vec<u8>> {
+    use multiview_ffmpeg::hwframe::cuda_transfer_snapshot;
+    use multiview_ffmpeg::{CodecOptions, TileSize, VideoEncodeTarget, VideoEncoder};
+    let (params, time_base, vidx) = video_params(clip);
     let (width, height) = (160, 120);
     let (mut decoder, used_hw) = StreamVideoDecoder::new_preferring_resident_at(
         params,
         time_base,
         true,
-        Some(&ordinal),
+        Some(ordinal),
         Some(TileSize::new(width, height)),
     )
     .unwrap();
     assert!(used_hw);
-    let mut demux = Demuxer::open(&clip).unwrap();
+    let mut demux = Demuxer::open(clip).unwrap();
     let before = cuda_transfer_snapshot();
+    let mut payloads = Vec::new();
     let mut encoder: Option<VideoEncoder> = None;
     let mut frames = 0;
     let mut packet_pts = Vec::new();
@@ -353,7 +367,7 @@ fn cuda_resident_nvdec_resize_nvenc_hardware_witness() {
                         time_base: multiview_core::time::Rational::new(1, i64::from(RATE)),
                         bit_rate: 700_000,
                         gop: 25,
-                        cuda_device: Some(ordinal.clone()),
+                        cuda_device: Some(ordinal.to_owned()),
                         color: None,
                     },
                     &options,
@@ -365,8 +379,8 @@ fn cuda_resident_nvdec_resize_nvenc_hardware_witness() {
         let enc = encoder.as_mut().unwrap();
         if frames == 0 {
             enc.force_next_keyframe();
-            assert!(enc.try_send_cuda(&surface, frames).unwrap());
-        } else if frames == 1 {
+        }
+        if !resident || frames == 1 {
             // Same encoder context and tick sequence after an explicit upload.
             frame.frame.set_pts(Some(frames));
             enc.send_frame(&frame.frame).unwrap();
@@ -375,6 +389,7 @@ fn cuda_resident_nvdec_resize_nvenc_hardware_witness() {
         }
         while let Some(packet) = enc.receive_packet().unwrap() {
             packet_pts.push(packet.pts().unwrap());
+            payloads.push(packet.data().unwrap().to_vec());
         }
         frames += 1;
     };
@@ -394,22 +409,25 @@ fn cuda_resident_nvdec_resize_nvenc_hardware_witness() {
     enc.send_eof().unwrap();
     while let Some(packet) = enc.receive_packet().unwrap() {
         packet_pts.push(packet.pts().unwrap());
+        payloads.push(packet.data().unwrap().to_vec());
     }
     assert_eq!(frames, i64::from(EXPECTED_FRAMES));
     assert_eq!(packet_pts, (0..frames).collect::<Vec<_>>());
     let bytes = u64::from(width * height * 3 / 2);
     let after = cuda_transfer_snapshot();
+    let uploads = if resident { 1 } else { EXPECTED_FRAMES };
     assert_eq!(
         after.device_to_host_bytes - before.device_to_host_bytes,
         bytes * u64::from(EXPECTED_FRAMES)
     );
     assert_eq!(
         after.host_to_device_bytes - before.host_to_device_bytes,
-        bytes
+        bytes * u64::from(uploads)
     );
     assert_eq!(
         after.resident_submissions - before.resident_submissions,
-        u64::from(EXPECTED_FRAMES - 1)
+        u64::from(EXPECTED_FRAMES - uploads)
     );
-    eprintln!("resident resized {width}x{height}: before={before:?} after={after:?}");
+    eprintln!("resident={resident} resized {width}x{height}: before={before:?} after={after:?}");
+    payloads
 }
