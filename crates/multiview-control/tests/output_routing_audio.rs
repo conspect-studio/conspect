@@ -643,6 +643,45 @@ async fn an_applied_audio_only_take_persists_audio_and_keeps_the_video() {
 }
 
 #[tokio::test]
+async fn configured_discrete_audio_buses_require_track_and_input_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"), DOC);
+    for (token, expected) in [
+        (TRACK_ONLY, vec![]),
+        (SCOPED, vec![]),
+        (TRACK_AND_INPUT, vec![("secret-cam", "eng")]),
+        (OPERATOR_TOKEN, vec![("bars", "deu"), ("secret-cam", "eng")]),
+    ] {
+        let body = body_json(send(&rig.router, get("/api/v1/buses", token)).await).await;
+        let buses = body["buses"].as_array().unwrap();
+        let discrete: Vec<_> = buses
+            .iter()
+            .filter(|row| row["address"]["tap"]["key"] == "audio-route")
+            .collect();
+        assert_eq!(discrete.len(), expected.len());
+        for (input, track) in expected {
+            let address = serde_json::json!({"node":"local","plane":"audio","producer":{"kind":"source","id":input},"track":track,"tap":{"stage":"derived","key":"audio-route"}});
+            let row = discrete
+                .iter()
+                .find(|row| row["address"] == address)
+                .unwrap();
+            assert_eq!(row["selectable"], false);
+            assert!(row["label"].as_str().unwrap().contains(track));
+            let parent = buses
+                .iter()
+                .find(|row| {
+                    let bus = &row["address"];
+                    bus["producer"]["id"] == input
+                        && bus["plane"] == "audio"
+                        && bus["tap"]["stage"] == "auto"
+                })
+                .unwrap();
+            assert!(parent["consumers"].as_array().unwrap().contains(&address));
+        }
+    }
+}
+
+#[tokio::test]
 async fn readback_effective_audio_is_the_live_audio_redacted_per_object() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"), DOC);

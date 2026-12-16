@@ -161,7 +161,62 @@ fn source_entries(state: &AppState, principal: &Principal) -> ControlResult<Inve
             entries.insert(bus, entry(track_label(&id, &stream), false));
         }
     }
+    add_discrete_routes(state, principal, &mut entries)?;
     Ok(entries)
+}
+
+/// Configured clean audio routes are not original demux streams. Keep the
+/// input in the address so a remapped name cannot silently change its owner.
+/// This describes configuration only, never a claim about an encoder's live
+/// input (which can differ while a take or config adoption is pending).
+fn add_discrete_routes(
+    state: &AppState,
+    principal: &Principal,
+    entries: &mut Inventory,
+) -> ControlResult<()> {
+    let routing = match &state.boot_model {
+        Some(model) => model
+            .accepted()
+            .map_err(ControlError::Repository)?
+            .map_or_else(
+                || model.adopted_config().audio,
+                |desired| desired.config.audio.clone(),
+            ),
+        None => state.audio_routing.snapshot().0,
+    };
+    let Some(routing) = routing else {
+        return Ok(());
+    };
+    for route in routing.routes {
+        let Some(track) = route.target_track else {
+            continue;
+        };
+        if authorize_object(principal, &track).is_err() {
+            continue;
+        }
+        let input = Bus {
+            plane: Plane::Audio,
+            ..source(&route.input_id)
+        };
+        // Only an authorized, configured source gets a default audio entry.
+        let Some(parent) = entries.get_mut(&input) else {
+            continue;
+        };
+        let address = Bus {
+            track: Some(track.clone()),
+            tap: Tap::Derived {
+                key: "audio-route".into(),
+            },
+            ..input
+        };
+        parent.consumers.insert(address.clone());
+        let mut label = vec![route.input_id, track];
+        label.extend(route.title);
+        label.extend(route.language);
+        label.push(format!("{} ch", route.channels.channel_count()));
+        entries.insert(address, entry(label.join(" / "), false));
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
