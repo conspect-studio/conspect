@@ -615,11 +615,7 @@ struct AuxState {
     me_seen: Option<Arc<Vec<MeLayoutCompose>>>,
     /// Per M/E layout key: its compose state (rebuilt when the body changes).
     per_me_layout: HashMap<Arc<str>, MeLayoutState>,
-    /// Immutable layout renders shared by M/E and routed feeds during one tick.
-    /// Cleared at each tick; output ownership remains independently retained.
-    shared_layouts: HashMap<String, SharedLayoutRender>,
-    /// Cache only layouts with at least two consumers.
-    shared_ids: std::collections::HashSet<String>,
+    layout_plan: LayoutRenderPlan,
     /// Set when the feed set or a layout body changed: `wanted` is
     /// recomputed at the end of that tick only (never per tick).
     #[cfg(feature = "overlay")]
@@ -696,7 +692,61 @@ fn same_layout_render(
 ) -> bool {
     // Overlay and audio settings do not change the clean pixel render. Each
     // consumer still owns its own bake and current tally snapshot.
-    a.id == b.id && a.layout == b.layout && a.slates == b.slates && a.sampling == b.sampling
+    a.layout == b.layout && a.slates == b.slates && a.sampling == b.sampling
+}
+
+/// Group equivalent immutable bodies once per registry change. Instance names
+/// and revisions affect routing, not pixels. Indices are valid only for the
+/// captured feed and M/E arrays; singleton renders need no metadata snapshot.
+#[derive(Default)]
+struct LayoutRenderPlan {
+    feeds: Vec<Option<usize>>,
+    mixer: Vec<Option<usize>>,
+    renders: Vec<Option<SharedLayoutRender>>,
+}
+
+impl LayoutRenderPlan {
+    fn compile(feeds: &[AuxFeed], mixer: &[MeLayoutCompose]) -> Self {
+        let mut classes: Vec<(&crate::aux_layout::RoutedLayout, usize)> = Vec::new();
+        let routed = feeds.iter().map(|feed| match &feed.bus {
+            PictureBus::Layout(layout) => Some(layout.body.as_ref()),
+            _ => None,
+        });
+        let mut indices = Vec::with_capacity(feeds.len() + mixer.len());
+        for body in routed.chain(mixer.iter().map(|entry| Some(entry.body.as_ref()))) {
+            indices.push(body.map(|body| {
+                if let Some((index, (_, count))) = classes
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, (other, _))| same_layout_render(body, other))
+                {
+                    *count += 1;
+                    index
+                } else {
+                    classes.push((body, 1));
+                    classes.len() - 1
+                }
+            }));
+        }
+        let mut renders = Vec::new();
+        let slots: Vec<_> = classes
+            .into_iter()
+            .map(|(_, count)| {
+                (count > 1).then(|| {
+                    renders.push(None);
+                    renders.len() - 1
+                })
+            })
+            .collect();
+        for index in &mut indices {
+            *index = index.and_then(|i| slots.get(i).copied().flatten());
+        }
+        Self {
+            mixer: indices.split_off(feeds.len()),
+            feeds: indices,
+            renders,
+        }
+    }
 }
 
 fn shared_render_metadata_ok(render: &SharedLayoutRender, needs_frames: bool) -> bool {
@@ -905,20 +955,8 @@ impl AuxState {
             _ => true,
         };
         if changed || me_changed {
-            self.shared_ids.clear();
-            let mut seen = std::collections::HashSet::new();
-            let routed = feeds.iter().filter_map(|feed| match &feed.bus {
-                PictureBus::Layout(layout) => Some(&layout.body.id),
-                _ => None,
-            });
-            let mixer = me
-                .iter()
-                .flat_map(|set| set.iter().map(|item| &item.body.id));
-            for id in routed.chain(mixer) {
-                if !seen.insert(id) {
-                    self.shared_ids.insert(id.clone());
-                }
-            }
+            self.layout_plan =
+                LayoutRenderPlan::compile(feeds, me.map_or(&[], |set| set.as_slice()));
         }
         if me_changed {
             if let Some(set) = me {
@@ -1016,9 +1054,10 @@ impl AuxState {
         self.fitted.retain(|_, frame| frame.tick == tick.index);
         // Resolve source fits first regardless of route insertion order. Only
         // this tick's successful fits may participate in a layout render.
-        for feed in feeds.iter() {
+        for (index, feed) in feeds.iter().enumerate() {
             if let PictureBus::Layout(layout) = &feed.bus {
-                self.compose_layout(inputs, feed, layout, tick);
+                let slot = self.layout_plan.feeds.get(index).copied().flatten();
+                self.compose_layout(inputs, feed, layout, tick, slot);
             }
         }
         if let Some(set) = &me {
@@ -1067,7 +1106,7 @@ impl AuxState {
         }
         #[cfg(feature = "overlay")]
         self.refresh_wanted(inputs);
-        self.shared_layouts.clear();
+        self.layout_plan.renders.fill_with(|| None);
     }
 
     fn publish_input(
@@ -1260,7 +1299,8 @@ impl AuxState {
     /// published after its bake this tick (`bake_layouts`), exactly like a
     /// routed layout; one without is published now.
     fn compose_me_layouts(&mut self, inputs: &AuxInputs, tick: AuxTick, set: &[MeLayoutCompose]) {
-        for entry in set {
+        for (index, entry) in set.iter().enumerate() {
+            let slot = self.layout_plan.mixer.get(index).copied().flatten();
             let layout_state = self
                 .per_me_layout
                 .entry(Arc::clone(&entry.key))
@@ -1292,7 +1332,6 @@ impl AuxState {
             let Some(canvas) = layout_state.canvas.as_mut() else {
                 continue; // another canvas size: never composed (the store ages)
             };
-            let cache_key = entry.body.id.as_str();
             let needs_frames = {
                 #[cfg(feature = "overlay")]
                 {
@@ -1306,10 +1345,11 @@ impl AuxState {
                     false
                 }
             };
-            let picture = if let Some(render) = self.shared_layouts.get(cache_key).filter(|r| {
-                same_layout_render(r.body.as_ref(), entry.body.as_ref())
-                    && shared_render_metadata_ok(r, needs_frames)
-            }) {
+            let cached =
+                slot.and_then(|i| self.layout_plan.renders.get(i).and_then(Option::as_ref));
+            let picture = if let Some(render) =
+                cached.filter(|r| shared_render_metadata_ok(r, needs_frames))
+            {
                 canvas.use_shared_render(&render.states, &render.frames);
                 canvas.note_shared_render();
                 Arc::clone(&render.picture)
@@ -1320,16 +1360,13 @@ impl AuxState {
                 ) else {
                     continue; // every buffer in use downstream: the store holds
                 };
-                if self.shared_ids.contains(cache_key) {
-                    self.shared_layouts.insert(
-                        cache_key.to_owned(),
-                        SharedLayoutRender {
-                            body: Arc::clone(&entry.body),
-                            picture: Arc::clone(&picture),
-                            states: canvas.cell_states().to_vec(),
-                            frames: canvas.cell_frames().to_vec(),
-                        },
-                    );
+                if let Some(target) = slot.and_then(|i| self.layout_plan.renders.get_mut(i)) {
+                    *target = Some(SharedLayoutRender {
+                        body: Arc::clone(&entry.body),
+                        picture: Arc::clone(&picture),
+                        states: canvas.cell_states().to_vec(),
+                        frames: canvas.cell_frames().to_vec(),
+                    });
                 }
                 picture
             };
@@ -1368,6 +1405,7 @@ impl AuxState {
         feed: &AuxFeed,
         layout: &LayoutRef,
         tick: AuxTick,
+        slot: Option<usize>,
     ) {
         let entry = self.per_feed.entry(Arc::clone(&feed.key)).or_default();
         let stale = entry
@@ -1394,17 +1432,18 @@ impl AuxState {
         let Some(canvas) = entry.layout.as_mut() else {
             return; // a layout for another canvas size: never composed (hold)
         };
-        let shared = self.shared_ids.contains(&layout.body.id);
-        let cached = self.shared_layouts.get(&layout.body.id).filter(|r| {
-            #[cfg(feature = "overlay")]
-            let needs_frames = entry
-                .bake
-                .as_ref()
-                .is_some_and(crate::aux_overlays::LayoutOverlayBake::wants_frames);
-            #[cfg(not(feature = "overlay"))]
-            let needs_frames = false;
-            same_layout_render(&r.body, &layout.body) && shared_render_metadata_ok(r, needs_frames)
-        });
+        let cached = slot
+            .and_then(|i| self.layout_plan.renders.get(i).and_then(Option::as_ref))
+            .filter(|r| {
+                #[cfg(feature = "overlay")]
+                let needs_frames = entry
+                    .bake
+                    .as_ref()
+                    .is_some_and(crate::aux_overlays::LayoutOverlayBake::wants_frames);
+                #[cfg(not(feature = "overlay"))]
+                let needs_frames = false;
+                shared_render_metadata_ok(r, needs_frames)
+            });
         let picture = if let Some(render) = cached {
             canvas.use_shared_render(&render.states, &render.frames);
             canvas.note_shared_render();
@@ -1419,16 +1458,13 @@ impl AuxState {
                 return;
             };
             feed.slot.record_layout(before, canvas.counters());
-            if shared {
-                self.shared_layouts.insert(
-                    layout.body.id.clone(),
-                    SharedLayoutRender {
-                        body: Arc::clone(&layout.body),
-                        picture: Arc::clone(&picture),
-                        states: canvas.cell_states().to_vec(),
-                        frames: canvas.cell_frames().to_vec(),
-                    },
-                );
+            if let Some(target) = slot.and_then(|i| self.layout_plan.renders.get_mut(i)) {
+                *target = Some(SharedLayoutRender {
+                    body: Arc::clone(&layout.body),
+                    picture: Arc::clone(&picture),
+                    states: canvas.cell_states().to_vec(),
+                    frames: canvas.cell_frames().to_vec(),
+                });
             }
             picture
         };
@@ -2444,6 +2480,40 @@ mod tests {
         let back = published(2);
         assert_eq!(back.frame.y_plane(), cam_luma.as_slice(), "cam again");
         assert!(back.generation > layout.generation);
+    }
+
+    #[test]
+    fn independent_instances_share_clean_render_until_a_binding_diverges() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        cam.publish(gradient(1920, 1080, canvas().color), tick(0).pts);
+        let stores: StoreLookup = Arc::new(move |id| (id == "cam").then(|| Arc::clone(&cam)));
+        let instance = |id: &str, input: &str| {
+            let mut body = wall_body(1, vec![cell(0., 0., 0.5, 0.5, input)]);
+            Arc::make_mut(&mut body).id = id.into();
+            AuxFeed::new(PictureBus::Layout(LayoutRef::new(body)))
+        };
+        let a = instance("studio", "cam");
+        let b = instance("truck", "cam");
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(rx, vec![a.clone(), b.clone()], stores, None, &set);
+        let mut state = AuxState::default();
+        let picture = |feed: &AuxFeed| Arc::clone(&feed.slot.latest.load().unwrap().frame);
+        state.tick(&inputs, tick(0));
+        assert!(Arc::ptr_eq(&picture(&a), &picture(&b)));
+        assert_eq!(b.slot.work().unwrap().reused, 1);
+        let changed = instance("truck", "missing");
+        inputs
+            .feeds
+            .store(Arc::new(vec![changed.clone(), a.clone()]));
+        state.tick(&inputs, tick(1));
+        assert_ne!(picture(&a).y_plane(), picture(&changed).y_plane());
+        assert_eq!(changed.slot.work().unwrap().reused, 0);
+        inputs.feeds.store(Arc::new(vec![b.clone(), a.clone()]));
+        state.tick(&inputs, tick(2));
+        assert!(Arc::ptr_eq(&picture(&a), &picture(&b)));
+        assert_eq!(a.slot.work().unwrap().reused, 1);
+        assert_eq!(a.slot.work().unwrap().published, 3);
     }
 
     #[test]
