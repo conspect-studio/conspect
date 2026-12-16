@@ -9149,6 +9149,7 @@ fn steady_aac_moving_set_refuses_at_capacity_then_applies_with_a_reserved_fade()
         let op = format!("moving-{n}");
         let mut set = take_set(&op, "p", &[(1, src()), (3, src())], None);
         set.members[0].audio = Some(AudioChoice::Program);
+        set.members[1].audio = Some(AudioChoice::Program);
         x.h.try_take_set(set).unwrap();
         t = x.run(t, 70);
         let outcomes: Vec<_> = x
@@ -9332,6 +9333,58 @@ fn steady_aac_panic_during_gated_emergency_exit_keeps_follow() {
 }
 
 #[test]
+fn steady_aac_refused_take_cannot_cancel_in_flight_layout_emergency_exit() {
+    for combined in [false, true] {
+        let mut x = audio_harness(
+            3,
+            CADENCE,
+            Box::new(|_| {
+                Ok(Box::new(FakeEnc {
+                    forced: false,
+                    encoded: Arc::new(AtomicUsize::new(0)),
+                }))
+            }),
+        );
+        let (key, mut t) = silence_on_private_bus(&mut x);
+        let layout = layout_bus_with_audio("L", multiview_config::LayoutAudio::None);
+        x.h.try_take(take("layout", 1, layout)).unwrap();
+        for _ in 0..45 {
+            x.compose_layouts(t);
+            x.tick(t);
+            t += 1;
+        }
+        assert_eq!(x.d.binding_audio_key(1), Some(key));
+        let _filler = saturate_audio(&mut x.d);
+        x.r.drop_layout("L", t, &mut x.d);
+        assert_eq!(
+            x.d.binding_audio_key(1),
+            Some(key),
+            "emergency exit is still gated"
+        );
+        let attempted = if combined {
+            let mut take = take("bars", 1, src());
+            take.audio = Some(bars_src());
+            take
+        } else {
+            audio_only("bars", 1, bars_src())
+        };
+        x.h.try_take(attempted).unwrap();
+        let (outcome, next) = x.until(t, "bars", 50);
+        assert!(matches!(outcome.outcome, TakeResult::Refused(_)));
+        x.run(next, 70);
+        assert_eq!(x.h.snapshot().outputs[1].bus, "program");
+        assert_eq!(x.h.snapshot().outputs[1].audio_choice, "follow");
+        assert_eq!(x.h.snapshot().outputs[1].audio, "program");
+        assert_eq!(x.d.binding_audio_key(1), None);
+        assert_eq!(x.d.binding_audio_key(2), Some(key));
+        assert_eq!(x.h.snapshot().audio.emergency_program_cuts, 1);
+        for output in [1, 2] {
+            assert_pts_step(&x.audio_pts(output), "refusal during gated layout drop");
+        }
+    }
+}
+
+#[test]
 fn steady_aac_queue_full_retries_without_waiting_for_the_stalled_worker() {
     let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".into())));
     let stall = Arc::new(AtomicBool::new(false));
@@ -9365,6 +9418,93 @@ fn steady_aac_queue_full_retries_without_waiting_for_the_stalled_worker() {
     assert_eq!(x.h.snapshot().outputs[1].audio, "none");
     assert_eq!(x.h.snapshot().outputs[2].audio, "none");
     assert_pts_step(&x.audio_pts(0), "program through full PCM queue");
+    for output in [1, 2] {
+        assert_pts_step(
+            &x.audio_pts(output),
+            "failed subscriber through full PCM queue",
+        );
+    }
+}
+
+#[test]
+fn steady_aac_program_audio_capacity_blocks_combined_and_atomic_video() {
+    let mut x = audio_harness(
+        4,
+        CADENCE,
+        Box::new(|_| {
+            Ok(Box::new(FakeEnc {
+                forced: false,
+                encoded: Arc::new(AtomicUsize::new(0)),
+            }))
+        }),
+    );
+    let t = x.run(0, 8);
+    let _filler = saturate_audio(&mut x.d);
+    let original_video = [x.d.video_slot_key(1), x.d.video_slot_key(2)];
+    let mut combined = take("combined", 1, src());
+    combined.audio = Some(bars_src());
+    x.h.try_take(combined).unwrap();
+    let (outcome, t) = x.until(t, "combined", 60);
+    assert!(matches!(outcome.outcome, TakeResult::Refused(_)));
+    assert_eq!(x.d.video_slot_key(1), original_video[0]);
+    let mut set = take_set("atomic", "p", &[(1, src()), (2, src())], None);
+    set.members[0].audio = Some(bars_src());
+    set.members[1].audio = Some(AudioChoice::Program);
+    x.h.try_take_set(set).unwrap();
+    x.run(t, 70);
+    let outcomes: Vec<_> = x
+        .outcomes
+        .try_iter()
+        .filter(|o| o.operation_id == "atomic")
+        .collect();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes
+        .iter()
+        .all(|o| matches!(o.outcome, TakeResult::Refused(_))));
+    for output in [1, 2] {
+        assert_eq!(x.d.video_slot_key(output), original_video[output - 1]);
+        assert_eq!(x.h.snapshot().outputs[output].bus, "program");
+        assert_eq!(x.d.binding_audio_key(output), None);
+        assert_pts_step(&x.audio_pts(output), "audio-capacity refusal");
+    }
+}
+
+#[test]
+fn steady_aac_encode_error_retries_with_a_bounded_permanent_failure_rate() {
+    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".into())));
+    let error = Arc::new(AtomicBool::new(false));
+    x.r.audio.as_mut().unwrap().encode_error = Some(Arc::clone(&error));
+    let (key, t) = silence_on_private_bus(&mut x);
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (_, t) = x.until(t, "join", 60);
+    let t = x.run(t, 12);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    error.store(true, Ordering::Release);
+    let failed = x.h.snapshot().audio.failed;
+    let t = x.run(t, 400);
+    let audio = x.h.snapshot().audio;
+    assert_eq!(audio.retry_pending, 2);
+    assert!((6..=8).contains(&audio.retry_attempts), "{audio:?}");
+    assert_eq!(audio.retry_recovered, 0);
+    assert!(audio.failed > failed);
+    // Attempts are due at 30, 90, 210, 450, 930 and 1890 ticks. The
+    // next delay stays capped at 960 rather than doubling to 1920.
+    let t = x.run(t, 1500);
+    let audio = x.h.snapshot().audio;
+    assert_eq!(audio.retry_attempts, 12, "{audio:?}");
+    assert_eq!(audio.retry_pending, 2);
+    assert_eq!(audio.retry_recovered, 0);
+    error.store(false, Ordering::Release);
+    x.run(t, 980);
+    assert_eq!(x.h.snapshot().audio.retry_pending, 0);
+    for output in [1, 2] {
+        assert_eq!(x.h.snapshot().outputs[output].audio, "none");
+        assert_pts_step(
+            &x.audio_pts(output),
+            "subscriber through persistent encoder errors",
+        );
+    }
 }
 
 /// A-4: a set member staying on its video whose output already reads a

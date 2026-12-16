@@ -664,6 +664,8 @@ pub(crate) struct RoutedAudio {
     pub(crate) tap: Option<AudioTapCell>,
     #[cfg(test)]
     pub(crate) worker_hook: Option<WorkerHook>,
+    #[cfg(test)]
+    pub(crate) encode_error: Option<Arc<AtomicBool>>,
 }
 
 impl RoutedAudio {
@@ -734,6 +736,8 @@ impl RoutedAudio {
             tap: None,
             #[cfg(test)]
             worker_hook: None,
+            #[cfg(test)]
+            encode_error: None,
         }
     }
 
@@ -867,6 +871,7 @@ impl RoutedAudio {
     /// private bus when the take changes its audio and it has none, so it is
     /// warm at `G`. `choice` is the take's explicit audio (`None`: the
     /// output's current choice).
+    /// An in-flight emergency exit owns the slot until it lands or is refused.
     pub(crate) fn admit(
         &mut self,
         output: usize,
@@ -875,11 +880,14 @@ impl RoutedAudio {
         tick: u64,
         dispatcher: &mut RenditionDispatcher,
     ) {
-        let Some(o) = self.outputs.get(output).filter(|o| !o.inert) else {
+        let Some(o) = self
+            .outputs
+            .get(output)
+            .filter(|o| !o.inert && o.program_exit.is_none())
+        else {
             return;
         };
         let to = choice.unwrap_or(&o.choice).resolve(target);
-        self.cancel_program_exit(output, dispatcher);
         let carried = self.carried(output);
         self.cancel_join(output, dispatcher);
         if carried != to {
@@ -929,15 +937,21 @@ impl RoutedAudio {
         &mut self,
         output: usize,
         target: &PictureBus,
-        choice: &AudioChoice,
+        choice: Option<&AudioChoice>,
         tick: u64,
         dispatcher: &mut RenditionDispatcher,
     ) -> AudioPrep {
-        let to = choice.resolve(target);
         let program_config = self.program_config.clone();
         let Some(o) = self.outputs.get(output) else {
             return AudioPrep::Failed;
         };
+        if o.inert {
+            return AudioPrep::Unchanged;
+        }
+        if o.program_exit.is_some() {
+            return AudioPrep::Failed;
+        }
+        let to = choice.unwrap_or(&o.choice).resolve(target);
         let Some(bus) = o.bus.as_ref() else {
             return if self.carried(output) == to {
                 AudioPrep::Unchanged
@@ -988,42 +1002,21 @@ impl RoutedAudio {
         Self::bus_ready(&mut staged.bus, program_config.as_ref())
     }
 
-    /// A moving set member leaving a shared bus must have a private fade
-    /// ready before the switcher is armed. No operator take cuts the audio.
-    pub(crate) fn prepare_moving(
-        &mut self,
-        output: usize,
-        target: &PictureBus,
-        choice: Option<&AudioChoice>,
-    ) -> AudioPrep {
-        let carried = self.carried(output);
-        let Some(o) = self.outputs.get_mut(output).filter(|o| o.steady.is_some()) else {
-            return AudioPrep::Unchanged;
-        };
-        let to = choice.unwrap_or(&o.choice).resolve(target);
-        if carried == to && o.bus.is_none() {
-            return AudioPrep::Unchanged;
-        }
-        match o.bus.as_mut() {
-            Some(bus) if !bus.encoder.failed.load(Ordering::Acquire) => {
-                Self::bus_ready(bus, self.program_config.as_ref())
-            }
-            _ => AudioPrep::Failed,
-        }
-    }
-
-    /// Ordinary combined takes may not promise an audio transition when
-    /// admission failed to reserve a private encoder for a shared subscriber.
-    pub(crate) fn shared_move_has_capacity(
+    /// A combined take must reserve any encoder it needs before moving video.
+    pub(crate) fn move_has_audio_capacity(
         &self,
         output: usize,
         target: &PictureBus,
         choice: Option<&AudioChoice>,
     ) -> bool {
         self.outputs.get(output).is_none_or(|o| {
-            o.steady.is_none()
-                || o.bus.is_some()
-                || self.carried(output) == choice.unwrap_or(&o.choice).resolve(target)
+            o.inert
+                || (o.program_exit.is_none()
+                    && (o
+                        .bus
+                        .as_ref()
+                        .is_some_and(|b| !b.encoder.failed.load(Ordering::Acquire))
+                        || self.carried(output) == choice.unwrap_or(&o.choice).resolve(target)))
         })
     }
 
@@ -1110,6 +1103,8 @@ impl RoutedAudio {
                 dropped: Arc::clone(&self.dropped),
                 #[cfg(test)]
                 hook: self.worker_hook.clone(),
+                #[cfg(test)]
+                encode_error: self.encode_error.clone(),
                 #[cfg(test)]
                 progress: Arc::clone(&progress),
             },
@@ -1296,22 +1291,6 @@ impl RoutedAudio {
         Change::Scheduled(Some(g))
     }
 
-    fn cancel_program_exit(&mut self, output: usize, dispatcher: &mut RenditionDispatcher) {
-        let Some(o) = self.outputs.get_mut(output) else {
-            return;
-        };
-        if o.program_exit.take().is_none() {
-            return;
-        }
-        if dispatcher.audio_slot_key(output).is_none() {
-            if let Some(key) = o.steady.take() {
-                self.retire_unused_steady(key, dispatcher);
-            }
-        } else {
-            dispatcher.cancel_audio_rebind(output, None);
-        }
-    }
-
     pub(crate) fn unreserve(&mut self, output: usize) {
         if let Some(bus) = self.outputs.get_mut(output).and_then(|o| o.bus.as_mut()) {
             bus.reserved = false;
@@ -1380,8 +1359,6 @@ impl RoutedAudio {
             if let Some(o) = self.outputs.get_mut(output) {
                 o.pending_change = Some(before);
             }
-        } else if matches!(changed, Change::Refused) {
-            self.schedule_retry(output, to, move_tick, after_video);
         }
     }
 
@@ -1399,6 +1376,9 @@ impl RoutedAudio {
             return;
         };
         let to = o.choice.resolve(target);
+        if to == AudioSource::Program && o.program_exit.is_some() {
+            return;
+        }
         if let Some(o) = self.outputs.get_mut(output) {
             o.retry = None;
         }
@@ -1437,15 +1417,11 @@ impl RoutedAudio {
         // A staged change (review A-4) never reached the output: close it;
         // the bus on air carried the old audio throughout, nothing fades.
         self.close_staged(output, true, dispatcher);
-        self.cancel_program_exit(output, dispatcher);
         let Some(o) = self.outputs.get_mut(output) else {
             return;
         };
         if let Some(old) = o.restore.take() {
             o.choice = old;
-        }
-        if o.retry.as_ref().is_some_and(|r| r.after.is_some()) {
-            o.retry = None;
         }
         let back = o.pending_change.take();
         let Some(bus) = o.bus.as_mut() else {
@@ -1486,7 +1462,11 @@ impl RoutedAudio {
         tick: u64,
         dispatcher: &mut RenditionDispatcher,
     ) -> AudioTakeStart {
-        let Some(o) = self.outputs.get_mut(output) else {
+        let Some(o) = self
+            .outputs
+            .get_mut(output)
+            .filter(|o| o.program_exit.is_none())
+        else {
             return AudioTakeStart::Refused;
         };
         // A superseded audio take never applied: restore what was on air.
@@ -1570,8 +1550,10 @@ impl RoutedAudio {
             return;
         }
         o.choice = w.restore;
+        if o.program_exit.is_some() {
+            return;
+        }
         let to = o.choice.resolve(bus);
-        self.cancel_program_exit(output, dispatcher);
         let _ = self.change(output, &to, tick, Mode::Quiet, dispatcher);
     }
 
@@ -1586,15 +1568,17 @@ impl RoutedAudio {
         if self.outputs.get(output).is_some_and(|o| o.inert) {
             return Err(Change::Unchanged);
         }
-        if *to == AudioSource::Program
-            && self
-                .outputs
-                .get(output)
-                .is_some_and(|o| o.program_exit.is_some())
+        if self
+            .outputs
+            .get(output)
+            .is_some_and(|o| o.program_exit.is_some())
         {
-            return Err(Change::Unchanged);
+            return Err(if *to == AudioSource::Program {
+                Change::Unchanged
+            } else {
+                Change::Refused
+            });
         }
-        self.cancel_program_exit(output, dispatcher);
         // A staged change (review A-4) already heading to `to` stands; any
         // other change supersedes it (at most one staged bus per output).
         let staged_to = self
@@ -2096,6 +2080,7 @@ impl RoutedAudio {
             let due = self.outputs.get(output).is_some_and(|o| {
                 o.watch.is_none()
                     && o.restore.is_none()
+                    && o.program_exit.is_none()
                     && o.pending_change.is_none()
                     && o.staged.is_none()
                     && o.bus.as_ref().is_none_or(|b| {
@@ -2712,6 +2697,8 @@ struct BusWorker {
     #[cfg(test)]
     hook: Option<WorkerHook>,
     #[cfg(test)]
+    encode_error: Option<Arc<AtomicBool>>,
+    #[cfg(test)]
     progress: Arc<crate::rendition_workers::WorkerProgress>,
 }
 
@@ -2797,7 +2784,19 @@ fn bus_worker(w: &BusWorker, jobs: &Receiver<Vec<f32>>, stop: &AtomicBool) -> bo
             }
             job_index += 1;
         }
-        let Ok(mut packets) = encoder.encode_interleaved(&pcm, pcm.len() / channels) else {
+        #[cfg(test)]
+        let frames = if w
+            .encode_error
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            pcm.len() / channels + 1 // Fail the encoder's input-length check.
+        } else {
+            pcm.len() / channels
+        };
+        #[cfg(not(test))]
+        let frames = pcm.len() / channels;
+        let Ok(mut packets) = encoder.encode_interleaved(&pcm, frames) else {
             return false;
         };
         packets.retain(|p| p.dts().is_some_and(|d| d >= w.start));

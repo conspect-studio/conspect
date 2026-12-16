@@ -1001,18 +1001,19 @@ impl OutputRouter {
                 continue;
             };
             let bus = bus.unwrap_or(PictureBus::Program);
-            let prep = if current_key == key {
-                let Some(choice) = choice.as_ref() else {
-                    continue;
-                };
-                self.audio.as_mut().map_or(AudioPrep::Failed, |a| {
-                    a.prepare(i, &bus, choice, tick, dispatcher)
-                })
-            } else {
-                self.audio.as_mut().map_or(AudioPrep::Unchanged, |a| {
-                    a.prepare_moving(i, &bus, choice.as_ref())
-                })
-            };
+            if current_key == key && choice.is_none() {
+                continue;
+            }
+            let prep = self.audio.as_mut().map_or_else(
+                || {
+                    if choice.is_some() {
+                        AudioPrep::Failed
+                    } else {
+                        AudioPrep::Unchanged
+                    }
+                },
+                |a| a.prepare(i, &bus, choice.as_ref(), tick, dispatcher),
+            );
             match prep {
                 AudioPrep::Unchanged => {}
                 AudioPrep::Ready if current_key == key => stays.push((i, key)),
