@@ -12,7 +12,7 @@ import type {
   PatchSource,
 } from '../../api/patch';
 import { mixerCrosspoint, outputAudioCrosspoint, outputVideoCrosspoint } from '../../api/patch';
-import type { BusEntry } from '../../api/buses';
+import type { BusAddress, BusEntry } from '../../api/buses';
 
 /** A matrix row: one patchable source, grouped per §12.9/§8. */
 export interface MatrixRow {
@@ -29,6 +29,7 @@ export type MatrixColumn =
 /** One crosspoint cell's derived display state (§8's glyph table). */
 export type CellState =
   | 'on-air'
+  | 'configured'
   | 'planned'
   | 'pending'
   | 'available'
@@ -104,6 +105,38 @@ export function buildRows(
   return [...busRows, ...layoutRows, ...sourceRows];
 }
 
+function audioSignalRow({ node, producer, plane, tap, track }: BusAddress): string | undefined {
+  if (node !== 'local' || plane !== 'audio') return undefined;
+  if (producer.kind === 'source' && producer.id && tap?.stage === 'derived' && tap.key === 'audio-route' && track) {
+    return `bus:audio:${JSON.stringify([producer.id, track])}`;
+  }
+  if (track != null || (tap?.stage ?? 'auto') !== 'auto') return undefined;
+  if (producer.kind === 'source' && producer.id) return `source:${producer.id}`;
+  if (producer.kind === 'mixer' && producer.id === 'program') return 'audio:program';
+  return undefined;
+}
+
+function audioSlotZero({ node, plane, producer, tap, track }: BusAddress): string | undefined {
+  return node === 'local' && plane === 'audio' && producer.kind === 'output'
+    && track == null && (tap?.stage ?? 'auto') === 'auto' ? producer.id : undefined;
+}
+
+/** Only a single visible, direct edge to a visible output proves a live tally.
+ * Unknown and conflicting inputs cannot be resolved by inventory order. */
+export function settledAudioRows(inventory: readonly BusEntry[] = []): ReadonlyMap<string, string | undefined> {
+  const outputs = new Set(inventory.map(({ address }) => audioSlotZero(address)));
+  const rows = new Map<string, string | undefined>();
+  for (const { address, consumers } of inventory) {
+    for (const consumer of consumers) {
+      const id = audioSlotZero(consumer);
+      if (!id || !outputs.has(id)) continue;
+      const row = audioSignalRow(address);
+      rows.set(id, rows.has(id) && rows.get(id) !== row ? undefined : row);
+    }
+  }
+  return rows;
+}
+
 /** The Audio tab's feed rows: Follow, Program mix, read-only silence, and independent sources. */
 export function audioRows(
   sources: readonly { readonly id: string; readonly name: string }[],
@@ -114,10 +147,8 @@ export function audioRows(
     { id: 'audio:program', label: 'Program mix', group: 'feeds' },
     { id: 'audio:none', label: 'Silence', group: 'feeds' },
     ...inventory.flatMap(({ address, label }): MatrixRow[] => {
-      const { node, producer, plane, tap, track } = address;
-      if (node !== 'local' || producer.kind !== 'source' || !producer.id || plane !== 'audio'
-        || tap?.stage !== 'derived' || tap.key !== 'audio-route' || !track) return [];
-      return [{ id: `bus:audio:${JSON.stringify([producer.id, track])}`, label, group: 'buses' }];
+      const id = audioSignalRow(address);
+      return id?.startsWith('bus:audio:') ? [{ id, label, group: 'buses' }] : [];
     }),
     ...sources.map((source): MatrixRow => ({ id: `source:${source.id}`, label: source.name, group: 'sources' })),
   ];
@@ -128,7 +159,7 @@ function audioRowIdOf(value: unknown): string | undefined {
   if (value === 'follow') return 'audio:follow';
   if (value === 'program') return 'audio:program';
   if (value === 'none') return 'audio:none';
-  if (isRecord(value) && typeof value.source === 'string') return `source:${value.source}`;
+  if (isRecord(value) && typeof value.source === 'string' && value.track == null) return `source:${value.source}`;
   return undefined;
 }
 
@@ -148,13 +179,12 @@ function audioChoice(id: string) {
   return undefined;
 }
 
-export function audioCell(row: MatrixRow, slot: OutputAudioSlotView): MatrixCell {
+export function audioCell(row: MatrixRow, slot: OutputAudioSlotView, settled?: string): MatrixCell {
+  if (slot.slot !== 0 || audioChoice(row.id) === undefined) return { state: 'disabled', disabledReason: 'audio-fixed' };
   if (isRecord(slot.source) && slot.source.redacted === true) return { state: 'unknown' };
-  const onAir = audioRowIdOf(slot.source) === row.id;
-  if (slot.slot !== 0 || audioChoice(row.id) === undefined) {
-    return onAir ? { state: 'on-air' } : { state: 'disabled', disabledReason: 'audio-fixed' };
-  }
-  return onAir ? { state: 'on-air' } : { state: 'available' };
+  if (settled === row.id) return { state: 'on-air' };
+  if (audioRowIdOf(slot.source) === row.id) return { state: 'configured' };
+  return { state: settled === undefined ? 'unknown' : 'available' };
 }
 
 /** Build mixer input columns from one M/E's live bank. */

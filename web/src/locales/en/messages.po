@@ -3455,6 +3455,10 @@ msgstr "Configure a media player to use a stinger"
 msgid "Configure output servers and renditions."
 msgstr "Configure output servers and renditions."
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Configured"
+msgstr "Configured"
+
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Configured ≠ on-air:"
 msgstr "Configured ≠ on-air:"

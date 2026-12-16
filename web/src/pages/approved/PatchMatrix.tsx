@@ -52,6 +52,7 @@ import {
   affectsProgram,
   audioCell,
   audioRows,
+  settledAudioRows,
   buildRows,
   crosspointsAffectProgram,
   displayCell,
@@ -95,6 +96,7 @@ type Plane = 'video' | 'audio' | 'subtitle';
 function glyphOf(cell: MatrixCell): string {
   switch (cell.state) {
     case 'on-air': return '●';
+    case 'configured': return '□';
     case 'planned': return '◐';
     case 'pending': return '◌';
     case 'available': return '○';
@@ -222,6 +224,7 @@ function MatrixGrid({
   const stateLabel = (cell: MatrixCell): string => {
     switch (cell.state) {
       case 'on-air': return t`on air`;
+      case 'configured': return t`Configured`;
       case 'planned': return cell.needsConfirm === true ? t`planned, needs on-air confirmation` : t`planned`;
       case 'pending': return cell.heldTicks !== undefined
         ? t`pending (${cell.heldTicks} of 50 ticks)`
@@ -504,6 +507,8 @@ export function PatchMatrix(): JSX.Element {
 
   const playerIds = useMemo(() => (players.data ?? []).map((p) => ({ id: p.id })), [players.data]);
   const inventory = busInventory.isSuccess ? busInventory.data : undefined;
+  const fabricConfirmed = connected && !unconfirmed && patchQuery.isSuccess;
+  const settledAudio = useMemo(() => settledAudioRows(fabricConfirmed ? inventory : undefined), [fabricConfirmed, inventory]);
   const rows = useMemo(
     () =>
       buildRows(
@@ -618,7 +623,7 @@ export function PatchMatrix(): JSX.Element {
     if (col.kind === 'mixer') return { state: 'na' };
     const output = outputs.find((o) => o.output === col.output);
     const slot = output?.audio.find((a) => a.slot === col.slot);
-    return withPlan('audio', row, col, slot === undefined ? { state: 'unknown' } : audioCell(row, slot));
+    return withPlan('audio', row, col, slot === undefined ? { state: 'unknown' } : audioCell(row, slot, settledAudio.get(col.output)));
   };
   const cellOfSubtitle = (row: MatrixRow, col: MatrixColumn): MatrixCell => {
     if (col.kind === 'mixer') return { state: 'na' };
@@ -917,7 +922,7 @@ export function PatchMatrix(): JSX.Element {
         <Button type="button" variant="outline" disabled={writeQuery.isFetching} onClick={() => { void writeQuery.refetch(); }}><Trans>Retry status</Trans></Button>
       </div>}
       {busInventory.isError ? <p role="status" className="text-xs text-muted-foreground"><Trans>Fabric bus inventory is unavailable. Legacy Program, Preview and Clean rows remain available.</Trans></p> : null}
-      {busInventory.data && !busInventory.isError && <BusInspector entries={busInventory.data} confirmed={connected && !unconfirmed && patchQuery.isSuccess} />}
+      {busInventory.data && !busInventory.isError && <BusInspector entries={busInventory.data} confirmed={fabricConfirmed} />}
       <Tabs
         value={plane}
         onValueChange={(value): void => {

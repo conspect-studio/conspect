@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { BusEntry } from '../../api/buses';
 import { parseCrosspoints } from '../../api/patch';
 import {
   affectsProgram,
@@ -18,6 +19,7 @@ import {
   outputSlotCell,
   outputSubtitleColumns,
   outputVideoColumns,
+  settledAudioRows,
   sourceOfRow,
   subtitleRows,
   takePathOf,
@@ -252,6 +254,18 @@ describe('E3-09 displayCell: armed selection + plan member', () => {
 });
 
 describe('E3-10 audio plane rows and builders', () => {
+  it('requires an unambiguous local edge to a visible audio output, not just matching ids', () => {
+    const address = { node: 'local', plane: 'audio', producer: { kind: 'output', id: 'out' } } as const;
+    const sink = { address, label: 'Output', selectable: false, consumers: [] };
+    const mix: BusEntry = { ...sink, address: { ...address, producer: { kind: 'mixer', id: 'program' } }, consumers: [address] } as const;
+    const src: BusEntry = { ...mix, address: { ...address, producer: { kind: 'source', id: 'cam' } } } as const;
+    const row = (...entries: BusEntry[]) => settledAudioRows(entries).get('out');
+    expect(row(sink, mix)).toBe('audio:program');
+    expect(row(src)).toBeUndefined();
+    expect(row(sink, { ...src, consumers: [{ ...address, node: 'remote' }, { ...address, track: '1' }, { ...address, tap: { stage: 'encoded' } }] })).toBeUndefined();
+    expect(row(sink, mix, src, mix)).toBeUndefined();
+    expect(row(sink, { ...src, address: { ...src.address, tap: { stage: 'original' } }, consumers: [address] })).toBeUndefined();
+  });
   it('keeps both halves of a discrete route through selection and salvo recall, never a source default', () => {
     const address = { node: 'local', plane: 'audio', producer: { kind: 'source', id: 'cam:1' }, track: 'eng:clean', tap: { stage: 'derived', key: 'audio-route' } } as const;
     const entry = { address, label: 'Camera · English', selectable: false, consumers: [] };

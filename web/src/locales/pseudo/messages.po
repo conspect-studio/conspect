@@ -3455,6 +3455,10 @@ msgstr ""
 msgid "Configure output servers and renditions."
 msgstr ""
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Configured"
+msgstr ""
+
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Configured ≠ on-air:"
 msgstr ""
