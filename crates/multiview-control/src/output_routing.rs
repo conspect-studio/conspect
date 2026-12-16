@@ -554,6 +554,8 @@ pub struct EncodedVideoWork {
 pub struct CellOwners {
     /// Actual layout on the picture output, not the latest library edit.
     pub layout: Option<LayoutBody>,
+    /// Frozen layout target, including an audio-only stay on the same wall.
+    pub pending_layout: Option<LayoutBody>,
     /// Currently on air.
     pub current: Option<CellBinding>,
     /// Frozen target, including a pending audio-only stay.

@@ -1820,18 +1820,21 @@ impl OutputState {
             PictureBus::Cell(binding) => Some(binding.clone()),
             _ => None,
         };
+        let layout = |bus: &PictureBus| match bus {
+            PictureBus::Layout(l) => Some(multiview_control::output_routing::LayoutBody(
+                Arc::clone(&l.body),
+            )),
+            _ => None,
+        };
+        let pending = self
+            .pending
+            .as_ref()
+            .map(|p| p.take.bus.as_ref().unwrap_or(&self.bus));
         multiview_control::output_routing::CellOwners {
-            layout: match &self.bus {
-                PictureBus::Layout(l) => Some(multiview_control::output_routing::LayoutBody(
-                    Arc::clone(&l.body),
-                )),
-                _ => None,
-            },
+            layout: layout(&self.bus),
+            pending_layout: pending.and_then(layout),
             current: cell(&self.bus),
-            pending: self
-                .pending
-                .as_ref()
-                .and_then(|p| cell(p.take.bus.as_ref().unwrap_or(&self.bus))),
+            pending: pending.and_then(cell),
         }
     }
 }

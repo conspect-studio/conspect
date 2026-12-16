@@ -1786,6 +1786,75 @@ fn store_layout(rig: &Rig, id: &str, right: &str) {
 }
 
 #[tokio::test]
+async fn scoped_layout_readback_cannot_borrow_a_visible_successors_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let (status, accepted) = take(
+        &rig,
+        OPERATOR_TOKEN,
+        "closure",
+        patch(vec![video("output-1", json!({"layout":"NewsOne"}))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let public = rig.fake.takes()[0].layout.clone().unwrap();
+    let mut hidden = (*public.0).clone();
+    hidden.layout.cells[1].source = Some("secret-cam".into());
+    let hidden = multiview_control::output_routing::LayoutBody(Arc::new(hidden));
+    for (layout, pending_layout, visible, target_visible) in [
+        (Some(hidden.clone()), Some(public.clone()), false, true),
+        (None, None, false, false),
+        (Some(public), Some(hidden), true, false),
+    ] {
+        let route = OutputLive {
+            cells: multiview_control::output_routing::CellOwners {
+                layout,
+                pending_layout,
+                ..Default::default()
+            },
+            bus: "aux:NewsOne".into(),
+            since_tick: 42,
+            pending: Some(("aux:NewsOne".into(), 3)),
+            degraded: false,
+            audio: None,
+            pending_audio: None,
+            private_audio: false,
+        };
+        rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+            outputs: HashMap::from([(OUT_B.to_owned(), route)]),
+            ..RoutingLive::default()
+        });
+        let patch = body_json(
+            send(
+                &rig.router,
+                get("/api/v1/patch", "patch-lay.patch-lay-secret"),
+            )
+            .await,
+        )
+        .await;
+        let row = &patch["outputs"][0]["video"][0];
+        assert_eq!(
+            row["source"],
+            if visible {
+                json!({"layout":"NewsOne"})
+            } else {
+                json!({"redacted":true})
+            },
+            "{patch}"
+        );
+        assert_eq!(
+            row["pending"]["source"],
+            if target_visible {
+                json!({"layout":"NewsOne"})
+            } else {
+                json!({"redacted":true})
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn layout_inventory_requires_matching_landed_cell_owners() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));
@@ -2517,6 +2586,7 @@ async fn cell_impact_does_not_claim_the_desired_owner_before_cutover() {
     for input in ["bars", "a"] {
         let route = OutputLive {
             cells: CellOwners {
+                pending_layout: None,
                 layout: None,
                 current: Some(CellBinding {
                     address: Arc::clone(&cell),

@@ -647,7 +647,7 @@ fn on_air_route_state(
     let mut row = output_route_state(principal, layouts, feed, output);
     let Some(on_air) = live
         .current_feed()
-        .filter(|f| may_read_live(principal, layouts, f))
+        .filter(|f| may_read_live(principal, layouts, f, live.cells.layout.as_ref()))
     else {
         row.video = serde_json::json!({"redacted":true});
         row.effective_audio = row.video.clone();
@@ -699,7 +699,9 @@ fn apply_live(
     row.pending = live.pending.as_ref().map(|(_, held)| {
         let video = live
             .pending_feed()
-            .filter(|feed| may_read_live(principal, layouts, feed))
+            .filter(|feed| {
+                may_read_live(principal, layouts, feed, live.cells.pending_layout.as_ref())
+            })
             .map(|feed| feed.video_feed())
             .and_then(|feed| serde_json::to_value(feed).ok())
             .unwrap_or_else(|| redacted.clone());
@@ -929,7 +931,30 @@ pub(super) fn may_read_live(
     principal: &Principal,
     layouts: &LayoutSources,
     feed: &crate::output_routing::RoutedFeed,
+    landed: Option<&crate::output_routing::LayoutBody>,
 ) -> bool {
+    if let crate::output_routing::RoutedFeed::Layout(id) = feed {
+        // The library can advance before the encoder switches. Its closure
+        // is necessary but not sufficient for object-scoped callers.
+        if let Some(body) = landed {
+            let readable = |id: &str| crate::auth::authorize_object(principal, id).is_ok();
+            if body.0.id != *id
+                || body.0.revision == 0
+                || !body
+                    .0
+                    .layout
+                    .cells
+                    .iter()
+                    .filter_map(|cell| cell.source.as_deref())
+                    .all(readable)
+                || matches!(&body.0.audio,multiview_config::LayoutAudio::Source(source) if !readable(source))
+            {
+                return false;
+            }
+        } else if principal.scoped_object_ids.is_some() {
+            return false;
+        }
+    }
     if let crate::output_routing::RoutedFeed::Cell(binding) = feed {
         if crate::auth::authorize_object(principal, &binding.input).is_err() {
             return false;
@@ -1102,6 +1127,7 @@ mod redaction_tests {
         let mut current = live(&address.picture_bus());
         current.pending = Some((address.picture_bus(), 2));
         current.cells = CellOwners {
+            pending_layout: None,
             layout: None,
             current: Some(owner("private")),
             pending: Some(owner("bars")),

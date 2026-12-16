@@ -550,9 +550,9 @@ pub(crate) async fn outputs_view(
             continue;
         };
         let readback = live.as_ref().and_then(|l| l.outputs.get(&body.id()));
-        let feed_view = |resolved: Option<crate::output_routing::RoutedFeed>| {
+        let feed_view = |resolved: Option<crate::output_routing::RoutedFeed>, layout| {
             resolved
-                .filter(|feed| super::routing::may_read_live(principal, &layouts, feed))
+                .filter(|feed| super::routing::may_read_live(principal, &layouts, feed, layout))
                 .map(|feed| feed.video_feed())
                 .and_then(|feed| serde_json::to_value(feed).ok())
                 .unwrap_or_else(|| redacted.clone())
@@ -561,10 +561,12 @@ pub(crate) async fn outputs_view(
         // not in this run): the live state is unknown and reported as such
         // (`source`/`path` null, `live: false`), never an invented Program
         // P1 (#342 review T-M2).
-        let video_source = readback.map_or(Value::Null, |r| feed_view(r.current_feed()));
+        let video_source = readback.map_or(Value::Null, |r| {
+            feed_view(r.current_feed(), r.cells.layout.as_ref())
+        });
         let pending = readback.and_then(|r| {
             r.pending.as_ref().map(
-                |(_, held)| json!({ "source": feed_view(r.pending_feed()), "held_ticks": held }),
+                |(_, held)| json!({ "source": feed_view(r.pending_feed(),r.cells.pending_layout.as_ref()), "held_ticks": held }),
             )
         });
         let path = readback
