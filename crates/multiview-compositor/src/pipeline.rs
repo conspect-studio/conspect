@@ -26,6 +26,8 @@ use crate::key::{key_factor, SceneMember, SceneMerge, TileGroup, TileKey};
 use crate::transfer_lut::LutSet;
 use crate::{matrix, primaries, range, transfer};
 
+pub mod history;
+
 /// The fixed canvas color description (ADR-C001).
 ///
 /// Default is SDR BT.709 limited: BT.709 primaries, BT.709/BT.1886 transfer,
