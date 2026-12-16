@@ -1700,6 +1700,10 @@ msgstr ""
 msgid "Applying resets this output (about 1 s); Program and other outputs are not affected."
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Approximate totals since this feed opened, before encoder conversion. Outputs can share a feed. Do not add their counts."
+msgstr ""
+
 #: src/layout/components/GridLayoutEditor.tsx
 msgid "Area cell"
 msgstr ""
@@ -2052,6 +2056,10 @@ msgstr ""
 msgid "Avoiding for now:"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Back to bus search"
+msgstr ""
+
 #: src/pages/NotFoundPage.tsx
 msgid "Back to dashboard"
 msgstr ""
@@ -2256,6 +2264,10 @@ msgstr ""
 
 #: src/pages/docs/SyncHelpPage.tsx
 msgid "Bounded skew: the decoder runs its own clock, so its presentation drifts within roughly ±100–500 ms between re-aligns. An optional scheduled re-align tightens it but blanks that device for one to three seconds — never silently, never mid-show without the policy enabled."
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Box blits"
 msgstr ""
 
 #: src/pages/LayoutsPage.tsx
@@ -4865,6 +4877,10 @@ msgstr ""
 msgid "Dip colour"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Direct inputs"
+msgstr ""
+
 #: src/pages/OutputFeedRow.tsx
 msgid "direct: {id}"
 msgstr ""
@@ -5035,6 +5051,10 @@ msgstr ""
 
 #: src/pages/LicencePage.tsx
 msgid "Downloads a salted challenge as a CBOR file. It carries no raw identifiers — only salted digests the licence server can verify."
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Downstream buses ({count})"
 msgstr ""
 
 #: src/pages/AudioPage.tsx
@@ -5846,6 +5866,10 @@ msgstr ""
 msgid "Feed change on {outputName}"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Feed size"
+msgstr ""
+
 #: src/pages/M3uImportDialog.tsx
 msgid "Fetch an extended-M3U channel list by URL or paste its text, then pick the channels to add as HLS sources. A guide URL in the playlist header (url-tvg) is attached as each source's upstream EPG."
 msgstr ""
@@ -5922,6 +5946,10 @@ msgstr ""
 
 #: src/components/broadcast/library/LibraryBrowser.tsx
 msgid "Filters"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Find a bus or track"
 msgstr ""
 
 #: src/iptv/IptvOrgPage.tsx
@@ -6156,6 +6184,10 @@ msgstr ""
 
 #: src/cast/StatsForNerds.tsx
 msgid "Frames (decoded / dropped / stalls)"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Frames published"
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -7009,6 +7041,10 @@ msgstr ""
 msgid "Inside a production network that already speaks it: NDI."
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Inspect bus connections"
+msgstr ""
+
 #: src/vision/Inspector.tsx
 msgid "Inspect frame"
 msgstr ""
@@ -7300,6 +7336,10 @@ msgstr ""
 msgid "Last fetched"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Last published tick"
+msgstr ""
+
 #: src/vision/VisualRouting.tsx
 msgid "Last qualifying source: {last}. No change sent."
 msgstr ""
@@ -7501,6 +7541,10 @@ msgstr ""
 #: src/pages/docs/FeaturesPage.tsx
 #: src/pages/OutputFeedRow.tsx
 msgid "Layouts"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Layouts forwarded"
 msgstr ""
 
 #: src/docs/registry.ts
@@ -9190,6 +9234,10 @@ msgstr ""
 msgid "No matches."
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "No matching buses."
+msgstr ""
+
 #: src/iptv/Controls.tsx
 msgid "No matching place."
 msgstr ""
@@ -9500,6 +9548,10 @@ msgstr ""
 
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "None needed"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "None visible"
 msgstr ""
 
 #. placeholder {0}: current.gain_db.toFixed(1)
@@ -9913,6 +9965,10 @@ msgstr ""
 msgid "Only CEA-608 fields cc1, cc2, cc3 and cc4 decode. CEA-708 services are not supported."
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Only visible connections are listed. Saved layout bindings are included even when the layout is off air. Selecting a bus here does not change routing."
+msgstr ""
+
 #: src/pages/MediaPlayersPage.tsx
 msgid "Only while the player is vamping."
 msgstr ""
@@ -10183,6 +10239,10 @@ msgstr ""
 
 #: src/layout/components/SourcePalette.tsx
 msgid "Over the layout drop zone."
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Overlay bakes"
 msgstr ""
 
 #: src/app/navigation.tsx
@@ -12806,6 +12866,14 @@ msgstr ""
 msgid "Severity (X.733)"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Shared cells"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Shared feed work"
+msgstr ""
+
 #: src/pages/DataPage.tsx
 msgid "shares anonymised usage counts that help us prioritise the features and hardware you actually use."
 msgstr ""
@@ -12850,6 +12918,10 @@ msgstr ""
 
 #: src/iptv/Controls.tsx
 msgid "Show fewer"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Show more buses"
 msgstr ""
 
 #: src/pages/CastPage.tsx
@@ -13053,6 +13125,10 @@ msgstr ""
 
 #: src/pages/LayoutsPage.tsx
 msgid "Source names"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Source or preview fits"
 msgstr ""
 
 #: src/pages/VtMonitor.tsx
@@ -14639,6 +14715,10 @@ msgstr ""
 msgid "The schedule will be replaced after load."
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "The selected bus is no longer visible."
+msgstr ""
+
 #: src/pages/WindyWeather.tsx
 msgid "The selected model does not cover this location."
 msgstr ""
@@ -15980,6 +16060,10 @@ msgstr ""
 msgid "Waiting for captured frames…"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Waiting for current routing readback. Connections and counters are hidden."
+msgstr ""
+
 #: src/pages/graphics/DataView.tsx
 msgid "Waiting for first fetch"
 msgstr ""
@@ -16325,6 +16409,10 @@ msgstr ""
 
 #: src/pages/AudioPage.tsx
 msgid "Whole mix overview"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Whole pictures reused"
 msgstr ""
 
 #: src/preview/PreviewSurface.tsx

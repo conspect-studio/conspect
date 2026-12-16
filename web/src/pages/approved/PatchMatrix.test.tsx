@@ -153,6 +153,57 @@ function renderMatrix() {
 }
 
 describe('PatchMatrix readback', () => {
+  it('traces a discovered track through a cell and layout to shared output work without arming a take', async () => {
+    const address = (producer: object) => ({ node: 'local', producer, plane: 'video' });
+    const input = address({ kind: 'source', id: 'camera-7' });
+    const cell = address({ kind: 'cell', layout: 'studio', cell: 'hero' });
+    const layout = address({ kind: 'layout', id: 'studio' });
+    const output = address({ kind: 'output', id: 'wall-out' });
+    availableBuses = [
+      { address: input, label: 'Camera seven', consumers: [cell], selectable: true },
+      { address: cell, label: 'Hero tile', consumers: [layout], selectable: false },
+      { address: layout, label: 'Studio mosaic', consumers: [output], selectable: false },
+      { address: output, label: 'Wall screen', consumers: [], selectable: false,
+        work: { tick: 412, width: 1920, height: 1080, published: 400, fitted: 0, shared_cells: 390, box_blits: 10, reused: 0, forwarded: 390, baked: 0 } },
+    ];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    await user.click(await screen.findByText('Inspect bus connections'));
+    await user.type(screen.getByLabelText('Find a bus or track'), 'camera-7');
+    await user.click(screen.getByRole('button', { name: /Camera seven/ }));
+    expect(screen.getByText('Downstream buses (3)')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Wall screen/ }));
+    expect(screen.getByText('Shared feed work')).toBeInTheDocument();
+    expect(screen.getByText('1920 × 1080')).toBeInTheDocument();
+    expect(screen.getByText('Shared cells').nextElementSibling).toHaveTextContent('390');
+    expect(screen.getByText('Box blits').nextElementSibling).toHaveTextContent('10');
+    expect(screen.getByRole('button', { name: /Studio mosaic/ })).toBeInTheDocument();
+    expect(planRequests).toHaveLength(0);
+    expect(takeRequests).toHaveLength(0);
+    emitStatus('closed');
+    await waitFor(() => { expect(screen.queryByText('Shared feed work')).not.toBeInTheDocument(); });
+  });
+  it('counts each visible bus once through fan-out and delayed feedback, ignoring undiscovered addresses', async () => {
+    const address = (id: string) => ({ node: 'local', plane: 'audio', track: 'eng', producer: { kind: 'output', id } });
+    const delay = { ...address('history'), producer: { kind: 'delay', id: 'history', ticks: 2 } };
+    availableBuses = [
+      { address: address('root'), label: 'Root mix', consumers: [address('a'), address('b'), address('hidden')], selectable: false },
+      { address: address('a'), label: 'Mix A', consumers: [delay], selectable: false },
+      { address: address('b'), label: 'Mix B', consumers: [delay], selectable: false },
+      { address: delay, label: 'History', consumers: [address('root')], selectable: false },
+    ];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    await user.click(await screen.findByText('Inspect bus connections'));
+    await user.type(screen.getByLabelText('Find a bus or track'), 'eng audio root');
+    await user.click(screen.getByRole('button', { name: /Root mix/ }));
+    expect(screen.getByText('Downstream buses (3)')).toBeInTheDocument();
+    expect(screen.queryByText(/hidden/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Back to bus search' }));
+    expect(screen.getByLabelText('Find a bus or track')).toHaveValue('eng audio root');
+  });
   it('routes a discovered source bus to that source, never the Program rail', async () => {
     availableBuses = [{ address: { node: 'local', producer: { kind: 'source', id: 'abc-news' }, plane: 'video', tap: { stage: 'auto' } }, label: 'Studio Bus Alpha', consumers: [], selectable: true }];
     const user = userEvent.setup();

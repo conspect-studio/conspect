@@ -46,6 +46,7 @@ import { useLayouts } from '../../api/queries';
 import { useMediaPlayers } from '../../api/media-playersQueries';
 import { createApiClient } from '../../api/client';
 import { getBuses } from '../../api/buses';
+import { BusInspector } from './BusInspector';
 import {
   ON_AIR_REFUSAL,
   affectsProgram,
@@ -904,6 +905,7 @@ export function PatchMatrix(): JSX.Element {
         <Button type="button" variant="outline" disabled={writeQuery.isFetching} onClick={() => { void writeQuery.refetch(); }}><Trans>Retry status</Trans></Button>
       </div>}
       {busInventory.isError ? <p role="status" className="text-xs text-muted-foreground"><Trans>Fabric bus inventory is unavailable. Legacy Program, Preview and Clean rows remain available.</Trans></p> : null}
+      {busInventory.data && !busInventory.isError && <BusInspector entries={busInventory.data} confirmed={connected && !unconfirmed && patchQuery.isSuccess} />}
       <Tabs
         value={plane}
         onValueChange={(value): void => {

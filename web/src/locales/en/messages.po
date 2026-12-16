@@ -1700,6 +1700,10 @@ msgstr "Apply to {kindLabel}"
 msgid "Applying resets this output (about 1 s); Program and other outputs are not affected."
 msgstr "Applying resets this output (about 1 s); Program and other outputs are not affected."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Approximate totals since this feed opened, before encoder conversion. Outputs can share a feed. Do not add their counts."
+msgstr "Approximate totals since this feed opened, before encoder conversion. Outputs can share a feed. Do not add their counts."
+
 #: src/layout/components/GridLayoutEditor.tsx
 msgid "Area cell"
 msgstr "Area cell"
@@ -2052,6 +2056,10 @@ msgstr "Available for local TS/file sources with a teletext stream; page 100–8
 msgid "Avoiding for now:"
 msgstr "Avoiding for now:"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Back to bus search"
+msgstr "Back to bus search"
+
 #: src/pages/NotFoundPage.tsx
 msgid "Back to dashboard"
 msgstr "Back to dashboard"
@@ -2257,6 +2265,10 @@ msgstr "Bounded skew"
 #: src/pages/docs/SyncHelpPage.tsx
 msgid "Bounded skew: the decoder runs its own clock, so its presentation drifts within roughly ±100–500 ms between re-aligns. An optional scheduled re-align tightens it but blanks that device for one to three seconds — never silently, never mid-show without the policy enabled."
 msgstr "Bounded skew: the decoder runs its own clock, so its presentation drifts within roughly ±100–500 ms between re-aligns. An optional scheduled re-align tightens it but blanks that device for one to three seconds — never silently, never mid-show without the policy enabled."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Box blits"
+msgstr "Box blits"
 
 #: src/pages/LayoutsPage.tsx
 msgid "Box filter (share matching output resizes)"
@@ -4865,6 +4877,10 @@ msgstr "Digital (HH:MM:SS readout)"
 msgid "Dip colour"
 msgstr "Dip colour"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Direct inputs"
+msgstr "Direct inputs"
+
 #: src/pages/OutputFeedRow.tsx
 msgid "direct: {id}"
 msgstr "direct: {id}"
@@ -5036,6 +5052,10 @@ msgstr "Download the current stores (sources, outputs, overlays, layouts, canvas
 #: src/pages/LicencePage.tsx
 msgid "Downloads a salted challenge as a CBOR file. It carries no raw identifiers — only salted digests the licence server can verify."
 msgstr "Downloads a salted challenge as a CBOR file. It carries no raw identifiers — only salted digests the licence server can verify."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Downstream buses ({count})"
+msgstr "Downstream buses ({count})"
 
 #: src/pages/AudioPage.tsx
 msgid "draft"
@@ -5846,6 +5866,10 @@ msgstr "Feature guide"
 msgid "Feed change on {outputName}"
 msgstr "Feed change on {outputName}"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Feed size"
+msgstr "Feed size"
+
 #: src/pages/M3uImportDialog.tsx
 msgid "Fetch an extended-M3U channel list by URL or paste its text, then pick the channels to add as HLS sources. A guide URL in the playlist header (url-tvg) is attached as each source's upstream EPG."
 msgstr "Fetch an extended-M3U channel list by URL or paste its text, then pick the channels to add as HLS sources. A guide URL in the playlist header (url-tvg) is attached as each source's upstream EPG."
@@ -5923,6 +5947,10 @@ msgstr "Filter sources"
 #: src/components/broadcast/library/LibraryBrowser.tsx
 msgid "Filters"
 msgstr "Filters"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Find a bus or track"
+msgstr "Find a bus or track"
 
 #: src/iptv/IptvOrgPage.tsx
 msgid "Find a public live channel by name, topic or place, check that it plays from this server, and add it as a linked source."
@@ -6157,6 +6185,10 @@ msgstr "Frames"
 #: src/cast/StatsForNerds.tsx
 msgid "Frames (decoded / dropped / stalls)"
 msgstr "Frames (decoded / dropped / stalls)"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Frames published"
+msgstr "Frames published"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Framing or capture settings changed since this preview. Capture again before loading."
@@ -7009,6 +7041,10 @@ msgstr "inputs on the mix: {included} of {0} · muted: {muted}"
 msgid "Inside a production network that already speaks it: NDI."
 msgstr "Inside a production network that already speaks it: NDI."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Inspect bus connections"
+msgstr "Inspect bus connections"
+
 #: src/vision/Inspector.tsx
 msgid "Inspect frame"
 msgstr "Inspect frame"
@@ -7300,6 +7336,10 @@ msgstr "Last contact"
 msgid "Last fetched"
 msgstr "Last fetched"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Last published tick"
+msgstr "Last published tick"
+
 #: src/vision/VisualRouting.tsx
 msgid "Last qualifying source: {last}. No change sent."
 msgstr "Last qualifying source: {last}. No change sent."
@@ -7502,6 +7542,10 @@ msgstr "layout: {id}"
 #: src/pages/OutputFeedRow.tsx
 msgid "Layouts"
 msgstr "Layouts"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Layouts forwarded"
+msgstr "Layouts forwarded"
 
 #: src/docs/registry.ts
 msgid "Layouts, sources, outputs, overlays, tally, salvos, media players, and alarms — what each one is."
@@ -9190,6 +9234,10 @@ msgstr "No match"
 msgid "No matches."
 msgstr "No matches."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "No matching buses."
+msgstr "No matching buses."
+
 #: src/iptv/Controls.tsx
 msgid "No matching place."
 msgstr "No matching place."
@@ -9501,6 +9549,10 @@ msgstr "none configured"
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "None needed"
 msgstr "None needed"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "None visible"
+msgstr "None visible"
 
 #. placeholder {0}: current.gain_db.toFixed(1)
 #: src/pages/LoudnessMeter.tsx
@@ -9913,6 +9965,10 @@ msgstr "Only an administrator can view or change the Windy account."
 msgid "Only CEA-608 fields cc1, cc2, cc3 and cc4 decode. CEA-708 services are not supported."
 msgstr "Only CEA-608 fields cc1, cc2, cc3 and cc4 decode. CEA-708 services are not supported."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Only visible connections are listed. Saved layout bindings are included even when the layout is off air. Selecting a bus here does not change routing."
+msgstr "Only visible connections are listed. Saved layout bindings are included even when the layout is off air. Selecting a bus here does not change routing."
+
 #: src/pages/MediaPlayersPage.tsx
 msgid "Only while the player is vamping."
 msgstr "Only while the player is vamping."
@@ -10184,6 +10240,10 @@ msgstr "Over ceiling"
 #: src/layout/components/SourcePalette.tsx
 msgid "Over the layout drop zone."
 msgstr "Over the layout drop zone."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Overlay bakes"
+msgstr "Overlay bakes"
 
 #: src/app/navigation.tsx
 #: src/docs/registry.ts
@@ -12806,6 +12866,14 @@ msgstr "Severity"
 msgid "Severity (X.733)"
 msgstr "Severity (X.733)"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Shared cells"
+msgstr "Shared cells"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Shared feed work"
+msgstr "Shared feed work"
+
 #: src/pages/DataPage.tsx
 msgid "shares anonymised usage counts that help us prioritise the features and hardware you actually use."
 msgstr "shares anonymised usage counts that help us prioritise the features and hardware you actually use."
@@ -12851,6 +12919,10 @@ msgstr "Show details"
 #: src/iptv/Controls.tsx
 msgid "Show fewer"
 msgstr "Show fewer"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Show more buses"
+msgstr "Show more buses"
 
 #: src/pages/CastPage.tsx
 msgid "Show Program, Preview, a layout or a source on a Chromecast or Google Cast TV: from this browser, or from the engine when it shares the TV's network."
@@ -13054,6 +13126,10 @@ msgstr "Source live preview"
 #: src/pages/LayoutsPage.tsx
 msgid "Source names"
 msgstr "Source names"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Source or preview fits"
+msgstr "Source or preview fits"
 
 #: src/pages/VtMonitor.tsx
 #: src/preview/SourcePreviewButton.tsx
@@ -14639,6 +14715,10 @@ msgstr "The same 8-bit pixel can use two different scales. <0>Limited (\"TV\") r
 msgid "The schedule will be replaced after load."
 msgstr "The schedule will be replaced after load."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "The selected bus is no longer visible."
+msgstr "The selected bus is no longer visible."
+
 #: src/pages/WindyWeather.tsx
 msgid "The selected model does not cover this location."
 msgstr "The selected model does not cover this location."
@@ -15980,6 +16060,10 @@ msgstr "waiting for a start slot"
 msgid "Waiting for captured frames…"
 msgstr "Waiting for captured frames…"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Waiting for current routing readback. Connections and counters are hidden."
+msgstr "Waiting for current routing readback. Connections and counters are hidden."
+
 #: src/pages/graphics/DataView.tsx
 msgid "Waiting for first fetch"
 msgstr "Waiting for first fetch"
@@ -16326,6 +16410,10 @@ msgstr "Whole mix"
 #: src/pages/AudioPage.tsx
 msgid "Whole mix overview"
 msgstr "Whole mix overview"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Whole pictures reused"
+msgstr "Whole pictures reused"
 
 #: src/preview/PreviewSurface.tsx
 msgid "Why live preview failed"
