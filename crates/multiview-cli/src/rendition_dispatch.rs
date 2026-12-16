@@ -3174,8 +3174,8 @@ impl RenditionDispatcher {
             .find(|b| b.output_index == output_index)
             .and_then(|b| b.video_key)
     }
-    /// Append a dynamic per-output program-audio stage (ADR-0108 §5.2: an
-    /// output's private encoded audio bus). Its packets carry the program
+    /// Append a dynamic program-audio stage. A steady AAC stage can have
+    /// multiple subscribers; each binding has its own splice and cursor. Its packets carry the program
     /// stage's time base; it never gates a base window and fails alone.
     /// Returns `(key, generation)`; a pending move names both.
     ///
@@ -3297,6 +3297,18 @@ impl RenditionDispatcher {
             }
         }
         Ok(())
+    }
+
+    /// Cancel a pending opportunistic AAC join. Do not touch the on-air key
+    /// or cancel another take's move.
+    pub(crate) fn cancel_audio_rebind(&mut self, output: usize, key: usize) {
+        if let Some(b) = self.bindings.iter_mut().find(|b| b.output_index == output) {
+            if b.audio_mv
+                .is_some_and(|m| m.key == Some(key) && m.after_video.is_none())
+            {
+                b.audio_mv = None;
+            }
+        }
     }
     /// Stage one dynamic audio stage's emission (`finish` = its EOF tail),
     /// then commit every ready window exactly as [`Self::dispatch`] does. A

@@ -1892,6 +1892,11 @@ impl OutputRouter {
                     audio.set_inert(index);
                 }
             }
+            for (index, eligibility) in self.cfg.passthrough.iter().enumerate() {
+                if matches!(eligibility, PassEligibility::Eligible { .. }) {
+                    audio.set_source_time_capable(index);
+                }
+            }
         }
         #[cfg(test)]
         if let Some(audio) = self.audio.as_mut() {

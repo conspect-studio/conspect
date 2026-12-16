@@ -8872,6 +8872,125 @@ fn silence_on_private_bus(x: &mut AudioHarness) -> (usize, u64) {
     (key, t)
 }
 
+/// The second output arrives later, so its own fade cannot be shared. Once
+/// both are settled, they must read one actual encoder and dispatcher stage.
+#[test]
+fn steady_aac_shares_one_worker_after_independent_fades() {
+    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let (first_key, t) = silence_on_private_bus(&mut x);
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (outcome, t) = x.until(t, "join", 120);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    x.run(t, 16);
+
+    assert_eq!(x.d.binding_audio_key(1), Some(first_key));
+    assert_eq!(x.d.binding_audio_key(2), Some(first_key));
+    assert_eq!(x.r.audio.as_ref().unwrap().private_buses(), 1);
+    assert_eq!(x.r.worker_progress().len(), 1);
+}
+
+#[test]
+fn steady_aac_churn_retires_only_the_final_subscriber() {
+    let mut x = audio_harness(4, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut t = x.run(0, 8);
+    for (output, id) in [(1, "bars-1"), (2, "bars-2"), (3, "bars-3")] {
+        x.h.try_take(audio_only(id, output, bars_src())).unwrap();
+        let (outcome, next) = x.until(t, id, 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+    }
+    let key = x.d.binding_audio_key(3).unwrap();
+    assert_eq!(x.r.worker_progress().len(), 1);
+    for output in 1..=3 {
+        assert_eq!(x.d.binding_audio_key(output), Some(key));
+    }
+    let compare_from = i64::try_from(x.clock.total_at(t)).unwrap();
+    t = x.run(t, 10);
+    let compare_to = i64::try_from(x.clock.total_at(t - 4)).unwrap();
+    let common = |o| {
+        x.audio_packets(o)
+            .into_iter()
+            .filter(|p| (compare_from..compare_to).contains(&p.dts().unwrap()))
+            .map(|p| (p.pts(), p.dts(), p.payload().unwrap().to_vec()))
+            .collect::<Vec<_>>()
+    };
+    assert!(!common(1).is_empty());
+    assert_eq!(common(1), common(2));
+    assert_eq!(common(1), common(3));
+
+    for n in 0..12 {
+        let output = n % 2 + 1;
+        for choice in [AudioChoice::Silence, bars_src()] {
+            x.h.try_take(audio_only("churn", output, choice.clone()))
+                .unwrap();
+            let (outcome, next) = x.until(t, "churn", 60);
+            assert_eq!(outcome.outcome, TakeResult::Applied);
+            t = x.run(next, 9);
+            assert_eq!(x.d.binding_audio_key(3), Some(key));
+            assert_eq!(
+                x.d.binding_audio_key(output) == Some(key),
+                choice == bars_src()
+            );
+            assert!(x.r.worker_progress().len() <= 2);
+        }
+    }
+    for output in 1..=3 {
+        x.h.try_take(audio_only("leave", output, AudioChoice::Program))
+            .unwrap();
+        let (outcome, next) = x.until(t, "leave", 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+        assert_eq!(x.d.binding_audio_key(output), None);
+        assert_eq!(x.d.is_audio_key_failed(key), output == 3);
+    }
+    assert!(x.r.worker_progress().is_empty());
+    for output in 0..=3 {
+        assert_pts_step(&x.audio_pts(output), "NTSC shared-bus churn");
+    }
+}
+
+#[test]
+fn steady_aac_worker_failure_does_not_touch_an_incompatible_feed() {
+    let mut x = audio_harness(4, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut t = x.run(0, 8);
+    x.h.try_take(audio_only("unlike", 3, bars_src())).unwrap();
+    let (unlike, next) = x.until(t, "unlike", 60);
+    assert_eq!(unlike.outcome, TakeResult::Applied);
+    t = x.run(next, 8);
+    let unlike = x.d.binding_audio_key(3).unwrap();
+    let panic = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&panic);
+    x.r.set_audio_worker_hook(Arc::new(move |_| {
+        assert!(
+            !trigger.load(Ordering::Acquire),
+            "injected steady worker fault"
+        );
+    }));
+    for output in 1..=2 {
+        x.h.try_take(audio_only("join", output, AudioChoice::Silence))
+            .unwrap();
+        let (outcome, next) = x.until(t, "join", 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+    }
+    let key = x.d.binding_audio_key(1).unwrap();
+    assert_eq!(x.d.binding_audio_key(2), Some(key));
+    assert_ne!(key, unlike);
+    assert_eq!(x.r.worker_progress().len(), 2);
+    let failed = x.r.audio.as_ref().unwrap().counters().failed;
+
+    panic.store(true, Ordering::Release);
+    x.run(t, 15);
+    assert_eq!(x.r.audio.as_ref().unwrap().counters().failed, failed + 1);
+    assert_eq!(x.d.binding_audio_key(1), None);
+    assert_eq!(x.d.binding_audio_key(2), None);
+    assert_eq!(x.d.binding_audio_key(3), Some(unlike));
+    assert!(x.d.is_audio_key_failed(key));
+    assert_pts_step(&x.audio_pts(0), "program through shared failure");
+    assert_pts_step(&x.audio_pts(3), "unlike feed through shared failure");
+}
+
 /// A-4: a set member staying on its video whose output already reads a
 /// private bus (silence) and whose audio changes (to `bars`) switches at
 /// T's grid boundary through a staged bus; the old bus never carries
