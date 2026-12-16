@@ -171,7 +171,7 @@ fn clamp_weight(value: f32) -> multiview_hal::select::ScoreWeight {
 /// caller then does not run the placement loop (a single-GPU/no-GPU host has no
 /// migration target — zero placement behaviour, ADR-0018 consequences).
 #[must_use]
-fn build_candidates(loads: &[DeviceLoad], canvas: Resolution) -> Vec<GpuCandidate> {
+pub(crate) fn build_candidates(loads: &[DeviceLoad], canvas: Resolution) -> Vec<GpuCandidate> {
     use multiview_core::pixel::PixelFormat;
     use multiview_core::traits::BackendKind;
     use multiview_hal::CostBudget;
@@ -233,10 +233,25 @@ pub(crate) fn live_encode_fits(
     cadence: multiview_core::time::Rational,
 ) -> bool {
     use multiview_core::pixel::PixelFormat;
+    let demand = PipelineDemand::new(
+        cadence,
+        vec![multiview_hal::TileLoad::encode_at(size, cadence)],
+        size,
+        PixelFormat::Nv12,
+        nv12_bytes(size),
+        true,
+    );
+    live_add_fits(load, size, &demand)
+}
+
+/// Check the projected payload against reserved headroom, then run the
+/// scorer on the original sample (it already accounts for incremental bytes).
+#[cfg(feature = "gpu")]
+pub(crate) fn live_add_fits(load: &DeviceLoad, size: Resolution, demand: &PipelineDemand) -> bool {
     let Some((used, total)) = load.vram_used_bytes.zip(load.vram_total_bytes) else {
         return false;
     };
-    let Some(projected) = used.checked_add(nv12_bytes(size)) else {
+    let Some(projected) = used.checked_add(demand.predicted_pool_bytes()) else {
         return false;
     };
     let policy = PlacementPolicy::default();
@@ -250,17 +265,9 @@ pub(crate) fn live_encode_fits(
         return false;
     }
     let loads = std::slice::from_ref(load);
-    let demand = PipelineDemand::new(
-        cadence,
-        vec![multiview_hal::TileLoad::encode_at(size, cadence)],
-        size,
-        PixelFormat::Nv12,
-        nv12_bytes(size),
-        true,
-    );
     multiview_hal::select_device(
         &build_candidates(loads, size),
-        &demand,
+        demand,
         loads,
         &Pins::none(),
         policy,

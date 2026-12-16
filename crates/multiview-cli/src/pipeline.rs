@@ -989,9 +989,7 @@ fn select_admission_pick(
     tile_count: usize,
     nvenc_renditions: &[multiview_hal::TileLoad],
 ) -> AdmissionPick {
-    use multiview_core::pixel::PixelFormat;
-    use multiview_core::traits::BackendKind;
-    use multiview_hal::{Capability, CostBudget, GpuCandidate, Resolution, Stage, StageCaps};
+    use multiview_hal::{Resolution, Stage};
 
     let loads = load_source.poll();
     if loads.is_empty() {
@@ -1006,42 +1004,7 @@ fn select_admission_pick(
     }
 
     let canvas_res = Resolution::new(canvas_w.max(1), canvas_h.max(1));
-    // A conservative per-engine budget large enough not to gate a typical
-    // multiview on a real GPU; the LIVE 4060-vs-P2000 routing on the contended
-    // box rests on the VRAM headroom gate (the 95%-full 4060 exceeds the 0.85
-    // ceiling) + VRAM-dominant scoring, which need no perf-class table. ADR-0018
-    // makes the hard gates (headroom + capability + NVENC-session) "the real
-    // safety", so this permissive Mpix/s budget is effectively inert and the
-    // headroom/score do the work. A real per-GPU perf-class `CostBudget` table
-    // is future work (not yet built).
-    let budget = CostBudget::new(100_000.0, 100_000.0, 100_000.0);
-
-    // One candidate per visible GPU. We treat each as capable of the whole island
-    // at the canvas resolution in NV12 (the compositor canvas + NVENC are NV12,
-    // inv #5); the headroom + VRAM gates are what actually steer the pick. A
-    // candidate carries its STABLE id from the load snapshot so `select_device`
-    // matches loads to candidates and a pin (future) binds correctly.
-    let cap = |stage: Stage| {
-        Capability::new(
-            BackendKind::Cuda,
-            stage,
-            canvas_res,
-            vec![PixelFormat::Nv12],
-        )
-    };
-    let candidates: Vec<GpuCandidate> = loads
-        .iter()
-        .map(|load| GpuCandidate {
-            device_id: load.device_id.clone(),
-            stage_caps: StageCaps::new(
-                cap(Stage::Decode),
-                cap(Stage::Composite),
-                cap(Stage::Encode),
-            ),
-            budget,
-        })
-        .collect();
-
+    let candidates = crate::placement::build_candidates(&loads, canvas_res);
     let demand = crate::placement::build_demand(cadence, canvas_res, tile_count, nvenc_renditions);
     tracing::info!(
         tile_count,
@@ -1135,7 +1098,7 @@ fn choose_addressable_island(
 ///   — operator-pins-always-win — which would defeat the §7 reject →
 ///   software-decode ladder, so the implementation restricts the candidate set
 ///   instead: identical never-fragment guarantee, headroom still gates.)
-/// * the demand is the island's current tile set **plus** the new decode
+/// * the demand is the startup tile set **plus** the new decode
 ///   (`TileLoad::new(Decode, …)`), re-polling NVML at decision time. The
 ///   demand opens **no** new encode session (the island's NVENC session is
 ///   already open and counted in the *measured* snapshot — modelling it again
@@ -1151,8 +1114,8 @@ fn choose_addressable_island(
 /// which here is fragmentation/overcommit — the compositor island is *already*
 /// pinned at runtime, so an un-pinnable (no-ordinal) admit cannot co-locate
 /// NVDEC with it and must fall to software, not the default GPU. (`Default` is
-/// correct only at startup, where nothing is pinned yet.) The island is never
-/// overcommitted or fragmented and the output never falters (inv #1).
+/// correct only at startup, where nothing is pinned yet.) This sampled gate
+/// does not guarantee decoder throughput or reserve driver allocations.
 ///
 /// Runs on the hub worker thread only (it polls NVML) — never on the clock.
 #[cfg(feature = "gpu")]
@@ -1163,17 +1126,8 @@ fn select_live_decode_placement(
     canvas_h: u32,
     cadence: Rational,
 ) -> DecodePlacement {
-    use multiview_core::pixel::PixelFormat;
-    use multiview_core::traits::BackendKind;
-    use multiview_hal::{
-        select_device, Capability, CostBudget, GpuCandidate, Pins, PlacementPolicy, Resolution,
-        Stage, StageCaps,
-    };
+    use multiview_hal::Resolution;
 
-    // Fresh measured load at decision time (the ADR-W018 §7 re-poll): a
-    // removed source's NVDEC/VRAM consumption has already vanished from these
-    // counters when its decoder closed — the measured-load model needs no
-    // booking ledger to return budget.
     let loads = load_source.poll();
     let Some(island_load) = loads.iter().find(|l| l.device_id == island.device) else {
         tracing::warn!(
@@ -1186,39 +1140,6 @@ fn select_live_decode_placement(
     };
 
     let canvas_res = Resolution::new(canvas_w.max(1), canvas_h.max(1));
-    // The same conservative per-engine budget the startup admission uses. The
-    // per-engine Mpix/s budget is intentionally permissive: ADR-0018 makes the
-    // VRAM-headroom hard gate + VRAM-dominant score the real safety net ("hard
-    // gates are the real safety"), so this Mpix/s budget does not gate a typical
-    // multiview on a real GPU — a real per-GPU perf-class budget table is future
-    // work, not yet built. KNOWN RESIDUAL (disclosed): a VRAM-roomy but
-    // decode-engine-saturated GPU passes both this budget and the headroom gate,
-    // so a live add CAN be admitted onto a GPU that cannot sustain another
-    // decode. That is acceptable for this ship: the never-off-air contract holds
-    // (an over-subscribed decode degrades the NEW tile, never the program — the
-    // output clock samples last-good, inv #1/#2) and invariant #9's closed-loop
-    // degradation sheds the cheapest tile if the saturation bites.
-    let budget = CostBudget::new(100_000.0, 100_000.0, 100_000.0);
-    let cap = |stage: Stage| {
-        Capability::new(
-            BackendKind::Cuda,
-            stage,
-            canvas_res,
-            vec![PixelFormat::Nv12],
-        )
-    };
-    // ONE candidate: the island device. select_device physically cannot name
-    // another GPU — the affinity hard constraint by construction.
-    let candidates = vec![GpuCandidate {
-        device_id: island_load.device_id.clone(),
-        stage_caps: StageCaps::new(
-            cap(Stage::Decode),
-            cap(Stage::Composite),
-            cap(Stage::Encode),
-        ),
-        budget,
-    }];
-
     // Startup baseline plus this new decode. No additional encoder session.
     let demand = crate::placement::live_decode_demand(
         cadence,
@@ -1232,46 +1153,27 @@ fn select_live_decode_placement(
         "live GPU admission: incremental canvas-based payload estimate"
     );
 
-    match select_device(
-        &candidates,
-        &demand,
-        &loads,
-        &Pins::none(),
-        PlacementPolicy::default(),
-    ) {
-        Ok(selection) => {
-            if let Some(ordinal) = island.cuda_ordinal.clone() {
-                tracing::info!(
-                    island = island.device.stable_id(),
-                    cuda_ordinal = %ordinal,
-                    score = selection.score,
-                    "live decode placement: admitted onto the running island device \
-                     (NVDEC co-located, ADR-W018 §7)"
-                );
-                DecodePlacement::Pinned(ordinal)
-            } else {
-                // Admitted by budget/headroom, but the island device resolved
-                // no CUDA ordinal — on the LIVE path the compositor island is
-                // already pinned, so an un-pinnable decode cannot co-locate and
-                // `Default` (libav's default device) would fragment/overcommit.
-                // Fail closed to software for this one source (ADR-W018 §7).
-                tracing::warn!(
-                    island = island.device.stable_id(),
-                    score = selection.score,
-                    "live decode placement: admitted but the island resolved no \
-                     CUDA ordinal; FORCING software decode for this source (the \
-                     default device would fragment/overcommit the pinned island)"
-                );
-                DecodePlacement::SoftwareOnly
-            }
+    if !crate::placement::live_add_fits(island_load, canvas_res, &demand) {
+        tracing::warn!(
+            island = island.device.stable_id(),
+            "live decode: insufficient measured headroom; using software"
+        );
+        return DecodePlacement::SoftwareOnly;
+    }
+    // NVML identity alone does not prove which process-local CUDA ordinal
+    // currently names this UUID. Never silently follow a changed mapping.
+    let current = load_source
+        .device_target(&island_load.device_id)
+        .and_then(|info| info.cuda_ordinal);
+    match current {
+        Some(ordinal) if island.cuda_ordinal.as_ref() == Some(&ordinal) => {
+            tracing::info!(island=island.device.stable_id(),cuda_ordinal=%ordinal,"live decode: admitted onto the running island");
+            DecodePlacement::Pinned(ordinal)
         }
-        Err(reason) => {
+        _ => {
             tracing::warn!(
                 island = island.device.stable_id(),
-                ?reason,
-                "live decode placement REJECTED for this source: its decoder \
-                 open is FORCED to software (the island is never overcommitted \
-                 and never fragmented; the output never falters — ADR-W018 §7)"
+                "live decode: CUDA ordinal absent or changed; using software"
             );
             DecodePlacement::SoftwareOnly
         }
@@ -1698,6 +1600,42 @@ mod admission_target_tests {
         assert_eq!(place(3_659_000), super::DecodePlacement::SoftwareOnly);
         assert_eq!(place(3_110_400), super::DecodePlacement::SoftwareOnly);
         assert_eq!(place(3_110_399), super::DecodePlacement::SoftwareOnly);
+    }
+
+    #[test]
+    fn live_decode_rechecks_cuda_identity_and_memory_before_pinning() {
+        struct Changed {
+            ordinal: Option<&'static str>,
+            memory: bool,
+        }
+        impl LoadSource for Changed {
+            fn poll(&self) -> Vec<DeviceLoad> {
+                let mut loads = FakeTwoGpu.poll();
+                if !self.memory {
+                    loads[1].vram_used_bytes = None;
+                }
+                loads
+            }
+            fn device_target(&self, device: &DeviceId) -> Option<GpuTargetInfo> {
+                let mut target = FakeTwoGpu.device_target(device)?;
+                target.cuda_ordinal = self.ordinal.map(str::to_owned);
+                Some(target)
+            }
+        }
+        for (ordinal, memory) in [(Some("0"), true), (None, true), (Some("1"), false)] {
+            let placement = super::select_live_decode_placement(
+                &Changed { ordinal, memory },
+                &island(FakeTwoGpu::GPU1_UUID, 1, "1"),
+                1920,
+                1080,
+                Rational::new(25, 1),
+            );
+            assert_eq!(
+                placement,
+                super::DecodePlacement::SoftwareOnly,
+                "{ordinal:?}, measured={memory}"
+            );
+        }
     }
 
     #[test]
