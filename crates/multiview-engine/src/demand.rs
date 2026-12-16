@@ -340,6 +340,9 @@ pub struct DemandConfig {
     /// Refuse new preview-only sources at this many occupied source slots.
     /// Shared sources and non-preview demand are not gated by this ceiling.
     pub preview_source_ceiling: Option<usize>,
+    /// Stop optional previews adding a video rail at this many occupied video
+    /// rails, including when audio already runs. Existing video stays shared.
+    pub preview_video_ceiling: Option<usize>,
     /// "Close after": how long a rail outlives its last lease.
     pub close_after: Duration,
     /// How many sources may be starting at once, across the whole process.
@@ -406,6 +409,7 @@ impl Default for DemandConfig {
             close_after: DEFAULT_CLOSE_AFTER,
             max_concurrent_starts: DEFAULT_MAX_CONCURRENT_STARTS,
             preview_source_ceiling: None,
+            preview_video_ceiling: None,
             start_timeout: DEFAULT_START_TIMEOUT,
             stall_after: Duration::from_secs(15),
             backoff_base: Duration::from_secs(1),
@@ -549,6 +553,10 @@ struct Entry<T> {
     running: Rails,
     /// A transition thread owns this source.
     in_flight: bool,
+    /// Count starts through timeout and stops until the worker returns.
+    opening_video: bool,
+    /// An optional picture was withheld; a protected audio rail can be healthy.
+    preview_video_deferred: bool,
     /// When the in-flight start must have returned (review DMD-03).
     open_deadline: Option<Instant>,
     /// The in-flight start missed its deadline: it no longer holds a start
@@ -612,6 +620,8 @@ impl<T> Entry<T> {
             leases: HashMap::new(),
             running: Rails::NONE,
             in_flight: false,
+            opening_video: false,
+            preview_video_deferred: false,
             open_deadline: None,
             timed_out: false,
             stale: false,
@@ -653,6 +663,41 @@ impl<T> Entry<T> {
         self.leases
             .values()
             .fold(Rails::NONE, |rails, lease| rails.union(lease.rails))
+    }
+
+    /// At the video limit keep already running rails and non-preview demand.
+    /// Resolve protected rails separately: some inputs carry their required
+    /// audio inside the video worker, others can run audio independently.
+    fn limit_preview_video(
+        &mut self,
+        target: Rails,
+        resolve: impl FnOnce(Rails) -> Rails,
+    ) -> Rails {
+        if self.running.video || !target.video {
+            return target;
+        }
+        let required = self
+            .leases
+            .values()
+            .filter(|lease| lease.tag.class != ConsumerClass::Preview)
+            .fold(self.warmed, |rails, lease| rails.union(lease.rails));
+        if required.video
+            || !self
+                .leases
+                .values()
+                .any(|l| l.tag.class == ConsumerClass::Preview)
+        {
+            return target;
+        }
+        let required = resolve(required);
+        if required.video {
+            return target;
+        }
+        self.preview_video_deferred = true;
+        Rails {
+            video: false,
+            audio: target.audio && (required.audio || self.running.audio),
+        }
     }
 
     /// Occupies a start slot: a transition in flight, or a rail awaiting its
@@ -1527,6 +1572,9 @@ fn effective_phase<T: 'static>(
         if wanted.is_empty() || driver.resolve(id, wanted).is_empty() {
             return DemandPhase::Idle;
         }
+        if entry.preview_video_deferred {
+            return DemandPhase::Failed;
+        }
     }
     entry.phase
 }
@@ -1686,7 +1734,11 @@ fn report<T: Send + Sync + 'static>(
         wanted: entry.wanted(),
         running: entry.running,
         consumers: holders(entry),
-        detail: entry.detail.clone(),
+        detail: entry.detail.clone().or_else(|| {
+            entry.preview_video_deferred.then(|| {
+                "optional preview deferred; retries when video capacity is released".into()
+            })
+        }),
         starting,
         deadline_in,
         generation: entry.generation,
@@ -1905,6 +1957,14 @@ impl<T: Send + Sync + 'static> Inner<T> {
                         .count(),
                 )
             });
+            let mut video_room = config.preview_video_ceiling.map(|limit| {
+                limit.saturating_sub(
+                    book.entries
+                        .values()
+                        .filter(|e| e.running.video || (e.in_flight && e.opening_video))
+                        .count(),
+                )
+            });
             let warm_sources = lock(&self.warm_sources);
             // Resolve lifecycle once, before ranking. A held, unsupported,
             // backing-off or exhausted rail never consumes a reservation.
@@ -1929,6 +1989,12 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 if !warm_sources.contains(id.as_ref()) {
                     entry.warmed = Rails::NONE;
                 }
+                entry.preview_video_deferred = false;
+                let wanted = if video_room == Some(0) {
+                    entry.limit_preview_video(wanted, |rails| self.driver.resolve(id, rails))
+                } else {
+                    wanted
+                };
                 let close_after = if entry.close_now {
                     Duration::ZERO
                 } else {
@@ -1958,6 +2024,7 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 Some((target, bounds.retry_cap))
             });
             drop(warm_sources);
+            let initially_full = video_room == Some(0);
             let active_classes = schedule
                 .iter()
                 .flat_map(|(s, _)| s.classes.iter().copied())
@@ -1977,6 +2044,22 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 if in_flight >= thread_limit {
                     continue;
                 }
+                // A higher-ranked launch can fill the video budget within
+                // this pass. Still launch any independently required audio.
+                let target = if !initially_full
+                    && video_room == Some(0)
+                    && target.video
+                    && !entry.running.video
+                {
+                    let limited =
+                        entry.limit_preview_video(target, |rails| self.driver.resolve(id, rails));
+                    if entry.running.covers(limited) {
+                        continue;
+                    }
+                    limited
+                } else {
+                    target
+                };
                 let starting = !entry.running.covers(target);
                 if starting {
                     // Earlier admissions in this same pass may have consumed
@@ -2010,6 +2093,10 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 }
                 in_flight += 1;
                 entry.in_flight = true;
+                entry.opening_video = target.video && !entry.running.video;
+                if entry.opening_video {
+                    video_room = video_room.map(|room| room.saturating_sub(1));
+                }
                 entry.booted = false;
                 let deadline = now + self.start_timeout(id);
                 entry.open_deadline = starting.then_some(deadline);
@@ -2658,6 +2745,7 @@ mod tests {
             close_after: Duration::from_millis(close_after_ms),
             max_concurrent_starts: 4,
             preview_source_ceiling: None,
+            preview_video_ceiling: None,
             start_timeout: Duration::from_millis(100),
             stall_after: Duration::from_millis(100),
             backoff_base: Duration::from_millis(10),
@@ -3097,6 +3185,96 @@ mod tests {
         assert_eq!(fake.video_starts.load(Ordering::SeqCst), 0);
         assert_eq!(manager.status("msnow").running, Rails::AUDIO);
         drop(lease);
+        manager.shutdown();
+    }
+
+    #[test]
+    fn video_ceiling_respects_audio_that_requires_a_video_worker() {
+        let mut entry = Entry::<u8>::new(Instant::now());
+        let mux = |rails: Rails| if rails.audio { Rails::ALL } else { rails };
+        entry.leases.insert(
+            1,
+            LeaseRecord {
+                rails: Rails::AUDIO,
+                tag: ConsumerTag::new(ConsumerClass::Preview, "monitor"),
+            },
+        );
+        assert_eq!(entry.limit_preview_video(Rails::ALL, mux), Rails::NONE);
+        entry.leases.insert(
+            2,
+            LeaseRecord {
+                rails: Rails::AUDIO,
+                tag: ConsumerTag::new(ConsumerClass::AudioRoute, "program"),
+            },
+        );
+        assert_eq!(entry.limit_preview_video(Rails::ALL, mux), Rails::ALL);
+        assert_eq!(
+            entry.limit_preview_video(Rails::ALL, std::convert::identity),
+            Rails::AUDIO
+        );
+    }
+
+    #[test]
+    fn zero_video_room_refuses_only_optional_video_until_preparation() {
+        let fake = Arc::new(Fake::default());
+        fake.publish_on_start.store(true, Ordering::SeqCst);
+        let mut cfg = config(0);
+        cfg.preview_video_ceiling = Some(0);
+        let driver: Arc<dyn RailDriver<u8>> = Arc::<Fake>::clone(&fake);
+        let manager = DemandManager::new(SourceRegistry::new(), driver, cfg);
+        let lease =
+            |class| manager.acquire("cam", Rails::VIDEO, ConsumerTag::new(class, "pvw"), None);
+        let monitor = lease(ConsumerClass::Preview);
+        manager.start();
+        wait("refused", || {
+            manager.status("cam").phase == DemandPhase::Failed
+        });
+        assert_eq!(manager.transitions(), 0);
+        let take = lease(ConsumerClass::Prepared);
+        wait("ready", || {
+            manager.status("cam").phase == DemandPhase::Ready
+        });
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), 1);
+        assert!(manager.status("cam").detail.is_none());
+        drop((monitor, take));
+        manager.shutdown();
+    }
+
+    #[test]
+    fn preview_video_ceiling_keeps_protected_audio_and_retries_only_missing_video() {
+        let fake = Arc::new(Fake::default());
+        fake.publish_on_start.store(true, Ordering::SeqCst);
+        let mut cfg = config(0);
+        cfg.preview_video_ceiling = Some(1);
+        cfg.stall_after = Duration::from_secs(60);
+        let driver: Arc<dyn RailDriver<u8>> = Arc::<Fake>::clone(&fake);
+        let manager = DemandManager::new(SourceRegistry::new(), driver, cfg);
+        let demand = |id: &str, rails, class| {
+            manager.acquire(id, rails, ConsumerTag::new(class, "test"), None)
+        };
+        let program = demand("a", Rails::VIDEO, ConsumerClass::LayoutCell);
+        let shared = demand("a", Rails::VIDEO, ConsumerClass::Preview);
+        let sound = demand("b", Rails::AUDIO, ConsumerClass::AudioRoute);
+        let monitor = demand("b", Rails::ALL, ConsumerClass::Preview);
+        manager.start();
+        wait("both protected rails running", || {
+            manager.status("a").running.video && manager.status("b").running.audio
+        });
+        assert_eq!(manager.status("b").running, Rails::AUDIO);
+        assert_eq!(manager.status("b").wanted, Rails::ALL);
+        assert!(manager
+            .status("b")
+            .detail
+            .is_some_and(|detail| detail.contains("preview")));
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), 1);
+        drop((program, shared));
+        wait("video added after close", || {
+            manager.status("b").running == Rails::ALL
+        });
+        assert_eq!(fake.audio_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), 2);
+        assert!(manager.status("b").detail.is_none());
+        drop((sound, monitor));
         manager.shutdown();
     }
 

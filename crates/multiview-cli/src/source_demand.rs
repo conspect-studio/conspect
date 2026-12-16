@@ -42,6 +42,9 @@ pub fn demand_config(config: &MultiviewConfig) -> DemandConfig {
         tuned.preview_source_ceiling = settings
             .preview_source_ceiling
             .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        tuned.preview_video_ceiling = settings
+            .preview_video_ceiling
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
         if let Some(priority) = settings.priority {
             tuned.default_priority = priority;
         }
@@ -644,6 +647,14 @@ activation = "always_active""#;
         let legacy = startup_demand_with_policy(&config, std::iter::empty(), false);
         assert!(legacy.contains_key("unused"));
         assert!(!legacy.contains_key("warm"));
+    }
+
+    #[test]
+    fn video_admission_budget_is_independent_of_source_count() {
+        let cfg = config("", "[system.demand]\npreview_video_ceiling = 0");
+        let active = demand_config(&cfg);
+        assert_eq!(active.preview_video_ceiling, Some(0));
+        assert_eq!(active.preview_source_ceiling, None);
     }
 
     #[test]

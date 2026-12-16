@@ -443,6 +443,11 @@ pub struct DemandSettings {
     /// Not a limit on protected demand or on adding rails to an open source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_source_ceiling: Option<u32>,
+    /// Refuse optional new preview video rails once this many video rails are
+    /// resident or opening. Includes audio-only sources gaining video. Zero
+    /// permits sharing existing pictures but not adding optional video decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_video_ceiling: Option<u32>,
     /// How many timed-out source opens may still hold a thread before new
     /// starts are refused. Default 8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
