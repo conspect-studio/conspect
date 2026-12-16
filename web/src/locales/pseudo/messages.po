@@ -1684,6 +1684,10 @@ msgstr ""
 msgid "Apply"
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Apply cell changes"
+msgstr ""
+
 #: src/pages/AuditPage.tsx
 msgid "Apply filter"
 msgstr ""
@@ -2517,6 +2521,10 @@ msgstr ""
 msgid "Cannot convert: fix the grid errors first so every area solves to a rectangle."
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Cannot patch cells without a layout revision. Reopen to try again."
+msgstr ""
+
 #. placeholder {0}: result.areas.join(', ')
 #: src/layout/components/GridLayoutEditor.tsx
 msgid "Cannot rename: area(s) {0} would no longer be a rectangle."
@@ -2787,6 +2795,10 @@ msgstr ""
 #. placeholder {0}: index + 1
 #: src/pages/RoutingPage.tsx
 msgid "Cell {0}"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Cell bindings saved"
 msgstr ""
 
 #: src/layout/components/GridLayoutEditor.tsx
@@ -3601,6 +3613,10 @@ msgstr ""
 
 #: src/preview/PreviewDiagnostics.tsx
 msgid "Connection timed out. The network cause is unknown."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Connections changed. Review the affected consumers before applying again."
 msgstr ""
 
 #: src/pages/OutputsPage.tsx
@@ -7022,6 +7038,10 @@ msgstr ""
 msgid "Inject test break start (30s)"
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Inline source"
+msgstr ""
+
 #: src/pages/AudioPage.tsx
 msgid "Input (route {row})"
 msgstr ""
@@ -7227,8 +7247,17 @@ msgstr ""
 msgid "Journal"
 msgstr ""
 
+#. placeholder {0}: cell.sourceId
+#: src/pages/LayoutsPage.tsx
+msgid "Keep current source: {0}"
+msgstr ""
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Keep existing schedule"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Keep inline source"
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -7762,6 +7791,10 @@ msgstr ""
 #: src/docs/registry.ts
 #: src/pages/docs/ApiPage.tsx
 msgid "Live API playground"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Live edit. Routed outputs and switcher sources may change immediately. Audio following a replaced source moves with it or becomes silent when cleared."
 msgstr ""
 
 #: src/pages/DashboardPage.tsx
@@ -9537,6 +9570,10 @@ msgstr ""
 msgid "No transport detected — pick the Kind manually below."
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "No visible connections. Other consumers may still be affected."
+msgstr ""
+
 #: src/pages/LicencePage.tsx
 msgid "No watermark"
 msgstr ""
@@ -10368,6 +10405,15 @@ msgstr ""
 
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Patch a source to a destination. Plan classifies the take without applying it; Take applies it."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Patch cells"
+msgstr ""
+
+#. placeholder {0}: instanceTemplate?.name
+#: src/pages/LayoutsPage.tsx
+msgid "Patch cells: {0}"
 msgstr ""
 
 #. placeholder {0}: input.number
@@ -11720,6 +11766,10 @@ msgstr ""
 msgid "Renews on"
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Reopen to review the latest revision before applying changes."
+msgstr ""
+
 #: src/layout/components/LayoutEditor.tsx
 msgid "Replace cells"
 msgstr ""
@@ -11767,6 +11817,10 @@ msgstr ""
 
 #: src/cast/CastButton.tsx
 msgid "Replaces the current browser cast"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Replacing"
 msgstr ""
 
 #: src/pages/SupportPage.tsx
@@ -15056,6 +15110,10 @@ msgstr ""
 msgid "This layout changed elsewhere since it was opened here. Reopen Layers to edit the current version — nothing was overwritten."
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "This layout has no editable cells."
+msgstr ""
+
 #: src/pages/LayoutEditorPage.tsx
 msgid "This layout uses the factory preset \"{preset}\". To edit it, convert it to an editable form first — nothing changes until you save."
 msgstr ""
@@ -16022,6 +16080,10 @@ msgstr ""
 
 #: src/layout/components/CellPropertiesPanel.tsx
 msgid "Visible"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Visible downstream consumers"
 msgstr ""
 
 #: src/vision/VisionPanel.tsx

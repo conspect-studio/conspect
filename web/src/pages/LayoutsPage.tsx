@@ -20,7 +20,7 @@ import type { MultiviewApiClient } from '../api/client';
 import { fetchLayoutForEdit, queryKeys, useDeleteLayout, useLayouts, useSaveLayout } from '../api/queries';
 import type { ApiError, Layout } from '../api/queries';
 import { getSwitcher } from '../api/switcher';
-import { createLayoutInstance, LayoutApiError } from '../api/layouts';
+import { createLayoutInstance, LayoutApiError, patchLayoutBindings } from '../api/layouts';
 import { busAddressKey, getBuses } from '../api/buses';
 import {
   applyLayoutCommand,
@@ -80,7 +80,7 @@ function useColumns(
   onEditLayers: (layout: Layout) => void,
   applying: boolean,
   switcherOn: boolean,
-  onClone: (layout: Layout) => void,
+  onClone: (layout: Layout, patch?: boolean) => void,
 ): ColumnDef<Layout>[] {
   const { t } = useLingui();
   return useMemo<ColumnDef<Layout>[]>(
@@ -175,6 +175,9 @@ function useColumns(
                   <Pencil aria-hidden="true" />
                   <Trans>Edit</Trans>
                 </Link>
+              </Button>
+              <Button type="button" variant="outline" size="sm" aria-label={`${t`Patch cells`}: ${layout.name}`} onClick={(): void => { onClone(layout, true); }}>
+                <Trans>Patch cells</Trans>
               </Button>
               <Button type="button" variant="outline" size="sm" aria-label={`${t`Create instance`}: ${layout.name}`} onClick={(): void => { onClone(layout); }}>
                 <Copy aria-hidden="true" />
@@ -599,6 +602,9 @@ export function LayoutsPage(): JSX.Element {
   const [editingLayers, setEditingLayers] = useState<Layout | null>(null);
   const [applying, setApplying] = useState(false);
   const [instanceTemplate, setInstanceTemplate] = useState<Layout | null>(null);
+  const [patching, setPatching] = useState(false);
+  const [patchTag, setPatchTag] = useState<string>();
+  const [initialBindings, setInitialBindings] = useState<Record<string, string>>({});
   const [instanceName, setInstanceName] = useState('');
   const [instanceSearch, setInstanceSearch] = useState('');
   const [instanceBindings, setInstanceBindings] = useState<Record<string, string>>({});
@@ -644,13 +650,32 @@ export function LayoutsPage(): JSX.Element {
       });
   };
 
-  const openInstance = (layout: Layout): void => {
+  const openInstance = (layout: Layout, patch = false): void => {
+    setPatching(patch);
+    setPatchTag(undefined);
     setInstanceTemplate(layout);
     setInstanceName(`${layout.name} instance`);
     setInstanceSearch('');
     setInstanceError(undefined);
-    const model = fromLayoutBody(layout.id, layout.name, layout.body);
-    setInstanceBindings(Object.fromEntries((model?.cells ?? []).map((cell) => [cell.id, ''])));
+    const empty = Object.fromEntries((fromLayoutBody(layout.id, layout.name, layout.body)?.cells ?? []).map(({ id }) => [id, '']));
+    setInstanceBindings(empty);
+    setInitialBindings({});
+    if (!patch) return;
+    setInstanceBusy(true);
+    void fetchLayoutForEdit(client, layout.id).then(({ layout: current, etag }) => {
+      if (!etag?.trim()) throw new Error(t`Cannot patch cells without a layout revision. Reopen to try again.`);
+      const model = fromLayoutBody(current.id, current.name, current.body);
+      if (!model?.cells.length) throw new Error(t`This layout has no editable cells.`);
+      const initial = Object.fromEntries(model.cells.map((cell) => [cell.id, cell.sourceId
+        ? busAddressKey({ node: 'local', producer: { kind: 'source', id: cell.sourceId }, plane: 'video' })
+        : Object.keys(cell.sourceExtra).length ? 'inline' : '']));
+      setInstanceTemplate(current);
+      setInitialBindings(initial);
+      setInstanceBindings(initial);
+      setPatchTag(etag);
+    }).catch((error: unknown) => {
+      setInstanceError(error instanceof Error ? error.message : String(error));
+    }).finally(() => { setInstanceBusy(false); });
   };
   const columns = useColumns(setPendingDelete, applyLayout, setEditingLayers, applying, switcherOn, openInstance);
   const data = useMemo<Layout[]>(() => layouts.data ?? [], [layouts.data]);
@@ -776,10 +801,10 @@ export function LayoutsPage(): JSX.Element {
       </p>
 
       <Dialog open={instanceTemplate !== null} onOpenChange={(open): void => { if (!open && !instanceBusy) setInstanceTemplate(null); }}>
-        <DialogContent>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle><Trans>Create independent layout instance</Trans></DialogTitle>
-            <DialogDescription><Trans>Clone template geometry and assign every cell. This creates an editable snapshot; it does not change any live output.</Trans></DialogDescription>
+            <DialogTitle>{patching ? <Trans>Patch cells: {instanceTemplate?.name}</Trans> : <Trans>Create independent layout instance</Trans>}</DialogTitle>
+            <DialogDescription>{patching ? <Trans>Live edit. Routed outputs and switcher sources may change immediately. Audio following a replaced source moves with it or becomes silent when cleared.</Trans> : <Trans>Clone template geometry and assign every cell. This creates an editable snapshot; it does not change any live output.</Trans>}</DialogDescription>
           </DialogHeader>
           {instanceTemplate !== null ? (() => {
             const model = fromLayoutBody(instanceTemplate.id, instanceTemplate.name, instanceTemplate.body);
@@ -789,44 +814,73 @@ export function LayoutsPage(): JSX.Element {
             const byAddress = new Map(available.map((bus) => [busAddressKey(bus.address), bus]));
             const choices = new Map([...byAddress].filter(([, bus]) => bus.selectable));
             const filtered = [...choices].filter(([key, bus]) => `${bus.label} ${key}`.toLocaleLowerCase().includes(query));
-            const consumers = new Set(Object.values(instanceBindings).filter(Boolean));
+            const edits = cells.filter(({ id }) => !patching || instanceBindings[id] !== initialBindings[id]);
+            const consumers = new Set(edits.map(({ id }) => instanceBindings[id] ?? '').filter(Boolean));
+            const wallKey = busAddressKey({ node: 'local', plane: 'video', producer: { kind: 'layout', id: instanceTemplate.id } });
+            const wall = byAddress.get(wallKey);
             const missing = [...consumers].some((key) => !choices.has(key));
             const impact = [...new Set([...consumers].flatMap((key) => choices.get(key)?.consumers.map((consumer) => {
               const address = busAddressKey(consumer);
               return byAddress.get(address)?.label ?? address;
             }) ?? []))];
-            const create = async (): Promise<void> => {
+            const saveBindings = async (): Promise<void> => {
               setInstanceBusy(true); setInstanceError(undefined);
               try {
-                const fresh = await fetchLayoutForEdit(client, instanceTemplate.id);
-                if (fresh.etag === undefined || fresh.etag.trim() === '') throw new Error(t`The template has no ETag; refresh and try again.`);
-                if (hashKey([fresh.layout.body]) !== hashKey([instanceTemplate.body])) {
+                // Review routing changes separately from layout revision changes.
+                // This is advisory: the server still checks live grants at commit.
+                if (patching) {
+                  const { data } = await buses.refetch({ throwOnError: true });
+                  const now = new Map(data?.map((bus) => [busAddressKey(bus.address), bus]));
+                  const before = wall?.consumers.map(busAddressKey).sort();
+                  const after = now.get(wallKey)?.consumers.map(busAddressKey).sort();
+                  if (JSON.stringify(before) !== JSON.stringify(after)) {
+                    throw new Error(t`Connections changed. Review the affected consumers before applying again.`);
+                  }
+                  if ([...consumers].some((key) => !now.get(key)?.selectable)) {
+                    throw new Error(t`A selected bus is no longer available.`);
+                  }
+                }
+                const fresh = patching ? undefined : await fetchLayoutForEdit(client, instanceTemplate.id);
+                const tag = patching ? patchTag : fresh?.etag;
+                if (!tag?.trim()) throw new Error(t`The template has no ETag; refresh and try again.`);
+                if (fresh && hashKey([fresh.layout.body]) !== hashKey([instanceTemplate.body])) {
                   throw new Error(t`Template changed. Reopen the instance dialog to review its new cells.`);
                 }
-                const bindings = Object.fromEntries(cells.map((cell) => {
+                const bindings = Object.fromEntries(edits.map((cell) => {
                   const key = instanceBindings[cell.id];
                   const selected = key ? choices.get(key) : undefined;
                   if (key && !selected) throw new Error(t`A selected bus is no longer available.`);
                   return [cell.id, selected?.address ?? null] as const;
                 }));
-                const id = crypto.randomUUID();
-                const result = await createLayoutInstance(client, instanceTemplate.id, id, { name: instanceName, bindings }, fresh.etag);
+                const id = patching ? instanceTemplate.id : crypto.randomUUID();
+                const result = patching ? await patchLayoutBindings(client, id, { bindings }, tag)
+                  : await createLayoutInstance(client, instanceTemplate.id, id, { name: instanceName, bindings }, tag);
                 if (result.etag !== undefined) {
                   queryClient.setQueryData(queryKeys.etags, (current: Record<string, string> | undefined) => ({ ...(current ?? {}), [id]: result.etag ?? '' }));
                 }
-                await queryClient.invalidateQueries({ queryKey: ['layouts'] });
+                await Promise.all(['layouts', 'buses'].map((key) => queryClient.invalidateQueries({ queryKey: [key] })));
+                if (patching) toast({ title: t`Cell bindings saved`, description: instanceTemplate.name });
                 setInstanceTemplate(null);
               } catch (error) {
+                if (patching && error instanceof LayoutApiError && error.status === 412) setPatchTag(undefined);
                 setInstanceError(error instanceof LayoutApiError ? error.detail ?? error.message : error instanceof Error ? error.message : String(error));
               } finally { setInstanceBusy(false); }
             };
             return <div className="space-y-4">
-              <div><Label htmlFor="instance-name"><Trans>Instance name</Trans></Label><input id="instance-name" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceName} disabled={instanceBusy} onChange={(event): void => { setInstanceName(event.target.value); }} /></div>
+              {patching ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-sm">
+                <p className="font-medium"><Trans>Visible downstream consumers</Trans></p>
+                {wall?.consumers.length ? <ul>{wall.consumers.map((address) => {
+                  const key = busAddressKey(address);
+                  return <li key={key}>{byAddress.get(key)?.label ?? key}</li>;
+                })}</ul> : <p><Trans>No visible connections. Other consumers may still be affected.</Trans></p>}
+              </section> : <div><Label htmlFor="instance-name"><Trans>Instance name</Trans></Label><input id="instance-name" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceName} disabled={instanceBusy} onChange={(event): void => { setInstanceName(event.target.value); }} /></div>}
               <div><Label htmlFor="bus-search"><Trans>Search buses</Trans></Label><input id="bus-search" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceSearch} onChange={(event): void => { setInstanceSearch(event.target.value); }} placeholder={t`Filter by label or address`} /></div>
               {buses.isPending ? <p role="status"><Trans>Loading buses…</Trans></p> : buses.isError ? <p role="alert">{buses.error.message}</p> : null}
               <div className="max-h-72 space-y-3 overflow-y-auto">
                 {cells.map((cell) => {
                   const selected = instanceBindings[cell.id] ?? '';
+                  const original = initialBindings[cell.id];
+                  const retained = patching && original && !choices.has(original);
                   return <div key={cell.id} className="grid gap-1">
                     <Label htmlFor={`binding-${cell.id}`}>{cell.label || cell.id}</Label>
                     <select id={`binding-${cell.id}`} className="h-9 rounded-md border bg-background px-2"
@@ -836,17 +890,24 @@ export function LayoutsPage(): JSX.Element {
                         setInstanceBindings((current) => ({ ...current, [cell.id]: value }));
                       }}>
                       <option value=""><Trans>Unbound</Trans></option>
-                      {selected && !filtered.some(([key]) => key === selected) ?
+                      {retained ? <option value={original}>{original === 'inline' ? t`Keep inline source` : t`Keep current source: ${cell.sourceId}`}</option> : null}
+                      {selected && !(retained && selected === original) && !filtered.some(([key]) => key === selected) ?
                         <option value={selected} disabled={!choices.has(selected)}>{choices.get(selected)?.label ?? t`Bus unavailable`}</option> : null}
                       {filtered.map(([key, bus]) => <option key={key} value={key}>{bus.label}</option>)}
                     </select>
+                    {patching && original !== selected ? <span className="text-xs text-muted-foreground"><Trans>Replacing</Trans>: {original ? choices.get(original)?.label ?? cell.sourceId ?? t`Inline source` : t`Unbound`}</span> : null}
                   </div>;
                 })}
               </div>
               {missing ? <p role="alert"><Trans>A selected bus is no longer available.</Trans></p> : null}
-              {impact.length > 0 ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-xs"><p className="font-medium"><Trans>Already using these buses</Trans></p><ul>{impact.map((line) => <li key={line}>{line}</li>)}</ul><p className="mt-2 text-muted-foreground"><Trans>Creating an instance does not reroute these consumers.</Trans></p></section> : null}
+              {!patching && impact.length > 0 ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-xs"><p className="font-medium"><Trans>Already using these buses</Trans></p><ul>{impact.map((line) => <li key={line}>{line}</li>)}</ul><p className="mt-2 text-muted-foreground"><Trans>Creating an instance does not reroute these consumers.</Trans></p></section> : null}
               {instanceError !== undefined ? <p role="alert" className="text-sm text-destructive">{instanceError}</p> : null}
-              <DialogFooter><Button type="button" variant="outline" disabled={instanceBusy} onClick={(): void => { setInstanceTemplate(null); }}><Trans>Cancel</Trans></Button><Button type="button" disabled={instanceBusy || missing || buses.isError || instanceName.trim() === '' || cells.length === 0 || buses.data === undefined} onClick={(): void => { void create(); }}>{instanceBusy ? <Trans>Creating…</Trans> : <Trans>Create instance</Trans>}</Button></DialogFooter>
+              {patching && !patchTag && !instanceBusy ? <p><Trans>Reopen to review the latest revision before applying changes.</Trans></p> : null}
+              <DialogFooter><Button type="button" variant="outline" disabled={instanceBusy} onClick={(): void => { setInstanceTemplate(null); }}><Trans>Cancel</Trans></Button>
+                <Button type="button" disabled={instanceBusy || missing || buses.isError || buses.isFetching || (patching ? !patchTag : !instanceName.trim()) || !edits.length || !buses.data} onClick={(): void => { void saveBindings(); }}>
+                  {patching ? <Trans>Apply cell changes</Trans> : instanceBusy ? <Trans>Creating…</Trans> : <Trans>Create instance</Trans>}
+                </Button>
+              </DialogFooter>
             </div>;
           })() : null}
         </DialogContent>

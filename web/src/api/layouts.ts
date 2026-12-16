@@ -54,6 +54,21 @@ export interface LayoutWriteResult {
   readonly etag: string | undefined;
 }
 
+/** Change just the named cells of the reviewed layout revision. */
+export async function patchLayoutBindings(
+  client: MultiviewApiClient,
+  id: string,
+  input: components['schemas']['BindingPatch'],
+  ifMatch: string,
+): Promise<LayoutWriteResult> {
+  if (!ifMatch.trim()) throw new LayoutApiError('A layout ETag is required to patch cells.');
+  const { data, error, response } = await client.PATCH('/api/v1/layouts/{id}/bindings', {
+    params: { path: { id }, header: { 'If-Match': ifMatch } }, body: input,
+  });
+  if (error !== undefined) throw new LayoutApiError(error.title, response.status, error.detail ?? undefined);
+  return { layout: data, etag: response.headers.get('ETag') ?? undefined };
+}
+
 /** Create an independently editable layout instance from a stored template. */
 export async function createLayoutInstance(
   client: MultiviewApiClient,

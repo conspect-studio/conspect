@@ -173,6 +173,80 @@ describe('LayoutsPage Apply with the switcher on (#307)', () => {
 });
 
 describe('LayoutsPage independent instances', () => {
+  it('reviews affected outputs, sends only changed cells and pins the opening revision', async () => {
+    const user = userEvent.setup();
+    const edits: unknown[] = [];
+    const output = { node: 'local', producer: { kind: 'output', id: 'out' }, plane: 'video' };
+    server.use(http.get('*/api/v1/buses', () => HttpResponse.json({ buses: [
+      { address: { node: 'local', producer: { kind: 'layout', id: 'news' }, plane: 'video' }, label: 'NewsOne', consumers: [output], selectable: false },
+      { address: output, label: 'Lobby screen', consumers: [], selectable: false },
+      ...['One', 'Two'].map((name, i) => ({ address: { node: 'local', producer: { kind: 'source', id: `cam-${String(i + 1)}` }, plane: 'video' }, label: `Camera ${name}`, consumers: [], selectable: true })),
+    ] })), http.patch('*/api/v1/layouts/news/bindings', async ({ request }) => {
+      edits.push([request.headers.get('If-Match'), await request.json()]);
+      return HttpResponse.json(layouts[1], { headers: { ETag: 'v3' } });
+    }));
+    page();
+    await user.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+    expect(await screen.findByText('Lobby screen')).toBeInTheDocument();
+    const save = screen.getByRole('button', { name: 'Apply cell changes' });
+    expect(save).toBeDisabled();
+    expect(screen.getByLabelText('a')).toHaveDisplayValue('Camera One');
+    await user.selectOptions(screen.getByLabelText('a'), 'Camera Two');
+    expect(save).toBeEnabled();
+    await user.selectOptions(screen.getByLabelText('a'), 'Camera One');
+    expect(save).toBeDisabled();
+    await user.selectOptions(screen.getByLabelText('b'), 'Unbound');
+    getEtag = 'v2';
+    await user.click(save);
+    await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull(); });
+    expect(edits).toEqual([['v1', { bindings: { b: null } }]]);
+    expect(instanceRequest).toBeUndefined();
+    expect(putBodies).toEqual([]);
+  });
+
+  it('requires another review when a new output starts using the layout before apply', async () => {
+    let writes = 0;
+    let routed = false;
+    const output = { node: 'local', producer: { kind: 'output', id: 'tx' }, plane: 'video' };
+    server.use(http.get('*/api/v1/buses', () => HttpResponse.json({ buses: [
+      { address: { node: 'local', producer: { kind: 'layout', id: 'news' }, plane: 'video' }, label: 'NewsOne', consumers: routed ? [output] : [], selectable: false },
+      { address: output, label: 'Transmission', consumers: [], selectable: false },
+    ] })), http.patch('*/api/v1/layouts/news/bindings', () => {
+      writes += 1;
+      return HttpResponse.json(layouts[1], { headers: { ETag: 'v3' } });
+    }));
+    page();
+    await userEvent.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+    await screen.findByText('Keep current source: cam-1');
+    await userEvent.selectOptions(screen.getByLabelText('a'), 'Unbound');
+    const apply = screen.getByRole('button', { name: 'Apply cell changes' });
+    routed = true;
+    await userEvent.click(apply);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Connections changed');
+    expect(writes).toBe(0);
+    expect(screen.getByText('Transmission')).toBeInTheDocument();
+    await userEvent.click(apply);
+    await waitFor(() => { expect(writes).toBe(1); });
+  });
+
+  it('retains the intended cell patch but refuses to retry a stale revision', async () => {
+    const edits: unknown[] = [];
+    server.use(http.patch('*/api/v1/layouts/news/bindings', async ({ request }) => {
+      edits.push(await request.json());
+      return HttpResponse.json({ title: 'Conflict', detail: 'Layout changed since opening.' }, { status: 412 });
+    }));
+    page();
+    await userEvent.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+    await screen.findAllByText('Camera One');
+    await userEvent.selectOptions(screen.getByLabelText('a'), 'Camera Two');
+    const save = screen.getByRole('button', { name: 'Apply cell changes' });
+    await userEvent.click(save);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Layout changed since opening.');
+    expect(screen.getByLabelText('a')).toHaveDisplayValue('Camera Two');
+    expect(save).toBeDisabled();
+    expect(edits).toEqual([{ bindings: { a: { node: 'local', producer: { kind: 'source', id: 'cam-2' }, plane: 'video', tap: { stage: 'auto' } } } }]);
+  });
+
   it('matches reordered bus addresses and explicit defaults without conflating tracks or stages', () => {
     const source = { node: 'local', plane: 'video', producer: { id: 'cam', kind: 'source' } } as const;
     const key = busAddressKey(source);
