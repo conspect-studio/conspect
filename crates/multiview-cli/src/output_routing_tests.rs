@@ -7093,6 +7093,53 @@ fn on_layout(x: &mut Harness, bus: &PictureBus) -> u64 {
     t
 }
 
+#[test]
+fn live_layout_edit_retires_formatted_readers_without_changing_worker_or_take() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let first = layout_bus("L1");
+    let t = on_layout(&mut x, &first);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.dynamic[0].formatted = FormattedTap::new(&meter);
+    x.r.publish_snapshot();
+    let old = x.h.snapshot();
+    let tap = &old.outputs[1].formatted;
+    let image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let subscribe = |tap: &FormattedTap| tap.subscribe_delay(format, 2, usize::MAX);
+    let delayed = subscribe(tap).unwrap();
+    let one = tap.request_picture().unwrap();
+    meter.record(&BakedTick {
+        tick: t,
+        canvas: image,
+    });
+    assert!(one.picture().is_some());
+    assert!(delayed.at(t + 2).is_some());
+    let PictureBus::Layout(edit) = layout_bus("L1") else {
+        panic!("layout fixture")
+    };
+    assert!(x.r.refresh_layout_body(&edit, t + 1));
+    x.r.publish_snapshot_at(t + 1);
+    let current = x.h.snapshot();
+    let new = &current.outputs[1].formatted;
+    assert_eq!(old.outputs[1].since_tick, current.outputs[1].since_tick);
+    assert!(new.0.ptr_eq(&tap.0));
+    assert!(one.picture().is_none());
+    assert!(delayed.at(t + 2).is_none());
+    assert!(subscribe(tap).is_none());
+    assert!(
+        subscribe(new).is_none(),
+        "never inherit previous body history"
+    );
+    drop(delayed);
+    assert!(subscribe(new).unwrap().at(t + 2).is_none());
+}
+
 /// PR 2 (#306): an edit of a stored layout reaches the routed canvas live,
 /// with no take: the body swaps, the output stays on the layout, an IDR is
 /// requested, the decoders' aux sizing follows the new cells, and no take

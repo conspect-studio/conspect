@@ -530,7 +530,7 @@ pub struct FormattedTap(
 
 impl PartialEq for FormattedTap {
     fn eq(&self, other: &Self) -> bool {
-        self.0.ptr_eq(&other.0)
+        self.0.ptr_eq(&other.0) && self.layout_body().ptr_eq(&other.layout_body())
     }
 }
 impl Eq for FormattedTap {}

@@ -22,6 +22,9 @@ pub(super) struct Landing {
     domain: Arc<PictureBudget>,
     output: usize,
     since: u64,
+    // Layout id, revision and take tick can all survive a body swap. Keep
+    // allocation identity without retaining the layout's live resources.
+    body: Weak<crate::aux_layout::RoutedLayout>,
 }
 
 impl Landing {
@@ -32,13 +35,22 @@ impl Landing {
             domain: router.formatted_history.clone(),
             output,
             since,
+            body: match router.outputs.get(output).map(|o| &o.bus) {
+                Some(crate::routing_aux::PictureBus::Layout(layout)) => {
+                    Arc::downgrade(&layout.body)
+                }
+                _ => Weak::new(),
+            },
         }
     }
 
     pub(super) fn current(&self, worker: &Weak<FormattedMeter>) -> Option<Arc<RoutingSnapshot>> {
         let routes = self.routes.upgrade()?.load();
         let view = routes.outputs.get(self.output)?;
-        (view.since_tick == self.since && view.formatted.0.ptr_eq(worker)).then_some(routes)
+        (view.since_tick == self.since
+            && view.formatted.0.ptr_eq(worker)
+            && self.body.ptr_eq(&view.formatted.1.as_ref()?.body))
+        .then_some(routes)
     }
 
     pub(super) fn accepts(&self, worker: &Weak<FormattedMeter>, tick: u64) -> Option<()> {
@@ -64,6 +76,7 @@ pub(super) struct Publisher {
 }
 
 struct History {
+    body: Weak<crate::aux_layout::RoutedLayout>,
     format: PictureFormat,
     delay: u16,
     bytes: usize,
@@ -138,6 +151,13 @@ impl FormattedDelay {
 }
 
 impl FormattedTap {
+    pub(super) fn layout_body(&self) -> Weak<crate::aux_layout::RoutedLayout> {
+        self.1
+            .as_ref()
+            .map(|landing| landing.body.clone())
+            .unwrap_or_default()
+    }
+
     /// Off-clock only. The caller supplies its additional per-pool ceiling.
     /// Keep the due tick even if the current submission wins the race, plus
     /// one writable spare. Identical requests share the single worker pool.
@@ -154,7 +174,11 @@ impl FormattedTap {
         let meter = self.0.upgrade()?;
         let mut current = meter.delay.current.try_lock().ok()?;
         let history = if let Some(history) = current.upgrade() {
-            if history.format != format || history.delay != delay || history.bytes > budget {
+            if history.format != format
+                || history.delay != delay
+                || history.bytes > budget
+                || !history.body.ptr_eq(&self.layout_body())
+            {
                 return None;
             }
             if let Some(landing) = &self.1 {
@@ -176,6 +200,7 @@ impl FormattedTap {
                 landing.check(&self.0, 0)?;
             }
             let history = Arc::new(History {
+                body: self.layout_body(),
                 format,
                 delay,
                 bytes: pool.work().reserved_bytes,
