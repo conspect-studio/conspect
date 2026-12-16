@@ -7150,6 +7150,69 @@ fn on_layout(x: &mut Harness, bus: &PictureBus) -> u64 {
 }
 
 #[test]
+fn formatted_return_swaps_only_the_reviewed_wall_at_a_tick_boundary() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.add_base_tap(FormattedTap::new(&meter));
+    let PictureBus::Layout(mut wall) = layout_bus("return") else {
+        panic!()
+    };
+    let body = Arc::get_mut(&mut wall.body).unwrap();
+    body.layout.cells[0].source = None;
+    body.cell_indices.insert("empty".into(), 0);
+    let bus = PictureBus::Layout(wall.clone());
+    let t = on_layout(&mut x, &bus);
+    x.r.outputs[0].bus = PictureBus::Source("cam".into());
+    x.r.publish_snapshot_at(t);
+    let reviewed = x.h.snapshot();
+    let old = x.r.slot(&bus).unwrap();
+    let img = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let request = || FormattedReturn {
+        upstream: 0,
+        source: "cam",
+        destination: 1,
+        layout: "return",
+        cell: "empty",
+        format: PictureFormat {
+            width: 64,
+            height: 32,
+            color: img.color(),
+            alpha: false,
+        },
+        delay: 2,
+        budget: usize::MAX,
+        window: t..t + 100,
+    };
+    let lease = x.h.try_formatted_return(&reviewed, request()).unwrap();
+    assert!(x.h.try_formatted_return(&reviewed, request()).is_none());
+    assert!(Arc::ptr_eq(&old, &x.r.slot(&bus).unwrap()));
+    x.tick_layouts(t + 1, std::slice::from_ref(&bus));
+    assert_eq!(lease.applied_tick(), Some(t + 1));
+    assert!(!Arc::ptr_eq(&old, &x.r.slot(&bus).unwrap()));
+    assert!(x.h.snapshot().outputs[1].cells.layout.is_none());
+    let stale = x.h.try_formatted_return(&reviewed, request()).unwrap();
+    x.tick_layouts(t + 2, std::slice::from_ref(&bus));
+    assert_eq!(stale.applied_tick(), None);
+    assert!(stale.rejected());
+    let PictureBus::Layout(active) = &x.r.outputs[1].bus else {
+        panic!()
+    };
+    for tick in t..=t + 2 {
+        meter.record(&BakedTick {
+            tick,
+            canvas: img.clone(),
+        });
+        assert_eq!(
+            active.delayed_picture(0, tick + 2, &[]).is_some(),
+            tick == t + 2
+        );
+    }
+    drop(lease);
+    assert!(active.delayed_picture(0, t + 4, &[]).is_none());
+}
+
+#[test]
 fn formatted_edit_waits_for_new_body_not_queued_or_held_submissions() {
     use multiview_compositor::pipeline::history::PictureFormat;
     let mut x = harness(2, 6, None);

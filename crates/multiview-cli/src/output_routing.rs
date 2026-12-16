@@ -462,6 +462,9 @@ pub use multiview_control::output_routing::FormattedVideo;
 #[path = "formatted_delay.rs"]
 mod formatted_delay;
 pub use formatted_delay::{FormattedDelay, SourceGrant};
+#[path = "formatted_return.rs"]
+mod formatted_return;
+pub use formatted_return::{FormattedReturn, ReturnLease};
 
 #[derive(Debug, Default)]
 pub(crate) struct FormattedMeter {
@@ -736,6 +739,7 @@ pub struct OutputRoutingHandle {
     pub(crate) worker_lag: Arc<AtomicU64>,
     takes: SyncSender<RouterMsg>,
     reformats: SyncSender<Reformat>,
+    returns: SyncSender<formatted_return::Command>,
     layout_changes: LayoutInbox,
     formatted_history: Arc<PictureBudget>,
     snapshot: Arc<SwapCell<Arc<RoutingSnapshot>>>,
@@ -1821,9 +1825,9 @@ impl OutputState {
             _ => None,
         };
         let layout = |bus: &PictureBus| match bus {
-            PictureBus::Layout(l) => Some(multiview_control::output_routing::LayoutBody(
-                Arc::clone(&l.body),
-            )),
+            PictureBus::Layout(l) if l.formatted_cell().is_none() => Some(
+                multiview_control::output_routing::LayoutBody(Arc::clone(&l.body)),
+            ),
             _ => None,
         };
         let pending = self
@@ -1887,6 +1891,7 @@ pub struct OutputRouter {
     audio_demand: Option<crate::routing_audio::RouteAudioDemand>,
     takes: Receiver<RouterMsg>,
     reformats: Receiver<Reformat>,
+    returns: Receiver<formatted_return::Command>,
     /// Whether this run has a reformat opener (else `restart-required`).
     can_reformat: bool,
     layout_changes: LayoutInbox,
@@ -2074,6 +2079,7 @@ impl OutputRouter {
     ) -> std::io::Result<(Self, OutputRoutingHandle)> {
         let (take_tx, takes) = mpsc::sync_channel(TAKE_MAILBOX);
         let (reformat_tx, reformats) = mpsc::sync_channel(REFORMAT_MAILBOX);
+        let (return_tx, returns) = mpsc::sync_channel(1);
         let layout_changes: LayoutInbox = Arc::new(Mutex::new(InboxState::default()));
         let layout_tx = Arc::clone(&layout_changes);
         let (outcomes, outcome_rx) = mpsc::sync_channel(OUTCOME_CAPACITY);
@@ -2137,6 +2143,7 @@ impl OutputRouter {
             aux_feeds: Arc::clone(&aux.feeds),
             takes: take_tx,
             reformats: reformat_tx,
+            returns: return_tx,
             layout_changes: layout_tx,
             formatted_history: Arc::new(crate::routing_aux::HISTORY_PAYLOAD.subset()),
             snapshot: Arc::clone(&snapshot),
@@ -2163,6 +2170,7 @@ impl OutputRouter {
             audio_demand: None,
             takes,
             reformats,
+            returns,
             can_reformat,
             layout_changes,
             formatted_history: Arc::clone(&handle.formatted_history),
@@ -2720,6 +2728,7 @@ impl OutputRouter {
         self.check_aux(tick, dispatcher);
         self.linger(tick, dispatcher);
         self.sync_feeds();
+        self.drain_return(tick);
         if let (Some(audio), Some(demand)) = (&self.audio, &mut self.audio_demand) {
             audio.publish_demand(
                 demand,

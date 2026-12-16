@@ -98,7 +98,7 @@ pub struct LayoutRef {
 #[cfg(feature = "ffmpeg")]
 pub struct FormattedCell {
     reader: crate::output_routing::FormattedDelay,
-    first_tick: u64,
+    first_tick: AtomicU64,
 }
 
 impl LayoutRef {
@@ -128,7 +128,7 @@ impl LayoutRef {
         self.feedback.is_some()
     }
 
-    fn delayed_picture(
+    pub(crate) fn delayed_picture(
         &self,
         index: usize,
         tick: u64,
@@ -141,7 +141,9 @@ impl LayoutRef {
             .filter(|(target, _)| index == *target)
         {
             let binding = lease.upgrade()?;
-            return binding.reader.at_since(tick, binding.first_tick);
+            return binding
+                .reader
+                .at_since(tick, binding.first_tick.load(Ordering::Acquire));
         }
         #[cfg(not(feature = "ffmpeg"))]
         let _ = tick;
@@ -167,9 +169,26 @@ impl LayoutRef {
         {
             return None;
         }
-        let lease = Arc::new(FormattedCell { reader, first_tick });
+        let lease = Arc::new(FormattedCell {
+            reader,
+            first_tick: AtomicU64::new(first_tick),
+        });
         self.formatted = Some((index, Arc::downgrade(&lease)));
         Some((self, lease))
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn formatted_cell(&self) -> Option<&std::sync::Weak<FormattedCell>> {
+        self.formatted.as_ref().map(|(_, lease)| lease)
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn activate_return(&self, first: u64) -> Option<()> {
+        self.formatted_cell()?
+            .upgrade()?
+            .first_tick
+            .fetch_max(first, Ordering::Release);
+        Some(())
     }
 
     /// Route prior clean canvases into otherwise unbound cells. The caller
