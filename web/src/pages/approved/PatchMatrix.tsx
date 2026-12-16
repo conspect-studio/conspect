@@ -64,7 +64,6 @@ import {
   outputSubtitleColumns,
   outputVideoColumns,
   selectionKey,
-  selectionProblem,
   subtitleRows,
   takePathOf,
 } from './patchMatrixModel';
@@ -213,7 +212,7 @@ function MatrixGrid({
       case 'not-authorized': return t`not authorized`;
       case 'switcher-required': return t`switcher required`;
       case 'unroutable-output': return t`unroutable output`;
-      case 'audio-fixed': return t`fixed by the output's configuration; only audio slot 0 Follow is patchable in this release`;
+      case 'audio-fixed': return t`fixed by the output's configuration; choose Follow or a source on audio slot 0`;
       case 'subtitle-panel': return t`patch subtitles in the Subtitle patch panel`;
       case 'refused': return cell.refusal?.detail ?? t`refused by the plan`;
     }
@@ -559,7 +558,6 @@ export function PatchMatrix(): JSX.Element {
 
   // The request the armed selection sends; its identity binds a plan (E3-08).
   const members = membersOf(selections);
-  const problem = selectionProblem(selections);
   const crosspoints: readonly PatchCrosspoint[] = members.map((m) => m.crosspoint);
   const changesProgram = affectsProgram(selections, programInput, programOutputs);
   // A plan answers one selection revision under one lock state; any toggle
@@ -654,7 +652,7 @@ export function PatchMatrix(): JSX.Element {
   const planOnAir: OnAir = locked ? 'protect' : 'allow';
 
   const runPlan = async (): Promise<void> => {
-    if (!canAct || crosspoints.length === 0 || problem !== undefined) return;
+    if (!canAct || crosspoints.length === 0) return;
     const key = requestKey;
     setPlanning(true);
     setPlanError(undefined);
@@ -729,9 +727,7 @@ export function PatchMatrix(): JSX.Element {
   const takeDisabledReason = actDisabledReason
     ?? (selections.length === 0
       ? t`Select crosspoints first`
-      : problem === 'audio-needs-video'
-        ? t`Audio Follow rides its output's video take: also arm that output's video`
-        : crosspoints.length === 0
+      : crosspoints.length === 0
           ? t`Nothing in this selection can be taken in this release`
           : currentPlan === undefined
             ? t`Classify the selection first`
@@ -741,14 +737,12 @@ export function PatchMatrix(): JSX.Element {
   const planDisabledReason = actDisabledReason
     ?? (selections.length === 0
       ? t`Select crosspoints first`
-      : problem === 'audio-needs-video'
-        ? t`Audio Follow rides its output's video take: also arm that output's video`
-        : crosspoints.length === 0
+      : crosspoints.length === 0
           ? t`Nothing in this selection can be taken in this release`
           : undefined);
 
   const onStore = (): void => {
-    if (!canAct || crosspoints.length === 0 || problem !== undefined || storeId.trim() === '') return;
+    if (!canAct || crosspoints.length === 0 || storeId.trim() === '') return;
     // `Salvo.patch` is typed with the generated schema's opaque
     // `Record<string, never>` source/destination; the wire JSON the model
     // builds matches it exactly (no structural overlap for the checker).
@@ -913,8 +907,7 @@ export function PatchMatrix(): JSX.Element {
       <Tabs
         value={plane}
         onValueChange={(value): void => {
-          // Arming survives a tab change: an output's audio Follow rides its
-          // video take, so the two are armed together across tabs.
+          // Keep independent audio and picture selections in one take.
           if (value === 'video' || value === 'audio' || value === 'subtitle') setPlane(value);
         }}
       >
@@ -941,9 +934,8 @@ export function PatchMatrix(): JSX.Element {
         <TabsContent value="audio">
           <p className="rp-note text-xs" data-testid="matrix-audio-note">
             <Trans>
-              In this release only an output's audio slot 0 can be patched, and
-              only to Follow, which rides that output's video take: arm both.
-              Other audio feeds are fixed by the output's configuration.
+              Choose a source on audio slot 0 to change sound without changing the picture.
+              Choose Follow to use the picture’s audio. Arm both tabs for one synchronized take.
             </Trans>
           </p>
           <MatrixGrid

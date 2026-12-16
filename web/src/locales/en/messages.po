@@ -1854,10 +1854,6 @@ msgstr "Audio feed for {outputName}"
 msgid "Audio feeds"
 msgstr "Audio feeds"
 
-#: src/pages/approved/PatchMatrix.tsx
-msgid "Audio Follow rides its output's video take: also arm that output's video"
-msgstr "Audio Follow rides its output's video take: also arm that output's video"
-
 #: src/pages/OutputFeedRow.tsx
 msgid "Audio follows: one cell's source audio (set by the layout)"
 msgstr "Audio follows: one cell's source audio (set by the layout)"
@@ -2942,6 +2938,10 @@ msgstr "Choose a salvo…"
 #: src/pages/SwitcherPage.tsx
 msgid "Choose a source"
 msgstr "Choose a source"
+
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Choose a source on audio slot 0 to change sound without changing the picture. Choose Follow to use the picture’s audio. Arm both tabs for one synchronized take."
+msgstr "Choose a source on audio slot 0 to change sound without changing the picture. Choose Follow to use the picture’s audio. Arm both tabs for one synchronized take."
 
 #. placeholder {0}: limit / 60
 #: src/pages/WindyWeather.tsx
@@ -5953,8 +5953,8 @@ msgid "Fix these problems before saving:"
 msgstr "Fix these problems before saving:"
 
 #: src/pages/approved/PatchMatrix.tsx
-msgid "fixed by the output's configuration; only audio slot 0 Follow is patchable in this release"
-msgstr "fixed by the output's configuration; only audio slot 0 Follow is patchable in this release"
+msgid "fixed by the output's configuration; choose Follow or a source on audio slot 0"
+msgstr "fixed by the output's configuration; choose Follow or a source on audio slot 0"
 
 #: src/iptv/IptvOrgPage.tsx
 msgid "Flags"
@@ -6904,10 +6904,6 @@ msgstr "In sync"
 #: src/pages/graphics/DataView.tsx
 msgid "In the layout, place a media player (looping clip) cell and the weather cell over the same area, with the weather cell on a higher z. Set the weather cell’s opacity (for example 0.9) to taste. Transparent graphics composite on the CPU path; opaque ones also run on the GPU."
 msgstr "In the layout, place a media player (looping clip) cell and the weather cell over the same area, with the weather cell on a higher z. Set the weather cell’s opacity (for example 0.9) to taste. Transparent graphics composite on the CPU path; opaque ones also run on the GPU."
-
-#: src/pages/approved/PatchMatrix.tsx
-msgid "In this release only an output's audio slot 0 can be patched, and only to Follow, which rides that output's video take: arm both. Other audio feeds are fixed by the output's configuration."
-msgstr "In this release only an output's audio slot 0 can be patched, and only to Follow, which rides that output's video take: arm both. Other audio feeds are fixed by the output's configuration."
 
 #: src/pages/docs/ApiPage.tsx
 msgid "In this UI, set your token under Settings, then API access. For a container, supply it as the <0>MULTIVIEW_CONTROL_TOKEN</0> environment variable — the presented token is <1>admin.<secret></1>. When that variable is unset, the server generates a token and logs it once at startup. The unauthenticated surface is just <2>/</2>, <3>/docs</3>, and <4>/api/v1/openapi.json</4>; every <5>/api/v1</5> data route requires the token."

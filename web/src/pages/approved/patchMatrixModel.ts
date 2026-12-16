@@ -38,7 +38,7 @@ export type CellState =
 /**
  * A disabled cell's reason: §8's vocabulary, plus the E2 API limits the
  * matrix must state rather than send (audio slots fixed by configuration,
- * audio `follow` riding a video take, subtitle slots patched in the Subtitle patch panel).
+ * subtitle slots patched in the Subtitle patch panel).
  * The page translates each code at render.
  */
 export type DisabledReason =
@@ -103,7 +103,7 @@ export function buildRows(
   return [...busRows, ...layoutRows, ...sourceRows];
 }
 
-/** The Audio tab's feed rows: `follow` (the only patchable audio feed in this release), then the fixed feeds it can show on air. */
+/** The Audio tab's feed rows: `follow`, fixed feeds for readback, and independent sources. */
 export function audioRows(
   sources: readonly { readonly id: string; readonly name: string }[],
 ): readonly MatrixRow[] {
@@ -124,16 +124,17 @@ function audioRowIdOf(value: unknown): string | undefined {
   return undefined;
 }
 
-/**
- * One Audio-tab cell. E2 accepts only output audio slot 0 with `"follow"`
- * (riding that output's video take, `patch_output::shape`); every other
- * feed/slot is fixed by configuration, so it is shown (on air when it is the
- * accepted feed) but disabled with that reason.
- */
+/** Share eligibility between the grid and the submitted request. */
+function audioChoice(id: string) {
+  if (id === 'audio:follow') return 'follow' as const;
+  if (id.startsWith('source:') && id.length > 'source:'.length) return { source: id.slice('source:'.length) };
+  return undefined;
+}
+
 export function audioCell(row: MatrixRow, slot: OutputAudioSlotView): MatrixCell {
   if (isRecord(slot.source) && slot.source.redacted === true) return { state: 'unknown' };
   const onAir = audioRowIdOf(slot.source) === row.id;
-  if (slot.slot !== 0 || row.id !== 'audio:follow') {
+  if (slot.slot !== 0 || audioChoice(row.id) === undefined) {
     return onAir ? { state: 'on-air' } : { state: 'disabled', disabledReason: 'audio-fixed' };
   }
   return onAir ? { state: 'on-air' } : { state: 'available' };
@@ -272,15 +273,16 @@ export function selectionKey(plane: ArmedSelection['plane'], column: MatrixColum
 
 /**
  * The crosspoint one selection sends, or `undefined` when the E2 API cannot
- * take it: audio only as output slot 0 `"follow"`, never subtitle (the Subtitle
+ * take it: audio only as output slot 0 follow or source, never subtitle (the Subtitle
  * patch panel owns subtitle takes, #345 F3), and
  * never a plane-video crosspoint for a non-video selection.
  */
 export function crosspointOf(sel: ArmedSelection): PatchCrosspoint | undefined {
   if (sel.plane === 'subtitle') return undefined;
   if (sel.plane === 'audio') {
-    if (sel.column.kind !== 'output' || sel.column.slot !== 0 || sel.rowId !== 'audio:follow') return undefined;
-    return outputAudioCrosspoint(sel.column.output, 0, 'follow');
+    if (sel.column.kind !== 'output' || sel.column.slot !== 0) return undefined;
+    const choice = audioChoice(sel.rowId);
+    return choice === undefined ? undefined : outputAudioCrosspoint(sel.column.output, 0, choice);
   }
   const source = sourceOfRow(sel.rowId);
   if (sel.column.kind === 'mixer') {
@@ -335,19 +337,6 @@ export function isSetSelection(selections: readonly ArmedSelection[]): boolean {
     ),
   );
   return keys.size >= 2;
-}
-
-/** Why the armed selection cannot be sent as is, or `undefined` when it can. */
-export type SelectionProblem = 'audio-needs-video';
-
-export function selectionProblem(selections: readonly ArmedSelection[]): SelectionProblem | undefined {
-  const videoOutputs = new Set(
-    selections.flatMap((sel) => (sel.plane === 'video' && sel.column.kind === 'output' ? [sel.column.output] : [])),
-  );
-  const orphan = selections.some(
-    (sel) => sel.plane === 'audio' && sel.column.kind === 'output' && !videoOutputs.has(sel.column.output),
-  );
-  return orphan ? 'audio-needs-video' : undefined;
 }
 
 /** Whether an armed selection changes Program (take-lock confirm gate, §8). */

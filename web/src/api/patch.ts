@@ -299,7 +299,7 @@ export function outputVideoCrosspoint(output: string, slot: number, source: Patc
   return { plane: 'video', destination: { output, slot }, source };
 }
 
-/** One audio crosspoint onto `output.audio[slot]` (slot 0 "follow" in this release). */
+/** One audio crosspoint onto `output.audio[slot]` (slot 0 follow or source). */
 export function outputAudioCrosspoint(output: string, slot: number, source: PatchSource): OutputPatchCrosspoint {
   return { plane: 'audio', destination: { output, slot }, source };
 }
