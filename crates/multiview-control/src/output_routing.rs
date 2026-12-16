@@ -1570,6 +1570,9 @@ impl Drop for SetChargeGuard<'_> {
     }
 }
 
+/// Bounded temporary-return operations, separate from persistent takes.
+pub mod return_leases;
+
 /// The control-plane state of output routing (installed via
 /// [`crate::AppState::with_output_routing`]).
 pub struct OutputRoutingControl {
@@ -1577,6 +1580,8 @@ pub struct OutputRoutingControl {
     pub routing: SharedOutputRouting,
     /// The take rate limits.
     pub limiter: TakeLimiter,
+    /// Volatile formatted-return operations for this router only.
+    pub returns: Arc<return_leases::Registry>,
     /// The take-scoped idempotency store. It alone owns the replay decision
     /// of `POST /routing/output/take`: the route does not use the
     /// process-global [`crate::concurrency::IdempotencyStore`], so a foreign
@@ -1604,6 +1609,7 @@ impl OutputRoutingControl {
         Self {
             routing,
             limiter: TakeLimiter::default(),
+            returns: Arc::default(),
             records: Mutex::new(TakeStore::new(
                 MAX_TAKE_RECORDS,
                 MAX_TAKE_RECORDS_PER_PRINCIPAL,
