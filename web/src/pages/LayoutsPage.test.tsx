@@ -303,6 +303,64 @@ function layersButton(name: string): HTMLButtonElement {
 }
 
 describe('LayoutsPage Layers column + dialog', () => {
+  it('keeps delayed cells out of source patching and removes the final tap explicitly', async () => {
+    const user = userEvent.setup();
+    const cells = [cell('a', 0, 0.5, 'cam-1'), { ...cell('b', 0.5, 0.5, ''), source: {} }];
+    const base = { ...layouts[1]?.body, cells };
+    getBodyOverride = { ...base, routed_feedback: [{ cell: 'b', ticks: 6 }] };
+    page();
+    await user.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+    expect(await screen.findByText(/Clean feedback: 6 ticks/)).toBeInTheDocument();
+    expect(screen.queryByLabelText('b')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(layersButton('NewsOne'));
+    const delay = await screen.findByLabelText('Delay in ticks: b');
+    await user.click(screen.getByRole('button', { name: 'Reset to defaults' }));
+    expect(delay).toHaveValue('6');
+    await user.clear(delay);
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => { expect(putBodies).toHaveLength(1); });
+    expect(putBodies[0]?.body).toEqual(base);
+  });
+
+  it('budgets a shared clean writer by deepest tap and saves only empty destinations', async () => {
+    const user = userEvent.setup();
+    const cells = [cell('live', 0, 0.4, 'cam-1'), { id: 'echo', source: {} },
+      { id: 'second', source: {} }, { id: 'inline', source: { kind: 'ndi' } }];
+    getBodyOverride = { canvas: { ...canvas, width: 2048, height: 1024 }, cells,
+      routed_feedback: [{ cell: 'echo', ticks: 2 }], routed_sampling: 'box' };
+    page();
+    await screen.findByText('Single');
+    await user.click(layersButton('Single'));
+    const echo = await screen.findByLabelText('Delay in ticks: echo');
+    expect(echo).toHaveValue('2');
+    expect(screen.getAllByLabelText(/^Delay in ticks:/)).toHaveLength(2);
+    const second = screen.getByLabelText('Delay in ticks: second');
+    const save = screen.getByRole('button', { name: 'Save' });
+    for (const invalid of ['0', '1.5', '85']) {
+      await user.type(second, invalid);
+      expect(save).toBeDisabled();
+      await user.clear(second);
+    }
+    await user.type(second, '4');
+    expect(screen.getByText(/15\.00 MiB/)).toBeInTheDocument();
+    await user.clear(echo);
+    await user.click(save);
+    await waitFor(() => { expect(putBodies).toHaveLength(1); });
+    expect(putIfMatches).toEqual(['v1']);
+    expect(putBodies[0]?.body).toMatchObject({ cells, routed_sampling: 'box', routed_feedback: [{ cell: 'second', ticks: 4 }] });
+  });
+
+  it('does not erase a feedback destination it cannot resolve', async () => {
+    getBodyOverride = { ...layouts[0]?.body, routed_feedback: [{ cell: 'gone', ticks: 2 }] };
+    page();
+    await screen.findByText('Single');
+    await userEvent.click(layersButton('Single'));
+    await screen.findByLabelText('Routed cell scaling');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/feedback/i);
+  });
+
   it('enables routed box sampling independently of overlays with a conditional save', async () => {
     page();
     await screen.findByText('Single');

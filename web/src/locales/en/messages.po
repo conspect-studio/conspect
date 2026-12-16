@@ -2530,6 +2530,10 @@ msgstr "Cannot patch cells without a layout revision. Reopen to try again."
 msgid "Cannot rename: area(s) {0} would no longer be a rectangle."
 msgstr "Cannot rename: area(s) {0} would no longer be a rectangle."
 
+#: src/pages/LayoutsPage.tsx
+msgid "Cannot resolve the saved clean feedback. Check cell names and source bindings before editing layers."
+msgstr "Cannot resolve the saved clean feedback. Check cell names and source bindings before editing layers."
+
 #. placeholder {0}: refusal.detail
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Cannot take: {0}"
@@ -3179,6 +3183,14 @@ msgstr "Clean (no overlays)"
 #: src/pages/OutputFeedRow.tsx
 msgid "Clean (Program without labels and tally)"
 msgstr "Clean (Program without labels and tally)"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Clean feedback requires a routed output. Edit delays in Layers."
+msgstr "Clean feedback requires a routed output. Edit delays in Layers."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Clean feedback: {delay} ticks. Clear the delay in Layers to patch a source."
+msgstr "Clean feedback: {delay} ticks. Clear the delay in Layers to patch a source."
 
 #: src/devices/FromDevice.tsx
 #: src/pages/SettingsPage.tsx
@@ -4659,6 +4671,14 @@ msgstr "degraded (holding last picture)"
 #: src/events/SourceEventsButton.tsx
 msgid "Degraded event evidence: information may be incomplete."
 msgstr "Degraded event evidence: information may be incomplete."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Delay in ticks: {id}"
+msgstr "Delay in ticks: {id}"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Delayed clean feedback"
+msgstr "Delayed clean feedback"
 
 #: src/pages/approved/SourcesSurface.tsx
 #: src/pages/LayoutsPage.tsx
@@ -9893,6 +9913,7 @@ msgstr "Observing: HLS cue/DATERANGE, SCTE-35 and timed ID3 are watched for this
 #: src/cast/TrackPickers.tsx
 #: src/components/TallyLampBadge.tsx
 #: src/pages/DataPage.tsx
+#: src/pages/LayoutsPage.tsx
 #: src/pages/MeshPage.tsx
 #: src/pages/WindyWeather.tsx
 msgid "Off"
@@ -11525,6 +11546,10 @@ msgid "Redistributable"
 msgstr "Redistributable"
 
 #: src/pages/LayoutsPage.tsx
+msgid "Reduce the longest delay to fit the frame store."
+msgstr "Reduce the longest delay to fit the frame store."
+
+#: src/pages/LayoutsPage.tsx
 msgid "Reference (nearest neighbour)"
 msgstr "Reference (nearest neighbour)"
 
@@ -12513,6 +12538,10 @@ msgstr "Saving audio routing. Draft controls are locked until the save completes
 msgid "Saving metadata…"
 msgstr "Saving metadata…"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Saving resets history on live outputs. Delayed cells start on slate. If capacity is unavailable, the routed layout can fall back to Program."
+msgstr "Saving resets history on live outputs. Delayed cells start on slate. If capacity is unavailable, the routed layout can fall back to Program."
+
 #: src/layout/components/GridLayoutEditor.tsx
 #: src/layout/components/LayoutEditor.tsx
 msgid "Saving…"
@@ -12964,6 +12993,11 @@ msgstr "Shared cells"
 msgid "Shared feed work"
 msgstr "Shared feed work"
 
+#. placeholder {0}: (history.bytes / 1048576).toFixed(2)
+#: src/pages/LayoutsPage.tsx
+msgid "Shared frame store: {0} MiB including one spare. All active and priming layouts share 256 MiB."
+msgstr "Shared frame store: {0} MiB including one spare. All active and priming layouts share 256 MiB."
+
 #: src/pages/DataPage.tsx
 msgid "shares anonymised usage counts that help us prioritise the features and hardware you actually use."
 msgstr "shares anonymised usage counts that help us prioritise the features and hardware you actually use."
@@ -13045,6 +13079,10 @@ msgstr "Show the reference-lock badge (PTP/NTP/SYS)"
 #: src/pages/SourcesPage.tsx
 msgid "Show the UTC offset badge"
 msgstr "Show the UTC offset badge"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Show this layout before overlays in an empty cell. Enter whole output ticks, or leave blank for no feedback. Missing frames show the cell slate. Feedback works on routed outputs only, not Program or M/E."
+msgstr "Show this layout before overlays in an empty cell. Enter whole output ticks, or leave blank for no feedback. Missing frames show the cell slate. Feedback works on routed outputs only, not Program or M/E."
 
 #: src/pages/SourcesPage.tsx
 msgid "Shown past the target. Blank uses the default “+”."
@@ -15903,6 +15941,10 @@ msgstr "Usage"
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Usage — slots currently referencing this asset."
 msgstr "Usage — slots currently referencing this asset."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Use a whole number from 1 to 65535, or clear the field."
+msgstr "Use a whole number from 1 to 65535, or clear the field."
 
 #: src/devices/FromDevice.tsx
 msgid "Use decode target"

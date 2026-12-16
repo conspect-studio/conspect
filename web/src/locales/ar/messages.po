@@ -2530,6 +2530,10 @@ msgstr ""
 msgid "Cannot rename: area(s) {0} would no longer be a rectangle."
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Cannot resolve the saved clean feedback. Check cell names and source bindings before editing layers."
+msgstr ""
+
 #. placeholder {0}: refusal.detail
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Cannot take: {0}"
@@ -3178,6 +3182,14 @@ msgstr ""
 #: src/cast/CastFeedPicker.tsx
 #: src/pages/OutputFeedRow.tsx
 msgid "Clean (Program without labels and tally)"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Clean feedback requires a routed output. Edit delays in Layers."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Clean feedback: {delay} ticks. Clear the delay in Layers to patch a source."
 msgstr ""
 
 #: src/devices/FromDevice.tsx
@@ -4658,6 +4670,14 @@ msgstr ""
 
 #: src/events/SourceEventsButton.tsx
 msgid "Degraded event evidence: information may be incomplete."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Delay in ticks: {id}"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Delayed clean feedback"
 msgstr ""
 
 #: src/pages/approved/SourcesSurface.tsx
@@ -9893,6 +9913,7 @@ msgstr ""
 #: src/cast/TrackPickers.tsx
 #: src/components/TallyLampBadge.tsx
 #: src/pages/DataPage.tsx
+#: src/pages/LayoutsPage.tsx
 #: src/pages/MeshPage.tsx
 #: src/pages/WindyWeather.tsx
 msgid "Off"
@@ -11525,6 +11546,10 @@ msgid "Redistributable"
 msgstr ""
 
 #: src/pages/LayoutsPage.tsx
+msgid "Reduce the longest delay to fit the frame store."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
 msgid "Reference (nearest neighbour)"
 msgstr ""
 
@@ -12513,6 +12538,10 @@ msgstr ""
 msgid "Saving metadata…"
 msgstr "يجري حفظ البيانات الوصفية…"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Saving resets history on live outputs. Delayed cells start on slate. If capacity is unavailable, the routed layout can fall back to Program."
+msgstr ""
+
 #: src/layout/components/GridLayoutEditor.tsx
 #: src/layout/components/LayoutEditor.tsx
 msgid "Saving…"
@@ -12964,6 +12993,11 @@ msgstr ""
 msgid "Shared feed work"
 msgstr ""
 
+#. placeholder {0}: (history.bytes / 1048576).toFixed(2)
+#: src/pages/LayoutsPage.tsx
+msgid "Shared frame store: {0} MiB including one spare. All active and priming layouts share 256 MiB."
+msgstr ""
+
 #: src/pages/DataPage.tsx
 msgid "shares anonymised usage counts that help us prioritise the features and hardware you actually use."
 msgstr ""
@@ -13044,6 +13078,10 @@ msgstr ""
 
 #: src/pages/SourcesPage.tsx
 msgid "Show the UTC offset badge"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Show this layout before overlays in an empty cell. Enter whole output ticks, or leave blank for no feedback. Missing frames show the cell slate. Feedback works on routed outputs only, not Program or M/E."
 msgstr ""
 
 #: src/pages/SourcesPage.tsx
@@ -15902,6 +15940,10 @@ msgstr ""
 
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Usage — slots currently referencing this asset."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Use a whole number from 1 to 65535, or clear the field."
 msgstr ""
 
 #: src/devices/FromDevice.tsx

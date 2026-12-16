@@ -29,6 +29,7 @@ import {
   isSwitcherRefusal,
 } from '../layout/applyLayout';
 import { isRecord } from '../layout/cellProps';
+import { planFeedback, readFeedback } from '../layout/feedback';
 import { fromLayoutBody } from '../layout/model';
 import {
   DEFAULT_LAYOUT_OVERLAYS,
@@ -138,15 +139,16 @@ function useColumns(
           // #307: known in advance — with the switcher on, the Program canvas
           // is the M/E bus. Disabled WITH the reason in text.
           const blocked = blockedBySwitcher(switcherOn);
+          const routedOnly = isRecord(layout.body) && Array.isArray(layout.body.routed_feedback) && layout.body.routed_feedback.length > 0;
           const reasonId = `apply-blocked-${layout.id}`;
           return (
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
                 size="sm"
-                disabled={applying || blocked}
+                disabled={applying || blocked || routedOnly}
                 aria-label={`${t`Apply layout to engine`}: ${layout.name}`}
-                aria-describedby={blocked ? reasonId : undefined}
+                aria-describedby={blocked || routedOnly ? reasonId : undefined}
                 data-testid={blocked ? 'layout-apply-blocked-by-switcher' : undefined}
                 onClick={(): void => {
                   onApply(layout);
@@ -155,7 +157,11 @@ function useColumns(
                 <Send aria-hidden="true" />
                 <Trans>Apply</Trans>
               </Button>
-              {blocked ? (
+              {routedOnly ? (
+                <span id={reasonId} className="text-xs text-muted-foreground">
+                  <Trans>Clean feedback requires a routed output. Edit delays in Layers.</Trans>
+                </span>
+              ) : blocked ? (
                 <span
                   id={reasonId}
                   className="text-xs text-muted-foreground"
@@ -286,9 +292,12 @@ function LayersDialogSession({
 }): JSX.Element {
   const { t } = useLingui();
   const saveLayout = useSaveLayout({ api: client });
+  const queryClient = useQueryClient();
   const [target, setTarget] = useState<LayersEditTarget | 'loading' | 'error'>('loading');
   const [draft, setDraft] = useState<LayoutOverlays>(DEFAULT_LAYOUT_OVERLAYS);
   const [box, setBox] = useState(false);
+  const [feedback, setFeedback] = useState(() => readFeedback(undefined));
+  const history = planFeedback(feedback);
   const [conflict, setConflict] = useState(false);
 
   useEffect(() => {
@@ -312,6 +321,7 @@ function LayersDialogSession({
           etag,
         });
         setDraft(overlaysFromBody(result.layout.body));
+        setFeedback(readFeedback(result.layout.body));
         setBox(isRecord(result.layout.body) && result.layout.body.routed_sampling === 'box');
       })
       .catch((): void => {
@@ -344,10 +354,12 @@ function LayersDialogSession({
   const saving = saveLayout.isPending;
 
   const save = (): void => {
-    if (!loaded) {
+    if (!loaded || !history.valid) {
       return;
     }
     const body = withOverlays(isRecord(target.body) ? target.body : {}, draft);
+    if (history.taps.length) body.routed_feedback = history.taps;
+    else delete body.routed_feedback;
     if (box) body.routed_sampling = 'box';
     else if (body.routed_sampling === 'box') delete body.routed_sampling;
     saveLayout.mutate(
@@ -360,6 +372,7 @@ function LayersDialogSession({
       {
         onSuccess: (): void => {
           toast({ title: t`Layers saved` });
+          void queryClient.invalidateQueries({ queryKey: ['buses'] });
           onSaved();
         },
         onError: (error): void => {
@@ -518,6 +531,35 @@ function LayersDialogSession({
               <Trans>Box filtering can soften the picture. Aligned cells can reuse a matching source output before encoding. This changes routed layouts, not the Program compositor.</Trans>
             </p>
           </div>
+          {feedback.unresolved ? <p role="alert" className="text-sm text-destructive">
+            <Trans>Cannot resolve the saved clean feedback. Check cell names and source bindings before editing layers.</Trans>
+          </p> : feedback.fields.size ? (
+            <fieldset className="grid gap-2 border-t pt-3" disabled={saving || conflict}>
+              <legend className="text-sm font-medium"><Trans>Delayed clean feedback</Trans></legend>
+              <p id="delay-help" className="text-xs text-muted-foreground">
+                <Trans>Show this layout before overlays in an empty cell. Enter whole output ticks, or leave blank for no feedback. Missing frames show the cell slate. Feedback works on routed outputs only, not Program or M/E.</Trans>
+              </p>
+              <div className="max-h-48 space-y-2 overflow-y-auto">
+                {[...feedback.fields].map(([id, value], index) => (
+                  <div key={id} className="flex items-center justify-between gap-2 text-sm">
+                    <Label htmlFor={`feedback-${String(index)}`} className="break-all"><Trans>Delay in ticks: {id}</Trans></Label>
+                    <input id={`feedback-${String(index)}`} type="text" inputMode="numeric" value={value} placeholder={t`Off`} aria-describedby="delay-help delay-cost"
+                      className="h-9 w-24 rounded-md border bg-background px-2 tabular-nums"
+                      onChange={(event): void => {
+                        const next = event.currentTarget.value;
+                        setFeedback((prior) => ({ ...prior, fields: new Map(prior.fields).set(id, next) }));
+                      }} />
+                  </div>
+                ))}
+              </div>
+              <div id="delay-cost" aria-live="polite" className="text-xs">
+                {!history.valid && !history.bytes ? <p role="alert" className="text-destructive"><Trans>Use a whole number from 1 to 65535, or clear the field.</Trans></p> : null}
+                {history.bytes > 0 ? <p><Trans>Shared frame store: {(history.bytes / 1048576).toFixed(2)} MiB including one spare. All active and priming layouts share 256 MiB.</Trans></p> : null}
+                {history.valid && history.bytes > 0 ? <p className="mt-1 font-medium"><Trans>Saving resets history on live outputs. Delayed cells start on slate. If capacity is unavailable, the routed layout can fall back to Program.</Trans></p> : null}
+                {!history.valid && history.bytes > 0 ? <p role="alert" className="text-destructive"><Trans>Reduce the longest delay to fit the frame store.</Trans></p> : null}
+              </div>
+            </fieldset>
+          ) : null}
         </>
       )}
 
@@ -525,7 +567,7 @@ function LayersDialogSession({
         <Button variant="outline" disabled={saving} onClick={onClose}>
           <Trans>Cancel</Trans>
         </Button>
-        <Button disabled={saving || !loaded || conflict} onClick={save}>
+        <Button disabled={saving || !loaded || conflict || !history.valid} onClick={save}>
           <Trans>Save</Trans>
         </Button>
       </DialogFooter>
@@ -808,6 +850,7 @@ export function LayoutsPage(): JSX.Element {
           </DialogHeader>
           {instanceTemplate !== null ? (() => {
             const model = fromLayoutBody(instanceTemplate.id, instanceTemplate.name, instanceTemplate.body);
+            const delays = readFeedback(instanceTemplate.body).fields;
             const cells = model?.cells ?? [];
             const available = buses.data ?? [];
             const query = instanceSearch.trim().toLocaleLowerCase();
@@ -878,6 +921,8 @@ export function LayoutsPage(): JSX.Element {
               {buses.isPending ? <p role="status"><Trans>Loading buses…</Trans></p> : buses.isError ? <p role="alert">{buses.error.message}</p> : null}
               <div className="max-h-72 space-y-3 overflow-y-auto">
                 {cells.map((cell) => {
+                  const delay = delays.get(cell.id);
+                  if (delay) return <p key={cell.id} className="text-sm"><bdi>{cell.label || cell.id}</bdi> · <Trans>Clean feedback: {delay} ticks. Clear the delay in Layers to patch a source.</Trans></p>;
                   const selected = instanceBindings[cell.id] ?? '';
                   const original = initialBindings[cell.id];
                   const retained = patching && original && !choices.has(original);
