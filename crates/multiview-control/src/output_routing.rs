@@ -631,6 +631,15 @@ pub trait OutputRouting: Send + Sync {
     ) -> Option<RoutingLive> {
         self.snapshot()
     }
+    /// Capture settled discrete audio owners alongside the route labels from
+    /// the same publication. An absent owner cannot be inferred from config.
+    fn snapshot_for_fabric(
+        &self,
+        work: Option<&mut HashMap<String, PictureWork>>,
+        _track_inputs: Option<&mut HashMap<String, String>>,
+    ) -> Option<RoutingLive> {
+        self.snapshot_with_work(work)
+    }
     /// The outcome stream; `Some` exactly once.
     fn subscribe_outcomes(&self) -> Option<std::sync::mpsc::Receiver<OutputOutcome>>;
     /// Reset `output` live to its new format / video bitrate (#342 B3):

@@ -438,6 +438,7 @@ impl WorkSlot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRouteView {
     pub(crate) work_slot: WorkSlot,
+    pub(crate) settled_track_input: Option<String>,
     /// Current bus name (`program`, `preview`, `clean`, `src:<id>`,
     /// `aux:<layout>`).
     pub bus: String,
@@ -2369,15 +2370,22 @@ impl OutputRouter {
         self.reconcile_clean();
         self.sync_live_keys(dispatcher);
         self.tag_keys(dispatcher);
-        let halved_changed =
-            self.aux.halved.load(Ordering::Relaxed) != self.snapshot.load().aux_halved;
-        if self.dirty
-            || halved_changed
-            || self
-                .outputs
-                .iter()
-                .any(|o| o.pending.is_some() || o.reformat.is_some())
-        {
+        // A fade can settle after the take has already applied. Compare
+        // borrowed inputs during the existing scan; publish only on change.
+        let changed = self.dirty || {
+            let last = self.snapshot.load();
+            self.aux.halved.load(Ordering::Relaxed) != last.aux_halved
+                || self.outputs.iter().enumerate().any(|(i, o)| {
+                    o.pending.is_some()
+                        || o.reformat.is_some()
+                        || last
+                            .outputs
+                            .get(i)
+                            .and_then(|v| v.settled_track_input.as_deref())
+                            != self.audio.as_ref().and_then(|a| a.settled_track_input(i))
+                })
+        };
+        if changed {
             self.publish_snapshot_at(tick);
         }
         #[cfg(test)]
@@ -4502,6 +4510,11 @@ impl OutputRouter {
                     .audio
                     .as_ref()
                     .map_or_else(|| "program".to_owned(), |a| a.carried_label(i)),
+                settled_track_input: self
+                    .audio
+                    .as_ref()
+                    .and_then(|a| a.settled_track_input(i))
+                    .map(str::to_owned),
                 audio_choice: self
                     .audio
                     .as_ref()

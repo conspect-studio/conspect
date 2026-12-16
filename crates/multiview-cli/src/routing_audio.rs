@@ -805,6 +805,27 @@ impl RoutedAudio {
         self.carried(output).label()
     }
 
+    /// The owner of a settled `track:` label. A scheduled target is not
+    /// evidence of a landed binding; omit the edge during ambiguous fades.
+    pub(crate) fn settled_track_input(&self, output: usize) -> Option<&str> {
+        let o = self.outputs.get(output)?;
+        if o.staged.is_some() || o.program_exit.is_some() {
+            return None;
+        }
+        let source = if let Some(bus) = &o.bus {
+            if bus.bind != Bind::Bound || bus.fade.is_some() || bus.queued.is_some() {
+                return None;
+            }
+            &bus.current
+        } else {
+            &self.steady.get(&o.steady?)?.source
+        };
+        match source {
+            AudioSource::Track { input, .. } => Some(input),
+            _ => None,
+        }
+    }
+
     fn carried(&self, output: usize) -> AudioSource {
         self.carried_source(output)
             .cloned()

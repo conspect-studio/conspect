@@ -145,6 +145,7 @@ struct FakeState {
     carried: String,
     private_audio: bool,
     live: Option<RoutingLive>,
+    settled_input: Option<String>,
 }
 
 struct Fake {
@@ -207,6 +208,19 @@ impl OutputRouting for Fake {
     }
     fn snapshot(&self) -> Option<RoutingLive> {
         self.state.lock().unwrap().live.clone()
+    }
+    fn snapshot_for_fabric(
+        &self,
+        _: Option<
+            &mut std::collections::HashMap<String, multiview_control::output_routing::PictureWork>,
+        >,
+        inputs: Option<&mut std::collections::HashMap<String, String>>,
+    ) -> Option<RoutingLive> {
+        let s = self.state.lock().unwrap();
+        if let (Some(map), Some(input)) = (inputs, &s.settled_input) {
+            map.insert(OUT_B.to_owned(), input.clone());
+        }
+        s.live.clone()
     }
     fn subscribe_outcomes(&self) -> Option<Receiver<OutputOutcome>> {
         self.rx.lock().unwrap().take()
@@ -745,6 +759,66 @@ async fn configured_discrete_audio_buses_require_track_and_input_grants() {
                 })
                 .unwrap();
             assert!(parent["consumers"].as_array().unwrap().contains(&address));
+        }
+    }
+}
+
+#[tokio::test]
+async fn track_impact_requires_the_settled_owner_not_a_name_or_pending_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"), DOC);
+    for (input, expected) in [
+        (None, false),
+        (Some("bars"), false),
+        (Some("secret-cam"), true),
+    ] {
+        {
+            let mut s = rig.fake.state.lock().unwrap();
+            s.settled_input = input.map(str::to_owned);
+            s.live = Some(RoutingLive {
+                outputs: [(
+                    OUT_B.to_owned(),
+                    multiview_control::output_routing::OutputLive {
+                        bus: "program".into(),
+                        since_tick: 1,
+                        pending: None,
+                        degraded: false,
+                        audio: Some("track:eng".into()),
+                        pending_audio: Some("track:deu".into()),
+                        private_audio: true,
+                    },
+                )]
+                .into(),
+                encoders: 1,
+                sessions_in_use: 0,
+                sessions_max: 6,
+                dropped_ticks: 0,
+                passthrough: multiview_control::output_routing::PassthroughTotals::default(),
+            });
+        }
+        for token in [OPERATOR_TOKEN, TRACK_AND_INPUT, TRACK_ONLY] {
+            let body = body_json(send(&rig.router, get("/api/v1/buses", token)).await).await;
+            let tracks: Vec<_> =
+                body["buses"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row["address"]["tap"]["key"] == "audio-route")
+                    .filter(|row| {
+                        row["consumers"].as_array().unwrap().iter().any(|bus| {
+                            bus["producer"]["id"] == "output-1" && bus["plane"] == "audio"
+                        })
+                    })
+                    .map(|row| row["address"]["track"].as_str().unwrap())
+                    .collect();
+            assert_eq!(
+                tracks,
+                if expected && token != TRACK_ONLY {
+                    vec!["eng"]
+                } else {
+                    vec![]
+                }
+            );
         }
     }
 }

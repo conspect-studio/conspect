@@ -3862,6 +3862,36 @@ fn an_explicit_source_follows_the_live_route_gain_and_a_track_does_not() {
     assert_eq!(snap.outputs[1].audio_choice, "track:eng");
 }
 
+#[test]
+fn discrete_track_owner_is_published_only_after_the_fade_settles() {
+    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let t = x.run(0, 12);
+    x.h.try_take(audio_only(
+        "track",
+        1,
+        AudioChoice::Track {
+            name: "eng".into(),
+            input: "bars".into(),
+        },
+    ))
+    .unwrap();
+    x.tick(t);
+    assert_eq!(x.h.snapshot().outputs[1].settled_track_input, None);
+    let (outcome, t) = x.until(t + 1, "track", 60);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    let t = x.run(t, 6);
+    let snapshot = x.h.snapshot();
+    assert_eq!(snapshot.outputs[1].audio, "track:eng");
+    assert_eq!(
+        snapshot.outputs[1].settled_track_input.as_deref(),
+        Some("bars")
+    );
+    x.h.try_take(audio_only("mix", 1, AudioChoice::Program))
+        .unwrap();
+    x.tick(t);
+    assert_eq!(x.h.snapshot().outputs[1].settled_track_input, None);
+}
+
 /// An audio take on a run without program audio, or with neither video nor
 /// audio, is refused `Unroutable`; an audio take that changes nothing
 /// applies at once.

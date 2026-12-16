@@ -765,13 +765,28 @@ impl OutputRouting for OutputRoutingAdapter {
 
     fn snapshot_with_work(
         &self,
+        work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
+    ) -> Option<RoutingLive> {
+        self.snapshot_for_fabric(work, None)
+    }
+
+    fn snapshot_for_fabric(
+        &self,
         mut work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
+        mut track_inputs: Option<&mut HashMap<String, String>>,
     ) -> Option<RoutingLive> {
         let handle = self.handle()?;
         let snapshot = handle.snapshot();
         let mut outputs = HashMap::new();
         for (run_output, view) in handle.outputs().iter().zip(&snapshot.outputs) {
             if let Some(id) = &run_output.id {
+                if let (Some(inputs), Some(input)) =
+                    (track_inputs.as_deref_mut(), &view.settled_track_input)
+                {
+                    if run_output.program_audio {
+                        inputs.insert(id.clone(), input.clone());
+                    }
+                }
                 if let Some(samples) = work.as_deref_mut() {
                     if let Some(sample) = view.work_slot.sample() {
                         samples.insert(id.clone(), sample);
@@ -1007,6 +1022,7 @@ mod tests {
     ) -> crate::output_routing::OutputRouteView {
         crate::output_routing::OutputRouteView {
             work_slot: crate::output_routing::WorkSlot::default(),
+            settled_track_input: None,
             bus: bus.to_owned(),
             key: String::new(),
             since_tick: 0,

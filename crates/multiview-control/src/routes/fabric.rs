@@ -423,10 +423,11 @@ fn add_outputs(
 ) -> ControlResult<()> {
     use crate::output_routing::RoutedFeed;
     let mut work = std::collections::HashMap::new();
-    let live = state
-        .output_routing
-        .as_ref()
-        .and_then(|c| c.routing.snapshot_with_work(Some(&mut work)));
+    let mut track_inputs = std::collections::HashMap::new();
+    let live = state.output_routing.as_ref().and_then(|c| {
+        c.routing
+            .snapshot_for_fabric(Some(&mut work), Some(&mut track_inputs))
+    });
     let outputs = crate::boot_model::accepted_resources(state, "outputs")?
         .map_or_else(|| state.outputs.list(), Ok)?;
     for output in outputs {
@@ -456,6 +457,22 @@ fn add_outputs(
                 };
                 if let Some(row) = entries.get_mut(&upstream) {
                     row.consumers.insert(audio.clone());
+                }
+            } else if let Some(track) = signal.strip_prefix("track:") {
+                // A hot remap may leave the old input on air. Join only on
+                // the complete, authorized address, never on the name alone.
+                if let Some(input) = track_inputs.get(&body.id()) {
+                    let upstream = Bus {
+                        plane: Plane::Audio,
+                        track: Some(track.to_owned()),
+                        tap: Tap::Derived {
+                            key: "audio-route".into(),
+                        },
+                        ..source(input)
+                    };
+                    if let Some(row) = entries.get_mut(&upstream) {
+                        row.consumers.insert(audio.clone());
+                    }
                 }
             } else if matches!(signal, "program" | "preview") && may_read_mixer(principal) {
                 // Audio can carry the program mix even without a video switcher.
