@@ -107,6 +107,8 @@ pub enum ConsumerClass {
     SubtitleRoute,
     /// A source preview (WHEP session or JPEG polling).
     Preview,
+    /// Prepared M/E input; not an optional monitoring session.
+    Prepared,
     /// An on-demand HLS session.
     HlsSession,
     /// Armed event automation, on the watched source or its replacement.
@@ -138,7 +140,8 @@ impl ConsumerClass {
             Self::LayoutCell => "layout_cell",
             Self::AudioRoute => "audio_route",
             Self::SubtitleRoute => "subtitle_route",
-            Self::Preview => "preview",
+            // Preserve the existing M/E preview holder label on the wire.
+            Self::Preview | Self::Prepared => "preview",
             Self::HlsSession => "hls_session",
             Self::EventAutomation => "event_automation",
             Self::AlwaysOn => "always_on",
@@ -334,6 +337,9 @@ pub struct KindBounds {
 /// Lifecycle tuning.
 #[derive(Clone, Debug)]
 pub struct DemandConfig {
+    /// Refuse new preview-only sources at this many occupied source slots.
+    /// Shared sources and non-preview demand are not gated by this ceiling.
+    pub preview_source_ceiling: Option<usize>,
     /// "Close after": how long a rail outlives its last lease.
     pub close_after: Duration,
     /// How many sources may be starting at once, across the whole process.
@@ -399,6 +405,7 @@ impl Default for DemandConfig {
         Self {
             close_after: DEFAULT_CLOSE_AFTER,
             max_concurrent_starts: DEFAULT_MAX_CONCURRENT_STARTS,
+            preview_source_ceiling: None,
             start_timeout: DEFAULT_START_TIMEOUT,
             stall_after: Duration::from_secs(15),
             backoff_base: Duration::from_secs(1),
@@ -529,6 +536,12 @@ struct LeaseRecord {
     tag: ConsumerTag,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartRefusal {
+    Stuck,
+    PreviewCeiling,
+}
+
 /// One active source. Removed once nothing wants it and nothing runs.
 #[allow(clippy::struct_excessive_bools)] // independent lifecycle flags, not a state enum
 struct Entry<T> {
@@ -573,8 +586,8 @@ struct Entry<T> {
     /// Started by boot (adopted), not by this manager: it never held a start
     /// slot, so it must not occupy one while awaiting its first media.
     booted: bool,
-    /// A start is being refused because too many opens are stuck.
-    refused: bool,
+    /// Temporary resource refusal, retried on subsequent changes.
+    refused: Option<StartRefusal>,
 }
 
 struct ScheduledSource {
@@ -619,7 +632,7 @@ impl<T> Entry<T> {
             close_now: false,
             gave_up: false,
             booted: false,
-            refused: false,
+            refused: None,
         }
     }
 
@@ -1533,6 +1546,7 @@ fn class_priority(class: ConsumerClass, overrides: &BTreeMap<ConsumerClass, i64>
     let base = match class {
         ConsumerClass::Manual | ConsumerClass::Keyer | ConsumerClass::AlwaysOn => i64::MAX,
         ConsumerClass::LayoutCell | ConsumerClass::AudioRoute | ConsumerClass::SubtitleRoute => 100,
+        ConsumerClass::Prepared => 90,
         ConsumerClass::EventAutomation => 80,
         ConsumerClass::HlsSession => 40,
         ConsumerClass::Preview => 10,
@@ -1881,6 +1895,16 @@ impl<T: Send + Sync + 'static> Inner<T> {
             // Timed-out opens keep their thread and cannot be cancelled: past
             // the cap no new start may add another (review R2-03).
             let mut opens = self.open_budget(&book);
+            // A close is not spare capacity until its worker returns. Count
+            // warming, lingering and timed-out sources, not their consumers.
+            let mut preview_room = config.preview_source_ceiling.map(|limit| {
+                limit.saturating_sub(
+                    book.entries
+                        .values()
+                        .filter(|e| e.in_flight || !e.running.is_empty())
+                        .count(),
+                )
+            });
             let warm_sources = lock(&self.warm_sources);
             // Resolve lifecycle once, before ranking. A held, unsupported,
             // backing-off or exhausted rail never consumes a reservation.
@@ -1927,6 +1951,10 @@ impl<T: Send + Sync + 'static> Inner<T> {
                     sooner(at);
                     return None;
                 }
+                // A preview we cannot start must not reserve a start slot.
+                if preview_room == Some(0) && refuse_new_preview(entry) {
+                    return None;
+                }
                 Some((target, bounds.retry_cap))
             });
             drop(warm_sources);
@@ -1951,6 +1979,11 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 }
                 let starting = !entry.running.covers(target);
                 if starting {
+                    // Earlier admissions in this same pass may have consumed
+                    // the last slot, even before any driver was launched.
+                    if preview_room == Some(0) && refuse_new_preview(entry) {
+                        continue;
+                    }
                     if reservation_blocks(
                         &scheduled,
                         &reserved_in_use,
@@ -1967,7 +2000,10 @@ impl<T: Send + Sync + 'static> Inner<T> {
                     for class in &scheduled.classes {
                         *reserved_in_use.entry(*class).or_default() += 1;
                     }
-                    entry.refused = false;
+                    entry.refused = None;
+                    if entry.running.is_empty() {
+                        preview_room = preview_room.map(|room| room.saturating_sub(1));
+                    }
                     opens.opening += 1;
                 } else if target.is_empty() && entry.close_now {
                     "stopped by an operator".clone_into(&mut entry.reason);
@@ -2308,6 +2344,28 @@ fn exhausted<T>(entry: &mut Entry<T>, cap: Option<u32>) -> bool {
     false
 }
 
+/// Refuse only incremental source residency driven exclusively by previews.
+/// A later protected consumer immediately makes this source eligible again.
+fn refuse_new_preview<T>(entry: &mut Entry<T>) -> bool {
+    if !entry.running.is_empty()
+        || entry.leases.is_empty()
+        || entry
+            .leases
+            .values()
+            .any(|lease| lease.tag.class != ConsumerClass::Preview)
+    {
+        return false;
+    }
+    if entry.refused != Some(StartRefusal::PreviewCeiling) {
+        entry.refused = Some(StartRefusal::PreviewCeiling);
+        entry.phase = DemandPhase::Failed;
+        "preview source ceiling reached".clone_into(&mut entry.reason);
+        entry.detail =
+            Some("optional preview refused; retries when source capacity is released".into());
+    }
+    true
+}
+
 /// On admission, a start from nothing opens a new generation.
 fn admit_start<T>(
     entry: &mut Entry<T>,
@@ -2322,6 +2380,10 @@ fn admit_start<T>(
     if entry.running.is_empty() {
         entry.generation = entry.generation.wrapping_add(1);
         entry.phase = DemandPhase::Starting;
+        if entry.refused.is_some() {
+            entry.reason.clear();
+            entry.detail = None;
+        }
         if entry.reason.is_empty() {
             "a consumer needs it".clone_into(&mut entry.reason);
         }
@@ -2353,10 +2415,10 @@ impl OpenBudget {
 /// cancelled. The source reads failed, with one log line per refusal; it is
 /// retried, never queued, when a stuck open returns and wakes the worker.
 fn refuse_start<T>(id: &str, entry: &mut Entry<T>, stuck: usize) {
-    if entry.refused {
+    if entry.refused == Some(StartRefusal::Stuck) {
         return;
     }
-    entry.refused = true;
+    entry.refused = Some(StartRefusal::Stuck);
     entry.phase = DemandPhase::Failed;
     "start refused: too many stuck source opens".clone_into(&mut entry.reason);
     entry.detail = Some(format!(
@@ -2595,6 +2657,7 @@ mod tests {
         DemandConfig {
             close_after: Duration::from_millis(close_after_ms),
             max_concurrent_starts: 4,
+            preview_source_ceiling: None,
             start_timeout: Duration::from_millis(100),
             stall_after: Duration::from_millis(100),
             backoff_base: Duration::from_millis(10),
@@ -3034,6 +3097,102 @@ mod tests {
         assert_eq!(fake.video_starts.load(Ordering::SeqCst), 0);
         assert_eq!(manager.status("msnow").running, Rails::AUDIO);
         drop(lease);
+        manager.shutdown();
+    }
+
+    #[test]
+    fn preview_ceiling_counts_resident_sources_once_and_retries_after_close() {
+        let fake = Arc::new(Fake::default());
+        fake.publish_on_start.store(true, Ordering::SeqCst);
+        let mut cfg = config(0);
+        cfg.preview_source_ceiling = Some(1);
+        cfg.stall_after = Duration::from_secs(60);
+        let driver: Arc<dyn RailDriver<u8>> = Arc::<Fake>::clone(&fake);
+        let manager = DemandManager::new(SourceRegistry::new(), driver, cfg);
+        let preview = |id: &str| {
+            manager.acquire(
+                id,
+                Rails::VIDEO,
+                ConsumerTag::new(ConsumerClass::Preview, "jpeg"),
+                None,
+            )
+        };
+        let first = preview("a");
+        let shared = manager.acquire(
+            "a",
+            Rails::VIDEO,
+            ConsumerTag::new(ConsumerClass::Preview, "whep"),
+            None,
+        );
+        let waiting = preview("b");
+        manager.start();
+        wait("first decision", || {
+            fake.video_starts.load(Ordering::SeqCst) >= 1
+        });
+        let refused = manager.status("b");
+        assert_eq!(refused.phase, DemandPhase::Failed);
+        assert!(refused.detail.is_some_and(|s| s.contains("preview")));
+        assert_eq!(manager.status("a").consumers.len(), 2);
+        assert_eq!(manager.transitions(), 1);
+        drop((first, shared));
+        wait("released slot reused", || {
+            fake.video_starts.load(Ordering::SeqCst) == 2
+        });
+        assert_eq!(fake.video_stops.load(Ordering::SeqCst), 1);
+        wait("refusal cleared", || {
+            manager.status("b").phase == DemandPhase::Ready
+        });
+        assert!(manager.status("b").detail.is_none());
+        drop(waiting);
+        manager.shutdown();
+    }
+
+    #[test]
+    fn monitor_ceiling_does_not_gate_switcher_preparation_or_keyers() {
+        for class in [ConsumerClass::Prepared, ConsumerClass::Keyer] {
+            let mut entry = Entry::<u8>::new(Instant::now());
+            entry.leases.insert(
+                1,
+                LeaseRecord {
+                    rails: Rails::VIDEO,
+                    tag: ConsumerTag::new(class, "preview"),
+                },
+            );
+            assert!(!refuse_new_preview(&mut entry));
+        }
+    }
+
+    #[test]
+    fn preview_ceiling_zero_allows_protected_promotion_and_piggyback() {
+        let fake = Arc::new(Fake::default());
+        fake.publish_on_start.store(true, Ordering::SeqCst);
+        let mut cfg = config(0);
+        cfg.preview_source_ceiling = Some(0);
+        let driver: Arc<dyn RailDriver<u8>> = Arc::<Fake>::clone(&fake);
+        let manager = DemandManager::new(SourceRegistry::new(), driver, cfg);
+        let preview = manager.acquire(
+            "cam",
+            Rails::VIDEO,
+            ConsumerTag::new(ConsumerClass::Preview, "jpeg"),
+            None,
+        );
+        manager.start();
+        wait("preview refused", || {
+            manager.status("cam").phase == DemandPhase::Failed
+        });
+        assert_eq!(manager.transitions(), 0);
+        let protected = manager.acquire(
+            "cam",
+            Rails::VIDEO,
+            ConsumerTag::new(ConsumerClass::LayoutCell, "live"),
+            None,
+        );
+        wait("protected source ready", || {
+            manager.status("cam").phase == DemandPhase::Ready
+        });
+        assert_eq!(manager.status("cam").consumers.len(), 2);
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), 1);
+        drop((protected, preview));
         manager.shutdown();
     }
 

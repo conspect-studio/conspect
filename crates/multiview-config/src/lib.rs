@@ -438,6 +438,11 @@ pub struct DemandSettings {
     /// How many sources may start at once. Default 8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_starts: Option<u32>,
+    /// Refuse a new preview-only source once this many demand-managed sources
+    /// are resident or transitioning. Zero allows shared previews only.
+    /// Not a limit on protected demand or on adding rails to an open source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_source_ceiling: Option<u32>,
     /// How many timed-out source opens may still hold a thread before new
     /// starts are refused. Default 8.
     #[serde(default, skip_serializing_if = "Option::is_none")]

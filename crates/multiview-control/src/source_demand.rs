@@ -492,6 +492,11 @@ pub trait SourceDemandProvider: Send + Sync {
     /// `None` when `id` is not a configured source.
     fn preview_lease(&self, id: &str, label: &str) -> Option<Box<dyn SourceDemandLease>>;
 
+    /// Video-only keyer fill/key demand is production work, not monitoring.
+    fn keyer_lease(&self, id: &str, label: &str) -> Option<Box<dyn SourceDemandLease>> {
+        self.preview_lease(id, label)
+    }
+
     /// Take a lease on `id`'s video and audio for the M/E Preview bus
     /// (ADR-0104 §4), so an on-demand source has audio before it reaches
     /// Program and an AUTO can crossfade it. `None` when `id` is unknown. The

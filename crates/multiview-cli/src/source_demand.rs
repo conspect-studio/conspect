@@ -39,6 +39,9 @@ pub fn demand_config(config: &MultiviewConfig) -> DemandConfig {
     };
     if let Some(settings) = config.system.as_ref().and_then(|s| s.demand) {
         tuned.automatic = settings.automatic.unwrap_or(false);
+        tuned.preview_source_ceiling = settings
+            .preview_source_ceiling
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
         if let Some(priority) = settings.priority {
             tuned.default_priority = priority;
         }
@@ -413,6 +416,23 @@ impl multiview_control::SourceDemandProvider for ControlDemand {
         ))))
     }
 
+    fn keyer_lease(
+        &self,
+        id: &str,
+        label: &str,
+    ) -> Option<Box<dyn multiview_control::SourceDemandLease>> {
+        if !self.catalogue.load().contains_key(id) {
+            return None;
+        }
+        let tag = ConsumerTag::new(ConsumerClass::Keyer, label);
+        Some(Box::new(HeldLease(self.manager.acquire(
+            id,
+            Rails::VIDEO,
+            tag,
+            None,
+        ))))
+    }
+
     fn switcher_preview_lease(
         &self,
         id: &str,
@@ -421,7 +441,7 @@ impl multiview_control::SourceDemandProvider for ControlDemand {
         if !self.catalogue.load().contains_key(id) {
             return None;
         }
-        let tag = ConsumerTag::new(ConsumerClass::Preview, label);
+        let tag = ConsumerTag::new(ConsumerClass::Prepared, label);
         Some(Box::new(HeldLease(self.manager.acquire(
             id,
             Rails::ALL,
@@ -729,12 +749,13 @@ target = "slate""#
     fn close_after_start_timeout_and_concurrency_come_from_system_demand() {
         let tuned = demand_config(&config(
             "",
-            "[system.demand]\nclose_after_secs = 5\nstart_timeout_secs = 7\nmax_concurrent_starts = 2\nmax_stuck_opens = 3\n",
+            "[system.demand]\nclose_after_secs = 5\nstart_timeout_secs = 7\nmax_concurrent_starts = 2\nmax_stuck_opens = 3\npreview_source_ceiling = 0\n",
         ));
         assert_eq!(tuned.max_stuck_opens, 3);
         assert_eq!(tuned.close_after, std::time::Duration::from_secs(5));
         assert_eq!(tuned.start_timeout, std::time::Duration::from_secs(7));
         assert_eq!(tuned.max_concurrent_starts, 2);
+        assert_eq!(tuned.preview_source_ceiling, Some(0));
         // The old name still loads.
         let legacy = demand_config(&config("", "[system.demand]\nlinger_secs = 9\n"));
         assert_eq!(legacy.close_after, std::time::Duration::from_secs(9));
