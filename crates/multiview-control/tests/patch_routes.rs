@@ -312,7 +312,7 @@ async fn discovery_requires_both_grants_for_mixer_rails_and_impact() {
                     .any(|r| r["address"]["producer"]["id"] == id && r["selectable"] == false));
             }
         } else {
-            assert!(mixer.is_empty());
+            assert_eq!(mixer.len(), 0);
             assert!(!inventory.to_string().contains("\"kind\":\"mixer\""));
         }
     }
@@ -320,8 +320,8 @@ async fn discovery_requires_both_grants_for_mixer_rails_and_impact() {
 
 #[tokio::test]
 async fn discovered_addresses_patch_directly_without_bypassing_authorization() {
-    let (_dir, path) = temp_boot();
-    let rig = rig(&path);
+    let (_dir, boot_file) = temp_boot();
+    let rig = rig(&boot_file);
     let inventory = body_json(send(&rig.router, get("/api/v1/buses", LIMITED)).await).await;
     let rows = inventory["buses"].as_array().unwrap();
     assert!(!inventory.to_string().contains("secret"));

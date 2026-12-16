@@ -333,6 +333,7 @@ impl AlphaPlanePool {
             self.give_back(plane);
             return Err(err);
         }
+        #[cfg(any(feature = "wgpu", test))]
         image.invalidate_publication();
         image.alpha_plane = Some(plane);
         image.alpha_return = Some(Arc::clone(self));
@@ -451,11 +452,9 @@ impl PlaneReturn {
 
 impl Nv12Image {
     // Safe borrows prevent publication while either mutable plane is live.
+    #[cfg(any(feature = "wgpu", test))]
     fn invalidate_publication(&mut self) {
-        #[cfg(any(feature = "wgpu", test))]
-        {
-            self.publication_id = next_publication_id();
-        }
+        self.publication_id = next_publication_id();
     }
 
     #[cfg(any(feature = "wgpu", test))]
@@ -691,6 +690,7 @@ impl Nv12Image {
     /// owner that redraws a reusable buffer in place (the routing aux
     /// letterbox ring). Geometry and colour tag are unchanged.
     pub fn planes_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+        #[cfg(any(feature = "wgpu", test))]
         self.invalidate_publication();
         (&mut self.y_plane, &mut self.uv_plane)
     }

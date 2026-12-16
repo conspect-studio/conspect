@@ -191,9 +191,9 @@ fn add_mixer(state: &AppState, principal: &Principal, entries: &mut Inventory) {
         let address = mixer(id);
         entries.insert(address.clone(), entry(format!("{ME} / {label}"), false));
         // Never attach an impact to a newly edited table using an older tally.
-        if !snapshot
+        if snapshot
             .as_ref()
-            .is_some_and(|s| s.inputs_version == table.version)
+            .is_none_or(|s| s.inputs_version != table.version)
         {
             continue;
         }
