@@ -117,7 +117,7 @@ classify_one() {
       crates/multiview-audio/* | crates/multiview-overlay/* | crates/multiview-input/* | \
       crates/multiview-output/* | crates/multiview-engine/* | \
       crates/multiview-ndi-sys/* | crates/multiview-rist-sys/* | \
-      crates/multiview-ntpsys/* | crates/multiview-i915pmu/* | \
+      crates/multiview-ntpsys/* | crates/multiview-i915pmu/* | crates/multiview-cuda-id/* | \
       crates/multiview-webrtc/* | \
       crates/multiview-control/* | crates/multiview-config/* | \
       crates/multiview-preview/* | crates/multiview-mesh/* | crates/multiview-cli/* | \

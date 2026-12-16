@@ -4144,6 +4144,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "multiview-cuda-id"
+version = "0.1.4"
+dependencies = [
+ "libloading 0.9.1",
+]
+
+[[package]]
 name = "multiview-engine"
 version = "0.1.4"
 dependencies = [
@@ -4279,6 +4286,7 @@ name = "multiview-hal"
 version = "0.1.4"
 dependencies = [
  "multiview-core",
+ "multiview-cuda-id",
  "multiview-i915pmu",
  "nvml-wrapper",
  "proptest",

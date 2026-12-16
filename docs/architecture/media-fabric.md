@@ -40,6 +40,8 @@ The current GPU selector compares logged `estimated_nv12_bytes` against known fr
 
 When inventory is available, startup rejection or unresolved compositor identity selects CPU composition and software decode, not an unchecked default GPU. A resolved compositor without a CUDA ordinal keeps its target but uses software decode. Only an empty inventory retains legacy default-device discovery at startup. This gate does not place independently opened encoders, prove CPU capacity or enforce migration.
 
+On Linux CUDA builds, resolve the selected physical UUID against the CUDA driver's process-visible inventory off clock. Never pass an NVML index as a CUDA ordinal: a masked second GPU can be device zero. A missing driver, missing v2 UUID support, incomplete inventory, ambiguous or absent match leaves the ordinal unknown. This is not a MIG placement policy.
+
 ## Proof before release
 
 On clean EOF only, close live video inputs and drain their generation-checked tail events before draining base windows. Retain dispatcher bindings until those base windows close. Budget one shared routing shutdown grace, never a timeout per key; a worker that exceeds it is isolated rather than delaying healthy sinks indefinitely. This is not a per-tick wait. Verify exact packet indices on both a still-routed output and its Program sibling through the final tick.
