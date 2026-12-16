@@ -48,12 +48,15 @@ use std::thread::JoinHandle;
 
 use multiview_compositor::pipeline::Nv12Image;
 use multiview_config::{OutputBus, OutputFit, VideoFeed};
+#[cfg(test)]
 use multiview_control::preview::WallCell;
 use multiview_core::color::ColorInfo;
 use multiview_engine::AuxTick;
 use multiview_framestore::{SwapCell, TileStore};
 
-use crate::nv12_blit::{blit_cell, blit_region};
+#[cfg(test)]
+use crate::nv12_blit::blit_cell;
+use crate::nv12_blit::blit_region;
 use crate::output_fit::{fit_rects, Rect};
 
 /// Reusable letterbox buffers per feed (§2.4). A buffer still held by an
@@ -169,6 +172,8 @@ pub struct PictureBusSlot {
     pub baked: AtomicU64,
     /// Frames that reused an immutable layout render or a previously fitted picture.
     pub reused: AtomicU64,
+    /// Actual source/preview box-filter operations, excluding identity and cache hits.
+    pub fitted: AtomicU64,
 }
 
 /// An output picture format a routed feed is composed at (#342): size and fit.
@@ -552,10 +557,10 @@ fn run(inputs: &AuxInputs, failed: &AtomicBool, halved: &AtomicBool) {
 
 #[derive(Default)]
 struct AuxState {
-    /// One entry per distinct fitted publication in the last tick. Weak input
-    /// ownership prevents allocator address reuse; the output points to the
-    /// wrapper, not the underlying image, so it never pins a blit-ring slot.
-    fitted: HashMap<(usize, Option<AuxFormat>), FittedPicture>,
+    /// Last tick's physical fits. No source reference (even a Weak would
+    /// deny exclusive mutation of reusable decoder slots). The weak output
+    /// targets the publication wrapper, not a mutable ring image.
+    fitted: HashMap<(std::num::NonZeroU64, BoxFit), FittedPicture>,
     feeds_seen: Option<Arc<Vec<AuxFeed>>>,
     per_feed: HashMap<Arc<str>, FeedState>,
     me_seen: Option<Arc<Vec<MeLayoutCompose>>>,
@@ -590,7 +595,6 @@ struct SharedLayoutRender {
 }
 
 struct FittedPicture {
-    source: std::sync::Weak<Nv12Image>,
     output: std::sync::Weak<AuxFrame>,
     tick: u64,
 }
@@ -843,31 +847,36 @@ impl AuxState {
             let Some(tile) = read.frame() else {
                 continue; // never live: publish nothing (hold)
             };
-            let key = (Arc::as_ptr(tile).addr(), feed.format);
-            let fit = !passes_through(tile, inputs.canvas, feed.format);
-            let cached = fit
-                .then(|| self.fitted.get(&key))
-                .flatten()
-                .filter(|f| std::ptr::eq(f.source.as_ptr(), Arc::as_ptr(tile)))
-                .and_then(|f| f.output.upgrade());
-            let picture = if let Some(previous) = cached {
-                feed.slot.reused.fetch_add(1, Ordering::Relaxed);
-                Arc::clone(&previous.frame)
-            } else if let Some(frame) = entry.compose_at(tile, inputs.canvas, feed.format) {
-                frame
+            let (picture, key) = if passes_through(tile, inputs.canvas, feed.format) {
+                (Arc::clone(tile), None)
             } else {
-                continue;
+                let Some(fit) = BoxFit::resolve(tile, inputs.canvas, feed.format) else {
+                    continue;
+                };
+                let key = tile.publication_id().map(|id| (id, fit));
+                let cached = key
+                    .and_then(|key| self.fitted.get(&key))
+                    .and_then(|f| f.output.upgrade());
+                let picture = if let Some(previous) = cached {
+                    feed.slot.reused.fetch_add(1, Ordering::Relaxed);
+                    Arc::clone(&previous.frame)
+                } else if let Some(frame) = entry.fit(tile, inputs.canvas, fit) {
+                    feed.slot.fitted.fetch_add(1, Ordering::Relaxed);
+                    frame
+                } else {
+                    continue;
+                };
+                (picture, key)
             };
             let publication = Arc::new(AuxFrame {
                 tick: tick.index,
                 generation: entry.generation,
                 frame: picture,
             });
-            if fit {
+            if let Some(key) = key {
                 self.fitted.insert(
                     key,
                     FittedPicture {
-                        source: Arc::downgrade(tile),
                         output: Arc::downgrade(&publication),
                         tick: tick.index,
                     },
@@ -1250,6 +1259,7 @@ impl FeedState {
         self.compose_at(tile, canvas, None)
     }
 
+    #[cfg(test)]
     /// Compose `tile` at `format` (`None` = the canvas, as before #342).
     fn compose_at(
         &mut self,
@@ -1257,6 +1267,13 @@ impl FeedState {
         canvas: AuxCanvas,
         format: Option<AuxFormat>,
     ) -> Option<Arc<Nv12Image>> {
+        if passes_through(tile, canvas, format) {
+            return Some(Arc::clone(tile));
+        }
+        self.fit(tile, canvas, BoxFit::resolve(tile, canvas, format)?)
+    }
+
+    fn fit(&mut self, tile: &Nv12Image, canvas: AuxCanvas, fit: BoxFit) -> Option<Arc<Nv12Image>> {
         if tile.color() != canvas.color {
             if !self.warned_color {
                 tracing::warn!(
@@ -1267,13 +1284,43 @@ impl FeedState {
             }
             return None;
         }
-        if passes_through(tile, canvas, format) {
-            return Some(Arc::clone(tile));
+        self.ring.fit(tile, canvas, fit)
+    }
+}
+
+/// Physical box-filter operation, not the logical name of a requested fit.
+/// The canvas colour is fixed for the worker lifetime and must match input.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BoxFit {
+    width: u32,
+    height: u32,
+    crop: Rect,
+    dst: Rect,
+}
+
+impl BoxFit {
+    fn resolve(tile: &Nv12Image, canvas: AuxCanvas, format: Option<AuxFormat>) -> Option<Self> {
+        let (sw, sh) = (tile.width(), tile.height());
+        if sw < 2 || sh < 2 {
+            return None;
         }
-        match format {
-            None => self.ring.letterbox(tile, canvas),
-            Some(format) => self.ring.fit(tile, canvas, format),
+        if let Some(f) = format {
+            let (crop, dst) = fit_rects(sw, sh, f.width, f.height, f.fit.mode, f.fit.anchor)?;
+            return Some(Self {
+                width: f.width,
+                height: f.height,
+                crop,
+                dst,
+            });
         }
+        let (width, height) = (canvas.width, canvas.height);
+        let (x, y, w, h) = contain_rect(sw, sh, width, height)?;
+        Some(Self {
+            width,
+            height,
+            crop: Rect::full(sw, sh),
+            dst: Rect::new(x, y, w, h),
+        })
     }
 }
 
@@ -1352,68 +1399,15 @@ impl BlitRing {
         }
     }
 
-    /// `tile` at `format` with its fit (#342): one crop/scale into a reusable
-    /// buffer of the format's size, tagged like the canvas.
-    fn fit(
-        &mut self,
-        tile: &Nv12Image,
-        canvas: AuxCanvas,
-        format: AuxFormat,
-    ) -> Option<Arc<Nv12Image>> {
-        let (crop, dst) = fit_rects(
-            tile.width(),
-            tile.height(),
-            format.width,
-            format.height,
-            format.fit.mode,
-            format.fit.anchor,
-        )?;
-        let index = self.free(format.width, format.height, canvas.color)?;
+    fn fit(&mut self, tile: &Nv12Image, canvas: AuxCanvas, fit: BoxFit) -> Option<Arc<Nv12Image>> {
+        let index = self.free(fit.width, fit.height, canvas.color)?;
         let buffer = self.buffers.get_mut(index)?;
-        let image = Arc::get_mut(buffer)?;
-        let (y_plane, uv_plane) = image.planes_mut();
-        if dst != Rect::full(format.width, format.height) {
+        let (y_plane, uv_plane) = Arc::get_mut(buffer)?.planes_mut();
+        if fit.dst != Rect::full(fit.width, fit.height) {
             y_plane.fill(16);
             uv_plane.fill(128);
         }
-        blit_region(tile, crop, format.width, y_plane, uv_plane, dst);
-        Some(Arc::clone(buffer))
-    }
-
-    fn letterbox(&mut self, tile: &Nv12Image, canvas: AuxCanvas) -> Option<Arc<Nv12Image>> {
-        if tile.width() < 2 || tile.height() < 2 {
-            return None;
-        }
-        let (x, y, w, h) = contain_rect(tile.width(), tile.height(), canvas.width, canvas.height)?;
-        let cell = WallCell {
-            source: String::new(),
-            x,
-            y,
-            w,
-            h,
-            live: true,
-        };
-        let index = match self
-            .buffers
-            .iter_mut()
-            .position(|b| Arc::get_mut(b).is_some())
-        {
-            Some(index) => index,
-            None if self.buffers.len() < AUX_RING_BUFFERS => {
-                let image =
-                    Nv12Image::solid(canvas.width, canvas.height, 16, 128, 128, canvas.color)
-                        .ok()?;
-                self.buffers.push(Arc::new(image));
-                self.buffers.len() - 1
-            }
-            None => return None, // every buffer still held downstream: hold
-        };
-        let buffer = self.buffers.get_mut(index)?;
-        let image = Arc::get_mut(buffer)?;
-        let (y_plane, uv_plane) = image.planes_mut();
-        y_plane.fill(16);
-        uv_plane.fill(128);
-        blit_cell(tile, canvas.width, y_plane, uv_plane, &cell);
+        blit_region(tile, fit.crop, fit.width, y_plane, uv_plane, fit.dst);
         Some(Arc::clone(buffer))
     }
 }
@@ -1752,6 +1746,87 @@ mod tests {
             #[cfg(feature = "overlay")]
             overlays: None,
         }
+    }
+
+    #[test]
+    fn equivalent_uhd_fits_share_one_hd_surface_without_pinning_decoder_slots() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let store = Arc::clone(&cam);
+        let stores: StoreLookup = Arc::new(move |_| Some(Arc::clone(&store)));
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let implicit = AuxFeed::with_format(PictureBus::Source("cam".into()), None);
+        let explicit = AuxFeed::with_format(
+            PictureBus::Source("cam".into()),
+            Some(AuxFormat::new(1920, 1080, OutputFit::default())),
+        );
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(
+            rx,
+            vec![implicit.clone(), explicit.clone()],
+            stores,
+            None,
+            &set,
+        );
+        let mut state = AuxState::default();
+        cam.publish(
+            Nv12Image::solid(3840, 2160, 75, 90, 120, canvas().color).unwrap(),
+            tick(0).pts,
+        );
+        let original = cam.read_at(tick(0).pts).frame().cloned().unwrap();
+        let before = Arc::weak_count(&original);
+        state.tick(&inputs, tick(0));
+        let hd = implicit.slot.latest.load().unwrap();
+        assert_eq!((hd.frame.width(), hd.frame.height()), (1920, 1080));
+        assert!(Arc::ptr_eq(
+            &hd.frame,
+            &explicit.slot.latest.load().unwrap().frame
+        ));
+        assert_eq!(
+            Arc::weak_count(&original),
+            before,
+            "no Weak blocking Arc::get_mut"
+        );
+        assert_eq!(explicit.slot.reused.load(Ordering::Relaxed), 1);
+        assert_eq!(state.fitted.len(), 1);
+        cam.publish(original.as_ref().clone(), tick(1).pts);
+        state.tick(&inputs, tick(1));
+        assert!(Arc::ptr_eq(
+            &hd.frame,
+            &implicit.slot.latest.load().unwrap().frame
+        ));
+        assert_eq!(implicit.slot.latest.load().unwrap().tick, 1);
+        assert_eq!(implicit.slot.fitted.load(Ordering::Relaxed), 1);
+        assert_eq!(explicit.slot.fitted.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn same_dimensions_with_distinct_crop_origins_do_not_share_pixels() {
+        use multiview_config::{Anchor, OutputFitMode};
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        cam.publish(gradient(640, 480, canvas().color), tick(0).pts);
+        let stores: StoreLookup = Arc::new(move |_| Some(Arc::clone(&cam)));
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let feed = |anchor| {
+            AuxFeed::with_format(
+                PictureBus::Source("cam".into()),
+                Some(AuxFormat::new(
+                    320,
+                    180,
+                    OutputFit::new(OutputFitMode::Cover, anchor),
+                )),
+            )
+        };
+        let (top, center) = (feed(Anchor::Top), feed(Anchor::Center));
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(rx, vec![top.clone(), center.clone()], stores, None, &set);
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(0));
+        assert_eq!(state.fitted.len(), 2);
+        assert_eq!(center.slot.fitted.load(Ordering::Relaxed), 1);
+        assert_ne!(
+            top.slot.latest.load().unwrap().frame.y_plane(),
+            center.slot.latest.load().unwrap().frame.y_plane()
+        );
     }
 
     #[test]

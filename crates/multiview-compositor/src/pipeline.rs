@@ -181,7 +181,6 @@ fn rgb_to_canvas_yuv(r: u8, g: u8, b: u8, canvas: CanvasColor) -> Result<[u8; 3]
 
 // Zero is reserved for an uncacheable image. On exhaustion, disable new
 // identities permanently rather than wrap and alias any still-resident plane.
-#[cfg(any(feature = "wgpu", test))]
 fn next_publication_id() -> Option<std::num::NonZeroU64> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let mut id = NEXT.load(Ordering::Relaxed);
@@ -207,7 +206,6 @@ fn next_publication_id() -> Option<std::num::NonZeroU64> {
 /// to be even (4:2:0 chroma subsampling).
 #[derive(Debug)]
 pub struct Nv12Image {
-    #[cfg(any(feature = "wgpu", test))]
     publication_id: Option<std::num::NonZeroU64>,
     width: u32,
     height: u32,
@@ -231,7 +229,6 @@ impl Clone for Nv12Image {
         Self {
             // A byte-identical clone can reuse uploads. An exclusive write to
             // either image changes only that image's ID before access escapes.
-            #[cfg(any(feature = "wgpu", test))]
             publication_id: self.publication_id,
             width: self.width,
             height: self.height,
@@ -333,7 +330,6 @@ impl AlphaPlanePool {
             self.give_back(plane);
             return Err(err);
         }
-        #[cfg(any(feature = "wgpu", test))]
         image.invalidate_publication();
         image.alpha_plane = Some(plane);
         image.alpha_return = Some(Arc::clone(self));
@@ -452,13 +448,16 @@ impl PlaneReturn {
 
 impl Nv12Image {
     // Safe borrows prevent publication while either mutable plane is live.
-    #[cfg(any(feature = "wgpu", test))]
     fn invalidate_publication(&mut self) {
         self.publication_id = next_publication_id();
     }
 
-    #[cfg(any(feature = "wgpu", test))]
-    pub(crate) const fn publication_id(&self) -> Option<std::num::NonZeroU64> {
+    /// Process-local immutable sample identity, shared by byte-identical clones.
+    /// Mutable access invalidates it before exposing bytes. Not a timestamp:
+    /// consumers still stamp each presentation from their own clock tick.
+    /// `None` disables caching permanently after identity exhaustion.
+    #[must_use]
+    pub const fn publication_id(&self) -> Option<std::num::NonZeroU64> {
         self.publication_id
     }
 
@@ -500,7 +499,6 @@ impl Nv12Image {
             )));
         }
         Ok(Self {
-            #[cfg(any(feature = "wgpu", test))]
             publication_id: next_publication_id(),
             width,
             height,
@@ -555,7 +553,6 @@ impl Nv12Image {
             }
         }
         Ok(Self {
-            #[cfg(any(feature = "wgpu", test))]
             publication_id: next_publication_id(),
             width,
             height,
@@ -690,7 +687,6 @@ impl Nv12Image {
     /// owner that redraws a reusable buffer in place (the routing aux
     /// letterbox ring). Geometry and colour tag are unchanged.
     pub fn planes_mut(&mut self) -> (&mut [u8], &mut [u8]) {
-        #[cfg(any(feature = "wgpu", test))]
         self.invalidate_publication();
         (&mut self.y_plane, &mut self.uv_plane)
     }
