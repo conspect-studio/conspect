@@ -5038,16 +5038,69 @@ fn take_until_applied(x: &mut Harness, ops: &[&str], from: u64) -> u64 {
 }
 
 #[test]
+fn a_cell_edit_fences_queued_and_priming_takes_including_atomic_sets() {
+    for removed in [false, true] {
+        for grouped in [false, true] {
+            for priming in [false, true] {
+                let mut x = harness(3, 6, None);
+                let bus = PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                    revision: next_layout_revision(),
+                    address: Arc::new(multiview_config::CellFeed {
+                        layout: "show".into(),
+                        cell: "left".into(),
+                    }),
+                    input: "cam".into(),
+                });
+                if grouped {
+                    x.h.try_take_set(take_set("set", "p", &[(1, bus), (2, cam2())], None))
+                        .unwrap();
+                } else {
+                    x.h.try_take(take("single", 1, bus)).unwrap();
+                }
+                if priming {
+                    x.tick(0);
+                    assert!(x.r.outputs[1].pending.is_some());
+                }
+                let PictureBus::Layout(edit) = layout_bus("show") else {
+                    panic!("expected a layout fixture")
+                };
+                let change = if removed {
+                    LayoutChange::Removed {
+                        id: "show".into(),
+                        revision: next_layout_revision(),
+                    }
+                } else {
+                    LayoutChange::Edited(edit)
+                };
+                x.h.try_layout_change(change).unwrap();
+                x.tick(u64::from(priming));
+                assert!(x
+                    .r
+                    .outputs
+                    .iter()
+                    .all(|o| o.pending.is_none() && o.bus == PictureBus::Program));
+                let outcomes = x.results();
+                assert_eq!(outcomes.len(), if grouped { 2 } else { 1 });
+                assert!(outcomes
+                    .iter()
+                    .all(|o| *o == TakeResult::Refused(RefuseReason::Unroutable)));
+            }
+        }
+    }
+}
+
+#[test]
 fn a_cell_take_changes_owner_without_changing_its_public_address() {
     let mut x = harness(1, 6, None);
     let mut tick = 0;
     let mut prior = None;
     for input in ["cam", "cam2"] {
         let binding = multiview_control::output_routing::CellBinding {
-            address: multiview_config::CellFeed {
+            revision: next_layout_revision(),
+            address: Arc::new(multiview_config::CellFeed {
                 layout: "show".into(),
                 cell: "left".into(),
-            },
+            }),
             input: input.into(),
         };
         let bus = PictureBus::Cell(binding.clone());

@@ -65,10 +65,11 @@ fn cold_audio_take(prefix: &'static str, linked: bool) -> Run {
             assert_eq!(manager.status(id).consumers, Vec::new());
             if linked {
                 let bus = PictureBus::Cell(multiview_control::output_routing::CellBinding {
-                    address: multiview_config::CellFeed {
+                    revision: super::next_layout_revision(),
+                    address: Arc::new(multiview_config::CellFeed {
                         layout: "aux".into(),
                         cell: "left".into(),
-                    },
+                    }),
                     input: id.into(),
                 });
                 take_audio("linked", Some(bus), super::AudioChoice::Follow);
@@ -140,10 +141,11 @@ fn a_cell_take_wakes_an_idle_owner_without_a_program_placement() {
             let id = "route_wake_idle";
             assert_eq!(manager.status(id).consumers, Vec::new());
             let bus = PictureBus::Cell(multiview_control::output_routing::CellBinding {
-                address: multiview_config::CellFeed {
+                revision: super::next_layout_revision(),
+                address: Arc::new(multiview_config::CellFeed {
                     layout: "aux".into(),
                     cell: "left".into(),
-                },
+                }),
                 input: id.into(),
             });
             handle.try_take(take("wake", 1, bus)).unwrap();

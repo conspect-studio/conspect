@@ -24,12 +24,28 @@ use multiview_config::{AudioFeed, VideoFeed};
 /// One resolved pre-placement input. Unlike the public address, execution
 /// and cast identity must distinguish both sides of an overlapping rebind.
 /// This type is internal: never deserialize the owner from a request.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub struct CellBinding {
+    /// Before-read fence, not part of the reusable picture or cast identity.
+    pub revision: u64,
     /// Stable instance and cell.
-    pub address: multiview_config::CellFeed,
+    pub address: Arc<multiview_config::CellFeed>,
     /// Authorized input resolved from that instance's immutable body.
     pub input: String,
+}
+
+impl PartialEq for CellBinding {
+    fn eq(&self, other: &Self) -> bool {
+        self.address == other.address && self.input == other.input
+    }
+}
+
+impl Eq for CellBinding {}
+
+impl std::hash::Hash for CellBinding {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (&self.address, &self.input).hash(state);
+    }
 }
 
 impl CellBinding {
@@ -119,7 +135,7 @@ impl RoutedFeed {
             Self::Clean => VideoFeed::Bus(multiview_config::OutputBus::Clean),
             Self::Source(id) => VideoFeed::Source(id.clone()),
             Self::Layout(id) => VideoFeed::Layout(id.clone()),
-            Self::Cell(binding) => VideoFeed::Cell(binding.address.clone()),
+            Self::Cell(binding) => VideoFeed::Cell((*binding.address).clone()),
         }
     }
 }

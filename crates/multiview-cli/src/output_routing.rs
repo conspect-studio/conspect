@@ -2453,6 +2453,7 @@ impl OutputRouter {
         self.drain_opens(tick, dispatcher);
         self.expire_orphan_opens(tick);
         self.drain_moves(tick, dispatcher);
+        self.cancel_stale_cells(tick, dispatcher);
         self.advance_takes(tick, pts, dispatcher);
         self.advance_sets(tick, dispatcher);
         self.advance_reformats(tick, dispatcher);
@@ -2855,23 +2856,59 @@ impl OutputRouter {
     /// or removal of that layout (it was authorized for content that is no
     /// longer the layout's): such a take is refused.
     fn layout_take_is_stale(&self, layout: &LayoutRef) -> bool {
+        self.stale_revision(&layout.id, layout.body.revision)
+    }
+
+    fn stale_resolution(&self, bus: &PictureBus) -> bool {
+        match bus {
+            PictureBus::Layout(layout) => self.layout_take_is_stale(layout),
+            PictureBus::Cell(cell) => self.stale_revision(&cell.address.layout, cell.revision),
+            _ => false,
+        }
+    }
+
+    fn stale_revision(&self, id: &str, resolved: u64) -> bool {
         // A change still waiting in the inbox (beyond this tick's budget)
         // counts as known.
         if self
             .layout_pending
-            .get(&layout.id)
-            .is_some_and(|revision| *revision > layout.body.revision)
+            .get(id)
+            .is_some_and(|revision| *revision > resolved)
         {
             return true;
         }
         // Fail closed: any forgotten (evicted, never applied) change could be
         // a newer state of this layout, so no take at or below it passes.
-        if layout.body.revision <= self.layout_states_forgotten {
+        if resolved <= self.layout_states_forgotten {
             return true;
         }
         self.layout_states
-            .get(&layout.id)
-            .is_some_and(|known| known.revision() > layout.body.revision)
+            .get(id)
+            .is_some_and(|known| known.revision() > resolved)
+    }
+
+    // Drain already-landed moves first. An undecided move must not survive
+    // its take and land later, nor can we cancel half a clock-owned set.
+    fn cancel_stale_cells(&mut self, tick: u64, dispatcher: &mut RenditionDispatcher) {
+        let refused = TakeResult::Refused(RefuseReason::Unroutable);
+        for index in 0..self.outputs.len() {
+            let Some(pending) = self.outputs.get(index).and_then(|o| o.pending.as_ref()) else {
+                continue;
+            };
+            let Some(PictureBus::Cell(cell)) = &pending.take.bus else {
+                continue;
+            };
+            if !self.stale_revision(&cell.address.layout, cell.revision) {
+                continue;
+            }
+            if let Some(group) = pending.group {
+                if self.try_cancel_set(group, dispatcher, refused) {
+                    self.end_set(group, refused, tick, dispatcher);
+                }
+            } else {
+                self.cancel_single(index, tick, dispatcher, refused);
+            }
+        }
     }
 
     /// Whether layout `id` composes now (an output on it, or a feed for it).
@@ -3030,9 +3067,14 @@ impl OutputRouter {
             });
             return;
         }
-        if !internal {
-            if let Some(bus) = take.bus.clone() {
-                self.follow_take(index, &bus, tick);
+        if let Some(bus) = &take.bus {
+            if self.stale_resolution(bus) {
+                let refused = TakeResult::Refused(RefuseReason::Unroutable);
+                self.emit(take.operation_id, index, tick, refused);
+                return;
+            }
+            if !internal {
+                self.follow_take(index, bus, tick);
             }
         }
         // Newest wins over an older deferred op on this output; while a set
@@ -3061,15 +3103,6 @@ impl OutputRouter {
         // §7 rule 1, checked again here (the plan's answer can be stale):
         // a layout not composing yet needs a free aux canvas.
         if let Some(PictureBus::Layout(layout)) = &take.bus {
-            if self.layout_take_is_stale(layout) {
-                self.emit(
-                    take.operation_id,
-                    take.output_index,
-                    tick,
-                    TakeResult::Refused(RefuseReason::Unroutable),
-                );
-                return;
-            }
             self.remember_state(LayoutChange::Edited(layout.clone()));
             // A re-take of a composing layout carries its latest body
             // (an edited layout): the canvas follows it from this tick.
@@ -3206,6 +3239,16 @@ impl OutputRouter {
             self.end_set(group, TakeResult::Superseded, tick, dispatcher);
             return;
         }
+        self.cancel_single(index, tick, dispatcher, TakeResult::Superseded);
+    }
+
+    fn cancel_single(
+        &mut self,
+        index: usize,
+        tick: u64,
+        dispatcher: &mut RenditionDispatcher,
+        result: TakeResult,
+    ) {
         let Some(old) = self.outputs.get_mut(index).and_then(|o| o.pending.take()) else {
             return;
         };
@@ -3218,7 +3261,7 @@ impl OutputRouter {
                 open.waiter = None;
             }
         }
-        self.emit(old.take.operation_id, index, tick, TakeResult::Superseded);
+        self.emit(old.take.operation_id, index, tick, result);
     }
 
     /// [`Self::supersede`] only a take whose dispatcher move is in flight

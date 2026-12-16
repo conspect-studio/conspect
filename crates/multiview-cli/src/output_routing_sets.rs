@@ -294,12 +294,21 @@ impl OutputRouter {
     /// clock owns it (the refusal lost to `begin_apply`/`commit`, or its
     /// dispatcher group is decided): it finishes its `T` decision.
     pub(super) fn try_supersede_set(&self, group: u64, dispatcher: &RenditionDispatcher) -> bool {
+        self.try_cancel_set(group, dispatcher, TakeResult::Superseded)
+    }
+
+    pub(super) fn try_cancel_set(
+        &self,
+        group: u64,
+        dispatcher: &RenditionDispatcher,
+        result: TakeResult,
+    ) -> bool {
         let Some(set) = self.sets.get(group) else {
             return true;
         };
         match set.arm.as_ref() {
             Some(arm) => {
-                arm.refuse(SetRefusal::Superseded)
+                arm.refuse(arm_reason(result))
                     || !matches!(arm.state(), ArmState::Applying | ArmState::Committed)
             }
             None => !(set.proposed.is_some() && set.grouped && !dispatcher.group_undecided(group)),
@@ -414,8 +423,7 @@ impl OutputRouter {
             let needs_switcher = matches!(m.bus, Some(PictureBus::Preview | PictureBus::Clean));
             let audio_ok =
                 m.audio.is_none() || (self.audio.is_some() && dispatcher.has_program_audio(index));
-            let stale =
-                matches!(&m.bus, Some(PictureBus::Layout(l)) if self.layout_take_is_stale(l));
+            let stale = m.bus.as_ref().is_some_and(|bus| self.stale_resolution(bus));
             routable &= index < self.outputs.len()
                 && (m.bus.is_some() || m.audio.is_some())
                 && (!needs_switcher || self.cfg.has_preview)

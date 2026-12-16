@@ -965,7 +965,7 @@ impl SourcePlan {
                     if let PictureBus::Cell(binding) = &feed.bus {
                         // A rebind may prime the successor while the outgoing
                         // owner is still on air. Never join those two inputs.
-                        let mut cell = binding.address.clone().into_video_bus();
+                        let mut cell = (*binding.address).clone().into_video_bus();
                         cell.tap = Tap::Derived {
                             key: format!("input:{id}"),
                         };
@@ -2178,10 +2178,11 @@ mod tests {
         let cell = |id: &str| {
             AuxFeed::with_format(
                 PictureBus::Cell(multiview_control::output_routing::CellBinding {
-                    address: multiview_config::CellFeed {
+                    revision: crate::output_routing::next_layout_revision(),
+                    address: Arc::new(multiview_config::CellFeed {
                         layout: "show".into(),
                         cell: "left".into(),
-                    },
+                    }),
                     input: id.into(),
                 }),
                 format,
@@ -2189,6 +2190,12 @@ mod tests {
         };
         let old = cell("a");
         let new = cell("b");
+        let live = std::collections::HashSet::from([old.bus.clone()]);
+        assert!(
+            live.contains(&cell("a").bus),
+            "a later read shares the same owner"
+        );
+        assert!(!live.contains(&new.bus));
         assert_eq!(old.bus.as_str(), new.bus.as_str());
         assert_ne!(old.key, new.key);
         let direct = AuxFeed::with_format(PictureBus::Source("a".into()), format);
