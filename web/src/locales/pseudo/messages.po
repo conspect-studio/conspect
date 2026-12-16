@@ -1445,6 +1445,10 @@ msgstr ""
 msgid "Already added"
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Already using these buses"
+msgstr ""
+
 #: src/iptv/IptvOrgPage.tsx
 msgid "Also known as"
 msgstr ""
@@ -2252,6 +2256,14 @@ msgstr ""
 
 #: src/pages/docs/SyncHelpPage.tsx
 msgid "Bounded skew: the decoder runs its own clock, so its presentation drifts within roughly ±100–500 ms between re-aligns. An optional scheduled re-align tightens it but blanks that device for one to three seconds — never silently, never mid-show without the policy enabled."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Box filter (share matching output resizes)"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Box filtering can soften the picture. Aligned cells can reuse a matching source output before encoding. This changes routed layouts, not the Program compositor."
 msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx
@@ -3627,10 +3639,6 @@ msgstr ""
 msgid "Conspect's own playout endpoints: small computers that turn ordinary displays into managed, frame-accurate wall heads."
 msgstr ""
 
-#: src/pages/LayoutsPage.tsx
-msgid "Consumers affected"
-msgstr ""
-
 #: src/pages/OutputFormatFields.tsx
 msgid "Contain (letterbox)"
 msgstr ""
@@ -4262,6 +4270,10 @@ msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Creates an ordinary managed source bound to this device via device_ref."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Creating an instance does not reroute these consumers."
 msgstr ""
 
 #: src/pages/LayoutsPage.tsx
@@ -11370,6 +11382,10 @@ msgstr ""
 msgid "Redistributable"
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Reference (nearest neighbour)"
+msgstr ""
+
 #: src/iptv/SourceLinks.tsx
 msgid "Referer"
 msgstr ""
@@ -11998,6 +12014,10 @@ msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Route permission check failed. No valid plan was obtained."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Routed cell scaling"
 msgstr ""
 
 #: src/pages/SupportPage.tsx
@@ -14673,6 +14693,10 @@ msgstr ""
 
 #: src/pages/SwitcherPage.tsx
 msgid "The switcher state could not be refreshed after the last operation; keyer and arm controls stay disabled until it is"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "The template has no ETag; refresh and try again."
 msgstr ""
 
 #: src/pages/docs/concepts/GlossaryPage.tsx

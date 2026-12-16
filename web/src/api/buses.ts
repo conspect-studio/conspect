@@ -6,7 +6,14 @@ export type BusAddress = components['schemas']['Bus'];
 export type BusEntry = components['schemas']['BusEntry'];
 
 export function busAddressKey(address: BusAddress): string {
-  return JSON.stringify(address);
+  const { node, producer, plane, track, tap } = address;
+  const { kind } = producer;
+  const owner = kind === 'cell' ? { kind, layout: producer.layout, cell: producer.cell }
+    : kind === 'delay' ? { kind, id: producer.id, ticks: producer.ticks }
+      : { kind, id: producer.id };
+  const stage = tap?.stage ?? 'auto';
+  return JSON.stringify({ node, producer: owner, plane, track: track ?? undefined,
+    tap: tap?.stage === 'derived' ? { stage, key: tap.key } : { stage } });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -15,7 +22,26 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isBusAddress(value: unknown): value is BusAddress {
   if (!isRecord(value) || typeof value.node !== 'string' || typeof value.plane !== 'string') return false;
-  return isRecord(value.producer) && typeof value.producer.kind === 'string' && isRecord(value.tap) && typeof value.tap.stage === 'string';
+  if (!['video', 'audio', 'subtitle', 'event', 'metadata', 'timecode'].includes(value.plane)) return false;
+  const { producer, tap, track } = value;
+  if (track != null && typeof track !== 'string') return false;
+  if (!isRecord(producer)) return false;
+  switch (producer.kind) {
+    case 'cell':
+      if (typeof producer.layout !== 'string' || typeof producer.cell !== 'string') return false;
+      break;
+    case 'delay':
+      if (typeof producer.id !== 'string' || typeof producer.ticks !== 'number' || !Number.isSafeInteger(producer.ticks) || producer.ticks <= 0) return false;
+      break;
+    case 'source': case 'layout': case 'mixer': case 'output':
+      if (typeof producer.id !== 'string') return false;
+      break;
+    default: return false;
+  }
+  if (tap === undefined) return true;
+  if (!isRecord(tap)) return false;
+  return tap.stage === 'derived' ? typeof tap.key === 'string'
+    : tap.stage === 'auto' || tap.stage === 'original' || tap.stage === 'formatted' || tap.stage === 'encoded';
 }
 
 function parseBusEntry(value: unknown): BusEntry | undefined {
@@ -24,7 +50,8 @@ function parseBusEntry(value: unknown): BusEntry | undefined {
 }
 
 export async function getBuses(client: MultiviewApiClient): Promise<readonly BusEntry[]> {
-  const { data, response } = await client.GET('/api/v1/buses');
+  const { data, response, error } = await client.GET('/api/v1/buses');
+  if (error !== undefined) throw new OperationApiError(error.detail ?? error.title, response.status, error.detail ?? undefined);
   if (!response.ok) throw new OperationApiError(response.statusText);
   const body: unknown = data;
   if (!isRecord(body) || !Array.isArray(body.buses)) throw new OperationApiError('The server returned an unexpected bus inventory.');

@@ -16,6 +16,7 @@ import { I18nProvider } from '@lingui/react';
 import { MemoryRouter } from 'react-router-dom';
 import { messages } from '../locales/en/messages';
 import { LayoutsPage } from './LayoutsPage';
+import { busAddressKey } from '../api/buses';
 import { Toaster } from '../components/ui/toaster';
 
 i18n.load('en', messages);
@@ -172,6 +173,27 @@ describe('LayoutsPage Apply with the switcher on (#307)', () => {
 });
 
 describe('LayoutsPage independent instances', () => {
+  it('matches reordered bus addresses and explicit defaults without conflating tracks or stages', () => {
+    const source = { node: 'local', plane: 'video', producer: { id: 'cam', kind: 'source' } } as const;
+    const key = busAddressKey(source);
+    expect(busAddressKey({ tap: { stage: 'auto' }, track: null, producer: { kind: 'source', id: 'cam' }, plane: 'video', node: 'local' })).toBe(key);
+    expect(busAddressKey({ ...source, track: '1' })).not.toBe(key);
+    expect(busAddressKey({ ...source, tap: { stage: 'original' } })).not.toBe(key);
+  });
+
+  it('shows the precise refusal for an invalid instance without losing bindings', async () => {
+    server.use(http.post('*/api/v1/layouts/:id/instances/:instance', () => HttpResponse.json({
+      title: 'Validation failed', status: 422, detail: 'Audio follows two different sources.',
+    }, { status: 422 })));
+    page();
+    await userEvent.click(await screen.findByRole('button', { name: 'Create instance: NewsOne' }));
+    await screen.findAllByText('Camera One');
+    await userEvent.selectOptions(screen.getByLabelText('a'), 'Camera One');
+    await userEvent.click(screen.getByRole('button', { name: 'Create instance' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Audio follows two different sources.');
+    expect(screen.getByLabelText('a')).toHaveDisplayValue('Camera One');
+  });
+
   it('searches selectable cell bindings, exposes consumers, and creates via the template ETag only', async () => {
     const user = userEvent.setup();
     page();
@@ -207,6 +229,33 @@ function layersButton(name: string): HTMLButtonElement {
 }
 
 describe('LayoutsPage Layers column + dialog', () => {
+  it('enables routed box sampling independently of overlays with a conditional save', async () => {
+    page();
+    await screen.findByText('Single');
+    await userEvent.click(layersButton('Single'));
+    const sampling = await screen.findByLabelText('Routed cell scaling');
+    expect(sampling).toHaveValue('reference');
+    await userEvent.selectOptions(sampling, 'box');
+    await userEvent.click(screen.getByRole('button', { name: 'Clean (no overlays)' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => { expect(putBodies).toHaveLength(1); });
+    expect(putIfMatches[0]).toBe('v1');
+    expect(putBodies[0]?.body).toMatchObject({ routed_sampling: 'box', overlays: { labels: false } });
+  });
+
+  it('loads the latest routed sampling choice and can restore reference scaling', async () => {
+    getBodyOverride = { ...layouts[0]?.body, routed_sampling: 'box' };
+    page();
+    await screen.findByText('Single');
+    await userEvent.click(layersButton('Single'));
+    const sampling = await screen.findByLabelText('Routed cell scaling');
+    expect(sampling).toHaveValue('box');
+    await userEvent.selectOptions(sampling, 'reference');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => { expect(putBodies).toHaveLength(1); });
+    expect(putBodies[0]?.body).toEqual(layouts[0]?.body);
+  });
+
   it('shows "All" for a layout with no overlays key (every layer at its default)', async () => {
     page();
     await screen.findByText('Single');

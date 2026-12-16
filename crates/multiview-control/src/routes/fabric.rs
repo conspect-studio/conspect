@@ -134,7 +134,11 @@ pub(crate) struct BusInventory {
 
 /// Discover authorized addresses. `selectable` is specifically for layout video bindings.
 #[cfg_attr(feature="openapi", utoipa::path(get, path="/api/v1/buses", tag="patch",
-    responses((status=200,description="Bus addresses, labels, visible consumers and cell compatibility",body=BusInventory))))]
+    responses(
+        (status=200,description="Bus addresses, labels, visible consumers and cell compatibility",body=BusInventory),
+        (status=401,description="Authentication required",body=crate::problem::Problem,content_type="application/problem+json"),
+        (status=403,description="Read access required",body=crate::problem::Problem,content_type="application/problem+json")
+    )))]
 pub(crate) async fn inventory(
     State(state): State<AppState>,
     principal: Principal,
@@ -431,7 +435,15 @@ fn bind(
 /// Snapshot the template and replace all bindings in one desired-state transaction. Never takes to air.
 #[cfg_attr(feature="openapi", utoipa::path(post, path="/api/v1/layouts/{id}/instances/{instance}", tag="layouts",
     params(("id"=String,Path,description="Template"),("instance"=String,Path,description="New layout"),("If-Match"=String,Header,description="Template ETag")),
-    request_body=Instance, responses((status=201,description="Independent layout instance",body=crate::repository::Layout),(status=412,description="Template changed"),(status=422,description="Invalid cell bindings"))))]
+    request_body=Instance, responses(
+        (status=201,description="Independent layout instance",body=crate::repository::Layout),
+        (status=401,description="Authentication required",body=crate::problem::Problem,content_type="application/problem+json"),
+        (status=403,description="Insufficient layout or binding access",body=crate::problem::Problem,content_type="application/problem+json"),
+        (status=404,description="Template not found",body=crate::problem::Problem,content_type="application/problem+json"),
+        (status=409,description="Instance already exists",body=crate::problem::Problem,content_type="application/problem+json"),
+        (status=412,description="Template changed",body=crate::problem::Problem,content_type="application/problem+json"),
+        (status=422,description="Invalid cell bindings",body=crate::problem::Problem,content_type="application/problem+json")
+    )))]
 pub(crate) async fn instantiate(
     State(state): State<AppState>,
     principal: Principal,

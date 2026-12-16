@@ -63,11 +63,11 @@ export async function createLayoutInstance(
   ifMatch: string,
 ): Promise<LayoutWriteResult> {
   if (ifMatch.trim() === '') throw new LayoutApiError('A template ETag is required to create an instance.');
-  const { data, response } = await client.POST('/api/v1/layouts/{id}/instances/{instance}', {
+  const { data, error, response } = await client.POST('/api/v1/layouts/{id}/instances/{instance}', {
     params: { path: { id: templateId, instance: instanceId }, header: { 'If-Match': ifMatch } },
     body: input,
   });
-  if (!response.ok || data === undefined) throw new LayoutApiError(response.statusText, response.status);
+  if (error !== undefined) throw new LayoutApiError(error.title, response.status, error.detail ?? undefined);
   return { layout: data, etag: response.headers.get('ETag') ?? undefined };
 }
 

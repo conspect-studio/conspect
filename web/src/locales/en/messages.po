@@ -1445,6 +1445,10 @@ msgstr "Allow on-air change"
 msgid "Already added"
 msgstr "Already added"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Already using these buses"
+msgstr "Already using these buses"
+
 #: src/iptv/IptvOrgPage.tsx
 msgid "Also known as"
 msgstr "Also known as"
@@ -2253,6 +2257,14 @@ msgstr "Bounded skew"
 #: src/pages/docs/SyncHelpPage.tsx
 msgid "Bounded skew: the decoder runs its own clock, so its presentation drifts within roughly ±100–500 ms between re-aligns. An optional scheduled re-align tightens it but blanks that device for one to three seconds — never silently, never mid-show without the policy enabled."
 msgstr "Bounded skew: the decoder runs its own clock, so its presentation drifts within roughly ±100–500 ms between re-aligns. An optional scheduled re-align tightens it but blanks that device for one to three seconds — never silently, never mid-show without the policy enabled."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Box filter (share matching output resizes)"
+msgstr "Box filter (share matching output resizes)"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Box filtering can soften the picture. Aligned cells can reuse a matching source output before encoding. This changes routed layouts, not the Program compositor."
+msgstr "Box filtering can soften the picture. Aligned cells can reuse a matching source output before encoding. This changes routed layouts, not the Program compositor."
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Box wipe"
@@ -3627,10 +3639,6 @@ msgstr "Conspect's own playout endpoints: enrolled, frame-accurate wall heads on
 msgid "Conspect's own playout endpoints: small computers that turn ordinary displays into managed, frame-accurate wall heads."
 msgstr "Conspect's own playout endpoints: small computers that turn ordinary displays into managed, frame-accurate wall heads."
 
-#: src/pages/LayoutsPage.tsx
-msgid "Consumers affected"
-msgstr "Consumers affected"
-
 #: src/pages/OutputFormatFields.tsx
 msgid "Contain (letterbox)"
 msgstr "Contain (letterbox)"
@@ -4263,6 +4271,10 @@ msgstr "Creates an ordinary managed output bound to this device via device_ref; 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Creates an ordinary managed source bound to this device via device_ref."
 msgstr "Creates an ordinary managed source bound to this device via device_ref."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Creating an instance does not reroute these consumers."
+msgstr "Creating an instance does not reroute these consumers."
 
 #: src/pages/LayoutsPage.tsx
 msgid "Creating…"
@@ -11370,6 +11382,10 @@ msgstr "Redactions in this pack"
 msgid "Redistributable"
 msgstr "Redistributable"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Reference (nearest neighbour)"
+msgstr "Reference (nearest neighbour)"
+
 #: src/iptv/SourceLinks.tsx
 msgid "Referer"
 msgstr "Referer"
@@ -11999,6 +12015,10 @@ msgstr "Route each input's audio: program-mix membership and discrete tracks."
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Route permission check failed. No valid plan was obtained."
 msgstr "Route permission check failed. No valid plan was obtained."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Routed cell scaling"
+msgstr "Routed cell scaling"
 
 #: src/pages/SupportPage.tsx
 msgid "Routes to"
@@ -14674,6 +14694,10 @@ msgstr "The switcher is on: Program is the M/E bus. Take this layout to an outpu
 #: src/pages/SwitcherPage.tsx
 msgid "The switcher state could not be refreshed after the last operation; keyer and arm controls stay disabled until it is"
 msgstr "The switcher state could not be refreshed after the last operation; keyer and arm controls stay disabled until it is"
+
+#: src/pages/LayoutsPage.tsx
+msgid "The template has no ETag; refresh and try again."
+msgstr "The template has no ETag; refresh and try again."
 
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "The text label strip under (or on) each tile showing the source name — named for the physical display modules mounted under monitors in traditional galleries. UMD text can be static or driven dynamically by a router or automation system."

@@ -6,7 +6,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { JSX } from 'react';
 import { Trans, useLingui } from '@lingui/react/macro';
 import { Link } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { hashKey, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   flexRender,
   getCoreRowModel,
@@ -20,7 +20,7 @@ import type { MultiviewApiClient } from '../api/client';
 import { fetchLayoutForEdit, queryKeys, useDeleteLayout, useLayouts, useSaveLayout } from '../api/queries';
 import type { ApiError, Layout } from '../api/queries';
 import { getSwitcher } from '../api/switcher';
-import { createLayoutInstance } from '../api/layouts';
+import { createLayoutInstance, LayoutApiError } from '../api/layouts';
 import { busAddressKey, getBuses } from '../api/buses';
 import {
   applyLayoutCommand,
@@ -285,6 +285,7 @@ function LayersDialogSession({
   const saveLayout = useSaveLayout({ api: client });
   const [target, setTarget] = useState<LayersEditTarget | 'loading' | 'error'>('loading');
   const [draft, setDraft] = useState<LayoutOverlays>(DEFAULT_LAYOUT_OVERLAYS);
+  const [box, setBox] = useState(false);
   const [conflict, setConflict] = useState(false);
 
   useEffect(() => {
@@ -308,6 +309,7 @@ function LayersDialogSession({
           etag,
         });
         setDraft(overlaysFromBody(result.layout.body));
+        setBox(isRecord(result.layout.body) && result.layout.body.routed_sampling === 'box');
       })
       .catch((): void => {
         if (!cancelled) {
@@ -342,13 +344,15 @@ function LayersDialogSession({
     if (!loaded) {
       return;
     }
-    const body = isRecord(target.body) ? target.body : {};
+    const body = withOverlays(isRecord(target.body) ? target.body : {}, draft);
+    if (box) body.routed_sampling = 'box';
+    else if (body.routed_sampling === 'box') delete body.routed_sampling;
     saveLayout.mutate(
       {
         id: target.id,
         create: false,
         ifMatch: target.etag,
-        input: { name: target.name, body: withOverlays(body, draft) },
+        input: { name: target.name, body },
       },
       {
         onSuccess: (): void => {
@@ -373,7 +377,7 @@ function LayersDialogSession({
   };
 
   return (
-    <DialogContent>
+    <DialogContent className="max-h-[90dvh] overflow-y-auto">
       <DialogHeader>
         <DialogTitle>
           <Trans>Layers</Trans>
@@ -492,11 +496,24 @@ function LayersDialogSession({
               size="sm"
               disabled={saving || conflict}
               onClick={(): void => {
-                setDraft(DEFAULT_LAYOUT_OVERLAYS);
+                  setDraft(DEFAULT_LAYOUT_OVERLAYS);
+                  setBox(false);
               }}
             >
               <Trans>Reset to defaults</Trans>
             </Button>
+          </div>
+          <div className="grid gap-2 border-t pt-3">
+            <Label htmlFor="routed-sampling"><Trans>Routed cell scaling</Trans></Label>
+            <select id="routed-sampling" aria-describedby="sampling-help" disabled={saving || conflict}
+              className="h-9 rounded-md border bg-background px-2 text-sm"
+              value={box ? 'box' : 'reference'} onChange={(event): void => { setBox(event.currentTarget.value === 'box'); }}>
+              <option value="reference">{t`Reference (nearest neighbour)`}</option>
+              <option value="box">{t`Box filter (share matching output resizes)`}</option>
+            </select>
+            <p id="sampling-help" className="text-xs text-muted-foreground">
+              <Trans>Box filtering can soften the picture. Aligned cells can reuse a matching source output before encoding. This changes routed layouts, not the Program compositor.</Trans>
+            </p>
           </div>
         </>
       )}
@@ -782,8 +799,8 @@ export function LayoutsPage(): JSX.Element {
               setInstanceBusy(true); setInstanceError(undefined);
               try {
                 const fresh = await fetchLayoutForEdit(client, instanceTemplate.id);
-                if (fresh.etag === undefined || fresh.etag.trim() === '') throw new Error('The template has no ETag; refresh and try again.');
-                if (JSON.stringify(fresh.layout.body) !== JSON.stringify(instanceTemplate.body)) {
+                if (fresh.etag === undefined || fresh.etag.trim() === '') throw new Error(t`The template has no ETag; refresh and try again.`);
+                if (hashKey([fresh.layout.body]) !== hashKey([instanceTemplate.body])) {
                   throw new Error(t`Template changed. Reopen the instance dialog to review its new cells.`);
                 }
                 const bindings = Object.fromEntries(cells.map((cell) => {
@@ -800,7 +817,7 @@ export function LayoutsPage(): JSX.Element {
                 await queryClient.invalidateQueries({ queryKey: ['layouts'] });
                 setInstanceTemplate(null);
               } catch (error) {
-                setInstanceError(error instanceof Error ? error.message : String(error));
+                setInstanceError(error instanceof LayoutApiError ? error.detail ?? error.message : error instanceof Error ? error.message : String(error));
               } finally { setInstanceBusy(false); }
             };
             return <div className="space-y-4">
@@ -827,7 +844,7 @@ export function LayoutsPage(): JSX.Element {
                 })}
               </div>
               {missing ? <p role="alert"><Trans>A selected bus is no longer available.</Trans></p> : null}
-              {impact.length > 0 ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-xs"><p className="font-medium"><Trans>Consumers affected</Trans></p><ul>{impact.map((line) => <li key={line}>{line}</li>)}</ul></section> : null}
+              {impact.length > 0 ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-xs"><p className="font-medium"><Trans>Already using these buses</Trans></p><ul>{impact.map((line) => <li key={line}>{line}</li>)}</ul><p className="mt-2 text-muted-foreground"><Trans>Creating an instance does not reroute these consumers.</Trans></p></section> : null}
               {instanceError !== undefined ? <p role="alert" className="text-sm text-destructive">{instanceError}</p> : null}
               <DialogFooter><Button type="button" variant="outline" disabled={instanceBusy} onClick={(): void => { setInstanceTemplate(null); }}><Trans>Cancel</Trans></Button><Button type="button" disabled={instanceBusy || missing || buses.isError || instanceName.trim() === '' || cells.length === 0 || buses.data === undefined} onClick={(): void => { void create(); }}>{instanceBusy ? <Trans>Creating…</Trans> : <Trans>Create instance</Trans>}</Button></DialogFooter>
             </div>;
