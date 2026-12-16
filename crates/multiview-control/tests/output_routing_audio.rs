@@ -215,6 +215,12 @@ impl OutputRouting for Fake {
             &mut std::collections::HashMap<String, multiview_control::output_routing::PictureWork>,
         >,
         inputs: Option<&mut std::collections::HashMap<String, String>>,
+        _: Option<
+            &mut std::collections::HashMap<
+                String,
+                multiview_control::output_routing::FormattedVideo,
+            >,
+        >,
     ) -> Option<RoutingLive> {
         let s = self.state.lock().unwrap();
         if let (Some(map), Some(input)) = (inputs, &s.settled_input) {

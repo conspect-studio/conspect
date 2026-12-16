@@ -1131,6 +1131,10 @@ msgstr "Active system alarms only"
 msgid "Actor"
 msgstr "Actor"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Actual frames submitted after sizing, including repeated frames. Outputs sharing this encoder share its count."
+msgstr "Actual frames submitted after sizing, including repeated frames. Outputs sharing this encoder share its count."
+
 #: src/events/AutomationPanel.tsx
 msgid "Ad-break automation"
 msgstr "Ad-break automation"
@@ -5485,6 +5489,10 @@ msgstr "Encoded video offered to this output"
 msgid "Encoder"
 msgstr "Encoder"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Encoder input"
+msgstr "Encoder input"
+
 #: src/pages/DevicesPage.tsx
 msgid "encoder or decoder"
 msgstr "encoder or decoder"
@@ -6201,6 +6209,10 @@ msgstr "Frames (decoded / dropped / stalls)"
 #: src/pages/approved/BusInspector.tsx
 msgid "Frames published"
 msgstr "Frames published"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Frames submitted"
+msgstr "Frames submitted"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Framing or capture settings changed since this preview. Capture again before loading."
@@ -7394,6 +7406,10 @@ msgstr "Last seen"
 #: src/pages/OutputsPage.tsx
 msgid "Last session ended: {0}"
 msgstr "Last session ended: {0}"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Last submitted tick"
+msgstr "Last submitted tick"
 
 #: src/pages/FillRefreshStatus.tsx
 #: src/pages/WindyFillDialog.tsx
@@ -13666,6 +13682,10 @@ msgstr "Styling: <0>z</0> stacking order, <1>opacity</1>, <2>corner_radius</2>, 
 #: src/pages/SupportPage.tsx
 msgid "Subject"
 msgstr "Subject"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Submitted size"
+msgstr "Submitted size"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Submitting the load…"

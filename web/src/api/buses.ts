@@ -52,6 +52,14 @@ function isPictureWork(value: unknown): value is components['schemas']['PictureW
   });
 }
 
+function isFormattedVideo(value: unknown): value is components['schemas']['FormattedVideo'] {
+  if (!isRecord(value)) return false;
+  return ['tick', 'width', 'height', 'submitted'].every((key) => {
+    const field = value[key];
+    return typeof field === 'number' && Number.isSafeInteger(field) && field >= (key === 'tick' ? 0 : 1);
+  });
+}
+
 function isEncodedVideoWork(value: unknown): value is components['schemas']['EncodedVideoWork'] {
   if (!isRecord(value)) return false;
   const { windows, packets, bytes, keyframes } = value;
@@ -63,10 +71,13 @@ function isEncodedVideoWork(value: unknown): value is components['schemas']['Enc
 
 function parseBusEntry(value: unknown): BusEntry | undefined {
   if (!isRecord(value) || !isBusAddress(value.address) || typeof value.label !== 'string' || typeof value.selectable !== 'boolean' || !Array.isArray(value.consumers) || !value.consumers.every(isBusAddress)) return undefined;
+  const video = value.address.producer.kind === 'output' && value.address.plane === 'video';
+  const stage = value.address.tap?.stage ?? 'auto';
   return { address: value.address, label: value.label, selectable: value.selectable, consumers: value.consumers,
-    ...(value.address.producer.kind === 'output' && value.address.plane === 'video' && value.address.tap?.stage === 'encoded'
+    ...(video && stage === 'formatted' && isFormattedVideo(value.formatted) ? { formatted: value.formatted } : {}),
+    ...(video && stage === 'encoded'
       && isEncodedVideoWork(value.encoded) ? { encoded: value.encoded } : {}),
-    ...(isPictureWork(value.work) ? { work: value.work } : {}) };
+    ...(video && stage === 'auto' && isPictureWork(value.work) ? { work: value.work } : {}) };
 }
 
 export async function getBuses(client: MultiviewApiClient): Promise<readonly BusEntry[]> {

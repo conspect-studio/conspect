@@ -1233,6 +1233,7 @@ fn assert_reset_tap(handle: &super::OutputRoutingHandle, shared: &super::Formatt
 
 #[test]
 fn formatted_taps_follow_real_encoder_input_and_retire_with_workers() {
+    use multiview_control::output_routing::OutputRouting;
     let run = drive_full(
         MIXED_FORMAT_CONFIG,
         false,
@@ -1252,6 +1253,20 @@ fn formatted_taps_follow_real_encoder_input_and_retire_with_workers() {
             assert_eq!((b.width, b.height), (32, 64));
             assert_eq!(a.submitted, a.tick + 1);
             assert_eq!(b.submitted, b.tick + 1);
+            let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
+            let widths = wait_for(
+                "formatted readback by output id",
+                Duration::from_secs(5),
+                || {
+                    let mut samples = std::collections::HashMap::new();
+                    adapter.snapshot_for_fabric(None, None, Some(&mut samples))?;
+                    Some((
+                        samples.get("test-sink-0")?.width,
+                        samples.get("test-sink-1")?.width,
+                    ))
+                },
+            );
+            assert_eq!(widths, (64, 32));
         },
     );
     assert_eq!(run.frames, 35);

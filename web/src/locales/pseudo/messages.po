@@ -1131,6 +1131,10 @@ msgstr ""
 msgid "Actor"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Actual frames submitted after sizing, including repeated frames. Outputs sharing this encoder share its count."
+msgstr ""
+
 #: src/events/AutomationPanel.tsx
 msgid "Ad-break automation"
 msgstr ""
@@ -5485,6 +5489,10 @@ msgstr ""
 msgid "Encoder"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Encoder input"
+msgstr ""
+
 #: src/pages/DevicesPage.tsx
 msgid "encoder or decoder"
 msgstr ""
@@ -6200,6 +6208,10 @@ msgstr ""
 
 #: src/pages/approved/BusInspector.tsx
 msgid "Frames published"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Frames submitted"
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -7393,6 +7405,10 @@ msgstr ""
 #. placeholder {0}: link.last_session_error
 #: src/pages/OutputsPage.tsx
 msgid "Last session ended: {0}"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Last submitted tick"
 msgstr ""
 
 #: src/pages/FillRefreshStatus.tsx
@@ -13665,6 +13681,10 @@ msgstr ""
 
 #: src/pages/SupportPage.tsx
 msgid "Subject"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Submitted size"
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx

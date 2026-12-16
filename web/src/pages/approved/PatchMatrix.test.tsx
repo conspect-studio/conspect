@@ -153,6 +153,29 @@ function renderMatrix() {
 }
 
 describe('PatchMatrix readback', () => {
+  it('shows submitted dimensions at the formatted tap and links to encoded video', async () => {
+    const output = { node: 'local', plane: 'video', producer: { kind: 'output', id: 'wall-out' } };
+    const formatted = { ...output, tap: { stage: 'formatted' } };
+    const encoded = { ...output, tap: { stage: 'encoded' } };
+    availableBuses = [
+      { address: output, label: 'Wall selection', consumers: [formatted], selectable: false },
+      { address: formatted, label: 'Wall encoder input', consumers: [encoded], selectable: false,
+        formatted: { tick: 42, width: 720, height: 1280, submitted: 32 } },
+      { address: encoded, label: 'Wall packets', consumers: [], selectable: false },
+    ];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    await user.click(await screen.findByText('Inspect bus connections'));
+    await user.click(await screen.findByRole('button', { name: /Wall encoder input/ }));
+    expect(screen.getByText('720 × 1280')).toBeInTheDocument();
+    expect(screen.getByText('Last submitted tick').nextElementSibling).toHaveTextContent('42');
+    expect(screen.getByText('Frames submitted').nextElementSibling).toHaveTextContent('32');
+    expect(screen.getByRole('button', { name: /Wall selection/ })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Wall packets/ }));
+    expect(screen.queryByText('Frames submitted')).toBeNull();
+  });
+
   it('traces output selection to actual encoded offers separately from feed work', async () => {
     const output = { node: 'local', plane: 'video', producer: { kind: 'output', id: 'wall-out' } };
     const tap = { ...output, tap: { stage: 'encoded' } };

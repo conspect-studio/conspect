@@ -51,6 +51,18 @@ function FeedWork({ work }: { work: NonNullable<BusEntry['work']> }): JSX.Elemen
   </div>;
 }
 
+function FormattedVideo({ sample }: { sample: NonNullable<BusEntry['formatted']> }): JSX.Element {
+  return <div className="space-y-2 border-t pt-3">
+    <h4 className="font-semibold"><Trans>Encoder input</Trans></h4>
+    <p className="text-xs text-muted-foreground"><Trans>Actual frames submitted after sizing, including repeated frames. Outputs sharing this encoder share its count.</Trans></p>
+    <dl className="grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-3">
+      <div><dt><Trans>Submitted size</Trans></dt><dd>{sample.width} × {sample.height}</dd></div>
+      <div><dt><Trans>Last submitted tick</Trans></dt><dd>{sample.tick}</dd></div>
+      <div><dt><Trans>Frames submitted</Trans></dt><dd>{sample.submitted}</dd></div>
+    </dl>
+  </div>;
+}
+
 function EncodedVideo({ sample }: { sample: NonNullable<BusEntry['encoded']> }): JSX.Element {
   return <div className="space-y-2 border-t pt-3">
     <h4 className="font-semibold"><Trans>Encoded video offered to this output</Trans></h4>
@@ -109,6 +121,7 @@ function Browser({ entries, confirmed }: { entries: readonly BusEntry[]; confirm
       <div><h4><Trans>Downstream buses ({count})</Trans></h4><BusList rows={downstream} select={select} /></div>
     </div>
     {current.work && <FeedWork work={current.work} />}
+    {current.formatted && <FormattedVideo sample={current.formatted} />}
     {current.encoded && <EncodedVideo sample={current.encoded} />}
   </div>;
 }

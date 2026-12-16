@@ -434,19 +434,7 @@ impl WorkSlot {
     }
 }
 
-/// Last successful NV12 input to a rendition, after fit and gap fill. Totals
-/// belong to the worker, not the output or the current selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FormattedVideo {
-    /// Output clock index submitted to the encoder.
-    pub tick: u64,
-    /// Surface width in pixels.
-    pub width: u32,
-    /// Surface height in pixels.
-    pub height: u32,
-    /// Successful submissions, including holds and encoder delay.
-    pub submitted: u64,
-}
+pub use multiview_control::output_routing::FormattedVideo;
 
 #[derive(Debug, Default)]
 pub(crate) struct FormattedMeter {

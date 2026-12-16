@@ -429,6 +429,21 @@ pub struct PictureWork {
     pub baked: u64,
 }
 
+/// Last successful NV12 input to a rendition, after fit and gap fill. Totals
+/// belong to the worker, not the output or the current selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FormattedVideo {
+    /// Output clock index submitted to the encoder.
+    pub tick: u64,
+    /// Surface width in pixels.
+    pub width: u32,
+    /// Surface height in pixels.
+    pub height: u32,
+    /// Successful submissions, including holds and encoder delay.
+    pub submitted: u64,
+}
+
 /// Actual video offered at the physical output's complete-window boundary.
 /// Run totals span route changes, not a sink acknowledgement or additive cost.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -658,6 +673,7 @@ pub trait OutputRouting: Send + Sync {
         &self,
         work: Option<&mut HashMap<String, PictureWork>>,
         _track_inputs: Option<&mut HashMap<String, String>>,
+        _formatted: Option<&mut HashMap<String, FormattedVideo>>,
     ) -> Option<RoutingLive> {
         self.snapshot_with_work(work)
     }

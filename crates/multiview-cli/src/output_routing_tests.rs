@@ -3917,7 +3917,10 @@ fn fabric_audio_does_not_claim_scheduled_sources_or_returns_to_program() {
     slot.store(Some(Arc::new(x.h.clone().with_outputs(outputs.into()))));
     let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
     let fabric = || {
-        adapter.snapshot_for_fabric(None, None).unwrap().outputs["b"]
+        adapter
+            .snapshot_for_fabric(None, None, None)
+            .unwrap()
+            .outputs["b"]
             .audio
             .clone()
     };

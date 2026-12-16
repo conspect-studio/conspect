@@ -317,6 +317,25 @@ impl OutputRouting for Fake {
             },
         )])
     }
+    fn snapshot_for_fabric(
+        &self,
+        work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
+        _: Option<&mut HashMap<String, String>>,
+        formatted: Option<&mut HashMap<String, multiview_control::output_routing::FormattedVideo>>,
+    ) -> Option<RoutingLive> {
+        if let Some(samples) = formatted {
+            samples.insert(
+                OUT_B.into(),
+                multiview_control::output_routing::FormattedVideo {
+                    tick: 40,
+                    submitted: 34,
+                    width: 960,
+                    height: 540,
+                },
+            );
+        }
+        self.snapshot_with_work(work)
+    }
     fn snapshot_with_work(
         &self,
         work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
@@ -535,7 +554,24 @@ async fn encoded_video_is_a_distinct_observed_tap_not_aux_work_or_a_layout_sourc
                 .iter()
                 .filter(|row| row["address"]["tap"]["stage"] == "encoded")
                 .collect();
+            let formatted: Vec<_> = buses
+                .iter()
+                .filter(|row| row["address"]["tap"]["stage"] == "formatted")
+                .collect();
             if live && token == OPERATOR_TOKEN {
+                assert_eq!(formatted.len(), 1);
+                let pre = formatted[0];
+                assert_eq!(
+                    pre["formatted"],
+                    json!({"tick":40,"submitted":34,"width":960,"height":540})
+                );
+                assert_eq!(pre["selectable"], false);
+                assert!(pre.get("work").is_none() && pre.get("encoded").is_none());
+                assert_eq!(pre["consumers"], json!([taps[0]["address"]]));
+                assert!(buses
+                    .iter()
+                    .any(|row| row.get("work").is_some()
+                        && row["consumers"] == json!([pre["address"]])));
                 assert_eq!(taps.len(), 1);
                 let tap = taps[0];
                 assert_eq!(
@@ -557,6 +593,7 @@ async fn encoded_video_is_a_distinct_observed_tap_not_aux_work_or_a_layout_sourc
                         .contains(&tap["address"])));
             } else {
                 assert_eq!(taps.len(), 0);
+                assert_eq!(formatted.len(), 0);
             }
         }
     }

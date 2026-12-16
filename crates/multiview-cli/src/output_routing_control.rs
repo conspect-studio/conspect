@@ -788,15 +788,16 @@ impl OutputRouting for OutputRoutingAdapter {
         &self,
         work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
     ) -> Option<RoutingLive> {
-        self.read_snapshot(work, None, false)
+        self.read_snapshot(work, None, None, false)
     }
 
     fn snapshot_for_fabric(
         &self,
         work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
         track_inputs: Option<&mut HashMap<String, String>>,
+        formatted: Option<&mut HashMap<String, multiview_control::output_routing::FormattedVideo>>,
     ) -> Option<RoutingLive> {
-        self.read_snapshot(work, track_inputs, true)
+        self.read_snapshot(work, track_inputs, formatted, true)
     }
     /// Slice F part F2: re-point the output's subtitle route table (RCU,
     /// wait-free for the off-clock sampler, no channel), under the run's
@@ -832,6 +833,9 @@ impl OutputRoutingAdapter {
         &self,
         mut work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
         mut track_inputs: Option<&mut HashMap<String, String>>,
+        mut formatted: Option<
+            &mut HashMap<String, multiview_control::output_routing::FormattedVideo>,
+        >,
         fabric: bool,
     ) -> Option<RoutingLive> {
         let handle = self.handle()?;
@@ -844,6 +848,15 @@ impl OutputRoutingAdapter {
                 {
                     if run_output.program_audio {
                         inputs.insert(id.clone(), input.clone());
+                    }
+                }
+                if let Some(samples) = formatted.as_deref_mut() {
+                    if let Some(sample) = view
+                        .formatted
+                        .sample()
+                        .filter(|v| v.tick >= view.since_tick)
+                    {
+                        samples.insert(id.clone(), sample);
                     }
                 }
                 if let Some(samples) = work.as_deref_mut() {

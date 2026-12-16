@@ -16822,6 +16822,17 @@
               }
             ]
           },
+          "formatted": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FormattedVideo",
+                "description": "Actual shared worker input, after output sizing and before compression."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "label": {
             "type": "string"
           },
@@ -19218,6 +19229,42 @@
             "type": "integer",
             "format": "int32",
             "description": "Maximum concurrent focus sessions per scope.",
+            "minimum": 0
+          }
+        }
+      },
+      "FormattedVideo": {
+        "type": "object",
+        "description": "Last successful NV12 input to a rendition, after fit and gap fill. Totals\nbelong to the worker, not the output or the current selection.",
+        "required": [
+          "tick",
+          "width",
+          "height",
+          "submitted"
+        ],
+        "properties": {
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Surface height in pixels.",
+            "minimum": 0
+          },
+          "submitted": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Successful submissions, including holds and encoder delay.",
+            "minimum": 0
+          },
+          "tick": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Output clock index submitted to the encoder.",
+            "minimum": 0
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Surface width in pixels.",
             "minimum": 0
           }
         }

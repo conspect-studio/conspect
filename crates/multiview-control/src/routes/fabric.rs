@@ -17,6 +17,7 @@ use crate::repository::{LayoutInput, LAYOUT_KIND};
 use crate::state::AppState;
 
 struct Entry {
+    formatted: Option<crate::output_routing::FormattedVideo>,
     encoded: Option<crate::output_routing::EncodedVideoWork>,
     work: Option<crate::output_routing::PictureWork>,
     label: String,
@@ -28,6 +29,7 @@ type Inventory = BTreeMap<Bus, Entry>;
 
 fn entry(label: String, selectable: bool) -> Entry {
     Entry {
+        formatted: None,
         encoded: None,
         work: None,
         label,
@@ -243,6 +245,9 @@ fn add_discrete_routes(
 #[derive(serde::Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub(crate) struct BusEntry {
+    /// Actual shared worker input, after output sizing and before compression.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    formatted: Option<crate::output_routing::FormattedVideo>,
     /// Run totals at the physical video offer boundary, not sink delivery.
     #[serde(skip_serializing_if = "Option::is_none")]
     encoded: Option<crate::output_routing::EncodedVideoWork>,
@@ -323,6 +328,7 @@ pub(crate) async fn inventory(
         .map(|(address, row)| BusEntry {
             work: row.work,
             encoded: row.encoded,
+            formatted: row.formatted,
             address,
             label: row.label,
             consumers: row.consumers,
@@ -422,6 +428,37 @@ fn add_subtitles(
     }
 }
 
+fn add_video_stages(
+    entries: &mut Inventory,
+    address: &Bus,
+    video: &mut Entry,
+    formatted: Option<&crate::output_routing::FormattedVideo>,
+    encoded: Option<&crate::output_routing::EncodedVideoWork>,
+) {
+    // Build backwards. A passthrough bitstream has no observed encoder input.
+    if let Some(sample) = encoded.filter(|s| s.windows > 0 && s.packets > 0 && s.bytes > 0) {
+        let tap = Bus {
+            tap: Tap::Encoded,
+            ..address.clone()
+        };
+        let mut bitstream = entry(format!("{} / encoded video", video.label), false);
+        bitstream.encoded = Some(*sample);
+        video.consumers.insert(tap.clone());
+        entries.insert(tap, bitstream);
+    }
+    if let Some(sample) = formatted.filter(|s| s.submitted > 0 && s.width > 0 && s.height > 0) {
+        let tap = Bus {
+            tap: Tap::Formatted,
+            ..address.clone()
+        };
+        let mut input = entry(format!("{} / formatted video", video.label), false);
+        input.formatted = Some(*sample);
+        input.consumers = std::mem::take(&mut video.consumers);
+        video.consumers.insert(tap.clone());
+        entries.insert(tap, input);
+    }
+}
+
 fn add_outputs(
     state: &AppState,
     principal: &Principal,
@@ -430,14 +467,18 @@ fn add_outputs(
     use crate::output_routing::RoutedFeed;
     let mut work = std::collections::HashMap::new();
     let mut track_inputs = std::collections::HashMap::new();
+    let mut formatted = std::collections::HashMap::new();
     let encoded = state
         .output_routing
         .as_ref()
         .map(|c| c.routing.encoded_video())
         .unwrap_or_default();
     let live = state.output_routing.as_ref().and_then(|c| {
-        c.routing
-            .snapshot_for_fabric(Some(&mut work), Some(&mut track_inputs))
+        c.routing.snapshot_for_fabric(
+            Some(&mut work),
+            Some(&mut track_inputs),
+            Some(&mut formatted),
+        )
     });
     let outputs = crate::boot_model::accepted_resources(state, "outputs")?
         .map_or_else(|| state.outputs.list(), Ok)?;
@@ -515,19 +556,13 @@ fn add_outputs(
             video.work = work.get(&body.id()).copied();
             // The edge is the output's downstream stage. Its totals are for
             // the binding, not evidence that this selection has been encoded.
-            if let Some(sample) = encoded
-                .get(&body.id())
-                .filter(|s| s.windows > 0 && s.packets > 0 && s.bytes > 0)
-            {
-                let tap = Bus {
-                    tap: Tap::Encoded,
-                    ..address.clone()
-                };
-                let mut bitstream = entry(format!("{} / encoded video", video.label), false);
-                bitstream.encoded = Some(*sample);
-                video.consumers.insert(tap.clone());
-                entries.insert(tap, bitstream);
-            }
+            add_video_stages(
+                entries,
+                &address,
+                &mut video,
+                formatted.get(&body.id()),
+                encoded.get(&body.id()),
+            );
         }
         entries.insert(address, video);
     }

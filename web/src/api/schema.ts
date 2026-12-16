@@ -4746,6 +4746,7 @@ export interface components {
             address: components["schemas"]["Bus"];
             consumers: components["schemas"]["Bus"][];
             encoded?: components["schemas"]["EncodedVideoWork"] | null;
+            formatted?: components["schemas"]["FormattedVideo"] | null;
             label: string;
             /** @description True if this address may be used for a layout video binding. */
             selectable: boolean;
@@ -5907,6 +5908,32 @@ export interface components {
              * @description Maximum concurrent focus sessions per scope.
              */
             max_per_scope: number;
+        };
+        /**
+         * @description Last successful NV12 input to a rendition, after fit and gap fill. Totals
+         *     belong to the worker, not the output or the current selection.
+         */
+        FormattedVideo: {
+            /**
+             * Format: int32
+             * @description Surface height in pixels.
+             */
+            height: number;
+            /**
+             * Format: int64
+             * @description Successful submissions, including holds and encoder delay.
+             */
+            submitted: number;
+            /**
+             * Format: int64
+             * @description Output clock index submitted to the encoder.
+             */
+            tick: number;
+            /**
+             * Format: int32
+             * @description Surface width in pixels.
+             */
+            width: number;
         };
         /**
          * @description Which presented-frame counter the receiver's stall watchdog uses.
