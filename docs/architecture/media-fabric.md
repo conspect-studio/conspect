@@ -50,6 +50,8 @@ In a GPU build, each new routed NVENC key, format replacement or temporary passt
 
 The production router separately reserves one process-local dynamic encoder slot before codec creation. Routed opens, replacement formats and temporary passthrough slate bakes share the six-slot limit. A failed open returns its slot; a detached or retiring worker retains it through codec destruction, even after logical key removal. A shared key needs no new slot. Base and independent rate sessions are accounted separately at startup. This bounds physical dynamic codecs per run, not the driver's global capacity or memory use.
 
+Routing plans and live capacity report the larger of logical use (dynamic keys plus pending opens) and physical slot occupancy. Summing would double-charge live keys. A retiring codec can therefore block a new key without blocking reuse of a live key. Physical occupancy is sampled at read time, not frozen at the last tick. This is an estimate, not an atomic union of queued and retiring work; a later open can still fail. Passthrough reports no ongoing encoder cost, but its temporary slate bake can still require a slot.
+
 ## Proof before release
 
 On clean EOF only, close live video inputs and drain their generation-checked tail events before draining base windows. Retain dispatcher bindings until those base windows close. Budget one shared routing shutdown grace, never a timeout per key; a worker that exceeds it is isolated rather than delaying healthy sinks indefinitely. This is not a per-tick wait. Verify exact packet indices on both a still-routed output and its Program sibling through the final tick.

@@ -2860,6 +2860,60 @@ fn clean_without_a_switcher_is_refused() {
 /// Slice 1 limit fixed: the plan counts a lingering live encoder for the
 /// same (bus, settings) as +0 (the take reuses it), and +1 once it closed.
 #[test]
+fn a_retiring_codec_still_counts_in_plan_and_live_capacity() {
+    use multiview_control::output_routing::{OutputRouting, RoutedFeed};
+    use std::sync::atomic::AtomicUsize;
+    let mut x = harness(1, DEFAULT_MAX_ENCODERS, None);
+    let physical = Arc::new(AtomicUsize::new(DEFAULT_MAX_ENCODERS));
+    let h =
+        x.h.clone()
+            .with_physical_encoders(Arc::clone(&physical))
+            .with_outputs(vec![RunOutput {
+                id: Some("a".into()),
+                settings: 0,
+                feed_format: None,
+                base_format: None,
+                routable: true,
+                program_audio: true,
+                audio_capability: multiview_config::OutputAudioCapability::new(
+                    multiview_config::TrackDelivery::None,
+                    multiview_config::TrackCapacity::AtMost(0),
+                ),
+                codec_name: String::new(),
+            }]);
+    let slot = output_routing_slot();
+    slot.store(Some(Arc::new(h)));
+    let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
+    x.tick(0);
+    let cam = RoutedFeed::Source("cam".into());
+    assert!(!adapter.plan("a", &cam).unwrap().fits());
+    assert!(adapter.plan("a", &RoutedFeed::Program).unwrap().fits());
+    assert_eq!(
+        adapter.snapshot().unwrap().sessions_in_use,
+        DEFAULT_MAX_ENCODERS
+    );
+    // No new tick: a reaper can finish between two calls.
+    physical.store(1, std::sync::atomic::Ordering::Release);
+    assert!(adapter.plan("a", &cam).unwrap().fits());
+    x.h.try_take(take("to-src", 0, src())).unwrap();
+    let _ = apply(&mut x, 1, "to-src");
+    assert_eq!(
+        adapter.snapshot().unwrap().sessions_in_use,
+        1,
+        "no double billing"
+    );
+    physical.store(DEFAULT_MAX_ENCODERS, std::sync::atomic::Ordering::Release);
+    assert!(
+        adapter.plan("a", &cam).unwrap().fits(),
+        "the live key still shares"
+    );
+    assert!(!adapter
+        .plan("a", &RoutedFeed::Source("cam2".into()))
+        .unwrap()
+        .fits());
+}
+
+#[test]
 fn the_plan_counts_a_lingering_encoder_as_plus_zero() {
     use multiview_control::output_routing::{OutputRouting, RoutedFeed};
     let mut x = harness(2, 6, None);

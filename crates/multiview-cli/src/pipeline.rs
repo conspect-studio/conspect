@@ -4819,6 +4819,7 @@ impl Pipeline {
             island: self.live_island.load(),
             ..LiveEncoderGate::default()
         };
+        let physical_encoders = Arc::clone(&gate.occupied);
         let open = live_opener(
             self.rendition_configs.clone(),
             self.rendition_formats.clone(),
@@ -4919,6 +4920,7 @@ impl Pipeline {
             .collect();
         let handle = Arc::new(
             handle
+                .with_physical_encoders(physical_encoders)
                 .with_outputs(run_outputs)
                 .with_pictures(crate::output_routing::PlanPictures {
                     stores: plan_stores,

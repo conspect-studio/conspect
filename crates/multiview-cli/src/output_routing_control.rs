@@ -466,9 +466,7 @@ impl OutputRouting for OutputRoutingAdapter {
             || carried_by_live_key(&handle, &snapshot, run_output, feed);
         Ok(PlanCost {
             needs_encoder: !shared,
-            sessions_in_use: snapshot
-                .dynamic_encoders_live
-                .saturating_add(snapshot.opens_in_flight),
+            sessions_in_use: handle.sessions_in_use(&snapshot),
             sessions_max: self.max_encoders,
             needs_aux_canvas,
         })
@@ -958,9 +956,7 @@ impl OutputRoutingAdapter {
         Some(RoutingLive {
             outputs,
             encoders: snapshot.video_keys,
-            sessions_in_use: snapshot
-                .dynamic_encoders_live
-                .saturating_add(snapshot.opens_in_flight),
+            sessions_in_use: handle.sessions_in_use(&snapshot),
             sessions_max: self.max_encoders,
             dropped_ticks: snapshot.dropped_aux_ticks,
             passthrough: {

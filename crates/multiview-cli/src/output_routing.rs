@@ -649,6 +649,9 @@ pub struct RoutingSnapshot {
 /// calling [`Self::try_take`]. Both strings are length-bounded here.
 #[derive(Clone)]
 pub struct OutputRoutingHandle {
+    /// Run-local physical slots held through codec destruction. Absent for
+    /// embedders supplying their own encoder factory without a slot meter.
+    physical_encoders: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
     pub(crate) audio_tap: crate::routing_audio::AudioTapCell,
     /// The active aux feeds (tests read their slots' counters).
@@ -816,6 +819,32 @@ impl std::fmt::Debug for OutputRoutingHandle {
 }
 
 impl OutputRoutingHandle {
+    pub(crate) fn with_physical_encoders(
+        mut self,
+        physical: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.physical_encoders = Some(physical);
+        self
+    }
+
+    /// The logical and physical limits both apply. A live worker normally
+    /// occupies both, so remaining capacity is the lesser of the two free
+    /// counts, not the limit minus their sum. Sample at read time: teardown
+    /// can complete without another tick. The opener still decides races.
+    pub(crate) fn sessions_in_use(&self, snapshot: &RoutingSnapshot) -> usize {
+        let logical = snapshot
+            .dynamic_encoders_live
+            .saturating_add(snapshot.opens_in_flight);
+        let physical = self.physical_encoders.as_ref().map_or(0, |slots| {
+            // A failed fetch-add can transiently exceed the physical cap
+            // before the rejected slot drops; no codec is opened for it.
+            slots
+                .load(std::sync::atomic::Ordering::Acquire)
+                .min(DEFAULT_MAX_ENCODERS)
+        });
+        logical.max(physical)
+    }
+
     /// Enqueue a take without waiting.
     ///
     /// # Errors
@@ -1998,6 +2027,7 @@ impl OutputRouter {
         #[cfg(test)]
         let worker_lag = Arc::new(AtomicU64::new(0));
         let handle = OutputRoutingHandle {
+            physical_encoders: None,
             #[cfg(test)]
             ticked: Arc::clone(&ticked),
             #[cfg(test)]
