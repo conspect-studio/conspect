@@ -4885,7 +4885,7 @@ impl Pipeline {
         let manager = multiview_engine::DemandManager::new(
             Arc::clone(&self.source_registry),
             Arc::new(rails),
-            self.demand_config,
+            self.demand_config.clone(),
         );
         // Boot consumers first, then adopt what boot already started, so
         // nothing is started twice and nothing unneeded keeps running.
