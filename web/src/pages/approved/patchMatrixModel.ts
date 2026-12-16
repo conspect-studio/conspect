@@ -85,19 +85,16 @@ export function buildRows(
   sources: readonly { readonly id: string; readonly name: string; readonly rawKind: string }[],
   layouts: readonly { readonly id: string; readonly name: string }[],
   players: readonly { readonly id: string }[],
-  buses: readonly ('program' | 'preview' | 'clean')[] = ['program', 'preview', 'clean'],
+  buses: readonly ({ readonly id: string; readonly label: string } | 'program' | 'preview' | 'clean')[] = ['program', 'preview', 'clean'],
 ): readonly MatrixRow[] {
   const playerIds = new Set(players.map((p) => p.id));
-  const busRows: MatrixRow[] = buses.map((bus) => ({
-    id: `bus:${bus}`,
-    label: bus === 'program' ? 'Program' : bus === 'preview' ? 'Preview' : 'Clean',
-    group: 'buses',
-  }));
-  const layoutRows: MatrixRow[] = layouts.map((layout) => ({
-    id: `layout:${layout.id}`,
-    label: layout.name,
-    group: 'layouts',
-  }));
+  const busRows: MatrixRow[] = buses.map((bus) => {
+    if (typeof bus !== 'string') return { id: `bus:${bus.id}`, label: bus.label, group: 'buses' };
+    return { id: `bus:${bus}`, label: bus === 'program' ? 'Program' : bus === 'preview' ? 'Preview' : 'Clean', group: 'buses' };
+  });
+  const layoutRows: MatrixRow[] = [
+    ...layouts.map((layout) => ({ id: `layout:${layout.id}`, label: layout.name, group: 'layouts' as const })),
+  ];
   const sourceRows: MatrixRow[] = sources.map((source) => ({
     id: `source:${source.id}`,
     label: source.name,
@@ -426,4 +423,3 @@ export function subtitleRows(
     .filter((s) => s.hasCaptions)
     .map((s): MatrixRow => ({ id: `source:${s.id}`, label: s.name, group: 'sources' }));
 }
-

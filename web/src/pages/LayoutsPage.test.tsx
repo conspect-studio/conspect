@@ -39,6 +39,7 @@ let putStatus = 200;
 let getEtag: string | undefined = 'v1';
 let getBodyOverride: Record<string, unknown> | undefined;
 let getCallCount = 0;
+let instanceRequest: { body: unknown; etag: string | null; instance: string; status: number } | undefined;
 const server = setupServer(
   http.get('*/api/v1/layouts', () => HttpResponse.json(layouts)),
   http.get('*/api/v1/layouts/:id', ({ params }) => {
@@ -77,6 +78,14 @@ const server = setupServer(
       { headers: { ETag: 'v2' } },
     );
   }),
+  http.get('*/api/v1/buses', () => HttpResponse.json({ buses: [
+    { address: { node: 'local', producer: { kind: 'source', id: 'cam-1' }, plane: 'video', tap: 'auto' }, label: 'Camera One', consumers: [{ node: 'local', producer: { kind: 'source', id: 'cam-1' }, plane: 'video', tap: 'auto' }], selectable: true },
+    { address: { node: 'local', producer: { kind: 'source', id: 'cam-2' }, plane: 'video', tap: 'auto' }, label: 'Camera Two', consumers: [], selectable: true },
+  ] })),
+  http.post('*/api/v1/layouts/:id/instances/:instance', async ({ request, params }) => {
+    instanceRequest = { body: await request.json(), etag: request.headers.get('If-Match'), instance: String(params.instance), status: 201 };
+    return HttpResponse.json({ id: params.instance, name: 'News Copy', body: { cells: [] } }, { status: 201, headers: { ETag: 'v2' } });
+  }),
   http.get('*/api/v1/switcher/me1', () => (switcherOn
     ? HttpResponse.json({ program_source: 'cam-1', preview_source: 'cam-2', tick: 7, in_flight: false })
     : HttpResponse.json({ type: '/problems/conflict', title: 'Conflict', status: 409 }, { status: 409 }))),
@@ -97,6 +106,7 @@ afterEach(() => {
   applied = [];
   putBodies = [];
   putIfMatches = [];
+  instanceRequest = undefined;
   putStatus = 200;
   getEtag = 'v1';
   getBodyOverride = undefined;
@@ -158,6 +168,32 @@ describe('LayoutsPage Apply with the switcher on (#307)', () => {
     expect(within(toast).getByText(/Program canvas is the M\/E bus/).textContent)
       .toContain('Nothing was changed; the current layout keeps running.');
     expect(screen.queryByText('Could not apply layout')).toBeNull();
+  });
+});
+
+describe('LayoutsPage independent instances', () => {
+  it('searches selectable cell bindings, exposes consumers, and creates via the template ETag only', async () => {
+    const user = userEvent.setup();
+    page();
+    await user.click(await screen.findByRole('button', { name: 'Create instance: NewsOne' }));
+    expect(await screen.findByText('a')).toBeInTheDocument();
+    expect(screen.getAllByText('Camera One').length).toBe(2);
+    expect(screen.getAllByText('Camera One').length).toBe(2);
+    await user.type(screen.getByLabelText('Search buses'), 'Camera Two');
+    const addr = JSON.stringify({ node: 'local', producer: { kind: 'source', id: 'cam-2' }, plane: 'video', tap: 'auto' });
+    await user.selectOptions(screen.getByLabelText('a'), addr);
+    await user.selectOptions(screen.getByLabelText('b'), addr);
+    await user.clear(screen.getByLabelText('Search buses'));
+    await user.clear(screen.getByLabelText('Instance name'));
+    await user.type(screen.getByLabelText('Instance name'), 'News Copy');
+    await user.click(screen.getByRole('button', { name: 'Create instance' }));
+    await waitFor(() => { expect(instanceRequest).toBeDefined(); });
+    expect(instanceRequest?.etag).toBe('v1');
+    const body = instanceRequest?.body as { name: string; bindings: Record<string, unknown> };
+    expect(body.name).toBe('News Copy');
+    expect(Object.keys(body.bindings).sort()).toEqual(['a', 'b']);
+    expect(instanceRequest?.instance).toBeTruthy();
+    expect(screen.queryByText('News Copy')).not.toBeInTheDocument();
   });
 });
 

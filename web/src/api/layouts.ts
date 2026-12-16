@@ -18,6 +18,9 @@
 // openapi-fetch options).
 import type { MultiviewApiClient } from './client';
 import type { components } from './types';
+import type { BusAddress } from './buses';
+import { apiUrl, buildHeaders, readProblem } from './operations';
+import type { RequestOptions } from './operations';
 
 /** A persisted layout resource, exactly as the control plane returns it. */
 export type Layout = components['schemas']['Layout'];
@@ -53,6 +56,38 @@ export interface LayoutWriteResult {
   readonly layout: Layout;
   /** The new ETag from the response header, when present. */
   readonly etag: string | undefined;
+}
+
+/** Create an independently editable layout instance from a stored template. */
+export async function createLayoutInstance(
+  options: RequestOptions,
+  templateId: string,
+  instanceId: string,
+  input: { readonly name: string; readonly bindings: Readonly<Record<string, BusAddress | null>> },
+  ifMatch: string,
+): Promise<LayoutWriteResult> {
+  if (ifMatch.trim() === '') throw new LayoutApiError('A template ETag is required to create an instance.');
+  const requestOptions: RequestOptions = { ...options, etag: ifMatch };
+  const url = apiUrl(requestOptions, `/api/v1/layouts/${encodeURIComponent(templateId)}/instances/${encodeURIComponent(instanceId)}`);
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: buildHeaders(requestOptions, true),
+    body: JSON.stringify(input),
+  });
+  if (!response.ok) {
+    const error = await readProblem(response);
+    throw new LayoutApiError(error.message, error.status, error.detail);
+  }
+  const body: unknown = await response.json();
+  if (!isLayout(body)) throw new LayoutApiError('The server returned an unexpected layout instance.');
+  return { layout: body, etag: response.headers.get('ETag') ?? undefined };
+}
+
+function isLayout(value: unknown): value is Layout {
+  return typeof value === 'object' && value !== null
+    && 'id' in value && typeof value.id === 'string'
+    && 'name' in value && typeof value.name === 'string'
+    && 'body' in value;
 }
 
 /**

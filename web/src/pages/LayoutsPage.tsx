@@ -6,20 +6,22 @@ import { useEffect, useMemo, useState } from 'react';
 import type { JSX } from 'react';
 import { Trans, useLingui } from '@lingui/react/macro';
 import { Link } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   flexRender,
   getCoreRowModel,
   useReactTable,
 } from '@tanstack/react-table';
 import type { ColumnDef } from '@tanstack/react-table';
-import { Layers, MonitorPlay, Pencil, Plus, Send, Trash2 } from 'lucide-react';
+import { Layers, MonitorPlay, Pencil, Plus, Send, Trash2, Copy } from 'lucide-react';
 
 import { createApiClient } from '../api/client';
 import type { MultiviewApiClient } from '../api/client';
-import { fetchLayoutForEdit, useDeleteLayout, useLayouts, useSaveLayout } from '../api/queries';
+import { fetchLayoutForEdit, queryKeys, useDeleteLayout, useLayouts, useSaveLayout } from '../api/queries';
 import type { ApiError, Layout } from '../api/queries';
 import { getSwitcher } from '../api/switcher';
+import { createLayoutInstance } from '../api/layouts';
+import { busAddressKey, getBuses } from '../api/buses';
 import {
   applyLayoutCommand,
   blockedBySwitcher,
@@ -78,6 +80,7 @@ function useColumns(
   onEditLayers: (layout: Layout) => void,
   applying: boolean,
   switcherOn: boolean,
+  onClone: (layout: Layout) => void,
 ): ColumnDef<Layout>[] {
   const { t } = useLingui();
   return useMemo<ColumnDef<Layout>[]>(
@@ -173,6 +176,10 @@ function useColumns(
                   <Trans>Edit</Trans>
                 </Link>
               </Button>
+              <Button type="button" variant="outline" size="sm" aria-label={`${t`Create instance`}: ${layout.name}`} onClick={(): void => { onClone(layout); }}>
+                <Copy aria-hidden="true" />
+                <Trans>Instance</Trans>
+              </Button>
               <Button
                 variant="outline"
                 size="sm"
@@ -200,7 +207,7 @@ function useColumns(
         },
       },
     ],
-    [t, onRequestDelete, onApply, onEditLayers, applying, switcherOn],
+    [t, onRequestDelete, onApply, onEditLayers, applying, switcherOn, onClone],
   );
 }
 
@@ -568,11 +575,19 @@ function LayersDialog({
 export function LayoutsPage(): JSX.Element {
   const { t } = useLingui();
   const client = useMemo(() => createApiClient(), []);
+  const queryClient = useQueryClient();
   const layouts = useLayouts(client);
   const deleteLayout = useDeleteLayout({ api: client });
   const [pendingDelete, setPendingDelete] = useState<Layout | null>(null);
   const [editingLayers, setEditingLayers] = useState<Layout | null>(null);
   const [applying, setApplying] = useState(false);
+  const [instanceTemplate, setInstanceTemplate] = useState<Layout | null>(null);
+  const [instanceName, setInstanceName] = useState('');
+  const [instanceSearch, setInstanceSearch] = useState('');
+  const [instanceBindings, setInstanceBindings] = useState<Record<string, string>>({});
+  const [instanceBusy, setInstanceBusy] = useState(false);
+  const [instanceError, setInstanceError] = useState<string | undefined>();
+  const buses = useQuery({ queryKey: ['buses'], queryFn: () => getBuses(), enabled: instanceTemplate !== null, retry: false });
   // The switcher is "on" when the server serves a live M/E state; a 409 (no
   // switcher runtime) or any failure leaves Apply enabled and the server
   // authoritative.
@@ -612,7 +627,15 @@ export function LayoutsPage(): JSX.Element {
       });
   };
 
-  const columns = useColumns(setPendingDelete, applyLayout, setEditingLayers, applying, switcherOn);
+  const openInstance = (layout: Layout): void => {
+    setInstanceTemplate(layout);
+    setInstanceName(`${layout.name} instance`);
+    setInstanceSearch('');
+    setInstanceError(undefined);
+    const model = fromLayoutBody(layout.id, layout.name, layout.body);
+    setInstanceBindings(Object.fromEntries((model?.cells ?? []).map((cell) => [cell.id, ''])));
+  };
+  const columns = useColumns(setPendingDelete, applyLayout, setEditingLayers, applying, switcherOn, openInstance);
   const data = useMemo<Layout[]>(() => layouts.data ?? [], [layouts.data]);
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Table instance is a leaf; see prior note.
@@ -734,6 +757,52 @@ export function LayoutsPage(): JSX.Element {
           <Trans>Accessible editing path: Cells form + Inspector in the editor</Trans>
         </Badge>
       </p>
+
+      <Dialog open={instanceTemplate !== null} onOpenChange={(open): void => { if (!open && !instanceBusy) setInstanceTemplate(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle><Trans>Create independent layout instance</Trans></DialogTitle>
+            <DialogDescription><Trans>Clone template geometry and assign every cell. This creates an editable snapshot; it does not change any live output.</Trans></DialogDescription>
+          </DialogHeader>
+          {instanceTemplate !== null ? (() => {
+            const model = fromLayoutBody(instanceTemplate.id, instanceTemplate.name, instanceTemplate.body);
+            const cells = model?.cells ?? [];
+            const available = buses.data ?? [];
+            const filtered = available.filter((bus) => `${bus.label} ${busAddressKey(bus.address)}`.toLocaleLowerCase().includes(instanceSearch.toLocaleLowerCase()));
+            const consumers = new Set(Object.values(instanceBindings).filter(Boolean));
+            const impact = available.filter((bus) => consumers.has(busAddressKey(bus.address))).flatMap((bus) => bus.consumers.map((consumer) => {
+              const downstream = available.find((candidate) => busAddressKey(candidate.address) === busAddressKey(consumer));
+              return downstream?.label ?? busAddressKey(consumer);
+            }));
+            const create = async (): Promise<void> => {
+              setInstanceBusy(true); setInstanceError(undefined);
+              try {
+                const fresh = await fetchLayoutForEdit(client, instanceTemplate.id);
+                if (fresh.etag === undefined || fresh.etag.trim() === '') throw new Error('The template has no ETag; refresh and try again.');
+                const bindings = Object.fromEntries(cells.map((cell) => [cell.id, instanceBindings[cell.id] ? JSON.parse(instanceBindings[cell.id] ?? 'null') : null]));
+                const id = crypto.randomUUID();
+                const result = await createLayoutInstance({ etag: fresh.etag }, instanceTemplate.id, id, { name: instanceName, bindings }, fresh.etag);
+                if (result.etag !== undefined) {
+                  queryClient.setQueryData(queryKeys.etags, (current: Record<string, string> | undefined) => ({ ...(current ?? {}), [id]: result.etag ?? '' }));
+                }
+                await queryClient.invalidateQueries({ queryKey: ['layouts'] });
+                setInstanceTemplate(null);
+              } catch (error) {
+                setInstanceError(error instanceof Error ? error.message : String(error));
+              } finally { setInstanceBusy(false); }
+            };
+            return <div className="space-y-4">
+              <div><Label htmlFor="instance-name"><Trans>Instance name</Trans></Label><input id="instance-name" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceName} onChange={(event): void => { setInstanceName(event.target.value); }} /></div>
+              <div><Label htmlFor="bus-search"><Trans>Search buses</Trans></Label><input id="bus-search" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceSearch} onChange={(event): void => { setInstanceSearch(event.target.value); }} placeholder={t`Filter by label or address`} /></div>
+              {buses.isPending ? <p role="status"><Trans>Loading buses…</Trans></p> : buses.isError ? <p role="alert">{buses.error.message}</p> : null}
+              <div className="max-h-72 space-y-3 overflow-y-auto">{cells.map((cell) => <div key={cell.id} className="grid gap-1"><Label htmlFor={`binding-${cell.id}`}>{cell.label || cell.id}</Label><select id={`binding-${cell.id}`} className="h-9 rounded-md border bg-background px-2" value={instanceBindings[cell.id] ?? ''} onChange={(event): void => { setInstanceBindings((current) => ({ ...current, [cell.id]: event.target.value })); }}><option value=""><Trans>Unbound</Trans></option>{filtered.filter((bus) => bus.selectable && bus.address.node === 'local' && bus.address.plane === 'video' && bus.address.producer.kind === 'source' && bus.address.track === undefined && bus.address.tap === 'auto').map((bus) => <option key={busAddressKey(bus.address)} value={busAddressKey(bus.address)}>{bus.label}</option>)}</select></div>)}</div>
+              {impact.length > 0 ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-xs"><p className="font-medium"><Trans>Consumers affected</Trans></p><ul>{impact.map((line) => <li key={line}>{line}</li>)}</ul></section> : null}
+              {instanceError !== undefined ? <p role="alert" className="text-sm text-destructive">{instanceError}</p> : null}
+              <DialogFooter><Button type="button" variant="outline" disabled={instanceBusy} onClick={(): void => { setInstanceTemplate(null); }}><Trans>Cancel</Trans></Button><Button type="button" disabled={instanceBusy || instanceName.trim() === '' || cells.length === 0 || buses.data === undefined} onClick={(): void => { void create(); }}>{instanceBusy ? <Trans>Creating…</Trans> : <Trans>Create instance</Trans>}</Button></DialogFooter>
+            </div>;
+          })() : null}
+        </DialogContent>
+      </Dialog>
 
       <Dialog
         open={pendingDelete !== null}

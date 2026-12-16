@@ -42,6 +42,15 @@ describe('groupOf', () => {
 });
 
 describe('buildRows', () => {
+  it('includes named fabric buses alongside legacy mixer rows', () => {
+    const rows = buildRows([], [{ id: 'template', name: 'Template' }], [], [...(['program', 'preview', 'clean'] as const), { id: 'address-json', label: 'Instance program' }]);
+    expect(rows.slice(0, 2)).toEqual([
+      { id: 'bus:program', label: 'Program', group: 'buses' },
+      { id: 'bus:preview', label: 'Preview', group: 'buses' },
+    ]);
+    expect(rows[3]).toEqual({ id: 'bus:address-json', label: 'Instance program', group: 'buses' });
+  });
+
   it('orders Buses, Layouts, Players, Generators, Sources', () => {
     const rows = buildRows(
       [

@@ -45,6 +45,7 @@ import { useSources } from '../../resources/queries';
 import { useLayouts } from '../../api/queries';
 import { useMediaPlayers } from '../../api/media-playersQueries';
 import { createApiClient } from '../../api/client';
+import { getBuses } from '../../api/buses';
 import {
   ON_AIR_REFUSAL,
   affectsProgram,
@@ -173,6 +174,8 @@ function MatrixGrid({
   onToggle,
   interactive,
   rowLabel,
+  busSearch,
+  setBusSearch,
 }: {
   readonly plane: Plane;
   readonly rows: readonly MatrixRow[];
@@ -182,6 +185,8 @@ function MatrixGrid({
   readonly onToggle: (row: MatrixRow, column: MatrixColumn) => void;
   readonly interactive: boolean;
   readonly rowLabel: (row: MatrixRow) => string;
+  readonly busSearch: string;
+  readonly setBusSearch: (value: string) => void;
 }): JSX.Element {
   const { t } = useLingui();
   const groupLabel = (group: MatrixRow['group']): string => {
@@ -195,6 +200,9 @@ function MatrixGrid({
       case 'sources': return t`Sources`;
     }
   };
+  const visibleRows = plane === 'video' && busSearch.trim() !== ''
+    ? rows.filter((row) => row.group !== 'buses' || `${row.label} ${row.id}`.toLocaleLowerCase().includes(busSearch.trim().toLocaleLowerCase()))
+    : rows;
   const reasonLabel = (cell: MatrixCell): string | undefined => {
     const reason: DisabledReason | undefined = cell.disabledReason;
     switch (reason) {
@@ -227,7 +235,7 @@ function MatrixGrid({
       case 'unknown': return t`unknown`;
     }
   };
-  if (rows.length === 0 || columns.length === 0) {
+  if (columns.length === 0) {
     return (
       <p role="status" data-testid={`matrix-empty-${plane}`} className="rp-note">
         {plane === 'subtitle' ? (
@@ -241,11 +249,15 @@ function MatrixGrid({
       </p>
     );
   }
-  const groupHeaders = rows.map((row, index) => index === 0 || row.group !== rows[index - 1]?.group);
+  const groupHeaders = visibleRows.map((row, index) => index === 0 || row.group !== visibleRows[index - 1]?.group);
   return (
     // A scroll container must be keyboard-focusable (WCAG 2.1.1); region provides its name.
     // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
     <div className="patch-wrap" role="region" aria-label={t`Source to output routing matrix`} tabIndex={0} data-testid={`matrix-grid-${plane}`}>
+      {plane === 'video' ? <div className="mb-3 max-w-sm space-y-1">
+        <label htmlFor="patch-bus-search" className="text-sm font-medium">{t`Search buses`}</label>
+        <Input id="patch-bus-search" value={busSearch} onChange={(event): void => { setBusSearch(event.target.value); }} placeholder={t`Filter bus rows`} />
+      </div> : null}
       <table className="patch-table">
         <thead>
           <tr>
@@ -260,7 +272,7 @@ function MatrixGrid({
           </tr>
         </thead>
         <tbody>
-          {rows.map((row, index) => {
+          {visibleRows.map((row, index) => {
             const groupHeader = groupHeaders[index] ?? false;
             const label = rowLabel(row);
             return (
@@ -339,6 +351,7 @@ export function PatchMatrix(): JSX.Element {
   const { locked } = useTakeLock();
   const [status, setStatus] = useState<RealtimeStatus>('connecting');
   const [plane, setPlane] = useState<Plane>('video');
+  const [busSearch, setBusSearch] = useState('');
   const [selections, setSelections] = useState<readonly ArmedSelection[]>([]);
   const [plan, setPlan] = useState<BoundPlan | undefined>();
   const [planError, setPlanError] = useState<{ readonly key: string; readonly message: string } | undefined>();
@@ -373,6 +386,7 @@ export function PatchMatrix(): JSX.Element {
     retry: false,
     refetchInterval: READBACK_MS,
   });
+  const busInventory = useQuery({ queryKey: ['buses'], queryFn: () => getBuses(), retry: false, refetchInterval: READBACK_MS });
   // §8 `read-only`: the principal lacks Write (E3-03). No role read exists in
   // the API; `probePatchWrite` asks the plan route's first (role) check.
   // Only a definite `true` enables a mutation control; an inconclusive probe
@@ -495,8 +509,9 @@ export function PatchMatrix(): JSX.Element {
         (sources.data ?? []).map((s) => ({ id: s.id, name: s.name, rawKind: s.rawKind })),
         (layouts.data ?? []).map((l) => ({ id: l.id, name: l.name })),
         playerIds,
+        [...(['program', 'preview', 'clean'] as const), ...(busInventory.data ?? []).filter((bus) => bus.selectable).map((bus) => ({ id: JSON.stringify(bus.address), label: bus.label }))],
       ),
-    [sources.data, layouts.data, playerIds],
+    [sources.data, layouts.data, playerIds, busInventory.data],
   );
   const audioRowList = useMemo(
     () => audioRows((sources.data ?? []).map((s) => ({ id: s.id, name: s.name }))),
@@ -517,6 +532,10 @@ export function PatchMatrix(): JSX.Element {
 
   /** Built-in row names translate at render (E3-11); configured names are shown as configured. */
   const rowLabel = (row: MatrixRow): string => {
+    if (row.id.startsWith('bus:') && !['bus:program', 'bus:preview', 'bus:clean'].includes(row.id)) {
+      const match = busInventory.data?.find((bus) => JSON.stringify(bus.address) === row.id.slice('bus:'.length));
+      if (match !== undefined) return match.label;
+    }
     switch (row.id) {
       case 'bus:program': return t`Program`;
       case 'bus:preview': return t`Preview`;
@@ -890,6 +909,7 @@ export function PatchMatrix(): JSX.Element {
         <p>{writeQuery.error instanceof OperationApiError ? (writeQuery.error.detail ?? writeQuery.error.message) : t`Cannot verify route permission`}</p>
         <Button type="button" variant="outline" disabled={writeQuery.isFetching} onClick={() => { void writeQuery.refetch(); }}><Trans>Retry status</Trans></Button>
       </div>}
+      {busInventory.isError ? <p role="status" className="text-xs text-muted-foreground"><Trans>Fabric bus inventory is unavailable. Legacy Program, Preview and Clean rows remain available.</Trans></p> : null}
       <Tabs
         value={plane}
         onValueChange={(value): void => {
@@ -914,6 +934,8 @@ export function PatchMatrix(): JSX.Element {
             onToggle={toggleIn('video')}
             interactive={canAct}
             rowLabel={rowLabel}
+            busSearch={busSearch}
+            setBusSearch={setBusSearch}
           />
         </TabsContent>
         <TabsContent value="audio">
@@ -933,6 +955,8 @@ export function PatchMatrix(): JSX.Element {
             onToggle={toggleIn('audio')}
             interactive={canAct}
             rowLabel={rowLabel}
+            busSearch={busSearch}
+            setBusSearch={setBusSearch}
           />
         </TabsContent>
         <TabsContent value="subtitle">
@@ -957,6 +981,8 @@ export function PatchMatrix(): JSX.Element {
                 onToggle={toggleIn('subtitle')}
                 interactive={canAct}
                 rowLabel={rowLabel}
+                busSearch={busSearch}
+                setBusSearch={setBusSearch}
               />
             </>
           )}

@@ -95,8 +95,10 @@ let planRequests: unknown[] = [];
 let salvoPut: unknown = null;
 let planResponse: Record<string, unknown> = { can_take: true, class: 'class2', crosspoints: [] };
 
+let availableBuses: readonly unknown[] = [];
 const server = createStrictServer(
   http.get('*/api/v1/patch', () => HttpResponse.json(liveBody(patchBody))),
+  http.get('*/api/v1/buses', () => HttpResponse.json({ buses: availableBuses })),
   http.get('*/api/v1/sources', () =>
     HttpResponse.json([
       { id: 'cnn-usa', name: 'CNN USA', body: { kind: 'srt', url: 'srt://[::1]:1' } },
@@ -141,6 +143,7 @@ afterEach(() => {
   takeRequests = [];
   planRequests = [];
   salvoPut = null;
+  availableBuses = [];
   planResponse = { can_take: true, class: 'class2', crosspoints: [] };
   setSalvos([{ id: 'abc-salvo', display_name: 'ABC switch' }]);
 });
@@ -150,6 +153,17 @@ function renderMatrix() {
 }
 
 describe('PatchMatrix readback', () => {
+  it('shows selectable fabric buses and filters bus rows by search', async () => {
+    availableBuses = [{ address: { node: 'local', producer: { kind: 'source', id: 'cnn-usa' }, plane: 'video', tap: 'auto' }, label: 'Studio Bus Alpha', consumers: [], selectable: true }];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    expect(await screen.findByText('Studio Bus Alpha')).toBeInTheDocument();
+    const input = screen.getByLabelText('Search buses');
+    await user.type(input, 'preview');
+    await waitFor(() => { expect(screen.queryByText('Studio Bus Alpha')).not.toBeInTheDocument(); });
+    expect(screen.getAllByText('CNN USA').length).toBeGreaterThan(0);
+  });
   it('renders the on-air glyph and passthrough-path suffix for the current source', async () => {
     renderMatrix();
     emitStatus('open');
