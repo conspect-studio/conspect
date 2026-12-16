@@ -733,30 +733,27 @@ struct FeedState {
 }
 
 impl AuxState {
-    fn tick(&mut self, inputs: &AuxInputs, tick: AuxTick) {
-        let feeds = inputs.feeds.load();
+    fn update_demand(&mut self, feeds: &Arc<Vec<AuxFeed>>, me: Option<&Arc<Vec<MeLayoutCompose>>>) {
         let changed = self
             .feeds_seen
             .as_ref()
-            .is_none_or(|seen| !Arc::ptr_eq(seen, &feeds));
+            .is_none_or(|seen| !Arc::ptr_eq(seen, feeds));
         if changed {
             // Rare (a take or a close): forget state of feeds no longer active.
             self.per_feed
                 .retain(|key, _| feeds.iter().any(|f| f.key == *key));
-            self.feeds_seen = Some(Arc::clone(&feeds));
+            self.feeds_seen = Some(Arc::clone(feeds));
             #[cfg(feature = "overlay")]
             {
                 self.bakes_changed = true;
             }
         }
-        let me = inputs.me_layouts.as_ref().map(|set| set.load());
-        if changed
-            || me.as_ref().is_some_and(|set| {
-                self.me_seen
-                    .as_ref()
-                    .is_none_or(|old| !Arc::ptr_eq(old, set))
-            })
-        {
+        let me_changed = match (&self.me_seen, me) {
+            (Some(old), Some(current)) => !Arc::ptr_eq(old, current),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed || me_changed {
             self.shared_ids.clear();
             let mut seen = std::collections::HashSet::new();
             let routed = feeds.iter().filter_map(|feed| match &feed.bus {
@@ -772,6 +769,47 @@ impl AuxState {
                 }
             }
         }
+        if me_changed {
+            if let Some(set) = me {
+                self.per_me_layout
+                    .retain(|key, _| set.iter().any(|entry| entry.key == *key));
+                self.me_seen = Some(Arc::clone(set));
+                // The tally's per-key bound sources (and the keys in `wanted`);
+                // a set change (a key added or dropped, with or without a
+                // bake) recomputes `wanted` once.
+                #[cfg(feature = "overlay")]
+                {
+                    self.me_bound = set
+                        .iter()
+                        .map(|entry| {
+                            let bound = entry
+                                .body
+                                .layout
+                                .cells
+                                .iter()
+                                .filter_map(|c| c.source.clone())
+                                .collect();
+                            (Arc::clone(&entry.key), bound)
+                        })
+                        .collect();
+                    self.bakes_changed = true;
+                }
+            } else {
+                self.per_me_layout.clear();
+                self.me_seen = None;
+                #[cfg(feature = "overlay")]
+                {
+                    self.me_bound.clear();
+                    self.bakes_changed = true;
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self, inputs: &AuxInputs, tick: AuxTick) {
+        let feeds = inputs.feeds.load();
+        let me = inputs.me_layouts.as_ref().map(|set| set.load());
+        self.update_demand(&feeds, me.as_ref());
         for feed in feeds.iter() {
             let source: Arc<str> = match &feed.bus {
                 // Program and Clean come from the bake consumer, never here.
@@ -989,42 +1027,8 @@ impl AuxState {
     /// and (overlay builds) its overlay bake. A layout with overlays is
     /// published after its bake this tick (`bake_layouts`), exactly like a
     /// routed layout; one without is published now.
-    fn compose_me_layouts(
-        &mut self,
-        inputs: &AuxInputs,
-        tick: AuxTick,
-        set: &Arc<Vec<MeLayoutCompose>>,
-    ) {
-        let changed = self
-            .me_seen
-            .as_ref()
-            .is_none_or(|seen| !Arc::ptr_eq(seen, set));
-        if changed {
-            self.per_me_layout
-                .retain(|key, _| set.iter().any(|entry| entry.key == *key));
-            self.me_seen = Some(Arc::clone(set));
-            // The tally's per-key bound sources (and the keys in `wanted`);
-            // a set change (a key added or dropped, with or without a
-            // bake) recomputes `wanted` once.
-            #[cfg(feature = "overlay")]
-            {
-                self.me_bound = set
-                    .iter()
-                    .map(|entry| {
-                        let bound = entry
-                            .body
-                            .layout
-                            .cells
-                            .iter()
-                            .filter_map(|c| c.source.clone())
-                            .collect();
-                        (Arc::clone(&entry.key), bound)
-                    })
-                    .collect();
-                self.bakes_changed = true;
-            }
-        }
-        for entry in set.iter() {
+    fn compose_me_layouts(&mut self, inputs: &AuxInputs, tick: AuxTick, set: &[MeLayoutCompose]) {
+        for entry in set {
             let layout_state = self
                 .per_me_layout
                 .entry(Arc::clone(&entry.key))
