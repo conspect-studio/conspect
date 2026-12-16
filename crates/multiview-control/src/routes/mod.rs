@@ -461,7 +461,8 @@ async fn update_layout_locked(
 ) -> ControlResult<Response> {
     // §6.3: an edit of a layout on air on an output needs Write on those
     // outputs and Read on every source the new body shows.
-    output_routing::authorize_routed_layout_edit(state, principal, &id, Some(&input.body))?;
+    let authorized =
+        output_routing::authorize_routed_layout_edit(state, principal, &id, Some(&input.body))?;
     // #307 review A3/M3: fence the layout BEFORE the registration check and
     // the commit. Until the guard drops (after the commit, or on any early
     // return) no body of it is registered; afterwards only a body read after
@@ -505,7 +506,7 @@ async fn update_layout_locked(
         state.repository.update_layout(&id, input)?
     };
     // Outputs routed to this layout follow the committed edit live.
-    output_routing::notify_layout_change(state, &id, Some(&versioned.layout.body));
+    output_routing::notify_layout_change(state, &id, Some(&versioned.layout.body), &authorized);
     // The M/E layout source swaps its body at the next tick (its revision is
     // taken after the commit, like `notify_layout_change`).
     if let (Some(registry), true) = (state.me_layouts.as_ref(), me_registered) {
@@ -562,7 +563,7 @@ async fn delete_layout(
     if_match.require(LAYOUT_KIND, &id, current.version)?;
     // §6.3: deleting a layout on air moves its outputs to Program, so it
     // needs Write on every output it feeds (403 `routed-layout`).
-    output_routing::authorize_routed_layout_edit(&state, &principal, &id, None)?;
+    let authorized = output_routing::authorize_routed_layout_edit(&state, &principal, &id, None)?;
     // #307 (review A3): a layout registered as an M/E source at all
     // (referenced or still lingering) cannot be deleted: 409
     // `layout-on-air`, nothing changes. Otherwise the layout is fenced
@@ -599,7 +600,7 @@ async fn delete_layout(
         state.repository.delete_layout(&id)?;
     }
     // Outputs routed to the deleted layout fall back to Program.
-    output_routing::notify_layout_change(&state, &id, None);
+    output_routing::notify_layout_change(&state, &id, None, &authorized);
     drop(fence);
     state.audit(
         &principal.key_id,

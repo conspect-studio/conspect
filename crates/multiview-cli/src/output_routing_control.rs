@@ -705,14 +705,38 @@ impl OutputRouting for OutputRoutingAdapter {
     }
 
     fn layout_changed(&self, id: &str, body: Option<LayoutBody>) -> bool {
+        self.layout_changed_with_cells(id, body, Vec::new())
+    }
+
+    fn layout_changed_with_cells(
+        &self,
+        id: &str,
+        body: Option<LayoutBody>,
+        cells: Vec<(String, multiview_control::output_routing::CellBinding)>,
+    ) -> bool {
         // No run: nothing composes the layout, nothing to tell.
         let Some(handle) = self.handle() else {
             return true;
         };
         let change = match body {
-            Some(body) if body.0.id == id => crate::output_routing::LayoutChange::Edited(
-                crate::routing_aux::LayoutRef::new(Arc::clone(&body.0)),
-            ),
+            Some(body) if body.0.id == id => {
+                let layout = crate::routing_aux::LayoutRef::new(Arc::clone(&body.0));
+                let targets: Vec<_> = cells
+                    .into_iter()
+                    .filter_map(|(output, binding)| {
+                        let resolved = body.0.cell_binding(&binding.address)?;
+                        if resolved != binding || resolved.revision != binding.revision {
+                            return None;
+                        }
+                        Some((handle.index_of(&output)?, resolved))
+                    })
+                    .collect();
+                if targets.is_empty() {
+                    crate::output_routing::LayoutChange::Edited(layout)
+                } else {
+                    crate::output_routing::LayoutChange::WithCells(layout, targets.into())
+                }
+            }
             Some(_) => return false,
             None => crate::output_routing::LayoutChange::Removed {
                 id: id.to_owned(),

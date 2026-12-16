@@ -5090,6 +5090,70 @@ fn a_cell_edit_fences_queued_and_priming_takes_including_atomic_sets() {
 }
 
 #[test]
+fn cell_edit_primes_only_authorized_outputs_and_keeps_old_owner_until_fresh() {
+    let mut x = harness(2, 6, None);
+    let address = Arc::new(multiview_config::CellFeed {
+        layout: "show".into(),
+        cell: "left".into(),
+    });
+    let old = PictureBus::Cell(multiview_control::output_routing::CellBinding {
+        revision: next_layout_revision(),
+        address: Arc::clone(&address),
+        input: "cam".into(),
+    });
+    let mut t = 0;
+    for i in 0..2 {
+        for _ in 0..FORCE_FLOOR_TICKS {
+            x.tick_layouts(t, std::slice::from_ref(&old));
+            t += 1;
+        }
+        x.h.try_take(take("patch", i, old.clone())).unwrap();
+        let start = t;
+        while x.r.outputs[i].bus != old {
+            assert!(t < start + OPEN_DEADLINE_TICKS);
+            x.tick_layouts(t, std::slice::from_ref(&old));
+            t += 1;
+        }
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied; 2]);
+    let PictureBus::Layout(mut edit) = layout_bus("show") else {
+        panic!("layout fixture")
+    };
+    let body = Arc::make_mut(&mut edit.body);
+    body.cell_indices.insert("left".into(), 0);
+    body.layout.cells[0].source = Some("cam2".into());
+    let target = body.cell_binding(&address).unwrap();
+    let new = PictureBus::Cell(target.clone());
+    let old_key = x.d.binding_video_key(0);
+    x.h.try_layout_change(LayoutChange::WithCells(edit, Arc::from([(0, target)])))
+        .unwrap();
+    for _ in 0..3 {
+        x.tick_layouts(t, std::slice::from_ref(&old));
+        t += 1;
+        assert_eq!(x.r.outputs[0].bus, old);
+        assert_eq!(x.d.binding_video_key(0), old_key);
+    }
+    assert!(x.r.outputs[0].pending.is_some());
+    assert!(x.r.outputs[1].pending.is_none());
+    let start = t;
+    while x.r.outputs[0].bus != new {
+        assert!(t < start + OPEN_DEADLINE_TICKS);
+        x.tick_layouts(t, &[old.clone(), new.clone()]);
+        t += 1;
+        assert_eq!(x.r.outputs[1].bus, old);
+    }
+    assert_ne!(x.d.binding_video_key(0), old_key);
+    assert_eq!(x.h.snapshot().outputs[0].bus, address.picture_bus());
+    assert!(
+        x.outcomes.try_recv().is_err(),
+        "no synthetic operator outcome"
+    );
+    // The base worker publishes tick t-1 at t, closing the last window.
+    x.tick_layouts(t, &[old, new]);
+    program_is_contiguous(&x, t);
+}
+
+#[test]
 fn a_cell_take_changes_owner_without_changing_its_public_address() {
     let mut x = harness(1, 6, None);
     let mut tick = 0;

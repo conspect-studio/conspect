@@ -179,6 +179,7 @@ struct FakeState {
     /// Plan a layout as over `routing.max_aux_canvases`.
     aux_full: bool,
     /// Layout changes the control plane reported (id, edited body or None).
+    cell_changes: Vec<(String, multiview_control::output_routing::CellBinding)>,
     layout_changes: Vec<(
         String,
         Option<multiview_control::output_routing::LayoutBody>,
@@ -288,6 +289,15 @@ impl OutputRouting for Fake {
             .layout_changes
             .push((id.to_owned(), body));
         true
+    }
+    fn layout_changed_with_cells(
+        &self,
+        id: &str,
+        body: Option<multiview_control::output_routing::LayoutBody>,
+        cells: Vec<(String, multiview_control::output_routing::CellBinding)>,
+    ) -> bool {
+        self.state.lock().unwrap().cell_changes = cells;
+        self.layout_changed(id, body)
     }
     fn routed_layouts(&self) -> Vec<String> {
         self.state.lock().unwrap().routed.clone()
@@ -2211,6 +2221,7 @@ async fn a_live_or_pending_cell_protects_its_output_during_layout_edits() {
     let binding = body.cell_binding(&Arc::new(address.clone())).unwrap();
     assert_eq!(binding.input, "bars");
     assert_eq!(binding.revision, body.revision);
+    assert_eq!(s.cell_changes, vec![(OUT_B_CONFIG_ID.to_owned(), binding)]);
     let other = multiview_config::CellFeed {
         layout: "NewsTwo".into(),
         ..address

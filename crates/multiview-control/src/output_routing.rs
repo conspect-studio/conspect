@@ -711,6 +711,16 @@ pub trait OutputRouting: Send + Sync {
         let _ = (id, body);
         false
     }
+    /// As `layout_changed`, with authorized output/address pairs for refreshing
+    /// existing cell feeds. No other output may acquire an edited cell owner.
+    fn layout_changed_with_cells(
+        &self,
+        id: &str,
+        body: Option<LayoutBody>,
+        _cells: Vec<(String, CellBinding)>,
+    ) -> bool {
+        self.layout_changed(id, body)
+    }
     /// The layout ids on air or pending on any output, from the latest
     /// readback (empty with no run).
     fn routed_layouts(&self) -> Vec<String> {

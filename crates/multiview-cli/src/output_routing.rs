@@ -203,6 +203,11 @@ pub enum LayoutChange {
     /// The layout was edited: its newly resolved body (same id). Outputs on
     /// it compose the new body from the next tick, at an IDR.
     Edited(LayoutRef),
+    /// Same edit with the control-authorized output targets for cell refresh.
+    WithCells(
+        LayoutRef,
+        Arc<[(usize, multiview_control::output_routing::CellBinding)]>,
+    ),
     /// The layout was deleted or no longer routes (another canvas, a
     /// translucent cell), at `revision` ([`next_layout_revision`] order):
     /// outputs on it fall back to Program, and a take carrying an older body
@@ -218,14 +223,14 @@ pub enum LayoutChange {
 impl LayoutChange {
     fn id(&self) -> &str {
         match self {
-            Self::Edited(layout) => &layout.id,
+            Self::Edited(layout) | Self::WithCells(layout, _) => &layout.id,
             Self::Removed { id, .. } => id,
         }
     }
 
     fn revision(&self) -> u64 {
         match self {
-            Self::Edited(layout) => layout.body.revision,
+            Self::Edited(layout) | Self::WithCells(layout, _) => layout.body.revision,
             Self::Removed { revision, .. } => *revision,
         }
     }
@@ -280,7 +285,7 @@ fn remember(
         if let Some((oldest, revision)) = map
             .iter()
             .filter(|(id, _)| !keep.iter().any(|k| k == *id))
-            .min_by_key(|(_, c)| (matches!(c, LayoutChange::Edited(_)), c.revision()))
+            .min_by_key(|(_, c)| (!matches!(c, LayoutChange::Removed { .. }), c.revision()))
             .map(|(id, c)| (id.clone(), c.revision()))
         {
             map.remove(&oldest);
@@ -797,7 +802,10 @@ impl OutputRoutingHandle {
     /// [`TakeBusy`] when the mailbox is full or the run ended, or an id is
     /// longer than [`MAX_TAKE_ID_BYTES`].
     pub fn try_take(&self, take: OutputTake) -> Result<(), TakeBusy> {
-        if take.principal.len() > MAX_TAKE_ID_BYTES || take.operation_id.len() > MAX_TAKE_ID_BYTES {
+        if take.principal.len() > MAX_TAKE_ID_BYTES
+            || take.operation_id.len() > MAX_TAKE_ID_BYTES
+            || take.operation_id.starts_with(CELL_REFRESH)
+        {
             return Err(TakeBusy);
         }
         self.takes
@@ -816,6 +824,7 @@ impl OutputRoutingHandle {
     /// long, or the set has no or more than [`MAX_SET_MEMBERS`] members.
     pub fn try_take_set(&self, mut set: TakeSet) -> Result<(), TakeBusy> {
         if set.principal.len() > MAX_TAKE_ID_BYTES
+            || set.operation_id.starts_with(CELL_REFRESH)
             || set.operation_id.len() > MAX_TAKE_ID_BYTES
             || set.members.is_empty()
             || set.members.len() > MAX_SET_MEMBERS
@@ -1389,6 +1398,7 @@ pub const FOLLOWER_PRINCIPAL: &str = "cast-hevc";
 pub const ALIGN_RETRY_TICKS: u64 = 300;
 /// Operation ids of follower takes (never reported to a caller).
 const FOLLOWER_OP: &str = "follower:";
+const CELL_REFRESH: &str = "cell-refresh:";
 
 /// How a refused start-up (boot) take is retried: re-issued at most once per
 /// `retry_secs`, for at most `window_secs` after the run's first tick.
@@ -1571,6 +1581,7 @@ struct Pending {
 }
 
 struct OutputState {
+    refresh: Option<multiview_control::output_routing::CellBinding>,
     bus: PictureBus,
     key: usize,
     /// The output's rendition settings index (review M-2): fixed for the
@@ -1864,6 +1875,7 @@ impl OutputRouter {
                 pending: None,
                 reformat: None,
                 principal: None,
+                refresh: None,
             })
             .collect();
         let snapshot = Arc::new(SwapCell::from_pointee(RoutingSnapshot::default()));
@@ -2454,6 +2466,7 @@ impl OutputRouter {
         self.expire_orphan_opens(tick);
         self.drain_moves(tick, dispatcher);
         self.cancel_stale_cells(tick, dispatcher);
+        self.refresh_cells(tick, dispatcher);
         self.advance_takes(tick, pts, dispatcher);
         self.advance_sets(tick, dispatcher);
         self.advance_reformats(tick, dispatcher);
@@ -2583,6 +2596,9 @@ impl OutputRouter {
 
     fn emit(&mut self, operation_id: String, output_index: usize, tick: u64, outcome: TakeResult) {
         self.dirty = true;
+        if operation_id.starts_with(CELL_REFRESH) {
+            return;
+        }
         if self.parent_of(output_index).is_some() {
             // A follower's own outcomes are internal: a refused or ended
             // alignment retries later; nobody waits on them.
@@ -2840,14 +2856,31 @@ impl OutputRouter {
             {
                 continue;
             }
-            self.remember_state(change.clone());
+            if let LayoutChange::WithCells(_, targets) = &change {
+                for (index, binding) in targets.iter() {
+                    if let Some(o) = self.outputs.get_mut(*index) {
+                        if matches!(&o.bus, PictureBus::Cell(old) if old.address == binding.address && old.revision < binding.revision)
+                        {
+                            o.refresh = Some(binding.clone());
+                        }
+                    }
+                }
+            }
             match change {
-                LayoutChange::Edited(layout) => {
+                LayoutChange::Edited(layout) | LayoutChange::WithCells(layout, _) => {
+                    // The revision cache never retains per-output refresh lists.
+                    self.remember_state(LayoutChange::Edited(layout.clone()));
                     if self.refresh_layout_body(&layout, tick) {
                         self.refollow_layout_audio(&layout, tick, dispatcher);
                     }
                 }
-                LayoutChange::Removed { id, .. } => self.drop_layout(&id, tick, dispatcher),
+                LayoutChange::Removed { id, revision } => {
+                    self.remember_state(LayoutChange::Removed {
+                        id: id.clone(),
+                        revision,
+                    });
+                    self.drop_layout(&id, tick, dispatcher);
+                }
             }
         }
     }
@@ -2908,6 +2941,50 @@ impl OutputRouter {
             } else {
                 self.cancel_single(index, tick, dispatcher, refused);
             }
+        }
+    }
+
+    // An edit is not a new operator patch. Never displace a take or format
+    // reset, and never redirect an output which has since left the cell.
+    fn refresh_cells(&mut self, tick: u64, dispatcher: &mut RenditionDispatcher) {
+        for index in 0..self.outputs.len() {
+            let Some(out) = self.outputs.get_mut(index) else {
+                continue;
+            };
+            if out.refresh.is_none() || out.pending.is_some() || out.reformat.is_some() {
+                continue;
+            }
+            let Some(next) = out.refresh.take() else {
+                continue;
+            };
+            let PictureBus::Cell(old) = &out.bus else {
+                continue;
+            };
+            if old.address != next.address
+                || old.revision >= next.revision
+                || old.input == next.input
+            {
+                continue;
+            }
+            let Some(principal) = out.principal.clone() else {
+                continue;
+            };
+            if self.parent_of(index).is_some()
+                || self.stale_revision(&next.address.layout, next.revision)
+            {
+                continue;
+            }
+            self.process_take(
+                OutputTake {
+                    operation_id: format!("{CELL_REFRESH}{index}:{}", next.revision),
+                    output_index: index,
+                    principal,
+                    bus: Some(PictureBus::Cell(next)),
+                    audio: None,
+                },
+                tick,
+                dispatcher,
+            );
         }
     }
 

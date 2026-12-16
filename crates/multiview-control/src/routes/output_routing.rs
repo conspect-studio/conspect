@@ -732,6 +732,8 @@ fn outputs_on_layout(
     outputs
 }
 
+pub(crate) type CellEnds = std::collections::HashSet<(String, multiview_config::CellFeed)>;
+
 /// §6.3 "the rule is checked on every change": an edit of a layout that is
 /// on air (or pending) on any output needs Write on each such output and
 /// Read on every source the NEW body binds. Otherwise 403 `routed-layout`
@@ -744,10 +746,10 @@ pub(crate) fn authorize_routed_layout_edit(
     principal: &Principal,
     id: &str,
     body: Option<&serde_json::Value>,
-) -> ControlResult<()> {
+) -> ControlResult<CellEnds> {
     let outputs = outputs_on_layout(state, id);
     if outputs.is_empty() {
-        return Ok(());
+        return Ok(CellEnds::new());
     }
     let forbidden = || {
         ControlError::Forbidden(
@@ -775,7 +777,10 @@ pub(crate) fn authorize_routed_layout_edit(
             return Err(forbidden());
         }
     }
-    Ok(())
+    Ok(outputs
+        .into_iter()
+        .filter_map(|(output, cell)| Some((output, cell?)))
+        .collect())
 }
 
 /// After a committed layout edit (`body: Some`) or delete (`None`): tell the
@@ -785,7 +790,12 @@ pub(crate) fn authorize_routed_layout_edit(
 /// ignores a layout it does not route. An edited body that no longer routes
 /// (another canvas, a translucent cell, a bad audio source) is a removal.
 /// Non-blocking and coalesced per layout on the engine side.
-pub(crate) fn notify_layout_change(state: &AppState, id: &str, body: Option<&serde_json::Value>) {
+pub(crate) fn notify_layout_change(
+    state: &AppState,
+    id: &str,
+    body: Option<&serde_json::Value>,
+    authorized: &CellEnds,
+) {
     let Some(control) = state.output_routing.as_ref() else {
         return;
     };
@@ -801,16 +811,22 @@ pub(crate) fn notify_layout_change(state: &AppState, id: &str, body: Option<&ser
     });
     // ABUSE-1: an output on this layout now carries the new body (or falls
     // back to Program): re-check its cast tokens before the engine hears.
+    let mut cells = Vec::new();
     for (output, cell) in outputs_on_layout(state, id) {
         let layout = resolved.as_ref().map(|body| body.0.as_ref());
         let video = match cell {
             Some(address) => {
+                if !authorized.contains(&(output.clone(), address.clone())) {
+                    crate::cast_streams::reauth::unresolved_cell(state, &output, actor);
+                    continue;
+                }
                 let Some(binding) =
                     layout.and_then(|body| body.cell_binding(&std::sync::Arc::new(address)))
                 else {
                     crate::cast_streams::reauth::unresolved_cell(state, &output, actor);
                     continue;
                 };
+                cells.push((output.clone(), binding.clone()));
                 RoutedFeed::Cell(binding)
             }
             None if layout.is_some() => RoutedFeed::Layout(id.to_owned()),
@@ -826,7 +842,10 @@ pub(crate) fn notify_layout_change(state: &AppState, id: &str, body: Option<&ser
             actor,
         );
     }
-    if !control.routing.layout_changed(id, resolved) {
+    if !control
+        .routing
+        .layout_changed_with_cells(id, resolved, cells)
+    {
         tracing::warn!(layout = %id, "output routing: a layout change was not delivered to the engine; outputs on it keep their picture until a re-take");
     }
 }
