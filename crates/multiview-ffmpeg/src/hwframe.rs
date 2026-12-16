@@ -34,6 +34,7 @@
 
 use std::ffi::CString;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ffmpeg::ffi;
 use ffmpeg::format::Pixel;
@@ -221,6 +222,192 @@ impl HwDeviceContext {
     }
 }
 
+static D2H_BYTES: AtomicU64 = AtomicU64::new(0);
+static H2D_BYTES: AtomicU64 = AtomicU64::new(0);
+static RESIDENT_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Observed explicit libav host/device transfers in this process. Values are
+/// logical image bytes for successful copies; CUDA driver-internal traffic,
+/// implicit codec copies and graphics API traffic are not observable here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaTransferSnapshot {
+    /// Bytes passed to host image planes by explicit downloads.
+    pub device_to_host_bytes: u64,
+    /// Bytes passed to CUDA image planes by explicit uploads.
+    pub host_to_device_bytes: u64,
+    /// Decoded GPU frames successfully submitted without an explicit upload.
+    pub resident_submissions: u64,
+}
+
+/// Read the process-wide CUDA transfer counters (not a transactional snapshot).
+#[must_use]
+pub fn cuda_transfer_snapshot() -> CudaTransferSnapshot {
+    CudaTransferSnapshot {
+        device_to_host_bytes: D2H_BYTES.load(Ordering::Relaxed),
+        host_to_device_bytes: H2D_BYTES.load(Ordering::Relaxed),
+        resident_submissions: RESIDENT_FRAMES.load(Ordering::Relaxed),
+    }
+}
+
+fn image_bytes(frame: &ffmpeg::frame::Video) -> u64 {
+    // SAFETY: format and geometry are copied scalars; alignment 1 counts active
+    // bytes including chroma rounding but excludes pitch padding.
+    let n = unsafe {
+        ffi::av_image_get_buffer_size(
+            frame.format().into(),
+            i32::try_from(frame.width()).unwrap_or(0),
+            i32::try_from(frame.height()).unwrap_or(0),
+            1,
+        )
+    };
+    u64::try_from(n).unwrap_or(0)
+}
+
+fn add_count(counter: &AtomicU64, count: u64) {
+    let mut old = counter.load(Ordering::Relaxed);
+    while let Err(actual) = counter.compare_exchange_weak(
+        old,
+        old.saturating_add(count),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        old = actual;
+    }
+}
+
+pub(crate) fn count_resident_submission() {
+    add_count(&RESIDENT_FRAMES, 1);
+}
+
+/// Request CUDA rather than the CUVID wrapper's native host output.
+pub(crate) fn request_cuda_decode(context: &mut ffmpeg::codec::context::Context) {
+    // SAFETY: caller owns the unopened codec context and mutably borrows it.
+    unsafe {
+        let ctx = context.as_mut_ptr();
+        (*ctx).pix_fmt = Pixel::CUDA.into();
+        (*ctx).get_format = Some(select_cuda);
+    }
+}
+
+unsafe extern "C" fn select_cuda(
+    _: *mut ffi::AVCodecContext,
+    offered: *const ffi::AVPixelFormat,
+) -> ffi::AVPixelFormat {
+    use ffi::AVPixelFormat::{AV_PIX_FMT_CUDA, AV_PIX_FMT_NONE};
+    std::panic::catch_unwind(|| {
+        if offered.is_null() {
+            return AV_PIX_FMT_NONE;
+        }
+        let mut entry = offered;
+        // SAFETY: libav's get_format ABI supplies a list terminated by NONE.
+        unsafe {
+            while *entry != AV_PIX_FMT_NONE {
+                if *entry == AV_PIX_FMT_CUDA {
+                    return AV_PIX_FMT_CUDA;
+                }
+                entry = entry.add(1);
+            }
+        }
+        AV_PIX_FMT_NONE
+    })
+    .unwrap_or(AV_PIX_FMT_NONE)
+}
+
+/// One immutable decoder surface. Cannot be used as a host image through
+/// this API. Its AVFrame holds the decoder's buffer until all libav refs drop.
+pub struct CudaDecodedSurface(ffmpeg::frame::Video);
+
+impl CudaDecodedSurface {
+    pub(crate) fn take_from(decoded: ffmpeg::frame::Video) -> Option<Self> {
+        (is_cuda_frame(&decoded) && frames_info(&decoded).is_some()).then_some(Self(decoded))
+    }
+
+    /// Visible image dimensions, not allocation pitch or coded alignment.
+    #[must_use]
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.0.width(), self.0.height())
+    }
+
+    /// Storage format of the device planes, not the opaque `CUDA` format.
+    #[must_use]
+    pub fn software_format(&self) -> Pixel {
+        frames_info(&self.0).map_or(Pixel::None, |(_, pixel)| pixel)
+    }
+
+    /// Materialize a host frame on demand.
+    ///
+    /// # Errors
+    /// Returns the underlying transfer or frame property copy error.
+    pub fn download(&self) -> Result<ffmpeg::frame::Video> {
+        let mut host = ffmpeg::frame::Video::empty();
+        transfer_hwframe_to_host(&self.0, &mut host)?;
+        Ok(host)
+    }
+
+    /// Retain the *same* device context, not a newly created context on an
+    /// ordinal that might refer to the same physical device.
+    ///
+    /// # Errors
+    /// Returns a hardware context error when a device ref cannot be acquired.
+    pub fn device(&self) -> Result<HwDeviceContext> {
+        // SAFETY: the AVFrame owns its pool which owns this device ref. An
+        // additional reference is independently owned by the returned handle.
+        #[allow(clippy::cast_ptr_alignment)]
+        let ptr = unsafe {
+            let frame = self.0.as_ptr();
+            let pool = (*(*frame).hw_frames_ctx)
+                .data
+                .cast::<ffi::AVHWFramesContext>();
+            ffi::av_buffer_ref((*pool).device_ref)
+        };
+        let ptr = NonNull::new(ptr).ok_or(FfmpegError::HwContext(ffmpeg::Error::Bug))?;
+        Ok(HwDeviceContext {
+            ptr,
+            kind: HwDeviceKind::Cuda,
+        })
+    }
+
+    /// Clone only libav buffer references, never the device planes.
+    ///
+    /// # Errors
+    /// Returns an error when libav cannot allocate frame references.
+    pub fn try_reference(&self) -> Result<Self> {
+        let mut out = ffmpeg::frame::Video::empty();
+        // SAFETY: `out` and the source are distinct live AVFrames. The new
+        // ref retains buffers, not copies; C does not retain frame pointers.
+        let rc = unsafe { ffi::av_frame_ref(out.as_mut_ptr(), self.0.as_ptr()) };
+        hw_result(rc)?;
+        Ok(Self(out))
+    }
+
+    pub(crate) fn reference_at(&self, pts: i64) -> Result<ffmpeg::frame::Video> {
+        let mut out = self.try_reference()?.0;
+        out.set_pts(Some(pts));
+        out.set_kind(ffmpeg::picture::Type::None);
+        Ok(out)
+    }
+}
+
+fn frames_info(frame: &ffmpeg::frame::Video) -> Option<(*mut u8, Pixel)> {
+    // SAFETY: the live AVFrame owns its frames context (when present), which
+    // in turn owns its device ref. Only immutable fields are read here.
+    #[allow(clippy::cast_ptr_alignment)]
+    unsafe {
+        let frames = (*frame.as_ptr()).hw_frames_ctx.as_ref()?;
+        let ctx = frames.data.cast::<ffi::AVHWFramesContext>().as_ref()?;
+        let device = ctx.device_ref.as_ref()?;
+        (ctx.format == Pixel::CUDA.into()).then(|| (device.data, ctx.sw_format.into()))
+    }
+}
+
+fn hw_result(rc: i32) -> Result<()> {
+    if rc < 0 {
+        Err(FfmpegError::HwContext(ffmpeg::Error::from(rc)))
+    } else {
+        Ok(())
+    }
+}
+
 /// Whether a decoded frame is a CUDA hardware surface (pixel format
 /// [`Pixel::CUDA`]) — i.e. its pixels live in device memory and must be
 /// downloaded with [`transfer_hwframe_to_host`] before the host pipeline can
@@ -282,15 +469,10 @@ pub fn transfer_hwframe_to_host(
     if rc < 0 {
         return Err(FfmpegError::HwContext(ffmpeg::Error::from(rc)));
     }
-    // Carry the timestamps across the download so the decode loop's PTS handling
-    // sees the same values it would from a software frame.
-    dst.set_pts(src.pts());
-    // SAFETY: both pointers are valid `AVFrame`s for the duration of the call;
-    // `best_effort_timestamp` is a plain scalar field copy, no ownership effects.
-    unsafe {
-        (*dst.as_mut_ptr()).best_effort_timestamp = (*src.as_ptr()).best_effort_timestamp;
-    }
-    Ok(())
+    add_count(&D2H_BYTES, image_bytes(dst));
+    // SAFETY: both frames are live and distinct. Libav copies or refs frame
+    // properties (not pixels), including color, timestamps and A53 side data.
+    hw_result(unsafe { ffi::av_frame_copy_props(dst.as_mut_ptr(), src.as_ptr()) })
 }
 
 impl Drop for HwDeviceContext {
@@ -385,6 +567,61 @@ impl HwFramesContext {
         Ok(handle)
     }
 
+    /// Attach this pool to an unopened encoder and configure opaque CUDA input.
+    pub(crate) fn attach_to_encoder(
+        &self,
+        ctx: &mut ffmpeg::codec::encoder::video::Video,
+    ) -> Result<()> {
+        // SAFETY: this is an unopened, exclusively borrowed encoder. On
+        // success its context owns the additional pool reference.
+        unsafe {
+            let raw = ctx.as_mut_ptr();
+            if !(*raw).hw_frames_ctx.is_null() {
+                return Err(FfmpegError::FrameMismatch(
+                    "encoder already has a hardware pool",
+                ));
+            }
+            let frames = ffi::av_buffer_ref(self.as_raw());
+            if frames.is_null() {
+                return Err(FfmpegError::HwContext(ffmpeg::Error::Bug));
+            }
+            (*raw).hw_frames_ctx = frames;
+        }
+        ctx.set_format(Pixel::CUDA);
+        Ok(())
+    }
+
+    pub(crate) fn accepts(&self, surface: &CudaDecodedSurface) -> bool {
+        // SAFETY: the live pool owns its device. No writes or raw refs escape.
+        #[allow(clippy::cast_ptr_alignment)]
+        let device = unsafe {
+            let ctx = (*self.as_raw()).data.cast::<ffi::AVHWFramesContext>();
+            (*(*ctx).device_ref).data
+        };
+        surface.dimensions() == (self.spec.width, self.spec.height)
+            && frames_info(&surface.0) == Some((device, self.spec.sw_format))
+    }
+
+    pub(crate) fn upload(&self, host: &ffmpeg::frame::Video) -> Result<ffmpeg::frame::Video> {
+        if host.format() != self.spec.sw_format
+            || (host.width(), host.height()) != (self.spec.width, self.spec.height)
+        {
+            return Err(FfmpegError::FrameMismatch(
+                "host input does not match encoder pool",
+            ));
+        }
+        let mut dst = ffmpeg::frame::Video::empty();
+        // SAFETY: the context is initialized and dst is an owned empty frame.
+        hw_result(unsafe { ffi::av_hwframe_get_buffer(self.as_raw(), dst.as_mut_ptr(), 0) })?;
+        // SAFETY: dst owns hardware buffers; host is distinct and was checked
+        // for the exact software format and geometry this transfer expects.
+        hw_result(unsafe { ffi::av_hwframe_transfer_data(dst.as_mut_ptr(), host.as_ptr(), 0) })?;
+        add_count(&H2D_BYTES, image_bytes(host));
+        // SAFETY: both frames remain valid, and only dst is written.
+        hw_result(unsafe { ffi::av_frame_copy_props(dst.as_mut_ptr(), host.as_ptr()) })?;
+        Ok(dst)
+    }
+
     /// The spec this pool was created with.
     #[must_use]
     pub const fn spec(&self) -> HwFramesSpec {
@@ -417,4 +654,48 @@ impl Drop for HwFramesContext {
 /// stays correct across versions.
 fn pixel_to_av(format: Pixel) -> ffi::AVPixelFormat {
     format.into()
+}
+
+#[cfg(test)]
+mod cuda_tests {
+    use super::*;
+    use ffmpeg::frame::Video;
+
+    #[test]
+    fn cuda_logical_bytes_exclude_stride_padding_and_count_chroma() {
+        let _ = crate::decode::ensure_initialized();
+        let nv12 = Video::new(Pixel::NV12, 18, 10);
+        let p010 = Video::new(Pixel::P010LE, 18, 10);
+        assert!(nv12.stride(0) > 18);
+        assert_eq!(image_bytes(&nv12), 270);
+        assert_eq!(image_bytes(&p010), 540);
+    }
+
+    #[test]
+    fn cuda_failed_download_does_not_count_or_return_pixels() {
+        let mut host = Video::empty();
+        let input = Video::new(Pixel::NV12, 32, 32);
+        let before = cuda_transfer_snapshot();
+        assert!(transfer_hwframe_to_host(&input, &mut host).is_err());
+        assert_eq!(cuda_transfer_snapshot(), before);
+        assert!(CudaDecodedSurface::take_from(input).is_none());
+    }
+
+    #[test]
+    fn cuda_format_callback_does_not_select_lossy_host_fallback() {
+        use ffi::AVPixelFormat::{AV_PIX_FMT_CUDA, AV_PIX_FMT_NONE, AV_PIX_FMT_NV12};
+        let offered = [AV_PIX_FMT_NV12, AV_PIX_FMT_CUDA, AV_PIX_FMT_NONE];
+        let only_host = [AV_PIX_FMT_NV12, AV_PIX_FMT_NONE];
+        // SAFETY: both borrowed arrays have the required NONE terminator.
+        unsafe {
+            assert_eq!(
+                select_cuda(std::ptr::null_mut(), offered.as_ptr()),
+                AV_PIX_FMT_CUDA
+            );
+            assert_eq!(
+                select_cuda(std::ptr::null_mut(), only_host.as_ptr()),
+                AV_PIX_FMT_NONE
+            );
+        }
+    }
 }

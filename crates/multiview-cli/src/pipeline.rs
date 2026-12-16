@@ -4600,6 +4600,7 @@ impl Pipeline {
         let open = live_opener(
             self.rendition_configs.clone(),
             self.rendition_formats.clone(),
+            Arc::clone(&stores),
         );
         let reformat_open =
             reformat_opener(self.encode_cfg.clone(), self.rendition_configs.clone());
@@ -7190,6 +7191,15 @@ impl Pipeline {
         let egress_out = egress_result?;
 
         let dropped_count = dropped.load(Ordering::Acquire);
+        if cuda_resident_enabled() {
+            let crossings = multiview_ffmpeg::hwframe::cuda_transfer_snapshot();
+            tracing::info!(
+                cuda_explicit_d2h_bytes = crossings.device_to_host_bytes,
+                cuda_explicit_h2d_bytes = crossings.host_to_device_bytes,
+                cuda_resident_submissions = crossings.resident_submissions,
+                "CUDA frame transfers (process cumulative; excludes implicit copies)"
+            );
+        }
         let report = PipelineReport {
             frames: outcome.ticks,
             cadence: self.cadence,
@@ -9080,7 +9090,7 @@ fn reformat_opener(
         cfg.audio = None;
         let encoder = VideoRenditionEncoder::new(&cfg).map_err(|e| e.to_string())?;
         let live: Box<dyn crate::output_routing::LiveEncoder> =
-            Box::new(PipelineVideoWorker(encoder));
+            Box::new(PipelineVideoWorker(encoder, None));
         // Program, Clean and a routed layout are canvas-sized pictures (#368);
         // a non-canvas base format converts on the new key's own worker.
         let canvas_bus = matches!(
@@ -9277,6 +9287,96 @@ fn passthrough_opener(
     })
 }
 
+// Opt-in routed-source experiment: only the exact immutable image selected by
+// the existing aux feed is eligible. Host canvas, composites and every derived
+// image retain their existing path. No lookups or CUDA work run on the clock.
+const CUDA_RESIDENT_ENV: &str = "CONSPECT_CUDA_RESIDENT";
+const CUDA_SOURCE_LEASES: usize = 4;
+type CudaSurface = multiview_ffmpeg::hwframe::CudaDecodedSurface;
+type CudaPicture<T> = (std::sync::Weak<Nv12Image>, T);
+
+struct CudaSourcePictures<T = CudaSurface> {
+    ordinal: Option<String>,
+    pictures: std::collections::VecDeque<CudaPicture<T>>,
+}
+
+type CudaPictureSlot = std::sync::Mutex<CudaSourcePictures>;
+type CudaPictureRegistry =
+    std::sync::Mutex<std::collections::HashMap<usize, std::sync::Weak<CudaPictureSlot>>>;
+type CudaTileStore = multiview_framestore::TileStore<Nv12Image>;
+static CUDA_PICTURES: std::sync::OnceLock<CudaPictureRegistry> = std::sync::OnceLock::new();
+
+fn cuda_resident_enabled() -> bool {
+    cfg!(feature = "cuda") && std::env::var(CUDA_RESIDENT_ENV).as_deref() == Ok("1")
+}
+
+fn cuda_source_registration(
+    store: &Arc<CudaTileStore>,
+    ordinal: Option<&str>,
+) -> Arc<CudaPictureSlot> {
+    let slot = Arc::new(CudaPictureSlot::new(CudaSourcePictures {
+        ordinal: ordinal.map(str::to_owned),
+        pictures: Default::default(),
+    }));
+    let registry = CUDA_PICTURES.get_or_init(Default::default);
+    let mut entries = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.retain(|_, entry| entry.strong_count() > 0);
+    entries.insert(Arc::as_ptr(store) as usize, Arc::downgrade(&slot));
+    slot
+}
+
+fn cuda_source_pictures(store: &Arc<CudaTileStore>) -> Option<Arc<CudaPictureSlot>> {
+    CUDA_PICTURES
+        .get()?
+        .try_lock()
+        .ok()?
+        .get(&(Arc::as_ptr(store) as usize))?
+        .upgrade()
+}
+
+impl<T> CudaSourcePictures<T> {
+    fn offer(&mut self, image: &Arc<Nv12Image>, surface: T) {
+        if self.pictures.len() == CUDA_SOURCE_LEASES {
+            self.pictures.pop_front();
+        }
+        self.pictures.push_back((Arc::downgrade(image), surface));
+    }
+
+    fn get(&self, image: &Arc<Nv12Image>) -> Option<&T> {
+        self.pictures.iter().rev().find_map(|(identity, surface)| {
+            std::ptr::eq(identity.as_ptr(), Arc::as_ptr(image)).then_some(surface)
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cuda_resident_lease_matches_one_picture_and_evicts_without_pinning_host() {
+    let picture = || {
+        Arc::new(
+            Nv12Image::solid(16, 16, 16, 128, 128, CanvasColor::default().output_tag()).unwrap(),
+        )
+    };
+    let mut leases = CudaSourcePictures {
+        ordinal: None,
+        pictures: Default::default(),
+    };
+    let original = picture();
+    leases.offer(&original, 0);
+    assert_eq!(leases.get(&Arc::clone(&original)), Some(&0));
+    assert!(leases.get(&picture()).is_none());
+    assert_eq!(Arc::strong_count(&original), 1);
+    for i in 1..=CUDA_SOURCE_LEASES {
+        let image = picture();
+        leases.offer(&image, i);
+        assert_eq!(leases.get(&image), Some(&i));
+    }
+    assert!(leases.get(&original).is_none());
+    assert_eq!(leases.pictures.len(), CUDA_SOURCE_LEASES);
+}
+
 /// The routing opener (ADR-0108, #342): opens a live encoder for a rendition
 /// settings index. A Program/Clean key at a non-canvas format converts on its
 /// own worker (never erroring: it repeats or blacks). A routed source/PVW
@@ -9284,14 +9384,51 @@ fn passthrough_opener(
 fn live_opener(
     configs: Vec<EncodeConfig>,
     formats: Vec<Option<crate::routing_aux::AuxFormat>>,
+    stores: crate::routing_aux::StoreLookup,
 ) -> crate::output_routing::BusOpenFn {
     Box::new(move |settings, bus| {
         let cfg = configs
             .get(settings)
             .ok_or_else(|| "unknown rendition settings".to_owned())?;
-        let encoder = VideoRenditionEncoder::new(cfg).map_err(|e| e.to_string())?;
-        let live: Box<dyn crate::output_routing::LiveEncoder> =
-            Box::new(PipelineVideoWorker(encoder));
+        let resident = match bus {
+            crate::routing_aux::PictureBus::Source(id)
+                if cuda_resident_enabled() && cfg.format == Pixel::NV12 && cfg.codec_name.ends_with("_nvenc") =>
+            {
+                stores(id).and_then(|store| cuda_source_pictures(&store)).and_then(|slot| {
+                    let device = {
+                        let pictures = slot.try_lock().ok()?;
+                        if cfg.cuda_ordinal != pictures.ordinal {
+                            return None;
+                        }
+                        let (host, surface) = pictures.pictures.back()?;
+                        if surface.dimensions() != (cfg.width, cfg.height)
+                            || cfg.color != Some(host.upgrade()?.color())
+                        {
+                            return None;
+                        }
+                        surface.device().ok()?
+                    };
+                    match VideoRenditionEncoder::new_on_cuda(cfg, &device) {
+                        Ok(encoder) => Some((encoder, slot)),
+                        Err(error) => {
+                            tracing::warn!(source = %id, %error, "resident NVENC open failed; using host input");
+                            None
+                        }
+                    }
+                })
+            }
+            _ => None,
+        };
+        let worker = match resident {
+            Some((encoder, pictures)) => {
+                PipelineVideoWorker(encoder, Some(Arc::downgrade(&pictures)))
+            }
+            None => PipelineVideoWorker(
+                VideoRenditionEncoder::new(cfg).map_err(|e| e.to_string())?,
+                None,
+            ),
+        };
+        let live: Box<dyn crate::output_routing::LiveEncoder> = Box::new(worker);
         // Program, Clean and a routed layout are canvas-sized pictures; a
         // non-canvas output format converts on the key's own worker.
         let canvas_bus = matches!(
@@ -9310,10 +9447,34 @@ fn live_opener(
 }
 
 /// The concrete encoder owned exclusively by one bounded rendition worker.
-struct PipelineVideoWorker(VideoRenditionEncoder);
+struct PipelineVideoWorker(
+    VideoRenditionEncoder,
+    Option<std::sync::Weak<CudaPictureSlot>>,
+);
 
 impl VideoEncodeWorker for PipelineVideoWorker {
     fn encode(&mut self, item: BakedTick) -> Result<Vec<EncodedPacket>, PipelineError> {
+        if let Some(slot) = self.1.as_ref().and_then(std::sync::Weak::upgrade) {
+            // Never hold the slot mutex across a GPU call. The ref pins only
+            // this selected surface while this worker submits it to libav.
+            let surface = slot.try_lock().ok().and_then(|pictures| {
+                pictures
+                    .get(&item.canvas)
+                    .and_then(|surface| surface.try_reference().ok())
+            });
+            if let Some(surface) = surface {
+                match self.0.try_encode_cuda_at(&surface, item.tick) {
+                    Ok(Some(packets)) => return Ok(packets),
+                    Ok(None) => {}
+                    Err(error) => {
+                        return Err(PipelineError::Output {
+                            kind: "resident-encode",
+                            reason: error.to_string(),
+                        })
+                    }
+                }
+            }
+        }
         let frame = nv12_to_decoded(&item.canvas)?;
         self.0
             .encode_frame_at(frame, item.tick)
@@ -9990,10 +10151,10 @@ fn consumer_main<D: WindowDelivery>(
                 Box::new(crate::format_convert::ConvertedWorker::new(
                     slot,
                     format,
-                    Box::new(PipelineVideoWorker(encoder)),
+                    Box::new(PipelineVideoWorker(encoder, None)),
                 ))
             }
-            None => Box::new(PipelineVideoWorker(encoder)),
+            None => Box::new(PipelineVideoWorker(encoder, None)),
         };
         let worker = RenditionWorker::spawn(
             key,
@@ -21352,18 +21513,19 @@ fn open_and_stream(
     // (ADR-0058 §3, #391); without it the asset plays opaque, as today.
     let vp9_alpha =
         media_alpha::vp9_alpha_decoder(&plan.id, plan.player.is_some(), &input, stream_index);
+    let resident = cuda_resident_enabled() && want_hw && plan.player.is_none();
+    let open_decoder = if resident {
+        StreamVideoDecoder::new_preferring_resident_at
+    } else {
+        StreamVideoDecoder::new_preferring_hw_at
+    };
+    let cuda_pictures = resident.then(|| cuda_source_registration(&plan.store, cuda_ordinal));
     let (decoder, used_hw) = match vp9_alpha
         .and_then(|name| media_alpha::open_named(&plan.id, params.clone(), time_base, name))
     {
         Some(decoder) => (decoder, false),
-        None => StreamVideoDecoder::new_preferring_hw_at(
-            params,
-            time_base,
-            want_hw,
-            cuda_ordinal,
-            display_resize,
-        )
-        .map_err(|e| e.to_string())?,
+        None => open_decoder(params, time_base, want_hw, cuda_ordinal, display_resize)
+            .map_err(|e| e.to_string())?,
     };
     // Feed the declared cadence so the decoder's genpts fallback advances at the
     // source's true rate (PAL 25, film 24, …) rather than an NTSC-shaped guess;
@@ -21640,9 +21802,11 @@ fn open_and_stream(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        while let Some(decoded) = match carried.pop_front() {
-            Some(frame) => Some(frame),
-            None => decoder.receive_frame().map_err(|e| e.to_string())?,
+        while let Some((decoded, surface)) = match carried.pop_front() {
+            Some(frame) => Some((frame, None)),
+            None => decoder
+                .receive_frame_with_cuda(|surface| surface)
+                .map_err(|e| e.to_string())?,
         } {
             if skip.drops(decoded.raw_pts) {
                 continue;
@@ -21655,7 +21819,20 @@ fn open_and_stream(
             // captions are intermittent and must never stall ingest (#1/#2/#10).
             #[cfg(feature = "overlay")]
             pump_embedded_cc(plan, embedded_cc.as_mut(), &decoded);
-            let image = to_tile.convert(&decoded.frame, tag)?;
+            let image = Arc::new(to_tile.convert(&decoded.frame, tag)?);
+            // Match the unchanged identity TileScaler branch. No retag of
+            // different primaries/range, interlacing or host resize can enter.
+            if let (Some(slot), Some(surface)) = (&cuda_pictures, surface) {
+                if decoded.meta.color == tag
+                    && !decoded.frame.is_interlaced()
+                    && surface.software_format() == Pixel::NV12
+                    && surface.dimensions() == (image.width(), image.height())
+                {
+                    if let Ok(mut pictures) = slot.try_lock() {
+                        pictures.offer(&image, surface);
+                    }
+                }
+            }
             // Normalize the RAW source-tick PTS onto the unified monotonic
             // nanosecond timeline (invariant #3) before pacing/publish; a frame
             // with no usable PTS or a degenerate timebase falls back to the
@@ -21745,7 +21922,7 @@ fn open_and_stream(
                 pacer.publish_time(pts)
             };
             plan.store.publish_arc_with_source_time(
-                Arc::new(image),
+                image,
                 at,
                 Some(multiview_framestore::tile::SourceFrameTime {
                     event_clock,
@@ -23361,7 +23538,7 @@ fn publish_live_frame_for(
     lifecycle: u64,
     store: &multiview_framestore::TileStore<Nv12Image>,
     slot: &LiveAnchorSlot,
-    image: Nv12Image,
+    image: impl Into<Arc<Nv12Image>>,
     at: MediaTime,
     source_pts: MediaTime,
     anchor: Option<(MediaTime, Option<i64>)>,
@@ -23374,7 +23551,7 @@ fn publish_live_frame_for(
         return false;
     }
     store.publish_arc_with_source_time(
-        Arc::new(image),
+        image.into(),
         at,
         Some(multiview_framestore::tile::SourceFrameTime {
             event_clock,

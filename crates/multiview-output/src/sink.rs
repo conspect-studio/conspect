@@ -606,6 +606,7 @@ pub struct VideoRenditionEncoder {
     tick: i64,
     finished: bool,
     no_reorder: bool,
+    resident_send_failed: bool,
 }
 
 impl VideoRenditionEncoder {
@@ -614,6 +615,25 @@ impl VideoRenditionEncoder {
     /// # Errors
     /// Returns an error if the video encoder is unavailable or invalid.
     pub fn new(config: &EncodeConfig) -> Result<Self> {
+        Self::open(config, None)
+    }
+
+    /// Open a resident encoder on the decoder's device. Host fallback uses
+    /// explicit uploads in the same session, so encoder state and PTS survive.
+    ///
+    /// # Errors
+    /// Returns an error if the resident encoder cannot open.
+    pub fn new_on_cuda(
+        config: &EncodeConfig,
+        device: &multiview_ffmpeg::HwDeviceContext,
+    ) -> Result<Self> {
+        Self::open(config, Some(device))
+    }
+
+    fn open(
+        config: &EncodeConfig,
+        device: Option<&multiview_ffmpeg::HwDeviceContext>,
+    ) -> Result<Self> {
         config.validate()?;
         let pairs: &[(&str, &str)] =
             // `forced-idr=1` (ADR-0108 §4.2): a forced keyframe (a route move,
@@ -647,7 +667,12 @@ impl VideoRenditionEncoder {
             };
         let options = multiview_ffmpeg::CodecOptions::from_pairs(pairs)
             .map_err(|e| Error::Output(e.to_string()))?;
-        let encoder = VideoEncoder::new_with_options(&config.target(), &options).map_err(ff)?;
+        let target = config.target();
+        let encoder = match device {
+            Some(device) => VideoEncoder::new_on_cuda(&target, &options, device),
+            None => VideoEncoder::new_with_options(&target, &options),
+        }
+        .map_err(ff)?;
         let params = StreamCodecParameters::from_encoder(&encoder);
         let time_base = encoder.time_base();
         let no_reorder = encoder.no_reorder_proven();
@@ -659,6 +684,7 @@ impl VideoRenditionEncoder {
             tick: 0,
             finished: false,
             no_reorder,
+            resident_send_failed: false,
         })
     }
 
@@ -722,6 +748,43 @@ impl VideoRenditionEncoder {
         frame: DecodedVideoFrame,
         tick: u64,
     ) -> Result<Vec<EncodedPacket>> {
+        let pts = self.validate_tick(tick)?;
+        let prepared = self.converter.prepare(frame.frame, pts)?;
+        self.encoder.send_frame(&prepared).map_err(ff)?;
+        self.tick = pts.saturating_add(1);
+        self.drain()
+    }
+
+    /// Submit the same selected picture without a host upload when eligible.
+    /// A miss leaves the tick unchanged for `encode_frame_at` to submit.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid tick or packet drain failure. A rejected
+    /// resident submission disables further direct submissions on this session
+    /// and lets the caller use its host picture for the same tick.
+    pub fn try_encode_cuda_at(
+        &mut self,
+        surface: &multiview_ffmpeg::hwframe::CudaDecodedSurface,
+        tick: u64,
+    ) -> Result<Option<Vec<EncodedPacket>>> {
+        let pts = self.validate_tick(tick)?;
+        if self.resident_send_failed {
+            return Ok(None);
+        }
+        match self.encoder.try_send_cuda(surface, pts) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(error) => {
+                self.resident_send_failed = true;
+                tracing::warn!(%error, "NVENC rejected resident input; trying host upload");
+                return Ok(None);
+            }
+        }
+        self.tick = pts.saturating_add(1);
+        self.drain().map(Some)
+    }
+
+    fn validate_tick(&self, tick: u64) -> Result<i64> {
         if self.finished {
             return Err(Error::Output(
                 "video rendition encoder is finished".to_owned(),
@@ -735,10 +798,7 @@ impl VideoRenditionEncoder {
                 self.tick
             )));
         }
-        let prepared = self.converter.prepare(frame.frame, pts)?;
-        self.encoder.send_frame(&prepared).map_err(ff)?;
-        self.tick = pts.saturating_add(1);
-        self.drain()
+        Ok(pts)
     }
 
     /// Flush any delayed coded frames after the last input tick.
