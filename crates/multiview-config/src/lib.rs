@@ -416,7 +416,8 @@ pub struct DemandSettings {
     /// historical always-active default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automatic: Option<bool>,
-    /// Relative source-start concurrency priority. This does not guarantee running resources.
+    /// Default source `start_priority` within equal consumer ranks, higher first.
+    /// This does not guarantee running resources or change class reservations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i64>,
     /// Maximum number of source-start slots reserved from lower priority classes.

@@ -35,6 +35,11 @@ pub fn demand_config(config: &MultiviewConfig) -> DemandConfig {
         .collect();
     let mut tuned = DemandConfig {
         warm_sources,
+        source_priorities: config
+            .sources
+            .iter()
+            .filter_map(|source| source.start_priority.map(|rank| (source.id.clone(), rank)))
+            .collect(),
         ..DemandConfig::default()
     };
     if let Some(settings) = config.system.as_ref().and_then(|s| s.demand) {
@@ -127,6 +132,7 @@ pub(crate) fn apply_policy<T: Send + Sync + 'static>(
     manager: &multiview_engine::DemandManager<T>,
     source: &Source,
 ) {
+    manager.set_start_priority(&source.id, source.start_priority);
     manager.set_source_policy(
         &source.id,
         source.effective_activation() == multiview_config::SourceActivation::Warm,
@@ -647,6 +653,24 @@ activation = "always_active""#;
         let legacy = startup_demand_with_policy(&config, std::iter::empty(), false);
         assert!(legacy.contains_key("unused"));
         assert!(!legacy.contains_key("warm"));
+    }
+
+    #[test]
+    fn source_start_priority_is_policy_not_media() {
+        let base =
+            "[[sources]]\nid = \"cam\"\nkind = \"hls\"\nurl = \"https://example.test/w.m3u8\"";
+        let normal = config(base, "");
+        let edited = config(&format!("{base}\nstart_priority = 42"), "");
+        assert_eq!(edited.sources[2].id, "cam");
+        assert!(same_media(&normal.sources[2], &edited.sources[2]));
+        assert_eq!(
+            demand_config(&edited).source_priorities.get("cam"),
+            Some(&42)
+        );
+        assert_eq!(
+            serde_json::to_value(&edited.sources[2]).unwrap()["start_priority"],
+            42
+        );
     }
 
     #[test]

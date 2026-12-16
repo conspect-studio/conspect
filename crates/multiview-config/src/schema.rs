@@ -1126,6 +1126,10 @@ pub struct Source {
     /// always-on startup behaviour unless process-wide bus policy opts in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation: Option<SourceActivation>,
+    /// Higher starts first within one demand class. Defaults to
+    /// `system.demand.priority` (zero). Never upgrades preview to program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_priority: Option<i64>,
     /// Deserialise-only alias for documents written while this setting was
     /// `demand = { always_on = bool }`. Folded into [`Source::activation`] by
     /// [`Source::effective_activation`]; never written back.
@@ -1304,6 +1308,7 @@ impl Source {
             // Presentation and policy: never media.
             events: _,
             activation: _,
+            start_priority: _,
             demand: _,
             epg: _,
             playlist_metadata: _,

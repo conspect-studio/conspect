@@ -384,6 +384,8 @@ pub struct DemandConfig {
     /// Default admission priority for sources whose configured class has no
     /// explicit reservation.
     pub default_priority: i64,
+    /// Catalogue tie-breakers within equal contributor ranks. Higher first.
+    pub source_priorities: BTreeMap<String, i64>,
     /// Default protected starts, used with the synthetic always-on class.
     pub default_guaranteed_starts: usize,
     /// Whether the process-wide automatic policy idles sources not explicitly
@@ -430,6 +432,7 @@ impl Default for DemandConfig {
             guarantees: BTreeMap::new(),
             priorities: BTreeMap::new(),
             default_priority: 0,
+            source_priorities: BTreeMap::new(),
             default_guaranteed_starts: 0,
             automatic: false,
             warm_sources: BTreeSet::default(),
@@ -612,6 +615,7 @@ struct Entry<T> {
 struct ScheduledSource {
     id: Arc<str>,
     priority: i64,
+    peer_rank: i64,
     protected: bool,
     classes: BTreeSet<ConsumerClass>,
     reserve_priority: i64,
@@ -751,6 +755,8 @@ struct Timed<T> {
 }
 
 struct Book<T> {
+    // Independent of transient entries: idle retirement must not clear policy.
+    source_priorities: BTreeMap<String, i64>,
     entries: HashMap<Arc<str>, Entry<T>>,
     timed: HashMap<(Arc<str>, ConsumerTag), Timed<T>>,
     /// Standing leases keyed by `(owner, kind)`: an owner (a source id) holds
@@ -1000,12 +1006,13 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
     pub fn with_clock(
         registry: Arc<SourceRegistry<T>>,
         driver: Arc<dyn RailDriver<T>>,
-        config: DemandConfig,
+        mut config: DemandConfig,
         clock: DemandClock,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 book: Mutex::new(Book {
+                    source_priorities: std::mem::take(&mut config.source_priorities),
                     entries: HashMap::new(),
                     timed: HashMap::new(),
                     pins: BTreeMap::new(),
@@ -1296,6 +1303,17 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
         self.replace_pins(owner, PinKind::Standing, pins, Some(warm));
     }
 
+    /// Change future start ordering, never restart or preempt running rails.
+    /// Set this before acquiring any new standing pins for the catalogue edit.
+    pub fn set_start_priority(&self, id: &str, priority: Option<i64>) {
+        let mut book = lock(&self.inner.book);
+        if let Some(priority) = priority {
+            book.source_priorities.insert(id.to_owned(), priority);
+        } else {
+            book.source_priorities.remove(id);
+        }
+    }
+
     /// Replace the standing leases owned by `owner`: every lease its own
     /// settings imply (its `always_on` activation, its armed automation's
     /// watched and replacement sources), as one complete set. New leases are
@@ -1353,6 +1371,7 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
         let (pins, timed) = {
             let mut book = lock(&self.inner.book);
             lock(&self.inner.warm_sources).remove(id);
+            book.source_priorities.remove(id);
             let keys: Vec<(String, PinKind)> = book
                 .pins
                 .range((id.to_owned(), PinKind::Standing)..=(id.to_owned(), PinKind::Manual))
@@ -1693,6 +1712,14 @@ fn schedule_sources<T>(
             ScheduledSource {
                 id: Arc::clone(id),
                 priority,
+                peer_rank: if starting {
+                    book.source_priorities
+                        .get(id.as_ref())
+                        .copied()
+                        .unwrap_or(config.default_priority)
+                } else {
+                    0
+                },
                 protected,
                 classes,
                 reserve_priority,
@@ -1704,6 +1731,7 @@ fn schedule_sources<T>(
         b.protected
             .cmp(&a.protected)
             .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| b.peer_rank.cmp(&a.peer_rank))
             .then_with(|| a.id.cmp(&b.id))
     });
     schedule
@@ -2819,6 +2847,7 @@ mod tests {
             guarantees: BTreeMap::new(),
             priorities: BTreeMap::new(),
             default_priority: 0,
+            source_priorities: BTreeMap::new(),
             default_guaranteed_starts: 0,
             automatic: false,
             warm_sources: BTreeSet::default(),
@@ -2835,6 +2864,7 @@ mod tests {
         let preview = ScheduledSource {
             id: Arc::from("preview"),
             priority: 10,
+            peer_rank: 0,
             protected: false,
             classes: [ConsumerClass::Preview].into_iter().collect(),
             reserve_priority: 10,
@@ -2877,6 +2907,7 @@ mod tests {
     #[test]
     fn mixed_class_source_counts_once_per_reserved_class_and_class() {
         let mut book: Book<u8> = Book {
+            source_priorities: BTreeMap::new(),
             entries: HashMap::new(),
             timed: HashMap::new(),
             pins: BTreeMap::new(),
@@ -2915,6 +2946,7 @@ mod tests {
     fn backoff_or_exhausted_classes_do_not_hold_other_slots() {
         let now = Instant::now();
         let mut book: Book<u8> = Book {
+            source_priorities: BTreeMap::new(),
             entries: HashMap::new(),
             timed: HashMap::new(),
             pins: BTreeMap::new(),
@@ -3524,6 +3556,47 @@ mod tests {
             drop((audio, optional));
             manager.shutdown();
         }
+    }
+
+    #[test]
+    fn start_priority_orders_peers_only_and_hot_changes_replace_catalogue_values() {
+        let fake = Arc::new(Fake::default());
+        let driver: Arc<dyn RailDriver<u8>> = Arc::<Fake>::clone(&fake);
+        let mut cfg = config(0);
+        cfg.max_concurrent_starts = 1;
+        cfg.default_priority = 30;
+        cfg.source_priorities.insert("z-boot".into(), 31);
+        cfg.source_priorities.insert("b-reset".into(), i64::MAX);
+        cfg.source_priorities.insert("c-remove".into(), i64::MAX);
+        let manager = DemandManager::new(SourceRegistry::new(), driver, cfg);
+        manager.set_start_priority("b-reset", None);
+        manager.remove_source("c-remove");
+        let leases = ["a-low", "b-reset", "c-remove", "z-boot", "z-hot", "live"].map(|id| {
+            manager.acquire(
+                id,
+                Rails::VIDEO,
+                ConsumerTag::new(
+                    if id == "live" {
+                        ConsumerClass::VideoRoute
+                    } else {
+                        ConsumerClass::Preview
+                    },
+                    "slot",
+                ),
+                None,
+            )
+        });
+        manager.set_start_priority("live", Some(i64::MIN));
+        manager.set_start_priority("a-low", Some(29));
+        manager.set_start_priority("z-hot", Some(i64::MAX));
+        manager.start();
+        wait("six starts", || lock(&fake.start_order).len() >= 6);
+        assert_eq!(
+            &lock(&fake.start_order)[..6],
+            &["live", "z-hot", "z-boot", "b-reset", "c-remove", "a-low"]
+        );
+        drop(leases);
+        manager.shutdown();
     }
 
     #[test]

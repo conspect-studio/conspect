@@ -49,13 +49,13 @@ fn guide_only_change(previous: &serde_json::Value, next: &serde_json::Value) -> 
     }
 }
 
-/// Whether standing policy (automation rule or effective activation) differs:
-/// what keeps a source, or its replacement, running under demand.
+/// Whether the hub must refresh activation, automation pins or start ordering.
 fn policy_changed(previous: &serde_json::Value, next: &serde_json::Value) -> bool {
-    let activation = |body: &serde_json::Value| {
-        parse_stored_source(body).map(|source| source.declared_activation())
+    let policy = |body: &serde_json::Value| {
+        parse_stored_source(body)
+            .map(|source| (source.declared_activation(), source.start_priority))
     };
-    automation_changed(previous, next) || activation(previous) != activation(next)
+    automation_changed(previous, next) || policy(previous) != policy(next)
 }
 
 /// Whether `events.automation` differs between two stored source bodies.
@@ -203,6 +203,16 @@ pub(crate) async fn update_source_automation(
 mod guide_change_tests {
     use super::guide_only_change;
     use serde_json::json;
+
+    #[test]
+    fn priority_only_edits_and_resets_reach_the_hub_without_restarting_media() {
+        let normal = json!({"id":"cam", "kind":"bars"});
+        let ranked = json!({"id":"cam", "kind":"bars", "start_priority":-20});
+        for (old, new) in [(&normal, &ranked), (&ranked, &normal)] {
+            assert!(guide_only_change(old, new));
+            assert!(super::policy_changed(old, new));
+        }
+    }
 
     #[test]
     fn explicit_pin_is_a_hot_policy_edit_even_when_legacy_default_was_always_on() {
