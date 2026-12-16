@@ -1,0 +1,288 @@
+//! Media bus discovery and independent snapshots of a layout template.
+use std::collections::{BTreeMap, BTreeSet};
+
+use axum::extract::{Path, State};
+use axum::response::Response;
+use axum::Json;
+use multiview_config::LayoutDocument;
+use multiview_core::fabric::{Bus, Graph, Plane, Producer, Tap};
+use multiview_core::stream::{DataKind, StreamKind};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::auth::{authorize_object, Action, Principal};
+use crate::concurrency::IfMatch;
+use crate::error::{ControlError, ControlResult};
+use crate::repository::{LayoutInput, LAYOUT_KIND};
+use crate::state::AppState;
+
+struct Entry {
+    label: String,
+    consumers: BTreeSet<Bus>,
+    selectable: bool,
+}
+
+type Inventory = BTreeMap<Bus, Entry>;
+
+fn entry(label: String, selectable: bool) -> Entry {
+    Entry {
+        label,
+        selectable,
+        consumers: BTreeSet::new(),
+    }
+}
+
+fn source(id: &str) -> Bus {
+    Bus::local(Producer::Source { id: id.to_owned() }, Plane::Video)
+}
+
+fn plane(kind: StreamKind) -> Option<Plane> {
+    match kind {
+        StreamKind::Video => Some(Plane::Video),
+        StreamKind::Audio => Some(Plane::Audio),
+        StreamKind::Subtitle => Some(Plane::Subtitle),
+        StreamKind::Data(DataKind::Scte35) => Some(Plane::Event),
+        StreamKind::Data(_) => Some(Plane::Metadata),
+        StreamKind::Timecode(_) => Some(Plane::Timecode),
+        _ => None,
+    }
+}
+
+fn source_entries(state: &AppState, principal: &Principal) -> ControlResult<Inventory> {
+    let mut entries = Inventory::new();
+    let snapshot = state.engine.state.latest();
+    for id in super::patch::configured_sources(state)? {
+        if authorize_object(principal, &id).is_err() {
+            continue;
+        }
+        let default = source(&id);
+        entries.insert(default.clone(), entry(id.clone(), true));
+        let Some(snapshot) = &snapshot else {
+            continue;
+        };
+        let streams = match super::inputs::inventory_from_snapshot(snapshot, &id) {
+            Ok(inventory) => inventory.streams,
+            Err(ControlError::NotFound { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        for stream in streams {
+            let Some(plane) = plane(stream.kind) else {
+                continue;
+            };
+            let track = stream.id.to_string();
+            let bus = Bus {
+                plane,
+                track: Some(track.clone()),
+                tap: Tap::Original,
+                ..default.clone()
+            };
+            entries.insert(bus, entry(format!("{id} / {track}"), false));
+        }
+    }
+    Ok(entries)
+}
+
+/// Discover authorized addresses. `selectable` is specifically for layout video bindings.
+#[cfg_attr(feature="openapi", utoipa::path(get, path="/api/v1/buses", tag="patch",
+    responses((status=200,description="Bus addresses, labels, visible consumers and cell compatibility",body=Object))))]
+pub(crate) async fn inventory(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> ControlResult<Json<Value>> {
+    principal.role.require(Action::Read)?;
+    let mut entries = source_entries(&state, &principal)?;
+    let Json(layouts) = super::list_layouts(State(state.clone()), principal.clone()).await?;
+    for layout in layouts {
+        let Ok(doc) = LayoutDocument::from_body(&layout.body) else {
+            continue;
+        };
+        if doc
+            .cells
+            .iter()
+            .filter_map(|c| c.source.input_id.as_ref())
+            .any(|id| authorize_object(&principal, id).is_err())
+        {
+            continue;
+        }
+        let wall = Bus::local(
+            Producer::Layout {
+                id: layout.id.clone(),
+            },
+            Plane::Video,
+        );
+        entries.insert(wall.clone(), entry(layout.name.clone(), false));
+        for cell in doc.cells {
+            let bus = Bus::local(
+                Producer::Cell {
+                    layout: layout.id.clone(),
+                    cell: cell.id.clone(),
+                },
+                Plane::Video,
+            );
+            if let Some(input) = cell
+                .source
+                .input_id
+                .as_deref()
+                .and_then(|id| entries.get_mut(&source(id)))
+            {
+                input.consumers.insert(bus.clone());
+            }
+            let mut row = entry(format!("{} / {}", layout.name, cell.id), false);
+            row.consumers.insert(wall.clone());
+            entries.insert(bus, row);
+        }
+    }
+    add_outputs(&state, &principal, &mut entries)?;
+    let buses = entries.into_iter().map(|(address,row)| json!({"address":address,"label":row.label,"consumers":row.consumers,"selectable":row.selectable})).collect::<Vec<_>>();
+    Ok(Json(json!({"buses":buses})))
+}
+
+fn add_outputs(
+    state: &AppState,
+    principal: &Principal,
+    entries: &mut Inventory,
+) -> ControlResult<()> {
+    use crate::output_routing::RoutedFeed;
+    let live = state
+        .output_routing
+        .as_ref()
+        .and_then(|c| c.routing.snapshot());
+    let outputs = crate::boot_model::accepted_resources(state, "outputs")?
+        .map_or_else(|| state.outputs.list(), Ok)?;
+    for output in outputs {
+        let id = output.resource.id;
+        if !super::patch_output::may_patch_output(principal, &id) {
+            continue;
+        }
+        let Ok(body) = serde_json::from_value::<multiview_config::Output>(output.resource.body)
+        else {
+            continue;
+        };
+        let address = Bus::local(Producer::Output { id: id.clone() }, Plane::Video);
+        let feed = live
+            .as_ref()
+            .and_then(|l| l.outputs.get(&body.id()))
+            .and_then(|r| RoutedFeed::from_bus_name(&r.bus));
+        let upstream = match feed {
+            Some(RoutedFeed::Source(id)) => Some(source(&id)),
+            Some(RoutedFeed::Layout(id)) => Some(Bus::local(Producer::Layout { id }, Plane::Video)),
+            _ => None,
+        };
+        if let Some(row) = upstream.and_then(|key| entries.get_mut(&key)) {
+            row.consumers.insert(address.clone());
+        }
+        entries.insert(address, entry(id, false));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Instance {
+    name: String,
+    bindings: BTreeMap<String, Option<Bus>>,
+}
+
+fn invalid(reason: impl ToString) -> ControlError {
+    ControlError::Validation(reason.to_string())
+}
+
+fn bind(
+    body: &mut Value,
+    instance: &str,
+    mut bindings: BTreeMap<String, Option<Bus>>,
+    sources: &BTreeSet<String>,
+    principal: &Principal,
+) -> ControlResult<()> {
+    let mut graph = Graph::default();
+    let wall = Bus::local(
+        Producer::Layout {
+            id: instance.into(),
+        },
+        Plane::Video,
+    );
+    let cells = body
+        .get_mut("cells")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| invalid("template has no cells"))?;
+    for cell in cells {
+        let id = cell
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid("missing cell id"))?;
+        let binding = bindings
+            .remove(id)
+            .ok_or_else(|| invalid("supply exactly one binding for each cell"))?;
+        let target = Bus::local(
+            Producer::Cell {
+                layout: instance.into(),
+                cell: id.into(),
+            },
+            Plane::Video,
+        );
+        graph.connect(&wall, &target).map_err(invalid)?;
+        let replacement = if let Some(bus) = binding {
+            graph.connect(&target, &bus).map_err(invalid)?;
+            let Producer::Source { id } = &bus.producer else {
+                return Err(invalid("unsupported cell producer"));
+            };
+            authorize_object(principal, id)?;
+            if bus != source(id) || !sources.contains(id) {
+                return Err(invalid("unavailable video tap"));
+            }
+            json!({"input_id":id})
+        } else {
+            json!({})
+        };
+        *cell
+            .get_mut("source")
+            .ok_or_else(|| invalid("missing cell source"))? = replacement;
+    }
+    if !bindings.is_empty() {
+        return Err(invalid("unknown cell"));
+    }
+    graph.order().map_err(invalid)?;
+    LayoutDocument::from_body(body)
+        .and_then(|doc| doc.solve_named(instance))
+        .map_err(invalid)?;
+    Ok(())
+}
+
+/// Snapshot the template and replace all bindings in one desired-state transaction. Never takes to air.
+#[cfg_attr(feature="openapi", utoipa::path(post, path="/api/v1/layouts/{id}/instances/{instance}", tag="layouts",
+    params(("id"=String,Path,description="Template"),("instance"=String,Path,description="New layout"),("If-Match"=String,Header,description="Template ETag")),
+    request_body=Object, responses((status=201,description="Independent layout instance",body=crate::repository::Layout),(status=412,description="Template changed"),(status=422,description="Invalid cell bindings"))))]
+pub(crate) async fn instantiate(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((id, instance)): Path<(String, String)>,
+    etag: IfMatch,
+    Json(input): Json<Instance>,
+) -> ControlResult<Response> {
+    principal.role.require(Action::Read)?;
+    principal.role.require(Action::Write)?;
+    authorize_object(&principal, &id)?;
+    authorize_object(&principal, &instance)?;
+    let _mutation = state.lock_config_mutation().await;
+    let template = if let Some(desired) = super::authoritative_layouts(&state)? {
+        super::authoritative_layout(&desired, &id)?
+    } else {
+        state.repository.get_layout(&id)?
+    };
+    etag.require(LAYOUT_KIND, &id, template.version)?;
+    let mut body = template.layout.body;
+    let sources = super::patch::configured_sources(&state)?
+        .into_iter()
+        .collect();
+    bind(&mut body, &instance, input.bindings, &sources, &principal)?;
+    super::create_layout_locked(
+        &state,
+        &principal,
+        instance,
+        LayoutInput {
+            name: input.name,
+            body,
+        },
+    )
+    .await
+}

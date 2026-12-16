@@ -34,6 +34,7 @@ pub mod cloudflare;
 pub mod config;
 pub mod devices;
 pub mod discovery;
+pub mod fabric;
 pub(crate) mod fill_refresh;
 pub mod graphics;
 pub mod health;
@@ -320,6 +321,15 @@ async fn create_layout(
     principal.role.require(Action::Write)?;
     crate::auth::authorize_object(&principal, &id)?;
     let _mutation = state.lock_config_mutation().await;
+    create_layout_locked(&state, &principal, id, input).await
+}
+
+async fn create_layout_locked(
+    state: &AppState,
+    principal: &Principal,
+    id: String,
+    input: LayoutInput,
+) -> ControlResult<Response> {
     if state.boot_model.is_none() {
         let versioned = state.repository.create_layout(&id, input)?;
         state.audit(
@@ -331,7 +341,7 @@ async fn create_layout(
         );
         return Ok(layout_response(StatusCode::CREATED, &versioned));
     }
-    let mut layouts = crate::boot_model::layout_library(&state)?;
+    let mut layouts = crate::boot_model::layout_library(state)?;
     if layouts.iter().any(|layout| layout.id == id) {
         return Err(ControlError::Validation(format!(
             "layout {id:?} already exists"
@@ -343,10 +353,10 @@ async fn create_layout(
         body: input.body,
     });
     let config: multiview_config::MultiviewConfig =
-        serde_json::from_value(crate::boot_model::current_desired_config(&state)?)
+        serde_json::from_value(crate::boot_model::current_desired_config(state)?)
             .map_err(|e| ControlError::Validation(format!("desired configuration: {e}")))?;
-    crate::boot_model::commit_desired(&state, config, layouts).await?;
-    let desired = authoritative_layouts(&state)?
+    crate::boot_model::commit_desired(state, config, layouts).await?;
+    let desired = authoritative_layouts(state)?
         .ok_or_else(|| ControlError::Repository("desired envelope was not published".into()))?;
     let versioned = authoritative_layout(&desired, &id)?;
     // Audit only after the mutation succeeded (who/what/when).
@@ -1240,6 +1250,8 @@ fn header_value(headers: &HeaderMap, name: header::HeaderName) -> Option<String>
 fn resource_router() -> Router<AppState> {
     Router::new()
         .route("/layouts", get(list_layouts))
+        .route("/buses", get(fabric::inventory))
+        .route("/layouts/{id}/instances/{instance}", post(fabric::instantiate))
         .route(
             "/layouts/{id}",
             get(get_layout)

@@ -19,6 +19,57 @@ fn layout_body(name: &str) -> serde_json::Value {
     json!({ "name": name, "body": { "canvas": { "w": 1920, "h": 1080 }, "cells": [] } })
 }
 
+#[tokio::test]
+async fn independent_bus_instances_require_complete_bindings_and_current_template() {
+    let h = harness();
+    let template = json!({"name":"Wall","body":{
+        "canvas":{"width":320,"height":240,"fps":"25/1"},"layout":{"kind":"absolute"},
+        "cells":[{"id":"hero","rect":{"x":0,"y":0,"w":1,"h":1},"source":{"input_id":"old"}}]
+    }});
+    let r = send(
+        &h.router,
+        post_json("/api/v1/layouts/wall", ADMIN_TOKEN, &template),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let make = |etag, bindings| {
+        let mut request = post_json(
+            "/api/v1/layouts/wall/instances/clean",
+            ADMIN_TOKEN,
+            &json!({"name":"Clean","bindings":bindings}),
+        );
+        request.headers_mut().insert(header::IF_MATCH, etag);
+        request
+    };
+    let valid = r.headers()[header::ETAG].clone();
+    assert_eq!(
+        send(
+            &h.router,
+            make("W/\"9\"".parse().unwrap(), json!({"hero":null}))
+        )
+        .await
+        .status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        send(&h.router, make(valid.clone(), json!({})))
+            .await
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let created = send(&h.router, make(valid, json!({"hero":null}))).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert_eq!(
+        body_json(created).await["body"]["cells"][0]["source"],
+        json!({})
+    );
+    let original = body_json(send(&h.router, get("/api/v1/layouts/wall", ADMIN_TOKEN)).await).await;
+    assert_eq!(original["body"], template["body"]);
+    let scoped = send(&h.router, get("/api/v1/buses", SCOPED_TOKEN)).await;
+    assert_eq!(scoped.status(), StatusCode::OK);
+    assert_eq!(body_json(scoped).await["buses"], json!([]));
+}
+
 /// BOLA ROW enumeration (OWASP API1, ADR-W005/ADR-W025): a layout is
 /// object-scoped by its OWN id (`get_layout` 403s an out-of-scope id), so
 /// `list_layouts` MUST filter ROWS to the principal's allowlist — by the same
