@@ -23603,7 +23603,7 @@
           },
           "source": {
             "type": "object",
-            "description": "A local default-track bus address from `GET /buses`, or a legacy feed.\nA mixer input: `{\"source\": id}`, `{\"layout\": id}` (a stored layout as\nan M/E source, #307: Read on it AND on every source its cells bind;\nit must solve on the running canvas with opaque cells and bind no other\nlayout or bus) or `\"none\"`; `{\"bus\": ..}` is refused. An output video slot 0:\n`{\"source\": id}`, `{\"layout\": id}` (a stored layout; Read on it AND on\nevery source its cells bind) or `{\"bus\": ..}`; audio slot 0: `\"follow\"`;\nan output subtitle slot: `{\"source\": id}` or `\"none\"`."
+            "description": "A local default-track bus address from `GET /buses`, or a legacy feed.\nA mixer input: `{\"source\": id}`, `{\"layout\": id}` (a stored layout as\nan M/E source, #307: Read on it AND on every source its cells bind;\nit must solve on the running canvas with opaque cells and bind no other\nlayout or bus) or `\"none\"`; `{\"bus\": ..}` is refused. An output video slot 0:\n`{\"source\": id}`, `{\"layout\": id}` (a stored layout; Read on it AND on\nevery source its cells bind) or `{\"bus\": ..}`; audio slot 0: `\"follow\"` or `{\"source\": id}`;\nan output subtitle slot: `{\"source\": id}` or `\"none\"`."
           }
         },
         "additionalProperties": false
@@ -23976,7 +23976,7 @@
           },
           "path": {
             "type": "string",
-            "description": "The path this crosspoint takes: `mixer-input`, `P0`, `P1`, `P2`, `P3`\n(§12.4), `follow` (an audio slot riding the video take) or\n`subtitle` (a subtitle slot's route-table re-point)."
+            "description": "The path this crosspoint takes: `mixer-input`, `P0`, `P1`, `P2`, `P3`\n(§12.4), `follow`, `audio` (independent source), or\n`subtitle` (a subtitle slot's route-table re-point)."
           },
           "refusal": {
             "oneOf": [

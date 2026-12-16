@@ -49,13 +49,14 @@ pub(super) fn patch_source(plane: &str, value: Value) -> Result<Value, &'static 
         || bus.tap != Tap::Auto
         || !matches!(
             (plane, bus.plane),
-            ("video", Plane::Video) | ("subtitle", Plane::Subtitle)
+            ("video", Plane::Video) | ("audio", Plane::Audio) | ("subtitle", Plane::Subtitle)
         )
     {
         return Err("unsupported patch tap or incompatible media plane");
     }
     match bus.producer {
         Producer::Source { id } => Ok(json!({"source":id})),
+        _ if plane == "audio" => Err("only source audio is routable by address"),
         Producer::Layout { id } => Ok(json!({"layout":id})),
         Producer::Mixer { id } => Ok(json!({"bus":id})),
         _ => Err("unsupported patch producer"),
@@ -83,6 +84,13 @@ fn source_entries(state: &AppState, principal: &Principal) -> ControlResult<Inve
         }
         let default = source(&id);
         entries.insert(default.clone(), entry(id.clone(), true));
+        entries.insert(
+            Bus {
+                plane: Plane::Audio,
+                ..default.clone()
+            },
+            entry(format!("{id} / audio"), false),
+        );
         let Some(snapshot) = &snapshot else {
             continue;
         };
@@ -298,7 +306,9 @@ fn bindings_schema() -> utoipa::openapi::schema::Schema {
         .item(utoipa::openapi::Ref::from_schema_name("Bus"))
         .item(ObjectBuilder::new().schema_type(Type::Null))
         .into();
-    ObjectBuilder::new().additional_properties(Some(value)).into()
+    ObjectBuilder::new()
+        .additional_properties(Some(value))
+        .into()
 }
 
 fn invalid(reason: impl Into<String>) -> ControlError {

@@ -8046,7 +8046,7 @@ export interface components {
              *     it must solve on the running canvas with opaque cells and bind no other
              *     layout or bus) or `"none"`; `{"bus": ..}` is refused. An output video slot 0:
              *     `{"source": id}`, `{"layout": id}` (a stored layout; Read on it AND on
-             *     every source its cells bind) or `{"bus": ..}`; audio slot 0: `"follow"`;
+             *     every source its cells bind) or `{"bus": ..}`; audio slot 0: `"follow"` or `{"source": id}`;
              *     an output subtitle slot: `{"source": id}` or `"none"`.
              */
             source: Record<string, never>;
@@ -8246,7 +8246,7 @@ export interface components {
             passthrough?: string | null;
             /**
              * @description The path this crosspoint takes: `mixer-input`, `P0`, `P1`, `P2`, `P3`
-             *     (§12.4), `follow` (an audio slot riding the video take) or
+             *     (§12.4), `follow`, `audio` (independent source), or
              *     `subtitle` (a subtitle slot's route-table re-point).
              */
             path: string;

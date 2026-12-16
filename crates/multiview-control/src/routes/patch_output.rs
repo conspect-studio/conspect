@@ -84,12 +84,54 @@ fn video_feed(xp: &PatchCrosspoint) -> Result<VideoFeed, Box<Response>> {
     }
 }
 
-/// Shape of an output request: one output, video slot 0 (required) and
-/// optionally audio slot 0 `follow`; nothing else.
+/// Single-output takes can move either medium or both. Atomic multi-output
+/// sets still only support video with optional follow: never drop a member.
+pub(super) struct SinglePatch {
+    output: String,
+    video: Option<VideoFeed>,
+    audio: Option<AudioFeed>,
+}
+
 pub(crate) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
+    let patch = single_shape(req)?;
+    let (Some(video), None | Some(AudioFeed::Follow)) = (patch.video, &patch.audio) else {
+        return Err(Box::new(problem(
+            422,
+            "slot-medium-mismatch",
+            "a set needs video with optional audio follow per output",
+        )));
+    };
+    Ok(OutputPatch {
+        output: patch.output,
+        video,
+        audio_follow: patch.audio.is_some(),
+    })
+}
+
+fn audio_feed(value: &Value) -> Result<AudioFeed, Box<Response>> {
+    if value.as_str() == Some("follow") {
+        return Ok(AudioFeed::Follow);
+    }
+    value
+        .as_object()
+        .filter(|fields| fields.len() == 1)
+        .and_then(|fields| fields.get("source"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(|id| AudioFeed::Source(id.to_owned()))
+        .ok_or_else(|| {
+            Box::new(problem(
+                422,
+                "slot-medium-mismatch",
+                "expected follow or a source audio bus",
+            ))
+        })
+}
+
+pub(super) fn single_shape(req: &PatchRequest) -> Result<SinglePatch, Box<Response>> {
     let mut output: Option<&str> = None;
     let mut video: Option<VideoFeed> = None;
-    let mut audio_follow = false;
+    let mut audio = None;
     for xp in &req.crosspoints {
         let d = &xp.destination;
         let Some(this) = d.output.as_deref() else {
@@ -137,22 +179,21 @@ pub(crate) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
                 video = Some(video_feed(xp)?);
             }
             "audio" => {
-                if slot != 0 || xp.source != Value::String("follow".to_owned()) {
+                if slot != 0 {
                     return Err(Box::new(problem(
                         422,
                         "slot-medium-mismatch",
-                        "audio slots are fixed by the output's configuration in this release; \
-                         only audio slot 0 with \"follow\" (it rides the video take) is patchable",
+                        "only audio slot 0 is patchable",
                     )));
                 }
-                if audio_follow {
+                if audio.is_some() {
                     return Err(Box::new(problem(
                         422,
                         "unknown-slot",
                         "audio slot 0 appears twice in one patch",
                     )));
                 }
-                audio_follow = true;
+                audio = Some(audio_feed(&xp.source)?);
             }
             "subtitle" => {
                 return Err(Box::new(problem(
@@ -170,17 +211,17 @@ pub(crate) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
             }
         }
     }
-    let (Some(output), Some(video)) = (output, video) else {
+    let Some(output) = output else {
         return Err(Box::new(problem(
             422,
             "unknown-slot",
             "an output patch needs its video slot 0 (audio slot 0 follow rides it)",
         )));
     };
-    Ok(OutputPatch {
+    Ok(SinglePatch {
         output: output.to_owned(),
         video,
-        audio_follow,
+        audio,
     })
 }
 
@@ -297,14 +338,95 @@ pub(crate) fn plan(
     }))
 }
 
+pub(super) fn single_plan(
+    state: &AppState,
+    principal: &Principal,
+    req: &PatchRequest,
+    patch: &SinglePatch,
+    layout: Option<&super::output_routing::LayoutRead>,
+) -> ControlResult<Result<PatchPlan, Response>> {
+    let mut result = if let Some(video) = &patch.video {
+        let linked = OutputPatch {
+            output: patch.output.clone(),
+            video: video.clone(),
+            audio_follow: matches!(patch.audio, Some(AudioFeed::Follow)),
+        };
+        match plan(state, principal, req, &linked, layout)? {
+            Ok(plan) => plan,
+            Err(response) => return Ok(Err(response)),
+        }
+    } else {
+        PatchPlan {
+            class: "class1",
+            can_take: true,
+            crosspoints: req
+                .crosspoints
+                .iter()
+                .map(|xp| PlannedCrosspoint {
+                    destination: xp.destination.clone(),
+                    path: "follow",
+                    passthrough: None,
+                    on_air: false,
+                    cost: None,
+                    refusal: None,
+                    note: None,
+                })
+                .collect(),
+        }
+    };
+    let Some(audio) = &patch.audio else {
+        return Ok(Ok(result));
+    };
+    let Some(control) = &state.output_routing else {
+        return Ok(Err(routing_unavailable()));
+    };
+    let output = super::output_routing::output_of(state, &patch.output)?.ok_or_else(|| {
+        ControlError::NotFound {
+            kind: "output",
+            id: patch.output.clone(),
+        }
+    })?;
+    let video = patch
+        .video
+        .as_ref()
+        .and_then(crate::output_routing::RoutedFeed::of);
+    let reason = match super::output_routing::resolve_audio(state, &output, audio)? {
+        Err((_, r)) => Some(refusal(&r.kind, r.detail)),
+        Ok(choice) => match control
+            .routing
+            .plan_audio(&output.id(), video.as_ref(), Some(&choice))
+        {
+            Ok(_) => None,
+            Err(PlanRefusal::OutputKindUnroutable) => Some(refusal(
+                "output-kind-unroutable",
+                "This output cannot switch feeds live",
+            )),
+            Err(_) => Some(refusal(
+                "audio-unsupported",
+                "This output cannot carry the requested audio",
+            )),
+        },
+    };
+    result.can_take &= reason.is_none();
+    for (xp, row) in req.crosspoints.iter().zip(&mut result.crosspoints) {
+        if xp.plane == "audio" {
+            if !matches!(audio, AudioFeed::Follow) {
+                row.path = "audio";
+            }
+            row.refusal.clone_from(&reason);
+        }
+    }
+    Ok(Ok(result))
+}
+
 /// Take an output patch through the slot-0 take machinery. `Ok(op)` is the
 /// operation id to answer `202 {operation_id, status:"accepted"}` with (a
 /// replay answers its own first operation).
-pub(crate) fn take(
+pub(super) fn take(
     state: &AppState,
     principal: &Principal,
     idem: &IdempotencyKey,
-    patch: &OutputPatch,
+    patch: &SinglePatch,
     layout: Option<&super::output_routing::LayoutRead>,
 ) -> ControlResult<Result<String, Response>> {
     if idem.0.as_deref().is_none_or(|k| k.trim().is_empty()) {
@@ -322,8 +444,8 @@ pub(crate) fn take(
             principal,
             idem,
             &patch.output,
-            Some(&patch.video),
-            patch.audio_follow.then_some(&AudioFeed::Follow),
+            patch.video.as_ref(),
+            patch.audio.as_ref(),
             layout,
         )? {
             SlotTake::Accepted(op) => Ok(op),

@@ -368,7 +368,7 @@ const NO_TRACKS: &str = "This output's transport cannot select a discrete audio 
 /// track, `audio-unsupported` 409 for a transport without tracks), with its
 /// plan refusal twin. Track inputs are authorized earlier, by
 /// [`authorize_track_inputs`].
-fn resolve_audio(
+pub(super) fn resolve_audio(
     state: &AppState,
     output: &multiview_config::Output,
     audio: &AudioFeed,

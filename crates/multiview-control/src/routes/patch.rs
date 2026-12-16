@@ -98,7 +98,7 @@ pub struct PatchCrosspoint {
     /// it must solve on the running canvas with opaque cells and bind no other
     /// layout or bus) or `"none"`; `{"bus": ..}` is refused. An output video slot 0:
     /// `{"source": id}`, `{"layout": id}` (a stored layout; Read on it AND on
-    /// every source its cells bind) or `{"bus": ..}`; audio slot 0: `"follow"`;
+    /// every source its cells bind) or `{"bus": ..}`; audio slot 0: `"follow"` or `{"source": id}`;
     /// an output subtitle slot: `{"source": id}` or `"none"`.
     #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub source: Value,
@@ -189,7 +189,7 @@ pub struct PlannedCrosspoint {
     /// The destination as requested.
     pub destination: PatchDestination,
     /// The path this crosspoint takes: `mixer-input`, `P0`, `P1`, `P2`, `P3`
-    /// (§12.4), `follow` (an audio slot riding the video take) or
+    /// (§12.4), `follow`, `audio` (independent source), or
     /// `subtitle` (a subtitle slot's route-table re-point).
     pub path: &'static str,
     /// For an output video slot fed by a source that is not P0: the first
@@ -711,12 +711,13 @@ pub(crate) async fn plan_request(
         return super::patch_set::plan_set(state, principal, req, &layouts);
     }
     if super::patch_output::has_output(req) {
-        let patch = match super::patch_output::shape(req) {
+        let patch = match super::patch_output::single_shape(req) {
             Ok(patch) => patch,
             Err(response) => return Ok(*response),
         };
         return Ok(
-            match super::patch_output::plan(state, principal, req, &patch, layouts.first())? {
+            match super::patch_output::single_plan(state, principal, req, &patch, layouts.first())?
+            {
                 Ok(plan) => (StatusCode::OK, Json(plan)).into_response(),
                 Err(response) => response,
             },
@@ -796,7 +797,7 @@ pub(crate) async fn take_patch(
         );
     }
     if super::patch_output::has_output(&req) {
-        let patch = match super::patch_output::shape(&req) {
+        let patch = match super::patch_output::single_shape(&req) {
             Ok(patch) => patch,
             Err(response) => return Ok(*response),
         };

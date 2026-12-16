@@ -1637,6 +1637,48 @@ fn bars() -> Value {
     json!({"source": "bars"})
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_audio_patch_authorizes_and_preserves_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let audio = |id: &str| {
+        json!({"plane":"audio", "destination":{"output":"output-1","slot":0},
+        "source":{"node":"local","plane":"audio","producer":{"kind":"source","id":id},"tap":{"stage":"auto"}}})
+    };
+    let forbidden = patch(vec![audio("secret-cam")]);
+    assert_eq!(
+        plan(&rig, TRACK_ONLY, forbidden.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        take(&rig, TRACK_ONLY, "split", forbidden).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let request = patch(vec![audio("bars")]);
+    let (status, body) = plan(&rig, TRACK_ONLY, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["can_take"], true);
+    assert_eq!(
+        take(&rig, TRACK_ONLY, "split", request).await.0,
+        StatusCode::ACCEPTED
+    );
+    let takes = rig.fake.takes();
+    assert_eq!(takes.len(), 1);
+    assert!(takes[0].video.is_none());
+    assert_eq!(takes[0].audio, Some(RoutedAudio::Source("bars".into())));
+    let linked = patch(vec![video("output-1", bars()), audio("secret-cam")]);
+    assert_eq!(
+        take(&rig, OPERATOR_TOKEN, "linked", linked).await.0,
+        StatusCode::ACCEPTED
+    );
+    let takes = rig.fake.takes();
+    assert!(takes[1].video.is_some());
+    assert_eq!(
+        takes[1].audio,
+        Some(RoutedAudio::Source("secret-cam".into()))
+    );
+}
+
 fn audio_follow(output: &str) -> Value {
     json!({ "plane": "audio", "destination": {"output": output, "slot": 0}, "source": "follow" })
 }
