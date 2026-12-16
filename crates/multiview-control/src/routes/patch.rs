@@ -675,7 +675,8 @@ pub(crate) async fn get_patch(
 /// fit the caller's caps); no change.
 #[cfg_attr(feature = "openapi", utoipa::path(post, path = "/api/v1/patch/plan", tag = "patch", request_body = PatchRequest,
     responses(
-        (status = 200, description = "The plan: a `PatchPlan`, or for an atomic set of two or more destinations a `SetPlan` that adds `set: {new_encoders, fits}` (#308).", body = PatchPlanResponseDoc),
+        (status = 200, description = "The plan: a `PatchPlan`, or for an atomic set of two or more destinations a `SetPlan` that adds `set: {new_encoders, fits}` (#308).", body = PatchPlanResponseDoc,
+            headers(("X-Cell-Plan" = String, description = "Present for resolved cell crosspoints. Echo this opaque value on take to check the reviewed selection and bindings. It neither grants access nor reserves capacity."))),
         (status = 403, description = "Not authorized for a destination (M/E object + Program scope; an output: object + output axis) or a source.", body = crate::problem::Problem),
         (status = 404, description = "Unknown output.", body = crate::problem::Problem),
         (status = 409, description = "`switcher-unavailable` or `routing-unavailable`.", body = crate::problem::Problem),
@@ -836,8 +837,10 @@ pub(crate) async fn plan_request(
 /// and limits; the outcome rides `route.output`), or an atomic set over many
 /// destinations (#308; outcome `patch.take`).
 #[cfg_attr(feature = "openapi", utoipa::path(post, path = "/api/v1/patch/take", tag = "patch", request_body = PatchRequest,
-    params(("Idempotency-Key" = String, Header, description = "Required; a replay answers the first 202.")),
+    params(("Idempotency-Key" = String, Header, description = "Required; a replay answers the first 202."),
+           ("X-Cell-Plan" = Option<String>, Header, description = "Echo once from POST /patch/plan to require the same crosspoints and cell owners. Omit for an unconditional binding read.")),
     responses(
+        (status = 412, description = "cell-plan-changed: the supplied review value is duplicated or no longer matches. Plan and review again before taking.", body = crate::problem::Problem, content_type = "application/problem+json"),
         (status = 202, description = "Accepted. A set of two or more destinations (#308) settles on `patch.take` (one delivery per destination, scoped by it); mixer inputs alone on `switcher.operation`; one output on `route.output`.", body = PatchAccepted),
         (status = 403, description = "Not authorized for a destination (M/E object + Program scope; an output: object AND output axis) or a source (a layout: its id and whole source closure) of ANY member; nothing is enqueued and no key is burned; a replayed key is re-authorized.", body = crate::problem::Problem),
         (status = 404, description = "Unknown output.", body = crate::problem::Problem),

@@ -19135,6 +19135,8 @@ export interface operations {
             /** @description The plan: a `PatchPlan`, or for an atomic set of two or more destinations a `SetPlan` that adds `set: {new_encoders, fits}` (#308). */
             200: {
                 headers: {
+                    /** @description Present for resolved cell crosspoints. Echo this opaque value on take to check the reviewed selection and bindings. It neither grants access nor reserves capacity. */
+                    "X-Cell-Plan"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -19194,6 +19196,8 @@ export interface operations {
             header: {
                 /** @description Required; a replay answers the first 202. */
                 "Idempotency-Key": string;
+                /** @description Echo once from POST /patch/plan to require the same crosspoints and cell owners. Omit for an unconditional binding read. */
+                "X-Cell-Plan"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -19238,6 +19242,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description cell-plan-changed: the supplied review value is duplicated or no longer matches. Plan and review again before taking. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             /** @description `slot-medium-mismatch`, `unknown-slot`, `unknown-source` (also: a mixer input's `{layout}` inside a multi-destination set), `unknown-feed` (an output slot's unknown layout or subtitle source) / `layout-not-admissible` (an output slot's or a mixer input's layout), missing Idempotency-Key, or not 1..=64 crosspoints (subtitle rules as on `/patch/plan`). A subtitle take re-points the output's subtitle route table at once; its outcome rides `route.output` as `subtitle:applied` or `subtitle:refused:not-in-run` (see the subtitle design note). */
@@ -21118,6 +21131,8 @@ export interface operations {
             /** @description The patch plan of the salvo's crosspoints (as `POST /patch/plan`): a `PatchPlan`, or a `SetPlan` with `set: {new_encoders, fits}` for two or more destinations. */
             200: {
                 headers: {
+                    /** @description Present for resolved cell crosspoints. Echo this opaque value on salvo take to check the saved salvo and bindings. It neither grants access nor reserves capacity. */
+                    "X-Cell-Plan"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -21186,7 +21201,10 @@ export interface operations {
                 /** @description The output head this recall targets, if scoped to one head. */
                 head?: string | null;
             };
-            header?: never;
+            header?: {
+                /** @description Echo once from this salvo's plan to check the saved salvo and resolved cell bindings. Omit for an unconditional binding read. */
+                "X-Cell-Plan"?: string | null;
+            };
             path: {
                 /** @description Salvo id to take. */
                 id: string;
@@ -21238,6 +21256,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description cell-plan-changed: the supplied review value is duplicated or no longer matches. Plan and review the salvo again. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             /** @description `switcher-owns-program`: a switcher M/E is declared and the salvo recalls a layout or cell sources (Program is the M/E bus; edit the stored layout with `PUT /api/v1/layouts/{id}` or use a switcher select). Refused before the Idempotency-Key is reserved. A salvo of only tally/UMD recalls is unaffected. */

@@ -384,8 +384,10 @@ impl utoipa::ToSchema for SalvoTakeAcceptedDoc {}
         post,
         path = "/api/v1/salvos/{id}/take",
         tag = "salvos",
-        params(("id" = String, Path, description = "Salvo id to take."), HeadQuery),
+        params(("id" = String, Path, description = "Salvo id to take."), HeadQuery,
+               ("X-Cell-Plan" = Option<String>, Header, description = "Echo once from this salvo's plan to check the saved salvo and resolved cell bindings. Omit for an unconditional binding read.")),
         responses(
+            (status = 412, description = "cell-plan-changed: the supplied review value is duplicated or no longer matches. Plan and review the salvo again.", body = crate::problem::Problem, content_type = "application/problem+json"),
             (status = 202, description = "Take accepted; outcome on the realtime stream. A salvo with only legacy recalls answers `AcceptedBody` (outcome `salvo.taken`). A patch salvo (#308) answers `{operation_id, status: \"accepted\", recall_operation_id?}`: its crosspoints are taken atomically through the `POST /patch/take` set path (outcome `patch.take`, for one destination too) and a legacy recall, when present, is submitted too (`recall_operation_id`).", body = SalvoTakeAcceptedDoc),
             (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not authorized to take (a patch salvo: every member's both ends are re-authorized under the caller's current grants).", body = crate::problem::Problem),
@@ -513,7 +515,8 @@ async fn take_patch_salvo(
         tag = "salvos",
         params(("id" = String, Path, description = "Salvo id to plan.")),
         responses(
-            (status = 200, description = "The patch plan of the salvo's crosspoints (as `POST /patch/plan`): a `PatchPlan`, or a `SetPlan` with `set: {new_encoders, fits}` for two or more destinations.", body = crate::routes::patch::PatchPlanResponseDoc),
+            (status = 200, description = "The patch plan of the salvo's crosspoints (as `POST /patch/plan`): a `PatchPlan`, or a `SetPlan` with `set: {new_encoders, fits}` for two or more destinations.", body = crate::routes::patch::PatchPlanResponseDoc,
+                headers(("X-Cell-Plan" = String, description = "Present for resolved cell crosspoints. Echo this opaque value on salvo take to check the saved salvo and bindings. It neither grants access nor reserves capacity."))),
             (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not authorized for the salvo or for a patch member's destination or source.", body = crate::problem::Problem),
             (status = 404, description = "No salvo with that id.", body = crate::problem::Problem),
