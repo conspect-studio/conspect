@@ -153,9 +153,9 @@ pub use rendition::{
     MAX_VIDEO_RENDITIONS_PER_PROGRAM,
 };
 pub use routing::{
-    AudioCrosspoint, AudioFeed, FollowAudio, OutputBus, OutputCrosspoint, OutputRef, RoutingRefs,
-    RoutingTable, StreamRef, StreamSelector, SubtitleCrosspoint, VideoCrosspoint, VideoFeed,
-    DEFAULT_MAX_OUTPUT_CLOCKS, MAIN_PROGRAM, MAX_OUTPUT_CLOCKS_LIMIT,
+    AudioCrosspoint, AudioFeed, CellFeed, FollowAudio, OutputBus, OutputCrosspoint, OutputRef,
+    RoutingRefs, RoutingTable, StreamRef, StreamSelector, SubtitleCrosspoint, VideoCrosspoint,
+    VideoFeed, DEFAULT_MAX_OUTPUT_CLOCKS, MAIN_PROGRAM, MAX_OUTPUT_CLOCKS_LIMIT,
 };
 pub use salvo::{
     PatchCrosspoint, PatchDestinationSpec, PatchOnAir, PatchSourceSpec, Salvo, SourceRecall,
@@ -2118,6 +2118,14 @@ impl MultiviewConfig {
                         xp.output
                     )));
                 }
+            }
+            // Do not boot an unresolved cell as Program. A live route needs
+            // both a revision fence and a lease on the resolved input.
+            VideoFeed::Cell(_) => {
+                return Err(ConfigError::Validation(format!(
+                    "output {:?}: a cell feed requires live layout resolution",
+                    xp.output
+                )))
             }
         }
         self.validate_output_audio_feed(xp)

@@ -303,13 +303,11 @@ pub(crate) async fn inventory(
         );
         entries.insert(wall.clone(), entry(layout.name.clone(), false));
         for (cell, owner) in bindings {
-            let bus = Bus::local(
-                Producer::Cell {
-                    layout: layout.id.clone(),
-                    cell: cell.to_owned(),
-                },
-                Plane::Video,
-            );
+            let bus = multiview_config::CellFeed {
+                layout: layout.id.clone(),
+                cell: cell.to_owned(),
+            }
+            .into_video_bus();
             if let Some(input) = owner.and_then(|id| entries.get_mut(&source(id))) {
                 input.consumers.insert(bus.clone());
             }
@@ -632,13 +630,11 @@ fn bind(
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("missing cell id"))?;
         let binding = bindings.remove(id);
-        let target = Bus::local(
-            Producer::Cell {
-                layout: instance.into(),
-                cell: id.into(),
-            },
-            Plane::Video,
-        );
+        let target = multiview_config::CellFeed {
+            layout: instance.into(),
+            cell: id.into(),
+        }
+        .into_video_bus();
         graph
             .connect(&wall, &target)
             .map_err(|e| invalid(e.to_string()))?;

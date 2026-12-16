@@ -104,6 +104,102 @@ video = { source = "bars" }
 }
 
 #[test]
+fn a_cell_feed_is_not_its_wall_or_the_current_camera() {
+    use multiview_config::CellFeed;
+    use multiview_core::fabric::{Bus, Plane, Producer};
+    let address = CellFeed {
+        layout: "東:news".into(),
+        cell: "a:b".into(),
+    };
+    let video: VideoFeed =
+        serde_json::from_value(serde_json::json!({"cell":{"layout":"東:news","cell":"a:b"}}))
+            .unwrap();
+    assert_eq!(video, VideoFeed::Cell(address.clone()));
+    assert_eq!(FollowAudio::of(&video), FollowAudio::Cell(address.clone()));
+    assert_eq!(
+        address.clone().into_video_bus(),
+        Bus::local(
+            Producer::Cell {
+                layout: address.layout.clone(),
+                cell: address.cell.clone()
+            },
+            Plane::Video
+        )
+    );
+    let key = video.picture_bus();
+    assert_eq!(CellFeed::from_bus_name(&key), Some(address.clone()));
+    assert_ne!(
+        key,
+        CellFeed {
+            layout: "東:news:a".into(),
+            cell: "b".into()
+        }
+        .picture_bus()
+    );
+    assert_ne!(key, VideoFeed::Layout(address.layout.clone()).picture_bus());
+    assert_ne!(key, VideoFeed::Source(address.cell.clone()).picture_bus());
+    for malformed in [
+        "aux:news",
+        "cell:0:abc",
+        "cell:01:ab",
+        "cell:+1:ab",
+        "cell:1:東b",
+        "cell:1:a",
+        "cell:99999999999999999999999:a",
+    ] {
+        assert!(CellFeed::from_bus_name(malformed).is_none(), "{malformed}");
+    }
+    assert!(serde_json::from_value::<VideoFeed>(
+        serde_json::json!({"cell":{"layout":"w","cell":"a","source":"spoof"}})
+    )
+    .is_err());
+    let wire = toml::to_string(&video).unwrap();
+    assert_eq!(toml::from_str::<VideoFeed>(&wire).unwrap(), video);
+}
+
+#[test]
+fn boot_refuses_an_unresolved_cell_instead_of_showing_program() {
+    let error = load(
+        r#"
+[[routing.output]]
+output = "restream"
+video = { cell = { layout = "W", cell = "left" } }
+"#,
+    )
+    .unwrap_err();
+    assert!(error.contains("requires live layout resolution"), "{error}");
+}
+
+#[test]
+fn cell_resolution_follows_the_named_binding_only_inside_its_own_wall() {
+    use multiview_config::{CellFeed, LayoutDocument};
+    let cell = CellFeed {
+        layout: "W".into(),
+        cell: "a".into(),
+    };
+    let mut body = serde_json::json!({
+        "canvas":{"width":640,"height":360,"fps":"25/1"}, "layout":{"kind":"absolute"},
+        "cells":[{"id":"a","source":{"input_id":"camera"}}, {"id":"b","source":{"input_id":"other"}}],
+        "audio":{"source":"other"}
+    });
+    let doc = LayoutDocument::from_body(&body).unwrap();
+    assert_eq!(cell.resolve("W", &doc).unwrap(), "camera");
+    assert!(cell.resolve("another", &doc).is_err());
+    body["cells"][0]["source"] = serde_json::json!({"input_id":"vt"});
+    body["cells"].as_array_mut().unwrap().reverse();
+    let edit = LayoutDocument::from_body(&body).unwrap();
+    assert_eq!(cell.resolve("W", &edit).unwrap(), "vt");
+    body["cells"][1]["source"] = serde_json::json!({});
+    assert!(cell
+        .resolve("W", &LayoutDocument::from_body(&body).unwrap())
+        .is_err());
+    body["cells"].as_array_mut().unwrap().pop();
+    assert!(cell
+        .resolve("W", &LayoutDocument::from_body(&body).unwrap())
+        .is_err());
+}
+
+#[test]
 fn unknown_source_feed_is_refused() {
     let err = load(
         r#"
