@@ -46,6 +46,8 @@ For NVENC renditions, a known rejection or unresolved CUDA ordinal instead fails
 
 On Linux CUDA builds, resolve the selected physical UUID against the CUDA driver's process-visible inventory off clock. Never pass an NVML index as a CUDA ordinal: a masked second GPU can be device zero. A missing driver, missing v2 UUID support, incomplete inventory, ambiguous or absent match leaves the ordinal unknown. This is not a MIG placement policy.
 
+In a GPU build, each new routed NVENC key, format replacement or temporary passthrough slate must revalidate the admitted device and ordinal on `routing-open`. No admitted device (including blind startup), lost identity, missing VRAM data, projected NV12 submission over memory headroom or a saturated engine refuses the new open. This deliberately does not block existing keys or charge a shared key again. The check is off clock and subject to the router's normal open deadline. It is a sampled preflight, not a reservation against concurrent users, delayed driver allocations or a system-wide session cap.
+
 ## Proof before release
 
 On clean EOF only, close live video inputs and drain their generation-checked tail events before draining base windows. Retain dispatcher bindings until those base windows close. Budget one shared routing shutdown grace, never a timeout per key; a worker that exceeds it is isolated rather than delaying healthy sinks indefinitely. This is not a per-tick wait. Verify exact packet indices on both a still-routed output and its Program sibling through the final tick.

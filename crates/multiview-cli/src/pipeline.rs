@@ -1553,6 +1553,24 @@ mod admission_target_tests {
     }
 
     #[test]
+    fn dynamic_nvenc_requires_the_same_device_and_fresh_headroom() {
+        let mut cfg = super::EncodeConfig::mpeg2(1920, 1080);
+        cfg.codec_name = "h264_nvenc".into();
+        cfg.cuda_ordinal = Some("1".into());
+        let idle = island(FakeTwoGpu::GPU1_UUID, 1, "1");
+        let hot = island(FakeTwoGpu::GPU0_UUID, 0, "0");
+        assert!(super::check_live_encoder(&cfg, &idle, &FakeTwoGpu).is_ok());
+        assert!(super::check_live_encoder(&cfg, &idle, &NullLoadPoller::new()).is_err());
+        cfg.cuda_ordinal = Some("0".into());
+        assert!(super::check_live_encoder(&cfg, &idle, &FakeTwoGpu).is_err());
+        assert!(super::check_live_encoder(&cfg, &hot, &FakeTwoGpu).is_err());
+        cfg.cuda_ordinal = None;
+        assert!(super::check_live_encoder(&cfg, &idle, &FakeTwoGpu).is_err());
+        cfg.codec_name = "mpeg2video".into();
+        assert!(super::check_live_encoder(&cfg, &hot, &NullLoadPoller::new()).is_ok());
+    }
+
+    #[test]
     fn live_decode_placement_admits_but_forces_software_when_the_island_has_no_ordinal() {
         // The idle P2000 PASSES the headroom/budget gate, but its LiveIsland
         // resolved no CUDA ordinal. On the live path the compositor island is
@@ -4796,18 +4814,29 @@ impl Pipeline {
             .iter()
             .map(|_| crate::output_routing::force_cell())
             .collect();
+        let gate = LiveEncoderGate {
+            #[cfg(feature = "gpu")]
+            island: self.live_island.load(),
+            #[cfg(feature = "gpu")]
+            source: Arc::new(std::sync::OnceLock::new()),
+        };
         let open = live_opener(
             self.rendition_configs.clone(),
             self.rendition_formats.clone(),
             Arc::clone(&stores),
+            gate.clone(),
         );
-        let reformat_open =
-            reformat_opener(self.encode_cfg.clone(), self.rendition_configs.clone());
+        let reformat_open = reformat_opener(
+            self.encode_cfg.clone(),
+            self.rendition_configs.clone(),
+            gate.clone(),
+        );
         let pass_hooks = crate::output_routing::PassHooks {
             open: passthrough_opener(
                 self.rendition_configs.clone(),
                 self.encode_cfg.cadence,
                 Arc::clone(&self.epoch_anchor),
+                gate,
             ),
             traits: Arc::new(|id: &str| {
                 crate::passthrough_tap::lookup(id)
@@ -9274,6 +9303,7 @@ const ROUTING_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 fn reformat_opener(
     base: EncodeConfig,
     configs: Vec<EncodeConfig>,
+    gate: LiveEncoderGate,
 ) -> crate::output_routing::ReformatOpenFn {
     Box::new(move |settings, bus| {
         // The encoder's input format follows the codec name; reuse the
@@ -9288,6 +9318,7 @@ fn reformat_opener(
         cfg.height = settings.height;
         cfg.bit_rate = settings.bit_rate;
         cfg.audio = None;
+        gate.check(&cfg)?;
         let encoder = VideoRenditionEncoder::new(&cfg).map_err(|e| e.to_string())?;
         let live: Box<dyn crate::output_routing::LiveEncoder> =
             Box::new(PipelineVideoWorker(encoder, None, Arc::default()));
@@ -9430,6 +9461,7 @@ fn passthrough_opener(
     configs: Vec<EncodeConfig>,
     cadence: Rational,
     origin: crate::timing_status::EpochAnchorSlot,
+    gate: LiveEncoderGate,
 ) -> crate::output_routing::PassOpenFn {
     use multiview_ffmpeg::idr::CodecKind;
     Box::new(move |req| {
@@ -9443,6 +9475,8 @@ fn passthrough_opener(
             multiview_output::passthrough::match_rules::PassCodec::Hevc => CodecKind::Hevc,
             _ => return Err("slot codec has no passthrough".to_owned()),
         };
+        // Even a short-lived format slate overlaps the on-air encoder.
+        gate.check(cfg)?;
         let black = Nv12Image::solid(
             cfg.width,
             cfg.height,
@@ -9577,6 +9611,72 @@ fn cuda_resident_lease_matches_one_picture_and_evicts_without_pinning_host() {
     assert_eq!(leases.pictures.len(), CUDA_SOURCE_LEASES);
 }
 
+/// Shared only by the serial routing-open thread. Neither the output clock
+/// nor an encoder worker performs driver discovery or samples GPU load.
+#[derive(Clone)]
+struct LiveEncoderGate {
+    #[cfg(feature = "gpu")]
+    island: Option<Arc<LiveIsland>>,
+    #[cfg(feature = "gpu")]
+    source: Arc<std::sync::OnceLock<Box<dyn multiview_hal::LoadSource + Send + Sync>>>,
+}
+
+impl LiveEncoderGate {
+    #[cfg_attr(
+        not(feature = "gpu"),
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "same opener contract with GPU placement compiled out"
+        )
+    )]
+    fn check(&self, config: &EncodeConfig) -> Result<(), String> {
+        #[cfg(feature = "gpu")]
+        if config.codec_name.ends_with("_nvenc") {
+            let island = self
+                .island
+                .as_ref()
+                .ok_or_else(|| "NVENC: no admitted island for a live open".to_owned())?;
+            let source = self
+                .source
+                .get_or_init(crate::system_metrics::default_load_source);
+            return check_live_encoder(config, island, source.as_ref());
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = (self, config);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn check_live_encoder(
+    cfg: &EncodeConfig,
+    island: &LiveIsland,
+    source: &dyn multiview_hal::LoadSource,
+) -> Result<(), String> {
+    if !cfg.codec_name.ends_with("_nvenc") {
+        return Ok(());
+    }
+    let load = source
+        .poll()
+        .into_iter()
+        .find(|load| load.device_id == island.device)
+        .ok_or_else(|| "NVENC: admitted device unavailable".to_owned())?;
+    let ordinal = source
+        .device_target(&load.device_id)
+        .and_then(|info| info.cuda_ordinal);
+    if ordinal.is_none() || ordinal != island.cuda_ordinal || ordinal != cfg.cuda_ordinal {
+        return Err("NVENC: admitted device identity changed".into());
+    }
+    if !crate::placement::live_encode_fits(
+        &load,
+        multiview_hal::Resolution::new(cfg.width, cfg.height),
+        cfg.cadence,
+    ) {
+        return Err("NVENC: not enough verified GPU headroom for a live encoder".into());
+    }
+    Ok(())
+}
+
 /// The routing opener (ADR-0108, #342): opens a live encoder for a rendition
 /// settings index. A Program/Clean key at a non-canvas format converts on its
 /// own worker (never erroring: it repeats or blacks). A routed source/PVW
@@ -9585,11 +9685,13 @@ fn live_opener(
     configs: Vec<EncodeConfig>,
     formats: Vec<Option<crate::routing_aux::AuxFormat>>,
     stores: crate::routing_aux::StoreLookup,
+    gate: LiveEncoderGate,
 ) -> crate::output_routing::BusOpenFn {
     Box::new(move |settings, bus| {
         let cfg = configs
             .get(settings)
             .ok_or_else(|| "unknown rendition settings".to_owned())?;
+        gate.check(cfg)?;
         let resident = match bus {
             crate::routing_aux::PictureBus::Source(id)
                 if cuda_resident_enabled() && cfg.format == Pixel::NV12 && cfg.codec_name.ends_with("_nvenc") =>

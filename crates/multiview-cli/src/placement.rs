@@ -223,6 +223,51 @@ fn nv12_bytes(size: Resolution) -> u64 {
     size.pixels().saturating_add(chroma)
 }
 
+/// Off-clock open of one additional encoder. Restrict candidates rather than
+/// using an operator pin (which would bypass the headroom check). Already
+/// running sessions are reflected in the sample, not new allocations.
+#[cfg(feature = "gpu")]
+pub(crate) fn live_encode_fits(
+    load: &DeviceLoad,
+    size: Resolution,
+    cadence: multiview_core::time::Rational,
+) -> bool {
+    use multiview_core::pixel::PixelFormat;
+    let Some((used, total)) = load.vram_used_bytes.zip(load.vram_total_bytes) else {
+        return false;
+    };
+    let Some(projected) = used.checked_add(nv12_bytes(size)) else {
+        return false;
+    };
+    let policy = PlacementPolicy::default();
+    let mut projected_load = load.clone();
+    projected_load.vram_used_bytes = Some(projected);
+    if projected_load
+        .vram_used_frac()
+        .is_none_or(|share| share > policy.headroom_ceiling)
+        || projected > total
+    {
+        return false;
+    }
+    let loads = std::slice::from_ref(load);
+    let demand = PipelineDemand::new(
+        cadence,
+        vec![multiview_hal::TileLoad::encode_at(size, cadence)],
+        size,
+        PixelFormat::Nv12,
+        nv12_bytes(size),
+        true,
+    );
+    multiview_hal::select_device(
+        &build_candidates(loads, size),
+        &demand,
+        loads,
+        &Pins::none(),
+        policy,
+    )
+    .is_ok()
+}
+
 fn picture_demand(
     cadence: multiview_core::time::Rational,
     canvas: Resolution,
@@ -742,6 +787,30 @@ gpu_budget_policy = "{policy}"
         // A vendor mismatch does not resolve.
         let wrong_vendor = DevicePin::new(PinVendor::Amd, "GPU-idle");
         assert!(resolve_device_pin(&wrong_vendor, &FakeTwoGpu).is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "gpu")]
+    fn live_encode_keeps_headroom_after_the_new_submission() {
+        let mut load = FakeTwoGpu.poll().remove(1);
+        let fits = |l: &DeviceLoad| {
+            live_encode_fits(
+                l,
+                Resolution::HD1080,
+                multiview_core::time::Rational::new(30, 1),
+            )
+        };
+        load.vram_total_bytes = Some(100_000_000);
+        load.vram_used_bytes = Some(81_880_000);
+        assert!(fits(&load));
+        load.vram_used_bytes = Some(81_900_000);
+        assert!(!fits(&load));
+        load.vram_used_bytes = Some(0);
+        load.enc_util_frac = Some(0.97);
+        assert!(!fits(&load));
+        load.enc_util_frac = Some(0.1);
+        load.vram_total_bytes = None;
+        assert!(!fits(&load));
     }
 
     #[test]
