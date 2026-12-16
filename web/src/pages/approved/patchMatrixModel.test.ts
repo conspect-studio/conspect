@@ -182,6 +182,9 @@ describe('outputSlotCell', () => {
 });
 
 describe('sourceOfRow', () => {
+  it('never substitutes Program for an unsupported address', () => {
+    expect(sourceOfRow('bus:unknown')).toBeUndefined();
+  });
   it('builds a bus source', () => { expect(sourceOfRow('bus:program')).toEqual({ bus: 'program' }); });
   it('builds a layout source', () => { expect(sourceOfRow('layout:news-one')).toEqual({ layout: 'news-one' }); });
   it('builds a plain source', () => { expect(sourceOfRow('source:cam-1')).toEqual({ source: 'cam-1' }); });

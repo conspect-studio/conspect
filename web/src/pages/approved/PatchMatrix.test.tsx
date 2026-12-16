@@ -153,6 +153,19 @@ function renderMatrix() {
 }
 
 describe('PatchMatrix readback', () => {
+  it('routes a discovered source bus to that source, never the Program rail', async () => {
+    availableBuses = [{ address: { node: 'local', producer: { kind: 'source', id: 'abc-news' }, plane: 'video', tap: { stage: 'auto' } }, label: 'Studio Bus Alpha', consumers: [], selectable: true }];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    const row = (await screen.findByText('Studio Bus Alpha')).closest('tr');
+    const target = row?.querySelector('button[data-testid$="-output:hls-1:0"]');
+    if (!target) throw new Error('Missing bus destination');
+    await user.click(target);
+    await user.click(screen.getByRole('button', { name: 'Review selected routes' }));
+    await waitFor(() => { expect(planRequests).toHaveLength(1); });
+    expect(planRequests[0]).toEqual({ crosspoints: [{ plane: 'video', destination: { output: 'hls-1', slot: 0 }, source: { source: 'abc-news' } }], on_air: 'protect' });
+  });
   it('shows selectable fabric buses and filters bus rows by search', async () => {
     availableBuses = [{ address: { node: 'local', producer: { kind: 'source', id: 'cnn-usa' }, plane: 'video', tap: { stage: 'auto' } }, label: 'Studio Bus Alpha', consumers: [], selectable: true }];
     const user = userEvent.setup();

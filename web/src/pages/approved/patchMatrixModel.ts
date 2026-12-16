@@ -229,13 +229,14 @@ export function outputSlotCell(
   // accepted (configured) feed, so `live` is simply absent on it (§12.8).
   if ('live' in slot && !slot.live) return { state: 'unknown' };
   if (isRecord(slot.source) && slot.source.redacted === true) return { state: 'unknown' };
+  const canonical = row.id.startsWith('bus:source:') ? row.id.slice('bus:'.length) : row.id;
   const current = rowIdOfSource(slot.source);
   const path = 'path' in slot ? pathGlyph(slot.path) : undefined;
   const pending = 'pending' in slot ? slot.pending : null;
-  if (pending !== null && rowIdOfSource(pending.source) === row.id) {
+  if (pending !== null && rowIdOfSource(pending.source) === canonical) {
     return { state: 'pending', heldTicks: pending.held_ticks };
   }
-  if (current === row.id) {
+  if (current === canonical) {
     return { state: 'on-air', ...(path !== undefined ? { path } : {}) };
   }
   if (row.group !== 'sources' && row.group !== 'players' && row.group !== 'generators' && row.group !== 'layouts' && row.group !== 'buses') {
@@ -247,11 +248,12 @@ export function outputSlotCell(
 const BUSES = ['program', 'preview', 'clean'] as const;
 
 /** Build a bus/layout/source crosspoint source value from a matrix row id. */
-export function sourceOfRow(rowId: string): PatchSource {
+export function sourceOfRow(rowId: string): PatchSource | undefined {
   if (rowId.startsWith('bus:')) {
     const name = rowId.slice('bus:'.length);
-    const bus = BUSES.find((candidate) => candidate === name) ?? 'program';
-    return { bus };
+    if (name.startsWith('source:') && name.length > 'source:'.length) return { source: name.slice('source:'.length) };
+    const bus = BUSES.find((candidate) => candidate === name);
+    return bus === undefined ? undefined : { bus };
   }
   if (rowId.startsWith('layout:')) return { layout: rowId.slice('layout:'.length) };
   return { source: rowId.slice('source:'.length) };
@@ -285,6 +287,7 @@ export function crosspointOf(sel: ArmedSelection): PatchCrosspoint | undefined {
     return choice === undefined ? undefined : outputAudioCrosspoint(sel.column.output, 0, choice);
   }
   const source = sourceOfRow(sel.rowId);
+  if (source === undefined) return undefined;
   if (sel.column.kind === 'mixer') {
     return mixerCrosspoint(
       sel.column.me,

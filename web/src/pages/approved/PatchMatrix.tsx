@@ -308,7 +308,7 @@ function MatrixGrid({
                           }}
                         >
                           <span aria-hidden="true">{glyphOf(cell)}{pathGlyph(cell)}</span>
-                          <span>{cell.state === 'unknown' ? t`Cannot verify` : cell.state === 'available' ? t`Not routed` : cell.state === 'on-air' ? label : stateLabel(cell)}</span>
+                          <span>{cell.state === 'unknown' ? t`Cannot verify` : cell.state === 'available' ? t`Not routed` : cell.state === 'on-air' && !row.id.startsWith('bus:source:') ? label : stateLabel(cell)}</span>
                         </button>
                       </td>
                     );
@@ -508,7 +508,11 @@ export function PatchMatrix(): JSX.Element {
         (sources.data ?? []).map((s) => ({ id: s.id, name: s.name, rawKind: s.rawKind })),
         (layouts.data ?? []).map((l) => ({ id: l.id, name: l.name })),
         playerIds,
-        [...(['program', 'preview', 'clean'] as const), ...(busInventory.data ?? []).filter((bus) => bus.selectable).map((bus) => ({ id: JSON.stringify(bus.address), label: bus.label }))],
+        [...(['program', 'preview', 'clean'] as const), ...(busInventory.data ?? []).flatMap(({ address, selectable, label }) => {
+          if (!selectable || address.node !== 'local' || address.plane !== 'video' || address.track != null
+            || address.tap?.stage !== 'auto' || address.producer.kind !== 'source' || !address.producer.id) return [];
+          return [{ id: `source:${address.producer.id}`, label }];
+        })],
       ),
     [sources.data, layouts.data, playerIds, busInventory.data],
   );
@@ -531,10 +535,6 @@ export function PatchMatrix(): JSX.Element {
 
   /** Built-in row names translate at render (E3-11); configured names are shown as configured. */
   const rowLabel = (row: MatrixRow): string => {
-    if (row.id.startsWith('bus:') && !['bus:program', 'bus:preview', 'bus:clean'].includes(row.id)) {
-      const match = busInventory.data?.find((bus) => JSON.stringify(bus.address) === row.id.slice('bus:'.length));
-      if (match !== undefined) return match.label;
-    }
     switch (row.id) {
       case 'bus:program': return t`Program`;
       case 'bus:preview': return t`Preview`;
