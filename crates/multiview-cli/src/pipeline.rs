@@ -8187,12 +8187,14 @@ impl StreamEgress {
                 .cloned();
             request
         });
-        let (delivery, factory) = crate::output_window_registry::OutputWindowTap::new(
+        let (delivery, mut factory) = crate::output_window_registry::OutputWindowTap::new(
             delivery,
             opened_bindings,
             window_generation,
         );
-        let delivery = delivery.with_physical_bindings(physical);
+        let delivery = delivery
+            .with_physical_bindings(physical)
+            .observe_physical(&mut factory, &binding_ids);
         // Check reservations against ALL opened production encoders, including
         // outputs that cannot enter the subscriber catalog (for example FFV1).
         let optional_preview = optional_preview.filter(|request| {
@@ -31643,10 +31645,20 @@ segment_ms = 1000
                 .load()
                 .expect("the run publishes its factory before any sink thread starts");
             let subs = observed_subscriptions(&factory, &subscriber_observed);
+            let mut metered_all = false;
             let mut revoked: Option<String> = None;
             let mut frames = 0usize;
             while let Ok(_packet) = rx.recv() {
                 frames += 1;
+                if !metered_all {
+                    let meters = factory.encoded_video();
+                    metered_all = meters.len() == 3
+                        && subs.iter().all(|(id, _)| {
+                            meters.get(id).is_some_and(|v| {
+                                v.windows > 0 && v.bytes > 0 && v.packets >= v.windows
+                            })
+                        });
+                }
                 let mut observed = subscriber_observed.lock().expect("observed");
                 for (id, sub) in &subs {
                     loop {
@@ -31715,6 +31727,10 @@ segment_ms = 1000
             drop(observed);
             // Keep the subscriptions alive until the physical fan-out ends.
             drop(subs);
+            assert!(
+                metered_all,
+                "three named physical outputs offered actual video payloads"
+            );
             TestSinkOutcome { frames }
         });
         subscriber

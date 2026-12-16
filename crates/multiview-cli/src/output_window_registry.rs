@@ -494,9 +494,72 @@ impl OptionalWindowProducer {
     }
 }
 
+/// Physical video offered at the complete-window boundary, before transport
+/// admission. Counted per binding (not additive encoder costs or a sink ACK).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EncodedVideoWork {
+    pub(crate) windows: u64,
+    pub(crate) packets: u64,
+    pub(crate) bytes: u64,
+    pub(crate) keyframes: u64,
+}
+
+#[derive(Default)]
+struct VideoMeter {
+    id: String,
+    ended: AtomicBool,
+    sequence: AtomicU64,
+    packets: AtomicU64,
+    bytes: AtomicU64,
+    keyframes: AtomicU64,
+}
+
+impl VideoMeter {
+    /// One writer (the owning dispatcher). No packet refs, allocation or waits.
+    fn observe(&self, packets: &[EncodedPacket]) {
+        let mut delta = EncodedVideoWork::default();
+        for p in packets {
+            if p.kind() == StreamKind::Video && !p.is_empty() {
+                delta.packets += 1;
+                delta.bytes = delta
+                    .bytes
+                    .saturating_add(u64::try_from(p.len()).unwrap_or(u64::MAX));
+                delta.keyframes += u64::from(p.is_keyframe());
+            }
+        }
+        if delta.packets == 0 {
+            return;
+        }
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+        self.packets.fetch_add(delta.packets, Ordering::SeqCst);
+        self.bytes.fetch_add(delta.bytes, Ordering::SeqCst);
+        self.keyframes.fetch_add(delta.keyframes, Ordering::SeqCst);
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Omit rather than spin or expose a partial window during publication.
+    fn read(&self) -> Option<EncodedVideoWork> {
+        let seq = self.sequence.load(Ordering::SeqCst);
+        if seq == 0 || seq % 2 != 0 {
+            return None;
+        }
+        let work = EncodedVideoWork {
+            windows: seq / 2,
+            packets: self.packets.load(Ordering::SeqCst),
+            bytes: self.bytes.load(Ordering::SeqCst),
+            keyframes: self.keyframes.load(Ordering::SeqCst),
+        };
+        (seq == self.sequence.load(Ordering::SeqCst) && !self.ended.load(Ordering::Acquire))
+            .then_some(work)
+    }
+}
+
+type VideoMeters = Arc<[Option<VideoMeter>]>;
+
 /// Off-clock handle for authenticated, effective-output lookup and attachment.
 #[derive(Clone)]
 pub struct SubscriptionFactory {
+    video_meters: VideoMeters,
     optional_publisher_claimed: Arc<AtomicBool>,
     effective: EffectiveSnapshot,
     commands: SyncSender<Attach>,
@@ -512,6 +575,17 @@ pub struct SubscriptionFactory {
 /// (wait-free load for readers).
 pub(crate) type Unaligned = Arc<multiview_framestore::SwapCell<Arc<Vec<usize>>>>;
 impl SubscriptionFactory {
+    pub(crate) fn encoded_video(&self) -> std::collections::HashMap<String, EncodedVideoWork> {
+        if self.closed.load(Ordering::Acquire) {
+            return std::collections::HashMap::new();
+        }
+        self.video_meters
+            .iter()
+            .flatten()
+            .filter_map(|m| Some((m.id.clone(), m.read()?)))
+            .collect()
+    }
+
     /// Whether output `index` is offered windows now (a follower aligned to
     /// its parent's picture; every other output always is).
     pub(crate) fn is_aligned(&self, index: usize) -> bool {
@@ -860,6 +934,7 @@ impl OutputWindowRegistry {
                 unaligned: Arc::clone(&unaligned),
             },
             SubscriptionFactory {
+                video_meters: Arc::default(),
                 effective: snapshot,
                 commands: tx,
                 optional: optional_tx,
@@ -1268,6 +1343,7 @@ fn initial_record(codec_id: &str, payload: &[u8]) -> Option<(String, Vec<u8>, Co
 /// the physical path — a subscriber that cannot take its window loses that
 /// window only.
 pub(crate) struct OutputWindowTap<D: WindowDelivery> {
+    video_meters: VideoMeters,
     delivery: D,
     registry: OutputWindowRegistry,
     config_generation: u64,
@@ -1300,6 +1376,7 @@ impl<D: WindowDelivery> OutputWindowTap<D> {
         let (registry, factory) = OutputWindowRegistry::bare(effective, config_generation);
         (
             Self {
+                video_meters: Arc::default(),
                 delivery,
                 registry,
                 config_generation,
@@ -1316,6 +1393,34 @@ impl<D: WindowDelivery> OutputWindowTap<D> {
         self.physical = physical;
         self
     }
+    /// Install before publishing the factory. Meter physical bindings even
+    /// when the codec is not eligible for the subscription catalogue.
+    pub(crate) fn observe_physical(
+        mut self,
+        factory: &mut SubscriptionFactory,
+        ids: &[Option<String>],
+    ) -> Self {
+        let physical = ids.iter().take(self.physical);
+        let mut counts = std::collections::HashMap::new();
+        for id in physical.clone().flatten() {
+            *counts.entry(id).or_insert(0_usize) += 1;
+        }
+        self.video_meters = physical
+            .map(|item| {
+                let id = item.as_ref()?;
+                if id.is_empty() || counts.get(id) != Some(&1) {
+                    return None;
+                }
+                Some(VideoMeter {
+                    id: id.clone(),
+                    ..VideoMeter::default()
+                })
+            })
+            .collect();
+        factory.video_meters = Arc::clone(&self.video_meters);
+        self
+    }
+
     fn is_virtual(&self, output_index: usize) -> bool {
         output_index >= self.physical
     }
@@ -1328,6 +1433,9 @@ impl<D: WindowDelivery> OutputWindowTap<D> {
     }
     /// See [`OutputWindowRegistry::end_output`].
     pub(crate) fn end_output(&mut self, index: usize) {
+        if let Some(Some(meter)) = self.video_meters.get(index) {
+            meter.ended.store(true, Ordering::Release);
+        }
         self.registry.end_output(index);
     }
 }
@@ -1398,6 +1506,9 @@ impl<D: WindowDelivery> WindowDelivery for OutputWindowTap<D> {
         );
         if self.is_virtual(output_index) {
             return Ok(());
+        }
+        if let Some(Some(meter)) = self.video_meters.get(output_index) {
+            meter.observe(&packets);
         }
         self.delivery
             .offer_window(output_index, generation, packets, media_span, now)
@@ -2142,6 +2253,55 @@ pub(crate) mod tests {
         fn abort(&mut self) {
             self.finished = true;
         }
+    }
+
+    #[test]
+    fn physical_encoded_work_counts_only_real_video_payloads_and_retires() {
+        let (tap, mut factory) = OutputWindowTap::new(
+            Spy {
+                offers: Vec::new(),
+                finished: false,
+                pumps: 0,
+            },
+            vec![],
+            GENERATION,
+        );
+        let mut tap = tap.with_physical_bindings(2).observe_physical(
+            &mut factory,
+            &[None, Some("real".into()), Some("virtual".into())],
+        );
+        let reader = factory.clone();
+        let now = Instant::now();
+        let span = Duration::from_millis(40);
+        for i in 0..3 {
+            tap.offer_window(i, 1, window_of(&[audio_packet(0)]), span, now)
+                .unwrap();
+        }
+        assert!(reader.encoded_video().is_empty());
+        let key = encoded(1, true);
+        for i in 0..3 {
+            tap.offer_window(
+                i,
+                1,
+                window_of(&[key.clone(), audio_packet(2), encoded(2, false)]),
+                span,
+                now,
+            )
+            .unwrap();
+        }
+        tap.offer_window(1, 1, window_of(&[encoded(3, false)]), span, now)
+            .unwrap();
+        let work = reader.encoded_video();
+        assert_eq!(work.len(), 1);
+        let video = &work["real"];
+        assert_eq!(
+            (video.windows, video.packets, video.bytes, video.keyframes),
+            (2, 3, 27, 1)
+        );
+        assert_eq!(tap.delivery.offers.len(), 5);
+        assert_eq!(tap.delivery.offers[3].2, pointer(&key));
+        tap.end_output(1);
+        assert!(reader.encoded_video().is_empty());
     }
 
     fn assert_actual_metadata_forwarding() {
