@@ -171,6 +171,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/buses/returns/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Inspect a delayed video-only return into an empty routed wall cell. No take or reservation. */
+        post: operations["plan"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cast/config": {
         parameters: {
             query?: never;
@@ -9328,6 +9345,37 @@ export interface components {
          * @enum {string}
          */
         ResourceType: "node" | "device" | "sender" | "receiver";
+        ReturnPatch: {
+            cell: string;
+            /**
+             * Format: int32
+             * @description Positive delay in output ticks.
+             */
+            delay: number;
+            /** @description Output API ID exclusively carrying the wall. */
+            destination: string;
+            /**
+             * Format: int32
+             * @description Requested lifetime in output ticks, including priming.
+             */
+            duration: number;
+            layout: string;
+            /** @description Direct source ID, not a mixer or layout alias. */
+            source: string;
+            /** @description Output API ID carrying the direct input. */
+            upstream: string;
+        };
+        ReturnPlan: {
+            /**
+             * Format: int64
+             * @description Exclusive upper bound for this observation.
+             */
+            end_tick: number;
+            /** @description Full NV12 payload before sharing. No capacity is reserved. */
+            history_bytes: number;
+            /** @description Observed encoder input, not a downstream delivery confirmation. */
+            sample: components["schemas"]["FormattedVideo"];
+        };
         /** @description The `POST /api/v1/config/revert-to-start` response (ADR-W024 §5). */
         RevertToStartBody: {
             /** @description The operation id this revert is correlated under. */
@@ -12045,6 +12093,48 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    plan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReturnPatch"];
+            };
+        };
+        responses: {
+            /** @description Observed pre-encode input and detached history cost */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnPlan"];
+                };
+            };
+            /** @description Missing output or transitive source grant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unavailable return or incompatible wall */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
         };

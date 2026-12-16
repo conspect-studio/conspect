@@ -55,6 +55,7 @@ pub mod patch_set;
 pub(crate) mod patch_subtitle;
 pub mod preview;
 pub mod probes;
+pub(crate) mod returns;
 pub mod routing;
 pub mod salvos;
 pub mod source_events;
@@ -1288,6 +1289,7 @@ fn resource_router() -> Router<AppState> {
     Router::new()
         .route("/layouts", get(list_layouts))
         .route("/buses", get(fabric::inventory))
+        .route("/buses/returns/plan", post(returns::plan))
         .route("/layouts/{id}/instances/{instance}", post(fabric::instantiate))
         .route("/layouts/{id}/bindings", axum::routing::patch(fabric::rebind))
         .route(

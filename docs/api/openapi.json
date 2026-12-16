@@ -603,6 +603,57 @@
         }
       }
     },
+    "/api/v1/buses/returns/plan": {
+      "post": {
+        "tags": [
+          "patch"
+        ],
+        "summary": "Inspect a delayed video-only return into an empty routed wall cell. No take or reservation.",
+        "operationId": "plan",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReturnPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Observed pre-encode input and detached history cost",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReturnPlan"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing output or transitive source grant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unavailable return or incompatible wall",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/cast/config": {
       "get": {
         "tags": [
@@ -26324,6 +26375,76 @@
           "sender",
           "receiver"
         ]
+      },
+      "ReturnPatch": {
+        "type": "object",
+        "required": [
+          "upstream",
+          "source",
+          "destination",
+          "layout",
+          "cell",
+          "delay",
+          "duration"
+        ],
+        "properties": {
+          "cell": {
+            "type": "string"
+          },
+          "delay": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Positive delay in output ticks.",
+            "minimum": 0
+          },
+          "destination": {
+            "type": "string",
+            "description": "Output API ID exclusively carrying the wall."
+          },
+          "duration": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested lifetime in output ticks, including priming.",
+            "minimum": 0
+          },
+          "layout": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "Direct source ID, not a mixer or layout alias."
+          },
+          "upstream": {
+            "type": "string",
+            "description": "Output API ID carrying the direct input."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReturnPlan": {
+        "type": "object",
+        "required": [
+          "sample",
+          "history_bytes",
+          "end_tick"
+        ],
+        "properties": {
+          "end_tick": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Exclusive upper bound for this observation.",
+            "minimum": 0
+          },
+          "history_bytes": {
+            "type": "integer",
+            "description": "Full NV12 payload before sharing. No capacity is reserved.",
+            "minimum": 0
+          },
+          "sample": {
+            "$ref": "#/components/schemas/FormattedVideo",
+            "description": "Observed encoder input, not a downstream delivery confirmation."
+          }
+        }
       },
       "RevertToStartBody": {
         "type": "object",

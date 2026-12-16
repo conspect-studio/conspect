@@ -104,6 +104,15 @@ fn keys() -> ApiKeyStore {
         scoped_discovery_domains: None,
     };
     keys.register(
+        "returns",
+        "returns-secret",
+        scoped(
+            "returns",
+            &["output-0", "output-1", "NewsOne", "a", "bars"],
+            &["output-0", "output-1"],
+        ),
+    );
+    keys.register(
         "patch-out1",
         "patch-out1-secret",
         scoped("patch-out1", &["output-1", "bars"], &["output-1"]),
@@ -195,7 +204,41 @@ impl Fake {
     }
 }
 
+use multiview_control::output_routing::{
+    FormattedVideo, LayoutBody, ReturnControl, ReturnOffer, ReturnRequest,
+};
+struct TestOffer(LayoutBody);
+impl ReturnOffer for TestOffer {
+    fn wall(&self) -> &LayoutBody {
+        &self.0
+    }
+    fn sample(&self) -> FormattedVideo {
+        FormattedVideo {
+            width: 640,
+            height: 360,
+            tick: 19,
+            submitted: 20,
+        }
+    }
+    fn bytes(&self) -> usize {
+        1_382_400
+    }
+    fn end(&self) -> u64 {
+        119
+    }
+    fn enqueue(self: Box<Self>) -> Option<Box<dyn ReturnControl>> {
+        panic!("planning must not enqueue a return")
+    }
+}
 impl OutputRouting for Fake {
+    fn plan_return(&self, r: ReturnRequest) -> Option<Box<dyn ReturnOffer>> {
+        assert_eq!(
+            (r.upstream.as_str(), r.destination.as_str()),
+            (OUT_A, OUT_B)
+        );
+        let body = self.state.lock().unwrap().takes.last()?.layout.clone()?;
+        Some(Box::new(TestOffer(body)))
+    }
     fn history_take_fits(&self, writers: &[(&str, usize)]) -> bool {
         writers.iter().map(|(_, bytes)| bytes).sum::<usize>() <= 256 * 1024 * 1024
     }
@@ -1783,6 +1826,58 @@ fn store_layout(rig: &Rig, id: &str, right: &str) {
             },
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn return_plan_requires_both_outputs_and_current_and_landed_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let token = "returns.returns-secret";
+    let url = "/api/v1/buses/returns/plan";
+    let req = json!({"upstream":"output-0","destination":"output-1","source":"bars","layout":"NewsOne","cell":"r","delay":2,"duration":100});
+    for denied in [OUT1, OTHER, NO_OUTPUT_AXIS, "patch-lay.patch-lay-secret"] {
+        assert_eq!(
+            send(&rig.router, post(url, denied, None, &req))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    rig.state.repository.create_layout("NewsOne",multiview_control::repository::LayoutInput{name:"NewsOne".into(),body:json!({"canvas":{"width":640,"height":360,"fps":"30000/1001"},"layout":{"kind":"grid","columns":["1fr","1fr"],"rows":["1fr"],"areas":["a b"]},"cells":[{"id":"l","area":"a","source":{"input_id":"a"}},{"id":"r","area":"b","source":{}}]})}).unwrap();
+    let (status, accepted) = take(
+        &rig,
+        OPERATOR_TOKEN,
+        "return-wall",
+        patch(vec![video("output-1", json!({"layout":"NewsOne"}))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let resp = send(&rig.router, post(url, token, None, &req)).await;
+    let status = resp.status();
+    let json = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["history_bytes"], 1_382_400);
+    assert_eq!(json["end_tick"], 119);
+    assert!(!json.to_string().contains("/tmp/"));
+    let mut hidden = req.clone();
+    hidden["source"] = json!("secret-cam");
+    assert_eq!(
+        send(&rig.router, post(url, token, None, &hidden))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    {
+        let mut s = rig.fake.state.lock().unwrap();
+        let body = s.takes[0].layout.as_mut().unwrap();
+        Arc::make_mut(&mut body.0).layout.cells[0].source = Some("secret-cam".into());
+    }
+    assert_eq!(
+        send(&rig.router, post(url, token, None, &req))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[tokio::test]
