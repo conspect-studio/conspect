@@ -761,6 +761,9 @@ where
 /// overlay builds, its overlay bake (both rebuilt when the body changes).
 #[derive(Default)]
 struct MeLayoutState {
+    /// Successful final render only, cleared before returning from the tick.
+    /// A store read would also accept last-good pixels after a missed render.
+    rendered: Option<Arc<Nv12Image>>,
     /// `None`: a body for another canvas size (never composed).
     canvas: Option<crate::aux_layout::LayoutCanvas>,
     /// The layout's overlay bake (`None`: every layer off, no overlay
@@ -809,6 +812,8 @@ pub const BAKE_THREAD_NAME: &str = "routing-aux-bake";
 #[derive(Default)]
 struct FeedState {
     source: Option<Arc<str>>,
+    /// Registration identity survives a registry republish, not a body swap.
+    registration: Option<std::sync::Weak<TileStore<Nv12Image>>>,
     generation: u64,
     ring: BlitRing,
     warned_color: bool,
@@ -923,13 +928,16 @@ impl AuxState {
             if entry.source.as_ref() != Some(&source) {
                 entry.generation = entry.generation.wrapping_add(1);
                 entry.source = Some(Arc::clone(&source));
+                entry.registration = None;
             }
             if source.starts_with("layout:") && me.is_some() {
                 delayed_reads = true;
                 continue;
             }
             let read = self.samples.observe(&source, inputs, tick);
-            self.publish_input(inputs, tick, feed, &read);
+            if let Some(tile) = read.frame() {
+                self.publish_input(inputs, tick, feed, tile);
+            }
         }
         self.fitted.retain(|_, frame| frame.tick == tick.index);
         // Resolve source fits first regardless of route insertion order. Only
@@ -948,8 +956,9 @@ impl AuxState {
         #[cfg(feature = "overlay")]
         self.bake_layouts(inputs, tick, preview.as_deref());
         if let Some(set) = me.filter(|_| delayed_reads) {
-            // Read only the exact store in the captured registry. A concurrent
-            // replacement must not substitute an uncomposed layout revision.
+            // Use only this tick's successful final render, from the captured
+            // registry. Neither an old held frame nor a concurrent replacement
+            // may appear as fresh content. All formats share the same pixels.
             for feed in feeds.iter() {
                 let id = match &feed.bus {
                     PictureBus::Preview => preview.as_deref(),
@@ -959,10 +968,28 @@ impl AuxState {
                 let Some(id) = id.filter(|id| id.starts_with("layout:")) else {
                     continue;
                 };
-                if let Some(layout) = set.iter().find(|l| l.key.as_ref() == id) {
-                    self.publish_input(inputs, tick, feed, &layout.store.read_at(tick.pts));
+                let Some(tile) = self.per_me_layout.get(id).and_then(|s| s.rendered.clone()) else {
+                    continue;
+                };
+                let Some(layout) = set.iter().find(|l| l.key.as_ref() == id) else {
+                    continue;
+                };
+                if let Some(entry) = self.per_feed.get_mut(&feed.key) {
+                    let registration = Arc::downgrade(&layout.store);
+                    if entry
+                        .registration
+                        .as_ref()
+                        .is_some_and(|old| !old.ptr_eq(&registration))
+                    {
+                        entry.generation = entry.generation.wrapping_add(1);
+                    }
+                    entry.registration = Some(registration);
                 }
+                self.publish_input(inputs, tick, feed, &tile);
             }
+        }
+        for state in self.per_me_layout.values_mut() {
+            state.rendered = None;
         }
         #[cfg(feature = "overlay")]
         self.refresh_wanted(inputs);
@@ -974,13 +1001,10 @@ impl AuxState {
         inputs: &AuxInputs,
         tick: AuxTick,
         feed: &AuxFeed,
-        read: &multiview_framestore::TileRead<Nv12Image>,
+        tile: &Arc<Nv12Image>,
     ) {
         let Some(entry) = self.per_feed.get_mut(&feed.key) else {
             return;
-        };
-        let Some(tile) = read.frame() else {
-            return; // never live: publish nothing (hold)
         };
         let (picture, key) = if passes_through(tile, inputs.canvas, feed.format) {
             (Arc::clone(tile), None)
@@ -1094,10 +1118,11 @@ impl AuxState {
                     }
                 }
                 BakeTarget::MeStore { store } => {
-                    store.publish_arc(frame, tick.pts);
+                    store.publish_arc(Arc::clone(&frame), tick.pts);
                     // Latch our own frame (see `compose_me_layouts`).
                     let _ = store.state_at(tick.pts);
                     if let Some(entry) = self.per_me_layout.get_mut(&item.key) {
+                        entry.rendered = Some(frame);
                         entry.canvas = Some(item.canvas);
                         entry.bake = Some(item.bake);
                     }
@@ -1252,6 +1277,7 @@ impl AuxState {
                 }
                 continue;
             }
+            layout_state.rendered = Some(Arc::clone(&picture));
             entry.store.publish_arc(picture, tick.pts);
             // Latch our own frame: a registered layout that no bus reads yet
             // (patched to an input only) still lets the store prune its ring,
@@ -1938,6 +1964,78 @@ mod tests {
         state.tick(&inputs, tick(2));
         assert_eq!(count.load(Ordering::Relaxed), 3);
         assert_eq!(source.slot.latest.load().unwrap().tick, 1);
+    }
+
+    #[test]
+    fn layout_preview_never_marks_a_held_render_fresh() {
+        let (inputs, feed, _) = layout_preview_fixture();
+        let mut state = AuxState::default();
+        let depth = u64::try_from(crate::aux_layout::LAYOUT_RING_BUFFERS).unwrap();
+        let pinned: Vec<_> = (0..depth)
+            .map(|i| {
+                state.tick(&inputs, tick(i));
+                let published = feed.slot.latest.load().unwrap();
+                assert_eq!(published.tick, i);
+                published
+            })
+            .collect();
+        state.tick(&inputs, tick(depth));
+        assert_eq!(
+            state.per_me_layout["layout:wall"]
+                .canvas
+                .as_ref()
+                .unwrap()
+                .counters()
+                .held_no_buffer,
+            1
+        );
+        assert!(Arc::ptr_eq(
+            &feed.slot.latest.load().unwrap(),
+            pinned.last().unwrap()
+        ));
+        assert_eq!(feed.slot.work().unwrap().published, depth);
+        drop(pinned);
+        state.tick(&inputs, tick(depth + 1));
+        assert_eq!(feed.slot.latest.load().unwrap().tick, depth + 1);
+    }
+
+    fn layout_preview_fixture() -> (AuxInputs, AuxFeed, MeLayoutComposeSet) {
+        let stores: StoreLookup = Arc::new(|_| None);
+        let set = Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
+            key: Arc::from("layout:wall"),
+            body: wall_body(1, vec![cell(0., 0., 0.5, 0.5, "cam")]),
+            store: Arc::new(TileStore::with_defaults("layout:wall")),
+        }]));
+        let preview = Arc::new(SwapCell::new(Some(Arc::from("layout:wall"))));
+        let feed = AuxFeed::new(PictureBus::Preview);
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(rx, vec![feed.clone()], stores, Some(preview), &set);
+        (inputs, feed, set)
+    }
+
+    #[test]
+    fn layout_preview_fences_same_name_registration_but_not_registry_republication() {
+        let (inputs, feed, set) = layout_preview_fixture();
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(0));
+        let first = feed.slot.latest.load().unwrap();
+        let mut items = set.load().as_ref().clone();
+        set.store(Arc::new(items.clone()));
+        state.tick(&inputs, tick(1));
+        assert_eq!(
+            feed.slot.latest.load().unwrap().generation,
+            first.generation
+        );
+        let old = Arc::downgrade(&items[0].store);
+        items[0].store = Arc::new(TileStore::with_defaults("layout:wall"));
+        set.store(Arc::new(items));
+        state.tick(&inputs, tick(2));
+        let next = feed.slot.latest.load().unwrap();
+        // SwapCell intentionally retains one prior publication.
+        set.store(set.load());
+        assert!(old.upgrade().is_none());
+        assert_eq!(next.generation, first.generation + 1);
+        assert_eq!(next.tick, 2);
     }
 
     #[test]
