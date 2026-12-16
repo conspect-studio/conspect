@@ -84,13 +84,17 @@ fn source_entries(state: &AppState, principal: &Principal) -> ControlResult<Inve
         }
         let default = source(&id);
         entries.insert(default.clone(), entry(id.clone(), true));
-        entries.insert(
-            Bus {
-                plane: Plane::Audio,
-                ..default.clone()
-            },
-            entry(format!("{id} / audio"), false),
-        );
+        // A default rail is a route, not a claim that a probed track exists.
+        // Subtitle planning separately warns about sources without captions.
+        for (plane, label) in [(Plane::Audio, "audio"), (Plane::Subtitle, "subtitles")] {
+            entries.insert(
+                Bus {
+                    plane,
+                    ..default.clone()
+                },
+                entry(format!("{id} / {label}"), false),
+            );
+        }
         let Some(snapshot) = &snapshot else {
             continue;
         };
@@ -251,6 +255,41 @@ fn add_mixer(state: &AppState, principal: &Principal, entries: &mut Inventory) {
     }
 }
 
+/// Use only the sampled table, not the desired fallback of GET /patch. A
+/// live unbound slot is still an address, but has no upstream edge.
+fn add_subtitles(
+    state: &AppState,
+    body: &multiview_config::Output,
+    id: &str,
+    entries: &mut Inventory,
+) {
+    let Some(slots) = body.slots().map(|s| &s.subtitle).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(live) = state
+        .output_routing
+        .as_ref()
+        .and_then(|c| c.routing.subtitle_routes(&body.id()))
+    else {
+        return;
+    };
+    for (index, binding) in live.into_iter().take(slots.len()).enumerate() {
+        let address = Bus {
+            track: Some(format!("slot:{index}")),
+            ..Bus::local(Producer::Output { id: id.into() }, Plane::Subtitle)
+        };
+        if let Some(input) = binding {
+            let upstream = Bus::local(Producer::Source { id: input }, Plane::Subtitle);
+            // Source entries were filtered by the caller's grants. Never
+            // synthesize a missing source or copy its id into a slot label.
+            if let Some(row) = entries.get_mut(&upstream) {
+                row.consumers.insert(address.clone());
+            }
+        }
+        entries.insert(address, entry(format!("{id} / subtitle {index}"), false));
+    }
+}
+
 fn add_outputs(
     state: &AppState,
     principal: &Principal,
@@ -273,6 +312,7 @@ fn add_outputs(
             continue;
         };
         let address = Bus::local(Producer::Output { id: id.clone() }, Plane::Video);
+        add_subtitles(state, &body, &id, entries);
         let route = live.as_ref().and_then(|l| l.outputs.get(&body.id()));
         // The carried signal can differ from both the picture and the
         // selected audio during a fade or fallback. Do not infer it from
