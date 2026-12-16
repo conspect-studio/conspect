@@ -4817,8 +4817,7 @@ impl Pipeline {
         let gate = LiveEncoderGate {
             #[cfg(feature = "gpu")]
             island: self.live_island.load(),
-            #[cfg(feature = "gpu")]
-            source: Arc::new(std::sync::OnceLock::new()),
+            ..LiveEncoderGate::default()
         };
         let open = live_opener(
             self.rendition_configs.clone(),
@@ -9318,10 +9317,14 @@ fn reformat_opener(
         cfg.height = settings.height;
         cfg.bit_rate = settings.bit_rate;
         cfg.audio = None;
-        gate.check(&cfg)?;
+        let slot = gate.reserve(&cfg)?;
         let encoder = VideoRenditionEncoder::new(&cfg).map_err(|e| e.to_string())?;
-        let live: Box<dyn crate::output_routing::LiveEncoder> =
-            Box::new(PipelineVideoWorker(encoder, None, Arc::default()));
+        let live: Box<dyn crate::output_routing::LiveEncoder> = Box::new(PipelineVideoWorker {
+            encoder,
+            pictures: None,
+            meter: Arc::default(),
+            _slot: Some(slot),
+        });
         // Program, Clean and a routed layout are canvas-sized pictures (#368);
         // a non-canvas base format converts on the new key's own worker.
         let canvas_bus = matches!(
@@ -9476,7 +9479,7 @@ fn passthrough_opener(
             _ => return Err("slot codec has no passthrough".to_owned()),
         };
         // Even a short-lived format slate overlaps the on-air encoder.
-        gate.check(cfg)?;
+        let slot = gate.reserve(cfg)?;
         let black = Nv12Image::solid(
             cfg.width,
             cfg.height,
@@ -9487,6 +9490,7 @@ fn passthrough_opener(
         )
         .map_err(|e| e.to_string())?;
         let slate = crate::passthrough_live::bake_slate(cfg, &black, codec)?;
+        drop(slot);
         let reader = tap
             .tap()
             .subscribe()
@@ -9611,25 +9615,76 @@ fn cuda_resident_lease_matches_one_picture_and_evicts_without_pinning_host() {
     assert_eq!(leases.pictures.len(), CUDA_SOURCE_LEASES);
 }
 
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn retiring_encoders_hold_physical_slots_across_openers() {
+    use crate::output_routing::{ReformatSettings, DEFAULT_MAX_ENCODERS};
+    use crate::routing_aux::PictureBus;
+    let cfg = EncodeConfig::mpeg2(160, 120);
+    let gate = LiveEncoderGate::default();
+    let mut open = live_opener(
+        vec![cfg.clone()],
+        vec![None],
+        Arc::new(|_| None),
+        gate.clone(),
+    );
+    let mut reset = reformat_opener(cfg.clone(), vec![cfg.clone()], gate);
+    let settings = ReformatSettings {
+        codec_name: cfg.codec_name,
+        width: cfg.width,
+        height: cfg.height,
+        bit_rate: cfg.bit_rate,
+        base_format: None,
+    };
+    let bus = PictureBus::Program;
+    // The router may have forgotten every key while a reaper or a driver is
+    // still holding these workers. A format replacement overlaps them too.
+    let mut retiring: Vec<_> = (0..DEFAULT_MAX_ENCODERS)
+        .map(|_| open(0, &bus).unwrap())
+        .collect();
+    assert!(reset(&settings, &bus).is_err());
+    drop(retiring.pop());
+    let invalid = ReformatSettings {
+        codec_name: "no_such_encoder".into(),
+        ..settings.clone()
+    };
+    assert!(reset(&invalid, &bus).is_err());
+    let replacement = reset(&settings, &bus).unwrap();
+    assert!(open(0, &bus).is_err());
+    drop(replacement);
+    let _next = open(0, &bus).unwrap();
+}
+
 /// Shared only by the serial routing-open thread. Neither the output clock
 /// nor an encoder worker performs driver discovery or samples GPU load.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct LiveEncoderGate {
+    occupied: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(feature = "gpu")]
     island: Option<Arc<LiveIsland>>,
     #[cfg(feature = "gpu")]
     source: Arc<std::sync::OnceLock<Box<dyn multiview_hal::LoadSource + Send + Sync>>>,
 }
 
+/// Never cloned. Logical key retirement and physical codec teardown are
+/// independent: a detached or hung worker must keep its physical charge.
+struct EncoderSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for EncoderSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl LiveEncoderGate {
-    #[cfg_attr(
-        not(feature = "gpu"),
-        allow(
-            clippy::unnecessary_wraps,
-            reason = "same opener contract with GPU placement compiled out"
-        )
-    )]
-    fn check(&self, config: &EncodeConfig) -> Result<(), String> {
+    fn reserve(&self, config: &EncodeConfig) -> Result<EncoderSlot, String> {
+        use std::sync::atomic::Ordering;
+        let previous = self.occupied.fetch_add(1, Ordering::AcqRel);
+        let slot = EncoderSlot(Arc::clone(&self.occupied));
+        if previous >= crate::output_routing::DEFAULT_MAX_ENCODERS {
+            return Err("dynamic encoder capacity still occupied".to_owned());
+        }
         #[cfg(feature = "gpu")]
         if config.codec_name.ends_with("_nvenc") {
             let island = self
@@ -9639,11 +9694,11 @@ impl LiveEncoderGate {
             let source = self
                 .source
                 .get_or_init(crate::system_metrics::default_load_source);
-            return check_live_encoder(config, island, source.as_ref());
+            check_live_encoder(config, island, source.as_ref())?;
         }
         #[cfg(not(feature = "gpu"))]
-        let _ = (self, config);
-        Ok(())
+        let _ = config;
+        Ok(slot)
     }
 }
 
@@ -9691,7 +9746,7 @@ fn live_opener(
         let cfg = configs
             .get(settings)
             .ok_or_else(|| "unknown rendition settings".to_owned())?;
-        gate.check(cfg)?;
+        let slot = gate.reserve(cfg)?;
         let resident = match bus {
             crate::routing_aux::PictureBus::Source(id)
                 if cuda_resident_enabled() && cfg.format == Pixel::NV12 && cfg.codec_name.ends_with("_nvenc") =>
@@ -9721,15 +9776,18 @@ fn live_opener(
             }
             _ => None,
         };
-        let worker = match resident {
-            Some((encoder, pictures)) => {
-                PipelineVideoWorker(encoder, Some(Arc::downgrade(&pictures)), Arc::default())
-            }
-            None => PipelineVideoWorker(
+        let (encoder, pictures) = match resident {
+            Some((encoder, pictures)) => (encoder, Some(Arc::downgrade(&pictures))),
+            None => (
                 VideoRenditionEncoder::new(cfg).map_err(|e| e.to_string())?,
                 None,
-                Arc::default(),
             ),
+        };
+        let worker = PipelineVideoWorker {
+            encoder,
+            pictures,
+            meter: Arc::default(),
+            _slot: Some(slot),
         };
         let live: Box<dyn crate::output_routing::LiveEncoder> = Box::new(worker);
         // Program, Clean and a routed layout are canvas-sized pictures; a
@@ -9750,15 +9808,32 @@ fn live_opener(
 }
 
 /// The concrete encoder owned exclusively by one bounded rendition worker.
-struct PipelineVideoWorker(
-    VideoRenditionEncoder,
-    Option<std::sync::Weak<CudaPictureSlot>>,
-    Arc<crate::output_routing::FormattedMeter>,
-);
+struct PipelineVideoWorker {
+    encoder: VideoRenditionEncoder,
+    pictures: Option<std::sync::Weak<CudaPictureSlot>>,
+    meter: Arc<crate::output_routing::FormattedMeter>,
+    // Rust drops fields in declaration order. Release only AFTER the encoder
+    // has closed. Base sessions belong to startup admission, not this pool.
+    _slot: Option<EncoderSlot>,
+}
+
+impl PipelineVideoWorker {
+    fn base(
+        encoder: VideoRenditionEncoder,
+        meter: Arc<crate::output_routing::FormattedMeter>,
+    ) -> Self {
+        Self {
+            encoder,
+            pictures: None,
+            meter,
+            _slot: None,
+        }
+    }
+}
 
 impl VideoEncodeWorker for PipelineVideoWorker {
     fn encode(&mut self, item: BakedTick) -> Result<Vec<EncodedPacket>, PipelineError> {
-        if let Some(slot) = self.1.as_ref().and_then(std::sync::Weak::upgrade) {
+        if let Some(slot) = self.pictures.as_ref().and_then(std::sync::Weak::upgrade) {
             // Never hold the slot mutex across a GPU call. The ref pins only
             // this selected surface while this worker submits it to libav.
             let surface = slot.try_lock().ok().and_then(|pictures| {
@@ -9767,9 +9842,9 @@ impl VideoEncodeWorker for PipelineVideoWorker {
                     .and_then(|surface| surface.try_reference().ok())
             });
             if let Some(surface) = surface {
-                match self.0.try_encode_cuda_at(&surface, item.tick) {
+                match self.encoder.try_encode_cuda_at(&surface, item.tick) {
                     Ok(Some(packets)) => {
-                        self.2.record(&item);
+                        self.meter.record(&item);
                         return Ok(packets);
                     }
                     Ok(None) => {}
@@ -9783,9 +9858,9 @@ impl VideoEncodeWorker for PipelineVideoWorker {
             }
         }
         let frame = nv12_to_decoded(&item.canvas)?;
-        self.0
+        self.encoder
             .encode_frame_at(frame, item.tick)
-            .inspect(|_| self.2.record(&item))
+            .inspect(|_| self.meter.record(&item))
             .map_err(|e| PipelineError::Output {
                 kind: "encode",
                 reason: e.to_string(),
@@ -9793,7 +9868,7 @@ impl VideoEncodeWorker for PipelineVideoWorker {
     }
 
     fn reorder_bound(&self) -> ReorderBound {
-        if self.0.no_reorder_proven() {
+        if self.encoder.no_reorder_proven() {
             ReorderBound::NoReorder
         } else {
             ReorderBound::Unknown
@@ -9801,42 +9876,42 @@ impl VideoEncodeWorker for PipelineVideoWorker {
     }
 
     fn finish(&mut self) -> Result<Vec<EncodedPacket>, PipelineError> {
-        self.0.finish().map_err(|e| PipelineError::Output {
+        self.encoder.finish().map_err(|e| PipelineError::Output {
             kind: "encode",
             reason: e.to_string(),
         })
     }
 
     fn force_keyframe(&mut self) {
-        self.0.force_next_keyframe();
+        self.encoder.force_next_keyframe();
     }
 }
 
 impl crate::output_routing::LiveEncoder for PipelineVideoWorker {
     fn formatted_tap(&self) -> crate::output_routing::FormattedTap {
-        crate::output_routing::FormattedTap::new(&self.2)
+        crate::output_routing::FormattedTap::new(&self.meter)
     }
 
     fn start_at(&mut self, t0: u64) {
-        self.0.start_at(t0);
+        self.encoder.start_at(t0);
     }
 
     fn time_base(&self) -> Rational {
-        self.0.time_base()
+        self.encoder.time_base()
     }
 
     fn move_gate(&self) -> crate::rendition_dispatch::MoveGate {
-        let params = self.0.codec_params().clone();
+        let params = self.encoder.codec_params().clone();
         Box::new(move |packet| params.is_self_contained_rap(packet))
     }
 
     fn parameter_sets(&self) -> Option<crate::rendition_dispatch::ParameterSets> {
-        let params = self.0.codec_params().clone();
+        let params = self.encoder.codec_params().clone();
         Some(Box::new(move |packet| params.rap_parameter_sets(packet)))
     }
 
     fn stream_params(&self) -> Option<multiview_ffmpeg::StreamCodecParameters> {
-        Some(self.0.codec_params().clone())
+        Some(self.encoder.codec_params().clone())
     }
 }
 
@@ -10465,7 +10540,7 @@ fn consumer_main<D: WindowDelivery>(
             .transpose()?;
         let meter = Arc::default();
         router.add_base_tap(crate::output_routing::FormattedTap::new(&meter));
-        let encode = Box::new(PipelineVideoWorker(encoder, None, meter));
+        let encode = Box::new(PipelineVideoWorker::base(encoder, meter));
         let worker = RenditionWorker::spawn(
             key,
             cadence,

@@ -882,7 +882,7 @@ fn start_output(
         .spawn(move || lane_consumer(dispatcher, delivery, &video_rx, audio_rx.as_ref(), gate))
         .map_err(|e| PipelineError::thread_spawn("rate output consumer", e))?;
     let mut video = LaneVideo::new(
-        Box::new(PipelineVideoWorker(encoder, None, Arc::default())),
+        Box::new(PipelineVideoWorker::base(encoder, Arc::default())),
         rate,
         format,
         Arc::clone(&black),
