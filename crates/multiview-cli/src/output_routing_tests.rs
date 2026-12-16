@@ -8974,7 +8974,7 @@ fn steady_aac_churn_retires_only_the_final_subscriber() {
             .map(|p| (p.pts(), p.dts(), p.payload().unwrap().to_vec()))
             .collect::<Vec<_>>()
     };
-    assert!(!common(1).is_empty());
+    assert_ne!(common(1).len(), 0);
     assert_eq!(common(1), common(2));
     assert_eq!(common(1), common(3));
 
@@ -9083,7 +9083,7 @@ fn saturate_audio(d: &mut RenditionDispatcher) -> Vec<usize> {
     while let Ok((key, _)) = d.add_audio_key() {
         filler.push(key);
     }
-    assert!(!filler.is_empty());
+    assert_ne!(filler.len(), 0);
     filler
 }
 
@@ -9270,7 +9270,7 @@ fn steady_aac_retries_incompatible_layout_edit_after_capacity_returns() {
     let PictureBus::Layout(edited) =
         layout_bus_with_audio("L", multiview_config::LayoutAudio::Source("bars".into()))
     else {
-        unreachable!()
+        panic!("layout fixture must yield a layout bus");
     };
     x.h.try_layout_change(crate::output_routing::LayoutChange::Edited(edited))
         .unwrap();
@@ -9353,7 +9353,7 @@ fn steady_aac_panic_during_gated_emergency_exit_keeps_follow() {
     let panic = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&panic);
     x.r.set_audio_worker_hook(Arc::new(move |_| {
-        assert!(!flag.load(Ordering::Acquire), "injected panic")
+        assert!(!flag.load(Ordering::Acquire), "injected panic");
     }));
     let (key, mut t) = silence_on_private_bus(&mut x);
     let layout = layout_bus_with_audio("L", multiview_config::LayoutAudio::None);

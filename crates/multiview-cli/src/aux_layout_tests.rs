@@ -43,8 +43,16 @@ fn matching_surface_copies_exact_rows_and_skips_resampling() {
             assert_eq!(plane.get(i..i + 8), Some(expected));
         }
     }
-    assert_eq!(y.iter().filter(|&&v| v == 9).count(), 64);
-    assert_eq!(uv.iter().filter(|&&v| v == 10).count(), 32);
+    for (plane, border, start, end) in [(&y, 9, 2, 6), (&uv, 10, 1, 3)] {
+        for (row, pixels) in plane.chunks_exact(12).enumerate() {
+            for (column, &pixel) in pixels.iter().enumerate() {
+                assert_eq!(
+                    pixel != border,
+                    (start..end).contains(&row) && (2..10).contains(&column)
+                );
+            }
+        }
+    }
 }
 
 fn background() -> LinearRgba {
@@ -203,7 +211,7 @@ fn full_frame_identity_layout_forwards_immutable_surface_and_keeps_metadata() {
         assert_eq!(canvas.cell_states().len(), 1);
         held.push(frame);
     }
-    assert!(canvas.ring.is_empty());
+    assert_eq!(canvas.ring.len(), 0);
     assert_eq!(canvas.counters().held_no_buffer, 0);
     assert_eq!(held.first().unwrap().y_plane(), gradient(W, H, 1).y_plane());
 }
