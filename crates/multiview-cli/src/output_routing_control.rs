@@ -880,6 +880,15 @@ fn audio_cost_following(
     let bus = video.map_or_else(|| view.bus.clone(), RoutedFeed::bus_name);
     let carried = match follow_label {
         Some(label) if choice == "follow" => label.to_owned(),
+        // With no replacement layout attribute, preserve the known current
+        // resolved label rather than guessing that all aux feeds carry Program.
+        None if choice == "follow"
+            && view.audio_choice == "follow"
+            && bus == view.bus
+            && bus.starts_with("aux:") =>
+        {
+            view.audio.clone()
+        }
         _ => carried_label(&choice, &bus),
     };
     let changes = carried != view.audio;

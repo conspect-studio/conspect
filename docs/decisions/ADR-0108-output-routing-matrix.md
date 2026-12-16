@@ -184,6 +184,15 @@ What is true on main f5f2230e (the full table with citations is in §1 of the no
    `audio-routing` stays the source of gain, mute and membership. The existing per-output `tracks`
    keep their meaning.
 
+   **Shared routed AAC:** Operator takes, including atomic-set members, are refused if they
+   cannot reserve a private fade; sharing does not relax the splice rule. When an auxiliary
+   route is lost and a fade cannot be opened, the forced return to Program may instead splice at
+   a whole AAC frame boundary. This emergency path can produce an audible transient and is
+   counted as `audio.emergency_program_cuts` in the routing snapshot. Lost shared feeds re-prime
+   their desired audio with one recovery target per output and retry intervals of 30, 60, 120,
+   240, 480 and at most 960 ticks. The snapshot reports `audio.retry_pending`,
+   `audio.retry_attempts`, and `audio.retry_recovered`.
+
 6. **Layout-as-a-source (#243).**
    - An active layout canvas publishes into a `TileStore` named `layout:<id>`. Program and Preview
      publish into `bus:program` and `bus:preview`.

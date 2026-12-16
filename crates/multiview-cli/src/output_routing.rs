@@ -3943,6 +3943,10 @@ impl OutputRouter {
         // video move (§5.2), so it is warm at the grid boundary G.
         if let Some(audio) = self.audio.as_mut() {
             audio.admit(index, bus, choice, tick, dispatcher);
+            if !audio.shared_move_has_capacity(index, bus, choice) {
+                self.refuse_pending(index, tick, RefuseReason::EncoderNotReady, dispatcher);
+                return;
+            }
         }
         let existing = if *bus == PictureBus::Program {
             Some(base)
