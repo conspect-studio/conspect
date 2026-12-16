@@ -1551,7 +1551,12 @@ struct BootRetry {
     due: Option<u64>,
 }
 
+#[derive(Default)]
 struct BusHealth {
+    /// Cleared after fanout. Cache misses as well as successful reads.
+    sample: std::cell::OnceCell<Option<Arc<crate::routing_aux::AuxFrame>>>,
+    /// Publication consumed by the bus, independent of joining encoder keys.
+    last_publication: Option<u64>,
     held: u64,
     fallen: bool,
 }
@@ -3712,7 +3717,7 @@ impl OutputRouter {
         self.feeds
             .get(feed)
             .and_then(|f| f.slot.latest.load())
-            .is_some_and(|frame| frame.tick.saturating_add(lag) >= tick)
+            .is_some_and(|frame| frame.tick <= tick && tick - frame.tick <= lag)
     }
 
     fn feed_fresh(&self, feed: &FeedKey, tick: u64, pts: MediaTime) -> bool {
@@ -4183,15 +4188,20 @@ impl OutputRouter {
     /// closed (outputs fall back) even though its picture bus (Clean
     /// included) is published fresh every tick by the bake consumer.
     fn feed(&mut self, tick: u64, dispatcher: &mut RenditionDispatcher) {
-        let mut fresh_buses: Vec<(FeedKey, bool)> = Vec::new();
+        // A producer may publish between worker offers. Latch misses as well
+        // as pictures so sibling encoders see one decision for this tick.
         let mut dead: Vec<usize> = Vec::new();
         for d in &mut self.dynamic {
             let feed_key = (d.bus.clone(), d.format);
-            let latest = self.feeds.get(&feed_key).and_then(|f| f.slot.latest.load());
+            let health = self.health.entry(feed_key);
+            let slot = self.feeds.get(health.key());
+            let latest = health.or_default().sample.get_or_init(|| {
+                slot.and_then(|f| f.slot.latest.load())
+                    .filter(|f| f.tick <= tick)
+            });
             let new = latest
                 .as_ref()
                 .filter(|f| d.last_aux_tick.is_none_or(|t| f.tick > t));
-            let fresh = new.is_some();
             if let Some(frame) = new {
                 d.last_aux_tick = Some(frame.tick);
                 d.last_fed = Some(Arc::clone(&frame.frame));
@@ -4199,7 +4209,6 @@ impl OutputRouter {
             let (Some(canvas), Some(worker)) = (d.last_fed.clone(), d.worker.as_ref()) else {
                 // No canvas to offer yet: nothing was dropped, so this is
                 // not (yet) a held tick for the bus beyond slot freshness.
-                fresh_buses.push((feed_key, fresh));
                 continue;
             };
             // Never blocks: a full queue drops and the worker gap-fills.
@@ -4220,7 +4229,6 @@ impl OutputRouter {
                 d.reported_degraded = !d.reported_degraded;
                 self.dirty = true;
             }
-            fresh_buses.push((feed_key, fresh));
             d.silent = d.silent.saturating_add(1);
             // A panicked/exited worker, or one that emits nothing while fed
             // (wedged), would freeze its outputs forever: close the key so
@@ -4240,17 +4248,22 @@ impl OutputRouter {
             self.close(key, dispatcher);
         }
         let halved = self.aux.halved.load(Ordering::Relaxed);
-        for (bus, fresh) in fresh_buses {
+        for (bus, health) in &mut self.health {
+            let Some(sample) = health.sample.take() else {
+                continue;
+            };
+            let published = sample.map(|f| f.tick);
             // A tick the halved aux cadence skips by design is not a hold:
-            // only while the slot's latest picture is at most one tick old
-            // (a stalled canvas still counts every tick).
-            let fresh = fresh || (halved && aux_composed(&bus.0) && self.slot_fresh(&bus, tick));
-            let health = self.health.entry(bus).or_insert(BusHealth {
-                held: 0,
-                fallen: false,
-            });
-            let before = health.held >= DEGRADED_AFTER_TICKS;
+            // allow the normal one-tick handoff plus one skipped tick. Never
+            // sample the slot again after feeding the workers.
+            let on_time =
+                halved && aux_composed(&bus.0) && published.is_some_and(|t| tick - t <= 2);
+            let fresh = published > health.last_publication;
             if fresh {
+                health.last_publication = published;
+            }
+            let before = health.held >= DEGRADED_AFTER_TICKS;
+            if fresh || on_time {
                 health.held = 0;
                 health.fallen = false;
             } else {

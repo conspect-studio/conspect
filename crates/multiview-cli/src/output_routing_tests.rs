@@ -757,6 +757,39 @@ fn harness_inner(
     }
 }
 
+#[test]
+fn shared_dynamic_feed_holds_once_per_tick_and_rejects_future_samples() {
+    let mut x = harness(2, 6, None);
+    x.h.try_take(take("source", 1, src())).unwrap();
+    let (_, now) = apply(&mut x, 0, "source");
+    let slot = x.r.slot(&src()).unwrap();
+    let live = Arc::new(AtomicUsize::new(0));
+    inject(&mut x.r, &mut x.d, src(), Counted::boxed(&live, 0));
+    x.tick(now);
+    x.aux_publishes = false;
+    x.tick(now + 1);
+    assert_eq!(x.r.health[&(src(), None)].held, 1, "one bus, not two keys");
+    let future = canvas();
+    slot.latest
+        .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+            tick: now + 3,
+            generation: 1,
+            frame: future.clone(),
+        })));
+    assert!(!x.r.slot_fresh(&(src(), None), now + 2));
+    x.tick(now + 2);
+    assert_eq!(x.r.health[&(src(), None)].held, 2);
+    assert_eq!(x.r.dynamic.len(), 2);
+    for key in &x.r.dynamic {
+        assert!(!Arc::ptr_eq(key.last_fed.as_ref().unwrap(), &future));
+    }
+    x.tick(now + 3);
+    assert_eq!(x.r.health[&(src(), None)].held, 0);
+    for key in &x.r.dynamic {
+        assert!(Arc::ptr_eq(key.last_fed.as_ref().unwrap(), &future));
+    }
+}
+
 impl Harness {
     /// One Program tick, in the pipeline's order: live events, base events
     /// (the base encoder emits tick t-1's packets one iteration later),
