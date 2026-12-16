@@ -45,7 +45,7 @@ use crate::audit::AuditAction;
 use crate::auth::{Action, Principal};
 use crate::command::Command;
 use crate::concurrency::{IdempotencyKey, IfMatch};
-use crate::error::ControlResult;
+use crate::error::{ControlError, ControlResult};
 use crate::routes::submit_accepted;
 use crate::salvo_store::{VersionedSalvo, SALVO_KIND};
 use crate::state::AppState;
@@ -70,6 +70,27 @@ fn salvo_response(status: StatusCode, versioned: &VersionedSalvo) -> Response {
     response
 }
 
+/// A definition contains its entire patch. Never serve a partial definition:
+/// recalling a filtered set would change its atomic meaning.
+async fn authorize_definition(
+    state: &AppState,
+    principal: &Principal,
+    salvo: &Salvo,
+) -> ControlResult<()> {
+    if salvo.patch.is_empty() {
+        return Ok(());
+    }
+    let req = super::patch_set::salvo_request(salvo);
+    if principal.scoped_object_ids.is_none() {
+        // No source restrictions, but output and Program axes still apply.
+        return super::patch::authorize(principal, &req, &[]);
+    }
+    let layouts = super::patch::read_patch_layouts(state, principal, &req)
+        .await?
+        .map_err(|_| ControlError::Forbidden("cannot verify salvo layout closure".into()))?;
+    super::patch::authorize(principal, &req, &layouts)
+}
+
 /// `GET /api/v1/salvos` — list salvo definitions (role: read).
 #[cfg_attr(
     feature = "openapi",
@@ -89,16 +110,18 @@ pub(crate) async fn list_salvos(
     principal: Principal,
 ) -> ControlResult<Json<Vec<Salvo>>> {
     principal.role.require(Action::Read)?;
-    // Per-object ROW visibility (BOLA, ADR-W005/ADR-W025): a salvo is gated by
-    // its OWN id (`get_salvo` 403s an out-of-scope id), so the list must drop
-    // rows outside the allowlist — exactly as `list_devices` does. A salvo
-    // carries no embedded device_ref, so the row filter alone is complete; it is
-    // a no-op for an unscoped principal.
-    let salvos = crate::boot_model::accepted_salvos(&state)?
-        .into_iter()
-        .map(|v| v.salvo)
-        .filter(|salvo| crate::auth::authorize_object(&principal, &salvo.id).is_ok())
-        .collect();
+    let mut salvos = Vec::new();
+    for versioned in crate::boot_model::accepted_salvos(&state)? {
+        let salvo = versioned.salvo;
+        if crate::auth::authorize_object(&principal, &salvo.id).is_err() {
+            continue;
+        }
+        match authorize_definition(&state, &principal, &salvo).await {
+            Ok(()) => salvos.push(salvo),
+            Err(ControlError::Forbidden(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok(Json(salvos))
 }
 
@@ -111,6 +134,7 @@ pub(crate) async fn get_salvo(
     principal.role.require(Action::Read)?;
     crate::auth::authorize_object(&principal, &id)?;
     let versioned = crate::boot_model::accepted_salvo(&state, &id)?;
+    authorize_definition(&state, &principal, &versioned.salvo).await?;
     Ok(salvo_response(StatusCode::OK, &versioned))
 }
 
@@ -156,7 +180,9 @@ pub(crate) async fn put_salvo(
     // principal cannot store a salvo it could not take; then the shape and
     // the outputs/layouts it names (the document validation checks sources
     // and mixer inputs).
-    if !salvo.patch.is_empty() {
+    let patch = if salvo.patch.is_empty() {
+        None
+    } else {
         let req = crate::routes::patch_set::salvo_request(&salvo);
         let layouts =
             match crate::routes::patch::read_patch_layouts(&state, &principal, &req).await? {
@@ -164,12 +190,16 @@ pub(crate) async fn put_salvo(
                 Err(response) => return Ok(response),
             };
         crate::routes::patch::authorize(&principal, &req, &layouts)?;
-        crate::routes::patch_set::validate_stored(&state, &req, &layouts)?;
-    }
+        Some((req, layouts))
+    };
 
     // Review H1: serialize with every other durable config mutation and
     // commit the desired envelope before the store projection changes.
     let _mutation = state.lock_config_mutation().await;
+    if let Some((req, layouts)) = patch {
+        // Check the discrete owner against the document we are committing to.
+        super::patch_set::validate_stored(&state, &principal, &req, &layouts)?;
+    }
     let durable = crate::boot_model::config_value(&salvo)?;
     match crate::boot_model::accepted_salvo(&state, &id) {
         Ok(current) => {

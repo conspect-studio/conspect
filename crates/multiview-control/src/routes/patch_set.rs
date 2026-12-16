@@ -823,9 +823,10 @@ pub(crate) fn salvo_request(salvo: &multiview_config::Salvo) -> PatchRequest {
 /// sources are checked by the document validation.
 ///
 /// # Errors
-/// 422 for a bad shape or an unknown output or layout.
+/// 422 for a bad shape, unknown output/layout or ineligible discrete route.
 pub(crate) fn validate_stored(
     state: &AppState,
+    principal: &Principal,
     req: &PatchRequest,
     layouts: &[LayoutRead],
 ) -> ControlResult<()> {
@@ -837,8 +838,15 @@ pub(crate) fn validate_stored(
         );
     };
     for (_, patch) in &shaped.outputs {
-        if output_of(state, &patch.output)?.is_none() {
+        let Some(output) = output_of(state, &patch.output)? else {
             return refuse(format!("unknown output {:?}", patch.output));
+        };
+        if let (Some(audio), Some(owner)) = (&patch.audio, patch.track_owner.as_deref()) {
+            if let Err((_, reason)) =
+                super::output_routing::resolve_audio(state, principal, &output, audio, Some(owner))?
+            {
+                return refuse(reason.detail);
+            }
         }
         if let Some(VideoFeed::Layout(id)) = &patch.video {
             if patch

@@ -1327,6 +1327,120 @@ async fn a_patch_salvo_is_authorized_at_store_time_and_taken_as_a_set() {
     );
 }
 
+#[tokio::test]
+async fn scoped_salvo_list_keeps_complete_sets_only_including_layout_closures() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "secret");
+    for (id, source) in [("news", bars()), ("wide", json!({"layout": "NewsOne"}))] {
+        let body = json!({"id": id, "patch": [video(0, bars()), video(1, source)]});
+        let resp = send(&rig.router, put_salvo(OPERATOR_TOKEN, id, &body)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let list = body_json(send(&rig.router, support::get("/api/v1/salvos", LIMITED)).await).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], "news");
+    assert_eq!(list[0]["patch"].as_array().unwrap().len(), 2);
+    let resp = send(&rig.router, support::get("/api/v1/salvos/wide", LIMITED)).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+fn discrete_doc() -> String {
+    format!("{}\n[audio]\nsample_rate_hz = 48000\n[[audio.routes]]\ninput_id = \"bars\"\nchannels = {{ kind = \"stereo\" }}\ntarget_track = \"eng\"\n", doc())
+}
+
+fn discrete_salvo(input: &str) -> Value {
+    let mut audio = follow(0);
+    audio["source"] = json!({"source": input, "track": "eng"});
+    json!({"id": "news", "patch": [video(0, bars()), audio]})
+}
+
+#[tokio::test]
+async fn discrete_salvo_refuses_a_mismatched_owner_before_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig_with(&dir.path().join("boot.toml"), &discrete_doc());
+    let body = discrete_salvo("vt1");
+    for (token, expected) in [
+        (LIMITED, StatusCode::FORBIDDEN),
+        (OPERATOR_TOKEN, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        assert_eq!(
+            send(&rig.router, put_salvo(token, "news", &body))
+                .await
+                .status(),
+            expected
+        );
+    }
+    assert_eq!(
+        send(&rig.router, get_salvo("news")).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn discrete_salvo_grants_cover_read_plan_and_atomic_recall() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig_with(&dir.path().join("boot.toml"), &discrete_doc());
+    let body = discrete_salvo("bars");
+    assert_eq!(
+        send(&rig.router, put_salvo(OPERATOR_TOKEN, "news", &body))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let read = body_json(send(&rig.router, get_salvo("news")).await).await;
+    assert_eq!(read["patch"], body["patch"]);
+    // LIMITED can read the salvo, output and input ids but not the track.
+    assert_eq!(
+        send(&rig.router, support::get("/api/v1/salvos/news", LIMITED))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let list = body_json(send(&rig.router, support::get("/api/v1/salvos", LIMITED)).await).await;
+    assert_eq!(list, json!([]));
+    for (token, plan, take) in [
+        (LIMITED, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+        (OPERATOR_TOKEN, StatusCode::OK, StatusCode::ACCEPTED),
+    ] {
+        assert_eq!(
+            send(
+                &rig.router,
+                post("/api/v1/salvos/news/plan", token, None, &json!({}))
+            )
+            .await
+            .status(),
+            plan
+        );
+        assert_eq!(
+            send(
+                &rig.router,
+                post(
+                    "/api/v1/salvos/news/take",
+                    token,
+                    Some("discrete"),
+                    &json!({})
+                )
+            )
+            .await
+            .status(),
+            take
+        );
+    }
+    let sets = rig.fake.sets();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].members.len(), 1);
+    let member = &sets[0].members[0];
+    assert!(member.video.is_some());
+    assert_eq!(
+        member.audio,
+        Some(multiview_control::output_routing::RoutedAudio::Track {
+            name: "eng".into(),
+            input: "bars".into()
+        })
+    );
+}
+
 fn get_salvo(id: &str) -> Request<Body> {
     support::get(&format!("/api/v1/salvos/{id}"), OPERATOR_TOKEN)
 }
