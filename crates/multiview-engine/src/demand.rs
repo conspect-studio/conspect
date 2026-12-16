@@ -89,6 +89,13 @@ impl Rails {
         }
     }
 
+    const fn added_to(self, running: Self) -> Self {
+        Self {
+            video: self.video && !running.video,
+            audio: self.audio && !running.audio,
+        }
+    }
+
     /// Whether every rail in `other` is also in `self`.
     #[must_use]
     pub const fn covers(self, other: Self) -> bool {
@@ -553,8 +560,9 @@ struct Entry<T> {
     running: Rails,
     /// A transition thread owns this source.
     in_flight: bool,
-    /// Count starts through timeout and stops until the worker returns.
-    opening_video: bool,
+    /// Incremental rails of the latest start, through first media. A stop
+    /// adds no rails; its old ones still count as resident until it returns.
+    opening: Rails,
     /// An optional picture was withheld; a protected audio rail can be healthy.
     preview_video_deferred: bool,
     /// When the in-flight start must have returned (review DMD-03).
@@ -620,7 +628,7 @@ impl<T> Entry<T> {
             leases: HashMap::new(),
             running: Rails::NONE,
             in_flight: false,
-            opening_video: false,
+            opening: Rails::NONE,
             preview_video_deferred: false,
             open_deadline: None,
             timed_out: false,
@@ -656,6 +664,31 @@ impl<T> Entry<T> {
             } else {
                 StartingPhase::AwaitingMedia
             }
+        })
+    }
+
+    /// Rank and charge only the work being started. Already satisfied or
+    /// unsupported audio must not promote a new preview decode. Resolve first:
+    /// multiplexed audio may need the video worker. Cache by request shape so
+    /// more subscribers don't add driver reads.
+    fn contributors<'a>(
+        &'a self,
+        opening: Rails,
+        resolve: impl Fn(Rails) -> Rails + 'a,
+    ) -> impl Iterator<Item = ConsumerClass> + 'a {
+        let mut video = None;
+        let mut audio = None;
+        let mut both = None;
+        self.leases.values().filter_map(move |lease| {
+            let cached = match lease.rails {
+                Rails::VIDEO => &mut video,
+                Rails::AUDIO => &mut audio,
+                Rails::ALL => &mut both,
+                Rails::NONE => return None,
+            };
+            let required = cached.get_or_insert_with(|| resolve(lease.rails));
+            (required.video && opening.video || required.audio && opening.audio)
+                .then_some(lease.tag.class)
         })
     }
 
@@ -1364,6 +1397,7 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
         let now = self.inner.now();
         let entry = book.entry(&Arc::from(id), now);
         let fresh = entry.running.is_empty();
+        entry.opening = rails.added_to(entry.running);
         entry.running = entry.running.union(rails);
         entry.booted = true;
         if lock(&self.inner.warm_sources).contains(id) {
@@ -1606,6 +1640,7 @@ fn schedule_sources<T>(
     book: &mut Book<T>,
     config: &DemandConfig,
     now: Instant,
+    resolve: impl Fn(&str, Rails) -> Rails,
     mut movement: impl FnMut(&Arc<str>, &mut Entry<T>) -> Option<(Rails, Option<u32>)>,
 ) -> Vec<(ScheduledSource, Rails)> {
     let mut schedule = Vec::new();
@@ -1630,8 +1665,8 @@ fn schedule_sources<T>(
             priority = i64::MIN;
             reserve_priority = i64::MAX;
             let mut guaranteed: Option<i64> = None;
-            for lease in entry.leases.values() {
-                let class = lease.tag.class;
+            let opening = target.added_to(entry.running);
+            for class in entry.contributors(opening, |rails| resolve(id, rails)) {
                 let rank = class_priority(class, &config.priorities);
                 priority = priority.max(rank);
                 reserve_priority = reserve_priority.min(rank);
@@ -1668,14 +1703,19 @@ fn schedule_sources<T>(
     schedule
 }
 
-fn reserved_slots<T>(book: &Book<T>) -> BTreeMap<ConsumerClass, usize> {
+fn reserved_slots<T>(
+    book: &Book<T>,
+    resolve: impl Fn(&str, Rails) -> Rails,
+) -> BTreeMap<ConsumerClass, usize> {
     let mut in_use = BTreeMap::new();
-    for entry in book
+    for (id, entry) in book
         .entries
-        .values()
-        .filter(|entry| entry.holds_start_slot())
+        .iter()
+        .filter(|(_, entry)| entry.holds_start_slot() && !entry.opening.is_empty())
     {
-        let classes: BTreeSet<_> = entry.leases.values().map(|lease| lease.tag.class).collect();
+        let classes: BTreeSet<_> = entry
+            .contributors(entry.opening, |rails| resolve(id, rails))
+            .collect();
         for class in classes {
             *in_use.entry(class).or_default() += 1;
         }
@@ -1961,68 +2001,76 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 limit.saturating_sub(
                     book.entries
                         .values()
-                        .filter(|e| e.running.video || (e.in_flight && e.opening_video))
+                        .filter(|e| e.running.video || (e.in_flight && e.opening.video))
                         .count(),
                 )
             });
             let warm_sources = lock(&self.warm_sources);
             // Resolve lifecycle once, before ranking. A held, unsupported,
             // backing-off or exhausted rail never consumes a reservation.
-            let schedule = schedule_sources(&mut book, config, now, |id, entry| {
-                let asked = entry.wanted();
-                let desired = if entry.close_now {
-                    Rails::NONE
-                } else if warm_sources.contains(id.as_ref()) {
-                    asked.union(entry.warmed)
-                } else {
-                    asked
-                };
-                let wanted = self.driver.resolve(id, desired);
-                let bounds = self.driver.bounds(id);
-                if !entry.running.is_empty() && !entry.in_flight {
-                    self.check_health(id, entry, now);
-                    sooner(now + config.health_period);
-                }
-                if entry.in_flight {
-                    return None;
-                }
-                if !warm_sources.contains(id.as_ref()) {
-                    entry.warmed = Rails::NONE;
-                }
-                entry.preview_video_deferred = false;
-                let wanted = if video_room == Some(0) {
-                    entry.limit_preview_video(wanted, |rails| self.driver.resolve(id, rails))
-                } else {
-                    wanted
-                };
-                let close_after = if entry.close_now {
-                    Duration::ZERO
-                } else {
-                    bounds.close_after.unwrap_or(config.close_after)
-                };
-                let target = match move_target(entry, wanted, now, close_after) {
-                    Desired::Hold(deadline) => {
-                        if let Some(at) = deadline {
-                            sooner(at);
-                        }
+            let schedule = schedule_sources(
+                &mut book,
+                config,
+                now,
+                |id, rails| self.driver.resolve(id, rails),
+                |id, entry| {
+                    let asked = entry.wanted();
+                    let desired = if entry.close_now {
+                        Rails::NONE
+                    } else if warm_sources.contains(id.as_ref()) {
+                        asked.union(entry.warmed)
+                    } else {
+                        asked
+                    };
+                    let wanted = self.driver.resolve(id, desired);
+                    let bounds = self.driver.bounds(id);
+                    if !entry.running.is_empty() && !entry.in_flight {
+                        self.check_health(id, entry, now);
+                        sooner(now + config.health_period);
+                    }
+                    if entry.in_flight {
                         return None;
                     }
-                    Desired::Move(target) => target,
-                };
-                if wanted.is_empty() && target.is_empty() {
-                    entry.warmed = Rails::NONE;
-                }
-                // Backoff gates every move: a failed stop must not spin either.
-                if let Some(at) = entry.not_before.filter(|at| *at > now) {
-                    sooner(at);
-                    return None;
-                }
-                // A preview we cannot start must not reserve a start slot.
-                if preview_room == Some(0) && refuse_new_preview(entry) {
-                    return None;
-                }
-                Some((target, bounds.retry_cap))
-            });
+                    if !warm_sources.contains(id.as_ref()) {
+                        entry.warmed = Rails::NONE;
+                    }
+                    entry.preview_video_deferred = false;
+                    let wanted = if video_room == Some(0) {
+                        entry.limit_preview_video(wanted, |rails| self.driver.resolve(id, rails))
+                    } else {
+                        wanted
+                    };
+                    let close_after = if entry.close_now {
+                        Duration::ZERO
+                    } else {
+                        bounds.close_after.unwrap_or(config.close_after)
+                    };
+                    let target = match move_target(entry, wanted, now, close_after) {
+                        Desired::Hold(deadline) => {
+                            if let Some(at) = deadline {
+                                sooner(at);
+                            }
+                            return None;
+                        }
+                        Desired::Move(target) => target,
+                    };
+                    if wanted.is_empty() && target.is_empty() {
+                        entry.warmed = Rails::NONE;
+                    }
+                    // Backoff gates every move: a failed stop must not spin either.
+                    if let Some(at) = entry.not_before.filter(|at| *at > now) {
+                        sooner(at);
+                        return None;
+                    }
+                    // A preview we cannot start must not reserve a start slot.
+                    if preview_room == Some(0)
+                        && refuse_new_preview(entry, |rails| self.driver.resolve(id, rails))
+                    {
+                        return None;
+                    }
+                    Some((target, bounds.retry_cap))
+                },
+            );
             drop(warm_sources);
             let initially_full = video_room == Some(0);
             let active_classes = schedule
@@ -2032,7 +2080,7 @@ impl<T: Send + Sync + 'static> Inner<T> {
             let mut reserved_in_use = if config.guarantees.is_empty() {
                 BTreeMap::new()
             } else {
-                reserved_slots(&book)
+                reserved_slots(&book, |id, rails| self.driver.resolve(id, rails))
             };
             for (scheduled, target) in schedule {
                 let id = &scheduled.id;
@@ -2064,7 +2112,9 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 if starting {
                     // Earlier admissions in this same pass may have consumed
                     // the last slot, even before any driver was launched.
-                    if preview_room == Some(0) && refuse_new_preview(entry) {
+                    if preview_room == Some(0)
+                        && refuse_new_preview(entry, |rails| self.driver.resolve(id, rails))
+                    {
                         continue;
                     }
                     if reservation_blocks(
@@ -2093,8 +2143,8 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 }
                 in_flight += 1;
                 entry.in_flight = true;
-                entry.opening_video = target.video && !entry.running.video;
-                if entry.opening_video {
+                entry.opening = target.added_to(entry.running);
+                if entry.opening.video {
                     video_room = video_room.map(|room| room.saturating_sub(1));
                 }
                 entry.booted = false;
@@ -2433,14 +2483,21 @@ fn exhausted<T>(entry: &mut Entry<T>, cap: Option<u32>) -> bool {
 
 /// Refuse only incremental source residency driven exclusively by previews.
 /// A later protected consumer immediately makes this source eligible again.
-fn refuse_new_preview<T>(entry: &mut Entry<T>) -> bool {
+fn refuse_new_preview<T>(entry: &mut Entry<T>, resolve: impl FnOnce(Rails) -> Rails) -> bool {
     if !entry.running.is_empty()
-        || entry.leases.is_empty()
-        || entry
+        || !entry
             .leases
             .values()
-            .any(|lease| lease.tag.class != ConsumerClass::Preview)
+            .any(|lease| lease.tag.class == ConsumerClass::Preview)
     {
+        return false;
+    }
+    let required = entry
+        .leases
+        .values()
+        .filter(|lease| lease.tag.class != ConsumerClass::Preview)
+        .fold(entry.warmed, |rails, lease| rails.union(lease.rails));
+    if !required.is_empty() && !resolve(required).is_empty() {
         return false;
     }
     if entry.refused != Some(StartRefusal::PreviewCeiling) {
@@ -2829,12 +2886,23 @@ mod tests {
         entry.leases.insert(1, lease(ConsumerClass::Preview));
         entry.leases.insert(2, lease(ConsumerClass::Preview));
         entry.leases.insert(3, lease(ConsumerClass::Manual));
+        entry.leases.insert(
+            4,
+            LeaseRecord {
+                tag: ConsumerTag::new(ConsumerClass::AudioRoute, "already running"),
+                rails: Rails::AUDIO,
+            },
+        );
+        entry.opening = Rails::VIDEO;
         entry.running = Rails::VIDEO;
         entry.in_flight = true;
         book.entries.insert(Arc::clone(&id), entry);
-        let slots = reserved_slots(&book);
+        let slots = reserved_slots(&book, |_, rails| rails);
         assert_eq!(slots.get(&ConsumerClass::Preview), Some(&1));
         assert_eq!(slots.get(&ConsumerClass::Manual), Some(&1));
+        assert_eq!(slots.get(&ConsumerClass::AudioRoute), None);
+        let multiplexed = reserved_slots(&book, |_, _| Rails::VIDEO);
+        assert_eq!(multiplexed.get(&ConsumerClass::AudioRoute), Some(&1));
     }
 
     #[test]
@@ -2859,20 +2927,32 @@ mod tests {
         book.entries.insert(Arc::from("auto"), entry);
         let mut cfg = config(0);
         cfg.retry_cap = Some(1);
-        let schedule = schedule_sources(&mut book, &cfg, now, |_, entry| {
-            Some((entry.wanted(), None))
-        });
+        let schedule = schedule_sources(
+            &mut book,
+            &cfg,
+            now,
+            |_, rails| rails,
+            |_, entry| Some((entry.wanted(), None)),
+        );
         assert!(schedule.is_empty());
         let entry = book.entries.get_mut("auto").unwrap();
         entry.not_before = None;
         entry.failures = 1;
-        let retry = schedule_sources(&mut book, &cfg, now, |_, entry| {
-            Some((entry.wanted(), Some(2)))
-        });
+        let retry = schedule_sources(
+            &mut book,
+            &cfg,
+            now,
+            |_, rails| rails,
+            |_, entry| Some((entry.wanted(), Some(2))),
+        );
         assert_eq!(retry.len(), 1, "kind overrides the global cap");
-        let exhausted = schedule_sources(&mut book, &cfg, now, |_, entry| {
-            Some((entry.wanted(), None))
-        });
+        let exhausted = schedule_sources(
+            &mut book,
+            &cfg,
+            now,
+            |_, rails| rails,
+            |_, entry| Some((entry.wanted(), None)),
+        );
         assert!(exhausted.is_empty());
         assert!(book.entries["auto"].gave_up);
     }
@@ -3336,8 +3416,30 @@ mod tests {
                     tag: ConsumerTag::new(class, "preview"),
                 },
             );
-            assert!(!refuse_new_preview(&mut entry));
+            assert!(!refuse_new_preview(&mut entry, |rails| rails));
         }
+    }
+
+    #[test]
+    fn monitor_ceiling_distinguishes_unsupported_audio_from_multiplexed_audio() {
+        let mut entry = Entry::<u8>::new(Instant::now());
+        for (id, class, rails) in [
+            (1, ConsumerClass::AudioRoute, Rails::AUDIO),
+            (2, ConsumerClass::Preview, Rails::VIDEO),
+        ] {
+            entry.leases.insert(
+                id,
+                LeaseRecord {
+                    rails,
+                    tag: ConsumerTag::new(class, "same source"),
+                },
+            );
+        }
+        assert!(refuse_new_preview(&mut entry, |_| Rails::NONE));
+        assert!(!refuse_new_preview(&mut entry, |asked| {
+            assert_eq!(asked, Rails::AUDIO);
+            Rails::VIDEO
+        }));
     }
 
     #[test]
@@ -3372,6 +3474,50 @@ mod tests {
         assert_eq!(fake.video_starts.load(Ordering::SeqCst), 1);
         drop((protected, preview));
         manager.shutdown();
+    }
+
+    #[test]
+    fn preview_video_cannot_borrow_priority_from_live_or_unsupported_audio() {
+        for id in ["a-shared", "mute-monitor"] {
+            let fake = Arc::new(Fake::default());
+            fake.progress.store(1, Ordering::SeqCst);
+            fake.publish_on_start.store(true, Ordering::SeqCst);
+            let mut cfg = config(0);
+            cfg.max_concurrent_starts = 1;
+            cfg.guarantees.insert(ConsumerClass::AudioRoute, 1);
+            cfg.preview_video_ceiling = Some(1);
+            let manager = DemandManager::new(SourceRegistry::new(), fake.clone(), cfg);
+            manager.adopt(id, Rails::AUDIO);
+            let audio = manager.acquire(
+                id,
+                Rails::AUDIO,
+                ConsumerTag::new(ConsumerClass::AudioRoute, "live"),
+                None,
+            );
+            let optional = manager.acquire(
+                id,
+                Rails::VIDEO,
+                ConsumerTag::new(ConsumerClass::Preview, "monitor"),
+                None,
+            );
+            let take = manager.acquire(
+                "z-next",
+                Rails::VIDEO,
+                ConsumerTag::new(ConsumerClass::Prepared, "next"),
+                None,
+            );
+            manager.start();
+            wait("prepared picture", || {
+                lock(&fake.start_order).iter().any(|s| s == "z-next")
+            });
+            assert_eq!(&*lock(&fake.start_order), &["z-next"], "{id}");
+            drop(take);
+            wait("deferred preview", || {
+                fake.video_starts.load(Ordering::SeqCst) == 2
+            });
+            drop((audio, optional));
+            manager.shutdown();
+        }
     }
 
     #[test]
