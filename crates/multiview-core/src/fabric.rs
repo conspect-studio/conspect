@@ -280,6 +280,121 @@ mod tests {
     }
 
     #[test]
+    fn payload_admission_and_store_failures_are_per_exact_writer() {
+        use std::sync::Arc;
+        let cadence = crate::time::Rational::new(25, 1);
+        let raw = tap("input");
+        let mut fit = raw.clone();
+        fit.tap = Tap::Derived { key: "fit".into() };
+        let mut graph = Graph::default();
+        let wall = tap("wall");
+        for (name, writer, depth) in [("a", &raw, 2_u16), ("b", &raw, 1), ("c", &fit, 1)] {
+            let bus = Bus::local(
+                Producer::Delay {
+                    id: name.into(),
+                    ticks: depth.try_into().unwrap(),
+                },
+                Plane::Video,
+            );
+            graph.connect(&bus, writer).unwrap();
+            graph.connect(&wall, &bus).unwrap();
+        }
+        let bytes = |bus: &Bus| Some(if bus == &raw { 12 } else { 6 });
+        for refused in [
+            graph.compile_reserved::<u8>(cadence, 3, 29, bytes),
+            graph.compile_reserved(cadence, 3, usize::MAX, |_| Some(usize::MAX)),
+            graph.compile_reserved(cadence, 3, usize::MAX, |_| None),
+        ] {
+            assert!(matches!(refused, Err(CompileError::HistoryBytes)));
+        }
+        let mut run = graph
+            .compile_reserved::<Arc<u64>>(cadence, 3, 30, bytes)
+            .unwrap();
+        let mut stored = 0;
+        for tick in 0..10 {
+            let sample = Arc::new(tick);
+            let window = crate::presentation::PresentationWindow::new(tick, cadence, 0).unwrap();
+            assert!(run.tick_with_store(
+                window,
+                |bus, inputs| {
+                    if bus != &wall {
+                        return Some(sample.clone());
+                    }
+                    let mut taps = 0;
+                    for (delay, signal) in inputs.iter() {
+                        let Producer::Delay { id, ticks } = &delay.producer else {
+                            continue;
+                        };
+                        taps += 1;
+                        let expected = tick
+                            .checked_sub(u64::from(ticks.get()))
+                            .filter(|t| *t != 3 || id == "c");
+                        assert_eq!(signal.map(|v| **v), expected);
+                    }
+                    assert_eq!(taps, 3);
+                    None
+                },
+                |writer, value| {
+                    stored += 1;
+                    // A failed raw commit must not repeat an old frame on wrap
+                    // or affect the already converted representation.
+                    (tick != 3 || writer == &fit).then(|| Arc::new(**value))
+                }
+            ));
+            assert_eq!(Arc::strong_count(&sample), 1);
+        }
+        assert_eq!(stored, 20);
+    }
+
+    #[test]
+    fn parallel_delay_taps_share_one_writer_ring_at_absolute_tick_offsets() {
+        use std::sync::Arc;
+        let cadence = crate::time::Rational::new(30000, 1001);
+        let wall = tap("wall");
+        let mut graph = Graph::default();
+        let taps = [1_u16, 3, 3, 7]
+            .into_iter()
+            .enumerate()
+            .map(|(i, depth)| {
+                let delay = Bus::local(
+                    Producer::Delay {
+                        id: format!("frame-store-{i}"),
+                        ticks: depth.try_into().unwrap(),
+                    },
+                    Plane::Video,
+                );
+                graph.connect(&delay, &wall).unwrap();
+                graph.connect(&wall, &delay).unwrap();
+                (delay, u64::from(depth))
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            graph.compile::<Arc<u64>>(cadence, 6),
+            Err(CompileError::HistoryBudget)
+        ));
+        let mut run = graph.compile::<Arc<u64>>(cadence, 7).unwrap();
+        for tick in 0..20_000_u64 {
+            if tick % 29 < 2 {
+                continue;
+            }
+            let window =
+                crate::presentation::PresentationWindow::new(tick, cadence, tick / 151).unwrap();
+            let frame = Arc::new(tick);
+            assert!(run.tick(window, |bus, inputs| {
+                assert_eq!(bus, &wall);
+                for (delay, depth) in &taps {
+                    let expected = tick
+                        .checked_sub(*depth)
+                        .filter(|t| t / 151 == tick / 151 && t % 29 >= 2 && t % 11 != 0);
+                    assert_eq!(inputs.get(delay).map(|v| **v), expected);
+                }
+                (tick % 11 != 0).then(|| Arc::clone(&frame))
+            }));
+            assert_eq!(Arc::strong_count(&frame), 1 + usize::from(tick % 11 != 0));
+        }
+    }
+
+    #[test]
     fn shared_inputs_and_chained_delays_survive_gaps_without_retaining_scratch() {
         use std::sync::Arc;
         let cadence = crate::time::Rational::new(60000, 1001);
