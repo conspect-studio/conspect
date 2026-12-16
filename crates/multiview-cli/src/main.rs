@@ -1466,7 +1466,7 @@ async fn run_pipeline_until_ctrl_c(
             canvas: pipeline.canvas_resolution(),
             cadence,
             tile_count: pipeline.boot_picture_count(),
-            opens_encode_session: pipeline.opens_encode_session(),
+            nvenc_renditions: pipeline.nvenc_renditions(),
         },
         Arc::clone(&publisher),
         &placement_metrics_registry,
