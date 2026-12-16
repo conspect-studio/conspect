@@ -167,7 +167,7 @@ pub struct PictureBusSlot {
     /// Of those, frames that carry a successful overlay bake (a routed
     /// layout with overlays; diagnostics and tests).
     pub baked: AtomicU64,
-    /// Frames that reused an immutable layout render composed elsewhere this tick.
+    /// Frames that reused an immutable layout render or a previously fitted picture.
     pub reused: AtomicU64,
 }
 
@@ -552,6 +552,10 @@ fn run(inputs: &AuxInputs, failed: &AtomicBool, halved: &AtomicBool) {
 
 #[derive(Default)]
 struct AuxState {
+    /// One entry per distinct fitted publication in the last tick. Weak input
+    /// ownership prevents allocator address reuse; the output points to the
+    /// wrapper, not the underlying image, so it never pins a blit-ring slot.
+    fitted: HashMap<(usize, Option<AuxFormat>), FittedPicture>,
     feeds_seen: Option<Arc<Vec<AuxFeed>>>,
     per_feed: HashMap<Arc<str>, FeedState>,
     me_seen: Option<Arc<Vec<MeLayoutCompose>>>,
@@ -583,6 +587,12 @@ struct SharedLayoutRender {
     picture: Arc<Nv12Image>,
     states: Vec<(Arc<str>, multiview_core::traits::SourceState)>,
     frames: Vec<Option<Arc<Nv12Image>>>,
+}
+
+struct FittedPicture {
+    source: std::sync::Weak<Nv12Image>,
+    output: std::sync::Weak<AuxFrame>,
+    tick: u64,
 }
 
 fn same_layout_render(
@@ -795,16 +805,40 @@ impl AuxState {
             let Some(tile) = read.frame() else {
                 continue; // never live: publish nothing (hold)
             };
-            let Some(picture) = entry.compose_at(tile, inputs.canvas, feed.format) else {
+            let key = (Arc::as_ptr(tile).addr(), feed.format);
+            let fit = !passes_through(tile, inputs.canvas, feed.format);
+            let cached = fit
+                .then(|| self.fitted.get(&key))
+                .flatten()
+                .filter(|f| std::ptr::eq(f.source.as_ptr(), Arc::as_ptr(tile)))
+                .and_then(|f| f.output.upgrade());
+            let picture = if let Some(previous) = cached {
+                feed.slot.reused.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(&previous.frame)
+            } else if let Some(frame) = entry.compose_at(tile, inputs.canvas, feed.format) {
+                frame
+            } else {
                 continue;
             };
-            feed.slot.latest.store(Some(Arc::new(AuxFrame {
+            let publication = Arc::new(AuxFrame {
                 tick: tick.index,
                 generation: entry.generation,
                 frame: picture,
-            })));
+            });
+            if fit {
+                self.fitted.insert(
+                    key,
+                    FittedPicture {
+                        source: Arc::downgrade(tile),
+                        output: Arc::downgrade(&publication),
+                        tick: tick.index,
+                    },
+                );
+            }
+            feed.slot.latest.store(Some(publication));
             feed.slot.composed.fetch_add(1, Ordering::Relaxed);
         }
+        self.fitted.retain(|_, frame| frame.tick == tick.index);
         if let Some(set) = me {
             self.compose_me_layouts(inputs, tick, &set);
         }
@@ -1714,6 +1748,57 @@ mod tests {
             #[cfg(feature = "overlay")]
             overlays: None,
         }
+    }
+
+    #[test]
+    fn preview_and_source_share_one_resize_until_publication_changes() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let store = Arc::clone(&cam);
+        let stores: StoreLookup = Arc::new(move |_| Some(Arc::clone(&store)));
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let preview = Arc::new(SwapCell::new(Some(Arc::from("cam"))));
+        let size = Some(AuxFormat::new(320, 180, OutputFit::default()));
+        let source = AuxFeed::with_format(PictureBus::Source("cam".into()), size);
+        let pvw = AuxFeed::with_format(PictureBus::Preview, size);
+        let other = AuxFeed::with_format(
+            PictureBus::Source("cam".into()),
+            Some(AuxFormat::new(160, 90, OutputFit::default())),
+        );
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(
+            rx,
+            vec![source.clone(), pvw.clone(), other.clone()],
+            stores,
+            Some(preview),
+            &set,
+        );
+        let mut state = AuxState::default();
+        cam.publish(gradient(640, 360, canvas().color), tick(0).pts);
+        state.tick(&inputs, tick(0));
+        let first = source.slot.latest.load().unwrap();
+        assert!(Arc::ptr_eq(
+            &first.frame,
+            &pvw.slot.latest.load().unwrap().frame
+        ));
+        assert_eq!(other.slot.latest.load().unwrap().frame.width(), 160);
+        state.tick(&inputs, tick(1));
+        let held = source.slot.latest.load().unwrap();
+        assert_eq!(held.tick, 1);
+        assert!(Arc::ptr_eq(&first.frame, &held.frame));
+        cam.publish(
+            Nv12Image::solid(640, 360, 92, 128, 128, canvas().color).unwrap(),
+            tick(2).pts,
+        );
+        state.tick(&inputs, tick(2));
+        let next = source.slot.latest.load().unwrap();
+        assert!(!Arc::ptr_eq(&first.frame, &next.frame));
+        assert!(Arc::ptr_eq(
+            &next.frame,
+            &pvw.slot.latest.load().unwrap().frame
+        ));
+        assert_eq!(next.frame.y_plane().first(), Some(&92));
+        assert_eq!(source.slot.reused.load(Ordering::Relaxed), 1);
+        assert_eq!(pvw.slot.reused.load(Ordering::Relaxed), 3);
     }
 
     /// #307 review M2: a routed Preview feed whose M/E selection goes cam ->
