@@ -154,7 +154,7 @@ function renderMatrix() {
 
 describe('PatchMatrix readback', () => {
   it('shows selectable fabric buses and filters bus rows by search', async () => {
-    availableBuses = [{ address: { node: 'local', producer: { kind: 'source', id: 'cnn-usa' }, plane: 'video', tap: 'auto' }, label: 'Studio Bus Alpha', consumers: [], selectable: true }];
+    availableBuses = [{ address: { node: 'local', producer: { kind: 'source', id: 'cnn-usa' }, plane: 'video', tap: { stage: 'auto' } }, label: 'Studio Bus Alpha', consumers: [], selectable: true }];
     const user = userEvent.setup();
     renderMatrix();
     emitStatus('open');

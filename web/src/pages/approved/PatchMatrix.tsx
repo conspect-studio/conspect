@@ -386,7 +386,8 @@ export function PatchMatrix(): JSX.Element {
     retry: false,
     refetchInterval: READBACK_MS,
   });
-  const busInventory = useQuery({ queryKey: ['buses'], queryFn: () => getBuses(), retry: false, refetchInterval: READBACK_MS });
+  const apiClient = useMemo(() => createApiClient(), []);
+  const busInventory = useQuery({ queryKey: ['buses'], queryFn: () => getBuses(apiClient), retry: false, refetchInterval: READBACK_MS });
   // §8 `read-only`: the principal lacks Write (E3-03). No role read exists in
   // the API; `probePatchWrite` asks the plan route's first (role) check.
   // Only a definite `true` enables a mutation control; an inconclusive probe
@@ -404,7 +405,6 @@ export function PatchMatrix(): JSX.Element {
     staleTime: 60_000,
   });
   const sources = useSources();
-  const apiClient = useMemo(() => createApiClient(), []);
   const layouts = useLayouts(apiClient);
   const players = useMediaPlayers();
   const salvos = useSalvos();

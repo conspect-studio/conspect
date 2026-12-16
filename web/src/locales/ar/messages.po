@@ -835,6 +835,10 @@ msgstr ""
 msgid "A scoped token is optional. Creation requires a complete inventory below 50 tokens and explicit consent. Permissions apply only to the selected account."
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "A selected bus is no longer available."
+msgstr ""
+
 #: src/pages/MeshPage.tsx
 msgid "A signed summary only — salted digests and a signed entitlement summary, never raw identity. The exhaustive list:"
 msgstr ""
@@ -2144,6 +2148,10 @@ msgstr ""
 msgid "Binding device streams"
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Binding impact"
+msgstr ""
+
 #: src/pages/TallyPage.tsx
 msgid "Bit→colour rules"
 msgstr ""
@@ -3198,6 +3206,10 @@ msgstr ""
 msgid "Clock source: receive time"
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Clone template geometry and assign every cell. This creates an editable snapshot; it does not change any live output."
+msgstr ""
+
 #: src/iptv/BulkAddDialog.tsx
 #: src/iptv/SourceLinks.tsx
 msgid "Close"
@@ -3599,6 +3611,10 @@ msgstr ""
 
 #: src/pages/docs/DisplayNodesHelpPage.tsx
 msgid "Conspect's own playout endpoints: small computers that turn ordinary displays into managed, frame-accurate wall heads."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Consumers affected"
 msgstr ""
 
 #: src/pages/OutputFormatFields.tsx
@@ -4176,6 +4192,14 @@ msgstr ""
 msgid "Create account-only scoped token"
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Create independent layout instance"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Create instance"
+msgstr ""
+
 #: src/pages/graphics/LibraryView.tsx
 msgid "Create item"
 msgstr ""
@@ -4224,6 +4248,10 @@ msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Creates an ordinary managed source bound to this device via device_ref."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Creating…"
 msgstr ""
 
 #: src/pages/RelayManagementPage.tsx
@@ -5742,6 +5770,10 @@ msgstr ""
 msgid "Extract headline and people count"
 msgstr "استخراج العنوان وعدد الأشخاص"
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Fabric bus inventory is unavailable. Legacy Program, Preview and Clean rows remain available."
+msgstr ""
+
 #: src/pages/OverlaysPage.tsx
 #: src/pages/SourcesPage.tsx
 msgid "Face"
@@ -5842,8 +5874,16 @@ msgstr ""
 msgid "Fill colour"
 msgstr ""
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Filter bus rows"
+msgstr ""
+
 #: src/pages/SystemActionsPage.tsx
 msgid "Filter by kind"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Filter by label or address"
 msgstr ""
 
 #: src/pages/AuditPage.tsx
@@ -6979,6 +7019,14 @@ msgstr ""
 msgid "Installed lease"
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Instance"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Instance name"
+msgstr ""
+
 #: src/pages/LoudnessMeter.tsx
 msgid "Integrated"
 msgstr ""
@@ -7770,6 +7818,10 @@ msgstr ""
 
 #: src/events/AutomationPanel.tsx
 msgid "Loading automation…"
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Loading buses…"
 msgstr ""
 
 #: src/layout/components/LayoutEditor.tsx
@@ -12351,6 +12403,11 @@ msgstr ""
 msgid "Search"
 msgstr "بحث"
 
+#: src/pages/approved/PatchMatrix.tsx
+#: src/pages/LayoutsPage.tsx
+msgid "Search buses"
+msgstr ""
+
 #: src/iptv/IptvOrgPage.tsx
 msgid "Search channels"
 msgstr ""
@@ -13897,6 +13954,10 @@ msgstr ""
 msgid "Template"
 msgstr ""
 
+#: src/pages/LayoutsPage.tsx
+msgid "Template changed. Reopen the instance dialog to review its new cells."
+msgstr ""
+
 #: src/pages/approved/MediaSurface.tsx
 #: src/pages/GraphicsPage.tsx
 msgid "Templates"
@@ -15353,6 +15414,10 @@ msgstr ""
 
 #: src/pages/approved/ShowPage.tsx
 msgid "Unavailable: there is no cue list, so cue actions cannot run."
+msgstr ""
+
+#: src/pages/LayoutsPage.tsx
+msgid "Unbound"
 msgstr ""
 
 #: src/events/SourceEventsButton.tsx

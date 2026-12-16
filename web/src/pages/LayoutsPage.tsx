@@ -587,7 +587,7 @@ export function LayoutsPage(): JSX.Element {
   const [instanceBindings, setInstanceBindings] = useState<Record<string, string>>({});
   const [instanceBusy, setInstanceBusy] = useState(false);
   const [instanceError, setInstanceError] = useState<string | undefined>();
-  const buses = useQuery({ queryKey: ['buses'], queryFn: () => getBuses(), enabled: instanceTemplate !== null, retry: false });
+  const buses = useQuery({ queryKey: ['buses'], queryFn: () => getBuses(client), enabled: instanceTemplate !== null, retry: false });
   // The switcher is "on" when the server serves a live M/E state; a 409 (no
   // switcher runtime) or any failure leaves Apply enabled and the server
   // authoritative.
@@ -779,9 +779,17 @@ export function LayoutsPage(): JSX.Element {
               try {
                 const fresh = await fetchLayoutForEdit(client, instanceTemplate.id);
                 if (fresh.etag === undefined || fresh.etag.trim() === '') throw new Error('The template has no ETag; refresh and try again.');
-                const bindings = Object.fromEntries(cells.map((cell) => [cell.id, instanceBindings[cell.id] ? JSON.parse(instanceBindings[cell.id] ?? 'null') : null]));
+                if (JSON.stringify(fresh.layout.body) !== JSON.stringify(instanceTemplate.body)) {
+                  throw new Error(t`Template changed. Reopen the instance dialog to review its new cells.`);
+                }
+                const bindings = Object.fromEntries(cells.map((cell) => {
+                  const key = instanceBindings[cell.id];
+                  const selected = available.find((bus) => bus.selectable && busAddressKey(bus.address) === key);
+                  if (key && !selected) throw new Error(t`A selected bus is no longer available.`);
+                  return [cell.id, selected?.address ?? null] as const;
+                }));
                 const id = crypto.randomUUID();
-                const result = await createLayoutInstance({ etag: fresh.etag }, instanceTemplate.id, id, { name: instanceName, bindings }, fresh.etag);
+                const result = await createLayoutInstance(client, instanceTemplate.id, id, { name: instanceName, bindings }, fresh.etag);
                 if (result.etag !== undefined) {
                   queryClient.setQueryData(queryKeys.etags, (current: Record<string, string> | undefined) => ({ ...(current ?? {}), [id]: result.etag ?? '' }));
                 }
@@ -795,7 +803,7 @@ export function LayoutsPage(): JSX.Element {
               <div><Label htmlFor="instance-name"><Trans>Instance name</Trans></Label><input id="instance-name" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceName} onChange={(event): void => { setInstanceName(event.target.value); }} /></div>
               <div><Label htmlFor="bus-search"><Trans>Search buses</Trans></Label><input id="bus-search" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceSearch} onChange={(event): void => { setInstanceSearch(event.target.value); }} placeholder={t`Filter by label or address`} /></div>
               {buses.isPending ? <p role="status"><Trans>Loading buses…</Trans></p> : buses.isError ? <p role="alert">{buses.error.message}</p> : null}
-              <div className="max-h-72 space-y-3 overflow-y-auto">{cells.map((cell) => <div key={cell.id} className="grid gap-1"><Label htmlFor={`binding-${cell.id}`}>{cell.label || cell.id}</Label><select id={`binding-${cell.id}`} className="h-9 rounded-md border bg-background px-2" value={instanceBindings[cell.id] ?? ''} onChange={(event): void => { setInstanceBindings((current) => ({ ...current, [cell.id]: event.target.value })); }}><option value=""><Trans>Unbound</Trans></option>{filtered.filter((bus) => bus.selectable && bus.address.node === 'local' && bus.address.plane === 'video' && bus.address.producer.kind === 'source' && bus.address.track === undefined && bus.address.tap === 'auto').map((bus) => <option key={busAddressKey(bus.address)} value={busAddressKey(bus.address)}>{bus.label}</option>)}</select></div>)}</div>
+              <div className="max-h-72 space-y-3 overflow-y-auto">{cells.map((cell) => <div key={cell.id} className="grid gap-1"><Label htmlFor={`binding-${cell.id}`}>{cell.label || cell.id}</Label><select id={`binding-${cell.id}`} className="h-9 rounded-md border bg-background px-2" value={instanceBindings[cell.id] ?? ''} onChange={(event): void => { setInstanceBindings((current) => ({ ...current, [cell.id]: event.target.value })); }}><option value=""><Trans>Unbound</Trans></option>{filtered.filter((bus) => bus.selectable && bus.address.node === 'local' && bus.address.plane === 'video' && bus.address.producer.kind === 'source' && bus.address.track === undefined && bus.address.tap?.stage === 'auto').map((bus) => <option key={busAddressKey(bus.address)} value={busAddressKey(bus.address)}>{bus.label}</option>)}</select></div>)}</div>
               {impact.length > 0 ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-xs"><p className="font-medium"><Trans>Consumers affected</Trans></p><ul>{impact.map((line) => <li key={line}>{line}</li>)}</ul></section> : null}
               {instanceError !== undefined ? <p role="alert" className="text-sm text-destructive">{instanceError}</p> : null}
               <DialogFooter><Button type="button" variant="outline" disabled={instanceBusy} onClick={(): void => { setInstanceTemplate(null); }}><Trans>Cancel</Trans></Button><Button type="button" disabled={instanceBusy || instanceName.trim() === '' || cells.length === 0 || buses.data === undefined} onClick={(): void => { void create(); }}>{instanceBusy ? <Trans>Creating…</Trans> : <Trans>Create instance</Trans>}</Button></DialogFooter>

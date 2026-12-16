@@ -79,8 +79,8 @@ const server = setupServer(
     );
   }),
   http.get('*/api/v1/buses', () => HttpResponse.json({ buses: [
-    { address: { node: 'local', producer: { kind: 'source', id: 'cam-1' }, plane: 'video', tap: 'auto' }, label: 'Camera One', consumers: [{ node: 'local', producer: { kind: 'source', id: 'cam-1' }, plane: 'video', tap: 'auto' }], selectable: true },
-    { address: { node: 'local', producer: { kind: 'source', id: 'cam-2' }, plane: 'video', tap: 'auto' }, label: 'Camera Two', consumers: [], selectable: true },
+    { address: { node: 'local', producer: { kind: 'source', id: 'cam-1' }, plane: 'video', tap: { stage: 'auto' } }, label: 'Camera One', consumers: [{ node: 'local', producer: { kind: 'source', id: 'cam-1' }, plane: 'video', tap: { stage: 'auto' } }], selectable: true },
+    { address: { node: 'local', producer: { kind: 'source', id: 'cam-2' }, plane: 'video', tap: { stage: 'auto' } }, label: 'Camera Two', consumers: [], selectable: true },
   ] })),
   http.post('*/api/v1/layouts/:id/instances/:instance', async ({ request, params }) => {
     instanceRequest = { body: await request.json(), etag: request.headers.get('If-Match'), instance: String(params.instance), status: 201 };
@@ -180,7 +180,7 @@ describe('LayoutsPage independent instances', () => {
     expect(screen.getAllByText('Camera One').length).toBe(2);
     expect(screen.getAllByText('Camera One').length).toBe(2);
     await user.type(screen.getByLabelText('Search buses'), 'Camera Two');
-    const addr = JSON.stringify({ node: 'local', producer: { kind: 'source', id: 'cam-2' }, plane: 'video', tap: 'auto' });
+    const addr = JSON.stringify({ node: 'local', producer: { kind: 'source', id: 'cam-2' }, plane: 'video', tap: { stage: 'auto' } });
     await user.selectOptions(screen.getByLabelText('a'), addr);
     await user.selectOptions(screen.getByLabelText('b'), addr);
     await user.clear(screen.getByLabelText('Search buses'));

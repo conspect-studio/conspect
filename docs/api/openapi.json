@@ -562,6 +562,27 @@
         }
       }
     },
+    "/api/v1/buses": {
+      "get": {
+        "tags": [
+          "patch"
+        ],
+        "summary": "Discover authorized addresses. `selectable` is specifically for layout video bindings.",
+        "operationId": "inventory",
+        "responses": {
+          "200": {
+            "description": "Bus addresses, labels, visible consumers and cell compatibility",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BusInventory"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/cast/config": {
       "get": {
         "tags": [
@@ -6003,6 +6024,72 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/layouts/{id}/instances/{instance}": {
+      "post": {
+        "tags": [
+          "layouts"
+        ],
+        "summary": "Snapshot the template and replace all bindings in one desired-state transaction. Never takes to air.",
+        "operationId": "instantiate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Template",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "instance",
+            "in": "path",
+            "description": "New layout",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "Template ETag",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Instance"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Independent layout instance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Layout"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Template changed"
+          },
+          "422": {
+            "description": "Invalid cell bindings"
           }
         }
       }
@@ -16596,6 +16683,83 @@
           "7d"
         ]
       },
+      "Bus": {
+        "type": "object",
+        "description": "Wire address. Physical placement and transient frame generations never affect this key.",
+        "required": [
+          "node",
+          "producer",
+          "plane"
+        ],
+        "properties": {
+          "node": {
+            "type": "string",
+            "description": "Origin namespace; `local` is relative to this engine."
+          },
+          "plane": {
+            "$ref": "#/components/schemas/Plane",
+            "description": "Stream family."
+          },
+          "producer": {
+            "$ref": "#/components/schemas/Producer",
+            "description": "Signal owner."
+          },
+          "tap": {
+            "$ref": "#/components/schemas/Tap",
+            "description": "Stage of this track."
+          },
+          "track": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "None selects the default track of this family."
+          }
+        },
+        "additionalProperties": false
+      },
+      "BusEntry": {
+        "type": "object",
+        "required": [
+          "address",
+          "label",
+          "consumers",
+          "selectable"
+        ],
+        "properties": {
+          "address": {
+            "$ref": "#/components/schemas/Bus"
+          },
+          "consumers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Bus"
+            },
+            "uniqueItems": true
+          },
+          "label": {
+            "type": "string"
+          },
+          "selectable": {
+            "type": "boolean",
+            "description": "True if this address may be used for a layout video binding."
+          }
+        }
+      },
+      "BusInventory": {
+        "type": "object",
+        "required": [
+          "buses"
+        ],
+        "properties": {
+          "buses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BusEntry"
+            }
+          }
+        }
+      },
       "BusSourceDoc": {
         "oneOf": [
           {
@@ -19355,6 +19519,32 @@
             "minimum": 0
           }
         }
+      },
+      "Instance": {
+        "type": "object",
+        "required": [
+          "name",
+          "bindings"
+        ],
+        "properties": {
+          "bindings": {
+            "type": "object",
+            "additionalProperties": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/Bus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "IptvConfigDoc": {
         "type": "object",
@@ -23413,7 +23603,7 @@
           },
           "source": {
             "type": "object",
-            "description": "A mixer input: `{\"source\": id}`, `{\"layout\": id}` (a stored layout as\nan M/E source, #307: Read on it AND on every source its cells bind;\nit must solve on the running canvas with opaque cells and bind no other\nlayout or bus) or `\"none\"`; `{\"bus\": ..}` is refused. An output video slot 0:\n`{\"source\": id}`, `{\"layout\": id}` (a stored layout; Read on it AND on\nevery source its cells bind) or `{\"bus\": ..}`; audio slot 0: `\"follow\"`;\nan output subtitle slot: `{\"source\": id}` or `\"none\"`."
+            "description": "A local default-track bus address from `GET /buses`, or a legacy feed.\nA mixer input: `{\"source\": id}`, `{\"layout\": id}` (a stored layout as\nan M/E source, #307: Read on it AND on every source its cells bind;\nit must solve on the running canvas with opaque cells and bind no other\nlayout or bus) or `\"none\"`; `{\"bus\": ..}` is refused. An output video slot 0:\n`{\"source\": id}`, `{\"layout\": id}` (a stored layout; Read on it AND on\nevery source its cells bind) or `{\"bus\": ..}`; audio slot 0: `\"follow\"`;\nan output subtitle slot: `{\"source\": id}` or `\"none\"`."
           }
         },
         "additionalProperties": false
@@ -23728,6 +23918,18 @@
           "decode",
           "composite",
           "encode"
+        ]
+      },
+      "Plane": {
+        "type": "string",
+        "description": "Broad routing class. The track carries the stable stream identifier, not its demux index.",
+        "enum": [
+          "video",
+          "audio",
+          "subtitle",
+          "event",
+          "metadata",
+          "timecode"
         ]
       },
       "PlannedCrosspoint": {
@@ -24263,6 +24465,143 @@
             "description": "A URI reference identifying the problem type (here a `/problems/<slug>`)."
           }
         }
+      },
+      "Producer": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Live input, generator or VT channel.",
+            "required": [
+              "id",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Source registry key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "source"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Output service.",
+            "required": [
+              "id",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Output registry key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Rendered layout instance.",
+            "required": [
+              "id",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Instance key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "layout"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Input to an individual cell before placement.",
+            "required": [
+              "layout",
+              "cell",
+              "kind"
+            ],
+            "properties": {
+              "cell": {
+                "type": "string",
+                "description": "Cell key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "cell"
+                ]
+              },
+              "layout": {
+                "type": "string",
+                "description": "Instance key."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Program, Preview or Clean.",
+            "required": [
+              "id",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Mixer bus key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "mixer"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A registered history producer. Only trusted graph construction may introduce this node.",
+            "required": [
+              "id",
+              "ticks",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Frame-store key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "delay"
+                ]
+              },
+              "ticks": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Committed ticks of history.",
+                "minimum": 1
+              }
+            }
+          }
+        ],
+        "description": "Producer identity. A cell is scoped by its instance, never its template."
       },
       "ProgramFidelity": {
         "type": "string",
@@ -26379,6 +26718,8 @@
         "type": "string",
         "description": "When a source starts (`sources[].activation`).",
         "enum": [
+          "automatic",
+          "warm",
           "always_on",
           "on_demand"
         ]
@@ -28743,6 +29084,91 @@
             "description": "Sources contributing to Program."
           }
         }
+      },
+      "Tap": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Resolve to the cheapest equivalent that meets the consumer's contract.",
+            "required": [
+              "stage"
+            ],
+            "properties": {
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "auto"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Original incoming packets.",
+            "required": [
+              "stage"
+            ],
+            "properties": {
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "original"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Formatted signal before encoding.",
+            "required": [
+              "stage"
+            ],
+            "properties": {
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "formatted"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Actual compressed bitstream.",
+            "required": [
+              "stage"
+            ],
+            "properties": {
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "encoded"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Explicit representation selected from the producer inventory.",
+            "required": [
+              "key",
+              "stage"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "description": "Stable representation key, scoped to this producer and track."
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "derived"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "The requested signal, independent of its physical device or representation owner."
       },
       "TcSourceKindDoc": {
         "type": "string",

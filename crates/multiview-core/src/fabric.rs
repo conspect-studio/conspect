@@ -7,6 +7,7 @@ use std::num::NonZeroU16;
 /// Broad routing class. The track carries the stable stream identifier, not its demux index.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum Plane {
     /// Moving or still pictures.
     Video,
@@ -25,6 +26,7 @@ pub enum Plane {
 /// The requested signal, independent of its physical device or representation owner.
 #[derive(Debug, Clone, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum Tap {
     /// Resolve to the cheapest equivalent that meets the consumer's contract.
     #[default]
@@ -45,6 +47,7 @@ pub enum Tap {
 /// Producer identity. A cell is scoped by its instance, never its template.
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum Producer {
     /// Live input, generator or VT channel.
     Source {
@@ -78,6 +81,7 @@ pub enum Producer {
         /// Frame-store key.
         id: String,
         /// Committed ticks of history.
+        #[cfg_attr(feature = "openapi", schema(value_type = u16, minimum = 1))]
         ticks: NonZeroU16,
     },
 }
@@ -85,6 +89,7 @@ pub enum Producer {
 /// Wire address. Physical placement and transient frame generations never affect this key.
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Bus {
     /// Origin namespace; `local` is relative to this engine.
     pub node: String,

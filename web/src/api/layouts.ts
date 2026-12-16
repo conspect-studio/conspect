@@ -18,10 +18,6 @@
 // openapi-fetch options).
 import type { MultiviewApiClient } from './client';
 import type { components } from './types';
-import type { BusAddress } from './buses';
-import { apiUrl, buildHeaders, readProblem } from './operations';
-import type { RequestOptions } from './operations';
-
 /** A persisted layout resource, exactly as the control plane returns it. */
 export type Layout = components['schemas']['Layout'];
 
@@ -60,34 +56,19 @@ export interface LayoutWriteResult {
 
 /** Create an independently editable layout instance from a stored template. */
 export async function createLayoutInstance(
-  options: RequestOptions,
+  client: MultiviewApiClient,
   templateId: string,
   instanceId: string,
-  input: { readonly name: string; readonly bindings: Readonly<Record<string, BusAddress | null>> },
+  input: components['schemas']['Instance'],
   ifMatch: string,
 ): Promise<LayoutWriteResult> {
   if (ifMatch.trim() === '') throw new LayoutApiError('A template ETag is required to create an instance.');
-  const requestOptions: RequestOptions = { ...options, etag: ifMatch };
-  const url = apiUrl(requestOptions, `/api/v1/layouts/${encodeURIComponent(templateId)}/instances/${encodeURIComponent(instanceId)}`);
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: buildHeaders(requestOptions, true),
-    body: JSON.stringify(input),
+  const { data, response } = await client.POST('/api/v1/layouts/{id}/instances/{instance}', {
+    params: { path: { id: templateId, instance: instanceId }, header: { 'If-Match': ifMatch } },
+    body: input,
   });
-  if (!response.ok) {
-    const error = await readProblem(response);
-    throw new LayoutApiError(error.message, error.status, error.detail);
-  }
-  const body: unknown = await response.json();
-  if (!isLayout(body)) throw new LayoutApiError('The server returned an unexpected layout instance.');
-  return { layout: body, etag: response.headers.get('ETag') ?? undefined };
-}
-
-function isLayout(value: unknown): value is Layout {
-  return typeof value === 'object' && value !== null
-    && 'id' in value && typeof value.id === 'string'
-    && 'name' in value && typeof value.name === 'string'
-    && 'body' in value;
+  if (!response.ok || data === undefined) throw new LayoutApiError(response.statusText, response.status);
+  return { layout: data, etag: response.headers.get('ETag') ?? undefined };
 }
 
 /**

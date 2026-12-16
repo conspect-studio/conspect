@@ -154,6 +154,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/buses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Discover authorized addresses. `selectable` is specifically for layout video bindings. */
+        get: operations["inventory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cast/config": {
         parameters: {
             query?: never;
@@ -1672,6 +1689,23 @@ export interface paths {
         post: operations["create_layout"];
         /** `DELETE /api/v1/layouts/{id}` — delete a layout (role: administer; If-Match). */
         delete: operations["delete_layout"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/layouts/{id}/instances/{instance}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Snapshot the template and replace all bindings in one desired-state transaction. Never takes to air. */
+        post: operations["instantiate"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4695,6 +4729,29 @@ export interface components {
          * @enum {string}
          */
         BundleWindow: "1h" | "24h" | "7d";
+        /** @description Wire address. Physical placement and transient frame generations never affect this key. */
+        Bus: {
+            /** @description Origin namespace; `local` is relative to this engine. */
+            node: string;
+            /** @description Stream family. */
+            plane: components["schemas"]["Plane"];
+            /** @description Signal owner. */
+            producer: components["schemas"]["Producer"];
+            /** @description Stage of this track. */
+            tap?: components["schemas"]["Tap"];
+            /** @description None selects the default track of this family. */
+            track?: string | null;
+        };
+        BusEntry: {
+            address: components["schemas"]["Bus"];
+            consumers: components["schemas"]["Bus"][];
+            label: string;
+            /** @description True if this address may be used for a layout video binding. */
+            selectable: boolean;
+        };
+        BusInventory: {
+            buses: components["schemas"]["BusEntry"][];
+        };
         /**
          * @description `OpenAPI` mirror of [`multiview_core::tally::BusSource`].
          *
@@ -6103,6 +6160,12 @@ export interface components {
              * @description The zero-based source/display index in the tally protocol.
              */
             index: number;
+        };
+        Instance: {
+            bindings: {
+                [key: string]: components["schemas"]["Bus"] | null;
+            };
+            name: string;
         };
         /** @description `OpenAPI` mirror of `multiview_config::IptvConfig` (`[iptv]`). */
         IptvConfigDoc: {
@@ -7977,7 +8040,8 @@ export interface components {
             /** @description `video`, `audio` or `subtitle` (output subtitle slots, #345). */
             plane: string;
             /**
-             * @description A mixer input: `{"source": id}`, `{"layout": id}` (a stored layout as
+             * @description A local default-track bus address from `GET /buses`, or a legacy feed.
+             *     A mixer input: `{"source": id}`, `{"layout": id}` (a stored layout as
              *     an M/E source, #307: Read on it AND on every source its cells bind;
              *     it must solve on the running canvas with opaque cells and bind no other
              *     layout or bus) or `"none"`; `{"bus": ..}` is refused. An output video slot 0:
@@ -8156,6 +8220,11 @@ export interface components {
          * @enum {string}
          */
         PipelineStage: "decode" | "composite" | "encode";
+        /**
+         * @description Broad routing class. The track carries the stable stream identifier, not its demux index.
+         * @enum {string}
+         */
+        Plane: "video" | "audio" | "subtitle" | "event" | "metadata" | "timecode";
         /** @description One planned crosspoint. */
         PlannedCrosspoint: {
             cost?: components["schemas"]["SlotCost"] | null;
@@ -8417,6 +8486,45 @@ export interface components {
             title: string;
             /** @description A URI reference identifying the problem type (here a `/problems/<slug>`). */
             type: string;
+        };
+        /** @description Producer identity. A cell is scoped by its instance, never its template. */
+        Producer: {
+            /** @description Source registry key. */
+            id: string;
+            /** @enum {string} */
+            kind: "source";
+        } | {
+            /** @description Output registry key. */
+            id: string;
+            /** @enum {string} */
+            kind: "output";
+        } | {
+            /** @description Instance key. */
+            id: string;
+            /** @enum {string} */
+            kind: "layout";
+        } | {
+            /** @description Cell key. */
+            cell: string;
+            /** @enum {string} */
+            kind: "cell";
+            /** @description Instance key. */
+            layout: string;
+        } | {
+            /** @description Mixer bus key. */
+            id: string;
+            /** @enum {string} */
+            kind: "mixer";
+        } | {
+            /** @description Frame-store key. */
+            id: string;
+            /** @enum {string} */
+            kind: "delay";
+            /**
+             * Format: int32
+             * @description Committed ticks of history.
+             */
+            ticks: number;
         };
         /**
          * @description The fidelity a **program** WHEP focus would carry (ADR-P005/P006). Serialized
@@ -9487,7 +9595,7 @@ export interface components {
          * @description When a source starts (`sources[].activation`).
          * @enum {string}
          */
-        SourceActivationView: "always_on" | "on_demand";
+        SourceActivationView: "automatic" | "warm" | "always_on" | "on_demand";
         /** @description `OpenAPI` mirror of `multiview_config::SourceAuth` (reference-only secret). */
         SourceAuthDoc: {
             /** @description A secret reference (e.g. `op://Servers/cam/credentials`), never plaintext. */
@@ -10435,6 +10543,25 @@ export interface components {
             preview: string[];
             /** @description Sources contributing to Program. */
             program: string[];
+        };
+        /** @description The requested signal, independent of its physical device or representation owner. */
+        Tap: {
+            /** @enum {string} */
+            stage: "auto";
+        } | {
+            /** @enum {string} */
+            stage: "original";
+        } | {
+            /** @enum {string} */
+            stage: "formatted";
+        } | {
+            /** @enum {string} */
+            stage: "encoded";
+        } | {
+            /** @description Stable representation key, scoped to this producer and track. */
+            key: string;
+            /** @enum {string} */
+            stage: "derived";
         };
         /**
          * @description `OpenAPI` mirror of [`multiview_core::stream::TcSourceKind`].
@@ -11688,6 +11815,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    inventory: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bus addresses, labels, visible consumers and cell compatibility */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BusInventory"];
                 };
             };
         };
@@ -16137,6 +16284,52 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Problem"];
                 };
+            };
+        };
+    };
+    instantiate: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Template ETag */
+                "If-Match": string;
+            };
+            path: {
+                /** @description Template */
+                id: string;
+                /** @description New layout */
+                instance: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Instance"];
+            };
+        };
+        responses: {
+            /** @description Independent layout instance */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Layout"];
+                };
+            };
+            /** @description Template changed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid cell bindings */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

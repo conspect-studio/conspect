@@ -835,6 +835,10 @@ msgstr "A salvo is a named, atomically-applied recall. One salvo can switch the 
 msgid "A scoped token is optional. Creation requires a complete inventory below 50 tokens and explicit consent. Permissions apply only to the selected account."
 msgstr "A scoped token is optional. Creation requires a complete inventory below 50 tokens and explicit consent. Permissions apply only to the selected account."
 
+#: src/pages/LayoutsPage.tsx
+msgid "A selected bus is no longer available."
+msgstr "A selected bus is no longer available."
+
 #: src/pages/MeshPage.tsx
 msgid "A signed summary only — salted digests and a signed entitlement summary, never raw identity. The exhaustive list:"
 msgstr "A signed summary only — salted digests and a signed entitlement summary, never raw identity. The exhaustive list:"
@@ -2144,6 +2148,10 @@ msgstr "Bindable streams"
 msgid "Binding device streams"
 msgstr "Binding device streams"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Binding impact"
+msgstr "Binding impact"
+
 #: src/pages/TallyPage.tsx
 msgid "Bit→colour rules"
 msgstr "Bit→colour rules"
@@ -3198,6 +3206,10 @@ msgstr "Clock source: PDT"
 msgid "Clock source: receive time"
 msgstr "Clock source: receive time"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Clone template geometry and assign every cell. This creates an editable snapshot; it does not change any live output."
+msgstr "Clone template geometry and assign every cell. This creates an editable snapshot; it does not change any live output."
+
 #: src/iptv/BulkAddDialog.tsx
 #: src/iptv/SourceLinks.tsx
 msgid "Close"
@@ -3600,6 +3612,10 @@ msgstr "Conspect's own playout endpoints: enrolled, frame-accurate wall heads on
 #: src/pages/docs/DisplayNodesHelpPage.tsx
 msgid "Conspect's own playout endpoints: small computers that turn ordinary displays into managed, frame-accurate wall heads."
 msgstr "Conspect's own playout endpoints: small computers that turn ordinary displays into managed, frame-accurate wall heads."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Consumers affected"
+msgstr "Consumers affected"
 
 #: src/pages/OutputFormatFields.tsx
 msgid "Contain (letterbox)"
@@ -4176,6 +4192,14 @@ msgstr "Create 7-day source"
 msgid "Create account-only scoped token"
 msgstr "Create account-only scoped token"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Create independent layout instance"
+msgstr "Create independent layout instance"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Create instance"
+msgstr "Create instance"
+
 #: src/pages/graphics/LibraryView.tsx
 msgid "Create item"
 msgstr "Create item"
@@ -4225,6 +4249,10 @@ msgstr "Creates an ordinary managed output bound to this device via device_ref; 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Creates an ordinary managed source bound to this device via device_ref."
 msgstr "Creates an ordinary managed source bound to this device via device_ref."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Creating…"
+msgstr "Creating…"
 
 #: src/pages/RelayManagementPage.tsx
 msgid "Credential onboarding"
@@ -5742,6 +5770,10 @@ msgstr "External evidence (test injection or authenticated hook)"
 msgid "Extract headline and people count"
 msgstr "Extract headline and people count"
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Fabric bus inventory is unavailable. Legacy Program, Preview and Clean rows remain available."
+msgstr "Fabric bus inventory is unavailable. Legacy Program, Preview and Clean rows remain available."
+
 #: src/pages/OverlaysPage.tsx
 #: src/pages/SourcesPage.tsx
 msgid "Face"
@@ -5842,9 +5874,17 @@ msgstr "Fill (stretch)"
 msgid "Fill colour"
 msgstr "Fill colour"
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Filter bus rows"
+msgstr "Filter bus rows"
+
 #: src/pages/SystemActionsPage.tsx
 msgid "Filter by kind"
 msgstr "Filter by kind"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Filter by label or address"
+msgstr "Filter by label or address"
 
 #: src/pages/AuditPage.tsx
 msgid "Filter by object id"
@@ -6979,6 +7019,14 @@ msgstr "Install methods"
 msgid "Installed lease"
 msgstr "Installed lease"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Instance"
+msgstr "Instance"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Instance name"
+msgstr "Instance name"
+
 #: src/pages/LoudnessMeter.tsx
 msgid "Integrated"
 msgstr "Integrated"
@@ -7771,6 +7819,10 @@ msgstr "Loading audit log…"
 #: src/events/AutomationPanel.tsx
 msgid "Loading automation…"
 msgstr "Loading automation…"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Loading buses…"
+msgstr "Loading buses…"
 
 #: src/layout/components/LayoutEditor.tsx
 msgid "Loading canvas…"
@@ -12351,6 +12403,11 @@ msgstr "SDP (Session Description Protocol)"
 msgid "Search"
 msgstr "Search"
 
+#: src/pages/approved/PatchMatrix.tsx
+#: src/pages/LayoutsPage.tsx
+msgid "Search buses"
+msgstr "Search buses"
+
 #: src/iptv/IptvOrgPage.tsx
 msgid "Search channels"
 msgstr "Search channels"
@@ -13897,6 +13954,10 @@ msgstr "Temperature"
 msgid "Template"
 msgstr "Template"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Template changed. Reopen the instance dialog to review its new cells."
+msgstr "Template changed. Reopen the instance dialog to review its new cells."
+
 #: src/pages/approved/MediaSurface.tsx
 #: src/pages/GraphicsPage.tsx
 msgid "Templates"
@@ -15354,6 +15415,10 @@ msgstr "unavailable: no monitor path"
 #: src/pages/approved/ShowPage.tsx
 msgid "Unavailable: there is no cue list, so cue actions cannot run."
 msgstr "Unavailable: there is no cue list, so cue actions cannot run."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Unbound"
+msgstr "Unbound"
 
 #: src/events/SourceEventsButton.tsx
 msgid "Uncertain"

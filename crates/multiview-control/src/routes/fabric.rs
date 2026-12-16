@@ -108,13 +108,29 @@ fn source_entries(state: &AppState, principal: &Principal) -> ControlResult<Inve
     Ok(entries)
 }
 
+#[derive(serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub(crate) struct BusEntry {
+    address: Bus,
+    label: String,
+    consumers: BTreeSet<Bus>,
+    /// True if this address may be used for a layout video binding.
+    selectable: bool,
+}
+
+#[derive(serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub(crate) struct BusInventory {
+    buses: Vec<BusEntry>,
+}
+
 /// Discover authorized addresses. `selectable` is specifically for layout video bindings.
 #[cfg_attr(feature="openapi", utoipa::path(get, path="/api/v1/buses", tag="patch",
-    responses((status=200,description="Bus addresses, labels, visible consumers and cell compatibility",body=Object))))]
+    responses((status=200,description="Bus addresses, labels, visible consumers and cell compatibility",body=BusInventory))))]
 pub(crate) async fn inventory(
     State(state): State<AppState>,
     principal: Principal,
-) -> ControlResult<Json<Value>> {
+) -> ControlResult<Json<BusInventory>> {
     principal.role.require(Action::Read)?;
     let mut entries = source_entries(&state, &principal)?;
     let Json(layouts) = super::list_layouts(State(state.clone()), principal.clone()).await?;
@@ -160,8 +176,16 @@ pub(crate) async fn inventory(
     }
     add_mixer(&state, &principal, &mut entries);
     add_outputs(&state, &principal, &mut entries)?;
-    let buses = entries.into_iter().map(|(address,row)| json!({"address":address,"label":row.label,"consumers":row.consumers,"selectable":row.selectable})).collect::<Vec<_>>();
-    Ok(Json(json!({"buses":buses})))
+    let buses = entries
+        .into_iter()
+        .map(|(address, row)| BusEntry {
+            address,
+            label: row.label,
+            consumers: row.consumers,
+            selectable: row.selectable,
+        })
+        .collect();
+    Ok(Json(BusInventory { buses }))
 }
 
 fn mixer(id: &str) -> Bus {
@@ -259,9 +283,22 @@ fn add_outputs(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub(crate) struct Instance {
     name: String,
+    #[cfg_attr(feature = "openapi", schema(schema_with = bindings_schema))]
     bindings: BTreeMap<String, Option<Bus>>,
+}
+
+// utoipa's map derive cannot nest a nullable reference under additionalProperties.
+#[cfg(feature = "openapi")]
+fn bindings_schema() -> utoipa::openapi::schema::Schema {
+    use utoipa::openapi::schema::{ObjectBuilder, OneOfBuilder, Schema, Type};
+    let value: Schema = OneOfBuilder::new()
+        .item(utoipa::openapi::Ref::from_schema_name("Bus"))
+        .item(ObjectBuilder::new().schema_type(Type::Null))
+        .into();
+    ObjectBuilder::new().additional_properties(Some(value)).into()
 }
 
 fn invalid(reason: impl Into<String>) -> ControlError {
@@ -367,7 +404,7 @@ fn bind(
 /// Snapshot the template and replace all bindings in one desired-state transaction. Never takes to air.
 #[cfg_attr(feature="openapi", utoipa::path(post, path="/api/v1/layouts/{id}/instances/{instance}", tag="layouts",
     params(("id"=String,Path,description="Template"),("instance"=String,Path,description="New layout"),("If-Match"=String,Header,description="Template ETag")),
-    request_body=Object, responses((status=201,description="Independent layout instance",body=crate::repository::Layout),(status=412,description="Template changed"),(status=422,description="Invalid cell bindings"))))]
+    request_body=Instance, responses((status=201,description="Independent layout instance",body=crate::repository::Layout),(status=412,description="Template changed"),(status=422,description="Invalid cell bindings"))))]
 pub(crate) async fn instantiate(
     State(state): State<AppState>,
     principal: Principal,
