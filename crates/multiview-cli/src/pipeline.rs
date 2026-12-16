@@ -9316,14 +9316,14 @@ fn cuda_source_registration(
 ) -> Arc<CudaPictureSlot> {
     let slot = Arc::new(CudaPictureSlot::new(CudaSourcePictures {
         ordinal: ordinal.map(str::to_owned),
-        pictures: Default::default(),
+        pictures: std::collections::VecDeque::default(),
     }));
     let registry = CUDA_PICTURES.get_or_init(Default::default);
     let mut entries = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     entries.retain(|_, entry| entry.strong_count() > 0);
-    entries.insert(Arc::as_ptr(store) as usize, Arc::downgrade(&slot));
+    entries.insert(Arc::as_ptr(store).addr(), Arc::downgrade(&slot));
     slot
 }
 
@@ -9332,7 +9332,7 @@ fn cuda_source_pictures(store: &Arc<CudaTileStore>) -> Option<Arc<CudaPictureSlo
         .get()?
         .try_lock()
         .ok()?
-        .get(&(Arc::as_ptr(store) as usize))?
+        .get(&Arc::as_ptr(store).addr())?
         .upgrade()
 }
 

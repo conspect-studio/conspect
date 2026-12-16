@@ -314,7 +314,7 @@ unsafe extern "C" fn select_cuda(
 }
 
 /// One immutable decoder surface. Cannot be used as a host image through
-/// this API. Its AVFrame holds the decoder's buffer until all libav refs drop.
+/// this API. Its `AVFrame` holds the decoder's buffer until all libav refs drop.
 pub struct CudaDecodedSurface(ffmpeg::frame::Video);
 
 impl CudaDecodedSurface {
