@@ -152,8 +152,15 @@ impl FormattedDelay {
     /// late, evicted, incompatible or missing submissions and retired workers.
     #[must_use]
     pub fn at(&self, output_tick: u64) -> Option<Arc<Nv12Image>> {
+        self.at_since(output_tick, 0)
+    }
+
+    pub(crate) fn at_since(&self, output_tick: u64, first_tick: u64) -> Option<Arc<Nv12Image>> {
         let _live = self.worker.upgrade()?;
         let tick = output_tick.checked_sub(u64::from(self.history.delay))?;
+        if tick < first_tick {
+            return None;
+        }
         if let Some(landing) = &self.landing {
             landing.accepts(&self.worker, tick)?;
         }

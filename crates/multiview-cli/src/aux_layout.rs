@@ -361,16 +361,16 @@ impl LayoutCanvas {
         observe: impl FnMut(&Arc<str>) -> multiview_framestore::TileRead<Nv12Image>,
         fitted: impl FnMut(&Nv12Image, u32, u32) -> Option<Arc<Nv12Image>>,
     ) -> Option<Arc<Nv12Image>> {
-        self.compose_with_history(observe, fitted, &[])
+        self.compose_with_history(observe, fitted, |_| None)
     }
 
-    /// Prior clean pictures are indexed in solved order. They are neither
+    /// Prior bus pictures are indexed in solved order. They are neither
     /// source observations nor new audio/tally contributors.
     pub(crate) fn compose_with_history(
         &mut self,
         mut observe: impl FnMut(&Arc<str>) -> multiview_framestore::TileRead<Nv12Image>,
         mut fitted: impl FnMut(&Nv12Image, u32, u32) -> Option<Arc<Nv12Image>>,
-        history: &[Option<Arc<Nv12Image>>],
+        history: impl Fn(usize) -> Option<Arc<Nv12Image>>,
     ) -> Option<Arc<Nv12Image>> {
         let use_box = self.layout.sampling == multiview_config::layout_doc::RoutedSampling::Box;
         // Resolve every cell's picture first (store reads are wait-free).
@@ -393,7 +393,7 @@ impl LayoutCanvas {
             }
             let tile = match read {
                 Some(read) => read.frame().cloned(),
-                None => history.get(cell.index).cloned().flatten(),
+                None => history(cell.index),
             };
             if self.keep_frames && cell.source.is_some() {
                 self.frames.push(tile.clone());

@@ -89,6 +89,16 @@ pub struct LayoutRef {
     /// The resolved body.
     pub body: Arc<crate::aux_layout::RoutedLayout>,
     feedback: Option<Arc<FeedbackPlan>>,
+    #[cfg(feature = "ffmpeg")]
+    formatted: Option<(usize, std::sync::Weak<FormattedCell>)>,
+}
+
+/// Runtime-only lease. The owner is responsible for checking the full route
+/// and revoking it on a permission change. The layout cannot keep it alive.
+#[cfg(feature = "ffmpeg")]
+pub struct FormattedCell {
+    reader: crate::output_routing::FormattedDelay,
+    first_tick: u64,
 }
 
 impl LayoutRef {
@@ -104,8 +114,62 @@ impl LayoutRef {
         Self {
             id: body.id.clone(),
             feedback: body.feedback.clone(),
+            #[cfg(feature = "ffmpeg")]
+            formatted: None,
             body,
         }
+    }
+
+    fn has_private_history(&self) -> bool {
+        #[cfg(feature = "ffmpeg")]
+        if self.formatted.is_some() {
+            return true;
+        }
+        self.feedback.is_some()
+    }
+
+    fn delayed_picture(
+        &self,
+        index: usize,
+        tick: u64,
+        history: &[Option<Arc<Nv12Image>>],
+    ) -> Option<Arc<Nv12Image>> {
+        #[cfg(feature = "ffmpeg")]
+        if let Some((_, lease)) = self
+            .formatted
+            .as_ref()
+            .filter(|(target, _)| index == *target)
+        {
+            let binding = lease.upgrade()?;
+            return binding.reader.at_since(tick, binding.first_tick);
+        }
+        #[cfg(not(feature = "ffmpeg"))]
+        let _ = tick;
+        self.feedback.as_ref()?;
+        history.get(index).cloned().flatten()
+    }
+
+    /// Bind one empty cell to a positive-delay encoder input. The first tick
+    /// is a lower bound on the sampled submission, not the display tick.
+    #[must_use]
+    #[cfg(feature = "ffmpeg")]
+    pub fn with_formatted_cell(
+        mut self,
+        cell: &str,
+        reader: crate::output_routing::FormattedDelay,
+        first_tick: u64,
+    ) -> Option<(Self, Arc<FormattedCell>)> {
+        let index = *self.body.cell_indices.get(cell)?;
+        if self.formatted.is_some()
+            || self.feedback.is_some()
+            || cell.is_empty()
+            || self.body.layout.cells.get(index)?.source.is_some()
+        {
+            return None;
+        }
+        let lease = Arc::new(FormattedCell { reader, first_tick });
+        self.formatted = Some((index, Arc::downgrade(&lease)));
+        Some((self, lease))
     }
 
     /// Route prior clean canvases into otherwise unbound cells. The caller
@@ -117,6 +181,10 @@ impl LayoutRef {
         cells: impl IntoIterator<Item = (&'a str, u16)>,
         budget: usize,
     ) -> Option<Self> {
+        #[cfg(feature = "ffmpeg")]
+        if self.formatted.is_some() {
+            return None;
+        }
         let canvas = &self.body.layout.canvas;
         let plan = FeedbackPlan::compile(
             cells,
@@ -943,7 +1011,9 @@ impl LayoutRenderPlan {
         let mut classes: Vec<(&crate::aux_layout::RoutedLayout, usize)> = Vec::new();
         let routed = feeds.iter().map(|feed| match &feed.bus {
             // A prior picture belongs to this instance and revision alone.
-            PictureBus::Layout(layout) if layout.feedback.is_none() => Some(layout.body.as_ref()),
+            PictureBus::Layout(layout) if !layout.has_private_history() => {
+                Some(layout.body.as_ref())
+            }
             _ => None,
         });
         let mut indices = Vec::with_capacity(feeds.len() + mixer.len());
@@ -1775,7 +1845,7 @@ impl AuxState {
                 canvas.compose_with_history(
                     |id| self.samples.observe(id, inputs, tick),
                     |tile, w, h| cell_fit(&self.fitted, tile, w, h),
-                    history,
+                    |index| layout.delayed_picture(index, tick.index, history),
                 )
             };
             let picture = match &mut entry.feedback {
@@ -2350,6 +2420,77 @@ mod tests {
             me_layouts: Some(Arc::clone(set)),
             #[cfg(feature = "overlay")]
             overlays: None,
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ffmpeg")]
+    fn formatted_cell_reads_exact_authorized_ticks_without_polluting_an_equal_wall() {
+        use crate::output_routing::{FormattedMeter, FormattedTap};
+        use multiview_compositor::pipeline::history::PictureFormat;
+        let meter = Arc::new(FormattedMeter::default());
+        let format = PictureFormat {
+            width: 8,
+            height: 8,
+            color: canvas().color,
+            alpha: false,
+        };
+        let reader = FormattedTap::new(&meter)
+            .subscribe_delay(format, 2, 384)
+            .unwrap();
+        let mut empty = cell(0., 0., 1., 1., "unused");
+        empty.source = None;
+        let mut body = (*wall_body(1, vec![empty])).clone();
+        body.layout.canvas.width = 8;
+        body.layout.canvas.height = 8;
+        body.cell_indices.insert("return".into(), 0);
+        let mut sibling = body.clone();
+        sibling.id = "other".into();
+        let sibling = AuxFeed::new(PictureBus::Layout(LayoutRef::new(Arc::new(sibling))));
+        let base = LayoutRef::new(Arc::new(body));
+        assert!(base
+            .clone()
+            .with_formatted_cell("unknown", reader.clone(), 3)
+            .is_none());
+        let (patched, lease) = base.with_formatted_cell("return", reader, 3).unwrap();
+        let mut lease = Some(lease);
+        let patched = AuxFeed::new(PictureBus::Layout(patched));
+        let (_, rx) = aux_tick_channel();
+        let mut inputs = me_inputs(
+            rx,
+            vec![patched.clone(), sibling.clone()],
+            Arc::new(|_| None),
+            None,
+            &Arc::new(SwapCell::from_pointee(vec![])),
+        );
+        inputs.layout_canvas.width = 8;
+        inputs.layout_canvas.height = 8;
+        let mut state = AuxState::default();
+        for t in 0..12_u64 {
+            if t == 9 {
+                drop(lease.take());
+            }
+            if t != 5 {
+                meter.record(&crate::rendition_workers::BakedTick {
+                    tick: t,
+                    canvas: Arc::new(
+                        Nv12Image::solid(8, 8, 80 + t.to_le_bytes()[0], 128, 128, canvas().color)
+                            .unwrap(),
+                    ),
+                });
+            }
+            state.tick(&inputs, tick(t));
+            let expected = if matches!(t, 5 | 6 | 8) {
+                78 + t.to_le_bytes()[0]
+            } else {
+                16
+            };
+            assert_eq!(
+                patched.slot.latest.load().unwrap().frame.y_plane()[0],
+                expected,
+                "tick {t}"
+            );
+            assert_eq!(sibling.slot.latest.load().unwrap().frame.y_plane()[0], 16);
         }
     }
 
