@@ -867,7 +867,7 @@ fn gpu_target_from_info(info: &multiview_hal::GpuTargetInfo) -> multiview_compos
 }
 
 /// The load-aware admission pick for **one** GPU island: the single chosen
-/// device's wgpu compositor target and its CUDA decode/encode ordinal, both
+/// device's wgpu compositor target and its CUDA decode ordinal, both
 /// resolved from the SAME [`Selection`](multiview_hal::Selection).
 ///
 /// This is the affinity-carrying value (ADR-0035 Tier-1 / the GPU-placement
@@ -875,25 +875,41 @@ fn gpu_target_from_info(info: &multiview_hal::GpuTargetInfo) -> multiview_compos
 /// `wgpu_target` (PCI bus id / `(vendor, device)` / name — what the compositor
 /// adapter pick matches on) and `cuda_ordinal` (the selector NVDEC `*_cuvid` /
 /// NVENC `*_nvenc` address a GPU by) both come off the one chosen device's
-/// [`GpuTargetInfo`](multiview_hal::GpuTargetInfo), decode, composite, and encode
-/// physically cannot land on different GPUs — there is exactly one device per
-/// island. When admission names no device, BOTH fields are absent in lockstep, so
-/// every stage keeps its default (the compositor's `HighPerformance` adapter,
-/// NVDEC's default CUDA device).
+/// [`GpuTargetInfo`](multiview_hal::GpuTargetInfo), the admission decision can
+/// target decode and composite together. Encoder allocation is separate.
 #[cfg(feature = "gpu")]
 #[derive(Debug, Clone, Default)]
 struct AdmissionPick {
-    /// The wgpu compositor target pinning the chosen device, or `None` when
-    /// admission named no device (keep the default adapter).
+    /// Only an empty inventory permits legacy unpinned hardware discovery.
+    /// A known rejection or unresolvable device defaults to software.
+    unobserved: bool,
+    /// The wgpu compositor target pinning the chosen device, if resolved.
     wgpu_target: Option<multiview_compositor::GpuTarget>,
     /// The chosen device's CUDA enumeration ordinal (e.g. `Some("1")`) for the
-    /// NVDEC decode + NVENC encode pin, or `None` in lockstep with `wgpu_target`.
+    /// NVDEC decode pin, or `None` when CUDA affinity is unavailable.
     cuda_ordinal: Option<String>,
     /// The chosen device's stable identity — the **island device** every later
     /// runtime decode placement is pinned to (ADR-W018 §7 / ADR-0018: a
     /// runtime add never fragments or migrates the island). `None` in lockstep
     /// with `wgpu_target`.
     device: Option<multiview_hal::DeviceId>,
+}
+
+#[cfg(feature = "gpu")]
+impl AdmissionPick {
+    fn startup_paths(&self) -> (DecodePlacement, Option<multiview_compositor::GpuTarget>) {
+        if self.unobserved {
+            return (
+                DecodePlacement::Default,
+                Some(multiview_compositor::GpuTarget::none()),
+            );
+        }
+        let placement = self
+            .cuda_ordinal
+            .clone()
+            .map_or(DecodePlacement::SoftwareOnly, DecodePlacement::Pinned);
+        (placement, self.wgpu_target.clone())
+    }
 }
 
 /// The running pipeline's pinned **island** (ADR-W018 §7): the device the
@@ -910,8 +926,7 @@ struct LiveIsland {
     device: multiview_hal::DeviceId,
     /// The island device's CUDA enumeration ordinal (stamped onto an admitted
     /// runtime decode so NVDEC co-locates with the compositor). `None` when
-    /// the device resolved no ordinal — then an admit keeps the default CUDA
-    /// device, in lockstep with the startup plans.
+    /// the device resolved no ordinal — then decode is software-only.
     cuda_ordinal: Option<String>,
     /// The startup island's picture producer count — the base demand
     /// a runtime add extends by one decode.
@@ -938,16 +953,10 @@ type LiveIslandSlot = Arc<multiview_framestore::SwapCell<Option<Arc<LiveIsland>>
 /// whole `decode → composite → encode` island. It **never blocks or `.await`s**
 /// on the data plane (inv #1).
 ///
-/// Returns an [`AdmissionPick`] carrying the chosen device's wgpu compositor
-/// target AND its CUDA decode/encode ordinal — both off the SAME selection, so
-/// decode + composite + encode follow one GPU (affinity). When the pick succeeds
-/// AND the chosen device's hardware handles resolve, both fields are populated;
-/// when there is no NVML / no `cuda` feature / no visible GPU / the scorer
-/// rejected every candidate / the chosen device's handles could not be resolved,
-/// **both fields are `None` in lockstep** (the default value) — every failure
-/// mode degrades gracefully to today's behaviour, logged once, never a panic and
-/// never a stalled clock (inv #1/#2). The wgpu target and the CUDA ordinal are
-/// never split: either one chosen device pins both stages, or neither.
+/// Only a lack of inventory permits default hardware discovery. Once a device
+/// is visible, rejection or a missing target selects CPU composition and
+/// software decode. A resolved target without a CUDA ordinal may still
+/// composite on that target but cannot pin hardware decode.
 ///
 /// # NVDEC pinned here; NVENC device-bind is the remaining Tier-2 item
 ///
@@ -982,7 +991,10 @@ fn select_admission_pick(
         // keep today's default-adapter behaviour. Not even logged at info — this
         // is the overwhelmingly common, entirely-expected path. Both the wgpu
         // target and the CUDA ordinal stay `None` in lockstep.
-        return AdmissionPick::default();
+        return AdmissionPick {
+            unobserved: true,
+            ..AdmissionPick::default()
+        };
     }
 
     let canvas_res = Resolution::new(canvas_w.max(1), canvas_h.max(1));
@@ -1032,7 +1044,7 @@ fn select_admission_pick(
 
     // Ask the scorer for the single least-contended GPU that can host the whole
     // island. A reject (no fit / all over the headroom ceiling) → fall back to
-    // the default adapter / CPU, logged, never a stall (inv #1).
+    // CPU composition and software decode, never a stall (inv #1).
     let selection = match select_device(
         &candidates,
         &demand,
@@ -1045,7 +1057,7 @@ fn select_admission_pick(
             tracing::warn!(
                 ?reason,
                 "load-aware admission found no single GPU to host the pipeline; \
-                 falling back to the default adapter / CPU (inv #1: never stalls)"
+                 selecting CPU composition and software decode"
             );
             return AdmissionPick::default();
         }
@@ -1053,13 +1065,12 @@ fn select_admission_pick(
 
     // Resolve the chosen device's hardware-addressing handles so wgpu can pin it
     // AND NVDEC/NVENC can share its CUDA ordinal — both off the SAME selection
-    // (affinity). If they cannot be resolved, fall back to the default adapter +
-    // default CUDA device rather than pin blindly (both `None`, in lockstep).
+    // (affinity). Never pick another device implicitly on resolution failure.
     let Some(info) = load_source.device_target(&selection.device) else {
         tracing::warn!(
             device_index = selection.device.index(),
             "load-aware admission chose a GPU but could not resolve its hardware \
-             handles; falling back to the default adapter + default CUDA device"
+             handles; selecting CPU composition and software decode"
         );
         return AdmissionPick::default();
     };
@@ -1068,14 +1079,11 @@ fn select_admission_pick(
         tracing::warn!(
             device_index = selection.device.index(),
             "load-aware admission chose a GPU but its hardware handles were empty; \
-             falling back to the default adapter + default CUDA device"
+             selecting CPU composition and software decode"
         );
         return AdmissionPick::default();
     }
-    // The ONE chosen device feeds both stages: its PCI handles pin the wgpu
-    // compositor, its CUDA ordinal pins NVDEC decode (and is the NVENC pin once
-    // the encoder device-bind seam lands). Decode + composite + encode therefore
-    // resolve to one physical GPU — they cannot diverge.
+    // The target may be usable even when no CUDA ordinal was resolved.
     tracing::info!(
         device_index = selection.device.index(),
         stable_id = selection.device.stable_id(),
@@ -1083,11 +1091,10 @@ fn select_admission_pick(
         cuda_ordinal = ?info.cuda_ordinal,
         name = ?info.name,
         score = selection.score,
-        "load-aware admission: pinning the whole pipeline (decode + composite + \
-         encode) to the least-contended GPU (ADR-0035 Tier-1; NVENC device-bind \
-         is the remaining Tier-2 item)"
+        "load-aware admission: selected compositor target; hardware decode requires a CUDA ordinal"
     );
     AdmissionPick {
+        unobserved: false,
         wgpu_target: Some(target),
         cuda_ordinal: info.cuda_ordinal,
         device: Some(selection.device),
@@ -1325,6 +1332,54 @@ mod admission_target_tests {
         assert!(
             pick.cuda_ordinal.is_none(),
             "no visible GPU → NVDEC keeps its default CUDA device (None)"
+        );
+    }
+
+    #[test]
+    fn startup_rejection_cannot_reopen_a_denied_gpu_via_defaults() {
+        struct Visible(bool);
+        impl LoadSource for Visible {
+            fn poll(&self) -> Vec<DeviceLoad> {
+                // Either the overloaded device alone, or an admissible device
+                // whose hardware handles cannot be resolved by this poller.
+                let mut loads = FakeTwoGpu.poll();
+                loads.truncate(if self.0 { 1 } else { 2 });
+                loads
+            }
+        }
+        let paths = |source: &dyn LoadSource| {
+            select_admission_pick(source, 1920, 1080, Rational::new(30, 1), 4, true).startup_paths()
+        };
+        let (blind, adapter) = paths(&NullLoadPoller::new());
+        assert_eq!(blind, super::DecodePlacement::Default);
+        assert!(!adapter.unwrap().is_some());
+        for source in [Visible(true), Visible(false)] {
+            let (decode, adapter) = paths(&source);
+            assert!(
+                adapter.is_none(),
+                "must not select HighPerformance after rejection"
+            );
+            assert_eq!(decode, super::DecodePlacement::SoftwareOnly);
+            assert_eq!(super::decoder_open_args(&decode, None), (false, None));
+        }
+        let (decode, adapter) = paths(&FakeTwoGpu);
+        assert_eq!(decode, super::DecodePlacement::Pinned("1".into()));
+        assert_eq!(
+            adapter.unwrap().pci_bus_id.as_deref(),
+            Some(FakeTwoGpu::GPU1_BUS)
+        );
+    }
+
+    #[test]
+    fn startup_compositor_target_without_cuda_ordinal_never_opens_default_nvdec() {
+        let mut pick =
+            select_admission_pick(&FakeTwoGpu, 1920, 1080, Rational::new(30, 1), 4, false);
+        pick.cuda_ordinal = None;
+        let (decode, target) = pick.startup_paths();
+        assert_eq!(decode, super::DecodePlacement::SoftwareOnly);
+        assert_eq!(
+            target.unwrap().pci_bus_id.as_deref(),
+            Some(FakeTwoGpu::GPU1_BUS)
         );
     }
 
@@ -6193,7 +6248,7 @@ impl Pipeline {
         // Under the opt-in `gpu` feature the run PREFERS the wgpu GPU
         // compositor. The device is chosen LOAD-AWARE at admission (ADR-0035
         // Tier-1, decide-once): poll NVML ONCE, score every visible GPU, and pin
-        // the WHOLE pipeline — decode + composite + encode — to the least-contended
+        // decode and composite to the least-contended
         // one that can host the island (the GPU-placement principle — affinity is
         // the hard constraint). This is synchronous and runs BEFORE the output
         // clock starts; it never blocks or `.await`s on the data plane (inv #1).
@@ -6201,10 +6256,8 @@ impl Pipeline {
         // The single chosen device feeds BOTH stages from one `AdmissionPick`: its
         // PCI handles pin the wgpu compositor adapter, and its CUDA ordinal is
         // stamped onto every ingest plan so NVDEC `*_cuvid` decode opens on the
-        // SAME GPU (no cross-GPU split). On a GPU-free host / no NVML / a scorer
-        // rejection, both the wgpu target and the ordinal are `None` IN LOCKSTEP:
-        // we fall back to the default `HighPerformance` adapter AND NVDEC's default
-        // CUDA device, exactly as before. `RunBackend::select` then uses the GPU
+        // SAME GPU (no cross-GPU split). Only an empty inventory permits the
+        // default adapter and default CUDA device. `RunBackend::select` uses the GPU
         // only if that adapter initializes and otherwise transparently falls back
         // to the CPU reference (inv #1: a missing/failed GPU never stalls or
         // crashes the run). Without the feature the drive keeps its default CPU
@@ -6212,7 +6265,7 @@ impl Pipeline {
         // byte-for-byte unchanged.
         #[cfg(feature = "gpu")]
         let drive = {
-            use multiview_compositor::backend::{GpuTarget, RunBackend};
+            use multiview_compositor::backend::RunBackend;
             let load_source = crate::system_metrics::default_load_source();
             let opens_encode_session = self.encoder.name.ends_with("_nvenc");
             let pick = select_admission_pick(
@@ -6223,15 +6276,9 @@ impl Pipeline {
                 self.boot_picture_count(),
                 opens_encode_session,
             );
-            // Stamp the chosen device's CUDA ordinal onto every ingest plan BEFORE
-            // the threads spawn, so decode co-locates with the compositor on the
-            // one chosen GPU (affinity). No ordinal leaves the plans on
-            // `DecodePlacement::Default` (libav's default CUDA device) — in
-            // lockstep with `wgpu_target` being `None`, so neither stage pins a GPU.
-            if let Some(ordinal) = pick.cuda_ordinal.as_deref() {
-                for plan in &mut self.ingest_plans {
-                    plan.decode_placement = DecodePlacement::Pinned(ordinal.to_owned());
-                }
+            let (decode, target) = pick.startup_paths();
+            for plan in &mut self.ingest_plans {
+                plan.decode_placement.clone_from(&decode);
             }
             // Publish the pinned island (ADR-W018 §7) so every RUNTIME-added
             // decode consults the same admission scorer pinned to THIS device —
@@ -6245,11 +6292,7 @@ impl Pipeline {
                     tile_count: self.boot_picture_count(),
                 })));
             }
-            // The pinned chosen device, or `GpuTarget::none()` (prefer the GPU at
-            // the default adapter) when admission did not name a specific GPU — so
-            // the run still prefers the GPU on a single-GPU / no-NVML host.
-            let target = pick.wgpu_target.unwrap_or_else(GpuTarget::none);
-            drive.with_backend(RunBackend::select(Some(target)))
+            drive.with_backend(RunBackend::select(target))
         };
 
         let ts: Arc<dyn TimeSource> = time;
