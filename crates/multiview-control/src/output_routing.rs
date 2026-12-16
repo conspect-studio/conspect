@@ -766,6 +766,12 @@ pub trait OutputRouting: Send + Sync {
         let _ = (output, feed);
         None
     }
+    /// Preflight a positive frame-store requirement before persisting an edit.
+    /// Adapters without per-writer accounting cannot admit a live store.
+    /// This is not a reservation: clock admission remains authoritative.
+    fn history_edit_fits(&self, id: &str, _bytes: usize) -> bool {
+        !self.routed_layouts().iter().any(|active| active == id)
+    }
     /// A stored layout changed in the accepted library (ADR-0108 §10.1):
     /// `Some(body)` is its newly resolved body (outputs on it follow it live,
     /// at an IDR); `None` means it was deleted or no longer routes (outputs

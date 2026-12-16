@@ -16348,6 +16348,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description Cannot admit the shared frame store for the routed layout. No edit was committed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             /** @description If-Match precondition failed. */
             412: {
                 headers: {
@@ -16527,6 +16536,15 @@ export interface operations {
             };
             /** @description Layout not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Live frame store unavailable; no changes committed */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -267,11 +267,18 @@ pub const LAYOUT_CHANGES_PER_TICK: usize = 8;
 /// blocks the consumer; on contention it retries next tick).
 #[derive(Default)]
 struct InboxState {
+    drained: u64,
     changes: HashMap<String, LayoutChange>,
     forgotten: u64,
 }
 
 type LayoutInbox = Arc<Mutex<InboxState>>;
+
+fn history_within_budget(mut costs: impl Iterator<Item = usize>) -> bool {
+    costs
+        .try_fold(crate::routing_aux::MAX_HISTORY_BYTES, usize::checked_sub)
+        .is_some()
+}
 
 /// Insert `change` into a revision-ordered map (an older revision for the
 /// same id is ignored). At `bound` entries the oldest is evicted (removals
@@ -608,6 +615,9 @@ pub struct RoutingSnapshot {
     pub move_cancel_failures: u64,
     /// Routed layouts composing now (`aux:<id>` buses in use).
     pub aux_canvases: Vec<String>,
+    // Includes zero-cost writers: an edit can add a first tap to a live bus.
+    history_writers: Vec<(String, usize)>,
+    drained_edits: u64,
     /// The aux thread composes every second tick because Program is late
     /// (ADR-0108 §7 back-off).
     pub aux_halved: bool,
@@ -890,6 +900,37 @@ impl OutputRoutingHandle {
             inbox.forgotten = inbox.forgotten.max(evicted);
         }
         Ok(())
+    }
+
+    /// Compare against the same peak writers as clock admission, including
+    /// submitted edits not yet drained. Do not count on reductions until the
+    /// clock publishes them. A competing take can still win after preflight.
+    pub(crate) fn history_edit_fits(&self, id: &str, bytes: usize) -> bool {
+        let inbox = self
+            .layout_changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = self.snapshot.load();
+        if snapshot.drained_edits != inbox.drained {
+            return false;
+        }
+        let mut writers = std::collections::BTreeMap::new();
+        for (name, cost) in &snapshot.history_writers {
+            let entry = writers.entry(name.as_str()).or_insert(0usize);
+            *entry = (*entry).max(*cost);
+        }
+        let Some(current) = writers.get_mut(id) else {
+            return true;
+        };
+        *current = (*current).max(bytes);
+        for (name, cost) in &mut writers {
+            if let Some(LayoutChange::Edited(layout) | LayoutChange::WithCells(layout, _)) =
+                inbox.changes.get(*name)
+            {
+                *cost = (*cost).max(layout.history_bytes());
+            }
+        }
+        history_within_budget(writers.values().copied())
     }
 
     /// The layouts on air or pending on any output (`aux:<id>` ids), from the
@@ -1683,6 +1724,7 @@ pub struct OutputRouter {
     layout_states: HashMap<String, LayoutChange>,
     /// The newest revision `layout_states` forgot (0: none).
     layout_states_forgotten: u64,
+    drained_edits: u64,
     /// Changes left in the inbox after this tick's budget, by id (at most
     /// [`LAYOUT_INBOX`]): a take older than one is refused too.
     layout_pending: HashMap<String, u64>,
@@ -1951,6 +1993,7 @@ impl OutputRouter {
             layout_changes,
             layout_states: HashMap::new(),
             layout_states_forgotten: 0,
+            drained_edits: 0,
             layout_pending: HashMap::new(),
             outcomes,
             snapshot,
@@ -2853,6 +2896,9 @@ impl OutputRouter {
                 }
                 // Changes for composing layouts first (they are on air), then
                 // the oldest revisions.
+                inbox.drained = inbox.drained.wrapping_add(1);
+                self.drained_edits = inbox.drained;
+                self.dirty = true;
                 let mut ids: Vec<(bool, u64, String)> = inbox
                     .changes
                     .iter()
@@ -4782,9 +4828,8 @@ impl OutputRouter {
         self.publish_snapshot_at(0);
     }
 
-    fn publish_snapshot_at(&mut self, tick: u64) {
-        let outputs = self
-            .outputs
+    fn output_views(&self, tick: u64) -> Vec<OutputRouteView> {
+        self.outputs
             .iter()
             .enumerate()
             .map(|(i, o)| {
@@ -4845,9 +4890,12 @@ impl OutputRouter {
                     reset: o.reset.clone(),
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    fn publish_snapshot_at(&mut self, tick: u64) {
         let next = RoutingSnapshot {
-            outputs,
+            outputs: self.output_views(tick),
             dropped_aux_ticks: self.aux.dropped.load(Ordering::Relaxed),
             dynamic_encoders_live: self.dynamic.len(),
             opens_in_flight: self.opens.len(),
@@ -4872,6 +4920,11 @@ impl OutputRouter {
             boot_takes_given_up: self.boot.given_up,
             move_cancel_failures: self.move_cancel_failures,
             aux_canvases: self.layout_buses(),
+            history_writers: self
+                .history_layouts()
+                .map(|layout| (layout.id.clone(), layout.history_bytes()))
+                .collect(),
+            drained_edits: self.drained_edits,
             aux_halved: self.aux.halved.load(Ordering::Relaxed),
             sets_pending: self.sets.active.len(),
             set_partial: self.sets.partial,
@@ -4981,6 +5034,14 @@ impl OutputRouter {
             return true;
         }
         let mut writers = std::collections::BTreeMap::new();
+        for layout in proposed.chain(self.history_layouts()) {
+            let entry = writers.entry(layout.id.as_str()).or_insert(0usize);
+            *entry = (*entry).max(layout.history_bytes());
+        }
+        history_within_budget(writers.values().copied())
+    }
+
+    fn history_layouts(&self) -> impl Iterator<Item = &LayoutRef> {
         let pending = self
             .outputs
             .iter()
@@ -4996,8 +5057,7 @@ impl OutputRouter {
                 matches!(bus, PictureBus::Layout(_))
                     && !self.feeds.contains_key(&((*bus).clone(), None))
             });
-        let existing = self
-            .feeds
+        self.feeds
             .values()
             .map(|f| &f.bus)
             .chain(pending)
@@ -5005,17 +5065,7 @@ impl OutputRouter {
             .filter_map(|bus| match bus {
                 PictureBus::Layout(layout) => Some(layout),
                 _ => None,
-            });
-        for layout in proposed.chain(existing) {
-            let entry = writers.entry(layout.id.as_str()).or_insert(0usize);
-            *entry = (*entry).max(layout.history_bytes());
-        }
-        writers
-            .values()
-            .try_fold(crate::routing_aux::MAX_HISTORY_BYTES, |left, bytes| {
-                left.checked_sub(*bytes)
             })
-            .is_some()
     }
 
     /// §7 admission rule 1 for a take of `layout` onto output `index`: the

@@ -324,13 +324,18 @@ async fn create_layout(
     create_layout_locked(&state, &principal, id, input).await
 }
 
-fn validate_feedback(id: &str, body: &serde_json::Value) -> ControlResult<()> {
+fn validate_feedback(id: &str, body: &serde_json::Value) -> ControlResult<usize> {
     if body.get("routed_feedback").is_some() {
-        multiview_config::LayoutDocument::from_body(body)
-            .and_then(|doc| doc.solve_named(id))
+        let doc = multiview_config::LayoutDocument::from_body(body)
             .map_err(|e| ControlError::Validation(e.to_string()))?;
+        doc.solve_named(id)
+            .map_err(|e| ControlError::Validation(e.to_string()))?;
+        return doc
+            .feedback_plan()
+            .map(|plan| plan.map_or(0, |plan| plan.bytes))
+            .map_err(|e| ControlError::Validation(e.to_string()));
     }
-    Ok(())
+    Ok(0)
 }
 
 async fn create_layout_locked(
@@ -433,6 +438,7 @@ fn authorize_me_layout_edit(
             (status = 401, description = "Missing or invalid credentials.", body = Problem),
             (status = 403, description = "Not authorized to write; or `routed-layout`: the layout is on air on an output, or registered as an M/E source and the caller lacks the Program scope, the M/E or Read on every source the new body shows.", body = Problem),
             (status = 404, description = "No layout with that id.", body = Problem),
+            (status = 409, description = "Cannot admit the shared frame store for the routed layout. No edit was committed.", body = Problem, content_type = "application/problem+json"),
             (status = 412, description = "If-Match precondition failed.", body = Problem),
             (status = 422, description = "`layout-not-admissible`: the layout is registered as an M/E source and the new body would no longer be one (another canvas, a translucent cell, or a nested layout/bus cell); nothing was committed.", body = Problem),
         ),
@@ -473,7 +479,7 @@ async fn update_layout_locked(
     // outputs and Read on every source the new body shows.
     let authorized =
         output_routing::authorize_routed_layout_edit(state, principal, &id, Some(&input.body))?;
-    validate_feedback(&id, &input.body)?;
+    let history_bytes = validate_feedback(&id, &input.body)?;
     // #307 review A3/M3: fence the layout BEFORE the registration check and
     // the commit. Until the guard drops (after the commit, or on any early
     // return) no body of it is registered; afterwards only a body read after
@@ -495,6 +501,14 @@ async fn update_layout_locked(
             .as_ref()
             .is_some_and(crate::me_layouts::LayoutFence::registered),
     )?;
+    if history_bytes > 0
+        && state
+            .output_routing
+            .as_ref()
+            .is_some_and(|control| !control.routing.history_edit_fits(&id, history_bytes))
+    {
+        return Err(ControlError::Conflict("Cannot admit the shared frame store for this live layout. Reduce the delay or retry after pending routes settle.".into()));
+    }
     let versioned = if state.boot_model.is_some() {
         let mut layouts = crate::boot_model::layout_library(state)?;
         let layout = layouts

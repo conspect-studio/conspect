@@ -704,6 +704,11 @@ impl OutputRouting for OutputRoutingAdapter {
         )
     }
 
+    fn history_edit_fits(&self, id: &str, bytes: usize) -> bool {
+        self.handle()
+            .is_none_or(|handle| handle.history_edit_fits(id, bytes))
+    }
+
     fn layout_changed(&self, id: &str, body: Option<LayoutBody>) -> bool {
         self.layout_changed_with_cells(id, body, Vec::new())
     }

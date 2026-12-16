@@ -6333,6 +6333,22 @@ impl Harness {
 }
 
 #[test]
+fn history_preflight_fails_closed_between_inbox_drain_and_snapshot() {
+    let mut x = harness(1, 2, None);
+    x.tick(0);
+    let PictureBus::Layout(edit) = layout_bus("offline") else {
+        panic!("layout fixture")
+    };
+    x.h.try_layout_change(LayoutChange::Edited(edit)).unwrap();
+    assert!(x.h.history_edit_fits("offline", 384));
+    x.r.drain_layout_changes(1, &mut x.d);
+    assert!(!x.h.history_edit_fits("offline", 384));
+    x.tick(1);
+    assert!(x.h.history_edit_fits("offline", 384));
+    program_is_contiguous(&x, 1);
+}
+
+#[test]
 fn history_admission_counts_concurrent_primes_and_retains_the_airing_writer() {
     let mut x = harness(3, 6, None);
     let wall = |id: &str| {
@@ -6379,6 +6395,9 @@ fn history_admission_counts_concurrent_primes_and_retains_the_airing_writer() {
         vec![TakeResult::Refused(RefuseReason::Capacity)]
     );
     assert!(x.r.slot(&second).is_none());
+    assert!(x.h.history_edit_fits("first", 149_299_200));
+    // An offline template consumes nothing until taken.
+    assert!(x.h.history_edit_fits("second", 149_299_200));
     let mut t = 2;
     while x.r.outputs[0].bus != first {
         assert!(t < OPEN_DEADLINE_TICKS);
@@ -6408,6 +6427,24 @@ fn history_admission_counts_concurrent_primes_and_retains_the_airing_writer() {
     }
     assert_eq!(x.results(), vec![TakeResult::Applied]);
     assert_eq!(x.d.binding_video_key(2), key);
+    // A second composing canvas without a store can gain one only if the
+    // simultaneous prime fits. Two outputs on first pay just once.
+    let plain = layout_bus("plain");
+    x.h.try_take(take("plain", 1, plain.clone())).unwrap();
+    t += 1;
+    x.tick_layouts(t, std::slice::from_ref(&first));
+    assert!(x
+        .h
+        .history_edit_fits("plain", crate::routing_aux::MAX_HISTORY_BYTES - 149_299_200));
+    assert!(!x.h.history_edit_fits(
+        "plain",
+        crate::routing_aux::MAX_HISTORY_BYTES - 149_299_200 + 1
+    ));
+    let PictureBus::Layout(edit) = wall("plain") else {
+        panic!("layout fixture")
+    };
+    x.h.try_layout_change(LayoutChange::Edited(edit)).unwrap();
+    assert!(!x.h.history_edit_fits("first", 149_299_200));
     program_is_contiguous(&x, t);
 }
 

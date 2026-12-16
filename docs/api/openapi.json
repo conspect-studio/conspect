@@ -5892,6 +5892,16 @@
               }
             }
           },
+          "409": {
+            "description": "Cannot admit the shared frame store for the routed layout. No edit was committed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "If-Match precondition failed.",
             "content": {
@@ -6118,6 +6128,16 @@
           },
           "404": {
             "description": "Layout not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Live frame store unavailable; no changes committed",
             "content": {
               "application/problem+json": {
                 "schema": {

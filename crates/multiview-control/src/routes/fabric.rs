@@ -815,6 +815,7 @@ pub(crate) struct BindingPatch {
         (status=401,description="Authentication required",body=crate::problem::Problem,content_type="application/problem+json"),
         (status=403,description="Insufficient layout, binding or on-air access",body=crate::problem::Problem,content_type="application/problem+json"),
         (status=404,description="Layout not found",body=crate::problem::Problem,content_type="application/problem+json"),
+        (status=409,description="Live frame store unavailable; no changes committed",body=crate::problem::Problem,content_type="application/problem+json"),
         (status=412,description="Layout changed",body=crate::problem::Problem,content_type="application/problem+json"),
         (status=422,description="Invalid cell bindings",body=crate::problem::Problem,content_type="application/problem+json")
     )))]

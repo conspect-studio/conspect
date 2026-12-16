@@ -2542,6 +2542,25 @@ async fn layout_audio_and_live_edits_of_a_routed_layout() {
     assert!(!problem.contains("output-1"), "names nothing: {problem}");
     assert_eq!(rig.fake.state.lock().unwrap().layout_changes.len(), 1);
 
+    // No frame-store headroom proof from this adapter. Neither the ETag
+    // nor the live body may change. Authorization precedes resource checks.
+    let mut delayed = layout_body(640, 1.0);
+    delayed["cells"][1]["source"] = serde_json::json!({});
+    delayed["routed_feedback"] = serde_json::json!([{"cell":"r","ticks":2}]);
+    let resp = send(
+        &rig.router,
+        edit("layout-editor.layout-editor-secret", &tag, delayed.clone()),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = send(&rig.router, edit(OPERATOR_TOKEN, &tag, delayed)).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(body_json(resp).await["detail"]
+        .as_str()
+        .unwrap()
+        .contains("frame store"));
+    assert_eq!(rig.fake.state.lock().unwrap().layout_changes.len(), 1);
+
     // A permitted edit reaches the engine with the new body.
     let mut edited = layout_body(640, 1.0);
     edited["audio"] = serde_json::json!({"source": "a"});
