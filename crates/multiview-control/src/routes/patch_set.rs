@@ -57,9 +57,12 @@ use crate::state::AppState;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SetCost {
+    /// Deduplicated frame-store requirements across all requested walls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<super::output_routing::FrameStoreCost>,
     /// New encoder sessions the whole set opens.
     pub new_encoders: usize,
-    /// Whether that delta fits the caller's cap and the global sessions now.
+    /// Whether that delta and the requested shared frame stores fit now.
     pub fits: bool,
 }
 
@@ -304,6 +307,7 @@ pub(crate) fn plan_set(
         );
     }
     let mut encoders: Vec<String> = Vec::new();
+    let mut writers = std::collections::BTreeMap::new();
     let mut global = None;
     for (sub, patch) in &shaped.outputs {
         let layout = patch.video.as_ref().and_then(|v| layout_for(v, layouts));
@@ -314,6 +318,11 @@ pub(crate) fn plan_set(
         let plan = slot.plan;
         can_take &= plan.can_take;
         for (xp, member) in sub.crosspoints.iter().zip(&plan.crosspoints) {
+            if let (Some(RoutedFeed::Layout(id)), Some(history)) =
+                (&slot.feed, member.cost.as_ref().and_then(|c| c.history))
+            {
+                writers.insert(id.clone(), history.bytes);
+            }
             if let Some(cost) = member.cost.as_ref().filter(|c| c.new_encoders == 1) {
                 let feed = slot.feed.as_ref();
                 let output = output_of(state, &patch.output)?;
@@ -334,7 +343,8 @@ pub(crate) fn plan_set(
         }
     }
     let delta = encoders.len();
-    let fits = delta_fits(state, principal, delta, global);
+    let history = set_history(state, &writers);
+    let fits = delta_fits(state, principal, delta, global) && history.is_none_or(|h| h.fits);
     can_take &= fits;
     // Request order.
     let mut crosspoints = Vec::with_capacity(req.crosspoints.len());
@@ -352,12 +362,33 @@ pub(crate) fn plan_set(
                 can_take,
             },
             set: SetCost {
+                history,
                 new_encoders: delta,
                 fits,
             },
         }),
     )
         .into_response())
+}
+
+fn set_history(
+    state: &AppState,
+    writers: &std::collections::BTreeMap<String, usize>,
+) -> Option<super::output_routing::FrameStoreCost> {
+    if writers.is_empty() {
+        return None;
+    }
+    let requested: Vec<_> = writers
+        .iter()
+        .map(|(id, bytes)| (id.as_str(), *bytes))
+        .collect();
+    Some(super::output_routing::FrameStoreCost {
+        bytes: writers.values().copied().fold(0, usize::saturating_add),
+        fits: state
+            .output_routing
+            .as_ref()
+            .is_some_and(|c| c.routing.history_take_fits(&requested)),
+    })
 }
 
 fn same_xp(a: &PatchCrosspoint, b: &PatchCrosspoint) -> bool {

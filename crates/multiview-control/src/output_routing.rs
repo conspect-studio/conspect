@@ -766,6 +766,11 @@ pub trait OutputRouting: Send + Sync {
         let _ = (output, feed);
         None
     }
+    /// Check the peak overlap for distinct requested layout writers against
+    /// current, pending and retiring writers. No reservation or identity leak.
+    fn history_take_fits(&self, writers: &[(&str, usize)]) -> bool {
+        writers.is_empty()
+    }
     /// Preflight a positive frame-store requirement before persisting an edit.
     /// Adapters without per-writer accounting cannot admit a live store.
     /// This is not a reservation: clock admission remains authoritative.

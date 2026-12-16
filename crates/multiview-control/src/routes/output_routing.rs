@@ -128,16 +128,44 @@ impl OutputRouteRequest {
     }
 }
 
+/// Requested clean history, not incremental memory or a reservation. Counts
+/// each requested layout once regardless of the number of outputs or taps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FrameStoreCost {
+    /// Requested payload including writer spares. Excludes unrequested layouts.
+    pub bytes: usize,
+    /// Peak overlap with live work fits the worker at plan time.
+    pub fits: bool,
+}
+
+pub(super) const HISTORY_REFUSAL:&str="Not enough shared frame store for delayed layout video. Reduce the delay or retry after pending routes settle.";
+
+pub(super) fn history_cost(
+    control: &crate::output_routing::OutputRoutingControl,
+    layout: Option<&LayoutBody>,
+) -> Option<FrameStoreCost> {
+    let layout = &layout?.0;
+    let bytes = layout.feedback.as_ref()?.bytes;
+    Some(FrameStoreCost {
+        bytes,
+        fits: control.routing.history_take_fits(&[(&layout.id, bytes)]),
+    })
+}
+
 /// The cost of an output take (§6.2, §6.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct OutputPlanCost {
+    /// Shared frame store required by a delayed layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<FrameStoreCost>,
     /// `0` when an existing encoder carries the feed, `1` for a new one.
     pub new_encoders: u8,
     /// `"N of M in use"` — whole-system principals only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder_sessions: Option<String>,
-    /// Whether the take fits the encoder budget now.
+    /// Whether the take fits the encoder and frame-store budgets now.
     pub fits: bool,
     /// `1` when the take changes the output's audio and the output has no
     /// private audio bus yet (+1 transient CPU AAC encode), else `0`.
@@ -158,13 +186,28 @@ pub struct OutputPlanCost {
     pub follow_audio: Option<String>,
 }
 
+impl OutputPlanCost {
+    fn idle() -> Self {
+        Self {
+            history: None,
+            new_encoders: 0,
+            encoder_sessions: None,
+            fits: true,
+            audio_encoders: 0,
+            audio_cost: None,
+            new_aux_canvases: 0,
+            follow_audio: None,
+        }
+    }
+}
+
 /// A typed plan refusal (RFC 9457 `type` suffix + operator text).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct OutputPlanRefusal {
     /// `capacity` | `unknown-feed` | `switcher-required` |
     /// `output-kind-unroutable` | `audio-unsupported` | `layout-not-admissible`
-    /// | `aux-capacity`.
+    /// | `aux-capacity` | `frame-store-capacity`.
     #[serde(rename = "type")]
     pub kind: String,
     /// Operator-facing text (never names an encoder group).
@@ -1116,15 +1159,7 @@ pub(crate) async fn plan_output(
     };
     let config_id = output.id();
     let mut refusals = Vec::new();
-    let mut cost = OutputPlanCost {
-        new_encoders: 0,
-        encoder_sessions: None,
-        fits: true,
-        audio_encoders: 0,
-        audio_cost: None,
-        new_aux_canvases: 0,
-        follow_audio: None,
-    };
+    let mut cost = OutputPlanCost::idle();
     let mut routed_video = None;
     let mut routed_layout: Option<LayoutBody> = None;
     if let Some(feed) = video {
@@ -1148,6 +1183,14 @@ pub(crate) async fn plan_output(
                 );
                 if let (Some(body), Some(_)) = (&layout, &cost.follow_audio) {
                     cost.follow_audio = Some(layout_follow_audio(&body.0.audio).to_owned());
+                }
+                cost.history = history_cost(control, layout.as_ref());
+                if cost.history.is_some_and(|h| !h.fits) {
+                    cost.fits = false;
+                    refusals.push(OutputPlanRefusal {
+                        kind: "frame-store-capacity".into(),
+                        detail: HISTORY_REFUSAL.into(),
+                    });
                 }
                 routed_layout = layout;
                 routed_video = Some(feed);

@@ -236,6 +236,42 @@ pub(super) struct SlotPlan {
     pub feed: Option<crate::output_routing::RoutedFeed>,
 }
 
+fn slot_cost(
+    principal: &Principal,
+    planned: &crate::output_routing::SlotPlan,
+    history: Option<super::output_routing::FrameStoreCost>,
+) -> (SlotCost, Option<PatchRefusal>) {
+    let global = principal.is_global();
+    let refusal = if !planned.cost.fits() {
+        Some(refusal(
+            "capacity",
+            capacity_text(
+                principal,
+                planned.cost.sessions_in_use,
+                planned.cost.sessions_max,
+            ),
+        ))
+    } else if history.is_some_and(|h| !h.fits) {
+        Some(refusal(
+            "frame-store-capacity",
+            super::output_routing::HISTORY_REFUSAL,
+        ))
+    } else {
+        None
+    };
+    (
+        SlotCost {
+            history,
+            new_encoders: u8::from(planned.cost.needs_encoder),
+            converts: planned.converts,
+            sessions_in_use: global.then_some(planned.cost.sessions_in_use),
+            sessions_max: global.then_some(planned.cost.sessions_max),
+            fits: refusal.is_none(),
+        },
+        refusal,
+    )
+}
+
 /// Plan an output patch (after role, count, authorization and shape).
 fn video_plan(
     state: &AppState,
@@ -257,7 +293,7 @@ fn video_plan(
     let mut planned_path = "P1";
     let mut passthrough: Option<String> = None;
     let mut cost = None;
-    let mut refused: Option<PatchRefusal> = None;
+    let refused: Option<PatchRefusal>;
     let resolved = resolve_feed(state, principal, video, layout)?;
     let owner = resolved.as_ref().ok().map(|(feed, _)| feed.clone());
     match resolved {
@@ -269,29 +305,14 @@ fn video_plan(
         }
         // `layout-not-admissible` (another canvas, unsolvable, translucent).
         Err((_, kind, detail)) => refused = Some(refusal(kind, detail)),
-        Ok((feed, _)) => match control.routing.plan_slot(&config_id, &feed) {
+        Ok((feed, body)) => match control.routing.plan_slot(&config_id, &feed) {
             Ok(planned) => {
                 planned_path = planned.path.as_str();
                 passthrough.clone_from(&planned.passthrough);
-                let fits = planned.cost.fits();
-                let global = principal.is_global();
-                cost = Some(SlotCost {
-                    new_encoders: u8::from(planned.cost.needs_encoder),
-                    converts: planned.converts,
-                    sessions_in_use: global.then_some(planned.cost.sessions_in_use),
-                    sessions_max: global.then_some(planned.cost.sessions_max),
-                    fits,
-                });
-                if !fits {
-                    refused = Some(refusal(
-                        "capacity",
-                        capacity_text(
-                            principal,
-                            planned.cost.sessions_in_use,
-                            planned.cost.sessions_max,
-                        ),
-                    ));
-                }
+                let history = super::output_routing::history_cost(control, body.as_ref());
+                let (charge, reason) = slot_cost(principal, &planned, history);
+                cost = Some(charge);
+                refused = reason;
             }
             Err(PlanRefusal::SwitcherRequired) => {
                 refused = Some(refusal(

@@ -167,6 +167,9 @@ pub struct PatchRefusal {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SlotCost {
+    /// Required payload of the requested layout, not an incremental charge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<super::output_routing::FrameStoreCost>,
     /// `0` (P1: an encoded bus already carries it) or `1`.
     pub new_encoders: u8,
     /// `1` when a P3 needs a convert whose (picture, format) feed is not
@@ -178,7 +181,7 @@ pub struct SlotCost {
     /// The session limit (whole-system principals only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions_max: Option<usize>,
-    /// Whether the take fits the encoder budget now.
+    /// Whether the take fits the encoder and frame-store budgets now.
     pub fits: bool,
 }
 

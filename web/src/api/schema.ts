@@ -5966,6 +5966,16 @@ export interface components {
          */
         FrameCounter: "rvfc" | "quality";
         /**
+         * @description Requested clean history, not incremental memory or a reservation. Counts
+         *     each requested layout once regardless of the number of outputs or taps.
+         */
+        FrameStoreCost: {
+            /** @description Requested payload including writer spares. Excludes unrequested layouts. */
+            bytes: number;
+            /** @description Peak overlap with live work fits the worker at plan time. */
+            fits: boolean;
+        };
+        /**
          * @description Measured payload and activity of one shared clean writer since its last
          *     reset, before overlays. A tick may have many reads but at most one copy.
          */
@@ -7868,7 +7878,7 @@ export interface components {
             audio_encoders?: number;
             /** @description `"N of M in use"` — whole-system principals only. */
             encoder_sessions?: string | null;
-            /** @description Whether the take fits the encoder budget now. */
+            /** @description Whether the take fits the encoder and frame-store budgets now. */
             fits: boolean;
             /**
              * @description The audio the output carries on this video feed when its audio
@@ -7877,6 +7887,7 @@ export interface components {
              *     attribute: the mix by default, `none`, or one cell's `source`.
              */
             follow_audio?: string | null;
+            history?: components["schemas"]["FrameStoreCost"] | null;
             /**
              * Format: int32
              * @description `1` when the take starts a new layout canvas (`routing-aux`), else `0`.
@@ -7895,7 +7906,7 @@ export interface components {
             /**
              * @description `capacity` | `unknown-feed` | `switcher-required` |
              *     `output-kind-unroutable` | `audio-unsupported` | `layout-not-admissible`
-             *     | `aux-capacity`.
+             *     | `aux-capacity` | `frame-store-capacity`.
              */
             type: string;
         };
@@ -9640,8 +9651,9 @@ export interface components {
          *     caller's per-principal cap and the global sessions.
          */
         SetCost: {
-            /** @description Whether that delta fits the caller's cap and the global sessions now. */
+            /** @description Whether that delta and the requested shared frame stores fit now. */
             fits: boolean;
+            history?: components["schemas"]["FrameStoreCost"] | null;
             /** @description New encoder sessions the whole set opens. */
             new_encoders: number;
         };
@@ -9734,8 +9746,9 @@ export interface components {
              *     live yet, else `0`.
              */
             converts: number;
-            /** @description Whether the take fits the encoder budget now. */
+            /** @description Whether the take fits the encoder and frame-store budgets now. */
             fits: boolean;
+            history?: components["schemas"]["FrameStoreCost"] | null;
             /**
              * Format: int32
              * @description `0` (P1: an encoded bus already carries it) or `1`.

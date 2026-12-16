@@ -6398,6 +6398,10 @@ fn history_admission_counts_concurrent_primes_and_retains_the_airing_writer() {
     assert!(x.h.history_edit_fits("first", 149_299_200));
     // An offline template consumes nothing until taken.
     assert!(x.h.history_edit_fits("second", 149_299_200));
+    assert!(!x.h.history_take_fits(&[("second", 149_299_200)]));
+    assert!(x
+        .h
+        .history_take_fits(&[("first", 149_299_200), ("first", 149_299_200)]));
     let mut t = 2;
     while x.r.outputs[0].bus != first {
         assert!(t < OPEN_DEADLINE_TICKS);

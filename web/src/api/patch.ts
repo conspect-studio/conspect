@@ -8,6 +8,7 @@
 // `SetPlan` (adds `set: {new_encoders, fits}`) instead of a plain `PatchPlan`.
 // The matrix page (`RoutingMatrix`) builds on these.
 import type { components } from './types';
+import { validHistoryCost } from './outputRouting';
 import { apiUrl, buildHeaders, OperationApiError, readPendingProblem, newIdempotencyKey } from './operations';
 import type { RequestOptions } from './operations';
 
@@ -55,10 +56,7 @@ export interface PatchRequest {
 export type PatchPlan = components['schemas']['PatchPlan'];
 export type PatchAccepted = components['schemas']['PatchAccepted'];
 /** The set's aggregate cost (`SetPlan.set`): present only for a set of 2+ destinations. */
-export interface SetCost {
-  readonly new_encoders: number;
-  readonly fits: boolean;
-}
+export type SetCost = components['schemas']['SetCost'];
 /** A plan response: a plain `PatchPlan`, or a `SetPlan` for an atomic set. */
 export type PatchPlanResponse = PatchPlan & { readonly set?: SetCost; readonly cellPlan?: string };
 
@@ -258,13 +256,13 @@ function isRefusal(value: unknown): boolean {
 function isPlannedCrosspoint(value: unknown): boolean {
   return isRecord(value) && isDestination(value.destination) && typeof value.path === 'string'
     && typeof value.on_air === 'boolean' && isRefusal(value.refusal)
-    && (value.cost === undefined || value.cost === null || isRecord(value.cost));
+    && (value.cost === undefined || value.cost === null || (isRecord(value.cost) && validHistoryCost(value.cost)));
 }
 /** Shared guard: a `PatchPlan` or `SetPlan` body, as `/patch/plan` and `/salvos/{id}/plan` both answer. */
 export function isPatchPlanResponse(value: unknown): value is PatchPlanResponse {
   return isRecord(value) && typeof value.can_take === 'boolean' && typeof value.class === 'string'
     && Array.isArray(value.crosspoints) && value.crosspoints.every(isPlannedCrosspoint)
-    && (value.set === undefined || (isRecord(value.set) && typeof value.set.new_encoders === 'number' && typeof value.set.fits === 'boolean'));
+    && (value.set === undefined || (isRecord(value.set) && validHistoryCost(value.set) && typeof value.set.new_encoders === 'number' && typeof value.set.fits === 'boolean'));
 }
 const isPlan = isPatchPlanResponse;
 function isAccepted(value: unknown): value is PatchAccepted {

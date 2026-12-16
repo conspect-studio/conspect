@@ -13030,6 +13030,19 @@ msgstr "Shared feed work"
 msgid "Shared frame store: {0} MiB including one spare. All active and priming layouts share 256 MiB."
 msgstr "Shared frame store: {0} MiB including one spare. All active and priming layouts share 256 MiB."
 
+#. placeholder {0}: (cost.history.bytes / 1048576).toFixed(2)
+#: src/pages/OutputFeedRow.tsx
+msgid "Shared frame store: {0} MiB required, including any space already allocated."
+msgstr "Shared frame store: {0} MiB required, including any space already allocated."
+
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Shared frame store: {size} MiB required."
+msgstr "Shared frame store: {size} MiB required."
+
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Shared frame store: {size} MiB required. Not enough capacity."
+msgstr "Shared frame store: {size} MiB required. Not enough capacity."
+
 #: src/pages/DataPage.tsx
 msgid "shares anonymised usage counts that help us prioritise the features and hardware you actually use."
 msgstr "shares anonymised usage counts that help us prioritise the features and hardware you actually use."

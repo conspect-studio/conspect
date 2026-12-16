@@ -1978,6 +1978,23 @@ async fn clean_feedback_is_routed_only_and_reaches_the_take_as_a_bounded_plan() 
     wall["routed_feedback"] = serde_json::json!([{"cell":"r","ticks":2}]);
     store_layout(&rig, "NewsOne", wall);
     let feed = serde_json::json!({"layout":"NewsOne"});
+    let preview = send(
+        &rig.router,
+        post(
+            "/api/v1/routing/plan",
+            OPERATOR_TOKEN,
+            None,
+            &body("output-1", feed.clone()),
+        ),
+    )
+    .await;
+    let preview = body_json(preview).await;
+    assert_eq!(
+        preview["cost"]["history"],
+        serde_json::json!({"bytes":1_036_800,"fits":false}),
+        "{preview}"
+    );
+    assert_eq!(preview["refusals"][0]["type"], "frame-store-capacity");
     let resp = send(
         &rig.router,
         apply_layout(OPERATOR_TOKEN, Some("program"), &feed),

@@ -704,6 +704,11 @@ impl OutputRouting for OutputRoutingAdapter {
         )
     }
 
+    fn history_take_fits(&self, writers: &[(&str, usize)]) -> bool {
+        self.handle()
+            .is_some_and(|handle| handle.history_take_fits(writers))
+    }
+
     fn history_edit_fits(&self, id: &str, bytes: usize) -> bool {
         self.handle()
             .is_none_or(|handle| handle.history_edit_fits(id, bytes))

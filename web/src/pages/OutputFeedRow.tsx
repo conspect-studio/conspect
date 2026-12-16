@@ -398,6 +398,9 @@ export function OutputFeedRow({
           )}
         </p>
       ) : null}
+      {cost?.history ? <p className="text-xs">
+        <Trans>Shared frame store: {(cost.history.bytes / 1048576).toFixed(2)} MiB required, including any space already allocated.</Trans>
+      </p> : null}
       {plannedAudio !== undefined ? (
         <p className="break-words text-xs text-muted-foreground" data-testid="output-plan-audio">
           {plannedAudio}

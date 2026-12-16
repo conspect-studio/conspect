@@ -162,6 +162,7 @@ function hardRefusal(plan: PatchPlanResponse): { readonly type: string; readonly
 }
 /** Whether a take of this plan can proceed (possibly after an on-air confirm). */
 function planTakeable(plan: PatchPlanResponse): boolean {
+  if (plan.crosspoints.some((xp) => xp.cost?.history?.fits === false)) return false;
   if (hardRefusal(plan) !== undefined) return false;
   if (plan.set !== undefined && !plan.set.fits) return false;
   return plan.can_take || plan.crosspoints.some((xp) => xp.refusal?.type === ON_AIR_REFUSAL);
@@ -736,6 +737,12 @@ export function PatchMatrix(): JSX.Element {
         : 'pending';
 
   const set = currentPlan?.set;
+  const historyLine = (plan: PatchPlanResponse): string[] => {
+    const history = plan.set ? plan.set.history : plan.crosspoints.find((xp) => xp.cost?.history)?.cost?.history;
+    if (!history) return [];
+    const size = (history.bytes / 1048576).toFixed(2);
+    return [history.fits ? t`Shared frame store: ${size} MiB required.` : t`Shared frame store: ${size} MiB required. Not enough capacity.`];
+  };
   const refusal = currentPlan !== undefined ? hardRefusal(currentPlan) : undefined;
   const confirmNote = currentPlan !== undefined && locked && planNeedsConfirm(currentPlan)
     ? t`Changes Program: needs confirmation.`
@@ -747,6 +754,7 @@ export function PatchMatrix(): JSX.Element {
         ? refusal === undefined ? t`Can take.` : t`Cannot take: ${refusal.detail}`
         : t`class ${currentPlan.class} · +${String(set.new_encoders)} encoder${set.new_encoders === 1 ? '' : 's'} · ${set.fits ? t`fits` : t`does not fit`}`,
       ...(set !== undefined && refusal !== undefined ? [t`Cannot take: ${refusal.detail}`] : []),
+      ...historyLine(currentPlan),
       ...(confirmNote !== undefined ? [confirmNote] : []),
     ].join(' ');
 
@@ -908,6 +916,7 @@ export function PatchMatrix(): JSX.Element {
     ? undefined
     : [
       planTakeable(currentRecallPlan) ? t`Can take.` : t`Cannot take.`,
+      ...historyLine(currentRecallPlan),
       ...(recallNeedsConfirm ? [t`Changes Program: needs confirmation.`] : []),
     ].join(' ');
 

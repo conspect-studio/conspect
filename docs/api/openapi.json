@@ -19420,6 +19420,25 @@
           "quality"
         ]
       },
+      "FrameStoreCost": {
+        "type": "object",
+        "description": "Requested clean history, not incremental memory or a reservation. Counts\neach requested layout once regardless of the number of outputs or taps.",
+        "required": [
+          "bytes",
+          "fits"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "description": "Requested payload including writer spares. Excludes unrequested layouts.",
+            "minimum": 0
+          },
+          "fits": {
+            "type": "boolean",
+            "description": "Peak overlap with live work fits the worker at plan time."
+          }
+        }
+      },
       "FrameStoreWork": {
         "type": "object",
         "description": "Measured payload and activity of one shared clean writer since its last\nreset, before overlays. A tick may have many reads but at most one copy.",
@@ -23482,7 +23501,7 @@
           },
           "fits": {
             "type": "boolean",
-            "description": "Whether the take fits the encoder budget now."
+            "description": "Whether the take fits the encoder and frame-store budgets now."
           },
           "follow_audio": {
             "type": [
@@ -23490,6 +23509,17 @@
               "null"
             ],
             "description": "The audio the output carries on this video feed when its audio\nfollows: `program` (the mix), `source` (the source's own), `preview`\n(the PVW source's) or `none` (silence). A layout carries its `audio`\nattribute: the mix by default, `none`, or one cell's `source`."
+          },
+          "history": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FrameStoreCost",
+                "description": "Shared frame store required by a delayed layout."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "new_aux_canvases": {
             "type": "integer",
@@ -23519,7 +23549,7 @@
           },
           "type": {
             "type": "string",
-            "description": "`capacity` | `unknown-feed` | `switcher-required` |\n`output-kind-unroutable` | `audio-unsupported` | `layout-not-admissible`\n| `aux-capacity`."
+            "description": "`capacity` | `unknown-feed` | `switcher-required` |\n`output-kind-unroutable` | `audio-unsupported` | `layout-not-admissible`\n| `aux-capacity` | `frame-store-capacity`."
           }
         }
       },
@@ -26952,7 +26982,18 @@
         "properties": {
           "fits": {
             "type": "boolean",
-            "description": "Whether that delta fits the caller's cap and the global sessions now."
+            "description": "Whether that delta and the requested shared frame stores fit now."
+          },
+          "history": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FrameStoreCost",
+                "description": "Deduplicated frame-store requirements across all requested walls."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "new_encoders": {
             "type": "integer",
@@ -27129,7 +27170,18 @@
           },
           "fits": {
             "type": "boolean",
-            "description": "Whether the take fits the encoder budget now."
+            "description": "Whether the take fits the encoder and frame-store budgets now."
+          },
+          "history": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FrameStoreCost",
+                "description": "Required payload of the requested layout, not an incremental charge."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "new_encoders": {
             "type": "integer",

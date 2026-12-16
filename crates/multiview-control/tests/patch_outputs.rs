@@ -196,6 +196,9 @@ impl Fake {
 }
 
 impl OutputRouting for Fake {
+    fn history_take_fits(&self, writers: &[(&str, usize)]) -> bool {
+        writers.iter().map(|(_, bytes)| bytes).sum::<usize>() <= 256 * 1024 * 1024
+    }
     fn plan(&self, _output: &str, feed: &RoutedFeed) -> Result<PlanCost, PlanRefusal> {
         let rendezvous = self.rendezvous.lock().unwrap().clone();
         if let Some(arrived) = rendezvous {
@@ -1780,6 +1783,47 @@ fn store_layout(rig: &Rig, id: &str, right: &str) {
             },
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn frame_store_plans_share_one_wall_but_charge_distinct_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    for id in ["EchoOne", "EchoTwo"] {
+        rig.state.repository.create_layout(id,multiview_control::repository::LayoutInput{
+            name:id.into(),body:json!({
+                "canvas":{"width":640,"height":360,"fps":"30000/1001"},
+                "layout":{"kind":"grid","columns":["1fr","1fr"],"rows":["1fr"],"areas":["a b"]},
+                "cells":[{"id":"l","area":"a","source":{"input_id":"a"}},{"id":"r","area":"b","source":{}}],
+                "routed_feedback":[{"cell":"r","ticks":400}]
+            })
+        }).unwrap();
+    }
+    let bytes = 401 * 640 * 360 * 3 / 2;
+    let first = video("output-0", json!({"layout":"EchoOne"}));
+    let (status, single) = plan(&rig, OPERATOR_TOKEN, patch(vec![first.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    assert_eq!(
+        single["crosspoints"][0]["cost"]["history"],
+        json!({"bytes":bytes,"fits":true}),
+        "{single}"
+    );
+    for (id, count, fits) in [("EchoOne", 1, true), ("EchoTwo", 2, false)] {
+        let (status, set) = plan(
+            &rig,
+            OPERATOR_TOKEN,
+            patch(vec![first.clone(), video("output-1", json!({"layout":id}))]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{set}");
+        assert_eq!(
+            set["set"]["history"],
+            json!({"bytes":count*bytes,"fits":fits}),
+            "{set}"
+        );
+        assert_eq!(set["can_take"], fits, "{set}");
+        assert_eq!(set["set"]["fits"], fits);
+    }
 }
 
 #[tokio::test]

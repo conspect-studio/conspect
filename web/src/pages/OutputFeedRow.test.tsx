@@ -274,6 +274,14 @@ describe('OutputFeedRow', () => {
     });
   });
 
+  it('shows the requested shared payload even when reusing an encoder', async () => {
+    planResponse = { class: 'class1', cost: { new_encoders: 0, fits: true, history: { bytes: 1572864, fits: true } }, refusals: [] };
+    const feeds = [...choices, { key: 'aux:Echo', label: 'Echo', group: 'layouts' as const }];
+    renderWithProviders(<OutputFeedRow output="out-1" outputName="Out 1" route={programRow} choices={feeds} />);
+    fireEvent.change(screen.getByLabelText(/Video feed for Out 1/), { target: { value: 'aux:Echo' } });
+    expect(await screen.findByText(/Shared frame store: 1\.50 MiB/)).toBeInTheDocument();
+  });
+
   it('lists layouts in their own group, plans one with its canvas and audio, and shows the layout tally', async () => {
     planResponse = {
       class: 'class1',

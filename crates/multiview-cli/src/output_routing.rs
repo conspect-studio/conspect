@@ -906,6 +906,14 @@ impl OutputRoutingHandle {
     /// submitted edits not yet drained. Do not count on reductions until the
     /// clock publishes them. A competing take can still win after preflight.
     pub(crate) fn history_edit_fits(&self, id: &str, bytes: usize) -> bool {
+        self.history_preflight(&[(id, bytes)], false)
+    }
+
+    pub(crate) fn history_take_fits(&self, requests: &[(&str, usize)]) -> bool {
+        self.history_preflight(requests, true)
+    }
+
+    fn history_preflight(&self, requests: &[(&str, usize)], taking: bool) -> bool {
         let inbox = self
             .layout_changes
             .lock()
@@ -919,10 +927,13 @@ impl OutputRoutingHandle {
             let entry = writers.entry(name.as_str()).or_insert(0usize);
             *entry = (*entry).max(*cost);
         }
-        let Some(current) = writers.get_mut(id) else {
-            return true;
-        };
-        *current = (*current).max(bytes);
+        for &(id, bytes) in requests {
+            if !taking && !writers.contains_key(id) {
+                return true;
+            }
+            let current = writers.entry(id).or_insert(0);
+            *current = (*current).max(bytes);
+        }
         for (name, cost) in &mut writers {
             if let Some(LayoutChange::Edited(layout) | LayoutChange::WithCells(layout, _)) =
                 inbox.changes.get(*name)
