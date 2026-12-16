@@ -27,13 +27,16 @@ pub type StandingPin = (String, Rails, ConsumerTag);
 /// The manager tuning for `config`.
 #[must_use]
 pub fn demand_config(config: &MultiviewConfig) -> DemandConfig {
-    let mut tuned = DemandConfig::default();
-    tuned.warm_sources = config
+    let warm_sources = config
         .sources
         .iter()
         .filter(|source| source.effective_activation() == multiview_config::SourceActivation::Warm)
         .map(|source| source.id.clone())
         .collect();
+    let mut tuned = DemandConfig {
+        warm_sources,
+        ..DemandConfig::default()
+    };
     if let Some(settings) = config.system.as_ref().and_then(|s| s.demand) {
         tuned.automatic = settings.automatic.unwrap_or(false);
         if let Some(priority) = settings.priority {
