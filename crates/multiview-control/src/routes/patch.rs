@@ -311,6 +311,9 @@ pub(crate) fn authorize(
         if let Some(object) = source_id(&xp.source) {
             authorize_object(principal, object)?;
         }
+        if let Some(track) = xp.source.get("track").and_then(Value::as_str) {
+            authorize_object(principal, track)?;
+        }
         // A layout: its id AND its whole current source closure, before any
         // output or feed existence answer (#342 review T-A1).
         if let Some(id) = xp.source.get("layout").and_then(Value::as_str) {

@@ -46,6 +46,25 @@ pub(super) fn patch_source(plane: &str, value: Value) -> Result<Value, &'static 
         return Ok(value);
     }
     let bus: Bus = serde_json::from_value(value).map_err(|_| "invalid bus address")?;
+    if let (
+        "audio",
+        "local",
+        Plane::Audio,
+        Producer::Source { id },
+        Some(track),
+        Tap::Derived { key },
+    ) = (
+        plane,
+        bus.node.as_str(),
+        bus.plane,
+        &bus.producer,
+        &bus.track,
+        &bus.tap,
+    ) {
+        if key == "audio-route" && !track.is_empty() && !id.is_empty() {
+            return Ok(json!({"source":id,"track":track}));
+        }
+    }
     if bus.node != "local"
         || bus.track.is_some()
         || bus.tap != Tap::Auto

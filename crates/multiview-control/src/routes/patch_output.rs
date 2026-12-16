@@ -37,6 +37,8 @@ pub(super) struct OutputPatch {
     pub output: String,
     pub video: Option<VideoFeed>,
     pub audio: Option<AudioFeed>,
+    /// The authorized producer of a discrete track, never inferred by name.
+    pub track_owner: Option<String>,
 }
 
 /// Whether any crosspoint addresses an output slot.
@@ -83,6 +85,17 @@ fn audio_feed(value: &Value) -> Result<AudioFeed, Box<Response>> {
     if value == &json!({"bus":"program"}) {
         return Ok(AudioFeed::Program);
     }
+    if let (Some(owner), Some(track)) = (
+        value.get("source").and_then(Value::as_str),
+        value.get("track").and_then(Value::as_str),
+    ) {
+        if !owner.is_empty()
+            && !track.is_empty()
+            && value.as_object().is_some_and(|fields| fields.len() == 2)
+        {
+            return Ok(AudioFeed::Tracks(vec![track.to_owned()]));
+        }
+    }
     value
         .as_object()
         .filter(|fields| fields.len() == 1)
@@ -103,6 +116,7 @@ pub(super) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
     let mut output: Option<&str> = None;
     let mut video: Option<VideoFeed> = None;
     let mut audio = None;
+    let mut track_owner = None;
     for xp in &req.crosspoints {
         let d = &xp.destination;
         let Some(this) = d.output.as_deref() else {
@@ -165,6 +179,13 @@ pub(super) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
                     )));
                 }
                 audio = Some(audio_feed(&xp.source)?);
+                if matches!(audio, Some(AudioFeed::Tracks(_))) {
+                    track_owner = xp
+                        .source
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
             }
             "subtitle" => {
                 return Err(Box::new(problem(
@@ -193,6 +214,7 @@ pub(super) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
         output: output.to_owned(),
         video,
         audio,
+        track_owner,
     })
 }
 
@@ -323,7 +345,7 @@ pub(super) fn plan(
         req,
         &patch.output,
         patch.video.as_ref(),
-        patch.audio.as_ref(),
+        (patch.audio.as_ref(), patch.track_owner.as_deref()),
         layout,
     )
 }
@@ -334,7 +356,7 @@ fn plan_slots(
     req: &PatchRequest,
     output_id: &str,
     video: Option<&VideoFeed>,
-    audio: Option<&AudioFeed>,
+    selection: (Option<&AudioFeed>, Option<&str>),
     layout: Option<&super::output_routing::LayoutRead>,
 ) -> ControlResult<Result<PatchPlan, Response>> {
     let mut result = if let Some(feed) = video {
@@ -361,7 +383,7 @@ fn plan_slots(
                 .collect(),
         }
     };
-    let Some(audio) = audio else {
+    let (Some(audio), owner) = selection else {
         return Ok(Ok(result));
     };
     let Some(control) = &state.output_routing else {
@@ -374,23 +396,26 @@ fn plan_slots(
         }
     })?;
     let video = video.and_then(crate::output_routing::RoutedFeed::of);
-    let reason = match super::output_routing::resolve_audio(state, &output, audio)? {
-        Err((_, r)) => Some(refusal(&r.kind, r.detail)),
-        Ok(choice) => match control
-            .routing
-            .plan_audio(&output.id(), video.as_ref(), Some(&choice))
-        {
-            Ok(_) => None,
-            Err(PlanRefusal::OutputKindUnroutable) => Some(refusal(
-                "output-kind-unroutable",
-                "This output cannot switch feeds live",
-            )),
-            Err(_) => Some(refusal(
-                "audio-unsupported",
-                "This output cannot carry the requested audio",
-            )),
-        },
-    };
+    let reason =
+        match super::output_routing::resolve_audio(state, principal, &output, audio, owner)? {
+            Err((_, r)) => Some(refusal(&r.kind, r.detail)),
+            Ok(choice) => {
+                match control
+                    .routing
+                    .plan_audio(&output.id(), video.as_ref(), Some(&choice))
+                {
+                    Ok(_) => None,
+                    Err(PlanRefusal::OutputKindUnroutable) => Some(refusal(
+                        "output-kind-unroutable",
+                        "This output cannot switch feeds live",
+                    )),
+                    Err(_) => Some(refusal(
+                        "audio-unsupported",
+                        "This output cannot carry the requested audio",
+                    )),
+                }
+            }
+        };
     result.can_take &= reason.is_none();
     for (xp, row) in req.crosspoints.iter().zip(&mut result.crosspoints) {
         if xp.plane == "audio" {
@@ -429,7 +454,7 @@ pub(super) fn take(
             idem,
             &patch.output,
             patch.video.as_ref(),
-            patch.audio.as_ref(),
+            (patch.audio.as_ref(), patch.track_owner.as_deref()),
             layout,
         )? {
             SlotTake::Accepted(op) => Ok(op),

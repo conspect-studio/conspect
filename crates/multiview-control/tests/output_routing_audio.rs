@@ -643,6 +643,74 @@ async fn an_applied_audio_only_take_persists_audio_and_keeps_the_video() {
 }
 
 #[tokio::test]
+async fn typed_discrete_patch_pins_the_route_owner_and_replays_the_slot_alias() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"), DOC);
+    let patch = |input: &str| {
+        json!({"crosspoints":[{
+            "plane":"audio", "destination":{"output":"output-1","slot":0},
+            "source":{"node":"local","producer":{"kind":"source","id":input},"track":"eng","plane":"audio","tap":{"stage":"derived","key":"audio-route"}}
+        }]})
+    };
+    let body = patch("secret-cam");
+    let plan = "/api/v1/patch/plan";
+    let apply = "/api/v1/patch/take";
+    for path in [plan, apply] {
+        for (token, input) in [(TRACK_ONLY, "secret-cam"), (SCOPED, "bars")] {
+            let resp = send(&rig.router, post(path, token, Some("typed"), &patch(input))).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+    }
+    let stale = send(
+        &rig.router,
+        post(plan, OPERATOR_TOKEN, None, &patch("bars")),
+    )
+    .await;
+    assert_eq!(body_json(stale).await["can_take"], false);
+    let stale = send(
+        &rig.router,
+        post(apply, OPERATOR_TOKEN, Some("stale"), &patch("bars")),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        rig.fake.takes().is_empty(),
+        "stale or unauthorized track was enqueued"
+    );
+    let ok = send(&rig.router, post(plan, TRACK_AND_INPUT, None, &body)).await;
+    assert_eq!(body_json(ok).await["can_take"], true);
+    let result = send(
+        &rig.router,
+        post(apply, TRACK_AND_INPUT, Some("typed"), &body),
+    )
+    .await;
+    assert_eq!(result.status(), StatusCode::ACCEPTED);
+    let replay = take(
+        &rig,
+        TRACK_AND_INPUT,
+        "typed",
+        audio_body("output-1", json!({"tracks":["eng"]})),
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        body_json(result).await["operation_id"],
+        body_json(replay).await["operation_id"]
+    );
+    let takes = rig.fake.takes();
+    assert_eq!(takes.len(), 1);
+    assert_eq!(takes[0].video, None);
+    assert_eq!(
+        takes[0].audio,
+        Some(RoutedAudio::Track {
+            name: "eng".into(),
+            input: "secret-cam".into()
+        })
+    );
+}
+
+#[tokio::test]
 async fn configured_discrete_audio_buses_require_track_and_input_grants() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"), DOC);

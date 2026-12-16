@@ -370,8 +370,10 @@ const NO_TRACKS: &str = "This output's transport cannot select a discrete audio 
 /// [`authorize_track_inputs`].
 pub(super) fn resolve_audio(
     state: &AppState,
+    principal: &Principal,
     output: &multiview_config::Output,
     audio: &AudioFeed,
+    track_owner: Option<&str>,
 ) -> ControlResult<Result<RoutedAudio, (Response, OutputPlanRefusal)>> {
     let refused = |status: u16, kind: &str, detail: &str| {
         Ok(Err((
@@ -397,9 +399,16 @@ pub(super) fn resolve_audio(
                 return refused(422, "audio-unsupported", ONE_TRACK);
             };
             let config = desired(state)?;
-            let Some(input) = track_input(&config, name) else {
+            // A typed discrete address pins the authorized input. Check the
+            // same snapshot that supplies the engine request, not a preflight
+            // lookup: a concurrent remap must not redirect an old address.
+            let Some(input) = track_input(&config, name)
+                .filter(|input| track_owner.is_none_or(|owner| owner == input))
+            else {
                 return refused(422, "unknown-feed", "the audio track does not exist");
             };
+            // Legacy name-only requests can race a config edit after preflight.
+            crate::auth::authorize_object(principal, &input)?;
             if output.audio_capability().delivery == multiview_config::TrackDelivery::None {
                 return refused(409, "audio-unsupported", NO_TRACKS);
             }
@@ -1018,7 +1027,7 @@ pub(crate) async fn plan_output(
     }
     let routed_audio = match &req.audio {
         None => None,
-        Some(audio) => match resolve_audio(state, &output, audio)? {
+        Some(audio) => match resolve_audio(state, principal, &output, audio, None)? {
             Ok(audio) => Some(audio),
             Err((_, refusal)) => {
                 refusals.push(refusal);
@@ -1325,7 +1334,7 @@ pub(crate) async fn take_output_as(
         idem,
         &output,
         video,
-        req.audio.as_ref(),
+        (req.audio.as_ref(), None),
         layout.as_ref(),
     )? {
         SlotTake::Accepted(op) => op,
@@ -1375,7 +1384,7 @@ pub(crate) fn take_output_slot0(
     idem: &IdempotencyKey,
     output_id: &str,
     video: Option<&VideoFeed>,
-    audio: Option<&AudioFeed>,
+    selection: (Option<&AudioFeed>, Option<&str>),
     layout: Option<&LayoutRead>,
 ) -> ControlResult<SlotTake> {
     let Some(control) = state.output_routing.clone() else {
@@ -1386,7 +1395,7 @@ pub(crate) fn take_output_slot0(
     // re-authorized under current grants (the closure from the request's one
     // pre-read layout); a different body is refused, nothing enqueued.
     if let Some(replay) = replay_slot0(
-        state, principal, &control, &key, output_id, video, audio, layout,
+        state, principal, &control, &key, output_id, video, selection, layout,
     )? {
         return Ok(SlotTake::Replay(replay));
     }
@@ -1413,9 +1422,9 @@ pub(crate) fn take_output_slot0(
             }
         },
     };
-    let audio = match audio {
+    let audio = match selection.0 {
         None => None,
-        Some(audio) => match resolve_audio(state, &output, audio)? {
+        Some(audio) => match resolve_audio(state, principal, &output, audio, selection.1)? {
             Ok(audio) => Some(audio),
             Err((response, _)) => return Ok(SlotTake::Refused(response)),
         },
@@ -1531,13 +1540,13 @@ fn replay_slot0(
     key: &str,
     output_id: &str,
     video: Option<&VideoFeed>,
-    audio: Option<&AudioFeed>,
+    selection: (Option<&AudioFeed>, Option<&str>),
     layout: Option<&LayoutRead>,
 ) -> ControlResult<Option<TakeReplay>> {
     let Some((replay, recorded)) = control.replay_with_take(key) else {
         return Ok(None);
     };
-    if !same_take(state, &recorded, output_id, video, audio)? {
+    if !same_take(state, principal, &recorded, output_id, video, selection)? {
         return Err(key_reused());
     }
     // The recorded feed equals this request's (`same_take`), so the
@@ -1559,10 +1568,11 @@ pub(crate) fn key_reused() -> ControlError {
 /// resolve is not the same take.
 fn same_take(
     state: &AppState,
+    principal: &Principal,
     recorded: &PendingTake,
     output_id: &str,
     video: Option<&VideoFeed>,
-    audio: Option<&AudioFeed>,
+    selection: (Option<&AudioFeed>, Option<&str>),
 ) -> ControlResult<bool> {
     if recorded.api_id != output_id {
         return Ok(false);
@@ -1576,12 +1586,11 @@ fn same_take(
     if !same_video {
         return Ok(false);
     }
-    Ok(match (audio, &recorded.audio) {
+    Ok(match (selection.0, &recorded.audio) {
         (None, None) => true,
         (Some(audio), Some(recorded)) => match output_of(state, output_id)? {
-            Some(output) => {
-                resolve_audio(state, &output, audio)?.is_ok_and(|resolved| resolved == *recorded)
-            }
+            Some(output) => resolve_audio(state, principal, &output, audio, selection.1)?
+                .is_ok_and(|resolved| resolved == *recorded),
             None => false,
         },
         _ => false,

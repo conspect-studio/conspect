@@ -418,7 +418,13 @@ fn ready_output(
         (None, None)
     };
     let audio = if let Some(choice) = &patch.audio {
-        let resolved = match super::output_routing::resolve_audio(state, &output, choice)? {
+        let resolved = match super::output_routing::resolve_audio(
+            state,
+            principal,
+            &output,
+            choice,
+            patch.track_owner.as_deref(),
+        )? {
             Ok(audio) => audio,
             Err((response, _)) => return Ok(Err(response)),
         };
