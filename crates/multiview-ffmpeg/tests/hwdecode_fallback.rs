@@ -440,8 +440,13 @@ fn check_transfers(
         after.resident_submissions - before.resident_submissions,
         u64::from(EXPECTED_FRAMES - uploads)
     );
-    #[allow(clippy::print_stderr, reason = "explicit --nocapture hardware evidence")]
+    #[allow(
+        clippy::print_stderr,
+        reason = "explicit --nocapture hardware evidence"
+    )]
     {
-        eprintln!("resident={resident} resized {width}x{height}: before={before:?} after={after:?}");
+        eprintln!(
+            "resident={resident} resized {width}x{height}: before={before:?} after={after:?}"
+        );
     }
 }
