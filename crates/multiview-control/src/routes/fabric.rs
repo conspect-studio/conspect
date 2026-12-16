@@ -77,6 +77,46 @@ fn plane(kind: StreamKind) -> Option<Plane> {
     }
 }
 
+/// Searchable probe facts only. A container's default flag is not evidence of
+/// which elementary stream a running decoder selected.
+fn track_label(id: &str, stream: &multiview_core::stream::StreamDescriptor) -> String {
+    use multiview_core::stream::StreamDetail;
+    let mut parts = vec![id.to_owned(), stream.id.to_string()];
+    if !stream.codec.is_empty() {
+        parts.push(stream.codec.clone());
+    }
+    if let Some(language) = &stream.language {
+        parts.push(language.to_string());
+    }
+    match stream.detail {
+        StreamDetail::Video {
+            width,
+            height,
+            frame_rate,
+        } => {
+            if width > 0 && height > 0 {
+                parts.push(format!("{width} × {height}"));
+            }
+            if let Some(rate) = frame_rate.filter(|r| r.num > 0 && r.den > 0) {
+                parts.push(format!("{}/{} fps", rate.num, rate.den));
+            }
+        }
+        StreamDetail::Audio {
+            channels,
+            sample_rate,
+        } => {
+            if channels > 0 {
+                parts.push(format!("{channels} ch"));
+            }
+            if sample_rate > 0 {
+                parts.push(format!("{sample_rate} Hz"));
+            }
+        }
+        _ => {}
+    }
+    parts.join(" / ")
+}
+
 fn source_entries(state: &AppState, principal: &Principal) -> ControlResult<Inventory> {
     let mut entries = Inventory::new();
     let snapshot = state.engine.state.latest();
@@ -109,14 +149,13 @@ fn source_entries(state: &AppState, principal: &Principal) -> ControlResult<Inve
             let Some(plane) = plane(stream.kind) else {
                 continue;
             };
-            let track = stream.id.to_string();
             let bus = Bus {
                 plane,
-                track: Some(track.clone()),
+                track: Some(stream.id.to_string()),
                 tap: Tap::Original,
                 ..default.clone()
             };
-            entries.insert(bus, entry(format!("{id} / {track}"), false));
+            entries.insert(bus, entry(track_label(&id, &stream), false));
         }
     }
     Ok(entries)
@@ -214,12 +253,16 @@ fn mixer(id: &str) -> Bus {
     Bus::local(Producer::Mixer { id: id.into() }, Plane::Video)
 }
 
-fn add_mixer(state: &AppState, principal: &Principal, entries: &mut Inventory) {
+fn may_read_mixer(principal: &Principal) -> bool {
     use super::patch::{ME, PROGRAM};
     use multiview_events::AuthzScope;
-    if authorize_object(principal, ME).is_err()
-        || crate::auth::authorize_scope(principal, AuthzScope::Program(PROGRAM)).is_err()
-    {
+    authorize_object(principal, ME).is_ok()
+        && crate::auth::authorize_scope(principal, AuthzScope::Program(PROGRAM)).is_ok()
+}
+
+fn add_mixer(state: &AppState, principal: &Principal, entries: &mut Inventory) {
+    use super::patch::ME;
+    if !may_read_mixer(principal) {
         return;
     }
     let Some(handle) = state.switcher.as_ref() else {
@@ -337,6 +380,18 @@ fn add_outputs(
                 if let Some(row) = entries.get_mut(&upstream) {
                     row.consumers.insert(audio.clone());
                 }
+            } else if matches!(signal, "program" | "preview") && may_read_mixer(principal) {
+                // Audio can carry the program mix even without a video switcher.
+                // Do not infer its ingredients from the PGM/PVW picture tally.
+                let upstream = Bus {
+                    plane: Plane::Audio,
+                    ..mixer(signal)
+                };
+                entries
+                    .entry(upstream)
+                    .or_insert_with(|| entry(format!("{signal} / audio"), false))
+                    .consumers
+                    .insert(audio.clone());
             }
             entries.insert(audio, entry(format!("{id} / audio"), false));
         }

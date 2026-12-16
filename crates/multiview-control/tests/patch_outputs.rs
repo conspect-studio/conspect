@@ -416,6 +416,84 @@ fn alias(output: &str, feed: Value) -> Value {
 }
 
 #[tokio::test]
+async fn original_tracks_are_searchable_by_codec_language_and_exact_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let streams = json!([
+        {"id":{"kind_scope":"v","key":"pid:256","tier":"hard"},"kind":"video","codec":"hevc","default":false,
+        "detail":{"detail":"video","params":{"width":3840,"height":2160,"frame_rate":{"num":30000,"den":1001}}}},
+        {"id":{"kind_scope":"a","key":"pid:257","tier":"hard"},"kind":"audio","codec":"aac","language":"eng","default":true,
+        "detail":{"detail":"audio","params":{"channels":6,"sample_rate":48000}}}
+    ]);
+    rig.state.engine.publish_state(json!({"inputs":{
+        "bars":{"streams":{"input_id":"bars","streams":streams}},
+        "secret-cam":{"streams":{"input_id":"secret-cam","streams":streams}}
+    }}));
+    let inventory = body_json(send(&rig.router, get("/api/v1/buses", TRACK_ONLY)).await).await;
+    assert!(!inventory.to_string().contains("secret-cam"));
+    let originals: Vec<_> = inventory["buses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["address"]["tap"]["stage"] == "original")
+        .collect();
+    assert_eq!(originals.len(), 2);
+    for row in originals {
+        assert_eq!(row["selectable"], false);
+        let label = row["label"].as_str().unwrap();
+        assert!(label.contains(row["address"]["track"].as_str().unwrap()));
+        let fields = if row["address"]["plane"] == "video" {
+            vec!["hevc", "3840 × 2160", "30000/1001"]
+        } else {
+            vec!["eng", "aac", "6 ch", "48000 Hz"]
+        };
+        assert!(fields.iter().all(|field| label.contains(field)), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn mixer_audio_impact_uses_only_the_visible_carried_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    for signal in ["program", "preview", "none"] {
+        rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+            outputs: HashMap::from([(
+                OUT_B.into(),
+                OutputLive {
+                    bus: "src:bars".into(),
+                    since_tick: 7,
+                    pending: None,
+                    degraded: false,
+                    audio: Some(signal.into()),
+                    pending_audio: Some("preview".into()),
+                    private_audio: false,
+                },
+            )]),
+            ..RoutingLive::default()
+        });
+        for token in [OPERATOR_TOKEN, TRACK_ONLY, NO_OUTPUT_AXIS] {
+            let inventory = body_json(send(&rig.router, get("/api/v1/buses", token)).await).await;
+            let mixes: Vec<_> = inventory["buses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| {
+                    r["address"]["producer"]["kind"] == "mixer" && r["address"]["plane"] == "audio"
+                })
+                .collect();
+            if token == OPERATOR_TOKEN && signal != "none" {
+                assert_eq!(mixes.len(), 1);
+                assert_eq!(mixes[0]["address"]["producer"]["id"], signal);
+                assert_eq!(mixes[0]["consumers"][0]["producer"]["id"], "output-1");
+                assert_eq!(mixes[0]["consumers"][0]["plane"], "audio");
+            } else {
+                assert_eq!(mixes.len(), 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn picture_work_requires_both_output_and_upstream_visibility() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));
