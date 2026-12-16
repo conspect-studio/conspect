@@ -738,6 +738,29 @@ impl OutputRouting for OutputRoutingAdapter {
                 }
             }
             Some(_) => return false,
+            None if !cells.is_empty() => {
+                let revision = cells.first().map_or(0, |(_, b)| b.revision);
+                if revision == 0
+                    || cells.iter().any(|(_, b)| {
+                        b.address.layout != id
+                            || b.revision != revision
+                            || b.input.is_empty()
+                            || b.input.starts_with("layout:")
+                            || b.input.starts_with("bus:")
+                    })
+                {
+                    return false;
+                }
+                let targets: Vec<_> = cells
+                    .into_iter()
+                    .filter_map(|(output, binding)| Some((handle.index_of(&output)?, binding)))
+                    .collect();
+                crate::output_routing::LayoutChange::CellsOnly {
+                    id: id.to_owned(),
+                    revision,
+                    targets: targets.into(),
+                }
+            }
             None => crate::output_routing::LayoutChange::Removed {
                 id: id.to_owned(),
                 revision: crate::output_routing::next_layout_revision(),

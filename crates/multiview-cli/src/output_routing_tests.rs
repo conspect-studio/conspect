@@ -5091,6 +5091,15 @@ fn a_cell_edit_fences_queued_and_priming_takes_including_atomic_sets() {
 
 #[test]
 fn cell_edit_primes_only_authorized_outputs_and_keeps_old_owner_until_fresh() {
+    exercise_cell_refresh(true);
+}
+
+#[test]
+fn cell_edit_keeps_preplacement_tap_when_whole_wall_cannot_render() {
+    exercise_cell_refresh(false);
+}
+
+fn exercise_cell_refresh(drawable: bool) {
     let mut x = harness(2, 6, None);
     let address = Arc::new(multiview_config::CellFeed {
         layout: "show".into(),
@@ -5125,8 +5134,16 @@ fn cell_edit_primes_only_authorized_outputs_and_keeps_old_owner_until_fresh() {
     let target = body.cell_binding(&address).unwrap();
     let new = PictureBus::Cell(target.clone());
     let old_key = x.d.binding_video_key(0);
-    x.h.try_layout_change(LayoutChange::WithCells(edit, Arc::from([(0, target)])))
-        .unwrap();
+    let change = if drawable {
+        LayoutChange::WithCells(edit, Arc::from([(0, target)]))
+    } else {
+        LayoutChange::CellsOnly {
+            id: address.layout.clone(),
+            revision: target.revision,
+            targets: Arc::from([(0, target)]),
+        }
+    };
+    x.h.try_layout_change(change).unwrap();
     for _ in 0..3 {
         x.tick_layouts(t, std::slice::from_ref(&old));
         t += 1;

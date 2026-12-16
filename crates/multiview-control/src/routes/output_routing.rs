@@ -256,6 +256,7 @@ pub(crate) fn authorize_video_feed(
     match feed {
         VideoFeed::Source(id) => crate::auth::authorize_object(principal, id),
         VideoFeed::Layout(id) => authorize_layout_feed(principal, id, layout),
+        VideoFeed::Cell(address) => authorize_layout_feed(principal, &address.layout, layout),
         VideoFeed::Bus(_) => authorize_bus(principal),
         _ => Err(ControlError::Forbidden("unsupported feed kind".to_owned())),
     }
@@ -533,7 +534,9 @@ pub(crate) async fn read_feed_layout(
     feed: Option<&VideoFeed>,
 ) -> ControlResult<Option<LayoutRead>> {
     match feed {
-        Some(VideoFeed::Layout(id)) => {
+        Some(
+            VideoFeed::Layout(id) | VideoFeed::Cell(multiview_config::CellFeed { layout: id, .. }),
+        ) => {
             crate::auth::authorize_object(principal, id)?;
             Ok(Some(read_layout(state, id).await?))
         }
@@ -747,7 +750,18 @@ pub(crate) fn authorize_routed_layout_edit(
     id: &str,
     body: Option<&serde_json::Value>,
 ) -> ControlResult<CellEnds> {
-    let outputs = outputs_on_layout(state, id);
+    let mut outputs = outputs_on_layout(state, id);
+    // A saved cell can feed a destination on restart even if the engine is
+    // stopped, still priming, or temporarily showing another picture.
+    if let Some(desired) = super::authoritative_layouts(state)? {
+        for xp in desired.config.output_feeds() {
+            if let VideoFeed::Cell(address) = xp.effective_video() {
+                if address.layout == id {
+                    outputs.push((xp.output, Some(address)));
+                }
+            }
+        }
+    }
     if outputs.is_empty() {
         return Ok(CellEnds::new());
     }
@@ -800,11 +814,12 @@ pub(crate) fn notify_layout_change(
         return;
     };
     let actor = "layout-change";
+    let revision = crate::output_routing::next_layout_revision();
     let resolved = body.and_then(|body| {
         let resolved =
             crate::command::resolve_layout_document(id, body, state.running_canvas.as_ref())
                 .ok()?;
-        let routed = routed_body(id, resolved, crate::output_routing::next_layout_revision());
+        let routed = routed_body(id, resolved, revision);
         routed
             .integer_drawable()
             .then(|| LayoutBody(std::sync::Arc::new(routed)))
@@ -812,6 +827,13 @@ pub(crate) fn notify_layout_change(
     // ABUSE-1: an output on this layout now carries the new body (or falls
     // back to Program): re-check its cast tokens before the engine hears.
     let mut cells = Vec::new();
+    // A pre-placement tap needs neither a drawable wall nor its audio.
+    // Index once for the whole edit and check owners against accepted inputs.
+    let doc = body
+        .filter(|_| !authorized.is_empty())
+        .and_then(|b| multiview_config::LayoutDocument::from_body(b).ok());
+    let bindings = doc.as_ref().and_then(|d| d.binding_index().ok());
+    let config = bindings.as_ref().and_then(|_| desired(state).ok());
     for (output, cell) in outputs_on_layout(state, id) {
         let layout = resolved.as_ref().map(|body| body.0.as_ref());
         let video = match cell {
@@ -820,11 +842,24 @@ pub(crate) fn notify_layout_change(
                     crate::cast_streams::reauth::unresolved_cell(state, &output, actor);
                     continue;
                 }
-                let Some(binding) =
-                    layout.and_then(|body| body.cell_binding(&std::sync::Arc::new(address)))
+                let Some(input) = bindings
+                    .as_ref()
+                    .and_then(|b| b.get(address.cell.as_str()).copied().flatten())
+                    .filter(|input| {
+                        !input.starts_with("layout:")
+                            && !input.starts_with("bus:")
+                            && config
+                                .as_ref()
+                                .is_some_and(|c| c.sources.iter().any(|s| s.id == *input))
+                    })
                 else {
                     crate::cast_streams::reauth::unresolved_cell(state, &output, actor);
                     continue;
+                };
+                let binding = crate::output_routing::CellBinding {
+                    address: std::sync::Arc::new(address),
+                    input: input.to_owned(),
+                    revision,
                 };
                 cells.push((output.clone(), binding.clone()));
                 RoutedFeed::Cell(binding)
@@ -925,6 +960,48 @@ fn closure_forbidden() -> ControlError {
     ControlError::Forbidden("not authorized for every source this layout shows".to_owned())
 }
 
+/// A cell tap precedes placement, opacity and wall audio. Its owner is
+/// frozen from the exact same read as the full layout authorization.
+fn resolve_cell(
+    state: &AppState,
+    principal: &Principal,
+    address: &multiview_config::CellFeed,
+    read: Option<&LayoutRead>,
+) -> ControlResult<Result<(RoutedFeed, Option<LayoutBody>), FeedRefusal>> {
+    authorize_layout_feed(principal, &address.layout, read)?;
+    let unavailable = || {
+        Err((
+            422,
+            "unknown-feed",
+            "unavailable layout cell input".to_owned(),
+        ))
+    };
+    let Some(read) = read.filter(|r| r.id == address.layout && r.revision != 0) else {
+        return Ok(unavailable());
+    };
+    let Some(document) = read
+        .body
+        .as_ref()
+        .and_then(|b| multiview_config::LayoutDocument::from_body(b).ok())
+    else {
+        return Ok(unavailable());
+    };
+    let Ok(input) = address.resolve(&read.id, &document) else {
+        return Ok(unavailable());
+    };
+    if input.starts_with("layout:") || input.starts_with("bus:") || !source_exists(state, input)? {
+        return Ok(unavailable());
+    }
+    Ok(Ok((
+        RoutedFeed::Cell(crate::output_routing::CellBinding {
+            address: std::sync::Arc::new(address.clone()),
+            input: input.to_owned(),
+            revision: read.revision,
+        }),
+        None,
+    )))
+}
+
 /// The video feed as a routed feed (and, for a layout, its resolved body and
 /// its source closure authorized, §6.3), after existence checks: `Err` is the
 /// typed refusal. Shared by the alias, `/patch` output crosspoints and their
@@ -935,6 +1012,9 @@ pub(crate) fn resolve_feed(
     feed: &VideoFeed,
     layout: Option<&LayoutRead>,
 ) -> ControlResult<Result<(RoutedFeed, Option<LayoutBody>), FeedRefusal>> {
+    if let VideoFeed::Cell(address) = feed {
+        return resolve_cell(state, principal, address, layout);
+    }
     let Some(routed) = RoutedFeed::of(feed) else {
         return Ok(Err((
             422,
@@ -1588,6 +1668,10 @@ fn replay_slot0(
     if let Some(RoutedFeed::Layout(id)) = &recorded.feed {
         authorize_layout_closure(principal, id, layout)?;
     }
+    if let Some(RoutedFeed::Cell(binding)) = &recorded.feed {
+        authorize_layout_feed(principal, &binding.address.layout, layout)?;
+        crate::auth::authorize_object(principal, &binding.input)?;
+    }
     Ok(Some(replay))
 }
 
@@ -1611,12 +1695,9 @@ fn same_take(
     if recorded.api_id != output_id {
         return Ok(false);
     }
-    let feed = video.map(RoutedFeed::of);
-    let same_video = match (feed, &recorded.feed) {
-        (None, None) => true,
-        (Some(Some(feed)), Some(recorded)) => feed == *recorded,
-        _ => false,
-    };
+    // Idempotency compares operator intent, not a later resolution of the
+    // same address. The recorded owner is separately reauthorized above.
+    let same_video = video == recorded.feed.as_ref().map(RoutedFeed::video_feed).as_ref();
     if !same_video {
         return Ok(false);
     }

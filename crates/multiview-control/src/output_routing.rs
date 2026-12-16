@@ -1974,6 +1974,10 @@ pub async fn persist_route(
     let (kept_video, kept_audio) = previous.map_or((VideoFeed::PROGRAM, AudioFeed::Follow), |xp| {
         (xp.effective_video(), xp.audio)
     });
+    let applied_cell = match video {
+        Some(RoutedFeed::Cell(binding)) => Some(binding),
+        _ => None,
+    };
     let video = video.map_or(kept_video, RoutedFeed::video_feed);
     let audio = audio.cloned().unwrap_or(kept_audio);
     // A start-up seeds an output with no accepted row from the BOOT file's
@@ -2007,6 +2011,17 @@ pub async fn persist_route(
         .validate()
         .map_err(|e| crate::ControlError::Validation(e.to_string()))?;
     let layouts = crate::boot_model::layout_library(state)?;
+    if let Some(binding) = applied_cell {
+        // Don't let a delayed outcome authorize the newer owner on restart.
+        let owners = crate::boot_model::output_cell_owners(&config, &layouts)?;
+        if !owners.iter().any(|(id, addr, owner)| {
+            id == output && addr == binding.address.as_ref() && *owner == binding.input
+        }) {
+            return Err(crate::ControlError::Conflict(
+                "cell changed before route persistence".into(),
+            ));
+        }
+    }
     crate::boot_model::commit_desired(state, config, layouts).await
 }
 

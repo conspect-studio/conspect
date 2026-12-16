@@ -1965,6 +1965,96 @@ fn layout_body(width: u32, opacity: f32) -> serde_json::Value {
     })
 }
 
+#[tokio::test]
+async fn cell_take_resolves_once_authorizes_siblings_and_replays_by_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"), true);
+    let mut wall = layout_body(1280, 0.5);
+    wall["audio"] = "none".into();
+    store_layout(&rig, "NewsOne", wall);
+    let cell = |id: &str| serde_json::json!({"cell":{"layout":"NewsOne","cell":id}});
+    let request = |token, id| take(&rig, token, "cell-key", "output-1", cell(id));
+    let plan = |token, id| {
+        post(
+            "/api/v1/routing/plan",
+            token,
+            None,
+            &body("output-1", cell(id)),
+        )
+    };
+    let partial = "route-layout.route-layout-secret";
+    for req in [request(partial, "l"), plan(partial, "l")] {
+        let resp = send(&rig.router, req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(!body_json(resp).await.to_string().contains("bars"));
+    }
+    let planned = body_json(send(&rig.router, plan(OPERATOR_TOKEN, "l")).await).await;
+    assert_eq!(planned["cost"]["follow_audio"], "source", "{planned}");
+    assert_eq!(planned["cost"]["new_aux_canvases"], 0);
+    let unknown = body_json(send(&rig.router, plan(OPERATOR_TOKEN, "missing")).await).await;
+    assert_eq!(unknown["refusals"][0]["type"], "unknown-feed");
+    let before = multiview_control::output_routing::next_layout_revision();
+    let accepted = send(&rig.router, request(OPERATOR_TOKEN, "l")).await;
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let op = body_json(accepted).await;
+    let takes = rig.fake.takes();
+    let Some(RoutedFeed::Cell(binding)) = &takes[0].video else {
+        panic!("cell owner missing")
+    };
+    assert_eq!(binding.input, "a");
+    assert!(binding.revision > before);
+    assert!(takes[0].layout.is_none(), "not a wall render");
+    let replay = body_json(send(&rig.router, request(OPERATOR_TOKEN, "l")).await).await;
+    assert_eq!(replay["operation_id"], op["operation_id"]);
+    assert_eq!(
+        send(&rig.router, request(OPERATOR_TOKEN, "r"))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(rig.fake.takes().len(), 1);
+}
+
+#[tokio::test]
+async fn saved_cell_without_readback_protects_output_and_rejects_late_owner() {
+    use multiview_control::output_routing::{persist_feed, CellBinding};
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"), false);
+    store_layout(&rig, "NewsOne", layout_body(640, 1.0));
+    let cell = RoutedFeed::Cell(CellBinding {
+        address: Arc::new(multiview_config::CellFeed {
+            layout: "NewsOne".into(),
+            cell: "l".into(),
+        }),
+        input: "a".into(),
+        revision: 1,
+    });
+    persist_feed(&rig.state, OUT_B_CONFIG_ID, &cell)
+        .await
+        .unwrap();
+    let path = "/api/v1/layouts/NewsOne";
+    let tag = support::etag(&send(&rig.router, get(path, OPERATOR_TOKEN)).await).unwrap();
+    let mut updated = layout_body(640, 1.0);
+    updated["cells"][0]["source"]["input_id"] = "bars".into();
+    let edit = |token| {
+        support::put_json(
+            path,
+            token,
+            Some(&tag),
+            &serde_json::json!({"name":"NewsOne","body":updated}),
+        )
+    };
+    let denied = send(&rig.router, edit("layout-editor.layout-editor-secret")).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        send(&rig.router, edit(OPERATOR_TOKEN)).await.status(),
+        StatusCode::OK
+    );
+    assert!(persist_feed(&rig.state, OUT_B_CONFIG_ID, &cell)
+        .await
+        .is_err());
+}
+
 /// ADR-0108 slice 3 (#306) over HTTP: a stored layout is a routable feed.
 /// The plan reports +1 encoder and +1 layout canvas and that audio follows the
 /// program mix; the take carries the resolved body (solved cells and slates);
@@ -2156,6 +2246,49 @@ async fn a_stored_layout_routes_to_an_output_with_typed_refusals() {
         problem["detail"].as_str().unwrap().contains("2 of 2"),
         "{problem}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cell_only_refresh_does_not_depend_on_wall_opacity_or_canvas() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"), true);
+    store_layout(&rig, "NewsOne", layout_body(640, 1.0));
+    let path = "/api/v1/layouts/NewsOne";
+    let tag = support::etag(&send(&rig.router, get(path, OPERATOR_TOKEN)).await).unwrap();
+    let address = multiview_config::CellFeed {
+        layout: "NewsOne".into(),
+        cell: "l".into(),
+    };
+    let output = multiview_control::output_routing::OutputLive {
+        cells: multiview_control::output_routing::CellOwners::default(),
+        bus: address.picture_bus(),
+        since_tick: 1,
+        pending: None,
+        degraded: false,
+        audio: None,
+        pending_audio: None,
+        private_audio: false,
+    };
+    rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+        outputs: HashMap::from([(OUT_B_CONFIG_ID.to_owned(), output)]),
+        ..RoutingLive::default()
+    });
+    let mut updated = layout_body(1280, 0.5);
+    updated["cells"][0]["source"]["input_id"] = "bars".into();
+    let req = support::put_json(
+        path,
+        OPERATOR_TOKEN,
+        Some(&tag),
+        &serde_json::json!({"name":"NewsOne","body":updated}),
+    );
+    assert_eq!(send(&rig.router, req).await.status(), StatusCode::OK);
+    let s = rig.fake.state.lock().unwrap();
+    assert!(s.layout_changes.last().unwrap().1.is_none());
+    assert_eq!(s.cell_changes.len(), 1);
+    let (id, binding) = &s.cell_changes[0];
+    assert_eq!(id, OUT_B_CONFIG_ID);
+    assert_eq!(*binding.address, address);
+    assert_eq!(binding.input, "bars");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

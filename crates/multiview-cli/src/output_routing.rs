@@ -208,6 +208,15 @@ pub enum LayoutChange {
         LayoutRef,
         Arc<[(usize, multiview_control::output_routing::CellBinding)]>,
     ),
+    /// The wall no longer routes, but named inputs can still be tapped.
+    CellsOnly {
+        /// Instance id shared by all bindings.
+        id: String,
+        /// Same edit fence as the wall removal.
+        revision: u64,
+        /// Authorized outputs and pre-placement owners.
+        targets: Arc<[(usize, multiview_control::output_routing::CellBinding)]>,
+    },
     /// The layout was deleted or no longer routes (another canvas, a
     /// translucent cell), at `revision` ([`next_layout_revision`] order):
     /// outputs on it fall back to Program, and a take carrying an older body
@@ -224,14 +233,14 @@ impl LayoutChange {
     fn id(&self) -> &str {
         match self {
             Self::Edited(layout) | Self::WithCells(layout, _) => &layout.id,
-            Self::Removed { id, .. } => id,
+            Self::Removed { id, .. } | Self::CellsOnly { id, .. } => id,
         }
     }
 
     fn revision(&self) -> u64 {
         match self {
             Self::Edited(layout) | Self::WithCells(layout, _) => layout.body.revision,
-            Self::Removed { revision, .. } => *revision,
+            Self::Removed { revision, .. } | Self::CellsOnly { revision, .. } => *revision,
         }
     }
 }
@@ -2873,7 +2882,9 @@ impl OutputRouter {
             {
                 continue;
             }
-            if let LayoutChange::WithCells(_, targets) = &change {
+            if let LayoutChange::WithCells(_, targets) | LayoutChange::CellsOnly { targets, .. } =
+                &change
+            {
                 for (index, binding) in targets.iter() {
                     if let Some(o) = self.outputs.get_mut(*index) {
                         if matches!(&o.bus, PictureBus::Cell(old) if old.address == binding.address && old.revision < binding.revision)
@@ -2891,7 +2902,8 @@ impl OutputRouter {
                         self.refollow_layout_audio(&layout, tick, dispatcher);
                     }
                 }
-                LayoutChange::Removed { id, revision } => {
+                LayoutChange::Removed { id, revision }
+                | LayoutChange::CellsOnly { id, revision, .. } => {
                     self.remember_state(LayoutChange::Removed {
                         id: id.clone(),
                         revision,

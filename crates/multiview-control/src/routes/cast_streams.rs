@@ -496,6 +496,13 @@ async fn authorized_feed(
     let layout =
         crate::routes::output_routing::read_feed_layout(state, principal, Some(feed)).await?;
     crate::routes::output_routing::authorize_video_feed(principal, feed, layout.as_ref())?;
+    // Never re-resolve an older live owner as a new cast selection. Keep
+    // cell minting closed until activation can pin the observed binding.
+    if matches!(feed, VideoFeed::Cell(_)) {
+        return Err(ControlError::Forbidden(
+            "unsupported cast feed kind".to_owned(),
+        ));
+    }
     Ok(layout)
 }
 
