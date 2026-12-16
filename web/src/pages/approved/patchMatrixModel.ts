@@ -103,7 +103,7 @@ export function buildRows(
   return [...busRows, ...layoutRows, ...sourceRows];
 }
 
-/** The Audio tab's feed rows: `follow`, fixed feeds for readback, and independent sources. */
+/** The Audio tab's feed rows: Follow, Program mix, read-only silence, and independent sources. */
 export function audioRows(
   sources: readonly { readonly id: string; readonly name: string }[],
 ): readonly MatrixRow[] {
@@ -127,6 +127,7 @@ function audioRowIdOf(value: unknown): string | undefined {
 /** Share eligibility between the grid and the submitted request. */
 function audioChoice(id: string) {
   if (id === 'audio:follow') return 'follow' as const;
+  if (id === 'audio:program') return { bus: 'program' } as const;
   if (id.startsWith('source:') && id.length > 'source:'.length) return { source: id.slice('source:'.length) };
   return undefined;
 }
@@ -275,7 +276,7 @@ export function selectionKey(plane: ArmedSelection['plane'], column: MatrixColum
 
 /**
  * The crosspoint one selection sends, or `undefined` when the E2 API cannot
- * take it: audio only as output slot 0 follow or source, never subtitle (the Subtitle
+ * take it: audio only as output slot 0 follow, Program mix or source, never subtitle (the Subtitle
  * patch panel owns subtitle takes, #345 F3), and
  * never a plane-video crosspoint for a non-video selection.
  */

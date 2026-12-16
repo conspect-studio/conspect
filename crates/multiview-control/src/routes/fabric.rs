@@ -58,7 +58,10 @@ pub(super) fn patch_source(plane: &str, value: Value) -> Result<Value, &'static 
     }
     match bus.producer {
         Producer::Source { id } => Ok(json!({"source":id})),
-        _ if plane == "audio" => Err("only source audio is routable by address"),
+        // Keep the mixer address through authorization (ME + Program scope),
+        // not an unscoped audio keyword. Preview is a Follow signal only.
+        Producer::Mixer { id } if plane == "audio" && id == "program" => Ok(json!({"bus":id})),
+        _ if plane == "audio" => Err("only source audio and Program mix are routable by address"),
         Producer::Layout { id } => Ok(json!({"layout":id})),
         Producer::Mixer { id } => Ok(json!({"bus":id})),
         _ => Err("unsupported patch producer"),

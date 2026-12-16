@@ -266,6 +266,13 @@ describe('E3-10 audio plane rows and builders', () => {
     expect(audioCell(rows[0]!, { slot: 1, track: 'fr', source: { track: 'fr' } }))
       .toEqual({ state: 'disabled', disabledReason: 'audio-fixed' });
   });
+  it('patches Program mix independently on slot zero but never on a fixed slot', () => {
+    const column = { kind: 'output', output: 'hls-1', slot: 0, label: 'hls-1' } as const;
+    const selection = { column, rowId: 'audio:program', plane: 'audio' } as const;
+    expect(audioCell(rows[1]!, { slot: 0, source: 'follow' })).toEqual({ state: 'available' });
+    expect(crosspointOf(selection)).toEqual({ plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: { bus: 'program' } });
+    expect(crosspointOf({ ...selection, column: { ...column, slot: 1 } })).toBeUndefined();
+  });
   it('an on-air follow shows on air', () => {
     expect(audioCell(rows[0]!, { slot: 0, source: 'follow' })).toEqual({ state: 'on-air' });
   });

@@ -1832,6 +1832,54 @@ fn bars() -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn program_mix_address_patches_audio_alone_with_both_mixer_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let request = |source: Value| {
+        patch(vec![
+            json!({"plane":"audio", "destination":{"output":"output-1","slot":0}, "source":source}),
+        ])
+    };
+    let typed = request(
+        json!({"node":"local","plane":"audio","producer":{"kind":"mixer","id":"program"},"tap":{"stage":"auto"}}),
+    );
+    let canonical = request(json!({"bus":"program"}));
+    for body in [&typed, &canonical] {
+        assert_eq!(
+            plan(&rig, TRACK_ONLY, body.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            take(&rig, TRACK_ONLY, "mix", body.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, result) = plan(&rig, OPERATOR_TOKEN, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["can_take"], true);
+        assert_eq!(
+            take(&rig, OPERATOR_TOKEN, "mix", body.clone()).await.0,
+            StatusCode::ACCEPTED
+        );
+    }
+    for invalid in [
+        json!({"bus":"preview"}),
+        json!({"bus":"clean"}),
+        json!({"bus":"program","source":"bars"}),
+    ] {
+        assert_eq!(
+            take(&rig, OPERATOR_TOKEN, "invalid", request(invalid))
+                .await
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let takes = rig.fake.takes();
+    assert_eq!(takes.len(), 1);
+    assert!(takes[0].video.is_none());
+    assert_eq!(takes[0].audio, Some(RoutedAudio::Program));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn independent_audio_patch_authorizes_and_preserves_picture() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));

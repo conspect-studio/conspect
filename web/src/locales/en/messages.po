@@ -5993,8 +5993,8 @@ msgid "Fix these problems before saving:"
 msgstr "Fix these problems before saving:"
 
 #: src/pages/approved/PatchMatrix.tsx
-msgid "fixed by the output's configuration; choose Follow or a source on audio slot 0"
-msgstr "fixed by the output's configuration; choose Follow or a source on audio slot 0"
+msgid "fixed by the output's configuration; choose Follow, Program mix or a source on audio slot 0"
+msgstr "fixed by the output's configuration; choose Follow, Program mix or a source on audio slot 0"
 
 #: src/iptv/IptvOrgPage.tsx
 msgid "Flags"

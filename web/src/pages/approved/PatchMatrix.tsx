@@ -213,7 +213,7 @@ function MatrixGrid({
       case 'not-authorized': return t`not authorized`;
       case 'switcher-required': return t`switcher required`;
       case 'unroutable-output': return t`unroutable output`;
-      case 'audio-fixed': return t`fixed by the output's configuration; choose Follow or a source on audio slot 0`;
+      case 'audio-fixed': return t`fixed by the output's configuration; choose Follow, Program mix or a source on audio slot 0`;
       case 'subtitle-panel': return t`patch subtitles in the Subtitle patch panel`;
       case 'refused': return cell.refusal?.detail ?? t`refused by the plan`;
     }

@@ -80,6 +80,9 @@ fn audio_feed(value: &Value) -> Result<AudioFeed, Box<Response>> {
     if value.as_str() == Some("follow") {
         return Ok(AudioFeed::Follow);
     }
+    if value == &json!({"bus":"program"}) {
+        return Ok(AudioFeed::Program);
+    }
     value
         .as_object()
         .filter(|fields| fields.len() == 1)
@@ -91,7 +94,7 @@ fn audio_feed(value: &Value) -> Result<AudioFeed, Box<Response>> {
             Box::new(problem(
                 422,
                 "slot-medium-mismatch",
-                "expected follow or a source audio bus",
+                "expected follow, the program mix bus or a source audio bus",
             ))
         })
 }
@@ -183,7 +186,7 @@ pub(super) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
         return Err(Box::new(problem(
             422,
             "unknown-slot",
-            "an output patch needs its video slot 0 (audio slot 0 follow rides it)",
+            "an output patch needs a video or audio slot 0",
         )));
     };
     Ok(OutputPatch {
