@@ -114,18 +114,18 @@ pub fn standing_pins(source: &Source, automatic: bool) -> Vec<StandingPin> {
     pins
 }
 
-/// Update retention before releasing any old always-on lease. This runs on
+/// Exchange retention and standing demand without an idle gap. This runs on
 /// the hub worker so an activation edit never waits on the output clock.
 #[cfg(feature = "ffmpeg")]
 pub(crate) fn apply_policy<T: Send + Sync + 'static>(
     manager: &multiview_engine::DemandManager<T>,
     source: &Source,
 ) {
-    manager.set_source_warm(
+    manager.set_source_policy(
         &source.id,
         source.effective_activation() == multiview_config::SourceActivation::Warm,
+        standing_pins(source, manager.automatic()),
     );
-    manager.set_pins(&source.id, standing_pins(source, manager.automatic()));
 }
 
 /// Whether `a` and `b` define the same media: they differ at most in

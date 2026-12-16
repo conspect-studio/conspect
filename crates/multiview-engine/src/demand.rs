@@ -981,6 +981,13 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
     /// Called by the hub, never on the output clock.
     pub fn set_source_warm(&self, id: &str, warm: bool) {
         let mut book = lock(&self.inner.book);
+        if self.update_retention(&mut book, id, warm) {
+            drop(book);
+            self.inner.wake();
+        }
+    }
+
+    fn update_retention(&self, book: &mut Book<T>, id: &str, warm: bool) -> bool {
         let mut current = lock(&self.inner.warm_sources);
         let changed = if warm {
             current.insert(id.to_owned())
@@ -991,8 +998,8 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
             if let Some(entry) = book.entries.get_mut(id) {
                 entry.apply_warm_policy(warm);
             }
-            self.inner.wake();
         }
+        changed
     }
 
     /// True when sources without an explicit activation idle until consumed.
@@ -1185,6 +1192,16 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
         }
     }
 
+    /// Apply catalogue activation and standing demand together off the clock.
+    pub fn set_source_policy(
+        &self,
+        owner: &str,
+        warm: bool,
+        pins: impl IntoIterator<Item = (String, Rails, ConsumerTag)>,
+    ) {
+        self.replace_pins(owner, PinKind::Standing, pins, Some(warm));
+    }
+
     /// Replace the standing leases owned by `owner`: every lease its own
     /// settings imply (its `always_on` activation, its armed automation's
     /// watched and replacement sources), as one complete set. New leases are
@@ -1201,6 +1218,19 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
         kind: PinKind,
         pins: Vec<(String, Rails, ConsumerTag)>,
     ) {
+        self.replace_pins(owner, kind, pins, None);
+    }
+
+    fn replace_pins(
+        &self,
+        owner: &str,
+        kind: PinKind,
+        pins: impl IntoIterator<Item = (String, Rails, ConsumerTag)>,
+        warm: Option<bool>,
+    ) {
+        // Acquire before retiring warm retention. Conversely, install warm
+        // retention before dropping old leases. Neither acquire nor Drop can
+        // run under the book lock: both book their own changes.
         let leases: Vec<DemandLease<T>> = pins
             .into_iter()
             .map(|(id, rails, tag)| self.acquire(&id, rails, tag, None))
@@ -1208,6 +1238,9 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
         let key = (owner.to_owned(), kind);
         let previous = {
             let mut book = lock(&self.inner.book);
+            if let Some(warm) = warm {
+                self.update_retention(&mut book, owner, warm);
+            }
             if leases.is_empty() {
                 book.pins.remove(&key)
             } else {
@@ -1223,9 +1256,9 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
     /// reconcile so its rails stop. Leases other consumers still hold cannot
     /// start it: a deleted source resolves to no rails.
     pub fn remove_source(&self, id: &str) {
-        lock(&self.inner.warm_sources).remove(id);
         let (pins, timed) = {
             let mut book = lock(&self.inner.book);
+            lock(&self.inner.warm_sources).remove(id);
             let keys: Vec<(String, PinKind)> = book
                 .pins
                 .range((id.to_owned(), PinKind::Standing)..=(id.to_owned(), PinKind::Manual))
@@ -2777,6 +2810,37 @@ mod tests {
         thread.join().unwrap();
         assert!(result.is_ok(), "clock blocked behind the demand book");
         assert_eq!(manager.inner.restarts.load()[0].as_ref(), "cam");
+    }
+
+    #[test]
+    fn changing_warm_to_active_never_exposes_an_idle_rail_during_pin_preparation() {
+        let mut cfg = config(0);
+        cfg.warm_sources.insert("cam".into());
+        let manager = DemandManager::new(SourceRegistry::new(), Arc::new(Fake::default()), cfg);
+        manager.adopt("cam", Rails::ALL);
+        let active = std::iter::once_with(|| {
+            // Pause before the first replacement lease, exactly where the
+            // worker can reconcile against a zero idle timeout.
+            let book = lock(&manager.inner.book);
+            let entry = &book.entries["cam"];
+            assert_eq!(entry.warmed.union(entry.wanted()), Rails::ALL);
+            (
+                "cam".into(),
+                Rails::ALL,
+                ConsumerTag::new(ConsumerClass::AlwaysOn, "active"),
+            )
+        });
+        manager.set_source_policy("cam", false, active);
+        let state = || {
+            let book = lock(&manager.inner.book);
+            let entry = &book.entries["cam"];
+            (entry.warmed, entry.wanted())
+        };
+        assert_eq!(state(), (Rails::NONE, Rails::ALL));
+        manager.set_source_policy("cam", true, []);
+        assert_eq!(state(), (Rails::ALL, Rails::NONE));
+        manager.set_source_policy("cam", false, []);
+        assert_eq!(state(), (Rails::NONE, Rails::NONE));
     }
 
     #[test]
