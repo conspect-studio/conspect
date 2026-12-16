@@ -595,12 +595,19 @@ fn invalid(reason: impl Into<String>) -> ControlError {
     ControlError::Validation(reason.into())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindingMode {
+    Complete,
+    Sparse,
+}
+
 fn bind(
     body: &mut Value,
     instance: &str,
     mut bindings: BTreeMap<String, Option<Bus>>,
     sources: &BTreeSet<String>,
     principal: &Principal,
+    mode: BindingMode,
 ) -> ControlResult<()> {
     let mut graph = Graph::default();
     let wall = Bus::local(
@@ -627,9 +634,7 @@ fn bind(
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("missing cell id"))?;
-        let binding = bindings
-            .remove(id)
-            .ok_or_else(|| invalid("supply exactly one binding for each cell"))?;
+        let binding = bindings.remove(id);
         let target = Bus::local(
             Producer::Cell {
                 layout: instance.into(),
@@ -640,7 +645,7 @@ fn bind(
         graph
             .connect(&wall, &target)
             .map_err(|e| invalid(e.to_string()))?;
-        let replacement = if let Some(bus) = binding {
+        let replacement = if let Some(Some(bus)) = binding {
             graph
                 .connect(&target, &bus)
                 .map_err(|e| invalid(e.to_string()))?;
@@ -652,6 +657,19 @@ fn bind(
                 return Err(invalid("unavailable video tap"));
             }
             json!({"input_id":id})
+        } else if binding.is_none() {
+            if mode == BindingMode::Complete {
+                return Err(invalid("supply exactly one binding for each cell"));
+            }
+            // Keep both the dependency and the complete source object.
+            if let Some(input) = original {
+                graph
+                    .connect(&target, &source(input))
+                    .map_err(|e| invalid(e.to_string()))?;
+            }
+            cell.get("source")
+                .cloned()
+                .ok_or_else(|| invalid("missing cell source"))?
         } else {
             json!({})
         };
@@ -725,13 +743,85 @@ pub(crate) async fn instantiate(
     let sources = super::patch::configured_sources(&state)?
         .into_iter()
         .collect();
-    bind(&mut body, &instance, input.bindings, &sources, &principal)?;
+    bind(
+        &mut body,
+        &instance,
+        input.bindings,
+        &sources,
+        &principal,
+        BindingMode::Complete,
+    )?;
     super::create_layout_locked(
         &state,
         &principal,
         instance,
         LayoutInput {
             name: input.name,
+            body,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub(crate) struct BindingPatch {
+    /// Stable cell IDs to replace. Null clears a cell; omission preserves it.
+    #[cfg_attr(feature = "openapi", schema(schema_with = bindings_schema))]
+    bindings: BTreeMap<String, Option<Bus>>,
+}
+
+/// Class 1: change cell inputs together without resubmitting geometry. Routed
+/// instances follow the committed edit live; this does not take an idle layout.
+#[cfg_attr(feature="openapi", utoipa::path(patch, path="/api/v1/layouts/{id}/bindings", tag="layouts",
+    params(("id"=String,Path,description="Layout instance"),("If-Match"=String,Header,description="Current layout ETag")),
+    request_body=BindingPatch, responses(
+        (status=200,description="Updated layout revision",body=crate::repository::Layout),
+        (status=401,description="Authentication required",body=crate::problem::Problem,content_type="application/problem+json"),
+        (status=403,description="Insufficient layout, binding or on-air access",body=crate::problem::Problem,content_type="application/problem+json"),
+        (status=404,description="Layout not found",body=crate::problem::Problem,content_type="application/problem+json"),
+        (status=412,description="Layout changed",body=crate::problem::Problem,content_type="application/problem+json"),
+        (status=422,description="Invalid cell bindings",body=crate::problem::Problem,content_type="application/problem+json")
+    )))]
+pub(crate) async fn rebind(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+    etag: IfMatch,
+    Json(edit): Json<BindingPatch>,
+) -> ControlResult<Response> {
+    principal.role.require(Action::Read)?;
+    principal.role.require(Action::Write)?;
+    authorize_object(&principal, &id)?;
+    let _mutation = state.lock_config_mutation().await;
+    let current = if let Some(desired) = super::authoritative_layouts(&state)? {
+        super::authoritative_layout(&desired, &id)?
+    } else {
+        state.repository.get_layout(&id)?
+    };
+    etag.require(LAYOUT_KIND, &id, current.version)?;
+    if edit.bindings.is_empty() {
+        return Err(invalid("supply at least one cell binding"));
+    }
+    let mut body = current.layout.body;
+    let sources = super::patch::configured_sources(&state)?
+        .into_iter()
+        .collect();
+    bind(
+        &mut body,
+        &id,
+        edit.bindings,
+        &sources,
+        &principal,
+        BindingMode::Sparse,
+    )?;
+    super::update_layout_locked(
+        &state,
+        &principal,
+        id,
+        LayoutInput {
+            name: current.layout.name,
             body,
         },
     )
@@ -766,6 +856,7 @@ mod tests {
                 ]),
                 &BTreeSet::from(["new".into(), "other".into(), "hidden".into()]),
                 &principal,
+                BindingMode::Complete,
             )?;
             Ok::<_, ControlError>(body)
         };

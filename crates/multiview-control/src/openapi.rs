@@ -81,6 +81,7 @@ const ASYNCAPI_JSON: &str = include_str!("../../../docs/api/asyncapi.json");
         crate::routes::list_layouts,
         crate::routes::fabric::inventory,
         crate::routes::fabric::instantiate,
+        crate::routes::fabric::rebind,
         crate::routes::get_layout,
         crate::routes::create_layout,
         crate::routes::update_layout,

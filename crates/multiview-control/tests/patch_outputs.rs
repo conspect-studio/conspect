@@ -1776,6 +1776,37 @@ fn store_layout(rig: &Rig, id: &str, right: &str) {
         .unwrap();
 }
 
+#[tokio::test]
+async fn concurrent_cell_bindings_from_one_revision_commit_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let path = "/api/v1/layouts/NewsOne";
+    let before = send(&rig.router, get(path, OPERATOR_TOKEN)).await;
+    let tag = before.headers()[header::ETAG].clone();
+    let edit = |cell: &str, source: &str| {
+        let mut req = post(
+            &format!("{path}/bindings"),
+            OPERATOR_TOKEN,
+            None,
+            &json!({"bindings":{(cell):{"node":"local","producer":{"kind":"source","id":source},"plane":"video"}}}),
+        );
+        *req.method_mut() = axum::http::Method::PATCH;
+        req.headers_mut().insert(header::IF_MATCH, tag.clone());
+        send(&rig.router, req)
+    };
+    let (left, right) = tokio::join!(edit("l", "bars"), edit("r", "a"));
+    let winner = match (left.status(), right.status()) {
+        (StatusCode::OK, StatusCode::PRECONDITION_FAILED) => "bars",
+        (StatusCode::PRECONDITION_FAILED, StatusCode::OK) => "a",
+        result => panic!("unexpected binding outcomes: {result:?}"),
+    };
+    let after = body_json(send(&rig.router, get(path, OPERATOR_TOKEN)).await).await;
+    for cell in after["body"]["cells"].as_array().unwrap() {
+        assert_eq!(cell["source"]["input_id"], winner);
+    }
+}
+
 /// #342 B2 x #368: `{layout}` on an output's video slot 0 goes through the
 /// shared slot-0 take (the alias's machinery): it plans (+1 encoder), takes
 /// with the resolved layout body, and replays; an unknown layout is

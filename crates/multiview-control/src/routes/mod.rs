@@ -447,9 +447,21 @@ async fn update_layout(
         state.repository.get_layout(&id)?
     };
     if_match.require(LAYOUT_KIND, &id, current.version)?;
+    update_layout_locked(&state, &principal, id, input).await
+}
+
+/// Both whole documents and typed cell patches pass the same live-output
+/// authorization, M/E fence, persistence and revision notification path.
+/// Caller holds the config mutation lock and checked the current `ETag`.
+async fn update_layout_locked(
+    state: &AppState,
+    principal: &Principal,
+    id: String,
+    input: LayoutInput,
+) -> ControlResult<Response> {
     // §6.3: an edit of a layout on air on an output needs Write on those
     // outputs and Read on every source the new body shows.
-    output_routing::authorize_routed_layout_edit(&state, &principal, &id, Some(&input.body))?;
+    output_routing::authorize_routed_layout_edit(state, principal, &id, Some(&input.body))?;
     // #307 review A3/M3: fence the layout BEFORE the registration check and
     // the commit. Until the guard drops (after the commit, or on any early
     // return) no body of it is registered; afterwards only a body read after
@@ -463,8 +475,8 @@ async fn update_layout(
     // source the NEW body binds (one generic 403), and the new body must
     // stay admissible (422, checked before the commit).
     let me_registered = authorize_me_layout_edit(
-        &state,
-        &principal,
+        state,
+        principal,
         &id,
         &input.body,
         fence
@@ -472,7 +484,7 @@ async fn update_layout(
             .is_some_and(crate::me_layouts::LayoutFence::registered),
     )?;
     let versioned = if state.boot_model.is_some() {
-        let mut layouts = crate::boot_model::layout_library(&state)?;
+        let mut layouts = crate::boot_model::layout_library(state)?;
         let layout = layouts
             .iter_mut()
             .find(|layout| layout.id == id)
@@ -483,22 +495,21 @@ async fn update_layout(
         layout.name = input.name;
         layout.body = input.body;
         let config: multiview_config::MultiviewConfig =
-            serde_json::from_value(crate::boot_model::current_desired_config(&state)?)
+            serde_json::from_value(crate::boot_model::current_desired_config(state)?)
                 .map_err(|e| ControlError::Validation(format!("desired configuration: {e}")))?;
-        crate::boot_model::commit_desired(&state, config, layouts).await?;
-        let desired = authoritative_layouts(&state)?
+        crate::boot_model::commit_desired(state, config, layouts).await?;
+        let desired = authoritative_layouts(state)?
             .ok_or_else(|| ControlError::Repository("desired envelope was not published".into()))?;
         authoritative_layout(&desired, &id)?
     } else {
         state.repository.update_layout(&id, input)?
     };
     // Outputs routed to this layout follow the committed edit live.
-    output_routing::notify_layout_change(&state, &id, Some(&versioned.layout.body));
+    output_routing::notify_layout_change(state, &id, Some(&versioned.layout.body));
     // The M/E layout source swaps its body at the next tick (its revision is
     // taken after the commit, like `notify_layout_change`).
     if let (Some(registry), true) = (state.me_layouts.as_ref(), me_registered) {
-        if let Ok(body) =
-            output_routing::resolve_me_layout_body(&state, &id, &versioned.layout.body)
+        if let Ok(body) = output_routing::resolve_me_layout_body(state, &id, &versioned.layout.body)
         {
             registry.update_body(body, state.source_demand.as_ref());
         }
@@ -1252,6 +1263,7 @@ fn resource_router() -> Router<AppState> {
         .route("/layouts", get(list_layouts))
         .route("/buses", get(fabric::inventory))
         .route("/layouts/{id}/instances/{instance}", post(fabric::instantiate))
+        .route("/layouts/{id}/bindings", axum::routing::patch(fabric::rebind))
         .route(
             "/layouts/{id}",
             get(get_layout)

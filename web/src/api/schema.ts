@@ -1694,6 +1694,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/layouts/{id}/bindings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Class 1: change cell inputs together without resubmitting geometry. Routed
+         *     instances follow the committed edit live; this does not take an idle layout.
+         */
+        patch: operations["rebind"];
+        trace?: never;
+    };
     "/api/v1/layouts/{id}/instances/{instance}": {
         parameters: {
             query?: never;
@@ -4533,6 +4553,11 @@ export interface components {
              * @description Maximum frame width in pixels.
              */
             width: number;
+        };
+        BindingPatch: {
+            bindings: {
+                [key: string]: components["schemas"]["Bus"] | null;
+            };
         };
         /** @description `OpenAPI` mirror of [`multiview_config::BitColor`]. */
         BitColorDoc: {
@@ -16413,6 +16438,81 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rebind: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Current layout ETag */
+                "If-Match": string;
+            };
+            path: {
+                /** @description Layout instance */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BindingPatch"];
+            };
+        };
+        responses: {
+            /** @description Updated layout revision */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Layout"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Insufficient layout, binding or on-air access */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Layout not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Layout changed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid cell bindings */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
         };
