@@ -184,6 +184,9 @@ describe('LayoutsPage independent instances', () => {
     await user.selectOptions(screen.getByLabelText('a'), addr);
     await user.selectOptions(screen.getByLabelText('b'), addr);
     await user.clear(screen.getByLabelText('Search buses'));
+    await user.type(screen.getByLabelText('Search buses'), 'Camera One');
+    expect(screen.getByLabelText('a')).toHaveDisplayValue('Camera Two');
+    expect(screen.getByLabelText('b')).toHaveDisplayValue('Camera Two');
     await user.clear(screen.getByLabelText('Instance name'));
     await user.type(screen.getByLabelText('Instance name'), 'News Copy');
     await user.click(screen.getByRole('button', { name: 'Create instance' }));
@@ -191,6 +194,7 @@ describe('LayoutsPage independent instances', () => {
     expect(instanceRequest?.etag).toBe('v1');
     const body = instanceRequest?.body as { name: string; bindings: Record<string, unknown> };
     expect(body.name).toBe('News Copy');
+    expect(body.bindings).toEqual({ a: JSON.parse(addr), b: JSON.parse(addr) });
     expect(Object.keys(body.bindings).sort()).toEqual(['a', 'b']);
     expect(instanceRequest?.instance).toBeTruthy();
     expect(screen.queryByText('News Copy')).not.toBeInTheDocument();

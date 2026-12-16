@@ -768,12 +768,16 @@ export function LayoutsPage(): JSX.Element {
             const model = fromLayoutBody(instanceTemplate.id, instanceTemplate.name, instanceTemplate.body);
             const cells = model?.cells ?? [];
             const available = buses.data ?? [];
-            const filtered = available.filter((bus) => `${bus.label} ${busAddressKey(bus.address)}`.toLocaleLowerCase().includes(instanceSearch.toLocaleLowerCase()));
+            const query = instanceSearch.trim().toLocaleLowerCase();
+            const byAddress = new Map(available.map((bus) => [busAddressKey(bus.address), bus]));
+            const choices = new Map([...byAddress].filter(([, bus]) => bus.selectable));
+            const filtered = [...choices].filter(([key, bus]) => `${bus.label} ${key}`.toLocaleLowerCase().includes(query));
             const consumers = new Set(Object.values(instanceBindings).filter(Boolean));
-            const impact = available.filter((bus) => consumers.has(busAddressKey(bus.address))).flatMap((bus) => bus.consumers.map((consumer) => {
-              const downstream = available.find((candidate) => busAddressKey(candidate.address) === busAddressKey(consumer));
-              return downstream?.label ?? busAddressKey(consumer);
-            }));
+            const missing = [...consumers].some((key) => !choices.has(key));
+            const impact = [...new Set([...consumers].flatMap((key) => choices.get(key)?.consumers.map((consumer) => {
+              const address = busAddressKey(consumer);
+              return byAddress.get(address)?.label ?? address;
+            }) ?? []))];
             const create = async (): Promise<void> => {
               setInstanceBusy(true); setInstanceError(undefined);
               try {
@@ -784,7 +788,7 @@ export function LayoutsPage(): JSX.Element {
                 }
                 const bindings = Object.fromEntries(cells.map((cell) => {
                   const key = instanceBindings[cell.id];
-                  const selected = available.find((bus) => bus.selectable && busAddressKey(bus.address) === key);
+                  const selected = key ? choices.get(key) : undefined;
                   if (key && !selected) throw new Error(t`A selected bus is no longer available.`);
                   return [cell.id, selected?.address ?? null] as const;
                 }));
@@ -800,13 +804,32 @@ export function LayoutsPage(): JSX.Element {
               } finally { setInstanceBusy(false); }
             };
             return <div className="space-y-4">
-              <div><Label htmlFor="instance-name"><Trans>Instance name</Trans></Label><input id="instance-name" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceName} onChange={(event): void => { setInstanceName(event.target.value); }} /></div>
+              <div><Label htmlFor="instance-name"><Trans>Instance name</Trans></Label><input id="instance-name" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceName} disabled={instanceBusy} onChange={(event): void => { setInstanceName(event.target.value); }} /></div>
               <div><Label htmlFor="bus-search"><Trans>Search buses</Trans></Label><input id="bus-search" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceSearch} onChange={(event): void => { setInstanceSearch(event.target.value); }} placeholder={t`Filter by label or address`} /></div>
               {buses.isPending ? <p role="status"><Trans>Loading buses…</Trans></p> : buses.isError ? <p role="alert">{buses.error.message}</p> : null}
-              <div className="max-h-72 space-y-3 overflow-y-auto">{cells.map((cell) => <div key={cell.id} className="grid gap-1"><Label htmlFor={`binding-${cell.id}`}>{cell.label || cell.id}</Label><select id={`binding-${cell.id}`} className="h-9 rounded-md border bg-background px-2" value={instanceBindings[cell.id] ?? ''} onChange={(event): void => { setInstanceBindings((current) => ({ ...current, [cell.id]: event.target.value })); }}><option value=""><Trans>Unbound</Trans></option>{filtered.filter((bus) => bus.selectable && bus.address.node === 'local' && bus.address.plane === 'video' && bus.address.producer.kind === 'source' && bus.address.track === undefined && bus.address.tap?.stage === 'auto').map((bus) => <option key={busAddressKey(bus.address)} value={busAddressKey(bus.address)}>{bus.label}</option>)}</select></div>)}</div>
+              <div className="max-h-72 space-y-3 overflow-y-auto">
+                {cells.map((cell) => {
+                  const selected = instanceBindings[cell.id] ?? '';
+                  return <div key={cell.id} className="grid gap-1">
+                    <Label htmlFor={`binding-${cell.id}`}>{cell.label || cell.id}</Label>
+                    <select id={`binding-${cell.id}`} className="h-9 rounded-md border bg-background px-2"
+                      value={selected} disabled={instanceBusy}
+                      onChange={(event): void => {
+                        const value = event.currentTarget.value;
+                        setInstanceBindings((current) => ({ ...current, [cell.id]: value }));
+                      }}>
+                      <option value=""><Trans>Unbound</Trans></option>
+                      {selected && !filtered.some(([key]) => key === selected) ?
+                        <option value={selected} disabled={!choices.has(selected)}>{choices.get(selected)?.label ?? t`Bus unavailable`}</option> : null}
+                      {filtered.map(([key, bus]) => <option key={key} value={key}>{bus.label}</option>)}
+                    </select>
+                  </div>;
+                })}
+              </div>
+              {missing ? <p role="alert"><Trans>A selected bus is no longer available.</Trans></p> : null}
               {impact.length > 0 ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-xs"><p className="font-medium"><Trans>Consumers affected</Trans></p><ul>{impact.map((line) => <li key={line}>{line}</li>)}</ul></section> : null}
               {instanceError !== undefined ? <p role="alert" className="text-sm text-destructive">{instanceError}</p> : null}
-              <DialogFooter><Button type="button" variant="outline" disabled={instanceBusy} onClick={(): void => { setInstanceTemplate(null); }}><Trans>Cancel</Trans></Button><Button type="button" disabled={instanceBusy || instanceName.trim() === '' || cells.length === 0 || buses.data === undefined} onClick={(): void => { void create(); }}>{instanceBusy ? <Trans>Creating…</Trans> : <Trans>Create instance</Trans>}</Button></DialogFooter>
+              <DialogFooter><Button type="button" variant="outline" disabled={instanceBusy} onClick={(): void => { setInstanceTemplate(null); }}><Trans>Cancel</Trans></Button><Button type="button" disabled={instanceBusy || missing || buses.isError || instanceName.trim() === '' || cells.length === 0 || buses.data === undefined} onClick={(): void => { void create(); }}>{instanceBusy ? <Trans>Creating…</Trans> : <Trans>Create instance</Trans>}</Button></DialogFooter>
             </div>;
           })() : null}
         </DialogContent>

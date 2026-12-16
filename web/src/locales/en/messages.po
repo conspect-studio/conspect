@@ -2368,6 +2368,10 @@ msgstr "Bus setup ({0} Hz)"
 msgid "Bus setup (sample rate not set)"
 msgstr "Bus setup (sample rate not set)"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Bus unavailable"
+msgstr "Bus unavailable"
+
 #: src/cast/CastFeedPicker.tsx
 #: src/pages/approved/PatchMatrix.test.tsx
 #: src/pages/approved/PatchMatrix.tsx
