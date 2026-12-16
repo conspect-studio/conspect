@@ -401,7 +401,17 @@ fn engine_take(
     })
 }
 
+#[path = "formatted_return_control.rs"]
+mod returns;
+
 impl OutputRouting for OutputRoutingAdapter {
+    fn plan_return(
+        &self,
+        request: multiview_control::output_routing::ReturnRequest,
+    ) -> Option<Box<dyn multiview_control::output_routing::ReturnOffer>> {
+        returns::plan(&self.slot, request)
+    }
+
     fn encoded_video(
         &self,
     ) -> std::collections::HashMap<String, multiview_control::output_routing::EncodedVideoWork>

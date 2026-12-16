@@ -7150,6 +7150,104 @@ fn on_layout(x: &mut Harness, bus: &PictureBus) -> u64 {
 }
 
 #[test]
+fn formatted_control_offer_is_bound_to_the_reviewed_run_wall_and_history_cost() {
+    use multiview_control::output_routing::{OutputRouting, ReturnRequest};
+    let mut x = harness(2, 6, None);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.add_base_tap(FormattedTap::new(&meter));
+    let PictureBus::Layout(mut wall) = layout_bus("wall") else {
+        panic!()
+    };
+    let body = Arc::get_mut(&mut wall.body).unwrap();
+    body.layout.cells[0].source = None;
+    body.cell_indices.insert("empty".into(), 0);
+    let bus = PictureBus::Layout(wall.clone());
+    let t = on_layout(&mut x, &bus);
+    x.r.outputs[0].bus = PictureBus::Source("cam".into());
+    x.r.publish_snapshot_at(t);
+    let outputs = ["feed", "screen"].map(|id| RunOutput {
+        id: Some(id.into()),
+        settings: 0,
+        feed_format: None,
+        base_format: None,
+        routable: true,
+        program_audio: true,
+        audio_capability: multiview_config::OutputAudioCapability::new(
+            multiview_config::TrackDelivery::None,
+            multiview_config::TrackCapacity::AtMost(0),
+        ),
+        codec_name: String::new(),
+    });
+    let slot = output_routing_slot();
+    let handle = Arc::new(
+        x.h.clone()
+            .with_outputs(outputs.into())
+            .with_pictures(PlanPictures {
+                stores: Arc::new(|_| None),
+                canvas: crate::routing_aux::AuxCanvas {
+                    width: 16,
+                    height: 16,
+                    color: CanvasColor::default().output_tag(),
+                },
+                preview_selection: None,
+            }),
+    );
+    slot.store(Some(handle.clone()));
+    let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot.clone());
+    let req = ReturnRequest {
+        upstream: "feed".into(),
+        destination: "screen".into(),
+        layout: "wall".into(),
+        source: "cam".into(),
+        cell: "empty".into(),
+        delay: 2,
+        duration: 30,
+    };
+    assert!(adapter.plan_return(req.clone()).is_none());
+    meter.record(&BakedTick {
+        tick: t,
+        canvas: Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap()),
+    });
+    for invalid in [
+        ReturnRequest {
+            source: "other".into(),
+            ..req.clone()
+        },
+        ReturnRequest {
+            cell: "missing".into(),
+            ..req.clone()
+        },
+        ReturnRequest {
+            delay: 0,
+            ..req.clone()
+        },
+        ReturnRequest {
+            duration: 3,
+            ..req.clone()
+        },
+    ] {
+        assert!(adapter.plan_return(invalid).is_none());
+    }
+    let offer = adapter.plan_return(req.clone()).unwrap();
+    assert!(Arc::ptr_eq(&offer.wall().0, &wall.body));
+    assert_eq!(offer.bytes(), 64 * 32 * 3 / 2 * 4);
+    assert_eq!(offer.end(), t + 30);
+    assert_eq!(offer.sample().tick, t);
+    slot.store(None);
+    assert!(offer.enqueue().is_none());
+    slot.store(Some(handle));
+    let lease = adapter.plan_return(req).unwrap().enqueue().unwrap();
+    x.tick_layouts(t + 1, std::slice::from_ref(&bus));
+    assert_eq!(lease.applied_tick(), Some(t + 1));
+    assert!(!lease.finished());
+    slot.store(None);
+    assert!(lease.finished());
+    drop(lease);
+    x.tick_layouts(t + 2, std::slice::from_ref(&bus));
+    assert!(x.h.snapshot().outputs[1].cells.layout.is_some());
+}
+
+#[test]
 fn formatted_return_swaps_only_the_reviewed_wall_at_a_tick_boundary() {
     use multiview_compositor::pipeline::history::PictureFormat;
     let mut x = harness(2, 6, None);

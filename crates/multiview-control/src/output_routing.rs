@@ -700,8 +700,57 @@ pub enum SubtitleTakeError {
     NotInRun,
 }
 
+/// A temporary, video-only return from a direct source's encoder input.
+/// Output IDs are config IDs, never engine indices or API aliases.
+#[derive(Clone, Debug)]
+pub struct ReturnRequest {
+    /// Output supplying the pre-encode picture.
+    pub upstream: String,
+    /// Required landed direct source.
+    pub source: String,
+    /// Exclusive wall output.
+    pub destination: String,
+    /// Required landed layout instance.
+    pub layout: String,
+    /// Empty named cell in the instance.
+    pub cell: String,
+    /// Positive delay in program ticks.
+    pub delay: u16,
+    /// Maximum lifetime from the sampled encoder submission, in ticks.
+    pub duration: u32,
+}
+
+/// Snapshot-bound offer. Inspect and authorize the actual layout closure
+/// before enqueueing. Dropping an offer does not reserve any history.
+pub trait ReturnOffer: Send {
+    /// Frozen wall body, not its successor in the library.
+    fn wall(&self) -> &LayoutBody;
+    /// Observed worker input, including dimensions and tick.
+    fn sample(&self) -> FormattedVideo;
+    /// Full detached payload ceiling, before writer sharing.
+    fn bytes(&self) -> usize;
+    /// First excluded display tick.
+    fn end(&self) -> u64;
+    /// Off clock only. Transfers control of the lease to the caller.
+    fn enqueue(self: Box<Self>) -> Option<Box<dyn ReturnControl>>;
+}
+
+/// Held by the authorization controller. Drop to revoke.
+pub trait ReturnControl: Send + Sync {
+    /// Boundary acceptance, not delivery confirmation.
+    fn applied_tick(&self) -> Option<u64>;
+    /// Rejected, retired, or no longer on the same run.
+    fn finished(&self) -> bool;
+}
+
 /// The engine seam the binary implements (all calls non-blocking).
 pub trait OutputRouting: Send + Sync {
+    /// Prepare a temporary return without allocating frames. Unsupported
+    /// engines refuse, rather than falling back to an unformatted source.
+    fn plan_return(&self, _request: ReturnRequest) -> Option<Box<dyn ReturnOffer>> {
+        None
+    }
+
     /// Predict a take's cost and refusals.
     ///
     /// # Errors
