@@ -181,6 +181,34 @@ fn max_diff(a: &[u8], b: &[u8]) -> u8 {
 }
 
 #[test]
+fn full_frame_identity_layout_forwards_immutable_surface_and_keeps_metadata() {
+    let pts = MediaTime::from_nanos(1_000_000_000);
+    let stores = Stores::new(pts);
+    let mut layout = newsone(W, H);
+    layout.cells = vec![cell(0., 0., 1., 1., 0, Some("a"))];
+    let mut canvas = LayoutCanvas::new(routed(layout), spec(W, H)).unwrap();
+    canvas.keep_frames(true);
+    let lookup = stores.lookup();
+    let store = lookup("a").unwrap();
+    let mut held = Vec::new();
+    for seed in 1..=LAYOUT_RING_BUFFERS * 3 {
+        let image = Arc::new(gradient(W, H, seed));
+        store.publish_arc(Arc::clone(&image), pts);
+        let frame = canvas.compose(&lookup, pts).unwrap();
+        assert!(Arc::ptr_eq(&image, &frame));
+        assert!(Arc::ptr_eq(
+            canvas.cell_frames().first().unwrap().as_ref().unwrap(),
+            &image
+        ));
+        assert_eq!(canvas.cell_states().len(), 1);
+        held.push(frame);
+    }
+    assert!(canvas.ring.is_empty());
+    assert_eq!(canvas.counters().held_no_buffer, 0);
+    assert_eq!(held.first().unwrap().y_plane(), gradient(W, H, 1).y_plane());
+}
+
+#[test]
 fn a_routed_layout_equals_the_same_layout_on_program() {
     // Deterministic compose identity (#306): the routed canvas and Program's
     // CPU compositor give the same picture: identical geometry (cell rects,

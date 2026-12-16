@@ -209,8 +209,8 @@ pub(crate) struct Instance {
     bindings: BTreeMap<String, Option<Bus>>,
 }
 
-fn invalid(reason: impl ToString) -> ControlError {
-    ControlError::Validation(reason.to_string())
+fn invalid(reason: impl Into<String>) -> ControlError {
+    ControlError::Validation(reason.into())
 }
 
 fn bind(
@@ -246,9 +246,13 @@ fn bind(
             },
             Plane::Video,
         );
-        graph.connect(&wall, &target).map_err(invalid)?;
+        graph
+            .connect(&wall, &target)
+            .map_err(|e| invalid(e.to_string()))?;
         let replacement = if let Some(bus) = binding {
-            graph.connect(&target, &bus).map_err(invalid)?;
+            graph
+                .connect(&target, &bus)
+                .map_err(|e| invalid(e.to_string()))?;
             let Producer::Source { id } = &bus.producer else {
                 return Err(invalid("unsupported cell producer"));
             };
@@ -267,10 +271,10 @@ fn bind(
     if !bindings.is_empty() {
         return Err(invalid("unknown cell"));
     }
-    graph.order().map_err(invalid)?;
+    graph.order().map_err(|e| invalid(e.to_string()))?;
     LayoutDocument::from_body(body)
         .and_then(|doc| doc.solve_named(instance))
-        .map_err(invalid)?;
+        .map_err(|e| invalid(e.to_string()))?;
     Ok(())
 }
 

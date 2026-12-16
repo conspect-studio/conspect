@@ -87,6 +87,8 @@ struct CellPlan {
 pub struct LayoutCounters {
     /// Frames composed.
     pub composed: u64,
+    /// Full-frame identity placements forwarded without a canvas allocation or copy.
+    pub forwarded: u64,
     /// Ticks held because every buffer was still in use downstream.
     pub held_no_buffer: u64,
     /// Cells drawn as their slate because the tile had alpha or another tag.
@@ -348,6 +350,21 @@ impl LayoutCanvas {
                 return None;
             };
             pictures.push(picture);
+        }
+        // Keep the selected picture and all probe metadata from the same read.
+        // The validated opaque full-screen case needs neither a background fill
+        // nor an intermediate canvas. An overlay bake still owns its output.
+        if let ([cell], [frame]) = (self.cells.as_slice(), pictures.as_slice()) {
+            let size = (self.spec.width, self.spec.height);
+            if (cell.x, cell.y) == (0, 0)
+                && (cell.w, cell.h) == size
+                && (frame.width(), frame.height()) == size
+            {
+                let result = pictures.pop();
+                self.pictures = pictures;
+                self.counters.forwarded += 1;
+                return result;
+            }
         }
         let Some(index) = self.free_buffer() else {
             self.counters.held_no_buffer += 1;

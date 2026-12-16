@@ -102,6 +102,7 @@ pub struct Bus {
 
 impl Bus {
     /// Automatic local selection.
+    #[must_use]
     pub fn local(producer: Producer, plane: Plane) -> Self {
         Self {
             node: "local".into(),
@@ -130,6 +131,9 @@ pub struct Graph(BTreeMap<Bus, BTreeSet<Bus>>);
 
 impl Graph {
     /// Add a dependency once, even when a consumer uses the same signal repeatedly.
+    ///
+    /// # Errors
+    /// Returns [`GraphError::Plane`] without mutation for incompatible media.
     pub fn connect(&mut self, consumer: &Bus, input: &Bus) -> Result<(), GraphError> {
         if consumer.plane != input.plane {
             return Err(GraphError::Plane);
@@ -144,6 +148,9 @@ impl Graph {
 
     /// Inputs before consumers. History reads have no current-tick dependencies;
     /// their writers run after this pass. Iterative to avoid input-dependent stack depth.
+    ///
+    /// # Errors
+    /// Returns [`GraphError::Feedback`] if any cycle lacks a history boundary.
     pub fn order(&self) -> Result<Vec<&Bus>, GraphError> {
         let mut users = BTreeMap::<&Bus, Vec<&Bus>>::new();
         let mut pending = BTreeMap::new();
