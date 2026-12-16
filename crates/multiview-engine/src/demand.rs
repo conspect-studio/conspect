@@ -114,6 +114,8 @@ pub enum ConsumerClass {
     SubtitleRoute,
     /// A source preview (WHEP session or JPEG polling).
     Preview,
+    /// A routed output's picture input, including priming and warm keys.
+    VideoRoute,
     /// Prepared M/E input; not an optional monitoring session.
     Prepared,
     /// An on-demand HLS session.
@@ -145,6 +147,7 @@ impl ConsumerClass {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::LayoutCell => "layout_cell",
+            Self::VideoRoute => "video_route",
             Self::AudioRoute => "audio_route",
             Self::SubtitleRoute => "subtitle_route",
             // Preserve the existing M/E preview holder label on the wire.
@@ -1627,7 +1630,10 @@ fn holders<T>(entry: &Entry<T>) -> Vec<ConsumerTag> {
 fn class_priority(class: ConsumerClass, overrides: &BTreeMap<ConsumerClass, i64>) -> i64 {
     let base = match class {
         ConsumerClass::Manual | ConsumerClass::Keyer | ConsumerClass::AlwaysOn => i64::MAX,
-        ConsumerClass::LayoutCell | ConsumerClass::AudioRoute | ConsumerClass::SubtitleRoute => 100,
+        ConsumerClass::LayoutCell
+        | ConsumerClass::VideoRoute
+        | ConsumerClass::AudioRoute
+        | ConsumerClass::SubtitleRoute => 100,
         ConsumerClass::Prepared => 90,
         ConsumerClass::EventAutomation => 80,
         ConsumerClass::HlsSession => 40,

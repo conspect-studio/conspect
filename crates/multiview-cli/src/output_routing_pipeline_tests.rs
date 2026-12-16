@@ -16,6 +16,52 @@ use super::{OutputRoutingSlot, OutputTake, RoutingSnapshot, TakeOutcome, TakeRes
 use crate::pipeline::{Pipeline, SendPolicy, StreamTestParams, TestSinkOutcome, TestSinkRunner};
 use crate::routing_aux::PictureBus;
 
+#[test]
+fn a_cell_take_wakes_an_idle_owner_without_a_program_placement() {
+    const TICKS: u64 = 250;
+    let template = format!(
+        "{CONFIG}\n[[sources]]\nid = \"@_idle\"\nkind = \"test\"\nactivation = \"on_demand\"\n"
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = drive_prepared(
+        &template,
+        false,
+        false,
+        "route_wake",
+        TICKS,
+        move |pipeline| {
+            tx.send(pipeline.demand()).unwrap();
+        },
+        move |slot| {
+            let manager = rx.recv().unwrap();
+            let handle = wait_for("routing", Duration::from_secs(10), || slot.load());
+            let outcomes = handle.outcomes().unwrap();
+            let id = "route_wake_idle";
+            assert_eq!(manager.status(id).consumers, Vec::new());
+            let bus = PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                address: multiview_config::CellFeed {
+                    layout: "aux".into(),
+                    cell: "left".into(),
+                },
+                input: id.into(),
+            });
+            handle.try_take(take("wake", 1, bus)).unwrap();
+            let result = wait_for("take", Duration::from_secs(8), || outcomes.try_recv().ok());
+            assert_eq!(result.outcome, TakeResult::Applied);
+            let status = manager.status(id);
+            assert!(status
+                .consumers
+                .iter()
+                .any(|h| h.class.as_str() == "video_route"));
+            assert_eq!(status.wanted, multiview_engine::Rails::VIDEO);
+        },
+    );
+    let expected = (0..i64::try_from(TICKS).unwrap()).collect::<Vec<_>>();
+    for packets in &run.outputs {
+        assert_eq!(pts_of(packets), expected);
+    }
+}
+
 /// Two sources (both bound so both run), two HLS outputs with identical
 /// settings: ONE Program encoder key serves both. `@` is replaced by a
 /// per-test prefix: synthetic-source lifecycles are fenced per source id

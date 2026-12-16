@@ -1634,6 +1634,7 @@ struct BusHealth {
 pub struct OutputRouter {
     cfg: RouterConfig,
     aux: AuxWiring,
+    video_demand: Option<RouteVideoDemand>,
     takes: Receiver<RouterMsg>,
     reformats: Receiver<Reformat>,
     /// Whether this run has a reformat opener (else `restart-required`).
@@ -1903,6 +1904,7 @@ impl OutputRouter {
         let mut router = Self {
             cfg,
             aux,
+            video_demand: None,
             takes,
             reformats,
             can_reformat,
@@ -4505,10 +4507,23 @@ impl OutputRouter {
         self.dirty = true;
     }
 
+    pub(crate) fn attach_video_demand(
+        &mut self,
+        manager: &multiview_engine::DemandManager<Nv12Image>,
+    ) {
+        self.video_demand = Some(RouteVideoDemand(manager.consumer_set(
+            multiview_engine::ConsumerClass::VideoRoute,
+            multiview_engine::Rails::VIDEO,
+        )));
+    }
+
     /// Publish the composing layouts' cells for the decoders (§2.4 aux
     /// sizing). Runs only when the feed set or a layout body changes; one
     /// O(cells) allocation and a wait-free store, never per tick.
     fn publish_sizing(&self) {
+        if let Some(demand) = &self.video_demand {
+            demand.update(self.feeds.values());
+        }
         self.publish_source_sizing();
         let Some(slot) = &self.aux.sizing else {
             return;
@@ -4852,6 +4867,35 @@ impl OutputRouter {
             .collect()
     }
 
+    /// Clean EOF only, after the clock sender is gone. Keep each key bound
+    /// while the base encoders flush: retiring now would discard the last
+    /// delayed picture(s) before their base windows close. One shared bound
+    /// across all workers, with normal generation and loss checks throughout.
+    pub(crate) fn flush_live_video<D: WindowDelivery>(
+        &mut self,
+        dispatcher: &mut RenditionDispatcher,
+        delivery: &mut D,
+        bound: std::time::Duration,
+    ) -> Result<(), DispatchError> {
+        let start = Instant::now();
+        let closing: Vec<_> = self
+            .dynamic
+            .iter_mut()
+            .filter_map(|d| d.worker.take().map(|worker| (d.key, worker.close_input())))
+            .collect();
+        while closing.iter().any(|(_, worker)| !worker.is_finished()) && start.elapsed() < bound {
+            self.drain_live_events(dispatcher, delivery)?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for (key, worker) in closing {
+            if !worker.is_finished() {
+                self.close(key, dispatcher);
+            }
+            self.reap(Reap::Worker(worker));
+        }
+        self.drain_live_events(dispatcher, delivery)
+    }
+
     /// End of run: retire every live key and hand its worker to the reaper,
     /// then let the reaper finish. Joins only the reaper, bounded by `bound`,
     /// and only when something was handed to it: a run without a live open
@@ -4896,6 +4940,53 @@ impl OutputRouter {
                 let _ = reaper.join();
             }
         }
+    }
+}
+
+/// Wait-free publication only. `DemandLease::drop` locks the manager's book,
+/// so the worker, never the output consumer, must own the actual leases.
+struct RouteVideoDemand(multiview_engine::ConsumerSet<Nv12Image>);
+
+impl RouteVideoDemand {
+    fn update<'a>(&self, feeds: impl Iterator<Item = &'a AuxFeed>) {
+        use multiview_engine::{RequestedSize, SetItem};
+        let mut items = Vec::new();
+        let label: Arc<str> = "output-picture".into();
+        for feed in feeds {
+            let id = match &feed.bus {
+                PictureBus::Source(id) => id,
+                PictureBus::Cell(binding) => &binding.input,
+                PictureBus::Layout(layout) => {
+                    for mut item in crate::source_demand::layout_items_for(&layout.body.layout) {
+                        item.label = Arc::clone(&label);
+                        items.push(item);
+                    }
+                    continue;
+                }
+                PictureBus::Program | PictureBus::Clean | PictureBus::Preview => continue,
+            };
+            items.push(SetItem {
+                id: Arc::from(id.as_str()),
+                label: Arc::clone(&label),
+                size: feed.format.map(|f| RequestedSize {
+                    width: f.width,
+                    height: f.height,
+                }),
+            });
+        }
+        items.sort_unstable_by_key(|item| {
+            (Arc::clone(&item.id), item.size.map(|s| (s.width, s.height)))
+        });
+        items.dedup();
+        if *self.0.items() != items {
+            self.0.publish(items);
+        }
+    }
+}
+
+impl Drop for RouteVideoDemand {
+    fn drop(&mut self) {
+        self.0.publish(Vec::new());
     }
 }
 

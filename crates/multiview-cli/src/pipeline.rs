@@ -4654,6 +4654,9 @@ impl Pipeline {
             Some(pass_hooks),
         )
         .map_err(spawn_err)?;
+        if let Some(manager) = &self.demand {
+            router.attach_video_demand(manager);
+        }
         // Atomic sets (#308) pick their adoption tick after the clock's last
         // composed tick: a wait-free atomic load, never a lock on the clock.
         if let Some(control) = self.switcher_control.as_ref() {
@@ -10774,9 +10777,15 @@ fn consumer_main<D: WindowDelivery>(
     // sending its tail into a full channel would deadlock a plain `join` here,
     // so the joins run on a helper thread while this thread keeps draining.
     // Video workers join before the audio worker (terminal ordering preserved).
-    // Live-opened encoders are retired first and handed to the routing reaper
-    // (bounded wait; they never gate the base windows).
-    (*router).shutdown(&mut dispatcher, ROUTING_SHUTDOWN_GRACE);
+    // Stage the live video tails before the final base windows close. Keep
+    // the bindings through that drain, under a single routing grace period.
+    let routing_eof = Instant::now();
+    router
+        .flush_live_video(&mut dispatcher, &mut delivery, ROUTING_SHUTDOWN_GRACE)
+        .map_err(|e| PipelineError::Output {
+            kind: "dispatch",
+            reason: format!("{e:?}"),
+        })?;
     // The base formats' convert threads: input closed, joined within the
     // same grace (a wedged one is left to end on its own, never awaited).
     let _joined = convert_stages.shutdown(ROUTING_SHUTDOWN_GRACE);
@@ -10810,6 +10819,10 @@ fn consumer_main<D: WindowDelivery>(
         kind: "worker-join",
         reason: "worker join thread panicked".to_owned(),
     })??;
+    (*router).shutdown(
+        &mut dispatcher,
+        ROUTING_SHUTDOWN_GRACE.saturating_sub(routing_eof.elapsed()),
+    );
     if !dispatcher.is_finished() {
         return Err(PipelineError::Output {
             kind: "dispatch",
