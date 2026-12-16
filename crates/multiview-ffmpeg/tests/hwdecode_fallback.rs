@@ -413,8 +413,20 @@ fn encode_trial(clip: &Path, ordinal: &str, resident: bool) -> Vec<Vec<u8>> {
     }
     assert_eq!(frames, i64::from(EXPECTED_FRAMES));
     assert_eq!(packet_pts, (0..frames).collect::<Vec<_>>());
-    let bytes = u64::from(width * height * 3 / 2);
     let after = cuda_transfer_snapshot();
+    check_transfers(resident, width, height, before, after);
+    payloads
+}
+
+#[cfg(feature = "cuda")]
+fn check_transfers(
+    resident: bool,
+    width: u32,
+    height: u32,
+    before: multiview_ffmpeg::hwframe::CudaTransferSnapshot,
+    after: multiview_ffmpeg::hwframe::CudaTransferSnapshot,
+) {
+    let bytes = u64::from(width * height * 3 / 2);
     let uploads = if resident { 1 } else { EXPECTED_FRAMES };
     assert_eq!(
         after.device_to_host_bytes - before.device_to_host_bytes,
@@ -428,6 +440,8 @@ fn encode_trial(clip: &Path, ordinal: &str, resident: bool) -> Vec<Vec<u8>> {
         after.resident_submissions - before.resident_submissions,
         u64::from(EXPECTED_FRAMES - uploads)
     );
-    eprintln!("resident={resident} resized {width}x{height}: before={before:?} after={after:?}");
-    payloads
+    #[allow(clippy::print_stderr, reason = "explicit --nocapture hardware evidence")]
+    {
+        eprintln!("resident={resident} resized {width}x{height}: before={before:?} after={after:?}");
+    }
 }
