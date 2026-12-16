@@ -3048,7 +3048,8 @@ mod tests {
         cfg.max_concurrent_starts = 1;
         cfg.guarantees.insert(ConsumerClass::LayoutCell, 1);
         let manager = DemandManager::new(SourceRegistry::new(), driver, cfg);
-        manager.start();
+        // Both must be waiters at the first admission decision. Otherwise
+        // the worker can start the only known consumer before program exists.
         let preview = manager.acquire(
             "a-preview",
             Rails::VIDEO,
@@ -3061,8 +3062,9 @@ mod tests {
             ConsumerTag::new(ConsumerClass::LayoutCell, "cell"),
             None,
         );
+        manager.start();
         wait("both starts complete", || {
-            fake.video_starts.load(Ordering::SeqCst) == 2
+            fake.video_starts.load(Ordering::SeqCst) == 2 && lock(&fake.start_order).len() >= 2
         });
         assert_eq!(&lock(&fake.start_order)[..2], &["z-program", "a-preview"]);
         // Explicit status confirms no lease was shed under the guarantee.
