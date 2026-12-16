@@ -142,13 +142,26 @@ impl SubtitleSlotSampler {
         source: Option<&str>,
         lines: Option<BoundedLines>,
     ) -> Vec<SubtitleCue> {
+        self.sample_lines(
+            now,
+            source,
+            lines.map(|l| std::borrow::Cow::Owned(l.into_lines())),
+        )
+    }
+
+    fn sample_lines(
+        &mut self,
+        now: MediaTime,
+        source: Option<&str>,
+        lines: Option<std::borrow::Cow<'_, [String]>>,
+    ) -> Vec<SubtitleCue> {
         let next = match (source, lines) {
-            (Some(source), Some(lines)) if !lines.is_empty() => Some((source, lines.into_lines())),
+            (Some(source), Some(lines)) if !lines.is_empty() => Some((source, lines)),
             _ => None,
         };
         let unchanged = match (&self.shown, &next) {
             (Some(shown), Some((source, lines))) => {
-                shown.source == *source && shown.lines == *lines
+                shown.source == *source && shown.lines == lines.as_ref()
             }
             (None, None) => true,
             _ => false,
@@ -168,6 +181,7 @@ impl SubtitleSlotSampler {
             }
         }
         if let Some((source, lines)) = next {
+            let lines = lines.into_owned();
             out.push(SubtitleCue {
                 slot: self.slot,
                 start: now,
@@ -237,6 +251,10 @@ impl Pending {
     }
 }
 
+// One bounded observation per distinct routed source, including silence. No
+// source/store references survive the sampling pass or keep a decoder alive.
+type Observations = std::collections::HashMap<String, Option<BoundedLines>>;
+
 /// One HLS output's subtitle slots: its route table, its cue feed and a
 /// sampler (plus its unsent changes) per slot.
 pub struct SubtitleOutputSampler {
@@ -268,20 +286,36 @@ impl SubtitleOutputSampler {
             }
             pending.flush(&self.feed);
         }
-        self.feed.mark_accepted_through(now);
+        // The new epoch's samples still belong to this instant. Only the
+        // complete sampling pass below may publish a watermark.
     }
 
     /// Sample every slot at output instant `now` and offer its unsent cue
     /// changes, then this tick's, to the feed in order (never blocks; what a
     /// full feed refuses is retried on the next tick).
     pub fn tick(&mut self, now: MediaTime, resolve: &mut CueResolver) {
+        self.tick_shared(now, resolve, &mut Observations::new());
+    }
+
+    fn tick_shared(
+        &mut self,
+        now: MediaTime,
+        resolve: &mut CueResolver,
+        observed: &mut Observations,
+    ) {
         let routes = self.routes.load();
         for (i, (sampler, pending)) in self.slots.iter_mut().enumerate() {
             pending.flush(&self.feed);
             let source = routes.get(i).and_then(Option::as_deref);
-            let lines = source.and_then(|id| resolve(id, now));
-            let truncated = lines.as_ref().is_some_and(BoundedLines::truncated);
-            for cue in sampler.sample(now, source, lines) {
+            let lines = source.and_then(|id| {
+                if !observed.contains_key(id) {
+                    observed.insert(id.to_owned(), resolve(id, now));
+                }
+                observed.get(id).and_then(Option::as_ref)
+            });
+            let truncated = lines.is_some_and(BoundedLines::truncated);
+            let text = lines.map(|l| std::borrow::Cow::Borrowed(l.lines()));
+            for cue in sampler.sample_lines(now, source, text) {
                 if truncated && cue.is_open() {
                     self.feed.note_truncated();
                 }
@@ -305,6 +339,8 @@ impl SubtitleOutputSampler {
 /// Every HLS output's subtitle sampler for one run, plus the resolver. Built
 /// once per run; ticked by the bake consumer.
 pub struct SubtitleRun {
+    observed: Observations,
+    sampled: Option<u64>,
     outputs: Vec<SubtitleOutputSampler>,
     resolve: CueResolver,
     cadence: Rational,
@@ -326,6 +362,8 @@ impl SubtitleRun {
         cadence: Rational,
     ) -> Self {
         Self {
+            observed: Observations::new(),
+            sampled: None,
             outputs,
             resolve,
             cadence,
@@ -360,9 +398,16 @@ impl SubtitleRun {
     /// Sample one common presentation window. A generation change closes local
     /// subtitle state at the new window boundary before sampling its new route.
     pub fn tick_window(&mut self, window: PresentationWindow) {
-        if self.outputs.is_empty() {
+        // A source may seek backwards; the output epoch never does. Reject
+        // late delivery before it can close a cue or regress the patch clock.
+        if self.outputs.is_empty()
+            || window.generation < self.generation
+            || self.sampled.is_some_and(|last| window.tick <= last)
+            || PresentationWindow::new(window.tick, self.cadence, window.generation) != Some(window)
+        {
             return;
         }
+        self.sampled = Some(window.tick);
         if window.generation != self.generation {
             for output in &mut self.outputs {
                 output.reset_generation(window.start);
@@ -370,8 +415,9 @@ impl SubtitleRun {
             self.generation = window.generation;
         }
         for output in &mut self.outputs {
-            output.tick(window.start, &mut self.resolve);
+            output.tick_shared(window.start, &mut self.resolve, &mut self.observed);
         }
+        self.observed.clear();
         let tick_index = window.tick;
         // Published only once every table of this tick was read (review
         // INV-2): a re-point that reads `T` here swapped after tick T used
@@ -495,6 +541,87 @@ mod tests {
         assert_eq!(seen.len(), 2, "the unpatched slot asks nothing");
         assert_eq!(seen[1].1, MediaTime::from_nanos(1_001_000_000_000));
         SubtitleRun::none(Rational::new(25, 1)).tick(5);
+    }
+
+    #[test]
+    fn delayed_windows_cannot_regress_subtitles_or_the_patch_clock() {
+        let fps = Rational::new(25, 1);
+        let (feed, rx) = subtitle_feed_with_capacity(16);
+        let output = SubtitleOutputSampler::new(subtitle_routes(vec![Some("cam".into())]), feed, 1);
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut run = SubtitleRun::new(
+            vec![output],
+            Box::new(|_, now| lines(&now.as_nanos().to_string())),
+            fps,
+        )
+        .with_tick_cell(clock.clone());
+        run.tick_window(PresentationWindow::new(20, fps, 2).unwrap());
+        assert_eq!(rx.drain().len(), 1);
+        for (tick, generation) in [(21, 1), (20, 2), (19, 2), (5, 3)] {
+            run.tick_window(PresentationWindow::new(tick, fps, generation).unwrap());
+            assert_eq!(clock.load(std::sync::atomic::Ordering::Acquire), 20);
+            assert_eq!(rx.drain(), Vec::new());
+        }
+        run.tick_window(PresentationWindow::new(22, fps, 2).unwrap());
+        let cues = rx.drain();
+        assert_eq!((cues[0].start, cues[0].end), (at(20), at(22)));
+    }
+
+    #[test]
+    fn a_generation_change_does_not_confirm_a_backpressured_close_or_reopen() {
+        let fps = Rational::new(25, 1);
+        let (feed, rx) = subtitle_feed_with_capacity(1);
+        let output = SubtitleOutputSampler::new(subtitle_routes(vec![Some("cam".into())]), feed, 1);
+        let mut run = SubtitleRun::new(vec![output], Box::new(|_, _| lines("same")), fps);
+        run.tick(1);
+        run.tick_window(PresentationWindow::new(4, fps, 1).unwrap());
+        let first = rx.drain_confirmed();
+        assert_eq!(first.confirmed_through, Some(at(1)));
+        run.tick(5);
+        let close = rx.drain_confirmed();
+        assert_eq!(close.cues[0].end, at(4));
+        assert_eq!(close.confirmed_through, Some(at(1)));
+        run.tick(6);
+        let reopen = rx.drain_confirmed();
+        assert_eq!(reopen.cues[0].start, at(4));
+        assert_eq!(reopen.confirmed_through, Some(at(6)));
+    }
+
+    #[test]
+    fn every_output_shares_one_caption_observation_per_source_per_window_including_absence() {
+        let (a, ar) = subtitle_feed_with_capacity(8);
+        let (b, br) = subtitle_feed_with_capacity(8);
+        let output = |feed| {
+            SubtitleOutputSampler::new(
+                subtitle_routes(vec![
+                    Some("cam".into()),
+                    Some("silent".into()),
+                    Some("cam".into()),
+                ]),
+                feed,
+                3,
+            )
+        };
+        let mut calls = 0;
+        let mut run = SubtitleRun::new(
+            vec![output(a), output(b)],
+            Box::new(move |id, now| {
+                calls += 1;
+                assert_eq!(
+                    now,
+                    at((calls - 1) / 2),
+                    "resolve each source once per tick"
+                );
+                (id == "cam").then(|| bound_cue_lines(&[calls.to_string()]))
+            }),
+            Rational::new(25, 1),
+        );
+        for tick in 0..1000 {
+            run.tick(tick);
+            let cues = ar.drain();
+            assert_eq!(cues, br.drain());
+            assert_eq!(cues.iter().filter(|c| c.is_open()).count(), 2);
+        }
     }
 
     #[test]
