@@ -294,6 +294,47 @@ fn temp_boot() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[tokio::test]
+async fn discovered_addresses_patch_directly_without_bypassing_authorization() {
+    let (_dir, path) = temp_boot();
+    let rig = rig(&path);
+    let inventory = body_json(send(&rig.router, get("/api/v1/buses", LIMITED)).await).await;
+    let rows = inventory["buses"].as_array().unwrap();
+    assert!(!inventory.to_string().contains("secret"));
+    let mut address = rows
+        .iter()
+        .find(|row| row["address"]["producer"]["id"] == "bars")
+        .unwrap()["address"]
+        .clone();
+    let patch = |address: &Value| {
+        let mut point = xp(4, "bars");
+        point["source"] = address.clone();
+        body(vec![point], "protect")
+    };
+    let plan = send(
+        &rig.router,
+        post_json("/api/v1/patch/plan", LIMITED, &patch(&address)),
+    )
+    .await;
+    assert_eq!(plan.status(), StatusCode::OK);
+    address["producer"]["id"] = json!("secret");
+    assert_eq!(
+        take(&rig, LIMITED, "typed", patch(&address)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    address["producer"]["id"] = json!("bars");
+    address["node"] = json!("other");
+    assert_eq!(
+        take(&rig, LIMITED, "typed", patch(&address)).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    address["node"] = json!("local");
+    assert_eq!(
+        take(&rig, LIMITED, "typed", patch(&address)).await.status(),
+        StatusCode::ACCEPTED
+    );
+}
+
+#[tokio::test]
 async fn authorization_runs_before_existence_and_burns_no_key() {
     let (_dir, path) = temp_boot();
     let mut rig = rig(&path);

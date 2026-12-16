@@ -36,6 +36,32 @@ fn source(id: &str) -> Bus {
     Bus::local(Producer::Source { id: id.to_owned() }, Plane::Video)
 }
 
+/// Canonicalize typed crosspoints once, including stored salvos, before any
+/// authorization, idempotency, plan or take logic sees the request. Never
+/// silently replace a specific track, remote tap or encoded view by Auto.
+pub(super) fn patch_source(plane: &str, value: Value) -> Result<Value, &'static str> {
+    if value.get("producer").is_none() && value.get("node").is_none() {
+        return Ok(value);
+    }
+    let bus: Bus = serde_json::from_value(value).map_err(|_| "invalid bus address")?;
+    if bus.node != "local"
+        || bus.track.is_some()
+        || bus.tap != Tap::Auto
+        || !matches!(
+            (plane, bus.plane),
+            ("video", Plane::Video) | ("subtitle", Plane::Subtitle)
+        )
+    {
+        return Err("unsupported patch tap or incompatible media plane");
+    }
+    match bus.producer {
+        Producer::Source { id } => Ok(json!({"source":id})),
+        Producer::Layout { id } => Ok(json!({"layout":id})),
+        Producer::Mixer { id } => Ok(json!({"bus":id})),
+        _ => Err("unsupported patch producer"),
+    }
+}
+
 fn plane(kind: StreamKind) -> Option<Plane> {
     match kind {
         StreamKind::Video => Some(Plane::Video),

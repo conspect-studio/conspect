@@ -84,7 +84,7 @@ pub struct PatchDestination {
 }
 
 /// One crosspoint `{ plane, destination, source }`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PatchCrosspoint {
@@ -92,6 +92,7 @@ pub struct PatchCrosspoint {
     pub plane: String,
     /// Where the source is patched.
     pub destination: PatchDestination,
+    /// A local default-track bus address from `GET /buses`, or a legacy feed.
     /// A mixer input: `{"source": id}`, `{"layout": id}` (a stored layout as
     /// an M/E source, #307: Read on it AND on every source its cells bind;
     /// it must solve on the running canvas with opaque cells and bind no other
@@ -101,6 +102,30 @@ pub struct PatchCrosspoint {
     /// an output subtitle slot: `{"source": id}` or `"none"`.
     #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub source: Value,
+}
+
+impl<'de> Deserialize<'de> for PatchCrosspoint {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            plane: String,
+            destination: PatchDestination,
+            source: Value,
+        }
+        let Wire {
+            plane,
+            destination,
+            source,
+        } = Wire::deserialize(d)?;
+        let source =
+            super::fabric::patch_source(&plane, source).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            plane,
+            destination,
+            source,
+        })
+    }
 }
 
 /// `on_air`: whether a crosspoint may re-patch the input on Program.
