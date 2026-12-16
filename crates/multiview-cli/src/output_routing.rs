@@ -438,6 +438,7 @@ impl WorkSlot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRouteView {
     pub(crate) work_slot: WorkSlot,
+    pub(crate) audio_settled: bool,
     pub(crate) settled_track_input: Option<String>,
     /// Current bus name (`program`, `preview`, `clean`, `src:<id>`,
     /// `aux:<layout>`).
@@ -469,6 +470,17 @@ pub struct OutputRouteView {
     /// part of the encoder-sharing identity a later take opens at (#308
     /// §12.8 rule 1). `None` (no reset) costs nothing to publish.
     pub reset: Option<ReformatSettings>,
+}
+
+impl OutputRouteView {
+    /// Fabric needs an upstream only after the audio transition settles.
+    pub(crate) fn fabric_audio(&self) -> &str {
+        if self.audio_settled {
+            &self.audio
+        } else {
+            "transition"
+        }
+    }
 }
 
 /// Wait-free routing state, written by the consumer only on change.
@@ -2378,11 +2390,10 @@ impl OutputRouter {
                 || self.outputs.iter().enumerate().any(|(i, o)| {
                     o.pending.is_some()
                         || o.reformat.is_some()
-                        || last
-                            .outputs
-                            .get(i)
-                            .and_then(|v| v.settled_track_input.as_deref())
-                            != self.audio.as_ref().and_then(|a| a.settled_track_input(i))
+                        || last.outputs.get(i).is_none_or(|v| {
+                            (v.audio_settled, v.settled_track_input.as_deref())
+                                != self.audio_binding(i)
+                        })
                 })
         };
         if changed {
@@ -4472,6 +4483,12 @@ impl OutputRouter {
         }
     }
 
+    fn audio_binding(&self, output: usize) -> (bool, Option<&str>) {
+        self.audio
+            .as_ref()
+            .map_or((true, None), |audio| audio.binding(output))
+    }
+
     fn publish_snapshot(&mut self) {
         self.publish_snapshot_at(0);
     }
@@ -4481,48 +4498,48 @@ impl OutputRouter {
             .outputs
             .iter()
             .enumerate()
-            .map(|(i, o)| OutputRouteView {
-                work_slot: if aux_composed(&o.bus) && !self.pass.on_key(i, o.key) {
-                    self.feeds
+            .map(|(i, o)| {
+                let (audio_settled, owner) = self.audio_binding(i);
+                OutputRouteView {
+                    work_slot: if aux_composed(&o.bus) && !self.pass.on_key(i, o.key) {
+                        self.feeds
+                            .get(&self.feed_key(i, &o.bus))
+                            .map(|feed| WorkSlot(Arc::downgrade(&feed.slot)))
+                            .unwrap_or_default()
+                    } else {
+                        WorkSlot::default()
+                    },
+                    bus: o.bus.as_str().into_owned(),
+                    key: format!("{}/{}", o.bus.as_str(), o.key),
+                    since_tick: o.since,
+                    pending: o.pending.as_ref().map(|p| PendingView {
+                        bus: p.take.bus.as_ref().unwrap_or(&o.bus).as_str().into_owned(),
+                        audio: p.take.audio.as_ref().map(AudioChoice::label),
+                        held_ticks: tick.saturating_sub(p.started),
+                    }),
+                    degraded: self
+                        .health
                         .get(&self.feed_key(i, &o.bus))
-                        .map(|feed| WorkSlot(Arc::downgrade(&feed.slot)))
-                        .unwrap_or_default()
-                } else {
-                    WorkSlot::default()
-                },
-                bus: o.bus.as_str().into_owned(),
-                key: format!("{}/{}", o.bus.as_str(), o.key),
-                since_tick: o.since,
-                pending: o.pending.as_ref().map(|p| PendingView {
-                    bus: p.take.bus.as_ref().unwrap_or(&o.bus).as_str().into_owned(),
-                    audio: p.take.audio.as_ref().map(AudioChoice::label),
-                    held_ticks: tick.saturating_sub(p.started),
-                }),
-                degraded: self
-                    .health
-                    .get(&self.feed_key(i, &o.bus))
-                    .is_some_and(|h| h.held >= DEGRADED_AFTER_TICKS)
-                    || self
-                        .dynamic
-                        .iter()
-                        .any(|d| d.key == o.key && d.starved >= DEGRADED_AFTER_TICKS),
-                audio: self
-                    .audio
-                    .as_ref()
-                    .map_or_else(|| "program".to_owned(), |a| a.carried_label(i)),
-                settled_track_input: self
-                    .audio
-                    .as_ref()
-                    .and_then(|a| a.settled_track_input(i))
-                    .map(str::to_owned),
-                audio_choice: self
-                    .audio
-                    .as_ref()
-                    .map_or_else(|| "follow".to_owned(), |a| a.choice(i).label()),
-                private_audio: self.audio.as_ref().is_some_and(|a| a.has_private_bus(i)),
-                path: self.pass.on_key(i, o.key).then(|| "P0".to_owned()),
-                passthrough: self.pass.view(i),
-                reset: o.reset.clone(),
+                        .is_some_and(|h| h.held >= DEGRADED_AFTER_TICKS)
+                        || self
+                            .dynamic
+                            .iter()
+                            .any(|d| d.key == o.key && d.starved >= DEGRADED_AFTER_TICKS),
+                    audio: self
+                        .audio
+                        .as_ref()
+                        .map_or_else(|| "program".to_owned(), |a| a.carried_label(i)),
+                    audio_settled,
+                    settled_track_input: owner.map(str::to_owned),
+                    audio_choice: self
+                        .audio
+                        .as_ref()
+                        .map_or_else(|| "follow".to_owned(), |a| a.choice(i).label()),
+                    private_audio: self.audio.as_ref().is_some_and(|a| a.has_private_bus(i)),
+                    path: self.pass.on_key(i, o.key).then(|| "P0".to_owned()),
+                    passthrough: self.pass.view(i),
+                    reset: o.reset.clone(),
+                }
             })
             .collect();
         let next = RoutingSnapshot {

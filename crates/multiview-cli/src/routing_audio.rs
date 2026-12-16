@@ -805,24 +805,31 @@ impl RoutedAudio {
         self.carried(output).label()
     }
 
-    /// The owner of a settled `track:` label. A scheduled target is not
-    /// evidence of a landed binding; omit the edge during ambiguous fades.
-    pub(crate) fn settled_track_input(&self, output: usize) -> Option<&str> {
+    /// A settled binding, including the default Program path. A scheduled
+    /// target is not evidence of a landed binding during fades or splices.
+    fn settled_source(&self, output: usize) -> Option<&AudioSource> {
         let o = self.outputs.get(output)?;
-        if o.staged.is_some() || o.program_exit.is_some() {
+        if o.inert || o.staged.is_some() || o.program_exit.is_some() || o.joining.is_some() {
             return None;
         }
-        let source = if let Some(bus) = &o.bus {
+        if let Some(bus) = &o.bus {
             if bus.bind != Bind::Bound || bus.fade.is_some() || bus.queued.is_some() {
                 return None;
             }
-            &bus.current
+            Some(&bus.current)
+        } else if let Some(key) = o.steady {
+            Some(&self.steady.get(&key)?.source)
         } else {
-            &self.steady.get(&o.steady?)?.source
-        };
-        match source {
-            AudioSource::Track { input, .. } => Some(input),
-            _ => None,
+            Some(&AudioSource::Program)
+        }
+    }
+
+    /// Settled flag and discrete track owner, borrowed for the tick scan.
+    pub(crate) fn binding(&self, output: usize) -> (bool, Option<&str>) {
+        match self.settled_source(output) {
+            Some(AudioSource::Track { input, .. }) => (true, Some(input)),
+            Some(_) => (true, None),
+            None => (false, None),
         }
     }
 

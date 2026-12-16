@@ -767,13 +767,51 @@ impl OutputRouting for OutputRoutingAdapter {
         &self,
         work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
     ) -> Option<RoutingLive> {
-        self.snapshot_for_fabric(work, None)
+        self.read_snapshot(work, None, false)
     }
 
     fn snapshot_for_fabric(
         &self,
+        work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
+        track_inputs: Option<&mut HashMap<String, String>>,
+    ) -> Option<RoutingLive> {
+        self.read_snapshot(work, track_inputs, true)
+    }
+    /// Slice F part F2: re-point the output's subtitle route table (RCU,
+    /// wait-free for the off-clock sampler, no channel), under the run's
+    /// subtitle gate: a run that ended, is tearing down, whose consumer
+    /// exited, or was replaced refuses `Busy` and is never mutated (review
+    /// INV-1, INV2-1). The answer is a completed-tick lower bound observed
+    /// before the swap (`0`: possibly none), not a landing tick; see
+    /// [`OutputRoutingHandle::repoint_subtitles`] (review COR2-1/INV2-2).
+    fn try_take_subtitles(&self, take: SubtitleTakeRequest) -> Result<u64, SubtitleTakeError> {
+        let handle = self.slot.load().ok_or(SubtitleTakeError::Busy)?;
+        handle
+            .repoint_subtitles(&take.output, &take.slots)
+            .map_err(|refusal| match refusal {
+                SubtitleRepoint::Ended => SubtitleTakeError::Busy,
+                SubtitleRepoint::NotInRun => SubtitleTakeError::NotInRun,
+            })
+    }
+
+    fn subtitle_routes(&self, output: &str) -> Option<Vec<Option<String>>> {
+        self.slot.load()?.subtitle_table(output)
+    }
+
+    fn subscribe_outcomes(&self) -> Option<Receiver<OutputOutcome>> {
+        self.outcome_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+impl OutputRoutingAdapter {
+    fn read_snapshot(
+        &self,
         mut work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
         mut track_inputs: Option<&mut HashMap<String, String>>,
+        fabric: bool,
     ) -> Option<RoutingLive> {
         let handle = self.handle()?;
         let snapshot = handle.snapshot();
@@ -799,7 +837,13 @@ impl OutputRouting for OutputRoutingAdapter {
                         since_tick: view.since_tick,
                         pending: view.pending.as_ref().map(|p| (p.bus.clone(), p.held_ticks)),
                         degraded: view.degraded,
-                        audio: run_output.program_audio.then(|| view.audio.clone()),
+                        audio: run_output.program_audio.then(|| {
+                            if fabric {
+                                view.fabric_audio().to_owned()
+                            } else {
+                                view.audio.clone()
+                            }
+                        }),
                         pending_audio: view.pending.as_ref().and_then(|p| p.audio.clone()),
                         private_audio: view.private_audio,
                     },
@@ -828,34 +872,6 @@ impl OutputRouting for OutputRoutingAdapter {
                 }
             },
         })
-    }
-
-    /// Slice F part F2: re-point the output's subtitle route table (RCU,
-    /// wait-free for the off-clock sampler, no channel), under the run's
-    /// subtitle gate: a run that ended, is tearing down, whose consumer
-    /// exited, or was replaced refuses `Busy` and is never mutated (review
-    /// INV-1, INV2-1). The answer is a completed-tick lower bound observed
-    /// before the swap (`0`: possibly none), not a landing tick; see
-    /// [`OutputRoutingHandle::repoint_subtitles`] (review COR2-1/INV2-2).
-    fn try_take_subtitles(&self, take: SubtitleTakeRequest) -> Result<u64, SubtitleTakeError> {
-        let handle = self.slot.load().ok_or(SubtitleTakeError::Busy)?;
-        handle
-            .repoint_subtitles(&take.output, &take.slots)
-            .map_err(|refusal| match refusal {
-                SubtitleRepoint::Ended => SubtitleTakeError::Busy,
-                SubtitleRepoint::NotInRun => SubtitleTakeError::NotInRun,
-            })
-    }
-
-    fn subtitle_routes(&self, output: &str) -> Option<Vec<Option<String>>> {
-        self.slot.load()?.subtitle_table(output)
-    }
-
-    fn subscribe_outcomes(&self) -> Option<Receiver<OutputOutcome>> {
-        self.outcome_rx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
     }
 }
 
@@ -1022,6 +1038,7 @@ mod tests {
     ) -> crate::output_routing::OutputRouteView {
         crate::output_routing::OutputRouteView {
             work_slot: crate::output_routing::WorkSlot::default(),
+            audio_settled: true,
             settled_track_input: None,
             bus: bus.to_owned(),
             key: String::new(),

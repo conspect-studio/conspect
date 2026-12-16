@@ -3863,6 +3863,59 @@ fn an_explicit_source_follows_the_live_route_gain_and_a_track_does_not() {
 }
 
 #[test]
+fn fabric_audio_does_not_claim_scheduled_sources_or_returns_to_program() {
+    use multiview_control::output_routing::OutputRouting;
+    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let slot = output_routing_slot();
+    let outputs = ["a", "b"].map(|id| RunOutput {
+        id: Some(id.to_owned()),
+        settings: 0,
+        feed_format: None,
+        base_format: None,
+        routable: true,
+        program_audio: true,
+        audio_capability: multiview_config::OutputAudioCapability::new(
+            multiview_config::TrackDelivery::None,
+            multiview_config::TrackCapacity::AtMost(0),
+        ),
+        codec_name: String::new(),
+    });
+    slot.store(Some(Arc::new(x.h.clone().with_outputs(outputs.into()))));
+    let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
+    let fabric = || {
+        adapter.snapshot_for_fabric(None, None).unwrap().outputs["b"]
+            .audio
+            .clone()
+    };
+    let mut t = x.run(0, 12);
+    assert_eq!(x.h.snapshot().outputs[1].fabric_audio(), "program");
+    assert_eq!(fabric().as_deref(), Some("program"));
+    for (op, choice, target) in [
+        ("source", bars_src(), "src:bars"),
+        ("return", AudioChoice::Program, "program"),
+    ] {
+        x.h.try_take(audio_only(op, 1, choice)).unwrap();
+        x.tick(t);
+        let snapshot = x.h.snapshot();
+        assert_eq!(
+            snapshot.outputs[1].audio, target,
+            "planner keeps its scheduled label"
+        );
+        assert_eq!(snapshot.outputs[1].fabric_audio(), "transition");
+        assert_eq!(
+            adapter.snapshot().unwrap().outputs["b"].audio.as_deref(),
+            Some(target)
+        );
+        assert_eq!(fabric().as_deref(), Some("transition"));
+        let (outcome, next) = x.until(t + 1, op, 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+        assert_eq!(x.h.snapshot().outputs[1].fabric_audio(), target);
+        assert_eq!(fabric().as_deref(), Some(target));
+    }
+}
+
+#[test]
 fn discrete_track_owner_is_published_only_after_the_fade_settles() {
     let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
     let t = x.run(0, 12);

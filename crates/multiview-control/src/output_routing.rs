@@ -631,8 +631,9 @@ pub trait OutputRouting: Send + Sync {
     ) -> Option<RoutingLive> {
         self.snapshot()
     }
-    /// Capture settled discrete audio owners alongside the route labels from
-    /// the same publication. An absent owner cannot be inferred from config.
+    /// Capture settled audio labels and discrete owners from one publication.
+    /// `transition` denotes a live slot without a confirmed upstream; never
+    /// infer a missing owner or an ambiguous signal from the desired config.
     fn snapshot_for_fabric(
         &self,
         work: Option<&mut HashMap<String, PictureWork>>,
