@@ -1246,6 +1246,18 @@ impl<'de> Deserialize<'de> for Source {
 }
 
 impl Source {
+    /// The operator's policy before applying process defaults. Omission is
+    /// inheritance, not an explicit pin, even on a legacy always-on run.
+    #[must_use]
+    pub fn declared_activation(&self) -> SourceActivation {
+        self.activation
+            .unwrap_or_else(|| match self.demand.and_then(|d| d.always_on) {
+                Some(true) => SourceActivation::AlwaysOn,
+                Some(false) => SourceActivation::OnDemand,
+                None => SourceActivation::Automatic,
+            })
+    }
+
     /// The source's activation, folding in the legacy `demand.always_on`
     /// alias. An explicit `activation` wins.
     #[must_use]

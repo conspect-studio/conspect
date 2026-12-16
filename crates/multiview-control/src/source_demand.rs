@@ -482,6 +482,11 @@ impl SwitcherPreviewLeases {
 
 /// The demand surface the binary provides.
 pub trait SourceDemandProvider: Send + Sync {
+    /// Whether this run idles unconfigured sources. Older managers pin them.
+    fn automatic(&self) -> bool {
+        false
+    }
+
     /// The demand state of `id`. An unknown or unconsumed source is idle.
     fn status(&self, id: &str) -> SourceDemandView;
 

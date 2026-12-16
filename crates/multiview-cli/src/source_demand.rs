@@ -76,18 +76,18 @@ pub fn demand_config(config: &MultiviewConfig) -> DemandConfig {
 /// always ready, which keeps its event history.
 #[must_use]
 pub fn standing_pins(source: &Source, automatic: bool) -> Vec<StandingPin> {
+    use multiview_config::SourceActivation;
     let mut pins = Vec::new();
     if matches!(source.kind, multiview_config::SourceKind::Aes67 { .. }) {
         // AES67 is a local multicast join outside demand; it always runs.
         return pins;
     }
-    let activation = source.effective_activation();
-    if activation == multiview_config::SourceActivation::AlwaysActive
-        || (activation == multiview_config::SourceActivation::AlwaysOn
-            && (!automatic
-                || source.activation.is_some()
-                || source.demand.and_then(|d| d.always_on).is_some()))
-    {
+    let pinned = match source.declared_activation() {
+        SourceActivation::Automatic => !automatic,
+        SourceActivation::AlwaysActive | SourceActivation::AlwaysOn => true,
+        SourceActivation::Warm | SourceActivation::OnDemand => false,
+    };
+    if pinned {
         // Exactly today's boot set: the picture of every source, and its audio
         // only where boot built audio before (audio-bearing kinds).
         let tag = ConsumerTag::new(ConsumerClass::AlwaysOn, "always_on");
@@ -213,7 +213,13 @@ pub fn startup_demand<'a>(
     config: &MultiviewConfig,
     bound: impl Iterator<Item = &'a str>,
 ) -> BTreeMap<String, StartupDemand> {
-    startup_demand_with_policy(config, bound, false)
+    let automatic = config
+        .system
+        .as_ref()
+        .and_then(|s| s.demand)
+        .and_then(|s| s.automatic)
+        .unwrap_or(false);
+    startup_demand_with_policy(config, bound, automatic)
 }
 
 /// Startup demand using the process-wide automatic policy.
@@ -377,6 +383,10 @@ pub fn lifecycle_event(event: &multiview_engine::TransitionEvent) -> multiview_e
 
 #[cfg(feature = "ffmpeg")]
 impl multiview_control::SourceDemandProvider for ControlDemand {
+    fn automatic(&self) -> bool {
+        self.manager.automatic()
+    }
+
     fn start_source(&self, id: &str) -> bool {
         if !self.catalogue.load().contains_key(id) {
             return false;
@@ -584,6 +594,34 @@ input_id = "bound"
         let extra = "[[sources]]\nid = \"lazy\"\nkind = \"hls\"\nurl = \"https://example.test/z.m3u8\"\nactivation = \"on_demand\"";
         let demand = demand(&config(extra, ""));
         assert!(!demand.contains_key("lazy"));
+    }
+
+    #[test]
+    fn explicit_automatic_inherits_the_same_process_policy_as_omission() {
+        let extra = r#"[[sources]]
+id = "inherit"
+kind = "hls"
+url = "https://example.test/i.m3u8"
+activation = "automatic"
+[[sources]]
+id = "forced"
+kind = "hls"
+url = "https://example.test/f.m3u8"
+activation = "always_on""#;
+        let cfg = config(extra, "");
+        let inherited = config(extra, "[system.demand]\nautomatic = true");
+        assert_eq!(
+            startup_demand(&inherited, std::iter::empty())
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["forced"]
+        );
+        for automatic in [false, true] {
+            let map = startup_demand_with_policy(&cfg, std::iter::empty(), automatic);
+            assert_eq!(map.contains_key("inherit"), !automatic);
+            assert_eq!(map.contains_key("unused"), !automatic);
+            assert!(map.contains_key("forced"));
+        }
     }
 
     #[test]
