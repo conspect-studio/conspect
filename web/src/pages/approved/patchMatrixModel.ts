@@ -18,6 +18,7 @@ import type { BusAddress, BusEntry } from '../../api/buses';
 export interface MatrixRow {
   readonly id: string;
   readonly label: string;
+  readonly cellTap?: { readonly layout: string; readonly cell: string; readonly outputs: ReadonlySet<string> };
   readonly group: 'feeds' | 'buses' | 'layouts' | 'players' | 'cg' | 'generators' | 'sources';
 }
 
@@ -88,6 +89,7 @@ export function buildRows(
   layouts: readonly { readonly id: string; readonly name: string }[],
   players: readonly { readonly id: string }[],
   buses: readonly ({ readonly id: string; readonly label: string } | 'program' | 'preview' | 'clean')[] = ['program', 'preview', 'clean'],
+  cells: readonly MatrixRow[] = [],
 ): readonly MatrixRow[] {
   const playerIds = new Set(players.map((p) => p.id));
   const busRows: MatrixRow[] = buses.map((bus) => {
@@ -102,7 +104,34 @@ export function buildRows(
     label: source.name,
     group: groupOf(source.id, source.rawKind, playerIds),
   }));
-  return [...busRows, ...layoutRows, ...sourceRows];
+  return [...busRows, ...cells, ...layoutRows, ...sourceRows];
+}
+
+function localVideo({ node, plane, tap, track }: BusAddress): boolean {
+  return node === 'local' && plane === 'video' && track == null && (tap?.stage ?? 'auto') === 'auto';
+}
+
+/** A pre-placement cell is an output choice, not a layout binding candidate.
+ * Include the observed owner in UI identity only, so a rebind retires an
+ * armed plan without making a saved salvo follow the old camera forever. */
+export function cellBusRows(inventory: readonly BusEntry[] = []): MatrixRow[] {
+  const owners = new Map<string, string | undefined>();
+  for (const { address, consumers, selectable } of inventory) {
+    const input = selectable && localVideo(address) && address.producer.kind === 'source' ? address.producer.id : undefined;
+    for (const target of consumers) {
+      if (!localVideo(target) || target.producer.kind !== 'cell') continue;
+      const key = JSON.stringify([target.producer.layout, target.producer.cell]);
+      owners.set(key, owners.has(key) && owners.get(key) !== input ? undefined : input);
+    }
+  }
+  return inventory.flatMap(({ address, consumers, label }): MatrixRow[] => {
+    if (!localVideo(address) || address.producer.kind !== 'cell') return [];
+    const { layout, cell } = address.producer;
+    const owner = owners.get(JSON.stringify([layout, cell]));
+    if (!layout.trim() || !cell.trim() || !owner || owner.startsWith('bus:') || owner.startsWith('layout:')) return [];
+    const outputs = new Set(consumers.flatMap((target) => localVideo(target) && target.producer.kind === 'output' ? [target.producer.id] : []));
+    return [{ id: `bus:cell:${JSON.stringify([layout, cell, owner])}`, label: `${label} ← ${owner}`, group: 'buses', cellTap: { layout, cell, outputs } }];
+  });
 }
 
 function audioSignalRow({ node, producer, plane, tap, track }: BusAddress): string | undefined {
@@ -271,6 +300,7 @@ export function mixerCell(
 export function outputSlotCell(
   row: MatrixRow,
   slot: OutputVideoSlotView | OutputAudioSlotView,
+  output?: string,
 ): MatrixCell {
   // Video slots report readback via `live`; audio slot 0 is always the
   // accepted (configured) feed, so `live` is simply absent on it (§12.8).
@@ -280,6 +310,15 @@ export function outputSlotCell(
   const current = rowIdOfSource(slot.source);
   const path = 'path' in slot ? pathGlyph(slot.path) : undefined;
   const pending = 'pending' in slot ? slot.pending : null;
+  if (row.cellTap) {
+    if (slot.slot !== 0 || !('live' in slot)) return { state: 'na' };
+    const tap = row.cellTap;
+    const matches = (value: unknown) => isRecord(value) && isRecord(value.cell) && value.cell.layout === tap.layout && value.cell.cell === tap.cell;
+    if (matches(slot.source)) {
+      return output && tap.outputs.has(output) ? { state: 'on-air', ...(path ? { path } : {}) } : { state: 'unknown' };
+    }
+    if (pending && matches(pending.source)) return { state: 'pending', heldTicks: pending.held_ticks };
+  }
   if (pending !== null && rowIdOfSource(pending.source) === canonical) {
     return { state: 'pending', heldTicks: pending.held_ticks };
   }
@@ -296,6 +335,18 @@ const BUSES = ['program', 'preview', 'clean'] as const;
 
 /** Build a bus/layout/source crosspoint source value from a matrix row id. */
 export function sourceOfRow(rowId: string): PatchSource | undefined {
+  if (rowId.startsWith('bus:cell:')) {
+    try {
+      const parts: unknown = JSON.parse(rowId.slice('bus:cell:'.length));
+      if (!Array.isArray(parts) || parts.length !== 3) return undefined;
+      const values: readonly unknown[] = parts;
+      const [layout, cell, owner] = values;
+      if (typeof layout === 'string' && layout.trim() && typeof cell === 'string' && cell.trim() && typeof owner === 'string' && owner.trim()) {
+        return { cell: { layout, cell } };
+      }
+    } catch { return undefined; }
+    return undefined;
+  }
   if (rowId.startsWith('bus:')) {
     const name = rowId.slice('bus:'.length);
     if (name.startsWith('source:') && name.length > 'source:'.length) return { source: name.slice('source:'.length) };
@@ -335,6 +386,7 @@ export function crosspointOf(sel: ArmedSelection): PatchCrosspoint | undefined {
   }
   const source = sourceOfRow(sel.rowId);
   if (source === undefined) return undefined;
+  if (typeof source === 'object' && 'cell' in source && (sel.column.kind !== 'output' || sel.column.slot !== 0)) return undefined;
   if (sel.column.kind === 'mixer') {
     return mixerCrosspoint(
       sel.column.me,

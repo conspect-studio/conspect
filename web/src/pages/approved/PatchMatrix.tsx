@@ -54,6 +54,7 @@ import {
   audioRows,
   settledAudioRows,
   buildRows,
+  cellBusRows,
   crosspointsAffectProgram,
   displayCell,
   hasSubtitleData,
@@ -520,6 +521,7 @@ export function PatchMatrix(): JSX.Element {
             || address.tap?.stage !== 'auto' || address.producer.kind !== 'source' || !address.producer.id) return [];
           return [{ id: `source:${address.producer.id}`, label }];
         })],
+        cellBusRows(inventory),
       ),
     [sources.data, layouts.data, playerIds, inventory],
   );
@@ -615,7 +617,7 @@ export function PatchMatrix(): JSX.Element {
     } else {
       const output = outputs.find((o) => o.output === col.output);
       const slot = output?.video.find((v) => v.slot === col.slot);
-      base = slot === undefined ? { state: 'unknown' } : outputSlotCell(row, slot);
+      base = slot === undefined ? { state: 'unknown' } : outputSlotCell(row, slot, col.output);
     }
     return withPlan('video', row, col, base);
   };

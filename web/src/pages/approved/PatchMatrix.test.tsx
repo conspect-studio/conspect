@@ -793,6 +793,31 @@ describe('E3-09 planned and disabled glyphs', () => {
   });
 });
 
+describe('named cell patching', () => {
+  it('plans the logical cell and retires the plan on an owner change', async () => {
+    const cell = {layout:'studio',cell:'hero'};
+    const address = {node:'local',plane:'video',producer:{kind:'cell',...cell}};
+    const entries = (id:string) => [
+      {address,label:'Studio / hero',selectable:false,consumers:[]},
+      {address:{...address,producer:{kind:'source',id}},label:id,selectable:true,consumers:[address]},
+    ];
+    availableBuses=entries('abc-news');
+    const user=userEvent.setup();
+    renderMatrix();
+    const button=await screen.findByTestId('cell-video-bus:cell:["studio","hero","abc-news"]-output:hls-1:0');
+    expect(button).toHaveAccessibleName(/Studio \/ hero.*abc-news/);
+    await user.click(button);
+    const review=screen.getByRole('button',{name:'Review selected routes'});
+    await user.click(review);
+    await screen.findByTestId('matrix-plan-line');
+    expect(planRequests).toEqual([{on_air:'protect',crosspoints:[{plane:'video',destination:{output:'hls-1',slot:0},source:{cell}}]}]);
+    availableBuses=entries('vt1');
+    await waitFor(()=>{expect(review).toBeDisabled();},{timeout:3000});
+    expect(screen.queryByTestId('matrix-plan-line')).toBeNull();
+    expect(screen.getByTestId('cell-video-bus:cell:["studio","hero","vt1"]-output:hls-1:0')).toHaveAttribute('aria-pressed','false');
+  });
+});
+
 describe('E3-10 audio and subtitle planes', () => {
   it('shows only the exact settled audio bus on air and removes the tally during a fade', async () => {
     const output = { node: 'local', plane: 'audio', producer: { kind: 'output', id: 'hls-1' } };

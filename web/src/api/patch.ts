@@ -16,6 +16,7 @@ export type OnAir = components['schemas']['OnAir'];
 export type PatchSource =
   | { readonly source: string; readonly track?: string }
   | { readonly layout: string }
+  | { readonly cell: { readonly layout: string; readonly cell: string } }
   | { readonly bus: 'program' | 'preview' | 'clean' }
   | 'follow'
   | 'none';
@@ -384,6 +385,12 @@ export interface DestinationRef {
 function parseSource(value: unknown): PatchSource | undefined {
   if (value === 'follow' || value === 'none') return value;
   if (!isRecord(value)) return undefined;
+  if ('cell' in value) {
+    const address = value.cell;
+    if (Object.keys(value).length !== 1 || !isRecord(address) || Object.keys(address).length !== 2
+      || typeof address.layout !== 'string' || !address.layout.trim() || typeof address.cell !== 'string' || !address.cell.trim()) return undefined;
+    return { cell: { layout: address.layout, cell: address.cell } };
+  }
   if ('track' in value) {
     return typeof value.source === 'string' && value.source !== '' && typeof value.track === 'string' && value.track !== '' && Object.keys(value).length === 2
       ? { source: value.source, track: value.track } : undefined;
@@ -411,7 +418,9 @@ export function parseCrosspoints(value: unknown): { readonly crosspoints: readon
     }
     const source = parseSource(item.source);
     const d = item.destination;
-    if (source === undefined || !isRecord(d) || (typeof source === 'object' && 'track' in source
+    if (source === undefined || !isRecord(d) || (typeof source === 'object' && 'cell' in source
+      && (item.plane !== 'video' || typeof d.output !== 'string' || d.mixer != null || d.input != null || (d.slot ?? 0) !== 0))
+      || (typeof source === 'object' && 'track' in source
       && (item.plane !== 'audio' || (d.slot ?? 0) !== 0))) {
       invalid += 1;
       continue;

@@ -6,6 +6,7 @@ import {
   audioCell,
   audioRows,
   buildRows,
+  cellBusRows,
   crosspointOf,
   crosspointsAffectProgram,
   displayCell,
@@ -26,6 +27,27 @@ import {
 } from './patchMatrixModel';
 import type { ArmedSelection } from './patchMatrixModel';
 import type { MixerPatchView, OutputPatchView } from '../../api/patch';
+
+describe('named cell rows', () => {
+  const cell = {layout:'a:b',cell:'一:two'};
+  const address = {node:'local',plane:'video',producer:{kind:'cell',...cell}} as const;
+  const out = {...address,producer:{kind:'output',id:'out'}} as const;
+  const row: BusEntry = {address, label:'Wall / hero',consumers:[out],selectable:false};
+  const input = (id:string): BusEntry => ({address:{...address,producer:{kind:'source',id}},label:id,selectable:true,consumers:[address]});
+  it('requires one local automatic owner and direct output proof for tally', () => {
+    expect(cellBusRows([row])).toEqual([]);
+    expect(cellBusRows([row,input('a'),input('b')])).toEqual([]);
+    const [bound] = cellBusRows([row,input('a')]);
+    if (!bound) throw new Error('expected a bound row');
+    expect(sourceOfRow(bound.id)).toEqual({cell});
+    const slot = {slot:0,live:true,source:{cell},pending:null,degraded:false,path:'P1'} as const;
+    expect(outputSlotCell(bound,slot,'out').state).toBe('on-air');
+    expect(outputSlotCell(bound,slot,'other').state).toBe('unknown');
+    expect(crosspointOf({rowId:bound.id,plane:'video',column:{kind:'mixer',me:'me1',input:1,label:'1'}})).toBeUndefined();
+    const xp={plane:'video',destination:{output:'out',slot:0},source:{cell}};
+    expect(parseCrosspoints([xp,{...xp,plane:'audio'},{...xp,source:{cell:{...cell,input:'a'}}}])).toEqual({crosspoints:[xp],invalid:2});
+  });
+});
 
 describe('groupOf', () => {
   it('classifies a media player by id membership', () => {
