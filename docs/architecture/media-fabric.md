@@ -54,6 +54,12 @@ Routing plans and live capacity report the larger of logical use (dynamic keys p
 
 Passthrough shares only immutable black fallback GOPs, keyed by the run's fixed rendition settings index and codec. The serial opener retains at most 32 entries and 8 MiB of encoded payload in least-recently-used order. A hit needs neither an encoder slot nor a GPU probe. Failed bakes are retried on demand; oversized GOPs can serve the current open but are not cached. Active readers keep independent timing, source generations and matchers, and can retain evicted packets until they close. Debug events distinguish new bakes from reuse.
 
+### Paired UHD fit witness
+
+Run `CONSPECT_MEASURE_UHD=1 cargo test --config 'profile.test.package.multiview-cli.opt-level=3' --locked -p multiview-cli --lib --features ffmpeg,overlay,gpu -- measure_paired_uhd --nocapture`. One warm-up, 60 new 3840×2160 NV12 gradient publications with a changing marker, absolute 30000/1001 timestamps, alternating order. Compare two serial isolated aux ticks (1920×1080 output plus matching opaque full-canvas box layout) against one combined tick. Input construction and pixel verification are outside the timer. Each pair checks current tick, marker, complete frame equality and allocation identity; the combined path does one fit and forwards its surface instead of a second box blit. This saves one distinct 3,110,400-byte HD NV12 result per tick, not necessarily that much resident memory.
+
+Development container, CLI package optimized, dependencies at test defaults, before further blitter changes: isolated upper median / p95 / maximum 46.919 / 52.164 / 91.580 ms; shared 23.076 / 26.692 / 45.346 ms. The shared maximum still exceeds a 33.37 ms frame period. This measures CPU aux work including dispatch, not paced delivery, codec cost, GPU throughput or production headroom. Timing is diagnostic; CI asserts work and correctness rather than host speed.
+
 ## Proof before release
 
 On clean EOF only, close live video inputs and drain their generation-checked tail events before draining base windows. Retain dispatcher bindings until those base windows close. Budget one shared routing shutdown grace, never a timeout per key; a worker that exceeds it is isolated rather than delaying healthy sinks indefinitely. This is not a per-tick wait. Verify exact packet indices on both a still-routed output and its Program sibling through the final tick.

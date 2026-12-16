@@ -2785,6 +2785,97 @@ mod tests {
     }
 
     #[test]
+    fn measure_paired_uhd_to_hd_layout_fit() {
+        // Same publications and consumers, isolated aux states vs one graph.
+        // The control pays for a second tick dispatch too. Do not infer codec
+        // performance or enforce a wall-time threshold on shared CI hosts.
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let store = Arc::clone(&cam);
+        let stores: StoreLookup = Arc::new(move |_| Some(Arc::clone(&store)));
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let inputs =
+            |feeds| me_inputs(aux_tick_channel().1, feeds, Arc::clone(&stores), None, &set);
+        let mut body = (*wall_body(1, vec![cell(0., 0., 1., 1., "cam")])).clone();
+        body.sampling = multiview_config::layout_doc::RoutedSampling::Box;
+        let layout = LayoutRef::new(Arc::new(body));
+        let source = || AuxFeed::new(PictureBus::Source("cam".into()));
+        let wall = || AuxFeed::new(PictureBus::Layout(layout.clone()));
+        let (single, solo, pair_source, pair_wall) = (source(), wall(), source(), wall());
+        let direct = inputs(vec![single.clone()]);
+        let standalone = inputs(vec![solo.clone()]);
+        let combined = inputs(vec![pair_wall.clone(), pair_source.clone()]);
+        let mut isolated_source = AuxState::default();
+        let mut isolated_wall = AuxState::default();
+        let mut shared = AuxState::default();
+        let mut times = [Vec::new(), Vec::new()];
+        let samples = if std::env::var_os("CONSPECT_MEASURE_UHD").is_some() {
+            60u64
+        } else {
+            4
+        };
+        let pattern = gradient(3840, 2160, canvas().color);
+        for i in 0..=samples {
+            let t = AuxTick {
+                index: i,
+                pts: MediaTime::from_nanos(i64::try_from(i).unwrap() * 1_001_000_000_000 / 30_000),
+            };
+            let marker = 20 + u8::try_from(i).unwrap();
+            let mut y = pattern.y_plane().to_vec();
+            for line in y.chunks_exact_mut(3840).take(16) {
+                line[..16].fill(marker);
+            }
+            cam.publish(
+                Nv12Image::new(3840, 2160, y, pattern.uv_plane().to_vec(), canvas().color).unwrap(),
+                t.pts,
+            );
+            for mode in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = Instant::now();
+                if mode == 0 {
+                    isolated_source.tick(&direct, t);
+                    isolated_wall.tick(&standalone, t);
+                } else {
+                    shared.tick(&combined, t);
+                }
+                let elapsed = start.elapsed();
+                if i > 0 {
+                    times[mode].push(elapsed);
+                }
+            }
+            let [out, clean, fit, forward] =
+                [&single, &solo, &pair_source, &pair_wall].map(|f| f.slot.latest.load().unwrap());
+            for frame in [&out, &clean, &fit, &forward] {
+                assert_eq!(frame.tick, i);
+                assert_eq!(frame.frame.y_plane()[0], marker);
+                assert!(
+                    out.frame == frame.frame,
+                    "pixels or metadata differ at tick {i}"
+                );
+            }
+            assert!(!Arc::ptr_eq(&out.frame, &clean.frame));
+            assert!(Arc::ptr_eq(&fit.frame, &forward.frame));
+        }
+        let ticks = samples + 1;
+        assert_eq!(single.slot.work().unwrap().fitted, ticks);
+        assert_eq!(solo.slot.work().unwrap().box_blits, ticks);
+        assert_eq!(pair_source.slot.work().unwrap().fitted, ticks);
+        let work = pair_wall.slot.work().unwrap();
+        assert_eq!(
+            (work.shared_cells, work.forwarded, work.box_blits),
+            (ticks, ticks, 0)
+        );
+        for (name, mut durations) in ["isolated", "shared"].into_iter().zip(times) {
+            durations.sort_unstable();
+            let n = durations.len();
+            println!(
+                "UHD→HD {name} ticks={n} median_us={} p95_us={} max_us={}",
+                durations[n / 2].as_micros(),
+                durations[(95 * n).div_ceil(100) - 1].as_micros(),
+                durations[n - 1].as_micros()
+            );
+        }
+    }
+
+    #[test]
     fn equivalent_uhd_fits_share_one_hd_surface_without_pinning_decoder_slots() {
         let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
         let store = Arc::clone(&cam);
