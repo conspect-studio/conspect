@@ -4655,7 +4655,7 @@ impl Pipeline {
         )
         .map_err(spawn_err)?;
         if let Some(manager) = &self.demand {
-            router.attach_video_demand(manager);
+            router.attach_route_demand(manager);
         }
         // Atomic sets (#308) pick their adoption tick after the clock's last
         // composed tick: a wait-free atomic load, never a lock on the clock.

@@ -641,6 +641,66 @@ enum Fed {
     Refused,
 }
 
+/// The demand worker owns the leases. Mark and sweep the distinct names
+/// here without allocating a new list or waking the worker on steady ticks.
+pub(crate) struct RouteAudioDemand {
+    set: multiview_engine::ConsumerSet<multiview_compositor::pipeline::Nv12Image>,
+    owners: HashMap<Arc<str>, bool>,
+    changed: bool,
+}
+
+impl RouteAudioDemand {
+    pub(crate) fn new(
+        manager: &multiview_engine::DemandManager<multiview_compositor::pipeline::Nv12Image>,
+    ) -> Self {
+        Self {
+            set: manager.consumer_set(
+                multiview_engine::ConsumerClass::AudioRoute,
+                multiview_engine::Rails::AUDIO,
+            ),
+            owners: HashMap::new(),
+            changed: false,
+        }
+    }
+
+    fn mark(&mut self, source: &AudioSource) {
+        let id = match source {
+            AudioSource::Source(id) | AudioSource::Track { input: id, .. } => id,
+            AudioSource::Program | AudioSource::Preview | AudioSource::Silence => return,
+        };
+        if let Some(mark) = self.owners.get_mut(id.as_str()) {
+            *mark = true;
+        } else {
+            self.owners.insert(Arc::from(id.as_str()), true);
+            self.changed = true;
+        }
+    }
+
+    fn publish(&mut self) {
+        let count = self.owners.len();
+        self.owners.retain(|_, marked| std::mem::take(marked));
+        if std::mem::take(&mut self.changed) || self.owners.len() != count {
+            let label: Arc<str> = "output-audio".into();
+            self.set.publish(
+                self.owners
+                    .keys()
+                    .map(|id| multiview_engine::SetItem {
+                        id: Arc::clone(id),
+                        label: Arc::clone(&label),
+                        size: None,
+                    })
+                    .collect(),
+            );
+        }
+    }
+}
+
+impl Drop for RouteAudioDemand {
+    fn drop(&mut self) {
+        self.set.publish(Vec::new());
+    }
+}
+
 /// The routed-audio manager, owned by the router on the bake consumer.
 pub(crate) struct RoutedAudio {
     config: AudioEncodeConfig,
@@ -670,6 +730,46 @@ pub(crate) struct RoutedAudio {
 }
 
 impl RoutedAudio {
+    /// The next choice can need an input before its encoder has opened.
+    /// Conversely a landed take can still read the previous input in a fade.
+    pub(crate) fn publish_demand<'a>(
+        &self,
+        demand: &mut RouteAudioDemand,
+        pending: impl Iterator<Item = (usize, &'a PictureBus, Option<&'a AudioChoice>)>,
+    ) {
+        for (index, bus, choice) in pending {
+            if let Some(output) = self.outputs.get(index).filter(|o| !o.inert) {
+                demand.mark(&choice.unwrap_or(&output.choice).resolve(bus));
+            }
+        }
+        for steady in self.steady.values() {
+            demand.mark(&steady.source);
+        }
+        for output in self.outputs.iter().filter(|o| !o.inert) {
+            if let Some(source) = &output.pending_change {
+                demand.mark(source);
+            }
+            if let Some(retry) = &output.retry {
+                demand.mark(&retry.source);
+            }
+            for bus in output
+                .bus
+                .iter()
+                .chain(output.staged.iter().map(|s| &s.bus))
+            {
+                demand.mark(&bus.current);
+                if let Some(fade) = &bus.fade {
+                    demand.mark(&fade.from);
+                    demand.mark(&fade.to);
+                }
+                if let Some(queued) = &bus.queued {
+                    demand.mark(queued);
+                }
+            }
+        }
+        demand.publish();
+    }
+
     /// Resolve `media_player` aliases to their player's strip (ADR-M012).
     pub(crate) fn set_aliases(&mut self, aliases: ChannelAliases) {
         self.aliases = Some(aliases);

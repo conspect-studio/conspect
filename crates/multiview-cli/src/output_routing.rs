@@ -1635,6 +1635,7 @@ pub struct OutputRouter {
     cfg: RouterConfig,
     aux: AuxWiring,
     video_demand: Option<RouteVideoDemand>,
+    audio_demand: Option<crate::routing_audio::RouteAudioDemand>,
     takes: Receiver<RouterMsg>,
     reformats: Receiver<Reformat>,
     /// Whether this run has a reformat opener (else `restart-required`).
@@ -1905,6 +1906,7 @@ impl OutputRouter {
             cfg,
             aux,
             video_demand: None,
+            audio_demand: None,
             takes,
             reformats,
             can_reformat,
@@ -2460,6 +2462,19 @@ impl OutputRouter {
         self.check_aux(tick, dispatcher);
         self.linger(tick, dispatcher);
         self.sync_feeds();
+        if let (Some(audio), Some(demand)) = (&self.audio, &mut self.audio_demand) {
+            audio.publish_demand(
+                demand,
+                self.outputs.iter().enumerate().filter_map(|(i, output)| {
+                    let take = &output.pending.as_ref()?.take;
+                    Some((
+                        i,
+                        take.bus.as_ref().unwrap_or(&output.bus),
+                        take.audio.as_ref(),
+                    ))
+                }),
+            );
+        }
         self.reconcile_clean();
         self.sync_live_keys(dispatcher);
         self.tag_keys(dispatcher);
@@ -4507,7 +4522,7 @@ impl OutputRouter {
         self.dirty = true;
     }
 
-    pub(crate) fn attach_video_demand(
+    pub(crate) fn attach_route_demand(
         &mut self,
         manager: &multiview_engine::DemandManager<Nv12Image>,
     ) {
@@ -4515,6 +4530,7 @@ impl OutputRouter {
             multiview_engine::ConsumerClass::VideoRoute,
             multiview_engine::Rails::VIDEO,
         )));
+        self.audio_demand = Some(crate::routing_audio::RouteAudioDemand::new(manager));
     }
 
     /// Publish the composing layouts' cells for the decoders (§2.4 aux

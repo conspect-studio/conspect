@@ -17,6 +17,107 @@ use crate::pipeline::{Pipeline, SendPolicy, StreamTestParams, TestSinkOutcome, T
 use crate::routing_aux::PictureBus;
 
 #[test]
+fn independent_output_audio_wakes_only_audio_and_releases_after_the_fade() {
+    let run = cold_audio_take("route_pcm", false);
+    assert_eq!(run.outputs[0], run.outputs[1]);
+}
+
+#[test]
+fn linked_cell_take_wakes_both_rails_until_audio_breaks_away() {
+    let run = cold_audio_take("route_av", true);
+    assert_eq!(pts_of(&run.outputs[0]), pts_of(&run.outputs[1]));
+}
+
+fn cold_audio_take(prefix: &'static str, linked: bool) -> Run {
+    use multiview_engine::Rails;
+    let template = format!("{AUDIO_CONFIG}\n[[sources]]\nid = \"@_idle\"\nkind = \"bars\"\nactivation = \"on_demand\"\n");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = drive_prepared(
+        &template,
+        true,
+        false,
+        prefix,
+        210,
+        move |pipeline| {
+            pipeline.enable_program_audio();
+            tx.send(pipeline.demand()).unwrap();
+        },
+        move |slot| {
+            let manager = rx.recv().unwrap();
+            let handle = wait_for("routing", Duration::from_secs(10), || slot.load());
+            let outcomes = handle.outcomes().unwrap();
+            let id = format!("{prefix}_idle");
+            let id = id.as_str();
+            let take_audio = |op: &str, bus, choice| {
+                handle
+                    .try_take(OutputTake {
+                        operation_id: op.into(),
+                        output_index: 1,
+                        bus,
+                        audio: Some(choice),
+                        principal: "operator".into(),
+                    })
+                    .unwrap();
+                let outcome = wait_for(op, Duration::from_secs(6), || outcomes.try_recv().ok());
+                assert_eq!(outcome.outcome, TakeResult::Applied);
+            };
+            wait_ticks(&handle, 10);
+            assert_eq!(manager.status(id).consumers, Vec::new());
+            if linked {
+                let bus = PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                    address: multiview_config::CellFeed {
+                        layout: "aux".into(),
+                        cell: "left".into(),
+                    },
+                    input: id.into(),
+                });
+                take_audio("linked", Some(bus), super::AudioChoice::Follow);
+            } else {
+                take_audio("audio-only", None, super::AudioChoice::Source(id.into()));
+            }
+            wait_ticks(&handle, 50);
+            assert_eq!(
+                manager.status(id).wanted,
+                if linked { Rails::ALL } else { Rails::AUDIO }
+            );
+            assert_eq!(
+                manager.status(id).consumers.len(),
+                if linked { 2 } else { 1 }
+            );
+            take_audio("back", None, super::AudioChoice::Program);
+            wait_for("released", Duration::from_secs(3), || {
+                (!manager.status(id).wanted.audio).then_some(())
+            });
+            assert_eq!(manager.status(id).wanted.video, linked);
+            assert_eq!(manager.status(id).consumers.len(), usize::from(linked));
+        },
+    );
+    assert_eq!(pts_of(&run.outputs[0]), (0..210).collect::<Vec<_>>());
+    let peak = |output: usize| {
+        decode_audio(&run.audio[output])
+            .iter()
+            .map(|(_, samples)| rms(samples))
+            .fold(0.0_f32, f32::max)
+    };
+    assert!(peak(0) < 0.001, "the new strip must not leak into Program");
+    assert!(
+        peak(1) > 0.02,
+        "the selected output carries real tone, not just a lease"
+    );
+    for packets in &run.audio {
+        assert!(packets.len() > 300);
+        assert!(decode_audio(&packets[packets.len() - 10..])
+            .iter()
+            .skip(2)
+            .all(|(_, samples)| rms(samples) < 0.001));
+        assert!(packets
+            .windows(2)
+            .all(|pair| pair[1].pts().unwrap() - pair[0].pts().unwrap() == 1024));
+    }
+    run
+}
+
+#[test]
 fn a_cell_take_wakes_an_idle_owner_without_a_program_placement() {
     const TICKS: u64 = 250;
     let template = format!(
