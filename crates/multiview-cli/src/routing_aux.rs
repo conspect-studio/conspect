@@ -660,6 +660,55 @@ struct SharedLayoutRender {
     frames: Vec<Option<Arc<Nv12Image>>>,
 }
 
+/// A slot owns its metadata storage across ticks, but no image survives the
+/// compose pass here. Each bake retains just its own required probe frames.
+#[derive(Default)]
+struct LayoutRenderSlot {
+    active: Option<SharedLayoutRender>,
+    states: Vec<(Arc<str>, multiview_core::traits::SourceState)>,
+    frames: Vec<Option<Arc<Nv12Image>>>,
+}
+
+impl LayoutRenderSlot {
+    fn release(&mut self) {
+        if let Some(mut render) = self.active.take() {
+            render.states.clear();
+            render.frames.clear();
+            self.states = render.states;
+            self.frames = render.frames;
+        }
+    }
+
+    fn publish(&mut self, canvas: &crate::aux_layout::LayoutCanvas, picture: &Arc<Nv12Image>) {
+        self.release();
+        self.states.extend_from_slice(canvas.cell_states());
+        self.frames.extend_from_slice(canvas.cell_frames());
+        self.active = Some(SharedLayoutRender {
+            body: Arc::clone(canvas.layout()),
+            picture: Arc::clone(picture),
+            states: std::mem::take(&mut self.states),
+            frames: std::mem::take(&mut self.frames),
+        });
+    }
+
+    fn reuse(&mut self, samples: &TickSamples, needs_frames: bool) -> Option<&SharedLayoutRender> {
+        let render = self.active.as_mut()?;
+        if needs_frames && render.frames.is_empty() {
+            // A clean producer kept no probes. Recover the exact observations
+            // that drew its cells, including repeated sources and NoSignal.
+            // Never re-read a store, substitute a slate, or guess a missing row.
+            for (id, _) in &render.states {
+                let Some(read) = samples.0.get(id) else {
+                    render.frames.clear();
+                    return None;
+                };
+                render.frames.push(read.frame().cloned());
+            }
+        }
+        shared_render_metadata_ok(render, needs_frames).then_some(render)
+    }
+}
+
 struct FittedPicture {
     output: std::sync::Weak<AuxFrame>,
     tick: u64,
@@ -702,7 +751,7 @@ fn same_layout_render(
 struct LayoutRenderPlan {
     feeds: Vec<Option<usize>>,
     mixer: Vec<Option<usize>>,
-    renders: Vec<Option<SharedLayoutRender>>,
+    renders: Vec<LayoutRenderSlot>,
 }
 
 impl LayoutRenderPlan {
@@ -733,7 +782,7 @@ impl LayoutRenderPlan {
             .into_iter()
             .map(|(_, count)| {
                 (count > 1).then(|| {
-                    renders.push(None);
+                    renders.push(LayoutRenderSlot::default());
                     renders.len() - 1
                 })
             })
@@ -996,6 +1045,15 @@ impl AuxState {
         Ok(())
     }
 
+    /// Drop cache references to decoder and canvas surfaces before any bake.
+    /// Reuse the allocations, bounded by the active render groups and sources.
+    fn finish_compose(&mut self) {
+        for slot in &mut self.layout_plan.renders {
+            slot.release();
+        }
+        self.samples.0.clear();
+    }
+
     fn tick(&mut self, inputs: &AuxInputs, tick: AuxTick) {
         if self.last_window.is_some_and(|last| last >= tick.index) {
             return;
@@ -1063,9 +1121,7 @@ impl AuxState {
         if let Some(set) = &me {
             self.compose_me_layouts(inputs, tick, set);
         }
-        // Release the sampled decoder surfaces before any overlay work. Keep
-        // only the map allocation, bounded by the largest active source set.
-        self.samples.0.clear();
+        self.finish_compose();
         #[cfg(feature = "overlay")]
         self.bake_layouts(inputs, tick, preview.as_deref());
         if let Some(set) = me.filter(|_| delayed_reads) {
@@ -1106,7 +1162,6 @@ impl AuxState {
         }
         #[cfg(feature = "overlay")]
         self.refresh_wanted(inputs);
-        self.layout_plan.renders.fill_with(|| None);
     }
 
     fn publish_input(
@@ -1345,11 +1400,10 @@ impl AuxState {
                     false
                 }
             };
-            let cached =
-                slot.and_then(|i| self.layout_plan.renders.get(i).and_then(Option::as_ref));
-            let picture = if let Some(render) =
-                cached.filter(|r| shared_render_metadata_ok(r, needs_frames))
-            {
+            let cached = slot
+                .and_then(|i| self.layout_plan.renders.get_mut(i))
+                .and_then(|target| target.reuse(&self.samples, needs_frames));
+            let picture = if let Some(render) = cached {
                 canvas.use_shared_render(&render.states, &render.frames);
                 canvas.note_shared_render();
                 Arc::clone(&render.picture)
@@ -1361,12 +1415,7 @@ impl AuxState {
                     continue; // every buffer in use downstream: the store holds
                 };
                 if let Some(target) = slot.and_then(|i| self.layout_plan.renders.get_mut(i)) {
-                    *target = Some(SharedLayoutRender {
-                        body: Arc::clone(&entry.body),
-                        picture: Arc::clone(&picture),
-                        states: canvas.cell_states().to_vec(),
-                        frames: canvas.cell_frames().to_vec(),
-                    });
+                    target.publish(canvas, &picture);
                 }
                 picture
             };
@@ -1433,8 +1482,8 @@ impl AuxState {
             return; // a layout for another canvas size: never composed (hold)
         };
         let cached = slot
-            .and_then(|i| self.layout_plan.renders.get(i).and_then(Option::as_ref))
-            .filter(|r| {
+            .and_then(|i| self.layout_plan.renders.get_mut(i))
+            .and_then(|target| {
                 #[cfg(feature = "overlay")]
                 let needs_frames = entry
                     .bake
@@ -1442,7 +1491,7 @@ impl AuxState {
                     .is_some_and(crate::aux_overlays::LayoutOverlayBake::wants_frames);
                 #[cfg(not(feature = "overlay"))]
                 let needs_frames = false;
-                shared_render_metadata_ok(r, needs_frames)
+                target.reuse(&self.samples, needs_frames)
             });
         let picture = if let Some(render) = cached {
             canvas.use_shared_render(&render.states, &render.frames);
@@ -1459,12 +1508,7 @@ impl AuxState {
             };
             feed.slot.record_layout(before, canvas.counters());
             if let Some(target) = slot.and_then(|i| self.layout_plan.renders.get_mut(i)) {
-                *target = Some(SharedLayoutRender {
-                    body: Arc::clone(&layout.body),
-                    picture: Arc::clone(&picture),
-                    states: canvas.cell_states().to_vec(),
-                    frames: canvas.cell_frames().to_vec(),
-                });
+                target.publish(canvas, &picture);
             }
             picture
         };
@@ -2575,6 +2619,56 @@ mod tests {
     }
 
     #[test]
+    fn probe_recovery_preserves_cell_order_and_releases_images_not_storage() {
+        use multiview_core::traits::SourceState;
+        let body = wall_body(
+            1,
+            vec![
+                cell(0., 0., 0.5, 0.5, "cam"),
+                cell(0.5, 0., 0.5, 0.5, "missing"),
+                cell(0., 0.5, 0.5, 0.5, "cam"),
+            ],
+        );
+        let probe = Arc::new(gradient(64, 64, canvas().color));
+        let store = TileStore::with_defaults("cam");
+        store.publish_arc(Arc::clone(&probe), tick(0).pts);
+        let mut samples = TickSamples::default();
+        samples
+            .0
+            .insert(Arc::from("cam"), store.read_at(tick(0).pts));
+        let refs = Arc::strong_count(&probe);
+        let mut slot = LayoutRenderSlot {
+            active: Some(SharedLayoutRender {
+                body,
+                picture: Arc::new(gradient(64, 64, canvas().color)),
+                states: vec![
+                    (Arc::from("cam"), SourceState::Live),
+                    (Arc::from("missing"), SourceState::NoSignal),
+                    (Arc::from("cam"), SourceState::Live),
+                ],
+                frames: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        assert!(slot.reuse(&samples, true).is_none());
+        assert_eq!(Arc::strong_count(&probe), refs);
+        samples.0.insert(
+            Arc::from("missing"),
+            multiview_framestore::TileRead::NoSignal,
+        );
+        let render = slot.reuse(&samples, true).unwrap();
+        let [Some(first), None, Some(last)] = render.frames.as_slice() else {
+            panic!("incorrect probe order")
+        };
+        assert!(Arc::ptr_eq(first, &probe) && Arc::ptr_eq(last, &probe));
+        let storage = render.frames.as_ptr();
+        slot.release();
+        assert_eq!(Arc::strong_count(&probe), refs);
+        assert_eq!(slot.frames.as_ptr(), storage);
+        assert!(slot.reuse(&samples, true).is_none());
+    }
+
+    #[test]
     fn clean_first_render_cannot_supply_missing_frames_to_flags_bake() {
         let body = wall_body(1, vec![cell(0., 0., 0.5, 0.5, "cam")]);
         let clean = SharedLayoutRender {
@@ -3238,6 +3332,48 @@ codec = "h264"
                 AuxFeed::new(PictureBus::Layout(LayoutRef::new(Arc::new(body))))
             })
             .collect()
+    }
+
+    #[cfg(feature = "overlay")]
+    #[test]
+    fn clean_first_sibling_supplies_one_render_to_a_flags_bake() {
+        use crate::aux_overlays::tests as fx;
+        let (stores, _keep) = fx::stores(&[], 1920, 1080);
+        let feed = |id: &str, layers| {
+            let mut body = fx::newsone(layers, 1920, 1080);
+            Arc::make_mut(&mut body).id = id.into();
+            AuxFeed::new(PictureBus::Layout(LayoutRef::new(body)))
+        };
+        let clean = feed("clean", multiview_config::LayoutOverlays::none());
+        let flagged = feed(
+            "flags",
+            multiview_config::LayoutOverlays {
+                flags: true,
+                tally: true,
+                ..multiview_config::LayoutOverlays::none()
+            },
+        );
+        let (tx, handle) = spawn_baking(
+            vec![clean.clone(), flagged.clone()],
+            stores,
+            crate::wallclock::WallClockSource::system(),
+        );
+        for i in 0..3 {
+            tx.offer(tick(i));
+            assert!(wait_for(|| flagged
+                .slot
+                .latest
+                .load()
+                .is_some_and(|f| f.tick == i)));
+            let work = flagged.slot.work().unwrap();
+            assert_eq!(work.reused, i + 1);
+            assert_eq!(work.baked, i + 1);
+            assert_ne!(
+                clean.slot.latest.load().unwrap().frame.y_plane(),
+                flagged.slot.latest.load().unwrap().frame.y_plane()
+            );
+        }
+        assert!(!handle.failed.load(Ordering::Acquire));
     }
 
     /// Parallel bakes (overlay builds): two routed layouts with overlays,
