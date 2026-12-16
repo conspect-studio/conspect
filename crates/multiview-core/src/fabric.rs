@@ -1,0 +1,226 @@
+//! Typed logical media addresses and control-plane dependency compiler.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU16;
+
+/// Broad routing class. The track carries the stable stream identifier, not its demux index.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Plane {
+    /// Moving or still pictures.
+    Video,
+    /// A sound programme or discrete track.
+    Audio,
+    /// Caption or subtitle cues.
+    Subtitle,
+    /// Discrete timed messages, including splice cues.
+    Event,
+    /// Associated timed data, including KLV.
+    Metadata,
+    /// Timecode values, not a clock authority.
+    Timecode,
+}
+
+/// The requested signal, independent of its physical device or representation owner.
+#[derive(Debug, Clone, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Tap {
+    /// Resolve to the cheapest equivalent that meets the consumer's contract.
+    #[default]
+    Auto,
+    /// Original incoming packets.
+    Original,
+    /// Formatted signal before encoding.
+    Formatted,
+    /// Actual compressed bitstream.
+    Encoded,
+    /// Explicit representation selected from the producer inventory.
+    Derived {
+        /// Stable representation key, scoped to this producer and track.
+        key: String,
+    },
+}
+
+/// Producer identity. A cell is scoped by its instance, never its template.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Producer {
+    /// Live input, generator or VT channel.
+    Source {
+        /// Source registry key.
+        id: String,
+    },
+    /// Output service.
+    Output {
+        /// Output registry key.
+        id: String,
+    },
+    /// Rendered layout instance.
+    Layout {
+        /// Instance key.
+        id: String,
+    },
+    /// Input to an individual cell before placement.
+    Cell {
+        /// Instance key.
+        layout: String,
+        /// Cell key.
+        cell: String,
+    },
+    /// Program, Preview or Clean.
+    Mixer {
+        /// Mixer bus key.
+        id: String,
+    },
+    /// A registered history producer. Only trusted graph construction may introduce this node.
+    Delay {
+        /// Frame-store key.
+        id: String,
+        /// Committed ticks of history.
+        ticks: NonZeroU16,
+    },
+}
+
+/// Wire address. Physical placement and transient frame generations never affect this key.
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bus {
+    /// Origin namespace; `local` is relative to this engine.
+    pub node: String,
+    /// Signal owner.
+    pub producer: Producer,
+    /// Stream family.
+    pub plane: Plane,
+    /// None selects the default track of this family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<String>,
+    /// Stage of this track.
+    #[serde(default)]
+    pub tap: Tap,
+}
+
+impl Bus {
+    /// Automatic local selection.
+    pub fn local(producer: Producer, plane: Plane) -> Self {
+        Self {
+            node: "local".into(),
+            producer,
+            plane,
+            track: None,
+            tap: Tap::Auto,
+        }
+    }
+}
+
+/// Validation failures before graph publication.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, thiserror::Error)]
+pub enum GraphError {
+    /// No implicit conversion between media classes.
+    #[error("incompatible media planes")]
+    Plane,
+    /// An instantaneous path reaches itself.
+    #[error("feedback requires an explicit delay on every cycle")]
+    Feedback,
+}
+
+/// Control-plane dependency graph of resolved, authorized taps. Not a frame cache.
+#[derive(Debug, Default)]
+pub struct Graph(BTreeMap<Bus, BTreeSet<Bus>>);
+
+impl Graph {
+    /// Add a dependency once, even when a consumer uses the same signal repeatedly.
+    pub fn connect(&mut self, consumer: &Bus, input: &Bus) -> Result<(), GraphError> {
+        if consumer.plane != input.plane {
+            return Err(GraphError::Plane);
+        }
+        self.0.entry(input.clone()).or_default();
+        self.0
+            .entry(consumer.clone())
+            .or_default()
+            .insert(input.clone());
+        Ok(())
+    }
+
+    /// Inputs before consumers. History reads have no current-tick dependencies;
+    /// their writers run after this pass. Iterative to avoid input-dependent stack depth.
+    pub fn order(&self) -> Result<Vec<&Bus>, GraphError> {
+        let mut users = BTreeMap::<&Bus, Vec<&Bus>>::new();
+        let mut pending = BTreeMap::new();
+        let mut ready = BTreeSet::new();
+        for (bus, inputs) in &self.0 {
+            if inputs.is_empty() || matches!(bus.producer, Producer::Delay { .. }) {
+                ready.insert(bus);
+            } else {
+                pending.insert(bus, inputs.len());
+                for input in inputs {
+                    users.entry(input).or_default().push(bus);
+                }
+            }
+        }
+        let mut result = Vec::with_capacity(self.0.len());
+        while let Some(bus) = ready.pop_first() {
+            result.push(bus);
+            for user in users.remove(bus).unwrap_or_default() {
+                if let Some(count) = pending.get_mut(user) {
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.insert(user);
+                    }
+                }
+            }
+        }
+        if result.len() == self.0.len() {
+            Ok(result)
+        } else {
+            Err(GraphError::Feedback)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tap(id: &str) -> Bus {
+        Bus::local(Producer::Layout { id: id.into() }, Plane::Video)
+    }
+
+    #[test]
+    fn feedback_needs_real_history_on_every_cycle() {
+        let (a, b, c) = (tap("a"), tap("b"), tap("c"));
+        let mut g = Graph::default();
+        g.connect(&a, &b).unwrap();
+        g.connect(&b, &c).unwrap();
+        let delay = Bus::local(
+            Producer::Delay {
+                id: "d".into(),
+                ticks: 1.try_into().unwrap(),
+            },
+            Plane::Video,
+        );
+        g.connect(&c, &delay).unwrap();
+        g.connect(&delay, &a).unwrap();
+        let order = g.order().unwrap();
+        assert_eq!(order, [&delay, &c, &b, &a]);
+        g.connect(&c, &b).unwrap();
+        assert_eq!(g.order(), Err(GraphError::Feedback));
+    }
+
+    #[test]
+    fn scope_track_and_plane_are_part_of_identity() {
+        let a = tap("a");
+        let mut b = a.clone();
+        b.node = "remote".into();
+        let mut g = Graph::default();
+        g.connect(&a, &b).unwrap();
+        g.connect(&a, &b).unwrap();
+        b.track = Some("v2".into());
+        g.connect(&a, &b).unwrap();
+        b.plane = Plane::Audio;
+        assert_eq!(g.connect(&a, &b), Err(GraphError::Plane));
+        assert_eq!(g.order().unwrap().len(), 3);
+        let json = serde_json::to_string(&b).unwrap();
+        assert_eq!(serde_json::from_str::<Bus>(&json).unwrap(), b);
+    }
+}
