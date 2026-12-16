@@ -1464,52 +1464,63 @@ fn class_priority(class: ConsumerClass, overrides: &BTreeMap<ConsumerClass, i64>
 }
 
 fn schedule_sources<T>(
-    book: &Book<T>,
+    book: &mut Book<T>,
     config: &DemandConfig,
     now: Instant,
-    mut can_retry: impl FnMut(&str, &Entry<T>) -> bool,
-) -> Vec<ScheduledSource> {
-    let mut schedule: Vec<_> = book
-        .entries
-        .iter()
-        .filter(|(id, entry)| {
-            let target = entry.wanted();
-            let has_start = !entry.running.covers(target) || entry.restart;
-            let below_retry_cap = config.retry_cap.is_none_or(|cap| entry.failures < cap);
-            has_start
-                && entry.not_before.is_none_or(|deadline| deadline <= now)
-                && below_retry_cap
-                && can_retry(id, entry)
-                && !entry.in_flight
-        })
-        .map(|(id, entry)| {
-            let classes: BTreeSet<_> = entry.leases.values().map(|lease| lease.tag.class).collect();
-            let priority = classes
-                .iter()
-                .map(|class| class_priority(*class, &config.priorities))
-                .max()
-                .unwrap_or(config.default_priority);
-            let protected = classes.iter().any(|class| {
-                matches!(
+    mut movement: impl FnMut(&Arc<str>, &mut Entry<T>) -> Option<(Rails, Option<u32>)>,
+) -> Vec<(ScheduledSource, Rails)> {
+    let mut schedule = Vec::new();
+    for (id, entry) in &mut book.entries {
+        let Some((target, cap)) = movement(id, entry) else {
+            continue;
+        };
+        if entry.in_flight || entry.not_before.is_some_and(|at| at > now) {
+            continue;
+        }
+        let starting = !entry.running.covers(target);
+        if starting && exhausted(entry, cap.or(config.retry_cap)) {
+            continue;
+        }
+        // Only retained guarantees need a set; ordinary starts compute
+        // priority directly from leases without allocating class records.
+        let mut classes = BTreeSet::new();
+        let mut priority = config.default_priority;
+        let mut reserve_priority = config.default_priority;
+        let mut protected = false;
+        if starting && !entry.leases.is_empty() {
+            priority = i64::MIN;
+            reserve_priority = i64::MAX;
+            let mut guaranteed: Option<i64> = None;
+            for lease in entry.leases.values() {
+                let class = lease.tag.class;
+                let rank = class_priority(class, &config.priorities);
+                priority = priority.max(rank);
+                reserve_priority = reserve_priority.min(rank);
+                protected |= matches!(
                     class,
                     ConsumerClass::Manual | ConsumerClass::Keyer | ConsumerClass::AlwaysOn
-                )
-            });
-            let reserve_priority = classes
-                .iter()
-                .map(|class| class_priority(*class, &config.priorities))
-                .min()
-                .unwrap_or(priority);
+                );
+                if config.guarantees.get(&class).is_some_and(|n| *n > 0) {
+                    classes.insert(class);
+                    guaranteed = Some(guaranteed.map_or(rank, |previous| previous.max(rank)));
+                }
+            }
+            // Otherwise a low-priority co-consumer can make two shared
+            // sources reserve the last slot against each other forever.
+            reserve_priority = guaranteed.unwrap_or(reserve_priority);
+        }
+        schedule.push((
             ScheduledSource {
                 id: Arc::clone(id),
                 priority,
                 protected,
                 classes,
                 reserve_priority,
-            }
-        })
-        .collect();
-    schedule.sort_by(|a, b| {
+            },
+            target,
+        ));
+    }
+    schedule.sort_unstable_by(|(a, _), (b, _)| {
         b.protected
             .cmp(&a.protected)
             .then_with(|| b.priority.cmp(&a.priority))
@@ -1552,7 +1563,7 @@ fn reservation_blocks(
             }
             limit.saturating_sub(in_use.get(class).copied().unwrap_or(0))
         })
-        .sum();
+        .fold(0usize, usize::saturating_add);
     reserved_remaining > 0
         && slots_used.saturating_add(reserved_remaining) >= config.max_concurrent_starts.max(1)
 }
@@ -1754,43 +1765,6 @@ impl<T: Send + Sync + 'static> Inner<T> {
         next
     }
 
-    // Eligibility for a reserved START is not eligibility for a lifecycle pass.
-    // Running sources still need health checks and stops, and sources in
-    // backoff must arm their next wake even if no new lease ever arrives.
-    fn lifecycle_schedule(
-        &self,
-        book: &Book<T>,
-        now: Instant,
-    ) -> (Vec<ScheduledSource>, BTreeSet<ConsumerClass>) {
-        let mut schedule = schedule_sources(book, &self.config, now, |id, entry| {
-            self.driver
-                .bounds(id)
-                .retry_cap
-                .is_none_or(|cap| entry.failures < cap)
-        });
-        let active = schedule
-            .iter()
-            .flat_map(|s| s.classes.iter().copied())
-            .collect();
-        if schedule.len() < book.entries.len() {
-            let selected: std::collections::HashSet<_> =
-                schedule.iter().map(|s| Arc::clone(&s.id)).collect();
-            schedule.extend(
-                book.entries
-                    .keys()
-                    .filter(|id| !selected.contains(*id))
-                    .map(|id| ScheduledSource {
-                        id: Arc::clone(id),
-                        classes: BTreeSet::new(),
-                        protected: false,
-                        priority: self.config.default_priority,
-                        reserve_priority: self.config.default_priority,
-                    }),
-            );
-        }
-        (schedule, active)
-    }
-
     /// One pass over active sources. Returns the next wake-up.
     fn step(self: &Arc<Self>, now: Instant) -> Option<Instant> {
         self.step_inner(now)
@@ -1831,31 +1805,27 @@ impl<T: Send + Sync + 'static> Inner<T> {
             // the cap no new start may add another (review R2-03).
             let mut opens = self.open_budget(&book);
             let warm_sources = lock(&self.warm_sources);
-            let (schedule, active_classes) = self.lifecycle_schedule(&book, now);
-            let mut reserved_in_use = reserved_slots(&book);
-            for scheduled in schedule {
-                let id = Arc::clone(&scheduled.id);
-                let Some(entry) = book.entries.get_mut(&id) else {
-                    continue;
-                };
+            // Resolve lifecycle once, before ranking. A held, unsupported,
+            // backing-off or exhausted rail never consumes a reservation.
+            let schedule = schedule_sources(&mut book, config, now, |id, entry| {
                 let asked = entry.wanted();
                 let desired = if entry.close_now {
                     Rails::NONE
-                } else if warm_sources.contains(&*id) {
+                } else if warm_sources.contains(id.as_ref()) {
                     asked.union(entry.warmed)
                 } else {
                     asked
                 };
-                let wanted = self.driver.resolve(&id, desired);
-                let bounds = self.driver.bounds(&id);
+                let wanted = self.driver.resolve(id, desired);
+                let bounds = self.driver.bounds(id);
                 if !entry.running.is_empty() && !entry.in_flight {
-                    self.check_health(&id, entry, now);
+                    self.check_health(id, entry, now);
                     sooner(now + config.health_period);
                 }
                 if entry.in_flight {
-                    continue;
+                    return None;
                 }
-                if !warm_sources.contains(&*id) {
+                if !warm_sources.contains(id.as_ref()) {
                     entry.warmed = Rails::NONE;
                 }
                 let close_after = if entry.close_now {
@@ -1868,7 +1838,7 @@ impl<T: Send + Sync + 'static> Inner<T> {
                         if let Some(at) = deadline {
                             sooner(at);
                         }
-                        continue;
+                        return None;
                     }
                     Desired::Move(target) => target,
                 };
@@ -1878,8 +1848,25 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 // Backoff gates every move: a failed stop must not spin either.
                 if let Some(at) = entry.not_before.filter(|at| *at > now) {
                     sooner(at);
-                    continue;
+                    return None;
                 }
+                Some((target, bounds.retry_cap))
+            });
+            drop(warm_sources);
+            let active_classes = schedule
+                .iter()
+                .flat_map(|(s, _)| s.classes.iter().copied())
+                .collect();
+            let mut reserved_in_use = if config.guarantees.is_empty() {
+                BTreeMap::new()
+            } else {
+                reserved_slots(&book)
+            };
+            for (scheduled, target) in schedule {
+                let id = &scheduled.id;
+                let Some(entry) = book.entries.get_mut(id) else {
+                    continue;
+                };
                 // Stops share a thread bound: 500 last-releases at once must not
                 // mean 500 threads. A deferred move runs when one finishes.
                 if in_flight >= thread_limit {
@@ -1896,9 +1883,7 @@ impl<T: Send + Sync + 'static> Inner<T> {
                     ) {
                         continue;
                     }
-                    let cap = bounds.retry_cap.or(config.retry_cap);
-                    if !opens.admit(&id, entry)
-                        || !admit_start(entry, cap, &mut slots_used, config, now)
+                    if !opens.admit(id, entry) || !admit_start(entry, &mut slots_used, config, now)
                     {
                         continue;
                     }
@@ -1913,16 +1898,16 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 in_flight += 1;
                 entry.in_flight = true;
                 entry.booted = false;
-                let deadline = now + self.start_timeout(&id);
+                let deadline = now + self.start_timeout(id);
                 entry.open_deadline = starting.then_some(deadline);
                 if starting {
                     sooner(deadline);
                 }
                 // The readiness baseline is taken before the start runs, so
                 // media published during the start call counts (review DMD-07).
-                let baseline = self.driver.progress(&id, target);
+                let baseline = self.driver.progress(id, target);
                 launches.push(Launch {
-                    id: Arc::clone(&id),
+                    id: scheduled.id,
                     from: entry.running,
                     to: target,
                     restarting: entry.restart,
@@ -2231,15 +2216,8 @@ impl<T: Send + Sync + 'static> Inner<T> {
 }
 
 /// Gate one start: the kind's retry cap (stay failed, no further attempts,
-/// until a new consumer, an operator Start or an edit), then a start slot.
-/// On admission, a start from nothing opens a new generation.
-fn admit_start<T>(
-    entry: &mut Entry<T>,
-    cap: Option<u32>,
-    slots_used: &mut usize,
-    config: &DemandConfig,
-    now: Instant,
-) -> bool {
+/// until a new consumer, an operator Start or an edit).
+fn exhausted<T>(entry: &mut Entry<T>, cap: Option<u32>) -> bool {
     if cap.is_some_and(|cap| entry.failures >= cap) {
         if !entry.gave_up {
             entry.gave_up = true;
@@ -2248,8 +2226,18 @@ fn admit_start<T>(
                 entry.failures
             ));
         }
-        return false;
+        return true;
     }
+    false
+}
+
+/// On admission, a start from nothing opens a new generation.
+fn admit_start<T>(
+    entry: &mut Entry<T>,
+    slots_used: &mut usize,
+    config: &DemandConfig,
+    now: Instant,
+) -> bool {
     if *slots_used >= config.max_concurrent_starts.max(1) {
         return false;
     }
@@ -2643,8 +2631,22 @@ mod tests {
         book.entries.insert(Arc::from("auto"), entry);
         let mut cfg = config(0);
         cfg.retry_cap = Some(1);
-        let schedule = schedule_sources(&book, &cfg, now, |_, _| true);
+        let schedule = schedule_sources(&mut book, &cfg, now, |_, entry| {
+            Some((entry.wanted(), None))
+        });
         assert!(schedule.is_empty());
+        let entry = book.entries.get_mut("auto").unwrap();
+        entry.not_before = None;
+        entry.failures = 1;
+        let retry = schedule_sources(&mut book, &cfg, now, |_, entry| {
+            Some((entry.wanted(), Some(2)))
+        });
+        assert_eq!(retry.len(), 1, "kind overrides the global cap");
+        let exhausted = schedule_sources(&mut book, &cfg, now, |_, entry| {
+            Some((entry.wanted(), None))
+        });
+        assert!(exhausted.is_empty());
+        assert!(book.entries["auto"].gave_up);
     }
 
     fn manager(fake: &Arc<Fake>, close_after_ms: u64) -> DemandManager<u8> {
@@ -2754,6 +2756,61 @@ mod tests {
         wait("force stop clears warm retention", || {
             !manager.status("warm").running.video
         });
+        manager.shutdown();
+    }
+
+    #[test]
+    fn unavailable_guaranteed_rail_does_not_reserve_the_only_open() {
+        let fake = Arc::new(Fake::default());
+        let mut cfg = config(0);
+        cfg.max_concurrent_starts = 1;
+        cfg.guarantees.insert(ConsumerClass::LayoutCell, 1);
+        let manager = DemandManager::new(SourceRegistry::new(), fake.clone(), cfg);
+        let _silent = manager.acquire(
+            "mute-clock",
+            Rails::AUDIO,
+            ConsumerTag::new(ConsumerClass::LayoutCell, "silent"),
+            None,
+        );
+        let _preview = manager.acquire(
+            "preview",
+            Rails::VIDEO,
+            ConsumerTag::new(ConsumerClass::Preview, "p"),
+            None,
+        );
+        let before = manager.status("preview").generation;
+        manager.inner.step(Instant::now());
+        assert_eq!(manager.status("preview").generation, before + 1);
+        manager.shutdown();
+    }
+
+    #[test]
+    fn mixed_waiters_cannot_mutually_reserve_the_only_open() {
+        let fake = Arc::new(Fake::default());
+        let mut cfg = config(0);
+        cfg.max_concurrent_starts = 1;
+        cfg.guarantees.insert(ConsumerClass::LayoutCell, 1);
+        cfg.guarantees.insert(ConsumerClass::EventAutomation, 1);
+        let manager = DemandManager::new(SourceRegistry::new(), fake.clone(), cfg);
+        let mut leases = Vec::new();
+        for (id, class) in [
+            ("layout", ConsumerClass::LayoutCell),
+            ("event", ConsumerClass::EventAutomation),
+        ] {
+            for consumer in [class, ConsumerClass::Preview] {
+                leases.push(manager.acquire(
+                    id,
+                    Rails::VIDEO,
+                    ConsumerTag::new(consumer, id),
+                    None,
+                ));
+            }
+        }
+        let layout = manager.status("layout").generation;
+        let event = manager.status("event").generation;
+        manager.inner.step(Instant::now());
+        assert_eq!(manager.status("layout").generation, layout + 1);
+        assert_eq!(manager.status("event").generation, event);
         manager.shutdown();
     }
 
