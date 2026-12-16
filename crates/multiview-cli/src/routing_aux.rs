@@ -2177,10 +2177,12 @@ mod tests {
             }
         });
         let format = Some(AuxFormat::new(320, 180, OutputFit::default()));
+        let revision = std::cell::Cell::new(0_u64);
         let cell = |id: &str| {
+            revision.set(revision.get() + 1);
             AuxFeed::with_format(
                 PictureBus::Cell(multiview_control::output_routing::CellBinding {
-                    revision: crate::output_routing::next_layout_revision(),
+                    revision: revision.get(),
                     address: Arc::new(multiview_config::CellFeed {
                         layout: "show".into(),
                         cell: "left".into(),
