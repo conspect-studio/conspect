@@ -296,18 +296,21 @@ impl AuxFeed {
 }
 
 /// The stable name of a (bus, format) feed: the bus name for the canvas
-/// format (exactly as before #342), else `bus@WxH/mode/anchor`.
+/// format, otherwise a distinct namespace with the variable-length bus
+/// name last. Never parse user IDs as a format suffix. `transform:` sorts
+/// after the native cell/preview/source keys, preserving the graph's native
+/// fit ownership when an explicit format requests identical pixels.
 #[must_use]
 pub fn feed_name(bus: &PictureBus, format: Option<AuxFormat>) -> String {
     match format {
         None => bus.as_str().into_owned(),
         Some(f) => format!(
-            "{}@{}x{}/{:?}/{:?}",
-            bus.as_str(),
+            "transform:{}x{}/{:?}/{:?}:{}",
             f.width,
             f.height,
             f.fit.mode,
-            f.fit.anchor
+            f.fit.anchor,
+            bus.as_str()
         ),
     }
 }
@@ -2876,6 +2879,18 @@ mod tests {
         let other = ColorInfo::default().resolve_defaults(640, 480);
         let odd = Arc::new(gradient(640, 480, other));
         assert!(state.compose_at(&odd, c, Some(vertical())).is_none());
+    }
+
+    #[test]
+    fn a_formatted_feed_cannot_alias_a_literal_source_name() {
+        let f = vertical();
+        let literal = format!(
+            "cam@{}x{}/{:?}/{:?}",
+            f.width, f.height, f.fit.mode, f.fit.anchor
+        );
+        let named = AuxFeed::new(PictureBus::Source(literal));
+        let resized = AuxFeed::with_format(PictureBus::Source("cam".into()), Some(f));
+        assert_ne!(named.key, resized.key);
     }
 
     #[test]
