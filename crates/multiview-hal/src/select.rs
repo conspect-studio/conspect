@@ -241,6 +241,13 @@ impl PipelineDemand {
         }
     }
 
+    /// Additional payload estimated by the caller for the free-VRAM gate.
+    /// Not a reservation or a measurement of driver allocations.
+    #[must_use]
+    pub const fn predicted_pool_bytes(&self) -> u64 {
+        self.predicted_pool_bytes
+    }
+
     /// Constrain this demand to a **scanout locality**: the set of
     /// connector-owning GPUs a local display sink ([ADR-0044](../../../docs/decisions/ADR-0044.md)
     /// §3) requires the composite to be co-located with.

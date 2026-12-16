@@ -1024,6 +1024,11 @@ fn select_admission_pick(
 
     let demand =
         crate::placement::build_demand(cadence, canvas_res, tile_count, opens_encode_session);
+    tracing::info!(
+        tile_count,
+        estimated_nv12_bytes = demand.predicted_pool_bytes(),
+        "startup GPU admission: canvas-based payload estimate"
+    );
 
     // Ask the scorer for the single least-contended GPU that can host the whole
     // island. A reject (no fit / all over the headroom ceiling) → fall back to
@@ -1185,7 +1190,12 @@ fn select_live_decode_placement(
     }];
 
     // Startup baseline plus this new decode. No additional encoder session.
-    let demand = crate::placement::build_demand(cadence, canvas_res, island.tile_count + 1, false);
+    let demand = crate::placement::live_decode_demand(cadence, canvas_res, island.tile_count);
+    tracing::info!(
+        island = island.device.stable_id(),
+        estimated_nv12_bytes = demand.predicted_pool_bytes(),
+        "live GPU admission: incremental canvas-based payload estimate"
+    );
 
     match select_device(
         &candidates,
@@ -1449,6 +1459,32 @@ mod admission_target_tests {
             (false, None),
             "the un-pinnable admit's decoder open must not WANT hardware at all"
         );
+    }
+
+    #[test]
+    fn live_decode_placement_prices_only_the_incremental_surface() {
+        struct Limited(u64);
+        impl LoadSource for Limited {
+            fn poll(&self) -> Vec<DeviceLoad> {
+                let mut loads = FakeTwoGpu.poll();
+                for gpu in &mut loads {
+                    gpu.vram_total_bytes = Some(self.0);
+                    gpu.vram_used_bytes = Some(0);
+                }
+                loads
+            }
+        }
+        let place = |free| {
+            super::select_live_decode_placement(
+                &Limited(free),
+                &island(FakeTwoGpu::GPU1_UUID, 1, "1"),
+                1920,
+                1080,
+                Rational::new(25, 1),
+            )
+        };
+        assert_eq!(place(3_110_400), super::DecodePlacement::Pinned("1".into()));
+        assert_eq!(place(3_110_399), super::DecodePlacement::SoftwareOnly);
     }
 
     #[test]
