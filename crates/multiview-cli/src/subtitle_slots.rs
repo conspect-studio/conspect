@@ -47,7 +47,7 @@ use multiview_core::{
     time::{MediaTime, Rational},
 };
 use multiview_ffmpeg::caption::CaptionCue;
-use multiview_framestore::SwapCell;
+use multiview_framestore::{tile::SourceFrameTime, SwapCell};
 use multiview_input::caption_store::CaptionCueStore;
 use multiview_output::hls::{bound_cue_lines, BoundedLines, SubtitleCue, SubtitleFeed};
 
@@ -115,7 +115,8 @@ impl From<BoundedLines> for CueSample {
     }
 }
 
-pub(crate) type SampleResolver = Box<dyn FnMut(&str, MediaTime) -> Option<CueSample> + Send>;
+pub(crate) type SampleResolver =
+    Box<dyn FnMut(&str, MediaTime, Option<SourceFrameTime>) -> Option<CueSample> + Send>;
 
 #[cfg(any(all(feature = "ffmpeg", feature = "overlay"), test))]
 pub(crate) fn text_cue_sample(
@@ -500,7 +501,7 @@ impl SubtitleRun {
     ) -> Self {
         Self::with_samples(
             outputs,
-            Box::new(move |id, pts| resolve(id, pts).map(Into::into)),
+            Box::new(move |id, pts, _| resolve(id, pts).map(Into::into)),
             cadence,
         )
     }
@@ -550,6 +551,18 @@ impl SubtitleRun {
     /// Sample one common presentation window. A generation change closes local
     /// subtitle state at the new window boundary before sampling its new route.
     pub fn tick_window(&mut self, window: PresentationWindow) {
+        self.tick_presented(window, &std::collections::HashMap::new(), |_| false);
+    }
+
+    /// The baker may lag the output clock. Never select a newer picture for
+    /// a composited source, even if the clock selected a slate (no time).
+    /// Only independent subtitle sources may use the resolver's store latch.
+    pub(crate) fn tick_presented(
+        &mut self,
+        window: PresentationWindow,
+        times: &std::collections::HashMap<String, SourceFrameTime>,
+        on_canvas: impl Fn(&str) -> bool,
+    ) {
         // A source may seek backwards; the output epoch never does. Reject
         // late delivery before it can close a cue or regress the patch clock.
         if self.outputs.is_empty()
@@ -567,7 +580,13 @@ impl SubtitleRun {
             self.generation = window.generation;
         }
         self.plan
-            .observe(&mut self.outputs, window.start, &mut self.resolve);
+            .observe(&mut self.outputs, window.start, &mut |id, now| {
+                let selected = times.get(id).copied();
+                if selected.is_none() && on_canvas(id) {
+                    return None;
+                }
+                (self.resolve)(id, now, selected)
+            });
         for output in &mut self.outputs {
             output.tick_shared(window.start, &self.plan);
         }
@@ -955,6 +974,63 @@ mod tests {
     }
 
     #[test]
+    fn held_program_picture_wins_over_late_arrival_and_a_slate_never_reselects() {
+        let store = Arc::new(CaptionCueStore::<CaptionCue>::new());
+        store.begin_generation(7);
+        for (start, end, text) in [(0, 2, "held"), (2, 9, "newer")] {
+            store.publish(
+                at(start),
+                at(end),
+                CaptionCue::try_text(at(start), at(end), vec![text.into()], None).unwrap(),
+            );
+        }
+        let (feed, rx) = subtitle_feed_with_capacity(16);
+        let routes = subtitle_routes(vec![Some("cam".into()), Some("off-wall".into())]);
+        let fps = Rational::new(30000, 1001);
+        let mut run = SubtitleRun::with_samples(
+            vec![SubtitleOutputSampler::new(routes, feed, 2)],
+            Box::new(move |id, _, selected: Option<SourceFrameTime>| {
+                let frame = selected.unwrap_or_else(|| {
+                    assert_eq!(id, "off-wall", "must not re-read the program tile");
+                    SourceFrameTime {
+                        pts: at(5),
+                        generation: 7,
+                        event_clock: None,
+                    }
+                });
+                text_cue_sample(&store, frame.pts, frame.generation)
+            }),
+            fps,
+        );
+        let held = SourceFrameTime {
+            pts: at(1),
+            generation: 7,
+            event_clock: None,
+        };
+        let window = |tick| PresentationWindow::new(tick, fps, 0).unwrap();
+        for tick in [20, 21] {
+            run.tick_presented(
+                window(tick),
+                &std::collections::HashMap::from([("cam".into(), held)]),
+                |id| id == "cam",
+            );
+        }
+        let cues = rx.drain();
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].lines, ["held"]);
+        assert_eq!(cues[1].lines, ["newer"]);
+        run.tick_presented(window(22), &std::collections::HashMap::new(), |id| {
+            id == "cam"
+        });
+        let closed = rx.drain();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(
+            (closed[0].slot, closed[0].start, closed[0].end),
+            (0, window(20).start, window(22).start)
+        );
+    }
+
+    #[test]
     fn identical_text_splits_only_the_reconnected_source_on_the_output_grid() {
         let make_store = || Arc::new(CaptionCueStore::<CaptionCue>::new());
         let publish = |store: &CaptionCueStore<CaptionCue>| {
@@ -980,7 +1056,7 @@ mod tests {
         let output = SubtitleOutputSampler::new(routes, feed, 2);
         let mut run = SubtitleRun::with_samples(
             vec![output],
-            Box::new(move |id, _| {
+            Box::new(move |id, _, _| {
                 let store = if id == "cam" {
                     reader.upgrade().unwrap_or_else(|| Arc::clone(&replacement))
                 } else {

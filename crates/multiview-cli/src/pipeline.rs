@@ -4451,8 +4451,8 @@ impl Pipeline {
 
     /// The run's subtitle-slot sampler (slice F #345). The resolver reads, per
     /// slot source and tick, the source's caption store at the picture the
-    /// compositor latches for that tick (`peek_at_with_source_time`: the
-    /// same selection, without moving the store's prune watermark) and the
+    /// compositor latched for that tick (slot-only sources peek without
+    /// moving the store's prune watermark) and the
     /// cue store's text cue for that picture's generation, projected to
     /// bounded text without cloning the cue. Lock-free reads only; it runs on the bake consumer, never the output clock. A source
     /// with no caption store (or a build without captions) yields no cues.
@@ -4483,13 +4483,17 @@ impl Pipeline {
         let resolve: crate::subtitle_slots::SampleResolver = {
             let captions = Arc::clone(&self.live_caption_stores);
             let cursors = Arc::clone(&self.caption_display_times);
-            Box::new(move |id: &str, now: MediaTime| {
+            Box::new(move |id: &str, now: MediaTime, selected| {
                 let store = captions.load().get(id).cloned()?;
-                let picture = stores(id)?.peek_at_with_source_time(now)?;
-                // #526: a slot-only source (no cell) gets its rendition
-                // reader's cursor from here, off the output clock. One
-                // lock-free load, and a store only when the picture changed.
-                publish_cursor(&cursors, id, picture);
+                let picture = if let Some(time) = selected {
+                    // The clock already published this cursor. A delayed baker
+                    // must not rewind it to an older picture.
+                    time
+                } else {
+                    let time = stores(id)?.peek_at_with_source_time(now)?;
+                    publish_cursor(&cursors, id, time);
+                    time
+                };
                 // Borrow-and-project (ABU-1/INV-1): bounded text only, a
                 // bitmap cue is skipped without copying its pixels.
                 crate::subtitle_slots::text_cue_sample(&store, picture.pts, picture.generation)
@@ -4498,7 +4502,7 @@ impl Pipeline {
         #[cfg(not(feature = "overlay"))]
         let resolve: crate::subtitle_slots::SampleResolver = {
             drop(stores);
-            Box::new(|_: &str, _: MediaTime| None)
+            Box::new(|_: &str, _: MediaTime, _| None)
         };
         crate::subtitle_slots::SubtitleRun::with_samples(outputs, resolve, self.cadence)
     }
@@ -6795,6 +6799,8 @@ impl Pipeline {
         // `try_send` + drop-and-count live (the engine never blocks — inv #1/#10).
         let switcher_audio_enabled = self.switcher_me.is_some();
         let source_event_reader = self.source_events.reader();
+        #[cfg(feature = "overlay")]
+        let sample_subtitle_slots = !self.subtitle_outputs.is_empty();
         let state_of = move |frame: &CompositedFrame| -> EngineStateSnapshot {
             // RT-10b: sample the per-layer subtitle router (drains any pending
             // re-point at this sample boundary, then `active_at(pts)` per layer) —
@@ -6853,18 +6859,12 @@ impl Pipeline {
                     tick_index: frame.tick.index,
                 });
             }
-            let selected_event_times = frame
-                .source_times
-                .iter()
-                .filter(|(id, _)| {
-                    frame
-                        .source_states
-                        .get(*id)
-                        .is_some_and(|state| state.is_live())
-                })
-                .map(|(id, time)| (id.clone(), *time))
-                .collect();
-            let events = source_event_reader.sample(&selected_event_times);
+            let events = source_event_reader.sample_matching(&frame.source_times, |id| {
+                frame
+                    .source_states
+                    .get(id)
+                    .is_some_and(|state| state.is_live())
+            });
             #[cfg(not(feature = "overlay"))]
             let _ = events;
             let item = StreamItem {
@@ -6883,6 +6883,12 @@ impl Pipeline {
                 tick_index: frame.tick.index,
                 #[cfg(feature = "overlay")]
                 source_states: frame.source_states.clone(),
+                #[cfg(feature = "overlay")]
+                source_times: if sample_subtitle_slots {
+                    frame.source_times.clone()
+                } else {
+                    std::collections::HashMap::new()
+                },
                 #[cfg(feature = "overlay")]
                 tile_specs: tile_spec_apply.load(),
                 #[cfg(feature = "overlay")]
@@ -7316,9 +7322,9 @@ impl Pipeline {
     /// The `Send` bake context with the `overlay` feature off: only the data the
     /// identity bake needs to pass the canvas through and stamp its media time.
     #[cfg(not(feature = "overlay"))]
-    #[allow(clippy::unused_self)]
     fn bake_context(&self) -> BakeContext {
         BakeContext {
+            canvas_color: self.canvas_color,
             #[cfg(test)]
             consumer_stall: None,
         }
@@ -7350,8 +7356,7 @@ struct BakeContext {
     /// The analog clock face placements (one per analog-face entry).
     #[cfg(feature = "overlay")]
     analog_clocks: Vec<crate::overlays::AnalogClockSpec>,
-    /// The fixed canvas color (for the overlay blend + output tag).
-    #[cfg(feature = "overlay")]
+    /// Canvas color for the converter's startup slate and optional overlay blend.
     canvas_color: CanvasColor,
     /// The fixed output cadence (for the per-frame media time).
     #[cfg(feature = "overlay")]
@@ -7749,6 +7754,9 @@ struct StreamItem {
     /// source absent here is treated as `NO_SIGNAL` by the baker.
     #[cfg(feature = "overlay")]
     source_states: std::collections::HashMap<String, multiview_core::traits::SourceState>,
+    /// Actual picture timestamps and connection generations, including holds.
+    #[cfg(feature = "overlay")]
+    source_times: std::collections::HashMap<String, multiview_framestore::tile::SourceFrameTime>,
     /// Exact active placement snapshot from this frame's compositor boundary.
     #[cfg(feature = "overlay")]
     tile_specs: Arc<Vec<crate::overlays::TileSpec>>,
@@ -9656,6 +9664,8 @@ mod switcher_shed_audio_tests {
             #[cfg(feature = "overlay")]
             source_states: HashMap::new(),
             #[cfg(feature = "overlay")]
+            source_times: HashMap::new(),
+            #[cfg(feature = "overlay")]
             tile_specs: Arc::new(Vec::new()),
             #[cfg(feature = "overlay")]
             captions: HashMap::new(),
@@ -10086,6 +10096,7 @@ fn consumer_main<D: WindowDelivery>(
         let stall = ctx.consumer_stall.take();
         (ctx, stall)
     };
+    let conversion_color = ctx.canvas_color.output_tag();
     let mut baker = StreamBaker::new(ctx)?;
     let (event_tx, event_rx) = std::sync::mpsc::sync_channel::<DispatchEvent>(256);
     if video_encoders.is_empty() {
@@ -10138,13 +10149,7 @@ fn consumer_main<D: WindowDelivery>(
             .get(key)
             .copied()
             .flatten()
-            .map(|format| {
-                convert_stages.bind(
-                    format,
-                    baker.canvas_color.output_tag(),
-                    convert_hook.as_ref(),
-                )
-            })
+            .map(|format| convert_stages.bind(format, conversion_color, convert_hook.as_ref()))
             .transpose()?;
         let meter = Arc::default();
         router.add_base_tap(crate::output_routing::FormattedTap::new(&meter));
@@ -10484,6 +10489,11 @@ fn consumer_main<D: WindowDelivery>(
         router.publish_program(item.tick_index, &overlaid);
         // Use the shared absolute presentation window for subtitle intervals.
         // This stays on the bake consumer, never the output-clock thread.
+        #[cfg(feature = "overlay")]
+        subtitles.tick_presented(window, &item.source_times, |id| {
+            item.source_states.contains_key(id)
+        });
+        #[cfg(not(feature = "overlay"))]
         subtitles.tick_window(window);
         // NO-FALTER: fill any ticks this consumer missed (a transient stall
         // shed them from the hot queue) with frame substitution — the last
@@ -27224,6 +27234,8 @@ mod live_overlay_bake_tests {
             canvas: Arc::new(Nv12Image::solid(320, 180, 16, 128, 128, tag).expect("solid")),
             tick_index,
             source_states: HashMap::new(),
+            #[cfg(feature = "overlay")]
+            source_times: HashMap::new(),
             tile_specs: Arc::new(Vec::new()),
             captions: HashMap::new(),
             caption_bitmaps: HashMap::new(),
