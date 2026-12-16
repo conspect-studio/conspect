@@ -300,14 +300,95 @@ impl Pending {
     }
 }
 
-// One bounded observation per distinct routed source, including silence. No
-// strong store references survive the sampling pass or keep a decoder alive.
-type Observations = std::collections::HashMap<String, Option<CueSample>>;
+// A table may feed more than one consumer. Latch each distinct table exactly
+// once before resolving any media, including when the resolver races a patch.
+struct RouteSnapshot {
+    routes: SubtitleRoutes,
+    current: Arc<[Option<String>]>,
+}
+
+/// Dense fan-out indices are rebuilt on route changes only, on the bake
+/// consumer. Neither source names nor cue lines are copied for lookup per tick.
+#[derive(Default)]
+struct CuePlan {
+    tables: Vec<RouteSnapshot>,
+    sources: Vec<String>,
+    samples: Vec<Option<CueSample>>,
+}
+
+impl CuePlan {
+    fn new(outputs: &mut [SubtitleOutputSampler]) -> Self {
+        let mut plan = Self::default();
+        for output in outputs.iter_mut() {
+            output.table = plan
+                .tables
+                .iter()
+                .position(|t| Arc::ptr_eq(&t.routes, &output.routes))
+                .unwrap_or_else(|| {
+                    let index = plan.tables.len();
+                    plan.tables.push(RouteSnapshot {
+                        routes: Arc::clone(&output.routes),
+                        current: output.routes.load(),
+                    });
+                    index
+                });
+        }
+        plan.bind(outputs);
+        plan
+    }
+
+    fn bind(&mut self, outputs: &mut [SubtitleOutputSampler]) {
+        self.sources.clear();
+        let mut indices = std::collections::HashMap::new();
+        for output in outputs {
+            output.bindings.clear();
+            let Some(table) = self.tables.get(output.table) else {
+                continue;
+            };
+            for route in table.current.iter().take(output.slots.len()) {
+                let index = route.as_deref().map(|id| {
+                    *indices.entry(id).or_insert_with(|| {
+                        let next = self.sources.len();
+                        self.sources.push(id.to_owned());
+                        next
+                    })
+                });
+                output.bindings.push(index);
+            }
+        }
+        self.samples.reserve(self.sources.len());
+    }
+
+    fn observe(
+        &mut self,
+        outputs: &mut [SubtitleOutputSampler],
+        now: MediaTime,
+        resolve: &mut dyn FnMut(&str, MediaTime) -> Option<CueSample>,
+    ) {
+        let mut changed = false;
+        for table in &mut self.tables {
+            let current = table.routes.load();
+            if !Arc::ptr_eq(&current, &table.current) {
+                table.current = current;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bind(outputs);
+        }
+        self.samples
+            .extend(self.sources.iter().map(|id| resolve(id, now)));
+    }
+}
 
 /// One HLS output's subtitle slots: its route table, its cue feed and a
 /// sampler (plus its unsent changes) per slot.
 pub struct SubtitleOutputSampler {
     routes: SubtitleRoutes,
+    // Only used outside a run. A run owns one shared plan instead.
+    standalone: Option<Box<CuePlan>>,
+    table: usize,
+    bindings: Vec<Option<usize>>,
     feed: SubtitleFeed,
     slots: Vec<(SubtitleSlotSampler, Pending)>,
 }
@@ -322,6 +403,9 @@ impl SubtitleOutputSampler {
             .collect();
         Self {
             routes,
+            standalone: None,
+            table: 0,
+            bindings: Vec::new(),
             feed,
             slots,
         }
@@ -343,29 +427,27 @@ impl SubtitleOutputSampler {
     /// changes, then this tick's, to the feed in order (never blocks; what a
     /// full feed refuses is retried on the next tick).
     pub fn tick(&mut self, now: MediaTime, resolve: &mut CueResolver) {
-        self.tick_shared(
-            now,
-            &mut |id, pts| resolve(id, pts).map(Into::into),
-            &mut Observations::new(),
-        );
+        let cached = self.standalone.take();
+        let outputs = std::slice::from_mut(self);
+        let mut plan = cached.unwrap_or_else(|| Box::new(CuePlan::new(outputs)));
+        plan.observe(outputs, now, &mut |id, pts| {
+            resolve(id, pts).map(Into::into)
+        });
+        self.tick_shared(now, &plan);
+        plan.samples.clear();
+        self.standalone = Some(plan);
     }
 
-    fn tick_shared(
-        &mut self,
-        now: MediaTime,
-        resolve: &mut dyn FnMut(&str, MediaTime) -> Option<CueSample>,
-        observed: &mut Observations,
-    ) {
-        let routes = self.routes.load();
+    fn tick_shared(&mut self, now: MediaTime, plan: &CuePlan) {
         for (i, (sampler, pending)) in self.slots.iter_mut().enumerate() {
             pending.flush(&self.feed);
-            let source = routes.get(i).and_then(Option::as_deref);
-            let sample = source.and_then(|id| {
-                if !observed.contains_key(id) {
-                    observed.insert(id.to_owned(), resolve(id, now));
-                }
-                observed.get(id).and_then(Option::as_ref)
-            });
+            let binding = self.bindings.get(i).copied().flatten();
+            let source = binding
+                .and_then(|index| plan.sources.get(index))
+                .map(String::as_str);
+            let sample = binding
+                .and_then(|index| plan.samples.get(index))
+                .and_then(Option::as_ref);
             let epoch = sample.and_then(|s| s.epoch.as_ref());
             let lines = sample.map(|s| &s.lines);
             let truncated = lines.is_some_and(BoundedLines::truncated);
@@ -394,7 +476,7 @@ impl SubtitleOutputSampler {
 /// Every HLS output's subtitle sampler for one run, plus the resolver. Built
 /// once per run; ticked by the bake consumer.
 pub struct SubtitleRun {
-    observed: Observations,
+    plan: CuePlan,
     sampled: Option<u64>,
     outputs: Vec<SubtitleOutputSampler>,
     resolve: SampleResolver,
@@ -424,12 +506,15 @@ impl SubtitleRun {
     }
 
     pub(crate) fn with_samples(
-        outputs: Vec<SubtitleOutputSampler>,
+        mut outputs: Vec<SubtitleOutputSampler>,
         resolve: SampleResolver,
         cadence: Rational,
     ) -> Self {
+        for output in &mut outputs {
+            output.standalone = None;
+        }
         Self {
-            observed: Observations::new(),
+            plan: CuePlan::new(&mut outputs),
             sampled: None,
             outputs,
             resolve,
@@ -481,10 +566,12 @@ impl SubtitleRun {
             }
             self.generation = window.generation;
         }
+        self.plan
+            .observe(&mut self.outputs, window.start, &mut self.resolve);
         for output in &mut self.outputs {
-            output.tick_shared(window.start, &mut self.resolve, &mut self.observed);
+            output.tick_shared(window.start, &self.plan);
         }
-        self.observed.clear();
+        self.plan.samples.clear();
         let tick_index = window.tick;
         // Published only once every table of this tick was read (review
         // INV-2): a re-point that reads `T` here swapped after tick T used
@@ -652,6 +739,63 @@ mod tests {
         let reopen = rx.drain_confirmed();
         assert_eq!(reopen.cues[0].start, at(4));
         assert_eq!(reopen.confirmed_through, Some(at(6)));
+    }
+
+    #[test]
+    fn rebinding_one_table_renumbers_shared_sources_without_reopening_other_slots() {
+        let (a, ar) = subtitle_feed_with_capacity(8);
+        let (b, br) = subtitle_feed_with_capacity(8);
+        let first = subtitle_routes(vec![Some("a".into()), Some("b".into())]);
+        let second = subtitle_routes(vec![Some("b".into()), Some("c".into())]);
+        let mut run = SubtitleRun::new(
+            vec![
+                SubtitleOutputSampler::new(Arc::clone(&first), a, 2),
+                SubtitleOutputSampler::new(second, b, 2),
+            ],
+            Box::new(|id, _| lines(id)),
+            Rational::new(25, 1),
+        );
+        run.tick(0);
+        assert_eq!(ar.drain().len(), 2);
+        assert_eq!(br.drain().len(), 2);
+        repoint(&first, &[(0, None), (1, Some("c".into()))]).unwrap();
+        run.tick(1);
+        assert_eq!(run.plan.sources, ["c", "b"]);
+        assert_eq!(br.drain(), Vec::<SubtitleCue>::new());
+        let changes = ar.drain();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[2].lines, ["c"]);
+        assert_eq!(changes[2].slot, 1);
+        assert!(run.plan.samples.is_empty());
+    }
+
+    #[test]
+    fn a_repatch_during_resolution_cannot_split_the_current_window() {
+        let (a, ar) = subtitle_feed_with_capacity(8);
+        let (b, br) = subtitle_feed_with_capacity(8);
+        let routes = subtitle_routes(vec![Some("before".into())]);
+        let output = |feed| SubtitleOutputSampler::new(Arc::clone(&routes), feed, 1);
+        let patch = Arc::clone(&routes);
+        let mut run = SubtitleRun::new(
+            vec![output(a), output(b)],
+            Box::new(move |id, now| {
+                if now == at(0) {
+                    repoint(&patch, &[(0, Some("after".into()))]).unwrap();
+                }
+                lines(id)
+            }),
+            Rational::new(25, 1),
+        );
+        run.tick(0);
+        let first = ar.drain();
+        assert_eq!(first, br.drain());
+        assert_eq!(first[0].lines, ["before"]);
+        run.tick(1);
+        let next = ar.drain();
+        assert_eq!(next, br.drain());
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[1].lines, ["after"]);
+        assert_eq!(next[1].start, at(1));
     }
 
     #[test]
