@@ -9469,6 +9469,7 @@ fn passthrough_opener(
     gate: LiveEncoderGate,
 ) -> crate::output_routing::PassOpenFn {
     use multiview_ffmpeg::idr::CodecKind;
+    let mut slates = crate::passthrough_live::SlateCache::default();
     Box::new(move |req| {
         let cfg = configs
             .get(req.settings)
@@ -9480,19 +9481,20 @@ fn passthrough_opener(
             multiview_output::passthrough::match_rules::PassCodec::Hevc => CodecKind::Hevc,
             _ => return Err("slot codec has no passthrough".to_owned()),
         };
-        // Even a short-lived format slate overlaps the on-air encoder.
-        let slot = gate.reserve(cfg)?;
-        let black = Nv12Image::solid(
-            cfg.width,
-            cfg.height,
-            16,
-            128,
-            128,
-            multiview_core::color::ColorInfo::default(),
-        )
-        .map_err(|e| e.to_string())?;
-        let slate = crate::passthrough_live::bake_slate(cfg, &black, codec)?;
-        drop(slot);
+        let slate = slates.get_or_bake(req.settings, codec, || {
+            // Only a cold bake needs a slot. Release after the encoder closes.
+            let _slot = gate.reserve(cfg)?;
+            let black = Nv12Image::solid(
+                cfg.width,
+                cfg.height,
+                16,
+                128,
+                128,
+                multiview_core::color::ColorInfo::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            crate::passthrough_live::bake_slate(cfg, &black, codec)
+        })?;
         let reader = tap
             .tap()
             .subscribe()

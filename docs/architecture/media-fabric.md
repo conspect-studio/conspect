@@ -52,6 +52,8 @@ The production router separately reserves one process-local dynamic encoder slot
 
 Routing plans and live capacity report the larger of logical use (dynamic keys plus pending opens) and physical slot occupancy. Summing would double-charge live keys. A retiring codec can therefore block a new key without blocking reuse of a live key. Physical occupancy is sampled at read time, not frozen at the last tick. This is an estimate, not an atomic union of queued and retiring work; a later open can still fail. Passthrough reports no ongoing encoder cost, but its temporary slate bake can still require a slot.
 
+Passthrough shares only immutable black fallback GOPs, keyed by the run's fixed rendition settings index and codec. The serial opener retains at most 32 entries and 8 MiB of encoded payload in least-recently-used order. A hit needs neither an encoder slot nor a GPU probe. Failed bakes are retried on demand; oversized GOPs can serve the current open but are not cached. Active readers keep independent timing, source generations and matchers, and can retain evicted packets until they close. Debug events distinguish new bakes from reuse.
+
 ## Proof before release
 
 On clean EOF only, close live video inputs and drain their generation-checked tail events before draining base windows. Retain dispatcher bindings until those base windows close. Budget one shared routing shutdown grace, never a timeout per key; a worker that exceeds it is isolated rather than delaying healthy sinks indefinitely. This is not a per-tick wait. Verify exact packet indices on both a still-routed output and its Program sibling through the final tick.
