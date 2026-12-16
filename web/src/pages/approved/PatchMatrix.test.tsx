@@ -813,7 +813,9 @@ describe('named cell patching', () => {
       patch: [{ plane: 'video', destination: { output: 'hls-1', slot: 0 }, source: { cell: { layout: 'studio', cell: 'hero' } } }] } }];
     let sent: string | null = null;
     server.use(
-      http.post('*/api/v1/salvos/:id/plan', () => HttpResponse.json({ can_take: true, class: 'class1', crosspoints: [] }, { headers: { 'X-Cell-Plan': proof } })),
+      http.post('*/api/v1/salvos/:id/plan', () => HttpResponse.json({ can_take: true, class: 'class1', crosspoints: [
+        { destination: { output: 'hls-1', slot: 0 }, path: 'P3', on_air: false, refusal: null, cell_owner: 'vt1' },
+      ] }, { headers: { 'X-Cell-Plan': proof } })),
       http.post('*/api/v1/salvos/:id/take', ({ request }) => {
         sent = request.headers.get('X-Cell-Plan');
         return HttpResponse.json({ status: 412, title: 'Changed', detail: 'Review new cell owner' }, { status: 412 });
@@ -834,6 +836,9 @@ describe('named cell patching', () => {
   });
 
   it('plans the logical cell and retires the plan on an owner change', async () => {
+    planResponse = { can_take: true, class: 'class1', crosspoints: [
+      { destination: { output: 'hls-1', slot: 0 }, path: 'P3', on_air: false, refusal: null, cell_owner: 'abc-news' },
+    ] };
     const cell = {layout:'studio',cell:'hero'};
     const address = {node:'local',plane:'video',producer:{kind:'cell',...cell}};
     const entries = (id:string) => [
