@@ -129,7 +129,9 @@ impl PictureFormat {
             .checked_mul(usize::try_from(self.height).ok()?)
     }
 
-    fn bytes(self) -> Option<usize> {
+    /// Exact detached payload per frame, including the optional alpha plane.
+    #[must_use]
+    pub fn bytes(self) -> Option<usize> {
         let pixels = self.pixels()?;
         pixels
             .checked_add(pixels / 2)?

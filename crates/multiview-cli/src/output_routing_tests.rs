@@ -14,6 +14,57 @@ use std::sync::atomic::AtomicUsize;
 const CADENCE: Rational = Rational::new(5, 1);
 
 #[test]
+fn formatted_open_respects_unallocated_layout_peak_and_landed_output_lifetime() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.add_base_tap(FormattedTap::new(&meter));
+    x.r.publish_snapshot();
+    let mut routes = (*x.h.snapshot()).clone();
+    let tap = routes.outputs[0].formatted.clone();
+    let image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let bytes = 64 * 32 * 3 / 2 * 4;
+    let subscribe = || tap.subscribe_delay(format, 2, bytes);
+    let room = crate::routing_aux::MAX_HISTORY_BYTES - bytes;
+    routes.history_writers = vec![("priming".into(), room + 1)];
+    x.h.snapshot.store(Arc::new(routes.clone()));
+    assert!(subscribe().is_none());
+    routes.history_writers = vec![("priming".into(), room); 2];
+    routes.drained_edits += 1;
+    x.h.snapshot.store(Arc::new(routes.clone()));
+    assert!(subscribe().is_none());
+    routes.drained_edits -= 1;
+    routes.outputs[0].since_tick = 71;
+    x.h.snapshot.store(Arc::new(routes.clone()));
+    assert!(subscribe().is_none());
+    // Re-publish the original route to test the exact budget boundary.
+    routes.outputs[0].since_tick = 0;
+    x.h.snapshot.store(Arc::new(routes.clone()));
+    let feed = subscribe().unwrap();
+    let shared = subscribe().unwrap();
+    let request = tap.request_picture().unwrap();
+    meter.record(&BakedTick {
+        tick: 70,
+        canvas: image,
+    });
+    assert!(shared.at(72).is_some());
+    assert!(request.picture().is_some());
+    routes.outputs[0].since_tick = 71;
+    x.h.snapshot.store(Arc::new(routes));
+    assert!(feed.at(72).is_none());
+    assert!(request.picture().is_none());
+    drop(request);
+    assert!(tap.request_picture().is_none());
+    assert!(subscribe().is_none());
+}
+
+#[test]
 fn history_plan_charges_shared_formatted_pool_once_until_readers_release() {
     use multiview_compositor::pipeline::history::PictureFormat;
     let mut x = harness(2, 6, None);

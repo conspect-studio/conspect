@@ -1,6 +1,9 @@
 //! Optional worker-local, positive-delay pre-encode bus. No async FIFO:
 //! the producer stamps submissions and readers ask for an exact past tick.
-use super::{BakedTick, FormattedMeter, FormattedTap};
+use super::{
+    BakedTick, FormattedMeter, FormattedTap, InboxState, OutputRouter, OutputRoutingHandle,
+    PictureBudget, RoutingSnapshot, SwapCell,
+};
 use multiview_compositor::pipeline::{
     history::{HistoryWork, PictureFormat, PicturePool},
     Nv12Image,
@@ -9,6 +12,50 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, Weak,
 };
+
+/// Weak back-references avoid retaining the router through a snapshot. A
+/// worker can stay alive on another output after this output has moved.
+#[derive(Clone, Debug)]
+pub(super) struct Landing {
+    routes: Weak<SwapCell<Arc<RoutingSnapshot>>>,
+    edits: Weak<Mutex<InboxState>>,
+    domain: Arc<PictureBudget>,
+    output: usize,
+    since: u64,
+}
+
+impl Landing {
+    pub(super) fn new(router: &OutputRouter, output: usize, since: u64) -> Self {
+        Self {
+            routes: Arc::downgrade(&router.snapshot),
+            edits: Arc::downgrade(&router.layout_changes),
+            domain: router.formatted_history.clone(),
+            output,
+            since,
+        }
+    }
+
+    pub(super) fn current(&self, worker: &Weak<FormattedMeter>) -> Option<Arc<RoutingSnapshot>> {
+        let routes = self.routes.upgrade()?.load();
+        let view = routes.outputs.get(self.output)?;
+        (view.since_tick == self.since && view.formatted.0.ptr_eq(worker)).then_some(routes)
+    }
+
+    pub(super) fn accepts(&self, worker: &Weak<FormattedMeter>, tick: u64) -> Option<()> {
+        if tick < self.since {
+            return None;
+        }
+        self.current(worker).map(|_| ())
+    }
+
+    fn check(&self, worker: &Weak<FormattedMeter>, extra: usize) -> Option<()> {
+        let edits = self.edits.upgrade()?;
+        let inbox = edits.try_lock().ok()?;
+        let routes = self.current(worker)?;
+        OutputRoutingHandle::history_peak_fits(&inbox, &routes, &[], true, &self.domain, extra)
+            .then_some(())
+    }
+}
 
 #[derive(Default, Debug)]
 pub(super) struct Publisher {
@@ -64,6 +111,7 @@ impl Publisher {
 #[derive(Clone)]
 pub struct FormattedDelay {
     worker: Weak<FormattedMeter>,
+    landing: Option<Landing>,
     history: Arc<History>,
 }
 
@@ -74,6 +122,9 @@ impl FormattedDelay {
     pub fn at(&self, output_tick: u64) -> Option<Arc<Nv12Image>> {
         let _live = self.worker.upgrade()?;
         let tick = output_tick.checked_sub(u64::from(self.history.delay))?;
+        if let Some(landing) = &self.landing {
+            landing.accepts(&self.worker, tick)?;
+        }
         let slot = self.history.slot(tick)?.try_lock().ok()?;
         let item = slot.as_ref()?;
         (item.tick == tick).then(|| Arc::clone(&item.canvas))
@@ -87,7 +138,7 @@ impl FormattedDelay {
 }
 
 impl FormattedTap {
-    /// Off-clock only. The caller supplies its admitted payload budget.
+    /// Off-clock only. The caller supplies its additional per-pool ceiling.
     /// Keep the due tick even if the current submission wins the race, plus
     /// one writable spare. Identical requests share the single worker pool.
     #[must_use]
@@ -106,14 +157,24 @@ impl FormattedTap {
             if history.format != format || history.delay != delay || history.bytes > budget {
                 return None;
             }
+            if let Some(landing) = &self.1 {
+                landing.check(&self.0, 0)?;
+            }
             history
         } else {
             let count = usize::from(delay) + 1;
-            let domain = self
-                .1
-                .as_deref()
-                .unwrap_or(&crate::routing_aux::HISTORY_PAYLOAD);
+            let domain = if let Some(landing) = &self.1 {
+                landing.check(&self.0, format.bytes()?.checked_mul(count + 1)?)?;
+                landing.domain.as_ref()
+            } else {
+                &crate::routing_aux::HISTORY_PAYLOAD
+            };
             let pool = domain.reserve(format, count + 1, budget)?;
+            // Recheck after allocation: the reservation is now visible to
+            // competing opens. Never hold the edits mutex across allocation.
+            if let Some(landing) = &self.1 {
+                landing.check(&self.0, 0)?;
+            }
             let history = Arc::new(History {
                 format,
                 delay,
@@ -127,6 +188,7 @@ impl FormattedTap {
         };
         Some(FormattedDelay {
             worker: self.0.clone(),
+            landing: self.1.clone(),
             history,
         })
     }

@@ -504,20 +504,29 @@ impl FormattedMeter {
 /// consumers of this request borrow the same picture; dropping the last
 /// handle cancels an unanswered request or releases its one ring reference.
 #[derive(Clone)]
-pub struct FormattedPictureRequest(Arc<std::sync::OnceLock<BakedTick>>);
+pub struct FormattedPictureRequest(Arc<std::sync::OnceLock<BakedTick>>, FormattedTap);
 
 impl FormattedPictureRequest {
     /// Absolute submission tick and exact immutable input, never a decode
     /// of the output packets. Returns immediately, including on worker exit.
     #[must_use]
     pub fn picture(&self) -> Option<(u64, &Nv12Image)> {
-        self.0.get().map(|item| (item.tick, item.canvas.as_ref()))
+        let item = self.0.get()?;
+        let FormattedTap(worker, landing) = &self.1;
+        let _live = worker.upgrade()?;
+        if let Some(landing) = landing {
+            landing.accepts(worker, item.tick)?;
+        }
+        Some((item.tick, item.canvas.as_ref()))
     }
 }
 
 /// Weak worker identity. Reusing a dispatcher key never revives a stale tap.
 #[derive(Debug, Clone, Default)]
-pub struct FormattedTap(std::sync::Weak<FormattedMeter>, Option<Arc<PictureBudget>>);
+pub struct FormattedTap(
+    std::sync::Weak<FormattedMeter>,
+    Option<formatted_delay::Landing>,
+);
 
 impl PartialEq for FormattedTap {
     fn eq(&self, other: &Self) -> bool {
@@ -534,6 +543,9 @@ impl FormattedTap {
     #[must_use]
     pub fn request_picture(&self) -> Option<FormattedPictureRequest> {
         let meter = self.0.upgrade()?;
+        if let Some(landing) = &self.1 {
+            landing.current(&self.0)?;
+        }
         let mut reader = meter.reader.try_lock().ok()?;
         if reader.strong_count() != 0 {
             return None;
@@ -541,7 +553,7 @@ impl FormattedTap {
         let reply = Arc::new(std::sync::OnceLock::new());
         *reader = Arc::downgrade(&reply);
         meter.requested.store(true, Ordering::Release);
-        Some(FormattedPictureRequest(reply))
+        Some(FormattedPictureRequest(reply, self.clone()))
     }
 
     pub(crate) fn new(meter: &Arc<FormattedMeter>) -> Self {
@@ -1004,6 +1016,24 @@ impl OutputRoutingHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snapshot = self.snapshot.load();
+        Self::history_peak_fits(
+            &inbox,
+            &snapshot,
+            requests,
+            taking,
+            &self.formatted_history,
+            0,
+        )
+    }
+
+    fn history_peak_fits(
+        inbox: &InboxState,
+        snapshot: &RoutingSnapshot,
+        requests: &[(&str, usize)],
+        taking: bool,
+        formatted: &PictureBudget,
+        additional: usize,
+    ) -> bool {
         if snapshot.drained_edits != inbox.drained {
             return false;
         }
@@ -1026,7 +1056,7 @@ impl OutputRoutingHandle {
                 *cost = (*cost).max(layout.history_bytes());
             }
         }
-        history_within_budget(writers.values().copied(), &self.formatted_history)
+        history_within_budget(writers.values().copied().chain([additional]), formatted)
     }
 
     /// The layouts on air or pending on any output (`aux:<id>` ids), from the
@@ -4977,7 +5007,7 @@ impl OutputRouter {
                             })
                             .cloned()
                             .map(|mut tap| {
-                                tap.1 = Some(Arc::clone(&self.formatted_history));
+                                tap.1 = Some(formatted_delay::Landing::new(self, i, o.since));
                                 tap
                             })
                             .unwrap_or_default()
