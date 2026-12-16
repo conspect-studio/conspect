@@ -1671,6 +1671,9 @@ mod admission_target_tests {
     fn live_decode_placement_prices_only_the_incremental_surface() {
         struct Limited(u64);
         impl LoadSource for Limited {
+            fn device_target(&self, device: &DeviceId) -> Option<GpuTargetInfo> {
+                FakeTwoGpu.device_target(device)
+            }
             fn poll(&self) -> Vec<DeviceLoad> {
                 let mut loads = FakeTwoGpu.poll();
                 for gpu in &mut loads {
@@ -1689,7 +1692,11 @@ mod admission_target_tests {
                 Rational::new(25, 1),
             )
         };
-        assert_eq!(place(3_110_400), super::DecodePlacement::Pinned("1".into()));
+        // One incremental HD NV12 surface must leave 15% headroom. A
+        // second surface or the startup population would exceed this budget.
+        assert_eq!(place(3_660_000), super::DecodePlacement::Pinned("1".into()));
+        assert_eq!(place(3_659_000), super::DecodePlacement::SoftwareOnly);
+        assert_eq!(place(3_110_400), super::DecodePlacement::SoftwareOnly);
         assert_eq!(place(3_110_399), super::DecodePlacement::SoftwareOnly);
     }
 
