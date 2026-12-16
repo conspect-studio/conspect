@@ -9072,7 +9072,7 @@ fn reformat_opener(
         cfg.audio = None;
         let encoder = VideoRenditionEncoder::new(&cfg).map_err(|e| e.to_string())?;
         let live: Box<dyn crate::output_routing::LiveEncoder> =
-            Box::new(PipelineVideoWorker(encoder, None));
+            Box::new(PipelineVideoWorker(encoder, None, Arc::default()));
         // Program, Clean and a routed layout are canvas-sized pictures (#368);
         // a non-canvas base format converts on the new key's own worker.
         let canvas_bus = matches!(
@@ -9403,11 +9403,12 @@ fn live_opener(
         };
         let worker = match resident {
             Some((encoder, pictures)) => {
-                PipelineVideoWorker(encoder, Some(Arc::downgrade(&pictures)))
+                PipelineVideoWorker(encoder, Some(Arc::downgrade(&pictures)), Arc::default())
             }
             None => PipelineVideoWorker(
                 VideoRenditionEncoder::new(cfg).map_err(|e| e.to_string())?,
                 None,
+                Arc::default(),
             ),
         };
         let live: Box<dyn crate::output_routing::LiveEncoder> = Box::new(worker);
@@ -9432,6 +9433,7 @@ fn live_opener(
 struct PipelineVideoWorker(
     VideoRenditionEncoder,
     Option<std::sync::Weak<CudaPictureSlot>>,
+    Arc<crate::output_routing::FormattedMeter>,
 );
 
 impl VideoEncodeWorker for PipelineVideoWorker {
@@ -9446,7 +9448,10 @@ impl VideoEncodeWorker for PipelineVideoWorker {
             });
             if let Some(surface) = surface {
                 match self.0.try_encode_cuda_at(&surface, item.tick) {
-                    Ok(Some(packets)) => return Ok(packets),
+                    Ok(Some(packets)) => {
+                        self.2.record(&item);
+                        return Ok(packets);
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         return Err(PipelineError::Output {
@@ -9460,6 +9465,7 @@ impl VideoEncodeWorker for PipelineVideoWorker {
         let frame = nv12_to_decoded(&item.canvas)?;
         self.0
             .encode_frame_at(frame, item.tick)
+            .inspect(|_| self.2.record(&item))
             .map_err(|e| PipelineError::Output {
                 kind: "encode",
                 reason: e.to_string(),
@@ -9487,6 +9493,10 @@ impl VideoEncodeWorker for PipelineVideoWorker {
 }
 
 impl crate::output_routing::LiveEncoder for PipelineVideoWorker {
+    fn formatted_tap(&self) -> crate::output_routing::FormattedTap {
+        crate::output_routing::FormattedTap::new(&self.2)
+    }
+
     fn start_at(&mut self, t0: u64) {
         self.0.start_at(t0);
     }
@@ -10136,7 +10146,9 @@ fn consumer_main<D: WindowDelivery>(
                 )
             })
             .transpose()?;
-        let encode = Box::new(PipelineVideoWorker(encoder, None));
+        let meter = Arc::default();
+        router.add_base_tap(crate::output_routing::FormattedTap::new(&meter));
+        let encode = Box::new(PipelineVideoWorker(encoder, None, meter));
         let worker = RenditionWorker::spawn(
             key,
             cadence,

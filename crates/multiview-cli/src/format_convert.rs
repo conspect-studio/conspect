@@ -555,6 +555,9 @@ impl VideoEncodeWorker for ConvertLive {
 
 #[cfg(feature = "ffmpeg")]
 impl LiveEncoder for ConvertLive {
+    fn formatted_tap(&self) -> crate::output_routing::FormattedTap {
+        self.inner.formatted_tap()
+    }
     fn start_at(&mut self, t0: u64) {
         self.inner.start_at(t0);
     }

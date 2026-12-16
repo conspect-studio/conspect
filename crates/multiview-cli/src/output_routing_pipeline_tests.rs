@@ -1221,6 +1221,47 @@ fn decode_size(packets: &[multiview_ffmpeg::EncodedPacket]) -> Option<(u32, u32)
         .then(|| (frame.width(), frame.height()))
 }
 
+fn assert_reset_tap(handle: &super::OutputRoutingHandle, shared: &super::FormattedTap) {
+    let changed = wait_for("landed reset input", Duration::from_secs(5), || {
+        let snapshot = handle.snapshot();
+        let tap = &snapshot.outputs[1].formatted;
+        (tap != shared).then(|| tap.sample()).flatten()
+    });
+    assert_eq!((changed.width, changed.height), (32, 64));
+    assert_eq!(&handle.snapshot().outputs[0].formatted, shared);
+}
+
+#[test]
+fn formatted_taps_follow_real_encoder_input_and_retire_with_workers() {
+    let run = drive_full(
+        MIXED_FORMAT_CONFIG,
+        false,
+        false,
+        "route_preencode",
+        35,
+        |slot| {
+            let handle = wait_for("routing", Duration::from_secs(10), || slot.load());
+            let (a, b) = wait_for("both pre-encode surfaces", Duration::from_secs(5), || {
+                let routes = handle.snapshot();
+                Some((
+                    routes.outputs[0].formatted.sample()?,
+                    routes.outputs[1].formatted.sample()?,
+                ))
+            });
+            assert_eq!((a.width, a.height), (64, 64));
+            assert_eq!((b.width, b.height), (32, 64));
+            assert_eq!(a.submitted, a.tick + 1);
+            assert_eq!(b.submitted, b.tick + 1);
+        },
+    );
+    assert_eq!(run.frames, 35);
+    assert!(run
+        .final_snapshot
+        .outputs
+        .iter()
+        .all(|v| v.formatted.sample().is_none()));
+}
+
 #[test]
 fn outputs_at_one_format_share_a_base_encoder_at_that_size() {
     const TICKS: u64 = 30;
@@ -2340,6 +2381,8 @@ fn a_live_reformat_resets_one_output_and_leaves_the_other_untouched() {
                 (handle.snapshot().video_keys > 0).then_some(())
             });
             wait_ticks(&handle, 600 / 40);
+            let initial = handle.snapshot();
+            assert_eq!(initial.outputs[0].formatted, initial.outputs[1].formatted);
             let cover = crate::routing_aux::AuxFormat::new(
                 32,
                 64,
@@ -2368,6 +2411,7 @@ fn a_live_reformat_resets_one_output_and_leaves_the_other_untouched() {
             });
             assert_eq!(o.operation_id, "rf");
             assert_eq!(o.outcome, TakeResult::ResetApplied, "{o:?}");
+            assert_reset_tap(&handle, &initial.outputs[0].formatted);
             *record.lock().unwrap() = Some(o.tick);
         },
     );

@@ -1058,6 +1058,7 @@ mod tests {
         private: bool,
     ) -> crate::output_routing::OutputRouteView {
         crate::output_routing::OutputRouteView {
+            formatted: crate::output_routing::FormattedTap::default(),
             work_slot: crate::output_routing::WorkSlot::default(),
             audio_settled: true,
             settled_track_input: None,

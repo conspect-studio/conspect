@@ -202,6 +202,7 @@ impl OutputRouter {
             let _ = dispatcher.set_stream_params(key, stream);
         }
         let force_at = Arc::new(AtomicU64::new(NO_FORCE));
+        let formatted = encoder.formatted_tap();
         let worker = GapFill {
             inner: encoder,
             force_at: Arc::clone(&force_at),
@@ -220,6 +221,7 @@ impl OutputRouter {
         };
         self.last_forced.insert(key, tick);
         self.push_key(DynamicKey {
+            formatted,
             bus: open.bus.clone(),
             format: open.format,
             settings: open.settings,

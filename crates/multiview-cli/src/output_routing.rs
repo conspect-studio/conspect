@@ -434,9 +434,82 @@ impl WorkSlot {
     }
 }
 
+/// Last successful NV12 input to a rendition, after fit and gap fill. Totals
+/// belong to the worker, not the output or the current selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormattedVideo {
+    /// Output clock index submitted to the encoder.
+    pub tick: u64,
+    /// Surface width in pixels.
+    pub width: u32,
+    /// Surface height in pixels.
+    pub height: u32,
+    /// Successful submissions, including holds and encoder delay.
+    pub submitted: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct FormattedMeter {
+    sequence: AtomicU64,
+    tick: AtomicU64,
+    dimensions: AtomicU64,
+}
+
+impl FormattedMeter {
+    /// Single worker writer. Do not pin the encoder input or its ring.
+    pub(crate) fn record(&self, item: &BakedTick) {
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+        self.tick.store(item.tick, Ordering::SeqCst);
+        self.dimensions.store(
+            (u64::from(item.canvas.width()) << 32) | u64::from(item.canvas.height()),
+            Ordering::SeqCst,
+        );
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Weak worker identity. Reusing a dispatcher key never revives a stale tap.
+#[derive(Debug, Clone, Default)]
+pub struct FormattedTap(std::sync::Weak<FormattedMeter>);
+
+impl PartialEq for FormattedTap {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+impl Eq for FormattedTap {}
+
+impl FormattedTap {
+    pub(crate) fn new(meter: &Arc<FormattedMeter>) -> Self {
+        Self(Arc::downgrade(meter))
+    }
+
+    /// Omit a racing, retired or not-yet-submitted sample rather than wait.
+    #[must_use]
+    pub fn sample(&self) -> Option<FormattedVideo> {
+        let meter = self.0.upgrade()?;
+        let seq = meter.sequence.load(Ordering::SeqCst);
+        if seq == 0 || seq % 2 != 0 {
+            return None;
+        }
+        let tick = meter.tick.load(Ordering::SeqCst);
+        let dimensions = meter.dimensions.load(Ordering::SeqCst);
+        let width = u32::try_from(dimensions >> 32).ok()?;
+        let height = u32::try_from(dimensions & u64::from(u32::MAX)).ok()?;
+        (seq == meter.sequence.load(Ordering::SeqCst)).then_some(FormattedVideo {
+            tick,
+            width,
+            height,
+            submitted: seq / 2,
+        })
+    }
+}
+
 /// One output's routing state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRouteView {
+    /// The landed key's pre-encode input; never inferred from desired format.
+    pub formatted: FormattedTap,
     pub(crate) work_slot: WorkSlot,
     pub(crate) audio_settled: bool,
     pub(crate) settled_track_input: Option<String>,
@@ -1134,6 +1207,10 @@ pub fn output_routing_slot() -> OutputRoutingSlot {
 
 /// A live-openable encoder: the worker contract plus the live-open seams.
 pub trait LiveEncoder: VideoEncodeWorker {
+    /// Optional post-conversion input observation. Packet passthrough has none.
+    fn formatted_tap(&self) -> FormattedTap {
+        FormattedTap::default()
+    }
     /// Accept `t0` as the first tick, as a keyframe (`starting_at`).
     fn start_at(&mut self, t0: u64);
     /// The opened encoder's time base (must be 1/cadence).
@@ -1408,6 +1485,7 @@ enum Reap {
 // the consumer tick (seen, refused, degraded, reformat); a state enum would
 // conflate orthogonal facts.
 struct DynamicKey {
+    formatted: FormattedTap,
     bus: PictureBus,
     format: Option<AuxFormat>,
     settings: usize,
@@ -1594,6 +1672,7 @@ pub struct OutputRouter {
     dyn_rx: Receiver<(u64, DispatchEvent)>,
     next_generation: u64,
     feeds: HashMap<FeedKey, AuxFeed>,
+    base_formatted: Vec<FormattedTap>,
     /// Whether a Clean feed is active (cached so `publish_clean` costs one
     /// bool load when nothing selects Clean).
     clean_active: bool,
@@ -1856,6 +1935,7 @@ impl OutputRouter {
             dyn_rx,
             next_generation: 0,
             feeds: HashMap::new(),
+            base_formatted: Vec::new(),
             clean_active: false,
             clean_gate: CleanDskGate::new(),
             clean_holds: Vec::new(),
@@ -3317,6 +3397,7 @@ impl OutputRouter {
             let _ = dispatcher.set_parameter_sets(key, params);
         }
         let force_at = Arc::new(AtomicU64::new(NO_FORCE));
+        let formatted = encoder.formatted_tap();
         let worker = GapFill {
             inner: encoder,
             force_at: Arc::clone(&force_at),
@@ -3334,6 +3415,7 @@ impl OutputRouter {
         };
         self.last_forced.insert(key, tick);
         self.push_key(DynamicKey {
+            formatted,
             bus: open.bus.clone(),
             format: open.format,
             settings: open.settings,
@@ -4502,6 +4584,11 @@ impl OutputRouter {
             .map_or((true, None), |audio| audio.binding(output))
     }
 
+    pub(crate) fn add_base_tap(&mut self, tap: FormattedTap) {
+        self.base_formatted.push(tap);
+        self.dirty = true;
+    }
+
     fn publish_snapshot(&mut self) {
         self.publish_snapshot_at(0);
     }
@@ -4514,6 +4601,20 @@ impl OutputRouter {
             .map(|(i, o)| {
                 let (audio_settled, owner) = self.audio_binding(i);
                 OutputRouteView {
+                    formatted: if self.pass.on_key(i, o.key) {
+                        FormattedTap::default()
+                    } else {
+                        self.base_formatted
+                            .get(o.key)
+                            .or_else(|| {
+                                self.dynamic
+                                    .iter()
+                                    .find(|d| d.key == o.key && d.bus == o.bus)
+                                    .map(|d| &d.formatted)
+                            })
+                            .cloned()
+                            .unwrap_or_default()
+                    },
                     work_slot: if aux_composed(&o.bus) && !self.pass.on_key(i, o.key) {
                         self.feeds
                             .get(&self.feed_key(i, &o.bus))

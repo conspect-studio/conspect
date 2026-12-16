@@ -1935,6 +1935,7 @@ fn inject(
         .unwrap();
     r.holdings_dirty = true;
     r.dynamic.push(DynamicKey {
+        formatted: FormattedTap::default(),
         bus,
         format: None,
         settings: 0,
