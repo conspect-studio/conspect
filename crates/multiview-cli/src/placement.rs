@@ -190,10 +190,11 @@ fn build_candidates(load_source: &dyn LoadSource, canvas: Resolution) -> Vec<Gpu
         .collect()
 }
 
-/// Build the pipeline demand from the canvas geometry + cadence + tile count (the
-/// same shape the admission path admits).
+/// One estimate for the control loop, startup admission and live additions.
+/// Charge each picture producer once, never each binding. Until stream probes
+/// report coded sizes this uses canvas pixels, not measured decode throughput.
 #[must_use]
-fn build_demand(
+pub(crate) fn build_demand(
     cadence: multiview_core::time::Rational,
     canvas: Resolution,
     tile_count: usize,
@@ -203,7 +204,7 @@ fn build_demand(
     use multiview_hal::TileLoad;
 
     let mut tile_loads: Vec<TileLoad> = Vec::with_capacity(tile_count + 2);
-    for _ in 0..tile_count.max(1) {
+    for _ in 0..tile_count {
         tile_loads.push(TileLoad::new(Stage::Decode, canvas));
     }
     tile_loads.push(TileLoad::new(Stage::Composite, canvas));
@@ -227,7 +228,7 @@ pub struct PlacementInputs {
     pub canvas: Resolution,
     /// The output cadence.
     pub cadence: multiview_core::time::Rational,
-    /// The number of layout tiles (decode demand).
+    /// The number of producer tiles (decode plans, not layout cells).
     pub tile_count: usize,
     /// Whether the program's encode opens an NVENC session.
     pub opens_encode_session: bool,
@@ -692,6 +693,33 @@ gpu_budget_policy = "{policy}"
         // A vendor mismatch does not resolve.
         let wrong_vendor = DevicePin::new(PinVendor::Amd, "GPU-idle");
         assert!(resolve_device_pin(&wrong_vendor, &FakeTwoGpu).is_none());
+    }
+
+    #[test]
+    fn empty_program_requires_no_phantom_decode_capacity() {
+        let loads = FakeTwoGpu.poll();
+        let mut candidates = build_candidates(&FakeTwoGpu, Resolution::HD1080);
+        for candidate in &mut candidates {
+            candidate.budget = multiview_hal::CostBudget::new(1.0, 1000.0, 1000.0);
+        }
+        let fits = |count| {
+            let demand = build_demand(
+                multiview_core::time::Rational::new(30, 1),
+                Resolution::HD1080,
+                count,
+                false,
+            );
+            multiview_hal::select_device(
+                &candidates,
+                &demand,
+                &loads,
+                &Pins::none(),
+                PlacementPolicy::default(),
+            )
+            .is_ok()
+        };
+        assert!(fits(0));
+        assert!(!fits(1));
     }
 
     #[test]

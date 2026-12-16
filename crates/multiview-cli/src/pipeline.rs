@@ -912,7 +912,7 @@ struct LiveIsland {
     /// the device resolved no ordinal — then an admit keeps the default CUDA
     /// device, in lockstep with the startup plans.
     cuda_ordinal: Option<String>,
-    /// The startup island's tile count (the layout's cells) — the base demand
+    /// The startup island's picture producer count — the base demand
     /// a runtime add extends by one decode.
     tile_count: usize,
 }
@@ -971,8 +971,8 @@ fn select_admission_pick(
     use multiview_core::pixel::PixelFormat;
     use multiview_core::traits::BackendKind;
     use multiview_hal::{
-        select_device, Capability, CostBudget, GpuCandidate, Pins, PipelineDemand, PlacementPolicy,
-        Resolution, Stage, StageCaps, TileLoad,
+        select_device, Capability, CostBudget, GpuCandidate, Pins, PlacementPolicy, Resolution,
+        Stage, StageCaps,
     };
 
     let loads = load_source.poll();
@@ -1021,25 +1021,8 @@ fn select_admission_pick(
         })
         .collect();
 
-    // Demand: the canvas at the output cadence, NV12, a small per-tile decode +
-    // the composite + the single encode rendition. `predicted_pool_bytes = 0`
-    // leaves the VRAM gate to the headroom ceiling (we do not yet model the exact
-    // pool footprint here — a conservative-but-safe choice that never over-rejects
-    // a roomy GPU; the headroom ceiling still rejects a near-full one).
-    let mut tile_loads: Vec<TileLoad> = Vec::with_capacity(tile_count + 2);
-    for _ in 0..tile_count.max(1) {
-        tile_loads.push(TileLoad::new(Stage::Decode, canvas_res));
-    }
-    tile_loads.push(TileLoad::new(Stage::Composite, canvas_res));
-    tile_loads.push(TileLoad::new(Stage::Encode, canvas_res));
-    let demand = PipelineDemand::new(
-        cadence,
-        tile_loads,
-        canvas_res,
-        PixelFormat::Nv12,
-        0,
-        opens_encode_session,
-    );
+    let demand =
+        crate::placement::build_demand(cadence, canvas_res, tile_count, opens_encode_session);
 
     // Ask the scorer for the single least-contended GPU that can host the whole
     // island. A reject (no fit / all over the headroom ceiling) → fall back to
@@ -1147,8 +1130,8 @@ fn select_live_decode_placement(
     use multiview_core::pixel::PixelFormat;
     use multiview_core::traits::BackendKind;
     use multiview_hal::{
-        select_device, Capability, CostBudget, GpuCandidate, Pins, PipelineDemand, PlacementPolicy,
-        Resolution, Stage, StageCaps, TileLoad,
+        select_device, Capability, CostBudget, GpuCandidate, Pins, PlacementPolicy, Resolution,
+        Stage, StageCaps,
     };
 
     // Fresh measured load at decision time (the ADR-W018 §7 re-poll): a
@@ -1200,18 +1183,8 @@ fn select_live_decode_placement(
         budget,
     }];
 
-    // Demand: the island's current tile set PLUS the new decode. The +2 covers
-    // the island's composite + encode loads, exactly as the startup demand
-    // models them. `opens_encode_session = false`: no NEW session is opened by
-    // a decode-only add (the running session is in the measured snapshot).
-    let mut tile_loads: Vec<TileLoad> = Vec::with_capacity(island.tile_count.saturating_add(3));
-    for _ in 0..island.tile_count.max(1) {
-        tile_loads.push(TileLoad::new(Stage::Decode, canvas_res));
-    }
-    tile_loads.push(TileLoad::new(Stage::Decode, canvas_res)); // the new source
-    tile_loads.push(TileLoad::new(Stage::Composite, canvas_res));
-    tile_loads.push(TileLoad::new(Stage::Encode, canvas_res));
-    let demand = PipelineDemand::new(cadence, tile_loads, canvas_res, PixelFormat::Nv12, 0, false);
+    // Startup baseline plus this new decode. No additional encoder session.
+    let demand = crate::placement::build_demand(cadence, canvas_res, island.tile_count + 1, false);
 
     match select_device(
         &candidates,
@@ -4339,11 +4312,16 @@ impl Pipeline {
         &self.boot_rails
     }
 
-    /// The number of layout tiles (cells) the canvas composites — the decode-stage
-    /// demand magnitude the placement controller admits against (GPU-5c).
+    /// The number of layout tiles (cells) the canvas composites.
     #[must_use]
     pub fn tile_count(&self) -> usize {
         self.layout.cells.len()
+    }
+
+    /// Number of planned picture producers at startup, before ingest launches.
+    #[must_use]
+    pub fn boot_picture_count(&self) -> usize {
+        self.ingest_plans.len()
     }
 
     /// The output canvas resolution (the placement controller's per-stage demand
@@ -6154,7 +6132,7 @@ impl Pipeline {
                 self.layout.canvas.width,
                 self.layout.canvas.height,
                 self.cadence,
-                self.layout.cells.len(),
+                self.boot_picture_count(),
                 opens_encode_session,
             );
             // Stamp the chosen device's CUDA ordinal onto every ingest plan BEFORE
@@ -6176,7 +6154,7 @@ impl Pipeline {
                 self.live_island.store(Some(Arc::new(LiveIsland {
                     device,
                     cuda_ordinal: pick.cuda_ordinal.clone(),
-                    tile_count: self.layout.cells.len(),
+                    tile_count: self.boot_picture_count(),
                 })));
             }
             // The pinned chosen device, or `GpuTarget::none()` (prefer the GPU at
@@ -29585,6 +29563,23 @@ segment_ms = 1000
         assert!(store.sequence() > 0, "B publishes");
         crate::live_sources::stop_rail(&pipeline.stop_registry(), "race1", true, false, b_handles);
         super::remove_live_lifecycle("race1");
+    }
+
+    #[test]
+    fn placement_counts_picture_producers_not_display_cells() {
+        let mut config = two_cells_one_source_config();
+        let count = |cfg: &multiview_config::MultiviewConfig| {
+            Pipeline::build(cfg).expect("build").boot_picture_count()
+        };
+        assert_eq!(count(&config), 1, "two bindings share one picture");
+        let mut spare = config.sources.first().expect("cam1").clone();
+        spare.id = "spare".into();
+        spare.activation = Some(multiview_config::SourceActivation::OnDemand);
+        config.sources.push(spare);
+        assert_eq!(count(&config), 1, "idle catalogue entry is not work");
+        config.sources.last_mut().expect("spare").activation =
+            Some(multiview_config::SourceActivation::AlwaysActive);
+        assert_eq!(count(&config), 2, "unbound pinned picture still costs work");
     }
 
     #[test]

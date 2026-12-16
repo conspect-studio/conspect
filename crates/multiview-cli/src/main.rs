@@ -1465,7 +1465,7 @@ async fn run_pipeline_until_ctrl_c(
             load_source: multiview_cli::system_metrics::default_load_source(),
             canvas: pipeline.canvas_resolution(),
             cadence,
-            tile_count: pipeline.tile_count(),
+            tile_count: pipeline.boot_picture_count(),
             opens_encode_session: pipeline.opens_encode_session(),
         },
         Arc::clone(&publisher),
