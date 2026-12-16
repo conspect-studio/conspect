@@ -945,7 +945,7 @@ fn layout_follow_audio(audio: &multiview_config::LayoutAudio) -> &'static str {
 /// The audio a video feed carries when the output's audio follows (§5.1).
 fn follow_audio(feed: &RoutedFeed) -> &'static str {
     match feed {
-        RoutedFeed::Source(_) => "source",
+        RoutedFeed::Source(_) | RoutedFeed::Cell(_) => "source",
         RoutedFeed::Preview => "preview",
         RoutedFeed::Program | RoutedFeed::Clean | RoutedFeed::Layout(_) => "program",
     }

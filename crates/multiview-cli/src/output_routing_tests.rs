@@ -5038,6 +5038,49 @@ fn take_until_applied(x: &mut Harness, ops: &[&str], from: u64) -> u64 {
 }
 
 #[test]
+fn a_cell_take_changes_owner_without_changing_its_public_address() {
+    let mut x = harness(1, 6, None);
+    let mut tick = 0;
+    let mut prior = None;
+    for input in ["cam", "cam2"] {
+        let binding = multiview_control::output_routing::CellBinding {
+            address: multiview_config::CellFeed {
+                layout: "show".into(),
+                cell: "left".into(),
+            },
+            input: input.into(),
+        };
+        let bus = PictureBus::Cell(binding.clone());
+        x.h.try_take(take(input, 0, bus.clone())).unwrap();
+        let start = tick;
+        loop {
+            assert!(tick < start + OPEN_DEADLINE_TICKS);
+            for (active, _) in x.r.feed_keys() {
+                if let Some(slot) = x.r.slot(&active) {
+                    slot.latest
+                        .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+                            tick,
+                            generation: 1,
+                            frame: canvas(),
+                        })));
+                }
+            }
+            x.tick(tick);
+            tick += 1;
+            if let Some(outcome) = x.outcomes.try_iter().find(|o| o.operation_id == input) {
+                assert_eq!(outcome.outcome, TakeResult::Applied);
+                break;
+            }
+        }
+        assert_eq!(x.h.snapshot().outputs[0].bus, binding.address.picture_bus());
+        assert_eq!(x.r.outputs[0].bus, bus);
+        let content = x.r.cast_video_content(0).unwrap();
+        assert_ne!(prior.as_ref(), Some(&content));
+        prior = Some(content);
+    }
+}
+
+#[test]
 fn two_outputs_with_the_same_format_share_one_dynamic_key_and_one_feed() {
     let mut x = harness(2, 6, None);
     x.r.cfg.formats = vec![Some(vertical_format()); 2];

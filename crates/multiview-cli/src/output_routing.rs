@@ -2389,6 +2389,12 @@ impl OutputRouter {
     /// (`identity::video_content`).
     pub(crate) fn cast_video_content(&self, index: usize) -> Option<String> {
         let bus = &self.outputs.get(index)?.bus;
+        if let PictureBus::Cell(binding) = bus {
+            return Some(multiview_control::cast_streams::identity::video_content(
+                &binding.content_name(),
+                None,
+            ));
+        }
         let body = match bus {
             PictureBus::Layout(layout) => Some(layout.body.as_ref()),
             _ => None,
@@ -3797,6 +3803,7 @@ impl OutputRouter {
             // bake consumer's own Program canvas.
             PictureBus::Program | PictureBus::Clean => return true,
             PictureBus::Source(id) => Some(Arc::from(id.as_str())),
+            PictureBus::Cell(binding) => Some(Arc::from(binding.input.as_str())),
             PictureBus::Preview => self.aux.preview_selection.as_ref().and_then(|s| s.load()),
             // A layout is fresh once its canvas is composing: a dead cell
             // shows its slate, so a layout never waits on one source.
@@ -4531,7 +4538,11 @@ impl OutputRouter {
             .feeds
             .keys()
             .filter_map(|(bus, format)| match bus {
-                PictureBus::Source(id) => Some((
+                PictureBus::Source(id)
+                | PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                    input: id,
+                    ..
+                }) => Some((
                     Arc::from(id.as_str()),
                     format.map_or((u32::MAX, u32::MAX), |f| (f.width, f.height)),
                 )),
@@ -4891,7 +4902,7 @@ impl OutputRouter {
 /// A total order over feed keys (dedup and stable listings).
 fn feed_order(key: &FeedKey) -> (String, Option<(u32, u32, String)>) {
     (
-        key.0.as_str().into_owned(),
+        crate::routing_aux::feed_name(&key.0, None),
         key.1.map(|f| {
             (
                 f.width,
@@ -4967,7 +4978,7 @@ fn spawn_opener(
 fn aux_composed(bus: &PictureBus) -> bool {
     matches!(
         bus,
-        PictureBus::Preview | PictureBus::Source(_) | PictureBus::Layout(_)
+        PictureBus::Preview | PictureBus::Source(_) | PictureBus::Cell(_) | PictureBus::Layout(_)
     )
 }
 

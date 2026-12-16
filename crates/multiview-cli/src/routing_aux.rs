@@ -114,6 +114,8 @@ pub enum PictureBus {
     Clean,
     /// One source as a one-cell canvas.
     Source(String),
+    /// An instance's input before placement, including its resolved owner.
+    Cell(multiview_control::output_routing::CellBinding),
     /// A stored layout as an N-cell aux canvas (slice 3).
     Layout(LayoutRef),
 }
@@ -128,6 +130,7 @@ impl PictureBus {
             Self::Preview => Cow::Borrowed("preview"),
             Self::Clean => Cow::Borrowed("clean"),
             Self::Source(id) => Cow::Owned(format!("src:{id}")),
+            Self::Cell(binding) => Cow::Owned(binding.address.picture_bus()),
             Self::Layout(layout) => Cow::Owned(format!("aux:{}", layout.id)),
         }
     }
@@ -302,15 +305,15 @@ impl AuxFeed {
 /// fit ownership when an explicit format requests identical pixels.
 #[must_use]
 pub fn feed_name(bus: &PictureBus, format: Option<AuxFormat>) -> String {
+    let name = match bus {
+        PictureBus::Cell(binding) => Cow::Owned(binding.content_name()),
+        _ => bus.as_str(),
+    };
     match format {
-        None => bus.as_str().into_owned(),
+        None => name.into_owned(),
         Some(f) => format!(
             "transform:{}x{}/{:?}/{:?}:{}",
-            f.width,
-            f.height,
-            f.fit.mode,
-            f.fit.anchor,
-            bus.as_str()
+            f.width, f.height, f.fit.mode, f.fit.anchor, name
         ),
     }
 }
@@ -949,19 +952,37 @@ impl SourcePlan {
         let mut names = HashMap::new();
         let mut destinations = HashMap::new();
         for (index, feed) in feeds.iter().enumerate() {
-            let producer = match &feed.bus {
-                PictureBus::Source(id) => {
+            let root = match &feed.bus {
+                PictureBus::Source(id)
+                | PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                    input: id,
+                    ..
+                }) => {
                     names
                         .entry(id.clone())
                         .or_insert_with(|| Arc::from(id.as_str()));
-                    Producer::Source { id: id.clone() }
+                    let source = Bus::local(Producer::Source { id: id.clone() }, Plane::Video);
+                    if let PictureBus::Cell(binding) = &feed.bus {
+                        // A rebind may prime the successor while the outgoing
+                        // owner is still on air. Never join those two inputs.
+                        let mut cell = binding.address.clone().into_video_bus();
+                        cell.tap = Tap::Derived {
+                            key: format!("input:{id}"),
+                        };
+                        graph.connect(&cell, &source)?;
+                        cell
+                    } else {
+                        source
+                    }
                 }
-                PictureBus::Preview => Producer::Mixer {
-                    id: "preview".into(),
-                },
+                PictureBus::Preview => Bus::local(
+                    Producer::Mixer {
+                        id: "preview".into(),
+                    },
+                    Plane::Video,
+                ),
                 _ => continue,
             };
-            let root = Bus::local(producer, Plane::Video);
             let mut fit = root.clone();
             fit.tap = Tap::Derived {
                 key: feed.key.to_string(),
@@ -1057,6 +1078,16 @@ impl AuxState {
         self.samples.0.clear();
     }
 
+    fn select_input(&mut self, feed: &AuxFeed, source: &Arc<str>) {
+        // Switching through a missing input still fences the generation.
+        let entry = self.per_feed.entry(Arc::clone(&feed.key)).or_default();
+        if entry.source.as_ref() != Some(source) {
+            entry.generation = entry.generation.wrapping_add(1);
+            entry.source = Some(Arc::clone(source));
+            entry.registration = None;
+        }
+    }
+
     fn tick(&mut self, inputs: &AuxInputs, tick: AuxTick) {
         if self.last_window.is_some_and(|last| last >= tick.index) {
             return;
@@ -1092,16 +1123,12 @@ impl AuxState {
                 };
                 return Some((Arc::clone(source), frame));
             };
+            if matches!(bus.producer, Producer::Cell { .. }) && key.starts_with("input:") {
+                return dependencies.iter().next()?.1.cloned();
+            }
             let feed = feeds.get(*plan.destinations.get(key.as_str())?)?;
             let (source, frame) = dependencies.iter().next()?.1?;
-            // A switch through a temporarily missing input still fences the
-            // generation when the old input is selected again.
-            let entry = self.per_feed.entry(Arc::clone(&feed.key)).or_default();
-            if entry.source.as_ref() != Some(source) {
-                entry.generation = entry.generation.wrapping_add(1);
-                entry.source = Some(Arc::clone(source));
-                entry.registration = None;
-            }
+            self.select_input(feed, source);
             if let Some(tile) = frame {
                 self.publish_input(inputs, tick, feed, tile);
             }
@@ -1135,6 +1162,7 @@ impl AuxState {
                 let id = match &feed.bus {
                     PictureBus::Preview => preview.as_deref(),
                     PictureBus::Source(id) => Some(id.as_str()),
+                    PictureBus::Cell(binding) => Some(binding.input.as_str()),
                     _ => None,
                 };
                 let Some(id) = id.filter(|id| id.starts_with("layout:")) else {
@@ -2124,6 +2152,71 @@ mod tests {
         state.tick(&inputs, tick(2));
         assert_eq!(count.load(Ordering::Relaxed), 3);
         assert_eq!(source.slot.latest.load().unwrap().tick, 1);
+    }
+
+    #[test]
+    fn overlapping_cell_bindings_share_only_the_matching_source_fit() {
+        let a = Arc::new(TileStore::<Nv12Image>::with_defaults("a"));
+        let b = Arc::new(TileStore::<Nv12Image>::with_defaults("b"));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        for (store, y) in [(&a, 64), (&b, 170)] {
+            store.publish(
+                Nv12Image::solid(640, 360, y, 128, 128, canvas().color).unwrap(),
+                tick(0).pts,
+            );
+        }
+        let stores: StoreLookup = Arc::new(move |id| {
+            count.fetch_add(1, Ordering::Relaxed);
+            match id {
+                "a" => Some(a.clone()),
+                "b" => Some(b.clone()),
+                _ => None,
+            }
+        });
+        let format = Some(AuxFormat::new(320, 180, OutputFit::default()));
+        let cell = |id: &str| {
+            AuxFeed::with_format(
+                PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                    address: multiview_config::CellFeed {
+                        layout: "show".into(),
+                        cell: "left".into(),
+                    },
+                    input: id.into(),
+                }),
+                format,
+            )
+        };
+        let old = cell("a");
+        let new = cell("b");
+        assert_eq!(old.bus.as_str(), new.bus.as_str());
+        assert_ne!(old.key, new.key);
+        let direct = AuxFeed::with_format(PictureBus::Source("a".into()), format);
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(
+            rx,
+            vec![new.clone(), direct.clone(), old.clone()],
+            stores,
+            None,
+            &set,
+        );
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(0));
+        let one = old.slot.latest.load().unwrap();
+        let two = new.slot.latest.load().unwrap();
+        assert!(Arc::ptr_eq(
+            &one.frame,
+            &direct.slot.latest.load().unwrap().frame
+        ));
+        assert_eq!(one.frame.sample(8, 8).unwrap().0, 64);
+        assert_eq!(two.frame.sample(8, 8).unwrap().0, 170);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        inputs.feeds.store(Arc::new(vec![new.clone()]));
+        state.tick(&inputs, tick(1));
+        assert_eq!(new.slot.latest.load().unwrap().tick, 1);
+        assert_eq!(old.slot.latest.load().unwrap().tick, 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
     }
 
     #[test]

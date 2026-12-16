@@ -189,6 +189,7 @@ pub fn audio_slot_content(
             RoutedFeed::Program | RoutedFeed::Clean => "program".to_owned(),
             RoutedFeed::Preview => "preview".to_owned(),
             RoutedFeed::Source(id) => format!("src:{id}"),
+            RoutedFeed::Cell(binding) => format!("src:{}", binding.input),
             RoutedFeed::Layout(_) => match layout {
                 Some(multiview_config::LayoutAudio::None) => "none".to_owned(),
                 Some(multiview_config::LayoutAudio::Source(id)) => format!("src:{id}"),

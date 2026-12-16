@@ -220,6 +220,7 @@ fn requested_ids(
                 layout_audio = Some(audio);
                 content
             }),
+            (RoutedFeed::Cell(binding), _) => Some(video_content(&binding.content_name(), None)),
             _ => Some(video_content(&feed.bus_name(), None)),
         };
         if let (Some(content), true) = (content, video.is_some()) {
@@ -790,6 +791,16 @@ fn video_needs(
     Some(match video {
         RoutedFeed::Program | RoutedFeed::Preview | RoutedFeed::Clean => vec![Need::Bus],
         RoutedFeed::Source(id) => vec![Need::Object(id.clone())],
+        RoutedFeed::Cell(binding) => {
+            let library = crate::routes::routing::layout_sources(state).ok()?;
+            let stored = library.get(&binding.address.layout)?;
+            let mut needs = vec![
+                Need::Object(binding.address.layout.clone()),
+                Need::Object(binding.input.clone()),
+            ];
+            needs.extend(stored.sources.iter().cloned().map(Need::Object));
+            needs
+        }
         RoutedFeed::Layout(id) => {
             let mut needs = vec![Need::Object(id.clone())];
             let (sources, layout_audio) = if let Some(routed) = layout.filter(|l| l.id == *id) {

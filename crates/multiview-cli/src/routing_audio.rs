@@ -173,6 +173,7 @@ impl AudioSource {
             },
             PictureBus::Preview => Self::Preview,
             PictureBus::Source(id) => Self::Source(id.clone()),
+            PictureBus::Cell(binding) => Self::Source(binding.input.clone()),
         }
     }
 

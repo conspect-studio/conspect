@@ -21,6 +21,30 @@ use std::time::{Duration, Instant};
 
 use multiview_config::{AudioFeed, VideoFeed};
 
+/// One resolved pre-placement input. Unlike the public address, execution
+/// and cast identity must distinguish both sides of an overlapping rebind.
+/// This type is internal: never deserialize the owner from a request.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CellBinding {
+    /// Stable instance and cell.
+    pub address: multiview_config::CellFeed,
+    /// Authorized input resolved from that instance's immutable body.
+    pub input: String,
+}
+
+impl CellBinding {
+    /// Owner-specific key for internal work and cast content, not discovery.
+    #[must_use]
+    pub fn content_name(&self) -> String {
+        format!(
+            "bound:{}:{}{}",
+            self.input.len(),
+            self.input,
+            self.address.picture_bus()
+        )
+    }
+}
+
 /// The picture bus a take routes onto an output (every [`VideoFeed`]: slice 3
 /// added stored layouts).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -35,6 +59,8 @@ pub enum RoutedFeed {
     Source(String),
     /// A stored layout (ADR-0108 slice 3): an aux canvas of its cells.
     Layout(String),
+    /// A resolved layout input. A logical bus label alone cannot authorize it.
+    Cell(CellBinding),
 }
 
 impl RoutedFeed {
@@ -63,6 +89,7 @@ impl RoutedFeed {
             Self::Clean => "clean".to_owned(),
             Self::Source(id) => format!("src:{id}"),
             Self::Layout(id) => format!("aux:{id}"),
+            Self::Cell(binding) => binding.address.picture_bus(),
         }
     }
 
@@ -92,6 +119,7 @@ impl RoutedFeed {
             Self::Clean => VideoFeed::Bus(multiview_config::OutputBus::Clean),
             Self::Source(id) => VideoFeed::Source(id.clone()),
             Self::Layout(id) => VideoFeed::Layout(id.clone()),
+            Self::Cell(binding) => VideoFeed::Cell(binding.address.clone()),
         }
     }
 }

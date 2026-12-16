@@ -59,6 +59,7 @@ fn routed_feed(bus: &PictureBus) -> RoutedFeed {
         PictureBus::Preview => RoutedFeed::Preview,
         PictureBus::Clean => RoutedFeed::Clean,
         PictureBus::Source(id) => RoutedFeed::Source(id.clone()),
+        PictureBus::Cell(binding) => RoutedFeed::Cell(binding.clone()),
         PictureBus::Layout(layout) => RoutedFeed::Layout(layout.id.clone()),
     }
 }
@@ -74,6 +75,7 @@ fn picture_bus(
         RoutedFeed::Preview => PictureBus::Preview,
         RoutedFeed::Clean => PictureBus::Clean,
         RoutedFeed::Source(id) => PictureBus::Source(id.clone()),
+        RoutedFeed::Cell(binding) => PictureBus::Cell(binding.clone()),
         RoutedFeed::Layout(id) => {
             let body = layout.filter(|b| b.0.id == *id)?;
             PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::clone(&body.0)))
@@ -115,6 +117,7 @@ fn is_identity(
             run_output.base_format.is_none()
         }
         RoutedFeed::Source(id) => tile_passes(id),
+        RoutedFeed::Cell(binding) => tile_passes(&binding.input),
         RoutedFeed::Preview => handle
             .pictures()
             .and_then(|p| p.preview_selection.as_ref())
@@ -184,11 +187,14 @@ fn take_audio(audio: Option<&RoutedAudio>, program_audio: bool) -> Option<AudioC
 /// and the readback's P1 (#342 review M5).
 /// The live-key feed name of `feed` on `run_output`: #342, a routed
 /// source/PVW is encoded at the output's feed format, so its key is
-/// `bus@format`; Program/Clean/a layout stay the bus name.
+/// owner-specific for a cell; Program/Clean/a layout stay the bus name.
 fn feed_key_name(feed: &RoutedFeed, run_output: &crate::output_routing::RunOutput) -> String {
-    let routed = matches!(feed, RoutedFeed::Source(_) | RoutedFeed::Preview);
+    let routed = matches!(
+        feed,
+        RoutedFeed::Source(_) | RoutedFeed::Cell(_) | RoutedFeed::Preview
+    );
     match picture_bus(feed, None).filter(|_| routed) {
-        // Only a source/PVW feed is routed here; it never needs a body.
+        // These single-input feeds never need an aux layout render.
         Some(b) => crate::routing_aux::feed_name(&b, run_output.feed_format),
         None => feed.bus_name(),
     }
@@ -202,14 +208,18 @@ fn carried_by_live_key(
 ) -> bool {
     let bus = feed.bus_name();
     let wanted = feed_key_name(feed, run_output);
-    handle.outputs().iter().enumerate().any(|(i, o)| {
-        o.settings == run_output.settings
-            && feed_key_name(feed, o) == wanted
-            && snapshot.outputs.get(i).is_some_and(|v| v.bus == bus)
-    }) || snapshot
-        .live_keys
-        .iter()
-        .any(|(b, settings)| *b == wanted && *settings == run_output.settings)
+    // A cell's public bus name is unchanged across edits, so only a
+    // matching owner-specific live key proves that this work is reusable.
+    (!matches!(feed, RoutedFeed::Cell(_))
+        && handle.outputs().iter().enumerate().any(|(i, o)| {
+            o.settings == run_output.settings
+                && feed_key_name(feed, o) == wanted
+                && snapshot.outputs.get(i).is_some_and(|v| v.bus == bus)
+        }))
+        || snapshot
+            .live_keys
+            .iter()
+            .any(|(b, settings)| *b == wanted && *settings == run_output.settings)
 }
 
 /// The one passthrough predicate of the plan (#344 D2b), the engine's own:
@@ -517,7 +527,10 @@ impl OutputRouting for OutputRoutingAdapter {
                 passthrough,
             });
         }
-        let feed_live = matches!(feed, RoutedFeed::Source(_) | RoutedFeed::Preview) && {
+        let feed_live = matches!(
+            feed,
+            RoutedFeed::Source(_) | RoutedFeed::Cell(_) | RoutedFeed::Preview
+        ) && {
             picture_bus(feed, None).is_some_and(|b| {
                 let name = crate::routing_aux::feed_name(&b, run_output.feed_format);
                 handle.snapshot().live_keys.iter().any(|(n, _)| *n == name)
