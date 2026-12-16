@@ -330,6 +330,29 @@ fn the_ring_holds_when_every_buffer_is_in_use_and_reuses_a_freed_one() {
 }
 
 #[test]
+fn shared_render_metadata_restores_fresh_cell_states_without_recomposing() {
+    let pts = MediaTime::from_nanos(0);
+    let stores = Stores::new(pts);
+    let body = routed(newsone(W, H));
+    let mut source = LayoutCanvas::new(Arc::clone(&body), spec(W, H)).unwrap();
+    let image = source.compose(&stores.lookup(), pts).unwrap();
+    let states = source.cell_states().to_vec();
+    let frames = source.cell_frames().to_vec();
+    let mut target = LayoutCanvas::new(body, spec(W, H)).unwrap();
+    target.use_shared_render(&states, &frames);
+    assert_eq!(target.counters().composed, 0);
+    assert_eq!(target.cell_states(), states.as_slice());
+    assert_eq!(
+        target.counters().reused,
+        0,
+        "metadata restore is not a render-cache hit"
+    );
+    target.note_shared_render();
+    assert_eq!(target.counters().reused, 1);
+    assert!(Arc::strong_count(&image) > 0);
+}
+
+#[test]
 fn a_layout_for_another_canvas_is_never_composed() {
     assert!(LayoutCanvas::new(routed(newsone(1280, 720)), spec(W, H)).is_none());
 }

@@ -167,6 +167,8 @@ pub struct PictureBusSlot {
     /// Of those, frames that carry a successful overlay bake (a routed
     /// layout with overlays; diagnostics and tests).
     pub baked: AtomicU64,
+    /// Frames that reused an immutable layout render composed elsewhere this tick.
+    pub reused: AtomicU64,
 }
 
 /// An output picture format a routed feed is composed at (#342): size and fit.
@@ -555,6 +557,9 @@ struct AuxState {
     me_seen: Option<Arc<Vec<MeLayoutCompose>>>,
     /// Per M/E layout key: its compose state (rebuilt when the body changes).
     per_me_layout: HashMap<Arc<str>, MeLayoutState>,
+    /// Immutable layout renders shared by M/E and routed feeds during one tick.
+    /// Cleared at each tick; output ownership remains independently retained.
+    shared_layouts: HashMap<String, SharedLayoutRender>,
     /// Set when the feed set or a layout body changed: `wanted` is
     /// recomputed at the end of that tick only (never per tick).
     #[cfg(feature = "overlay")]
@@ -569,6 +574,34 @@ struct AuxState {
     /// set), never per tick.
     #[cfg(feature = "overlay")]
     me_bound: MeBound,
+}
+
+struct SharedLayoutRender {
+    body: Arc<crate::aux_layout::RoutedLayout>,
+    picture: Arc<Nv12Image>,
+    states: Vec<(Arc<str>, multiview_core::traits::SourceState)>,
+    frames: Vec<Option<Arc<Nv12Image>>>,
+}
+
+fn same_layout_render(
+    a: &crate::aux_layout::RoutedLayout,
+    b: &crate::aux_layout::RoutedLayout,
+) -> bool {
+    // Overlay and audio settings do not change the clean pixel render. Each
+    // consumer still owns its own bake and current tally snapshot.
+    a.id == b.id && a.layout == b.layout && a.slates == b.slates
+}
+
+fn shared_render_metadata_ok(render: &SharedLayoutRender, needs_frames: bool) -> bool {
+    !needs_frames
+        || render.frames.len()
+            == render
+                .body
+                .layout
+                .cells
+                .iter()
+                .filter(|cell| cell.source.is_some())
+                .count()
 }
 
 /// Per M/E layout key, the source ids its body binds.
@@ -752,6 +785,7 @@ impl AuxState {
         self.bake_layouts(inputs, tick);
         #[cfg(feature = "overlay")]
         self.refresh_wanted(inputs);
+        self.shared_layouts.clear();
     }
 
     /// Bake every composed layout of this tick and publish it. One bake runs
@@ -960,9 +994,50 @@ impl AuxState {
             let Some(canvas) = layout_state.canvas.as_mut() else {
                 continue; // another canvas size: never composed (the store ages)
             };
-            let Some(picture) = canvas.compose(&inputs.stores, tick.pts) else {
-                continue; // every buffer in use downstream: the store holds
+            let cache_key = entry.body.id.clone();
+            let needs_frames = {
+                #[cfg(feature = "overlay")]
+                {
+                    layout_state
+                        .bake
+                        .as_ref()
+                        .is_some_and(crate::aux_overlays::LayoutOverlayBake::wants_frames)
+                }
+                #[cfg(not(feature = "overlay"))]
+                {
+                    false
+                }
             };
+            let reused = self.shared_layouts.get(&cache_key).is_some_and(|render| {
+                same_layout_render(render.body.as_ref(), entry.body.as_ref())
+                    && shared_render_metadata_ok(render, needs_frames)
+            });
+            let picture = if let Some(render) = self.shared_layouts.get(&cache_key).filter(|r| {
+                same_layout_render(r.body.as_ref(), entry.body.as_ref())
+                    && shared_render_metadata_ok(r, needs_frames)
+            }) {
+                canvas.use_shared_render(&render.states, &render.frames);
+                Arc::clone(&render.picture)
+            } else {
+                let Some(picture) = canvas.compose(&inputs.stores, tick.pts) else {
+                    continue; // every buffer in use downstream: the store holds
+                };
+                self.shared_layouts.insert(
+                    cache_key,
+                    SharedLayoutRender {
+                        body: Arc::clone(&entry.body),
+                        picture: Arc::clone(&picture),
+                        states: canvas.cell_states().to_vec(),
+                        frames: canvas.cell_frames().to_vec(),
+                    },
+                );
+                picture
+            };
+            if reused {
+                if let Some(canvas) = layout_state.canvas.as_mut() {
+                    canvas.note_shared_render();
+                }
+            }
             #[cfg(feature = "overlay")]
             if layout_state.bake.is_some() {
                 if let (Some(canvas), Some(bake)) =
@@ -1023,9 +1098,48 @@ impl AuxState {
         let Some(canvas) = entry.layout.as_mut() else {
             return; // a layout for another canvas size: never composed (hold)
         };
-        let Some(picture) = canvas.compose(&inputs.stores, tick.pts) else {
-            return;
+        let cache_key = layout.body.id.clone();
+        let needs_frames = {
+            #[cfg(feature = "overlay")]
+            {
+                entry
+                    .bake
+                    .as_ref()
+                    .is_some_and(crate::aux_overlays::LayoutOverlayBake::wants_frames)
+            }
+            #[cfg(not(feature = "overlay"))]
+            {
+                false
+            }
         };
+        let reused = self.shared_layouts.get(&cache_key).is_some_and(|r| {
+            same_layout_render(r.body.as_ref(), layout.body.as_ref())
+                && shared_render_metadata_ok(r, needs_frames)
+        });
+        let picture = if let Some(render) = self.shared_layouts.get(&cache_key).filter(|r| {
+            same_layout_render(r.body.as_ref(), layout.body.as_ref())
+                && shared_render_metadata_ok(r, needs_frames)
+        }) {
+            canvas.use_shared_render(&render.states, &render.frames);
+            Arc::clone(&render.picture)
+        } else {
+            let Some(picture) = canvas.compose(&inputs.stores, tick.pts) else {
+                return;
+            };
+            self.shared_layouts.insert(
+                cache_key,
+                SharedLayoutRender {
+                    body: Arc::clone(&layout.body),
+                    picture: Arc::clone(&picture),
+                    states: canvas.cell_states().to_vec(),
+                    frames: canvas.cell_frames().to_vec(),
+                },
+            );
+            picture
+        };
+        if reused {
+            feed.slot.reused.fetch_add(1, Ordering::Relaxed);
+        }
         // A layout with overlays is published after its bake (this tick,
         // see `bake_layouts`); one without is published now.
         #[cfg(feature = "overlay")]
@@ -1652,6 +1766,109 @@ mod tests {
         let back = published(2);
         assert_eq!(back.frame.y_plane(), cam_luma.as_slice(), "cam again");
         assert!(back.generation > layout.generation);
+    }
+
+    #[test]
+    fn equal_render_body_shares_across_independent_revisions_and_arcs() {
+        let body = wall_body(7, vec![cell(0., 0., 0.5, 0.5, "cam")]);
+        let mut body2_value = (*body).clone();
+        body2_value.revision = 42;
+        let body2 = Arc::new(body2_value);
+        assert!(!Arc::ptr_eq(&body, &body2));
+        assert_ne!(body.revision, body2.revision);
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let lookup_store = Arc::clone(&cam);
+        let stores: StoreLookup =
+            Arc::new(move |id: &str| (id == "cam").then(|| Arc::clone(&lookup_store)));
+        let layout_store = Arc::new(TileStore::<Nv12Image>::with_defaults("layout:wall"));
+        let set: MeLayoutComposeSet = Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
+            key: Arc::from("layout:wall"),
+            body: body2,
+            store: Arc::clone(&layout_store),
+        }]));
+        let first = AuxFeed::new(PictureBus::Layout(LayoutRef::new(Arc::clone(&body))));
+        let first_slot = Arc::clone(&first.slot);
+        let (tx, rx) = aux_tick_channel();
+        tx.active_flag().store(true, Ordering::Release);
+        tx.me_layout_flag().store(true, Ordering::Release);
+        let handle = spawn_routing_aux(me_inputs(rx, vec![first], stores, None, &set)).unwrap();
+        let source = gradient(1920, 1080, canvas().color);
+        cam.publish(source, tick(0).pts);
+        tx.offer(tick(0));
+        assert!(wait_for(
+            || first_slot.latest.load().is_some() && layout_store.sequence() > 0
+        ));
+        let output = first_slot.latest.load().unwrap();
+        let me_read = layout_store.read_at(tick(0).pts);
+        let me = me_read.frame().unwrap();
+        assert!(
+            Arc::ptr_eq(&output.frame, me),
+            "M/E and output independently resolved bodies share the immutable image"
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn render_equivalence_ignores_revision_and_overlay_but_keeps_pixels_and_slates() {
+        let base = wall_body(10, vec![cell(0., 0., 0.5, 0.5, "cam")]);
+        let geometry = wall_body(11, vec![cell(0., 0., 0.75, 0.75, "cam")]);
+        assert!(!same_layout_render(&base, &geometry));
+        let mut overlay = (*base).clone();
+        overlay.revision += 1;
+        overlay.overlays.tally = !base.overlays.tally;
+        assert!(same_layout_render(&base, &overlay));
+        let changed_slate = crate::aux_layout::RoutedLayout {
+            slates: vec![multiview_config::FailoverSlate::Bars],
+            ..(*base).clone()
+        };
+        assert!(!same_layout_render(&base, &changed_slate));
+        let another_revision = wall_body(99, base.layout.cells.clone());
+        assert!(same_layout_render(&base, &another_revision));
+    }
+
+    #[test]
+    fn clean_first_render_cannot_supply_missing_frames_to_flags_bake() {
+        let body = wall_body(1, vec![cell(0., 0., 0.5, 0.5, "cam")]);
+        let clean = SharedLayoutRender {
+            body: Arc::clone(&body),
+            picture: Arc::new(gradient(1920, 1080, canvas().color)),
+            states: vec![(Arc::from("cam"), multiview_core::traits::SourceState::Live)],
+            frames: Vec::new(),
+        };
+        assert!(!shared_render_metadata_ok(&clean, true));
+        assert!(shared_render_metadata_ok(&clean, false));
+
+        // A flags consumer requires one frame slot for the one bound cell.
+        // Do not synthesize it from an unrelated cache entry: fail closed and
+        // let that canvas perform its own compose/read.
+        let mut body_two_cells = (*body).clone();
+        body_two_cells
+            .layout
+            .cells
+            .push(cell(0.5, 0., 0.5, 0.5, "other"));
+        let unrelated = SharedLayoutRender {
+            body: Arc::new(body_two_cells),
+            picture: Arc::clone(&clean.picture),
+            states: vec![
+                (Arc::from("cam"), multiview_core::traits::SourceState::Live),
+                (
+                    Arc::from("other"),
+                    multiview_core::traits::SourceState::NoSignal,
+                ),
+            ],
+            frames: vec![None, Some(Arc::clone(&clean.picture))],
+        };
+        assert!(!same_layout_render(
+            clean.body.as_ref(),
+            unrelated.body.as_ref()
+        ));
+        let partial = SharedLayoutRender {
+            body: Arc::clone(&body),
+            picture: Arc::clone(&clean.picture),
+            states: clean.states.clone(),
+            frames: vec![Some(Arc::clone(&clean.picture)), None],
+        };
+        assert!(!shared_render_metadata_ok(&partial, true));
     }
 
     /// #307 review M4: an edited body that changes geometry produces

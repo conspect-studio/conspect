@@ -85,10 +85,12 @@ struct CellPlan {
 /// Counters a layout canvas keeps (read by tests and diagnostics).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LayoutCounters {
-    /// Frames composed.
+    /// Frames composed by this canvas.
     pub composed: u64,
     /// Full-frame identity placements forwarded without a canvas allocation or copy.
     pub forwarded: u64,
+    /// Compatible immutable render used from another canvas this tick.
+    pub reused: u64,
     /// Ticks held because every buffer was still in use downstream.
     pub held_no_buffer: u64,
     /// Cells drawn as their slate because the tile had alpha or another tag.
@@ -293,6 +295,25 @@ impl LayoutCanvas {
             return Some(self.ring.len() - 1);
         }
         None
+    }
+
+    /// Restore tick metadata after a compatible immutable shared render.
+    pub fn use_shared_render(
+        &mut self,
+        states: &[(Arc<str>, SourceState)],
+        frames: &[Option<Arc<Nv12Image>>],
+    ) {
+        self.states.clear();
+        self.states.extend_from_slice(states);
+        self.frames.clear();
+        if self.keep_frames {
+            self.frames.extend_from_slice(frames);
+        }
+    }
+
+    /// Count one compatible render supplied by another layout canvas.
+    pub fn note_shared_render(&mut self) {
+        self.counters.reused += 1;
     }
 
     /// Compose the layout at `pts` from `stores`. `None` holds the bus (every
