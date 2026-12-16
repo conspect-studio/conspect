@@ -708,11 +708,63 @@ pub fn build_with_fallback<T>(
     retry: &RetryPolicy,
     build: impl Fn(&MultiviewConfig) -> Result<T, BuildFailure>,
 ) -> Result<(StartConfig, T), String> {
+    build_candidate(start, boot_path, retry, false, |config, _| build(config))
+}
+
+fn ensure_cell_support(config: &MultiviewConfig, supported: bool) -> Result<(), String> {
+    if !supported
+        && config
+            .output_feeds()
+            .iter()
+            .any(|xp| matches!(xp.effective_video(), multiview_config::VideoFeed::Cell(_)))
+    {
+        return Err(
+            "cell output feeds require the native pipeline and accepted layout library".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Like [`build_with_fallback`], with the layout library of the candidate
+/// being built, including on each retry and a change to last-good.
+///
+/// # Errors
+/// Same as [`build_with_fallback`].
+pub fn build_with_library_fallback<T>(
+    start: StartConfig,
+    boot_path: &Path,
+    retry: &RetryPolicy,
+    build: impl Fn(
+        &MultiviewConfig,
+        &[multiview_control::repository::Layout],
+    ) -> Result<T, BuildFailure>,
+) -> Result<(StartConfig, T), String> {
+    build_candidate(start, boot_path, retry, true, build)
+}
+
+fn build_candidate<T>(
+    start: StartConfig,
+    boot_path: &Path,
+    retry: &RetryPolicy,
+    cells: bool,
+    build: impl Fn(
+        &MultiviewConfig,
+        &[multiview_control::repository::Layout],
+    ) -> Result<T, BuildFailure>,
+) -> Result<(StartConfig, T), String> {
+    let attempt = |candidate: &StartConfig| {
+        let library = candidate
+            .desired
+            .as_ref()
+            .map_or(&[][..], |d| d.layouts.as_slice());
+        build_retrying(&candidate.running, retry, &|config| build(config, library))
+    };
     // #508: a capability this binary lacks is not a state fault: refuse the
     // start outright (no retry, no fallback that would silently drop the
     // operator's subtitle slots), and check the last-good candidate too.
     crate::outputs::ensure_subtitle_slots_supported(&start.running.outputs)?;
-    let (error, attempts) = match build_retrying(&start.running, retry, &build) {
+    ensure_cell_support(&start.running, cells)?;
+    let (error, attempts) = match attempt(&start) {
         Ok(engine) => return Ok((start, engine)),
         Err(failed) => failed,
     };
@@ -752,7 +804,8 @@ pub fn build_with_fallback<T>(
             "{reason}; the last-good state cannot start in this build either: {refusal}"
         ));
     }
-    match build_retrying(&planned.running, retry, &build) {
+    ensure_cell_support(&planned.running, cells)?;
+    match attempt(&planned) {
         Ok(engine) => Ok((planned, engine)),
         Err((second, attempts)) if second.class == FailureClass::Environment => {
             Err(environment_error(&second, attempts))
@@ -782,8 +835,18 @@ pub fn preflight_start(
         Ok(start) => {
             // #508: the state a start would build (accepted or last-good) must
             // also fit this binary's features, or the start fails outright.
+            let library = start
+                .desired
+                .as_ref()
+                .map_or(&[][..], |d| d.layouts.as_slice());
             let capability =
-                crate::outputs::ensure_subtitle_slots_supported(&start.running.outputs);
+                crate::outputs::ensure_subtitle_slots_supported(&start.running.outputs)
+                    .and_then(|()| ensure_cell_support(&start.running, cfg!(feature = "ffmpeg")))
+                    .and_then(|()| {
+                        multiview_control::boot_model::output_cell_owners(&start.running, library)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    });
             match start.pending_fallback {
                 Some(pending) => Err(match capability {
                     Ok(()) => PreflightRefusal {

@@ -278,10 +278,11 @@ struct StreamPlan {
 }
 
 /// ADR-0108 slice 1, step 1 start-up refusal; the rule itself lives in
-/// Every configured output whose persisted video feed is not Program, as
+/// Direct, library-independent non-Program video feeds, as
 /// `(config id, picture bus)` (#329). A stored-layout feed (slice 3) is
 /// skipped: its body lives in the layouts library, which start-up does not
 /// resolve, so that output starts and stays on Program until a live take.
+/// Cell feeds are resolved separately in [`Pipeline::build_with_library`].
 fn boot_output_feeds(config: &MultiviewConfig) -> Vec<(String, crate::routing_aux::PictureBus)> {
     config
         .output_feeds()
@@ -2051,6 +2052,19 @@ codec = "mpeg2video"
 segment_ms = 1000
 "##;
 
+    #[test]
+    fn boot_refuses_an_unresolved_cell_instead_of_showing_program() {
+        let config = MultiviewConfig::load_from_toml(&format!(
+            "{DOC}\n[[routing.output]]\noutput = \"o\"\nvideo = {{ cell = {{ layout = \"wall\", cell = \"c\" }} }}\n"
+        )).expect("parses");
+        config.validate().expect("valid logical address");
+        let error = super::Pipeline::build(&config)
+            .err()
+            .expect("no accepted library")
+            .to_string();
+        assert!(error.contains("requires live layout resolution"), "{error}");
+    }
+
     /// #329: behaviour intentionally changed. A source feed is now accepted at
     /// start-up (the engine starts on Program and takes it live as a boot
     /// take); only a feed the engine cannot carry at all — a layout — is
@@ -3229,6 +3243,21 @@ impl Pipeline {
         config: &MultiviewConfig,
         player_state: Option<&Path>,
     ) -> Result<Self, PipelineError> {
+        Self::build_with_library(config, player_state, &[])
+    }
+
+    /// Build with the selected boot candidate's immutable library snapshot.
+    ///
+    /// # Errors
+    /// As [`Self::build_with_player_state`], including refusal of any cell
+    /// route that cannot be resolved before reserving engine resources.
+    pub fn build_with_library(
+        config: &MultiviewConfig,
+        player_state: Option<&Path>,
+        library: &[multiview_control::repository::Layout],
+    ) -> Result<Self, PipelineError> {
+        let owners = multiview_control::boot_model::output_cell_owners(config, library)
+            .map_err(|e| PipelineError::Engine(e.to_string()))?;
         // #317: a failed build may already have reserved live lifecycle
         // epochs/anchor slots/fetch registrations for its sources
         // (process-wide registries). Release ONLY the ids this build created
@@ -3248,7 +3277,23 @@ impl Pipeline {
                 }
             }
         }
-        built
+        built.map(|mut pipeline| {
+            if !owners.is_empty() {
+                // A single snapshot fence for every consumer of this revision.
+                let revision = multiview_control::output_routing::next_layout_revision();
+                for (id, address, input) in owners {
+                    let binding = multiview_control::output_routing::CellBinding {
+                        address: Arc::new(address),
+                        input,
+                        revision,
+                    };
+                    pipeline
+                        .boot_output_feeds
+                        .push((id, crate::routing_aux::PictureBus::Cell(binding)));
+                }
+            }
+            pipeline
+        })
     }
 
     #[allow(clippy::too_many_lines)]

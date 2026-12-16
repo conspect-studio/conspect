@@ -2119,13 +2119,15 @@ impl MultiviewConfig {
                     )));
                 }
             }
-            // Do not boot an unresolved cell as Program. A live route needs
-            // both a revision fence and a lease on the resolved input.
-            VideoFeed::Cell(_) => {
-                return Err(ConfigError::Validation(format!(
-                    "output {:?}: a cell feed requires live layout resolution",
-                    xp.output
-                )))
+            // A document carries logical names only. The accepted envelope
+            // and the pipeline build both require the exact library owner.
+            VideoFeed::Cell(address) => {
+                if address.layout.trim().is_empty() || address.cell.trim().is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "output {:?}: a cell feed needs a layout id and a cell id",
+                        xp.output
+                    )));
+                }
             }
         }
         self.validate_output_audio_feed(xp)

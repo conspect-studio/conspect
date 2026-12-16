@@ -445,6 +445,24 @@ where
             .unwrap()
             .expect("the document declares an M/E");
     }
+    drive_built(
+        pipeline,
+        ticks,
+        outputs,
+        (policy, shed_at),
+        keep_video || template.contains("# keep-video"),
+        control,
+    )
+}
+
+fn drive_built(
+    mut pipeline: Pipeline,
+    ticks: u64,
+    outputs: usize,
+    (policy, shed_at): (SendPolicy, Option<u64>),
+    keep_video: bool,
+    control: impl FnOnce(OutputRoutingSlot) + Send + 'static,
+) -> Run {
     let rendition_configs = pipeline.rendition_config_count();
     let slot = pipeline.output_routing();
     let seen: Vec<Seen> = (0..outputs)
@@ -461,7 +479,7 @@ where
         .zip(&seen_audio)
         .zip(&seen_video)
         .map(|((s, a), v)| {
-            if keep_video || template.contains("# keep-video") {
+            if keep_video {
                 recorder_with_video(Arc::clone(s), Arc::clone(a), Some(Arc::clone(v)))
             } else {
                 recorder(Arc::clone(s), Arc::clone(a))
@@ -1624,6 +1642,55 @@ fn boot_config(feed_source: &str) -> String {
     format!(
         "{CONFIG}\n[[sources]]\nid = \"@_never\"\nkind = \"file\"\npath = \"/nonexistent/multiview-routing-e2e/@/never.ts\"\n[[routing.output]]\noutput = \"out1\"\nvideo = {{ source = \"{feed_source}\" }}\n"
     )
+}
+
+#[test]
+fn boot_cell_uses_accepted_instance_and_keeps_program_and_routed_pts_contiguous() {
+    const TICKS: u64 = 180;
+    let text = format!("{CONFIG}\n[[routing.output]]\noutput = \"out1\"\nvideo = {{ cell = {{ layout = \"wall\", cell = \"spot\" }} }}\n");
+    let config =
+        multiview_config::MultiviewConfig::load_from_toml(&text.replace('@', "cellboot")).unwrap();
+    let layout = |input: &str| multiview_control::repository::Layout {
+        id: "wall".into(),
+        name: "Saved instance".into(),
+        body: serde_json::json!({"canvas":{"width":640,"height":360,"fps":"30000/1001"},"layout":{"kind":"grid", "columns":["1fr"], "rows":["1fr"], "areas":["first"]},
+            "cells":[{"id":"spot","area":"first", "source":{"input_id":input}}]}),
+    };
+    assert!(Pipeline::build_with_library(&config, None, &[layout("gone")]).is_err());
+    let mut pipeline =
+        Pipeline::build_with_library(&config, None, &[layout("cellboot_b")]).unwrap();
+    pipeline.address_boot_feeds_to_test_sinks(&config);
+    let run = drive_built(
+        pipeline,
+        TICKS,
+        2,
+        (SendPolicy::BlockForExact, None),
+        false,
+        |slot| {
+            let handle = wait_for("boot route", Duration::from_secs(10), || slot.load());
+            let outcomes = handle.outcomes().unwrap();
+            let outcome = outcomes
+                .recv_timeout(Duration::from_secs(10))
+                .expect("boot take issued");
+            assert_eq!(outcome.outcome, TakeResult::Applied, "{outcome:?}");
+            assert_eq!(outcome.output_index, 1);
+            // Inspect while on air: shutdown retires the dynamic key.
+            let snapshot = wait_for("boot cell on air", Duration::from_secs(2), || {
+                let s = handle.snapshot();
+                s.outputs[1].cells.current.is_some().then_some(s)
+            });
+            assert_eq!(snapshot.outputs[0].bus, "program");
+            let owner = snapshot.outputs[1].cells.current.as_ref().unwrap();
+            assert_eq!(owner.input, "cellboot_b");
+            assert_eq!(owner.address.cell, "spot");
+            assert!(owner.revision > 0);
+        },
+    );
+    assert_eq!(run.final_snapshot.boot_takes_given_up, 0);
+    let expected: Vec<_> = (0..i64::try_from(TICKS).unwrap()).collect();
+    for output in &run.outputs {
+        assert_eq!(pts_of(output), expected);
+    }
 }
 
 /// #329 F1(b): a run whose config persists `out1 = { source = X }` comes up
