@@ -575,46 +575,120 @@ class TvFocusPathTests(unittest.TestCase):
         self.assertIn("trail", str(ctx.exception))
 
 
-class RightsFrameTests(unittest.TestCase):
-    AREA = (0, 100, 1000, 900)
+AREA = (0, 308, 1920, 769)  # hosted TV run 49734250859: 461px scroller, density 320 (fade 56px + slack)
+MARGIN = 62
 
-    def n(self, text, top, bottom, left=10, right=400):
-        return {"text": text, "class": "android.widget.TextView", "box": (left, top, right, bottom), "id": "", "focused": False,
-                "scrollable": False, "enabled": True}
 
-    def tv_rows(self, top=300, gap=40):
-        rows = [self.n("INSTANCE", top, top + 20), self.n(cs.INSTANCE_A, top + 20, top + 60),
-                self.n(cs.MAY, top, top + 20, 500, 900), self.n(cs.SCREENS, top + 20, top + 20 + gap, 500, 900),
-                self.n(cs.CAMERA, top + 20 + gap, top + 20 + 2 * gap, 500, 900), self.n(cs.MIC, top + 20 + 2 * gap, top + 20 + 3 * gap, 500, 900),
-                self.n("INSTANCE", top + 250, top + 270)]
-        return rows
+def tv_document():
+    """Rows of the TV approval in content coordinates: (text, left, top, height), stacked like the app lays them out."""
+    rows = [("Read every line. Accept stays off until all of it has been shown.", 96, 20, 50),
+            ("APPROVED BY", 140, 90, 34), ("ops@example.test", 140, 124, 48),
+            ("ORGANISATION", 1000, 90, 34), ("Example Org (fixture)", 1000, 124, 48),
+            ("INSTANCE", 140, 188, 34), (cs.INSTANCE_A, 140, 222, 92),
+            (cs.MAY, 1000, 188, 34), (cs.SCREENS, 1000, 222, 80), (cs.CAMERA, 1000, 302, 80), (cs.MIC, 1000, 382, 80),
+            ("INSTANCE", 140, 480, 34), (cs.INSTANCE_B, 140, 514, 92), (cs.MAY, 1000, 480, 34), (cs.SCREENS, 1000, 514, 52),
+            (cs.APPROVAL_NOTE, 96, 620, 60)]
+    return rows
 
-    def test_tv_needs_instance_a_label_id_and_all_three_rights_inside_the_inset_area(self):
-        self.assertTrue(cs.rights_ok(self.tv_rows(), True, self.AREA, 40))
-        near_top = self.tv_rows(top=110)          # inside the area but within the fade inset
-        self.assertFalse(cs.rights_ok(near_top, True, self.AREA, 40))
-        clipped = self.tv_rows(top=780)           # microphone row would run past the bottom
-        self.assertFalse(cs.rights_ok(clipped, True, self.AREA, 40))
 
-    def test_tv_rights_are_not_credited_without_every_row_or_with_another_instances_rows(self):
-        rows = self.tv_rows()
-        self.assertIsNone(cs.rights_targets([r for r in rows if r["text"] != cs.CAMERA], True))
-        self.assertIsNone(cs.rights_targets([r for r in rows if r["text"] != cs.INSTANCE_A], True))
-        second = [r for r in rows if r["text"] != "INSTANCE" or r["box"][1] > 500]  # A's label scrolled off, B's remains
-        self.assertIsNone(cs.rights_targets([r for r in second if r["text"] != cs.INSTANCE_A], True))
+def tv_view(offset, accept=False, ready=False, rows=None):
+    """One dump at a scroll offset: rows are clipped to the scroller exactly as uiautomator reports them."""
+    items = []
+    for text, left, top, height in rows or tv_document():
+        y0, y1 = AREA[1] + top - offset, AREA[1] + top - offset + height
+        if y1 > AREA[1] and y0 < AREA[3]:
+            items.append((text, T, True, f"[{left},{max(y0, AREA[1])}][{left + 700},{min(y1, AREA[3])}]"))
+    items += [("Approve this link?", T, True, "[96,200][900,260]"), ("Reject", B, True, "[96,900][900,980]"),
+              ("Accept", B, accept, "[1000,900][1800,980]")]
+    items.append((cs.TEXT["ready"], T, True, "[96,800][900,850]") if ready else (cs.HINT, T, True, "[96,800][900,850]"))
+    xml = dump(*items).replace("</hierarchy>", f'<node text="" class="android.widget.ScrollView" package="{APP}" scrollable="true" '
+                               f'focused="true" enabled="true" bounds="[0,{AREA[1]}][1920,{AREA[3]}]"/></hierarchy>')
+    return cs.ui_nodes(xml)
 
-    def test_phone_needs_the_whole_microphone_row_with_no_top_or_bottom_clipping(self):
-        mic = lambda top, bottom: [self.n(cs.MIC, top, bottom)]
-        self.assertTrue(cs.rights_ok(mic(400, 460), False, self.AREA, 40))
-        self.assertFalse(cs.rights_ok(mic(120, 180), False, self.AREA, 40))   # top inside the fading edge
-        self.assertFalse(cs.rights_ok(mic(850, 900), False, self.AREA, 40))   # bottom inside the fading edge
-        self.assertFalse(cs.rights_ok(mic(850, 950), False, self.AREA, 40))   # cut by the scroller
-        self.assertIsNone(cs.rights_targets([self.n(cs.MIC, 1, 2), self.n(cs.MIC, 3, 4)], False))  # ambiguous: two rows
+
+class RightsAcrossFramesTests(unittest.TestCase):
+    def prove(self, offsets, rows=None):
+        tracker, proven, per_frame = cs.ScrollTracker(), set(), []
+        for offset in offsets:
+            nodes = tv_view(offset, rows=rows)
+            tracker.observe(nodes, AREA)
+            seen = set(cs.rights_visible(nodes, True, tracker, AREA, MARGIN))
+            per_frame.append(seen)
+            proven |= seen
+        return proven, per_frame, tracker
+
+    def test_half_viewport_steps_prove_every_row_without_one_frame_holding_the_group(self):
+        proven, per_frame, tracker = self.prove([0, 230])
+        self.assertEqual(proven, set(cs.TV_RIGHTS_KEYS))
+        self.assertFalse(any(len(f) == len(cs.TV_RIGHTS_KEYS) for f in per_frame))
+        self.assertEqual(tracker.offset, 230)
+
+    def test_clipped_or_faded_rows_are_never_proven(self):
+        _, per_frame, _ = self.prove([0])
+        self.assertNotIn("mic", per_frame[0])  # cut by the scroller's bottom edge at offset 0
+        self.assertEqual(per_frame[0], set(cs.TV_RIGHTS_KEYS) - {"mic"})
+
+    def test_another_instances_rows_are_never_taken_for_a(self):
+        rows = [r for r in tv_document() if r[0] != cs.CAMERA]
+        proven, _, _ = self.prove([0, 230], rows)
+        self.assertEqual(proven & {"camera", "mic"}, set())
+        no_id = [r for r in tv_document() if r[0] != cs.INSTANCE_A]
+        self.assertEqual(self.prove([0, 230], no_id)[0], set())
+
+    def test_a_single_visible_copy_of_a_repeated_right_never_anchors(self):
+        # Seen in simulation: A's "Show screens" scrolled off while B's appeared, giving a false shift.
+        tracker = cs.ScrollTracker()
+        tracker.observe(tv_view(0), AREA)
+        self.assertEqual(tracker.observe(tv_view(230), AREA), 230)
+
+    def test_lost_continuity_fails_closed(self):
+        tracker = cs.ScrollTracker()
+        tracker.observe(tv_view(0), AREA)
+        with self.assertRaises(cs.es.Fail):
+            tracker.observe(tv_view(600), AREA)  # nothing shared with what was placed
+
+    def test_the_read_loop_captures_distinct_frames_over_the_remote_path(self):
+        views = [tv_view(0), tv_view(0), tv_view(230), tv_view(230, True, True), tv_view(230, True, True), tv_view(230, True, True)]
+        driver = FakeDriver(views, form="tv")
+        driver.size = lambda: (1920, 1080)
+        driver.margin = lambda: MARGIN
+        driver.tv_focus_path = lambda *a: None
+        with mock.patch.object(cs.time, "sleep"):
+            driver.read_approval(cs.FIXTURE, "tv-100", "1.0", rights_frame=True)
+        frames = [n for n in driver.shot_names if cs.RIGHTS_SHOT in n]
+        self.assertGreaterEqual(len(frames), 1)
+        self.assertEqual(len({sh["sha256"] for sh in driver.shots}), len(driver.shots))
+        self.assertEqual(driver.swipes, 0)  # D-pad only on TV
+        keys = [c.args[-1] for c in driver.device.shell.call_args_list if c.args[:2] == ("input", "keyevent")]
+        self.assertEqual(set(keys), {"KEYCODE_DPAD_DOWN"})
+
+    def test_a_row_never_shown_whole_fails_with_geometry_only(self):
+        rows = [(t, l, top, 400 if t == cs.MIC else h) for t, l, top, h in tv_document()]  # cannot fit the usable 337px
+        driver = FakeDriver([tv_view(0, rows=rows), tv_view(230, True, True, rows=rows), tv_view(230, True, True, rows=rows)], form="tv")
+        driver.size = lambda: (1920, 1080)
+        driver.margin = lambda: MARGIN
+        with mock.patch.object(cs.time, "sleep"), self.assertRaises(cs.es.Fail) as ctx:
+            driver.read_approval(cs.FIXTURE, "tv-100", "1.0", rights_frame=True)
+        self.assertNotIn("ops@example", str(ctx.exception))
+
+    def test_phone_needs_the_whole_microphone_row(self):
+        def mic(top, bottom):
+            return cs.ui_nodes(dump((cs.MIC, T, True, f"[10,{top}][400,{bottom}]")))
+        area = (0, 100, 1000, 900)
+        self.assertIn("mic", cs.rights_visible(mic(400, 460), False, cs.ScrollTracker(), area, 40))
+        for top, bottom in ((120, 180), (850, 900), (850, 950)):
+            self.assertEqual(cs.rights_visible(mic(top, bottom), False, cs.ScrollTracker(), area, 40), {})
+
+    def test_numbered_rights_frames_are_accepted_as_optional(self):
+        got = cs.expected_shots("tv")
+        at = got.index("tv-100-approval-final.png")
+        got[at:at] = ["tv-100-rights-frame.png", "tv-100-rights-frame-2.png"]
+        self.assertTrue(cs.any_optional_subset("tv", got))
 
     def test_margin_follows_density(self):
-        driver = cs.Driver(mock.Mock(), pathlib.Path("."), "phone")
-        driver.device.shell.return_value = "Physical density: 480"
-        self.assertEqual(driver.margin(), 84 + cs.FRAME_SLACK_PX)
+        driver = cs.Driver(mock.Mock(), pathlib.Path("."), "tv")
+        driver.device.shell.return_value = "Physical density: 320"
+        self.assertEqual(driver.margin(), MARGIN)
 
 
 class DistinctIntermediateTests(unittest.TestCase):

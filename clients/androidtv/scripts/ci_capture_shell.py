@@ -155,6 +155,8 @@ NOT_CLAIMED = [
     "The release APK carries a throwaway test signature; it is not the Play-signed or Play-delivered build.",
     "On TV approval focus is shown on Review, then Reject (D-pad Down), then Accept (D-pad Right); OK/Enter is never sent. "
     "Confirmation dialogs are opened and dismissed by injected taps; only their initial focus and order are read.",
+    "Instance A's rows may be proven across several overlapping frames, tied to that instance by stacked-row adjacency and a "
+    "consistent scroll shift in the text dump; no single frame is claimed to show the whole group.",
     "A row is shown unclipped when its reported bounds lie inside the scroller inset by the 28dp fading edge; UIAutomator bounds "
     "are clipped to the visible part, so this is a bounds proof for those rows only, not a pixel measurement of the image.",
     "Stop to Stopped to fresh setup, and offline Forget, need the live runtime and are not captured.",
@@ -263,38 +265,118 @@ def fully_inside(node: dict, area: tuple[int, int, int, int], margin: int) -> bo
             and bottom - top > 0)
 
 
-def rights_targets(nodes: list[dict], tv: bool) -> list[dict] | None:
-    """The rows that must be wholly visible: TV, instance A's label, ID and each of its three rights; elsewhere the microphone right.
+ADJACENT_PX = 12  # rows of one instance are stacked directly: the next row starts where the previous one ends
+TV_RIGHTS_KEYS = ("label", "id", "may", "screens", "camera", "mic")
+ANCHOR_SKIP = ("approve_title", "wordmark", "ready", "accept", "reject")
 
-    TV pairs rows by position: A's "THIS DEVICE MAY" label shares a row with the first INSTANCE label, and A's rights are the
-    right-column rows between it and the next instance label. Returns None when the rows cannot be identified unambiguously.
+
+# Texts that occur once per instance: when only one copy is in view it can look unique, so they never anchor a scroll shift.
+REPEATING_ROWS = ("INSTANCE", MAY, SCREENS)
+
+
+class ScrollTracker:
+    """Places every dump's body rows in document coordinates, so rows can be tied to one instance across frames.
+
+    Only wholly visible rows are kept as rows (a cut row reports clipped bounds). Each new dump must share at least one anchor
+    with what was already placed: an unclipped top or bottom edge of a text that occurs once. All anchors must give the same
+    shift, and scrolling only moves down. Anything else is a loss of continuity and fails.
     """
-    def named(text: str) -> list[dict]:
-        return sorted((n for n in nodes if norm(n["text"]) == norm(text)), key=lambda n: n["box"][1])
 
+    def __init__(self) -> None:
+        self.rows: list[dict] = []  # whole rows: {"text", "left", "top", "bottom"} in document coordinates
+        self.edges: dict[str, dict] = {}  # unique texts: their known "top"/"bottom" document edges, for anchoring
+        self.offset = 0
+
+    @staticmethod
+    def body(nodes: list[dict], area: tuple[int, int, int, int]) -> list[dict]:
+        """Text rows of the scrolled body (pinned header/footer copy excluded), whole or cut by the scroller."""
+        skip = {HINT} | {TEXT[k] for k in ANCHOR_SKIP}
+        return [n for n in nodes if n["class"].endswith("TextView") and not n["class"].endswith("Button")
+                and norm(n["text"]) and norm(n["text"]) not in skip and n["box"][3] > area[1] and n["box"][1] < area[3]]
+
+    @classmethod
+    def whole(cls, nodes: list[dict], area: tuple[int, int, int, int]) -> list[dict]:
+        return [n for n in cls.body(nodes, area) if n["box"][1] > area[1] and n["box"][3] < area[3]]
+
+    def observe(self, nodes: list[dict], area: tuple[int, int, int, int]) -> int:
+        seen = self.body(nodes, area)
+        texts = [norm(n["text"]) for n in seen]
+        repeating = {norm(t) for t in REPEATING_ROWS}
+        # A cut row's edge on the scroller boundary is the boundary's position, not its own: only interior edges count.
+        unique = [(norm(n["text"]), {k: y for k, y in (("top", n["box"][1]), ("bottom", n["box"][3])) if area[1] < y < area[3]})
+                  for n in seen if norm(n["text"]) not in repeating and texts.count(norm(n["text"])) == 1]
+        if self.edges:
+            shifts = [self.edges[text][k] - y for text, edges in unique for k, y in edges.items()
+                      if k in self.edges.get(text, {})]
+            if not shifts or max(shifts) - min(shifts) > FRAME_SLACK_PX or shifts[0] < self.offset - FRAME_SLACK_PX:
+                raise cc.fail(f"scroll continuity lost between dumps: {len(shifts)} anchors, shifts {sorted(set(shifts))}")
+            self.offset = shifts[0]
+        for text, edges in unique:
+            for k, y in edges.items():
+                self.edges.setdefault(text, {}).setdefault(k, y + self.offset)
+        for n in self.whole(nodes, area):
+            row = {"text": norm(n["text"]), "left": n["box"][0], "top": n["box"][1] + self.offset,
+                   "bottom": n["box"][3] + self.offset}
+            if not any(r["text"] == row["text"] and abs(r["top"] - row["top"]) <= FRAME_SLACK_PX for r in self.rows):
+                self.rows.append(row)
+        return self.offset
+
+    def instance_a(self) -> dict[str, dict]:
+        """Instance A's rows identified by adjacency: label directly above its ID; "may" beside the label; screens, camera and
+        microphone stacked directly under "may". Only rows that can be identified this way are returned."""
+        def named(text: str) -> list[dict]:
+            return sorted((r for r in self.rows if r["text"] == norm(text)), key=lambda r: r["top"])
+
+        def under(upper: dict, text: str) -> dict | None:
+            return next((r for r in named(text) if abs(r["top"] - upper["bottom"]) <= ADJACENT_PX
+                         and abs(r["left"] - upper["left"]) <= FRAME_SLACK_PX), None)
+
+        ids = named(INSTANCE_A)
+        if len(ids) != 1:
+            return {}
+        found = {"id": ids[0]}
+        label = next((r for r in named("INSTANCE") if abs(r["bottom"] - ids[0]["top"]) <= ADJACENT_PX
+                      and abs(r["left"] - ids[0]["left"]) <= FRAME_SLACK_PX), None)
+        if label is None:
+            return found
+        found["label"] = label
+        may = next((r for r in named(MAY) if abs(r["top"] - label["top"]) <= FRAME_SLACK_PX), None)
+        upper = may
+        for key, text in (("may", MAY), ("screens", SCREENS), ("camera", CAMERA), ("mic", MIC)):
+            row = may if key == "may" else under(upper, text) if upper else None
+            if row is None:
+                break
+            found[key] = upper = row
+        return found
+
+
+def rights_wanted(tv: bool) -> tuple[str, ...]:
+    return TV_RIGHTS_KEYS if tv else ("mic",)
+
+
+def rights_visible(nodes: list[dict], tv: bool, tracker: ScrollTracker, area: tuple[int, int, int, int],
+                   margin: int) -> dict[str, tuple[int, int, int, int]]:
+    """Which wanted rows this dump shows wholly inside the scroller inset by the fade (screen bounds by key).
+
+    The tracker must already have observed this dump. Phone: the only microphone right on the screen.
+    """
     if not tv:
-        mic = named(MIC)
-        return mic if len(mic) == 1 else None
-    ids, labels, mays = named(INSTANCE_A), named("INSTANCE"), named(MAY)
-    if len(ids) != 1 or not labels or not mays:
-        return None
-    first = labels[0]
-    if ids[0]["box"][1] < first["box"][1] - FRAME_SLACK_PX:
-        return None  # the ID row of a scrolled-off earlier instance is not this one
-    may = next((m for m in mays if abs(m["box"][1] - first["box"][1]) <= FRAME_SLACK_PX), None)
-    if may is None:
-        return None
-    end = labels[1]["box"][1] - FRAME_SLACK_PX if len(labels) > 1 else 10 ** 9
-    rights = [n for n in nodes if norm(n["text"]) in (norm(SCREENS), norm(CAMERA), norm(MIC))
-              and may["box"][1] < n["box"][1] < end]
-    if sorted(norm(n["text"]) for n in rights) != sorted([norm(SCREENS), norm(CAMERA), norm(MIC)]):
-        return None
-    return [first, ids[0], may, *sorted(rights, key=lambda n: n["box"][1])]
+        mic = [n for n in nodes if norm(n["text"]) == norm(MIC)]
+        return {"mic": mic[0]["box"]} if len(mic) == 1 and fully_inside(mic[0], area, margin) else {}
+    out = {}
+    for key, row in tracker.instance_a().items():
+        for n in nodes:
+            if (norm(n["text"]) == row["text"] and abs(n["box"][1] + tracker.offset - row["top"]) <= FRAME_SLACK_PX
+                    and abs(n["box"][0] - row["left"]) <= FRAME_SLACK_PX and fully_inside(n, area, margin)
+                    and n["box"][3] - n["box"][1] >= row["bottom"] - row["top"] - FRAME_SLACK_PX):
+                out[key] = n["box"]
+    return out
 
 
-def rights_ok(nodes: list[dict], tv: bool, area: tuple[int, int, int, int], margin: int) -> bool:
-    targets = rights_targets(nodes, tv)
-    return targets is not None and all(fully_inside(t, area, margin) for t in targets)
+def view_key(nodes: list[dict], width: int, height: int) -> tuple:
+    """Where the body is scrolled to: every body row with its bounds. Pinned header and footer rows never move, so they are
+    excluded; counting them made every TV position look the same."""
+    return tuple(sorted((norm(n["text"]), tuple(n["box"])) for n in ScrollTracker.body(nodes, scroll_area(nodes, width, height))))
 
 
 def center(node: dict) -> tuple[int, int]:
@@ -673,6 +755,17 @@ class Driver:
     def back(self) -> None:
         self.device.shell("input", "keyevent", "KEYCODE_BACK")
 
+    def rights_failure(self, tag: str, tv: bool, proven: dict, tracker: "ScrollTracker", margin: int, width: int,
+                       height: int) -> str:
+        """Sanitized geometry for a row never shown whole: heights and document positions by key, never screen text."""
+        area = scroll_area(self.last_nodes, width, height)
+        found = tracker.instance_a() if tv else {}
+        return (f"{tag}: rows never shown wholly inside the scroller: {sorted(set(rights_wanted(tv)) - set(proven))}; "
+                + json.dumps({"usable_px": area[3] - area[1] - 2 * margin, "margin_px": margin, "scroll_area": list(area),
+                              "offset_px": tracker.offset,
+                              "rows_doc_top_height": {k: [r["top"], r["bottom"] - r["top"]] for k, r in found.items()}},
+                             sort_keys=True))
+
     def read_approval(self, component: str, tag: str, scale: str, expected: tuple | None = None,
                       may_fit_one_screen: bool = False, rights_frame: bool = False) -> list[dict]:
         """Capture the initial, (when scrolling leaves Accept off) one intermediate, and the final approval state.
@@ -703,9 +796,10 @@ class Driver:
                           initial_ok, ignore_enabled=True)
         accept0 = button(first, TEXT["accept"])
         shots = [self.shots[-1]]
-        initial_pos = first_last(first)
+        initial_pos = view_key(first, width, height)
         taken = {initial_pos: self.shots[-1]["file"]}  # scroll position -> the shot already showing it (pixels would repeat)
-        rights_done, margin = not rights_frame, self.margin() if rights_frame else 0
+        margin = self.margin() if rights_frame else 0
+        tracker, proven, frames = ScrollTracker(), {}, []  # proven: wanted row -> the image that shows it whole
         rows = RowCoverage(tv, expected)
         intermediate, steps, hint_missing = False, 0, 0
         stuck, previous = 0, None
@@ -713,31 +807,44 @@ class Driver:
             nodes = self.dump()
             self.foreground(component)
             rows.observe(body_columns(nodes, split))
-            position = (first_last(nodes), tuple(map(tuple, body_columns(nodes, split))))
+            position = (view_key(nodes, width, height), tuple(map(tuple, body_columns(nodes, split))))
             stuck = stuck + 1 if position == previous and steps > 0 else 0
             previous = position
             if stuck >= STUCK_LIMIT:
                 raise cc.fail(f"scrolling made no progress for {stuck} consecutive steps ({'D-pad Down' if tv else 'swipe'}): "
                               f"{self.progress(nodes, rows, width, height, steps)}")
-            pos = first_last(nodes)
-            if not rights_done:
+            pos = view_key(nodes, width, height)
+            if rights_frame and set(rights_wanted(tv)) - set(proven):
                 area = scroll_area(nodes, width, height)
-                if rights_ok(nodes, tv, area, margin):
-                    rights_done = True
-                    info = {"area": list(area), "margin_px": margin, "rows": [norm(t["text"]) for t in rights_targets(nodes, tv)],
-                            "row_bounds": [list(t["box"]) for t in rights_targets(nodes, tv)]}
-                    if pos in taken:  # the rows are already wholly in the frame of an earlier shot: say so, no duplicate image
-                        next(sh for sh in self.shots if sh["file"] == taken[pos])["rights_frame"] = info
+                if tv:
+                    tracker.observe(nodes, area)
+                visible = rights_visible(nodes, tv, tracker, area, margin)
+                new = sorted(set(visible) - set(proven))
+                if new:
+                    overlap = area[3] - area[1] - (tracker.offset - frames[-1]["offset"]) if frames else None
+                    if tv and frames and overlap <= 0:
+                        raise cc.fail(f"{tag}: consecutive rights frames do not overlap, so they cannot be tied to one instance")
+                    info = {"area": list(area), "margin_px": margin, "scroll_offset_px": tracker.offset,
+                            "shows_whole": {k: list(visible[k]) for k in sorted(visible)}, "newly_proven": new,
+                            "overlap_with_previous_frame_px": overlap}
+                    if pos in taken:  # already imaged at this position: annotate that image instead of duplicating it
+                        image = next(sh for sh in self.shots if sh["file"] == taken[pos])
+                        image.setdefault("rights_frame", info)
                     else:
-                        self.shot(f"{tag}-{RIGHTS_SHOT}", component,
-                                  state + ("instance A: its label, ID and all three rights" if tv else "the microphone right")
+                        name = f"{tag}-{RIGHTS_SHOT}" + (f"-{1 + sum(RIGHTS_SHOT in f['file'] for f in frames)}"
+                                                        if any(RIGHTS_SHOT in f["file"] for f in frames) else "")
+                        prior = [sh["sha256"] for sh in self.shots if sh["file"].startswith(f"{tag}-")]
+                        self.shot(name, component,
+                                  state + ("instance A rows " if tv else "the microphone right ") + ", ".join(new)
                                   + " wholly inside the scroller, inset by the fade length: not clipped, not faded",
-                                  lambda n: rights_ok(n, tv, scroll_area(n, width, height), margin), {"rights_frame": info})
-                        taken[pos] = self.shots[-1]["file"]
-                        shots.append(self.shots[-1])
-                        after = self.dump()
-                        if [t["box"] for t in rights_targets(after, tv) or []] != [t["box"] for t in rights_targets(nodes, tv)]:
-                            raise cc.fail(f"{tag}: the rows moved while the rights frame was captured")
+                                  lambda n: all(any(x["box"] == visible[k] for x in n) for k in new), {"rights_frame": info})
+                        image = self.shots[-1]
+                        if image["sha256"] in prior:
+                            raise cc.fail(f"{tag}: a rights frame is byte-identical to an earlier approval image")
+                        taken[pos] = image["file"]
+                        shots.append(image)
+                    proven.update({k: image["file"] for k in new})
+                    frames.append({"file": image["file"], "offset": tracker.offset})
             accept = button(nodes, TEXT["accept"])
             if accept and accept["enabled"]:
                 if rows.problem():
@@ -769,12 +876,12 @@ class Driver:
                 self.swipe_up(width, height)
             time.sleep(1)
         else:
-            if not rights_done:
-                raise cc.fail(f"{tag}: the rights rows never appeared wholly inside the scroller")
+            if rights_frame and set(rights_wanted(tv)) - set(proven):
+                raise cc.fail(self.rights_failure(tag, tv, proven, tracker, margin, width, height))
             raise cc.fail("Accept never became enabled after the expected rows were observed: "
                           f"{rows.problem() or 'rows complete'}; {self.progress(self.last_nodes, rows, width, height, steps)}")
-        if not rights_done:
-            raise cc.fail(f"{tag}: the rights rows never appeared wholly inside the scroller; {self.progress(nodes, rows, width, height, steps)}")
+        if rights_frame and set(rights_wanted(tv)) - set(proven):
+            raise cc.fail(self.rights_failure(tag, tv, proven, tracker, margin, width, height))
         controls = []
         for _ in range(2):
             time.sleep(1)
@@ -796,7 +903,7 @@ class Driver:
                           "unchanged reported bounds (bounds may be clipped); limited proof, not full-rights measurement",
                           approval_ok(width, height), {"accept_enabled_in_first_screenful": bool(accept0 and accept0["enabled"]),
                           "read_steps": steps, "rows_in_order": observed, "action_layout": layout,
-                          "intermediate_shot": intermediate, "rights_frame_required": rights_frame, "controls_stable": True, "font_scale": scale,
+                          "intermediate_shot": intermediate, "rights_frame_required": rights_frame, "rights_rows_proven_in": proven or None, "controls_stable": True, "font_scale": scale,
                           "focus_at_final": focus_label(self.dump()),
                           "accept_ready_label": True, "tv_instance_rows_aligned": instance_rows_aligned(nodes) if tv else None,
                           "coverage_proof": COVERAGE_PROOF})
@@ -1252,6 +1359,7 @@ def any_optional_subset(form: str, got: list[str]) -> bool:
     """
     full = expected_shots(form, True)
     optional = {n for n in full if OPTIONAL_SHOT in n or RIGHTS_SHOT in n}
+    optional |= {n.replace(".png", f"-{i}.png") for n in optional if RIGHTS_SHOT in n for i in range(2, len(TV_RIGHTS_KEYS) + 1)}
     required = [n for n in full if n not in optional]
     return len(got) == len(set(got)) and [n for n in got if n not in optional] == required and set(got) - set(required) <= optional
 
