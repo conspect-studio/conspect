@@ -3402,12 +3402,13 @@ impl Pipeline {
         // consumer needs at boot are built below. Every other configured source
         // gets a catalogue entry (one empty store) and costs nothing until a
         // consumer leases it: no probe, no plan, no thread, no connection.
-        let boot_demand = crate::source_demand::startup_demand(
+        let boot_demand = crate::source_demand::startup_demand_with_policy(
             config,
             layout
                 .cells
                 .iter()
                 .filter_map(|cell| cell.source.as_deref()),
+            crate::source_demand::demand_config(config).automatic,
         );
         let wants = |id: &str| boot_demand.get(id).map_or(Rails::NONE, |d| d.rails);
 

@@ -29,6 +29,16 @@ pub type StandingPin = (String, Rails, ConsumerTag);
 pub fn demand_config(config: &MultiviewConfig) -> DemandConfig {
     let mut tuned = DemandConfig::default();
     if let Some(settings) = config.system.as_ref().and_then(|s| s.demand) {
+        tuned.automatic = settings.automatic.unwrap_or(false);
+        if let Some(priority) = settings.priority {
+            tuned.default_priority = priority;
+        }
+        if let Some(guaranteed) = settings.guaranteed_starts {
+            tuned.default_guaranteed_starts = usize::try_from(guaranteed).unwrap_or(usize::MAX);
+            tuned
+                .guarantees
+                .insert(ConsumerClass::AlwaysOn, tuned.default_guaranteed_starts);
+        }
         if let Some(close_after) = settings.close_after_secs {
             tuned.close_after = std::time::Duration::from_secs(u64::from(close_after));
         }
@@ -45,8 +55,8 @@ pub fn demand_config(config: &MultiviewConfig) -> DemandConfig {
     tuned
 }
 
-/// The standing leases `source`'s own settings imply: `always_on` activation
-/// (the default) and armed automation (the watched source plus its
+/// The standing leases `source`'s own settings imply: always-active activation
+/// and armed automation (the watched source plus its
 /// replacement, so a take has a picture at once).
 ///
 /// There is no separate journaling pin: event observation rides the video
@@ -59,7 +69,11 @@ pub fn standing_pins(source: &Source) -> Vec<StandingPin> {
         // AES67 is a local multicast join outside demand; it always runs.
         return pins;
     }
-    if !source.is_on_demand() {
+    let activation = source.effective_activation();
+    if activation == multiview_config::SourceActivation::AlwaysActive
+        || (activation == multiview_config::SourceActivation::AlwaysOn
+            && !(source.activation.is_none() && source.demand.and_then(|d| d.always_on).is_none()))
+    {
         // Exactly today's boot set: the picture of every source, and its audio
         // only where boot built audio before (audio-bearing kinds).
         let tag = ConsumerTag::new(ConsumerClass::AlwaysOn, "always_on");
@@ -171,6 +185,16 @@ pub fn startup_demand<'a>(
     config: &MultiviewConfig,
     bound: impl Iterator<Item = &'a str>,
 ) -> BTreeMap<String, StartupDemand> {
+    startup_demand_with_policy(config, bound, false)
+}
+
+/// Startup demand using the process-wide automatic policy.
+#[must_use]
+pub fn startup_demand_with_policy<'a>(
+    config: &MultiviewConfig,
+    bound: impl Iterator<Item = &'a str>,
+    automatic: bool,
+) -> BTreeMap<String, StartupDemand> {
     let mut demand: BTreeMap<String, StartupDemand> = BTreeMap::new();
     let mut want = |id: &str, rails: Rails| {
         let entry = demand.entry(id.to_owned()).or_default();
@@ -184,7 +208,20 @@ pub fn startup_demand<'a>(
         want(&item.id, Rails::AUDIO);
     }
     for source in &config.sources {
-        for (id, rails, _) in standing_pins(source) {
+        let activation = source.effective_activation();
+        let uses_process_default =
+            source.activation.is_none() && source.demand.and_then(|d| d.always_on).is_none();
+        let should_pin = matches!(activation, multiview_config::SourceActivation::AlwaysActive)
+            || (activation == multiview_config::SourceActivation::AlwaysOn
+                && !uses_process_default)
+            || (uses_process_default && !automatic);
+        if should_pin && !matches!(source.kind, multiview_config::SourceKind::Aes67 { .. }) {
+            want(&source.id, Rails::ALL);
+        }
+        for (id, rails, _) in standing_pins(source)
+            .into_iter()
+            .filter(|(_, _, tag)| tag.class == ConsumerClass::EventAutomation)
+        {
             want(&id, rails);
         }
     }
@@ -503,6 +540,39 @@ input_id = "bound"
         let extra = "[[sources]]\nid = \"lazy\"\nkind = \"hls\"\nurl = \"https://example.test/z.m3u8\"\nactivation = \"on_demand\"";
         let demand = demand(&config(extra, ""));
         assert!(!demand.contains_key("lazy"));
+    }
+
+    #[test]
+    fn automatic_boot_policy_and_explicit_overrides_are_distinct() {
+        let extra = r#"[[sources]]
+id = "warm"
+kind = "hls"
+url = "https://example.test/w.m3u8"
+activation = "warm"
+[[sources]]
+id = "active"
+kind = "hls"
+url = "https://example.test/a.m3u8"
+activation = "always_active""#;
+        let config = config(extra, "");
+        let automatic = startup_demand_with_policy(&config, std::iter::empty(), true);
+        assert!(!automatic.contains_key("unused"));
+        assert!(!automatic.contains_key("warm"));
+        assert!(automatic.contains_key("active"));
+        let legacy = startup_demand_with_policy(&config, std::iter::empty(), false);
+        assert!(legacy.contains_key("unused"));
+        assert!(!legacy.contains_key("warm"));
+    }
+
+    #[test]
+    fn system_priority_and_start_guarantee_reach_engine_config() {
+        let cfg = config("", "[system.demand]\npriority = 12\nguaranteed_starts = 2");
+        let tuned = demand_config(&cfg);
+        assert_eq!(tuned.default_priority, 12);
+        assert_eq!(tuned.default_guaranteed_starts, 2);
+        assert_eq!(tuned.guarantees.get(&ConsumerClass::AlwaysOn), Some(&2));
+        let automatic = config("", "[system.demand]\nautomatic = true");
+        assert!(demand_config(&automatic).automatic);
     }
 
     #[test]

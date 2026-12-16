@@ -43,7 +43,11 @@ pub enum SourceStartingPhase {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SourceActivationView {
-    /// Started at boot, whether or not anything consumes it (the default).
+    /// Follow the process-wide automatic lifecycle policy.
+    Automatic,
+    /// Retain warmed resources after consumers leave.
+    Warm,
+    /// Started at boot and kept running.
     AlwaysOn,
     /// Idle until something consumes it.
     OnDemand,
@@ -52,8 +56,11 @@ pub enum SourceActivationView {
 impl From<multiview_config::SourceActivation> for SourceActivationView {
     fn from(value: multiview_config::SourceActivation) -> Self {
         match value {
-            multiview_config::SourceActivation::OnDemand => Self::OnDemand,
+            multiview_config::SourceActivation::Automatic => Self::Automatic,
+            multiview_config::SourceActivation::Warm => Self::Warm,
+            multiview_config::SourceActivation::AlwaysActive => Self::AlwaysOn,
             multiview_config::SourceActivation::AlwaysOn => Self::AlwaysOn,
+            multiview_config::SourceActivation::OnDemand => Self::OnDemand,
         }
     }
 }

@@ -411,6 +411,17 @@ pub enum YoutubeAddressFamily {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DemandSettings {
+    /// Process-wide default for automatic source lifecycle. When true,
+    /// unconfigured sources are idle until demanded; false preserves the
+    /// historical always-active default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<bool>,
+    /// Relative resource-admission priority. Larger values are admitted first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+    /// Minimum number of source start slots protected for this policy class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guaranteed_starts: Option<u32>,
     /// "Close after": seconds an `on_demand` source keeps running after its
     /// last consumer leaves. Default 30. (`linger_secs` is read as an alias.)
     #[serde(

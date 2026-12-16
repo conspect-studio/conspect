@@ -30,6 +30,20 @@ fn on_demand_is_explicit_and_round_trips() {
 }
 
 #[test]
+fn bus_lifecycle_modes_round_trip_without_rewriting_legacy_defaults() {
+    for (token, want) in [
+        ("automatic", SourceActivation::Automatic),
+        ("warm", SourceActivation::Warm),
+        ("always_active", SourceActivation::AlwaysActive),
+        ("on_demand", SourceActivation::OnDemand),
+    ] {
+        let source = source(serde_json::json!({"id":"a", "kind":"bars", "activation":token}));
+        assert_eq!(source.effective_activation(), want);
+        assert_eq!(serde_json::to_value(&source).unwrap()["activation"], token);
+    }
+}
+
+#[test]
 fn the_legacy_demand_block_still_loads_and_is_not_written_back() {
     let pinned =
         source(serde_json::json!({"id": "a", "kind": "bars", "demand": {"always_on": true}}));

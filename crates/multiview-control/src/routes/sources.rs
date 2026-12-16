@@ -1069,7 +1069,7 @@ fn activation_of(
             }),
             ..
         }) => crate::source_demand::SourceActivationView::OnDemand,
-        _ => crate::source_demand::SourceActivationView::AlwaysOn,
+        _ => crate::source_demand::SourceActivationView::Automatic,
     }
 }
 

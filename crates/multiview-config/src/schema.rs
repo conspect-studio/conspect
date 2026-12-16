@@ -1122,8 +1122,8 @@ pub struct Source {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<SourceEventsConfig>,
     /// When the source starts (`docs/architecture/demand-driven-sources.md`).
-    /// Absent means [`SourceActivation::AlwaysOn`]: it starts at boot whether
-    /// or not anything consumes it, exactly as before this setting existed.
+    /// Absent means [`SourceActivation::Automatic`]: it retains the legacy
+    /// always-on startup behaviour unless process-wide bus policy opts in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activation: Option<SourceActivation>,
     /// Deserialise-only alias for documents written while this setting was
@@ -1181,16 +1181,20 @@ impl Default for SourceEventsConfig {
     }
 }
 
-/// When a source starts.
+/// Per-source override of the process-wide bus lifecycle policy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceActivation {
-    /// Started at boot and kept running whether or not anything consumes it.
-    /// The default: every existing source behaves as it always has.
+    /// Use configured process-wide lifecycle policy (legacy default is always-active).
     #[default]
+    Automatic,
+    /// Idle until consumed, but retain warm resources after last lease.
+    Warm,
+    /// Keep running whether or not anything consumes it.
+    AlwaysActive,
+    /// Legacy spelling retained for existing documents.
     AlwaysOn,
-    /// Idle (zero cost: no connection, decoder or thread) until something
-    /// consumes it, and stopped again `close after` its last consumer leaves.
+    /// Idle until consumed and stop after the configured close-after interval.
     OnDemand,
 }
 
@@ -1199,6 +1203,9 @@ impl SourceActivation {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Automatic => "automatic",
+            Self::Warm => "warm",
+            Self::AlwaysActive => "always_active",
             Self::AlwaysOn => "always_on",
             Self::OnDemand => "on_demand",
         }
@@ -1248,6 +1255,7 @@ impl Source {
         }
         match self.demand.and_then(|d| d.always_on) {
             Some(false) => SourceActivation::OnDemand,
+            Some(true) => SourceActivation::AlwaysOn,
             _ => SourceActivation::AlwaysOn,
         }
     }
@@ -1255,7 +1263,10 @@ impl Source {
     /// Whether the source idles until consumed.
     #[must_use]
     pub fn is_on_demand(&self) -> bool {
-        self.effective_activation() == SourceActivation::OnDemand
+        matches!(
+            self.effective_activation(),
+            SourceActivation::OnDemand | SourceActivation::Warm
+        )
     }
 
     /// Whether `self` and `other` define the same **media**: they differ at
