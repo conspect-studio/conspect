@@ -305,6 +305,32 @@ pub(crate) async fn inventory(
             Plane::Video,
         );
         entries.insert(wall.clone(), entry(layout.name.clone(), false));
+        let canvas = if doc.routed_feedback.is_empty() {
+            wall
+        } else {
+            use multiview_config::layout_doc::FeedbackPlan;
+            let clean = FeedbackPlan::writer(&layout.id);
+            let mut writer = entry(format!("{} / Clean", layout.name), false);
+            writer.consumers.insert(wall);
+            for tap in &doc.routed_feedback {
+                let address = FeedbackPlan::reader(&layout.id, &tap.cell, tap.ticks);
+                let mut reader = entry(
+                    format!("{} / {} / −{} ticks", layout.name, tap.cell, tap.ticks),
+                    false,
+                );
+                reader.consumers.insert(
+                    multiview_config::CellFeed {
+                        layout: layout.id.clone(),
+                        cell: tap.cell.clone(),
+                    }
+                    .into_video_bus(),
+                );
+                writer.consumers.insert(address.clone());
+                entries.insert(address, reader);
+            }
+            entries.insert(clean.clone(), writer);
+            clean
+        };
         for (cell, owner) in bindings {
             let bus = multiview_config::CellFeed {
                 layout: layout.id.clone(),
@@ -315,7 +341,7 @@ pub(crate) async fn inventory(
                 input.consumers.insert(bus.clone());
             }
             let mut row = entry(format!("{} / {cell}", layout.name), false);
-            row.consumers.insert(wall.clone());
+            row.consumers.insert(canvas.clone());
             entries.insert(bus, row);
         }
     }

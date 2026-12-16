@@ -44,6 +44,7 @@ pub(crate) fn newsone(overlays: LayoutOverlays, w: u32, h: u32) -> Arc<RoutedLay
     let slates = vec![multiview_config::FailoverSlate::Black; cells.len()];
     Arc::new(RoutedLayout {
         cell_indices: std::collections::HashMap::new(),
+        feedback: None,
         sampling: multiview_config::layout_doc::RoutedSampling::Reference,
         id: "news".to_owned(),
         layout: Layout {

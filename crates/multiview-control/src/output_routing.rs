@@ -153,6 +153,8 @@ pub struct RoutedLayout {
     pub layout: multiview_core::layout::Layout,
     /// Named cells only, indexed against this exact solved revision off clock.
     pub cell_indices: std::collections::HashMap<String, usize>,
+    /// Clean delayed self-edges admitted only for routed output layouts.
+    pub feedback: Option<std::sync::Arc<multiview_config::layout_doc::FeedbackPlan>>,
     /// Per cell, in `layout.cells` order: the slate a down cell shows.
     pub slates: Vec<multiview_config::FailoverSlate>,
     /// The layout's `audio` attribute: what an output carries when it routes

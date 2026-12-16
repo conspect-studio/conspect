@@ -324,12 +324,22 @@ async fn create_layout(
     create_layout_locked(&state, &principal, id, input).await
 }
 
+fn validate_feedback(id: &str, body: &serde_json::Value) -> ControlResult<()> {
+    if body.get("routed_feedback").is_some() {
+        multiview_config::LayoutDocument::from_body(body)
+            .and_then(|doc| doc.solve_named(id))
+            .map_err(|e| ControlError::Validation(e.to_string()))?;
+    }
+    Ok(())
+}
+
 async fn create_layout_locked(
     state: &AppState,
     principal: &Principal,
     id: String,
     input: LayoutInput,
 ) -> ControlResult<Response> {
+    validate_feedback(&id, &input.body)?;
     if state.boot_model.is_none() {
         let versioned = state.repository.create_layout(&id, input)?;
         state.audit(
@@ -463,6 +473,7 @@ async fn update_layout_locked(
     // outputs and Read on every source the new body shows.
     let authorized =
         output_routing::authorize_routed_layout_edit(state, principal, &id, Some(&input.body))?;
+    validate_feedback(&id, &input.body)?;
     // #307 review A3/M3: fence the layout BEFORE the registration check and
     // the commit. Until the guard drops (after the commit, or on any early
     // return) no body of it is registered; afterwards only a body read after

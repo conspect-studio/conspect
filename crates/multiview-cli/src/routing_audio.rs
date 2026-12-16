@@ -3107,6 +3107,7 @@ mod tests {
             PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::new(
                 crate::aux_layout::RoutedLayout {
                     cell_indices: std::collections::HashMap::new(),
+                    feedback: None,
                     sampling: multiview_config::layout_doc::RoutedSampling::Reference,
                     id: "L".to_owned(),
                     layout: multiview_core::layout::Layout {

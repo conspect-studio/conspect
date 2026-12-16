@@ -578,7 +578,7 @@ fn resolve_layout(
     // 422 detail reaches a principal who may not read every bound source.
     authorize_document_closure(principal, body)?;
     let resolved =
-        match crate::command::resolve_layout_document(id, body, state.running_canvas.as_ref()) {
+        match crate::command::resolve_routed_document(id, body, state.running_canvas.as_ref()) {
             Ok(resolved) => resolved,
             Err(ControlError::Validation(detail)) => {
                 return Ok(Err((422, "layout-not-admissible", detail)));
@@ -588,7 +588,7 @@ fn resolve_layout(
     authorize_layout_sources(principal, &resolved.solved)?;
     // The revision of the request's one read, taken before that read (#306).
     let revision = read.map_or(0, |r| r.revision);
-    let routed = routed_body(id, resolved, revision);
+    let routed = routed_body(id, resolved, revision)?;
     if !routed.integer_drawable() {
         return Ok(Err((
             422,
@@ -602,7 +602,11 @@ fn resolve_layout(
 }
 
 // solve_named validates unique cell IDs and preserves declaration order.
-fn routed_body(id: &str, resolved: crate::command::ResolvedLayout, revision: u64) -> RoutedLayout {
+fn routed_body(
+    id: &str,
+    resolved: crate::command::ResolvedLayout,
+    revision: u64,
+) -> ControlResult<RoutedLayout> {
     let cell_indices = resolved
         .document
         .cell_ids()
@@ -610,16 +614,21 @@ fn routed_body(id: &str, resolved: crate::command::ResolvedLayout, revision: u64
         .enumerate()
         .filter_map(|(index, id)| id.map(|id| (id, index)))
         .collect();
-    RoutedLayout {
+    Ok(RoutedLayout {
         id: id.to_owned(),
         cell_indices,
+        feedback: resolved
+            .document
+            .feedback_plan()
+            .map_err(|e| ControlError::Validation(e.to_string()))?
+            .map(std::sync::Arc::new),
         sampling: resolved.document.routed_sampling,
         slates: resolved.document.cell_slates(),
         audio: resolved.document.audio.clone(),
         overlays: resolved.document.overlays,
         layout: resolved.solved,
         revision,
-    }
+    })
 }
 
 /// The 422 kind and detail of a layout that is not admissible as an M/E
@@ -659,6 +668,11 @@ pub(crate) fn resolve_me_layout(
             "the layout does not exist".to_owned(),
         )),
         Err(refusal) => Err(refusal),
+        Ok(routed) if routed.feedback.is_some() => Err((
+            422,
+            "layout-not-admissible",
+            "clean feedback requires a routed output, not an M/E source".into(),
+        )),
         Ok(routed) if binds_layout_or_bus(&routed.layout) => {
             Err((422, "layout-not-admissible", ME_NESTED_DETAIL.to_owned()))
         }
@@ -687,7 +701,8 @@ pub(crate) fn resolve_me_layout_body(
             ControlError::Validation(detail) => detail,
             other => other.to_string(),
         })?;
-    let routed = routed_body(id, resolved, crate::output_routing::next_layout_revision());
+    let routed = routed_body(id, resolved, crate::output_routing::next_layout_revision())
+        .map_err(|e| e.to_string())?;
     if !routed.integer_drawable() {
         return Err(
             "this layout has a translucent cell; an M/E layout source draws opaque cells \
@@ -817,9 +832,9 @@ pub(crate) fn notify_layout_change(
     let revision = crate::output_routing::next_layout_revision();
     let resolved = body.and_then(|body| {
         let resolved =
-            crate::command::resolve_layout_document(id, body, state.running_canvas.as_ref())
+            crate::command::resolve_routed_document(id, body, state.running_canvas.as_ref())
                 .ok()?;
-        let routed = routed_body(id, resolved, revision);
+        let routed = routed_body(id, resolved, revision).ok()?;
         routed
             .integer_drawable()
             .then(|| LayoutBody(std::sync::Arc::new(routed)))

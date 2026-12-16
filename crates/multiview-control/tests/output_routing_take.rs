@@ -1966,6 +1966,65 @@ fn layout_body(width: u32, opacity: f32) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn clean_feedback_is_routed_only_and_reaches_the_take_as_a_bounded_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(&dir.path().join("boot.toml"), true);
+    // The ordinary output fixture drops the Program command receiver.
+    let (commands, _program) = command_bus(1);
+    rig.state.commands = commands;
+    rig.router = multiview_control::router(rig.state.clone());
+    let mut wall = layout_body(640, 1.0);
+    wall["cells"][1]["source"] = serde_json::json!({});
+    wall["routed_feedback"] = serde_json::json!([{"cell":"r","ticks":2}]);
+    store_layout(&rig, "NewsOne", wall);
+    let feed = serde_json::json!({"layout":"NewsOne"});
+    let resp = send(
+        &rig.router,
+        apply_layout(OPERATOR_TOKEN, Some("program"), &feed),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let detail = body_json(resp).await;
+    assert!(
+        detail["detail"].as_str().unwrap().contains("feedback"),
+        "{detail}"
+    );
+    let resp = send(
+        &rig.router,
+        take(&rig, OPERATOR_TOKEN, "aux", "output-1", feed),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let queued = rig.fake.takes();
+    let routed = &queued[0].layout.as_ref().unwrap().0;
+    let plan = routed.feedback.as_ref().unwrap();
+    assert_eq!(plan.bytes, 640 * 360 * 3 / 2 * 3);
+    assert_eq!(plan.targets[&1].0, "r");
+    assert_eq!(plan.targets[&1].1.get(), 2);
+    let get = Request::get("/api/v1/buses")
+        .header(header::AUTHORIZATION, format!("Bearer {OPERATOR_TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let inventory = body_json(send(&rig.router, get).await).await;
+    let rows = inventory["buses"].as_array().unwrap();
+    let delay = rows
+        .iter()
+        .find(|row| row["address"]["producer"]["kind"] == "delay")
+        .unwrap();
+    assert_eq!(delay["address"]["producer"]["ticks"], 2);
+    assert_eq!(delay["selectable"], false);
+    assert_eq!(delay["consumers"][0]["producer"]["cell"], "r");
+    let clean = rows
+        .iter()
+        .find(|row| row["address"]["tap"]["key"] == "clean")
+        .unwrap();
+    assert!(clean["consumers"]
+        .as_array()
+        .unwrap()
+        .contains(&delay["address"]));
+}
+
+#[tokio::test]
 async fn cell_take_resolves_once_authorizes_siblings_and_replays_by_address() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"), true);

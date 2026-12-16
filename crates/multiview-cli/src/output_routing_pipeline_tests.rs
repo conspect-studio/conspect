@@ -2198,6 +2198,7 @@ fn two_cell_layout(prefix: &str, order: [&str; 2]) -> PictureBus {
     PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::new(
         crate::aux_layout::RoutedLayout {
             cell_indices: std::collections::HashMap::new(),
+            feedback: None,
             sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "swapped".to_owned(),
             slates: vec![multiview_config::FailoverSlate::Black; 2],
@@ -2850,6 +2851,7 @@ fn overlay_layout(prefix: &str, id: &str) -> PictureBus {
     PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::new(
         crate::aux_layout::RoutedLayout {
             cell_indices: std::collections::HashMap::new(),
+            feedback: None,
             sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: id.to_owned(),
             slates: vec![multiview_config::FailoverSlate::Black; 2],

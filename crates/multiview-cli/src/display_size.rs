@@ -1909,6 +1909,7 @@ mod tests {
         assert_eq!(follow.size_for("cam"), UNBOUND_DISPLAY_SIZE);
         let body = multiview_control::output_routing::RoutedLayout {
             cell_indices: std::collections::HashMap::new(),
+            feedback: None,
             sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "wall".to_owned(),
             layout: layout(1920, 1080, vec![cell(Some("cam"), 0.5, 0.5)]),

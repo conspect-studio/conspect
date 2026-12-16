@@ -66,9 +66,10 @@ use crate::output_fit::{fit_rects, Rect};
 /// encoder is not reused; with none free the bus holds for that tick.
 pub const AUX_RING_BUFFERS: usize = 4;
 
+use multiview_config::layout_doc::FeedbackPlan;
 /// Maximum detached NV12 history payload per routing-aux worker, including
 /// writer spares. Does not include ordinary compositor or encoder surfaces.
-pub const MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
+pub use multiview_config::layout_doc::MAX_HISTORY_BYTES;
 
 /// A routed layout on a picture bus: its id and the body resolved by the
 /// control plane at take time. Two refs are the same bus when their ids are
@@ -94,8 +95,8 @@ impl LayoutRef {
     pub fn new(body: Arc<crate::aux_layout::RoutedLayout>) -> Self {
         Self {
             id: body.id.clone(),
+            feedback: body.feedback.clone(),
             body,
-            feedback: None,
         }
     }
 
@@ -108,41 +109,26 @@ impl LayoutRef {
         cells: impl IntoIterator<Item = (&'a str, u16)>,
         budget: usize,
     ) -> Option<Self> {
-        let mut targets = std::collections::BTreeMap::new();
-        let mut longest = 0;
-        for (id, delay) in cells {
-            let index = *self.body.cell_indices.get(id)?;
-            let depth = std::num::NonZeroU16::new(delay)?;
-            if self.body.layout.cells.get(index)?.source.is_some()
-                || targets.insert(index, (id.to_owned(), depth)).is_some()
-            {
-                return None;
-            }
-            longest = longest.max(delay);
-        }
         let canvas = &self.body.layout.canvas;
-        let (w, h) = (canvas.width, canvas.height);
-        if longest == 0 || w == 0 || h == 0 || (w | h) & 1 != 0 {
-            return None;
-        }
-        let pixels = usize::try_from(w)
-            .ok()?
-            .checked_mul(usize::try_from(h).ok()?)?;
-        let bytes = pixels
-            .checked_add(pixels / 2)?
-            .checked_mul(usize::from(longest) + 1)?;
-        if bytes > budget.min(MAX_HISTORY_BYTES) {
-            return None;
-        }
-        self.feedback = Some(Arc::new(FeedbackPlan { targets, bytes }));
+        let plan = FeedbackPlan::compile(
+            cells,
+            |id| {
+                let index = *self.body.cell_indices.get(id)?;
+                self.body
+                    .layout
+                    .cells
+                    .get(index)?
+                    .source
+                    .is_none()
+                    .then_some(index)
+            },
+            canvas.width,
+            canvas.height,
+            budget,
+        )?;
+        self.feedback = Some(Arc::new(plan));
         Some(self)
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct FeedbackPlan {
-    targets: std::collections::BTreeMap<usize, (String, std::num::NonZeroU16)>,
-    bytes: usize,
 }
 
 struct Feedback {
@@ -162,15 +148,7 @@ impl Feedback {
             alpha: false,
         };
         let mut graph = Graph::default();
-        let mut clean = Bus::local(
-            Producer::Layout {
-                id: layout.id.clone(),
-            },
-            Plane::Video,
-        );
-        clean.tap = Tap::Derived {
-            key: "clean".into(),
-        };
+        let clean = FeedbackPlan::writer(&layout.id);
         let mut order = std::collections::BTreeMap::new();
         for (&index, (cell, ticks)) in &plan.targets {
             if layout.body.cell_indices.get(cell) != Some(&index)
@@ -178,13 +156,7 @@ impl Feedback {
             {
                 return None;
             }
-            let tap = Bus::local(
-                Producer::Delay {
-                    id: format!("{}:{}{cell}", layout.id.len(), layout.id),
-                    ticks: *ticks,
-                },
-                Plane::Video,
-            );
+            let tap = FeedbackPlan::reader(&layout.id, cell, *ticks);
             graph.connect(&tap, &clean).ok()?;
             graph.connect(&clean, &tap).ok()?;
             order.insert(tap, index);
@@ -2151,6 +2123,7 @@ mod tests {
         let body = |revision: u64| {
             Arc::new(crate::aux_layout::RoutedLayout {
                 cell_indices: std::collections::HashMap::new(),
+                feedback: None,
                 sampling: multiview_config::layout_doc::RoutedSampling::Reference,
                 id: "wall".to_owned(),
                 layout: multiview_core::layout::Layout {
@@ -2240,6 +2213,7 @@ mod tests {
     ) -> Arc<crate::aux_layout::RoutedLayout> {
         Arc::new(crate::aux_layout::RoutedLayout {
             cell_indices: std::collections::HashMap::new(),
+            feedback: None,
             sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "wall".to_owned(),
             layout: multiview_core::layout::Layout {
@@ -3575,6 +3549,7 @@ codec = "h264"
         };
         let body = Arc::new(crate::aux_layout::RoutedLayout {
             cell_indices: std::collections::HashMap::new(),
+            feedback: None,
             sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "news".to_owned(),
             layout: Layout {
