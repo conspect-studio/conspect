@@ -294,6 +294,31 @@ fn temp_boot() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[tokio::test]
+async fn discovery_requires_both_grants_for_mixer_rails_and_impact() {
+    let (_dir, path) = temp_boot();
+    let rig = rig(&path);
+    for token in [LIMITED, NO_ME, NO_PROGRAM] {
+        let inventory = body_json(send(&rig.router, get("/api/v1/buses", token)).await).await;
+        let rows = inventory["buses"].as_array().unwrap();
+        let mixer = rows
+            .iter()
+            .filter(|r| r["address"]["producer"]["kind"] == "mixer")
+            .collect::<Vec<_>>();
+        if token == LIMITED {
+            assert_eq!(mixer.len(), 3);
+            for id in ["program", "preview", "clean"] {
+                assert!(mixer
+                    .iter()
+                    .any(|r| r["address"]["producer"]["id"] == id && r["selectable"] == false));
+            }
+        } else {
+            assert!(mixer.is_empty());
+            assert!(!inventory.to_string().contains("\"kind\":\"mixer\""));
+        }
+    }
+}
+
+#[tokio::test]
 async fn discovered_addresses_patch_directly_without_bypassing_authorization() {
     let (_dir, path) = temp_boot();
     let rig = rig(&path);
@@ -328,6 +353,12 @@ async fn discovered_addresses_patch_directly_without_bypassing_authorization() {
         StatusCode::UNPROCESSABLE_ENTITY
     );
     address["node"] = json!("local");
+    address["plane"] = json!("subtitle");
+    assert_eq!(
+        take(&rig, LIMITED, "typed", patch(&address)).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    address["plane"] = json!("video");
     assert_eq!(
         take(&rig, LIMITED, "typed", patch(&address)).await.status(),
         StatusCode::ACCEPTED

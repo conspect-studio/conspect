@@ -158,9 +158,61 @@ pub(crate) async fn inventory(
             entries.insert(bus, row);
         }
     }
+    add_mixer(&state, &principal, &mut entries);
     add_outputs(&state, &principal, &mut entries)?;
     let buses = entries.into_iter().map(|(address,row)| json!({"address":address,"label":row.label,"consumers":row.consumers,"selectable":row.selectable})).collect::<Vec<_>>();
     Ok(Json(json!({"buses":buses})))
+}
+
+fn mixer(id: &str) -> Bus {
+    Bus::local(Producer::Mixer { id: id.into() }, Plane::Video)
+}
+
+fn add_mixer(state: &AppState, principal: &Principal, entries: &mut Inventory) {
+    use super::patch::{ME, PROGRAM};
+    use multiview_events::AuthzScope;
+    if authorize_object(principal, ME).is_err()
+        || crate::auth::authorize_scope(principal, AuthzScope::Program(PROGRAM)).is_err()
+    {
+        return;
+    }
+    let Some(handle) = state.switcher.as_ref() else {
+        return;
+    };
+    let Some(table) = handle.inputs() else { return };
+    let snapshot = handle.snapshot();
+    let program = snapshot.as_ref().and_then(|s| s.program_input);
+    let preview = snapshot.as_ref().and_then(|s| s.preview_input);
+    for (id, label, number) in [
+        ("program", "PGM", program),
+        ("clean", "Clean", program),
+        ("preview", "PVW", preview),
+    ] {
+        let address = mixer(id);
+        entries.insert(address.clone(), entry(format!("{ME} / {label}"), false));
+        // Never attach an impact to a newly edited table using an older tally.
+        if !snapshot
+            .as_ref()
+            .is_some_and(|s| s.inputs_version == table.version)
+        {
+            continue;
+        }
+        let Some(input) = table
+            .inputs
+            .iter()
+            .find(|i| Some(i.number) == number)
+            .and_then(|i| i.source.as_ref())
+        else {
+            continue;
+        };
+        let upstream = input.as_str().strip_prefix("layout:").map_or_else(
+            || source(input.as_str()),
+            |id| Bus::local(Producer::Layout { id: id.into() }, Plane::Video),
+        );
+        if let Some(row) = entries.get_mut(&upstream) {
+            row.consumers.insert(address);
+        }
+    }
 }
 
 fn add_outputs(
@@ -192,6 +244,9 @@ fn add_outputs(
         let upstream = match feed {
             Some(RoutedFeed::Source(id)) => Some(source(&id)),
             Some(RoutedFeed::Layout(id)) => Some(Bus::local(Producer::Layout { id }, Plane::Video)),
+            Some(feed @ (RoutedFeed::Program | RoutedFeed::Preview | RoutedFeed::Clean)) => {
+                Some(mixer(&feed.bus_name()))
+            }
             _ => None,
         };
         if let Some(row) = upstream.and_then(|key| entries.get_mut(&key)) {
