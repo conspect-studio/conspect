@@ -614,23 +614,12 @@ async fn layouts_on_air(
     let mut layouts = super::routing::LayoutSources::new();
     for id in wanted {
         let read = super::output_routing::read_layout(state, &id).await?;
-        if let Some(body) = read.body.as_ref() {
-            if let Ok(doc) = multiview_config::LayoutDocument::from_body(body) {
-                let sources = doc
-                    .cells
-                    .iter()
-                    .filter_map(|c| c.source.input_id.clone())
-                    .collect();
-                // #306: the layout's `audio` attribute rides along (what
-                // `follow` resolves to on it), exactly as `layout_sources`.
-                layouts.insert(
-                    id,
-                    super::routing::LayoutReadback {
-                        sources,
-                        audio: doc.audio,
-                    },
-                );
-            }
+        if let Some(layout) = read
+            .body
+            .as_ref()
+            .and_then(super::routing::LayoutReadback::from_body)
+        {
+            layouts.insert(id, layout);
         }
     }
     Ok(layouts)

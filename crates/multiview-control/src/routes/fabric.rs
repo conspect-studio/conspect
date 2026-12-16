@@ -285,10 +285,12 @@ pub(crate) async fn inventory(
         let Ok(doc) = LayoutDocument::from_body(&layout.body) else {
             continue;
         };
-        if doc
-            .cells
-            .iter()
-            .filter_map(|c| c.source.input_id.as_ref())
+        let Ok(bindings) = doc.binding_index() else {
+            continue;
+        };
+        if bindings
+            .values()
+            .flatten()
             .any(|id| authorize_object(&principal, id).is_err())
         {
             continue;
@@ -300,23 +302,18 @@ pub(crate) async fn inventory(
             Plane::Video,
         );
         entries.insert(wall.clone(), entry(layout.name.clone(), false));
-        for cell in doc.cells {
+        for (cell, owner) in bindings {
             let bus = Bus::local(
                 Producer::Cell {
                     layout: layout.id.clone(),
-                    cell: cell.id.clone(),
+                    cell: cell.to_owned(),
                 },
                 Plane::Video,
             );
-            if let Some(input) = cell
-                .source
-                .input_id
-                .as_deref()
-                .and_then(|id| entries.get_mut(&source(id)))
-            {
+            if let Some(input) = owner.and_then(|id| entries.get_mut(&source(id))) {
                 input.consumers.insert(bus.clone());
             }
-            let mut row = entry(format!("{} / {}", layout.name, cell.id), false);
+            let mut row = entry(format!("{} / {cell}", layout.name), false);
             row.consumers.insert(wall.clone());
             entries.insert(bus, row);
         }

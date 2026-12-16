@@ -845,9 +845,10 @@ fn authorize_document_closure(
         return Err(closure_forbidden());
     };
     let readable = document
-        .cells
-        .iter()
-        .filter_map(|cell| cell.source.input_id.as_deref())
+        .binding_index()
+        .map_err(|_| closure_forbidden())?
+        .into_values()
+        .flatten()
         .all(|source| crate::auth::authorize_object(principal, source).is_ok());
     if readable {
         Ok(())

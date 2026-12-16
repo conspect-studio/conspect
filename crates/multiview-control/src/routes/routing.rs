@@ -866,6 +866,29 @@ pub(crate) struct LayoutReadback {
     pub(crate) audio: multiview_config::LayoutAudio,
 }
 
+impl LayoutReadback {
+    /// A single closure rule for full-library and scoped live readbacks.
+    pub(super) fn from_body(body: &serde_json::Value) -> Option<Self> {
+        let doc = multiview_config::LayoutDocument::from_body(body).ok()?;
+        let sources = doc
+            .binding_index()
+            .ok()?
+            .into_values()
+            .flatten()
+            .map(str::to_owned)
+            .collect();
+        Some(Self {
+            sources,
+            audio: doc.audio,
+        })
+    }
+
+    fn readable(&self, readable: impl Fn(&str) -> bool) -> bool {
+        self.sources.iter().all(|s| readable(s))
+            && !matches!(&self.audio, multiview_config::LayoutAudio::Source(id) if !self.sources.contains(id))
+    }
+}
+
 impl From<Vec<String>> for LayoutReadback {
     fn from(sources: Vec<String>) -> Self {
         Self {
@@ -890,21 +913,7 @@ pub(crate) fn layout_sources(state: &AppState) -> ControlResult<LayoutSources> {
     };
     Ok(layouts
         .into_iter()
-        .filter_map(|(id, body)| {
-            let doc = multiview_config::LayoutDocument::from_body(&body).ok()?;
-            let sources = doc
-                .cells
-                .iter()
-                .filter_map(|c| c.source.input_id.clone())
-                .collect();
-            Some((
-                id,
-                LayoutReadback {
-                    sources,
-                    audio: doc.audio,
-                },
-            ))
-        })
+        .filter_map(|(id, body)| Some((id, LayoutReadback::from_body(&body)?)))
         .collect())
 }
 
@@ -922,7 +931,7 @@ pub(crate) fn may_read_feed(
             readable(id)
                 && layouts
                     .get(id)
-                    .is_some_and(|layout| layout.sources.iter().all(|s| readable(s)))
+                    .is_some_and(|layout| layout.readable(readable))
         }
         _ => false,
     }
@@ -1152,6 +1161,23 @@ mod redaction_tests {
         // A layout the library does not know is never shown.
         feed.video = Some(VideoFeed::Layout("Gone".into()));
         let row = output_route_state(&scoped(&["o", "Gone"]), &layouts, &feed, "o".into());
+        assert_eq!(row.tally, OutputTally::Redacted);
+    }
+
+    #[test]
+    fn a_stale_layout_audio_binding_is_not_an_authorized_cell_tap() {
+        let mut feed = OutputCrosspoint::program("o", "main");
+        feed.video = Some(VideoFeed::Layout("L".into()));
+        let mut layouts = LayoutSources::new();
+        layouts.insert(
+            "L".into(),
+            super::LayoutReadback {
+                sources: vec!["bars".into()],
+                audio: multiview_config::LayoutAudio::Source("private".into()),
+            },
+        );
+        let row = output_route_state(&scoped(&["o", "L", "bars"]), &layouts, &feed, "o".into());
+        assert_eq!(row.effective_audio, serde_json::json!({"redacted": true}));
         assert_eq!(row.tally, OutputTally::Redacted);
     }
 

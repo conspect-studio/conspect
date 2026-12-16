@@ -215,6 +215,37 @@ impl LayoutDocument {
         serde_json::from_value(body.clone()).map_err(|e| ConfigError::JsonParse(e.to_string()))
     }
 
+    /// Index the cell taps before placement without solving or allocating a
+    /// canvas. An existing cell with no named input (including an inline
+    /// source) is distinct from an unknown cell. Never pick a duplicate by
+    /// iteration order, or let Follow escape the set of named sources.
+    ///
+    /// # Errors
+    /// [`ConfigError::Validation`] for ambiguous IDs or unbound layout audio.
+    pub fn binding_index(
+        &self,
+    ) -> Result<std::collections::HashMap<&str, Option<&str>>, ConfigError> {
+        self.validate_audio()?;
+        let mut index = std::collections::HashMap::with_capacity(self.cells.len());
+        for cell in &self.cells {
+            if cell.id.is_empty() {
+                return Err(ConfigError::Validation(
+                    "a stored-layout cell has an empty id".to_owned(),
+                ));
+            }
+            if index
+                .insert(cell.id.as_str(), cell.source.input_id.as_deref())
+                .is_some()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate cell id {:?} in stored layout",
+                    cell.id
+                )));
+            }
+        }
+        Ok(index)
+    }
+
     /// Solve this document into a validated [`CoreLayout`] named `name` (the
     /// stored layout id, so the active layout is attributable).
     ///
@@ -231,22 +262,7 @@ impl LayoutDocument {
     /// [`ConfigError::Validation`] for a duplicate/empty cell id, a cell without
     /// a placement, an unknown grid area, or invalid solved geometry.
     pub fn solve_named(&self, name: &str) -> Result<CoreLayout, ConfigError> {
-        self.validate_audio()?;
-        let mut seen: std::collections::HashSet<&str> =
-            std::collections::HashSet::with_capacity(self.cells.len());
-        for cell in &self.cells {
-            if cell.id.is_empty() {
-                return Err(ConfigError::Validation(
-                    "a stored-layout cell has an empty id".to_owned(),
-                ));
-            }
-            if !seen.insert(cell.id.as_str()) {
-                return Err(ConfigError::Validation(format!(
-                    "duplicate cell id {:?} in stored layout",
-                    cell.id
-                )));
-            }
-        }
+        self.binding_index()?;
 
         let grid_rects = match self.layout.as_grid_layout()? {
             Some(grid) => Some(grid::solve(&grid, self.canvas.width, self.canvas.height)?),
@@ -336,6 +352,27 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[test]
+    fn cell_taps_are_stable_across_reorder_and_reject_ambiguous_owners() {
+        let mut doc = LayoutDocument::from_body(&editor_body()).unwrap();
+        let mut other = doc.cells.first().unwrap().clone();
+        other.id = "spare".into();
+        other.source.input_id = None;
+        doc.cells.push(other);
+        for _ in 0..2 {
+            doc.cells.reverse();
+            let index = doc.binding_index().unwrap();
+            assert_eq!(index.get("full"), Some(&Some("in_a")));
+            assert_eq!(index.get("spare"), Some(&None));
+            assert_eq!(index.get("absent"), None);
+        }
+        doc.audio = LayoutAudio::Source("not-on-wall".into());
+        assert!(doc.binding_index().is_err());
+        doc.audio = LayoutAudio::None;
+        doc.cells.last_mut().unwrap().id = "full".into();
+        assert!(doc.binding_index().is_err());
     }
 
     #[test]
