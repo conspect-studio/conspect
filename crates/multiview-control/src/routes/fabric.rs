@@ -227,11 +227,20 @@ fn bind(
         },
         Plane::Video,
     );
+    let audio_source = body
+        .pointer("/audio/source")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut remapped_audio = None;
     let cells = body
         .get_mut("cells")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| invalid("template has no cells"))?;
     for cell in cells {
+        let original = cell.pointer("/source/input_id").and_then(Value::as_str);
+        if let Some(original) = original {
+            authorize_object(principal, original)?;
+        }
         let id = cell
             .get("id")
             .and_then(Value::as_str)
@@ -264,12 +273,34 @@ fn bind(
         } else {
             json!({})
         };
+        if original.is_some() && original == audio_source.as_deref() {
+            // An unbound slot is silent. Never switch to Program implicitly or
+            // choose between divergent replacements based on iteration order.
+            let audio = replacement
+                .get("input_id")
+                .map_or_else(|| json!("none"), |id| json!({"source":id}));
+            if remapped_audio
+                .as_ref()
+                .is_some_and(|previous| previous != &audio)
+            {
+                return Err(invalid(
+                    "ambiguous audio: cells sharing the audio source need identical bindings",
+                ));
+            }
+            remapped_audio = Some(audio);
+        }
         *cell
             .get_mut("source")
             .ok_or_else(|| invalid("missing cell source"))? = replacement;
     }
     if !bindings.is_empty() {
         return Err(invalid("unknown cell"));
+    }
+    if audio_source.is_some() {
+        *body
+            .get_mut("audio")
+            .ok_or_else(|| invalid("missing layout audio"))? =
+            remapped_audio.ok_or_else(|| invalid("unbound template audio source"))?;
     }
     graph.order().map_err(|e| invalid(e.to_string()))?;
     LayoutDocument::from_body(body)
@@ -315,4 +346,47 @@ pub(crate) async fn instantiate(
         },
     )
     .await
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_audio_follows_rebound_cell_without_guessing_or_bypassing_scope() {
+        let principal = Principal {
+            key_id: "instances".into(),
+            role: crate::auth::Role::Operator,
+            scoped_object_ids: Some(vec!["old".into(), "new".into(), "other".into()]),
+            scoped_output_ids: None,
+            scoped_discovery_domains: None,
+        };
+        let make = |left: Option<&str>, right: Option<&str>| {
+            let mut body = json!({"canvas":{"width":320,"height":240,"fps":"25/1"},
+                "layout":{"kind":"absolute"},"audio":{"source":"old"},
+                "cells":[{"id":"left","rect":{"x":0,"y":0,"w":0.5,"h":1},"source":{"input_id":"old"}},
+                         {"id":"right","rect":{"x":0.5,"y":0,"w":0.5,"h":1},"source":{"input_id":"old"}}]});
+            bind(
+                &mut body,
+                "wall",
+                BTreeMap::from([
+                    ("left".into(), left.map(source)),
+                    ("right".into(), right.map(source)),
+                ]),
+                &BTreeSet::from(["new".into(), "other".into(), "hidden".into()]),
+                &principal,
+            )?;
+            Ok::<_, ControlError>(body)
+        };
+        let updated = make(Some("new"), Some("new")).expect("both cells now use one replacement");
+        assert_eq!(updated.pointer("/audio/source"), Some(&json!("new")));
+        assert_eq!(
+            make(None, None).expect("silent layout").get("audio"),
+            Some(&json!("none"))
+        );
+        assert!(make(Some("new"), Some("other")).is_err());
+        assert!(make(None, Some("new")).is_err());
+        assert!(make(Some("hidden"), Some("hidden")).is_err());
+    }
 }
