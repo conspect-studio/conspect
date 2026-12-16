@@ -116,6 +116,65 @@ fn tick_at(index: u64) -> Tick {
 }
 
 #[test]
+fn shared_cells_latch_once_even_on_loss_and_rebind_without_pool_growth() {
+    use multiview_config::FailoverSlate;
+    let (mut layout, mut stores) = grid_layout(64, 32, 2);
+    layout.cells[0].z = 1;
+    layout.cells[1].source = Some("cam-0".into());
+    stores.insert("cam-0".into(), Arc::new(TileStore::with_defaults("cam-0")));
+    let mut drive = make_drive(layout, stores)
+        .with_cell_ids(vec![Some("left".into()), Some("right".into())])
+        .with_cell_slates(vec![FailoverSlate::Bars, FailoverSlate::Black]);
+    let first = drive.compose(tick_at(0)).unwrap();
+    assert_eq!(drive.cell_store_reads(), 1);
+    assert!(first.canvas.sample(1, 4).unwrap().0 > first.canvas.sample(33, 4).unwrap().0);
+    let warm = drive.scratch_reservations();
+    for tick in 1..=1000 {
+        let now = tick_at(tick);
+        let shared = tick % 2 == 0;
+        drive
+            .rebind_cell("right", if shared { "cam-0" } else { "cam-1" })
+            .unwrap();
+        drive
+            .store("cam-0")
+            .unwrap()
+            .publish(solid(64, 32, 180), now.pts);
+        drive
+            .store("cam-1")
+            .unwrap()
+            .publish(solid(64, 32, 45), now.pts);
+        let frame = drive.compose(now).unwrap();
+        assert_eq!(drive.cell_store_reads(), if shared { 1 } else { 2 });
+        assert_eq!(frame.source_states.len(), drive.cell_store_reads());
+        assert_eq!(
+            frame.canvas.sample(1, 4) == frame.canvas.sample(33, 4),
+            shared
+        );
+        assert_eq!(frame.tick.index, tick);
+        assert_eq!(drive.scratch_reservations(), warm);
+    }
+    // Different logical IDs can also alias a physical reader. Both IDs
+    // retain the real frame's timing even though the store is read once.
+    let same = Arc::clone(drive.store("cam-0").unwrap());
+    let time = multiview_framestore::tile::SourceFrameTime {
+        pts: tick_at(4).pts,
+        generation: 88,
+        event_clock: None,
+    };
+    same.publish_arc_with_source_time(Arc::new(solid(64, 32, 90)), tick_at(1001).pts, Some(time));
+    drive.insert_store("cam-1", same);
+    drive.rebind_cell("right", "cam-1").unwrap();
+    let frame = drive.compose(tick_at(1001)).unwrap();
+    assert_eq!(drive.cell_store_reads(), 1);
+    assert_eq!(frame.source_times["cam-0"], time);
+    assert_eq!(frame.source_times["cam-1"], time);
+    assert!(drive.remove_store("cam-1"));
+    let frame = drive.compose(tick_at(1002)).unwrap();
+    assert!(!frame.source_times.contains_key("cam-1"));
+    assert_eq!(frame.canvas.sample(33, 4), first.canvas.sample(33, 4));
+}
+
+#[test]
 fn scratch_reservations_are_bounded_not_proportional_to_ticks() {
     // The headline allocation-count gate: over many ticks the per-tick scratch
     // (held / placements / order) must be reserved a BOUNDED number of times
