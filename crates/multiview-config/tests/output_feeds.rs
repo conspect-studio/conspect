@@ -158,16 +158,25 @@ fn a_cell_feed_is_not_its_wall_or_the_current_camera() {
 }
 
 #[test]
-fn boot_refuses_an_unresolved_cell_instead_of_showing_program() {
-    let error = load(
+fn document_preserves_the_logical_cell_for_library_resolution_at_boot() {
+    // Boot refusal without the library is asserted at the real Pipeline::build
+    // boundary, where the chosen accepted envelope is now available.
+    let config = load(
         r#"
 [[routing.output]]
 output = "restream"
 video = { cell = { layout = "W", cell = "left" } }
 "#,
     )
-    .unwrap_err();
-    assert!(error.contains("requires live layout resolution"), "{error}");
+    .unwrap();
+    assert_eq!(
+        config.output_feeds()[0].effective_video().picture_bus(),
+        "cell:1:Wleft"
+    );
+    for (layout, cell) in [(" ", "left"), ("W", "")] {
+        let error = load(&format!("\n[[routing.output]]\noutput = \"restream\"\nvideo = {{ cell = {{ layout = {layout:?}, cell = {cell:?} }} }}\n")).unwrap_err();
+        assert!(error.contains("needs a layout id and a cell id"), "{error}");
+    }
 }
 
 #[test]
