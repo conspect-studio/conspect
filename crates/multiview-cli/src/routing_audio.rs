@@ -772,6 +772,11 @@ impl RoutedAudio {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn audio_thread_count(&self) -> (usize, usize) {
+        (self.live_workers.load(Ordering::Acquire), MAX_AUDIO_THREADS)
+    }
+
     pub(crate) fn private_buses(&self) -> usize {
         self.steady.len()
             + self
@@ -1328,10 +1333,10 @@ impl RoutedAudio {
         move_tick: u64,
         after_video: Option<usize>,
         dispatcher: &mut RenditionDispatcher,
-    ) {
+    ) -> bool {
         let before = self.carried(output);
         let Some(o) = self.outputs.get_mut(output) else {
-            return;
+            return false;
         };
         if let Some(c) = choice {
             let old = std::mem::replace(&mut o.choice, c);
@@ -1343,16 +1348,12 @@ impl RoutedAudio {
             bus.reserved = false;
         }
         let to = o.choice.resolve(target);
-        o.retry = None;
         if o.staged.is_some() {
-            // A set member staying on its video (review A-4): the staged
-            // bus takes the change; the bus on air is untouched until the
-            // set's decision lands the slot move.
+            // The bus on air is untouched until the set lands the slot move.
             if let (Some(st), Some(old)) = (o.staged.as_mut(), o.restore.clone()) {
                 st.restore = Some(old);
             }
-            let _ = self.schedule_staged(output, &to, move_tick, after_video, dispatcher);
-            return;
+            return self.schedule_staged(output, &to, move_tick, after_video, dispatcher);
         }
         let changed = self.change(output, &to, move_tick, Mode::Bind(after_video), dispatcher);
         if let (Change::Scheduled(_), Some(_)) = (changed, after_video) {
@@ -1360,6 +1361,7 @@ impl RoutedAudio {
                 o.pending_change = Some(before);
             }
         }
+        !matches!(changed, Change::Refused)
     }
 
     /// The output's video fell back to `target` without a take: an explicit
@@ -1380,7 +1382,9 @@ impl RoutedAudio {
             return;
         }
         if let Some(o) = self.outputs.get_mut(output) {
-            o.retry = None;
+            if o.retry.as_ref().is_some_and(|r| r.source != to) {
+                o.retry = None;
+            }
         }
         if !matches!(
             self.change(
@@ -1397,10 +1401,16 @@ impl RoutedAudio {
     }
 
     /// The output's video move was applied: the take's audio stays.
-    pub(crate) fn video_applied(&mut self, output: usize) {
+    pub(crate) fn video_applied(&mut self, output: usize, target: &PictureBus) {
         if let Some(o) = self.outputs.get_mut(output) {
             o.restore = None;
             o.pending_change = None;
+            if o.retry
+                .as_ref()
+                .is_some_and(|r| r.source != o.choice.resolve(target))
+            {
+                o.retry = None;
+            }
         }
     }
 

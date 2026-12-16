@@ -9384,6 +9384,147 @@ fn steady_aac_refused_take_cannot_cancel_in_flight_layout_emergency_exit() {
     }
 }
 
+fn warming_audio_video_take(x: &mut AudioHarness, mut tick: u64) -> (usize, u64) {
+    for _ in 0..25 {
+        x.compose_layouts(tick);
+        x.tick(tick);
+        tick += 1;
+        if let Some(Phase::Warming { key, .. }) = x.r.outputs[1].pending.as_ref().map(|p| p.phase) {
+            return (key, tick);
+        }
+    }
+    panic!("new video encoder never warmed");
+}
+
+#[test]
+fn steady_aac_warming_rechecks_audio_after_layout_drop() {
+    let mut x = audio_harness(
+        3,
+        CADENCE,
+        Box::new(|_| {
+            Ok(Box::new(FakeEnc {
+                forced: false,
+                encoded: Arc::new(AtomicUsize::new(0)),
+            }))
+        }),
+    );
+    let (key, mut t) = silence_on_private_bus(&mut x);
+    x.h.try_take(take(
+        "layout",
+        1,
+        layout_bus_with_audio("L", multiview_config::LayoutAudio::None),
+    ))
+    .unwrap();
+    for _ in 0..45 {
+        x.compose_layouts(t);
+        x.tick(t);
+        t += 1;
+    }
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    let _full = saturate_audio(&mut x.d);
+    let mut request = take("warming", 1, src());
+    request.audio = Some(AudioChoice::Silence);
+    x.h.try_take(request).unwrap();
+    let (video, t) = warming_audio_video_take(&mut x, t);
+    x.r.drop_layout("L", t, &mut x.d);
+    x.r.dynamic
+        .iter_mut()
+        .find(|d| d.key == video)
+        .unwrap()
+        .seen_event = true;
+    let (outcome, t) = x.until(t, "warming", 50);
+    assert!(matches!(outcome.outcome, TakeResult::Refused(_)));
+    x.run(t, 30);
+    assert_eq!(x.h.snapshot().outputs[1].bus, "program");
+    assert_eq!(x.h.snapshot().outputs[1].audio_choice, "follow");
+    assert_eq!(x.h.snapshot().outputs[1].audio, "program");
+    assert_ne!(x.d.video_slot_key(1), Some(video));
+    assert_eq!(x.d.binding_audio_key(2), Some(key));
+    for output in [1, 2] {
+        assert_pts_step(&x.audio_pts(output), "layout dropped during warming");
+    }
+}
+
+#[test]
+fn steady_aac_warming_refuses_after_reserved_worker_fails_and_slot_is_taken() {
+    let mut x = audio_harness(
+        3,
+        CADENCE,
+        Box::new(|_| {
+            Ok(Box::new(FakeEnc {
+                forced: false,
+                encoded: Arc::new(AtomicUsize::new(0)),
+            }))
+        }),
+    );
+    let error = Arc::new(AtomicBool::new(false));
+    x.r.audio.as_mut().unwrap().encode_error = Some(Arc::clone(&error));
+    let mut request = take("warming", 1, src());
+    request.audio = Some(AudioChoice::Silence);
+    x.h.try_take(request).unwrap();
+    let (video, t) = warming_audio_video_take(&mut x, 0);
+    let failed = x.r.audio.as_ref().unwrap().counters().failed;
+    error.store(true, Ordering::Release);
+    for t in t..t + 3 {
+        let block = x.block(t, prog);
+        x.r.feed_audio(t, &block, &[], &mut x.d);
+        settle_workers(&x.r, SETTLE_BOUND);
+    }
+    assert!(x.r.audio.as_ref().unwrap().counters().failed > failed);
+    let _full = saturate_audio(&mut x.d);
+    error.store(false, Ordering::Release);
+    x.r.dynamic
+        .iter_mut()
+        .find(|d| d.key == video)
+        .unwrap()
+        .seen_event = true;
+    let (outcome, t) = x.until(t + 3, "warming", 50);
+    assert!(matches!(outcome.outcome, TakeResult::Refused(_)));
+    x.run(t, 15);
+    assert_eq!(x.h.snapshot().outputs[1].bus, "program");
+    assert_eq!(x.h.snapshot().outputs[1].audio_choice, "follow");
+    assert_ne!(x.d.video_slot_key(1), Some(video));
+}
+
+#[test]
+fn steady_aac_refused_video_preserves_unrelated_silence_recovery() {
+    let mut x = audio_harness(
+        3,
+        CADENCE,
+        Box::new(|_| {
+            Ok(Box::new(GatedEnc {
+                forced: false,
+                no_keys: Arc::new(AtomicBool::new(true)),
+            }))
+        }),
+    );
+    let error = Arc::new(AtomicBool::new(false));
+    x.r.audio.as_mut().unwrap().encode_error = Some(Arc::clone(&error));
+    let (key, t) = silence_on_private_bus(&mut x);
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (_, t) = x.until(t, "join", 60);
+    let t = x.run(t, 12);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    error.store(true, Ordering::Release);
+    let t = x.run(t, 5);
+    assert_eq!(x.d.binding_audio_key(1), None);
+    assert_eq!(x.h.snapshot().audio.retry_pending, 2);
+    let mut request = take("refused", 1, src());
+    request.audio = Some(AudioChoice::Program);
+    x.h.try_take(request).unwrap();
+    let (outcome, t) = x.until(t, "refused", 70);
+    assert!(matches!(outcome.outcome, TakeResult::Refused(_)));
+    assert_eq!(x.h.snapshot().outputs[1].audio_choice, "none");
+    assert_eq!(x.h.snapshot().audio.retry_pending, 2);
+    error.store(false, Ordering::Release);
+    x.run(t, 150);
+    assert_eq!(x.h.snapshot().outputs[1].audio, "none");
+    assert_eq!(x.d.binding_audio_key(1), x.d.binding_audio_key(2));
+    assert!(x.d.binding_audio_key(1).is_some());
+    assert_pts_step(&x.audio_pts(1), "refusal during unrelated recovery");
+}
+
 #[test]
 fn steady_aac_queue_full_retries_without_waiting_for_the_stalled_worker() {
     let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".into())));
@@ -9490,7 +9631,12 @@ fn steady_aac_encode_error_retries_with_a_bounded_permanent_failure_rate() {
     assert!(audio.failed > failed);
     // Attempts are due at 30, 90, 210, 450, 930 and 1890 ticks. The
     // next delay stays capped at 960 rather than doubling to 1920.
-    let t = x.run(t, 1500);
+    for tick in t..t + 1500 {
+        x.tick(tick);
+        let (count, cap) = x.r.audio.as_ref().unwrap().audio_thread_count();
+        assert!(count <= cap, "{count} AAC threads exceed hard cap {cap}");
+    }
+    let t = t + 1500;
     let audio = x.h.snapshot().audio;
     assert_eq!(audio.retry_attempts, 12, "{audio:?}");
     assert_eq!(audio.retry_pending, 2);

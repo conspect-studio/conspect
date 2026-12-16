@@ -3409,7 +3409,7 @@ impl OutputRouter {
         let Some(audio) = self.audio.as_mut() else {
             return;
         };
-        audio.video_applied(index);
+        audio.video_applied(index, landed);
         if matches!(
             (scheduled, landed),
             (Some(PictureBus::Layout(_)), PictureBus::Layout(_))
@@ -3741,6 +3741,18 @@ impl OutputRouter {
                         // A set member never moves alone: it parks warm.
                         self.member_ready(index, key);
                     } else if seen == Some(true) {
+                        if let Some(audio) = self.audio.as_mut() {
+                            audio.admit(index, &bus, choice.as_ref(), tick, dispatcher);
+                            if !audio.move_has_audio_capacity(index, &bus, choice.as_ref()) {
+                                self.refuse_pending(
+                                    index,
+                                    tick,
+                                    RefuseReason::EncoderNotReady,
+                                    dispatcher,
+                                );
+                                continue;
+                            }
+                        }
                         // The key has no subscriber yet: an IDR on it costs no
                         // viewer anything, so the warm-up force skips the floor.
                         let at = tick.saturating_add(1);
@@ -3755,8 +3767,16 @@ impl OutputRouter {
                             {
                                 p.phase = Phase::Moving(key);
                             }
-                            if let Some(audio) = self.audio.as_mut() {
-                                audio.follow(index, &bus, choice, at, Some(key), dispatcher);
+                            if self.audio.as_mut().is_some_and(|audio| {
+                                !audio.follow(index, &bus, choice, at, Some(key), dispatcher)
+                            }) {
+                                dispatcher.cancel_video_move(index);
+                                self.refuse_pending(
+                                    index,
+                                    tick,
+                                    RefuseReason::EncoderNotReady,
+                                    dispatcher,
+                                );
                             }
                         } else {
                             self.refuse_pending(
@@ -3985,8 +4005,12 @@ impl OutputRouter {
             });
             if dispatcher.rebind_video(index, key, tick, windows).is_ok() {
                 set(self, Phase::Moving(key));
-                if let Some(audio) = self.audio.as_mut() {
-                    audio.follow(index, bus, choice.cloned(), tick, Some(key), dispatcher);
+                if self.audio.as_mut().is_some_and(|audio| {
+                    !audio.follow(index, bus, choice.cloned(), tick, Some(key), dispatcher)
+                }) {
+                    dispatcher.cancel_video_move(index);
+                    self.refuse_pending(index, tick, RefuseReason::EncoderNotReady, dispatcher);
+                    return;
                 }
                 // A re-take of a lingering key adopts it (re-attributed,
                 // linger cleared). A key another output still subscribes

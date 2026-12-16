@@ -185,7 +185,11 @@ What is true on main f5f2230e (the full table with citations is in §1 of the no
    keep their meaning.
 
    **Shared routed AAC:** Operator takes, including atomic-set members, are refused if they
-   cannot reserve a private fade; sharing does not relax the splice rule. When an auxiliary
+   cannot reserve a private fade; sharing does not relax the splice rule. Even a take toward an
+   already shared feed can temporarily consume one of the eight private AAC stage slots for its
+   fade. An atomic take can also need a separate staged encoder to keep its current audio intact
+   until the group commits. This can increase peak slot use and cause capacity refusals despite
+   a steady-state saving. When an auxiliary
    route is lost and a fade cannot be opened, the forced return to Program may instead splice at
    a whole AAC frame boundary. This emergency path can produce an audible transient and is
    counted as `audio.emergency_program_cuts` in the routing snapshot. Lost shared feeds re-prime

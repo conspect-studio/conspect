@@ -1075,13 +1075,6 @@ impl OutputRouter {
             );
             return;
         }
-        if let Some(arm) = arm.as_ref() {
-            if !arm.propose(at) {
-                // Refused meanwhile: settled next tick through the arm.
-                dispatcher.cancel_group(id);
-                return;
-            }
-        }
         for output in requires_audio {
             dispatcher.require_group_audio(output, id);
         }
@@ -1098,8 +1091,25 @@ impl OutputRouter {
             if let Some(p) = self.outputs.get_mut(index).and_then(|o| o.pending.as_mut()) {
                 p.phase = Phase::Moving(key);
             }
-            if let (Some(audio), Some(bus)) = (self.audio.as_mut(), bus) {
-                audio.follow(index, &bus, choice, at, Some(key), dispatcher);
+            if let Some(bus) = bus {
+                if self.audio.as_mut().is_some_and(|audio| {
+                    !audio.follow(index, &bus, choice, at, Some(key), dispatcher)
+                }) {
+                    self.end_set(
+                        id,
+                        TakeResult::Refused(RefuseReason::EncoderNotReady),
+                        tick,
+                        dispatcher,
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(arm) = arm.as_ref() {
+            if !arm.propose(at) {
+                // Refused meanwhile: settled next tick through the arm.
+                dispatcher.cancel_group(id);
+                return;
             }
         }
         self.dirty = true;
