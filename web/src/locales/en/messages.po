@@ -5477,6 +5477,10 @@ msgstr "Enable requested upstreams"
 msgid "Encode once, fan out many"
 msgstr "Encode once, fan out many"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Encoded video offered to this output"
+msgstr "Encoded video offered to this output"
+
 #: src/pages/SystemPage.tsx
 msgid "Encoder"
 msgstr "Encoder"
@@ -7256,6 +7260,10 @@ msgstr "Keyer {0} strip"
 #: src/pages/SwitcherPage.tsx
 msgid "Keyers"
 msgstr "Keyers"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Keyframes"
+msgstr "Keyframes"
 
 #: src/cast/ActiveCastCard.tsx
 msgid "Keys: <0>A</0> next audio · <1>S</1> next subtitle (through Off) · <2>M</2> mute · <3>I</3> stats"
@@ -10388,6 +10396,10 @@ msgstr "Pause to jog or seek"
 #: src/pages/MediaPlayersPage.tsx
 msgid "Paused"
 msgstr "Paused"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Payload bytes"
+msgstr "Payload bytes"
 
 #: src/pages/MeshPage.tsx
 msgid "Peer"
@@ -15300,6 +15312,10 @@ msgstr "Too many unresolved commands. Wait for an outcome or resolve an unknown 
 msgid "Top (%)"
 msgstr "Top (%)"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Totals since the output started, including earlier routes. These count packets offered to the transport, not confirmed delivery or separate encoder work."
+msgstr "Totals since the output started, including earlier routes. These count packets offered to the transport, not confirmed delivery or separate encoder work."
+
 #: src/components/switcher/KeyerPanel.tsx
 msgid "TR"
 msgstr "TR"
@@ -15930,6 +15946,10 @@ msgstr "Video feed for {outputName}"
 msgid "Video layouts"
 msgstr "Video layouts"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Video packets"
+msgstr "Video packets"
+
 #: src/preview/PreviewDiagnostics.tsx
 msgid "Video progress could not be determined from browser statistics."
 msgstr "Video progress could not be determined from browser statistics."
@@ -15946,6 +15966,10 @@ msgstr "Video slot 0: codec {0}"
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "Video using a brightness curve (PQ or HLG) and usually the BT.2020 gamut that represents far brighter highlights and deeper shadows than standard dynamic range (SDR). HDR tiles must be tone-mapped onto an SDR canvas or they look dim and grey."
 msgstr "Video using a brightness curve (PQ or HLG) and usually the BT.2020 gamut that represents far brighter highlights and deeper shadows than standard dynamic range (SDR). HDR tiles must be tone-mapped onto an SDR canvas or they look dim and grey."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Video windows"
+msgstr "Video windows"
 
 #: src/pages/LayoutsPage.tsx
 msgid "View current engine program"

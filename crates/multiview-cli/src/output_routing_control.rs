@@ -252,6 +252,7 @@ const RELAY_CAPACITY: usize = 64;
 /// The [`OutputRouting`] implementation over a run's routing slot.
 pub struct OutputRoutingAdapter {
     slot: OutputRoutingSlot,
+    windows: Option<crate::output_window_registry::WindowSubscriptionSlot>,
     max_encoders: usize,
     outcome_tx: SyncSender<OutputOutcome>,
     outcome_rx: Mutex<Option<Receiver<OutputOutcome>>>,
@@ -273,11 +274,20 @@ impl OutputRoutingAdapter {
         let (outcome_tx, outcome_rx) = std::sync::mpsc::sync_channel(RELAY_CAPACITY);
         Self {
             slot,
+            windows: None,
             max_encoders: DEFAULT_MAX_ENCODERS,
             outcome_tx,
             outcome_rx: Mutex::new(Some(outcome_rx)),
             pumped: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_windows(
+        mut self,
+        windows: Option<crate::output_window_registry::WindowSubscriptionSlot>,
+    ) -> Self {
+        self.windows = windows;
+        self
     }
 
     fn handle(&self) -> Option<Arc<OutputRoutingHandle>> {
@@ -382,6 +392,17 @@ fn engine_take(
 }
 
 impl OutputRouting for OutputRoutingAdapter {
+    fn encoded_video(
+        &self,
+    ) -> std::collections::HashMap<String, multiview_control::output_routing::EncodedVideoWork>
+    {
+        self.windows
+            .as_ref()
+            .and_then(|slot| slot.load())
+            .map(|factory| factory.encoded_video())
+            .unwrap_or_default()
+    }
+
     fn plan(&self, output: &str, feed: &RoutedFeed) -> Result<PlanCost, PlanRefusal> {
         let Some(handle) = self.handle() else {
             return Err(PlanRefusal::OutputKindUnroutable);

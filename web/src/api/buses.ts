@@ -52,9 +52,20 @@ function isPictureWork(value: unknown): value is components['schemas']['PictureW
   });
 }
 
+function isEncodedVideoWork(value: unknown): value is components['schemas']['EncodedVideoWork'] {
+  if (!isRecord(value)) return false;
+  const { windows, packets, bytes, keyframes } = value;
+  return typeof windows === 'number' && Number.isSafeInteger(windows) && windows > 0
+    && typeof packets === 'number' && Number.isSafeInteger(packets) && packets >= windows
+    && typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes >= packets
+    && typeof keyframes === 'number' && Number.isSafeInteger(keyframes) && keyframes >= 0 && keyframes <= packets;
+}
+
 function parseBusEntry(value: unknown): BusEntry | undefined {
   if (!isRecord(value) || !isBusAddress(value.address) || typeof value.label !== 'string' || typeof value.selectable !== 'boolean' || !Array.isArray(value.consumers) || !value.consumers.every(isBusAddress)) return undefined;
   return { address: value.address, label: value.label, selectable: value.selectable, consumers: value.consumers,
+    ...(value.address.producer.kind === 'output' && value.address.plane === 'video' && value.address.tap?.stage === 'encoded'
+      && isEncodedVideoWork(value.encoded) ? { encoded: value.encoded } : {}),
     ...(isPictureWork(value.work) ? { work: value.work } : {}) };
 }
 

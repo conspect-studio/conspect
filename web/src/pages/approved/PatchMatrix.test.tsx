@@ -153,6 +153,30 @@ function renderMatrix() {
 }
 
 describe('PatchMatrix readback', () => {
+  it('traces output selection to actual encoded offers separately from feed work', async () => {
+    const output = { node: 'local', plane: 'video', producer: { kind: 'output', id: 'wall-out' } };
+    const tap = { ...output, tap: { stage: 'encoded' } };
+    availableBuses = [
+      { address: output, label: 'Wall selection', consumers: [tap], selectable: false },
+      { address: tap, label: 'Wall bitstream', consumers: [], selectable: false,
+        encoded: { windows: 17, packets: 18, bytes: 9087, keyframes: 2 } },
+    ];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    await user.click(await screen.findByText('Inspect bus connections'));
+    await user.click(await screen.findByRole('button', { name: /Wall selection/ }));
+    expect(screen.queryByText('Video packets')).toBeNull();
+    await user.click(screen.getByRole('button', { name: /Wall bitstream/ }));
+    expect(screen.getByText('Video packets').nextElementSibling).toHaveTextContent('18');
+    expect(screen.getByText('Payload bytes').nextElementSibling).toHaveTextContent('9087');
+    expect(screen.getByText('Keyframes').nextElementSibling).toHaveTextContent('2');
+    expect(screen.getByText('Video windows').nextElementSibling).toHaveTextContent('17');
+    expect(screen.queryByText('Shared feed work')).toBeNull();
+    emitStatus('closed');
+    await waitFor(() => { expect(screen.queryByText('Video packets')).toBeNull(); });
+  });
+
   it('traces a discovered track through a cell and layout to shared output work without arming a take', async () => {
     const address = (producer: object) => ({ node: 'local', producer, plane: 'video' });
     const input = address({ kind: 'source', id: 'camera-7' });

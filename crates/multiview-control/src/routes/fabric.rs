@@ -17,6 +17,7 @@ use crate::repository::{LayoutInput, LAYOUT_KIND};
 use crate::state::AppState;
 
 struct Entry {
+    encoded: Option<crate::output_routing::EncodedVideoWork>,
     work: Option<crate::output_routing::PictureWork>,
     label: String,
     consumers: BTreeSet<Bus>,
@@ -27,6 +28,7 @@ type Inventory = BTreeMap<Bus, Entry>;
 
 fn entry(label: String, selectable: bool) -> Entry {
     Entry {
+        encoded: None,
         work: None,
         label,
         selectable,
@@ -241,6 +243,9 @@ fn add_discrete_routes(
 #[derive(serde::Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub(crate) struct BusEntry {
+    /// Run totals at the physical video offer boundary, not sink delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoded: Option<crate::output_routing::EncodedVideoWork>,
     /// Shared auxiliary feed totals, not additive across outputs.
     #[serde(skip_serializing_if = "Option::is_none")]
     work: Option<crate::output_routing::PictureWork>,
@@ -317,6 +322,7 @@ pub(crate) async fn inventory(
         .into_iter()
         .map(|(address, row)| BusEntry {
             work: row.work,
+            encoded: row.encoded,
             address,
             label: row.label,
             consumers: row.consumers,
@@ -424,6 +430,11 @@ fn add_outputs(
     use crate::output_routing::RoutedFeed;
     let mut work = std::collections::HashMap::new();
     let mut track_inputs = std::collections::HashMap::new();
+    let encoded = state
+        .output_routing
+        .as_ref()
+        .map(|c| c.routing.encoded_video())
+        .unwrap_or_default();
     let live = state.output_routing.as_ref().and_then(|c| {
         c.routing
             .snapshot_for_fabric(Some(&mut work), Some(&mut track_inputs))
@@ -502,6 +513,21 @@ fn add_outputs(
         if let Some(row) = upstream.and_then(|key| entries.get_mut(&key)) {
             row.consumers.insert(address.clone());
             video.work = work.get(&body.id()).copied();
+            // The edge is the output's downstream stage. Its totals are for
+            // the binding, not evidence that this selection has been encoded.
+            if let Some(sample) = encoded
+                .get(&body.id())
+                .filter(|s| s.windows > 0 && s.packets > 0 && s.bytes > 0)
+            {
+                let tap = Bus {
+                    tap: Tap::Encoded,
+                    ..address.clone()
+                };
+                let mut bitstream = entry(format!("{} / encoded video", video.label), false);
+                bitstream.encoded = Some(*sample);
+                video.consumers.insert(tap.clone());
+                entries.insert(tap, bitstream);
+            }
         }
         entries.insert(address, video);
     }

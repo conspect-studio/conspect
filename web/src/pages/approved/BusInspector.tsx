@@ -51,6 +51,19 @@ function FeedWork({ work }: { work: NonNullable<BusEntry['work']> }): JSX.Elemen
   </div>;
 }
 
+function EncodedVideo({ sample }: { sample: NonNullable<BusEntry['encoded']> }): JSX.Element {
+  return <div className="space-y-2 border-t pt-3">
+    <h4 className="font-semibold"><Trans>Encoded video offered to this output</Trans></h4>
+    <p className="text-xs text-muted-foreground"><Trans>Totals since the output started, including earlier routes. These count packets offered to the transport, not confirmed delivery or separate encoder work.</Trans></p>
+    <dl className="grid grid-cols-2 gap-2 text-xs tabular-nums lg:grid-cols-4">
+      <div><dt><Trans>Video windows</Trans></dt><dd>{sample.windows}</dd></div>
+      <div><dt><Trans>Video packets</Trans></dt><dd>{sample.packets}</dd></div>
+      <div><dt><Trans>Payload bytes</Trans></dt><dd>{sample.bytes}</dd></div>
+      <div><dt><Trans>Keyframes</Trans></dt><dd>{sample.keyframes}</dd></div>
+    </dl>
+  </div>;
+}
+
 const PAGE = 30;
 function BusList({ rows, select }: { rows: readonly BusEntry[]; select: (key: string) => void }): JSX.Element {
   const [limit, setLimit] = useState(PAGE);
@@ -96,6 +109,7 @@ function Browser({ entries, confirmed }: { entries: readonly BusEntry[]; confirm
       <div><h4><Trans>Downstream buses ({count})</Trans></h4><BusList rows={downstream} select={select} /></div>
     </div>
     {current.work && <FeedWork work={current.work} />}
+    {current.encoded && <EncodedVideo sample={current.encoded} />}
   </div>;
 }
 

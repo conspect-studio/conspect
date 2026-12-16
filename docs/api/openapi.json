@@ -16811,6 +16811,17 @@
             },
             "uniqueItems": true
           },
+          "encoded": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EncodedVideoWork",
+                "description": "Run totals at the physical video offer boundary, not sink delivery."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "label": {
             "type": "string"
           },
@@ -18811,6 +18822,42 @@
           "LGPL-clean",
           "GPL"
         ]
+      },
+      "EncodedVideoWork": {
+        "type": "object",
+        "description": "Actual video offered at the physical output's complete-window boundary.\nRun totals span route changes, not a sink acknowledgement or additive cost.",
+        "required": [
+          "windows",
+          "packets",
+          "bytes",
+          "keyframes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Encoded video payload bytes, excluding container overhead.",
+            "minimum": 0
+          },
+          "keyframes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Video packets marked as keyframes.",
+            "minimum": 0
+          },
+          "packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Non-empty video packets.",
+            "minimum": 0
+          },
+          "windows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Windows with at least one non-empty video payload.",
+            "minimum": 0
+          }
+        }
       },
       "EnforcementLevelDoc": {
         "type": "string",

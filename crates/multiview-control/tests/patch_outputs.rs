@@ -304,6 +304,19 @@ impl OutputRouting for Fake {
     fn snapshot(&self) -> Option<RoutingLive> {
         self.state.lock().unwrap().live.clone()
     }
+    fn encoded_video(
+        &self,
+    ) -> HashMap<String, multiview_control::output_routing::EncodedVideoWork> {
+        HashMap::from([(
+            OUT_B.into(),
+            multiview_control::output_routing::EncodedVideoWork {
+                windows: 21,
+                packets: 22,
+                bytes: 9001,
+                keyframes: 2,
+            },
+        )])
+    }
     fn snapshot_with_work(
         &self,
         work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
@@ -488,6 +501,62 @@ async fn mixer_audio_impact_uses_only_the_visible_carried_mix() {
                 assert_eq!(mixes[0]["consumers"][0]["plane"], "audio");
             } else {
                 assert_eq!(mixes.len(), 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn encoded_video_is_a_distinct_observed_tap_not_aux_work_or_a_layout_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    for live in [false, true] {
+        if live {
+            rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+                outputs: HashMap::from([(
+                    OUT_B.into(),
+                    OutputLive {
+                        bus: "src:secret-cam".into(),
+                        since_tick: 7,
+                        pending: None,
+                        degraded: false,
+                        audio: None,
+                        pending_audio: None,
+                        private_audio: false,
+                    },
+                )]),
+                ..RoutingLive::default()
+            });
+        }
+        for token in [OPERATOR_TOKEN, TRACK_ONLY, NO_OUTPUT_AXIS] {
+            let inventory = body_json(send(&rig.router, get("/api/v1/buses", token)).await).await;
+            let buses = inventory["buses"].as_array().unwrap();
+            let taps: Vec<_> = buses
+                .iter()
+                .filter(|row| row["address"]["tap"]["stage"] == "encoded")
+                .collect();
+            if live && token == OPERATOR_TOKEN {
+                assert_eq!(taps.len(), 1);
+                let tap = taps[0];
+                assert_eq!(
+                    tap["address"]["producer"],
+                    json!({"kind":"output", "id":"output-1"})
+                );
+                assert_eq!(tap["address"]["plane"], "video");
+                assert_eq!(tap["selectable"], false);
+                assert_eq!(
+                    tap["encoded"],
+                    json!({"windows":21,"packets":22,"bytes":9001,"keyframes":2})
+                );
+                assert!(tap.get("work").is_none());
+                assert!(buses.iter().any(|row| row["address"]["producer"]
+                    == tap["address"]["producer"]
+                    && row["consumers"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&tap["address"])));
+            } else {
+                assert_eq!(taps.len(), 0);
             }
         }
     }

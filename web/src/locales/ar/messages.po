@@ -5477,6 +5477,10 @@ msgstr ""
 msgid "Encode once, fan out many"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Encoded video offered to this output"
+msgstr ""
+
 #: src/pages/SystemPage.tsx
 msgid "Encoder"
 msgstr ""
@@ -7255,6 +7259,10 @@ msgstr ""
 
 #: src/pages/SwitcherPage.tsx
 msgid "Keyers"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Keyframes"
 msgstr ""
 
 #: src/cast/ActiveCastCard.tsx
@@ -10387,6 +10395,10 @@ msgstr ""
 
 #: src/pages/MediaPlayersPage.tsx
 msgid "Paused"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Payload bytes"
 msgstr ""
 
 #: src/pages/MeshPage.tsx
@@ -15300,6 +15312,10 @@ msgstr ""
 msgid "Top (%)"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Totals since the output started, including earlier routes. These count packets offered to the transport, not confirmed delivery or separate encoder work."
+msgstr ""
+
 #: src/components/switcher/KeyerPanel.tsx
 msgid "TR"
 msgstr ""
@@ -15930,6 +15946,10 @@ msgstr ""
 msgid "Video layouts"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Video packets"
+msgstr ""
+
 #: src/preview/PreviewDiagnostics.tsx
 msgid "Video progress could not be determined from browser statistics."
 msgstr ""
@@ -15945,6 +15965,10 @@ msgstr ""
 
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "Video using a brightness curve (PQ or HLG) and usually the BT.2020 gamut that represents far brighter highlights and deeper shadows than standard dynamic range (SDR). HDR tiles must be tone-mapped onto an SDR canvas or they look dim and grey."
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Video windows"
 msgstr ""
 
 #: src/pages/LayoutsPage.tsx

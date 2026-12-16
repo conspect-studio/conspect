@@ -494,15 +494,7 @@ impl OptionalWindowProducer {
     }
 }
 
-/// Physical video offered at the complete-window boundary, before transport
-/// admission. Counted per binding (not additive encoder costs or a sink ACK).
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct EncodedVideoWork {
-    pub(crate) windows: u64,
-    pub(crate) packets: u64,
-    pub(crate) bytes: u64,
-    pub(crate) keyframes: u64,
-}
+use multiview_control::output_routing::EncodedVideoWork;
 
 #[derive(Default)]
 struct VideoMeter {

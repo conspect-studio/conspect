@@ -4745,6 +4745,7 @@ export interface components {
         BusEntry: {
             address: components["schemas"]["Bus"];
             consumers: components["schemas"]["Bus"][];
+            encoded?: components["schemas"]["EncodedVideoWork"] | null;
             label: string;
             /** @description True if this address may be used for a layout video binding. */
             selectable: boolean;
@@ -5694,6 +5695,32 @@ export interface components {
          * @enum {string}
          */
         EffectiveLicense: "LGPL-clean" | "GPL";
+        /**
+         * @description Actual video offered at the physical output's complete-window boundary.
+         *     Run totals span route changes, not a sink acknowledgement or additive cost.
+         */
+        EncodedVideoWork: {
+            /**
+             * Format: int64
+             * @description Encoded video payload bytes, excluding container overhead.
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Video packets marked as keyframes.
+             */
+            keyframes: number;
+            /**
+             * Format: int64
+             * @description Non-empty video packets.
+             */
+            packets: number;
+            /**
+             * Format: int64
+             * @description Windows with at least one non-empty video payload.
+             */
+            windows: number;
+        };
         /**
          * @description `OpenAPI` mirror of [`multiview_licence::EnforcementLevel`].
          *

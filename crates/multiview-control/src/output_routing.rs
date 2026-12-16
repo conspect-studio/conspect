@@ -429,6 +429,21 @@ pub struct PictureWork {
     pub baked: u64,
 }
 
+/// Actual video offered at the physical output's complete-window boundary.
+/// Run totals span route changes, not a sink acknowledgement or additive cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct EncodedVideoWork {
+    /// Windows with at least one non-empty video payload.
+    pub windows: u64,
+    /// Non-empty video packets.
+    pub packets: u64,
+    /// Encoded video payload bytes, excluding container overhead.
+    pub bytes: u64,
+    /// Video packets marked as keyframes.
+    pub keyframes: u64,
+}
+
 /// One output's live routing readback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputLive {
@@ -623,6 +638,11 @@ pub trait OutputRouting: Send + Sync {
     }
     /// The latest readback (`None` before a run published one).
     fn snapshot(&self) -> Option<RoutingLive>;
+    /// Independent per-run physical egress totals by output configuration id.
+    /// Missing means unobserved, not zero. Not tied to a particular route tick.
+    fn encoded_video(&self) -> HashMap<String, EncodedVideoWork> {
+        HashMap::new()
+    }
     /// Sample shared auxiliary feeds by output config id from the same route
     /// revision. Missing data means unobserved, not zero work.
     fn snapshot_with_work(
