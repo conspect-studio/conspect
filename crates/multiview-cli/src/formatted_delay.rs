@@ -109,7 +109,11 @@ impl FormattedTap {
             history
         } else {
             let count = usize::from(delay) + 1;
-            let pool = crate::routing_aux::HISTORY_PAYLOAD.reserve(format, count + 1, budget)?;
+            let domain = self
+                .1
+                .as_deref()
+                .unwrap_or(&crate::routing_aux::HISTORY_PAYLOAD);
+            let pool = domain.reserve(format, count + 1, budget)?;
             let history = Arc::new(History {
                 format,
                 delay,

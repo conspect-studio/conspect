@@ -19,17 +19,22 @@ use std::{
 pub struct PictureBudget {
     limit: usize,
     used: Arc<AtomicUsize>,
+    parent: Option<Arc<AtomicUsize>>,
 }
 
 #[derive(Debug)]
 pub(super) struct Charge {
     used: Arc<AtomicUsize>,
+    parent: Option<Arc<AtomicUsize>>,
     bytes: usize,
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
         self.used.fetch_sub(self.bytes, Ordering::Release);
+        if let Some(parent) = &self.parent {
+            parent.fetch_sub(self.bytes, Ordering::Release);
+        }
     }
 }
 
@@ -40,6 +45,18 @@ impl PictureBudget {
         Self {
             limit,
             used: Arc::default(),
+            parent: None,
+        }
+    }
+
+    /// Meter a subset independently under the same physical ceiling. Calling
+    /// this on a subset creates a sibling, never another independent limit.
+    #[must_use]
+    pub fn subset(&self) -> Self {
+        Self {
+            limit: self.limit,
+            used: Arc::default(),
+            parent: Some(Arc::clone(self.parent.as_ref().unwrap_or(&self.used))),
         }
     }
 
@@ -50,21 +67,24 @@ impl PictureBudget {
     }
 
     fn charge(&self, bytes: usize) -> Option<Arc<Charge>> {
-        let mut used = self.used();
+        let total_used = self.parent.as_ref().unwrap_or(&self.used);
+        let mut used = total_used.load(Ordering::Acquire);
         loop {
             let total = used
                 .checked_add(bytes)
                 .filter(|total| *total <= self.limit)?;
-            match self
-                .used
-                .compare_exchange_weak(used, total, Ordering::AcqRel, Ordering::Acquire)
+            match total_used.compare_exchange_weak(used, total, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(_) => break,
                 Err(current) => used = current,
             }
         }
+        if self.parent.is_some() {
+            self.used.fetch_add(bytes, Ordering::AcqRel);
+        }
         Some(Arc::new(Charge {
             used: self.used.clone(),
+            parent: self.parent.clone(),
             bytes,
         }))
     }
@@ -366,6 +386,21 @@ mod tests {
             color: ColorInfo::default(),
             alpha: false,
         }
+    }
+
+    #[test]
+    fn subset_meters_are_distinct_but_share_the_physical_ceiling() {
+        let all = PictureBudget::new(36);
+        let first = all.subset();
+        let second = first.subset();
+        let a = first.reserve(format(), 2, 24).unwrap();
+        assert!(second.reserve(format(), 2, 24).is_none());
+        let b = second.reserve(format(), 1, 12).unwrap();
+        assert_eq!((all.used(), first.used(), second.used()), (36, 24, 12));
+        drop(a);
+        assert_eq!((all.used(), first.used(), second.used()), (12, 0, 12));
+        drop(b);
+        assert_eq!(all.used(), 0);
     }
 
     #[test]

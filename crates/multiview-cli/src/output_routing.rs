@@ -274,8 +274,11 @@ struct InboxState {
 
 type LayoutInbox = Arc<Mutex<InboxState>>;
 
-fn history_within_budget(mut costs: impl Iterator<Item = usize>) -> bool {
-    costs
+use multiview_compositor::pipeline::history::PictureBudget;
+
+fn history_within_budget(costs: impl Iterator<Item = usize>, formatted: &PictureBudget) -> bool {
+    std::iter::once(formatted.used())
+        .chain(costs)
         .try_fold(crate::routing_aux::MAX_HISTORY_BYTES, usize::checked_sub)
         .is_some()
 }
@@ -514,7 +517,7 @@ impl FormattedPictureRequest {
 
 /// Weak worker identity. Reusing a dispatcher key never revives a stale tap.
 #[derive(Debug, Clone, Default)]
-pub struct FormattedTap(std::sync::Weak<FormattedMeter>);
+pub struct FormattedTap(std::sync::Weak<FormattedMeter>, Option<Arc<PictureBudget>>);
 
 impl PartialEq for FormattedTap {
     fn eq(&self, other: &Self) -> bool {
@@ -542,7 +545,7 @@ impl FormattedTap {
     }
 
     pub(crate) fn new(meter: &Arc<FormattedMeter>) -> Self {
-        Self(Arc::downgrade(meter))
+        Self(Arc::downgrade(meter), None)
     }
 
     /// Omit a racing, retired or not-yet-submitted sample rather than wait.
@@ -722,6 +725,7 @@ pub struct OutputRoutingHandle {
     takes: SyncSender<RouterMsg>,
     reformats: SyncSender<Reformat>,
     layout_changes: LayoutInbox,
+    formatted_history: Arc<PictureBudget>,
     snapshot: Arc<SwapCell<Arc<RoutingSnapshot>>>,
     outcomes: Arc<Mutex<Option<Receiver<TakeOutcome>>>>,
     outputs: Arc<[RunOutput]>,
@@ -1022,7 +1026,7 @@ impl OutputRoutingHandle {
                 *cost = (*cost).max(layout.history_bytes());
             }
         }
-        history_within_budget(writers.values().copied())
+        history_within_budget(writers.values().copied(), &self.formatted_history)
     }
 
     /// The layouts on air or pending on any output (`aux:<id>` ids), from the
@@ -1844,6 +1848,7 @@ pub struct OutputRouter {
     /// Whether this run has a reformat opener (else `restart-required`).
     can_reformat: bool,
     layout_changes: LayoutInbox,
+    formatted_history: Arc<PictureBudget>,
     /// The latest known state of each layout seen (bounded): a take carrying
     /// an older body than a later edit or removal is refused.
     layout_states: HashMap<String, LayoutChange>,
@@ -2091,6 +2096,7 @@ impl OutputRouter {
             takes: take_tx,
             reformats: reformat_tx,
             layout_changes: layout_tx,
+            formatted_history: Arc::new(crate::routing_aux::HISTORY_PAYLOAD.subset()),
             snapshot: Arc::clone(&snapshot),
             outcomes: Arc::new(Mutex::new(Some(outcome_rx))),
             outputs: Arc::from(Vec::new()),
@@ -2117,6 +2123,7 @@ impl OutputRouter {
             reformats,
             can_reformat,
             layout_changes,
+            formatted_history: Arc::clone(&handle.formatted_history),
             layout_states: HashMap::new(),
             layout_states_forgotten: 0,
             drained_edits: 0,
@@ -4969,6 +4976,10 @@ impl OutputRouter {
                                     .map(|d| &d.formatted)
                             })
                             .cloned()
+                            .map(|mut tap| {
+                                tap.1 = Some(Arc::clone(&self.formatted_history));
+                                tap
+                            })
                             .unwrap_or_default()
                     },
                     work_slot: if aux_composed(&o.bus) && !self.pass.on_key(i, o.key) {
@@ -5159,7 +5170,7 @@ impl OutputRouter {
             let entry = writers.entry(layout.id.as_str()).or_insert(0usize);
             *entry = (*entry).max(layout.history_bytes());
         }
-        history_within_budget(writers.values().copied())
+        history_within_budget(writers.values().copied(), &self.formatted_history)
     }
 
     fn history_layouts(&self) -> impl Iterator<Item = &LayoutRef> {

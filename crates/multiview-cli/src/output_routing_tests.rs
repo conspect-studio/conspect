@@ -14,6 +14,44 @@ use std::sync::atomic::AtomicUsize;
 const CADENCE: Rational = Rational::new(5, 1);
 
 #[test]
+fn history_plan_charges_shared_formatted_pool_once_until_readers_release() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.add_base_tap(FormattedTap::new(&meter));
+    x.r.publish_snapshot();
+    let snapshot = x.h.snapshot();
+    let image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let bytes = 64 * 32 * 3 / 2 * 4;
+    let room = crate::routing_aux::MAX_HISTORY_BYTES - bytes;
+    let a = snapshot.outputs[0]
+        .formatted
+        .subscribe_delay(format, 2, bytes)
+        .unwrap();
+    let b = snapshot.outputs[1]
+        .formatted
+        .subscribe_delay(format, 2, bytes)
+        .unwrap();
+    assert!(x.h.history_take_fits(&[("wall", room)]));
+    assert!(!x.h.history_take_fits(&[("wall", room + 1)]));
+    meter.record(&BakedTick {
+        tick: 70,
+        canvas: image,
+    });
+    let held = b.at(72).unwrap();
+    drop((a, b, meter));
+    assert!(!x.h.history_take_fits(&[("wall", room + 1)]));
+    drop(held);
+    assert!(x.h.history_take_fits(&[("wall", room + 1)]));
+}
+
+#[test]
 fn formatted_delay_is_exact_shared_and_does_not_pin_the_producer() {
     use multiview_compositor::pipeline::history::PictureFormat;
     let meter = Arc::new(FormattedMeter::default());
