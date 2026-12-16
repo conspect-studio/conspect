@@ -10001,6 +10001,10 @@ impl crate::output_routing::LiveEncoder for PipelineVideoWorker {
     }
 }
 
+#[cfg(test)]
+#[path = "formatted_measure.rs"]
+mod formatted_measure;
+
 /// The per-item frame-substitution limit: the maximum number of consecutive
 /// output ticks a single received item may fill by substitution (the hot
 /// queue's capacity — in the admitted real-time envelope a transient consumer
