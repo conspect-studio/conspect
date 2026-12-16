@@ -10399,8 +10399,13 @@ fn consumer_main<D: WindowDelivery>(
         }
         // Output routing (ADR-0108): takes, live opens, moves and feeding of
         // live-opened encoders. Never waits; a no-take run does nothing here.
-        let tick_pts =
-            MediaTime::from_tick(i64::try_from(item.tick_index).unwrap_or(i64::MAX), cadence);
+        let window =
+            multiview_core::presentation::PresentationWindow::new(item.tick_index, cadence, 0)
+                .ok_or_else(|| PipelineError::Output {
+                    kind: "presentation-clock",
+                    reason: "invalid output cadence".to_owned(),
+                })?;
+        let tick_pts = window.start;
         // The ticks this consumer missed (a transient stall shed them from
         // the hot queue), computed ONCE before the router tick and reused
         // below for the base-worker substitution loop: the existing error
@@ -10484,9 +10489,9 @@ fn consumer_main<D: WindowDelivery>(
         };
         let overlaid = baker.bake(&item)?;
         router.publish_program(item.tick_index, &overlaid);
-        // Slice F (#345, #418): sample every HLS/cast subtitle slot at this tick, off the
-        // clock (one empty check when no output declares a subtitle slot).
-        subtitles.tick(item.tick_index);
+        // Use the shared absolute presentation window for subtitle intervals.
+        // This stays on the bake consumer, never the output-clock thread.
+        subtitles.tick_window(window);
         // NO-FALTER: fill any ticks this consumer missed (a transient stall
         // shed them from the hot queue) with frame substitution — the last
         // good baked canvas restamped at each missing tick's index. The

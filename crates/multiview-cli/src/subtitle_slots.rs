@@ -42,7 +42,10 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use multiview_core::time::{MediaTime, Rational};
+use multiview_core::{
+    presentation::PresentationWindow,
+    time::{MediaTime, Rational},
+};
 use multiview_ffmpeg::caption::CaptionCue;
 use multiview_framestore::SwapCell;
 use multiview_input::caption_store::CaptionCueStore;
@@ -257,6 +260,17 @@ impl SubtitleOutputSampler {
         }
     }
 
+    /// Close every active cue at a generation boundary.
+    fn reset_generation(&mut self, now: MediaTime) {
+        for (sampler, pending) in &mut self.slots {
+            for cue in sampler.sample(now, None, None) {
+                pending.push(cue, &self.feed);
+            }
+            pending.flush(&self.feed);
+        }
+        self.feed.mark_accepted_through(now);
+    }
+
     /// Sample every slot at output instant `now` and offer its unsent cue
     /// changes, then this tick's, to the feed in order (never blocks; what a
     /// full feed refuses is retried on the next tick).
@@ -294,6 +308,8 @@ pub struct SubtitleRun {
     outputs: Vec<SubtitleOutputSampler>,
     resolve: CueResolver,
     cadence: Rational,
+    /// Current output window generation; a seek fences pending cue state.
+    generation: u64,
     /// The last FINISHED sampled tick, published for the patch API (F2: a
     /// re-point reports it; the re-point lands on a later sampled tick, not
     /// necessarily the next index: the consumer may shed ticks). One store
@@ -313,6 +329,7 @@ impl SubtitleRun {
             outputs,
             resolve,
             cadence,
+            generation: 0,
             last_tick: None,
         }
     }
@@ -333,13 +350,29 @@ impl SubtitleRun {
     /// Sample output tick `tick_index` (output time from the tick counter,
     /// never a float rate).
     pub fn tick(&mut self, tick_index: u64) {
+        let Some(window) = PresentationWindow::new(tick_index, self.cadence, self.generation)
+        else {
+            return;
+        };
+        self.tick_window(window);
+    }
+
+    /// Sample one common presentation window. A generation change closes local
+    /// subtitle state at the new window boundary before sampling its new route.
+    pub fn tick_window(&mut self, window: PresentationWindow) {
         if self.outputs.is_empty() {
             return;
         }
-        let now = MediaTime::from_tick(i64::try_from(tick_index).unwrap_or(i64::MAX), self.cadence);
-        for output in &mut self.outputs {
-            output.tick(now, &mut self.resolve);
+        if window.generation != self.generation {
+            for output in &mut self.outputs {
+                output.reset_generation(window.start);
+            }
+            self.generation = window.generation;
         }
+        for output in &mut self.outputs {
+            output.tick(window.start, &mut self.resolve);
+        }
+        let tick_index = window.tick;
         // Published only once every table of this tick was read (review
         // INV-2): a re-point that reads `T` here swapped after tick T used
         // its tables, so it lands on a later sampled tick.
@@ -462,6 +495,30 @@ mod tests {
         assert_eq!(seen.len(), 2, "the unpatched slot asks nothing");
         assert_eq!(seen[1].1, MediaTime::from_nanos(1_001_000_000_000));
         SubtitleRun::none(Rational::new(25, 1)).tick(5);
+    }
+
+    #[test]
+    fn sparse_cue_closes_at_seek_generation_boundary_without_reusing_source_epoch() {
+        let (feed, rx) = subtitle_feed_with_capacity(16);
+        let routes = subtitle_routes(vec![Some("cam".to_owned())]);
+        let output = SubtitleOutputSampler::new(routes, feed, 1);
+        let mut run = SubtitleRun::new(
+            vec![output],
+            Box::new(|_, _| lines("sparse")),
+            Rational::new(30_000, 1001),
+        );
+        run.tick(0);
+        let first = rx.drain();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].is_open());
+        let seek =
+            PresentationWindow::new(10, Rational::new(30_000, 1001), 1).expect("valid seek window");
+        run.tick_window(seek);
+        let cues = rx.drain();
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].end, seek.start);
+        assert_eq!(cues[1].start, seek.start);
+        assert!(cues[1].is_open());
     }
 
     #[test]
