@@ -4502,7 +4502,7 @@ impl Pipeline {
             })
             .collect();
         #[cfg(feature = "overlay")]
-        let resolve: crate::subtitle_slots::CueResolver = {
+        let resolve: crate::subtitle_slots::SampleResolver = {
             let captions = Arc::clone(&self.live_caption_stores);
             let cursors = Arc::clone(&self.caption_display_times);
             Box::new(move |id: &str, now: MediaTime| {
@@ -4514,15 +4514,15 @@ impl Pipeline {
                 publish_cursor(&cursors, id, picture);
                 // Borrow-and-project (ABU-1/INV-1): bounded text only, a
                 // bitmap cue is skipped without copying its pixels.
-                crate::subtitle_slots::text_cue_lines(&store, picture.pts, picture.generation)
+                crate::subtitle_slots::text_cue_sample(&store, picture.pts, picture.generation)
             })
         };
         #[cfg(not(feature = "overlay"))]
-        let resolve: crate::subtitle_slots::CueResolver = {
+        let resolve: crate::subtitle_slots::SampleResolver = {
             drop(stores);
             Box::new(|_: &str, _: MediaTime| None)
         };
-        crate::subtitle_slots::SubtitleRun::new(outputs, resolve, self.cadence)
+        crate::subtitle_slots::SubtitleRun::with_samples(outputs, resolve, self.cadence)
     }
 
     /// Build one run's output routing (ADR-0108 slice 1): the clock's aux tick

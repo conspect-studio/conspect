@@ -89,6 +89,49 @@ pub fn repoint(routes: &SubtitleRoutes, slots: &[(usize, Option<String>)]) -> Re
 /// no selected picture, no active text cue).
 pub type CueResolver = Box<dyn FnMut(&str, MediaTime) -> Option<BoundedLines> + Send>;
 
+// A replacement store may reuse the same numeric generation. A weak identity
+// prevents address reuse without keeping the old caption window alive.
+#[derive(Debug, Clone)]
+struct CueEpoch {
+    store: std::sync::Weak<CaptionCueStore<CaptionCue>>,
+    generation: u64,
+}
+
+impl PartialEq for CueEpoch {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.store.ptr_eq(&other.store)
+    }
+}
+impl Eq for CueEpoch {}
+
+pub(crate) struct CueSample {
+    lines: BoundedLines,
+    epoch: Option<CueEpoch>,
+}
+
+impl From<BoundedLines> for CueSample {
+    fn from(lines: BoundedLines) -> Self {
+        Self { lines, epoch: None }
+    }
+}
+
+pub(crate) type SampleResolver = Box<dyn FnMut(&str, MediaTime) -> Option<CueSample> + Send>;
+
+#[cfg(any(all(feature = "ffmpeg", feature = "overlay"), test))]
+pub(crate) fn text_cue_sample(
+    store: &Arc<CaptionCueStore<CaptionCue>>,
+    pts: MediaTime,
+    generation: u64,
+) -> Option<CueSample> {
+    Some(CueSample {
+        lines: text_cue_lines(store, pts, generation)?,
+        epoch: Some(CueEpoch {
+            store: Arc::downgrade(store),
+            generation,
+        }),
+    })
+}
+
 /// The bounded text of the cue `store` holds for `generation` at `pts`,
 /// projected while borrowing it from the store's snapshot: a bitmap cue (or
 /// no cue) is `None` without copying its pixels, and only the bounded text
@@ -112,6 +155,7 @@ pub fn text_cue_lines(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Shown {
     source: String,
+    epoch: Option<CueEpoch>,
     lines: Vec<String>,
     start: MediaTime,
 }
@@ -146,6 +190,7 @@ impl SubtitleSlotSampler {
             now,
             source,
             lines.map(|l| std::borrow::Cow::Owned(l.into_lines())),
+            None,
         )
     }
 
@@ -154,6 +199,7 @@ impl SubtitleSlotSampler {
         now: MediaTime,
         source: Option<&str>,
         lines: Option<std::borrow::Cow<'_, [String]>>,
+        epoch: Option<&CueEpoch>,
     ) -> Vec<SubtitleCue> {
         let next = match (source, lines) {
             (Some(source), Some(lines)) if !lines.is_empty() => Some((source, lines)),
@@ -161,7 +207,9 @@ impl SubtitleSlotSampler {
         };
         let unchanged = match (&self.shown, &next) {
             (Some(shown), Some((source, lines))) => {
-                shown.source == *source && shown.lines == lines.as_ref()
+                shown.source == *source
+                    && shown.epoch.as_ref() == epoch
+                    && shown.lines == lines.as_ref()
             }
             (None, None) => true,
             _ => false,
@@ -190,6 +238,7 @@ impl SubtitleSlotSampler {
             });
             self.shown = Some(Shown {
                 source: source.to_owned(),
+                epoch: epoch.cloned(),
                 lines,
                 start: now,
             });
@@ -252,8 +301,8 @@ impl Pending {
 }
 
 // One bounded observation per distinct routed source, including silence. No
-// source/store references survive the sampling pass or keep a decoder alive.
-type Observations = std::collections::HashMap<String, Option<BoundedLines>>;
+// strong store references survive the sampling pass or keep a decoder alive.
+type Observations = std::collections::HashMap<String, Option<CueSample>>;
 
 /// One HLS output's subtitle slots: its route table, its cue feed and a
 /// sampler (plus its unsent changes) per slot.
@@ -294,28 +343,34 @@ impl SubtitleOutputSampler {
     /// changes, then this tick's, to the feed in order (never blocks; what a
     /// full feed refuses is retried on the next tick).
     pub fn tick(&mut self, now: MediaTime, resolve: &mut CueResolver) {
-        self.tick_shared(now, resolve, &mut Observations::new());
+        self.tick_shared(
+            now,
+            &mut |id, pts| resolve(id, pts).map(Into::into),
+            &mut Observations::new(),
+        );
     }
 
     fn tick_shared(
         &mut self,
         now: MediaTime,
-        resolve: &mut CueResolver,
+        resolve: &mut dyn FnMut(&str, MediaTime) -> Option<CueSample>,
         observed: &mut Observations,
     ) {
         let routes = self.routes.load();
         for (i, (sampler, pending)) in self.slots.iter_mut().enumerate() {
             pending.flush(&self.feed);
             let source = routes.get(i).and_then(Option::as_deref);
-            let lines = source.and_then(|id| {
+            let sample = source.and_then(|id| {
                 if !observed.contains_key(id) {
                     observed.insert(id.to_owned(), resolve(id, now));
                 }
                 observed.get(id).and_then(Option::as_ref)
             });
+            let epoch = sample.and_then(|s| s.epoch.as_ref());
+            let lines = sample.map(|s| &s.lines);
             let truncated = lines.is_some_and(BoundedLines::truncated);
             let text = lines.map(|l| std::borrow::Cow::Borrowed(l.lines()));
-            for cue in sampler.sample_lines(now, source, text) {
+            for cue in sampler.sample_lines(now, source, text, epoch) {
                 if truncated && cue.is_open() {
                     self.feed.note_truncated();
                 }
@@ -342,7 +397,7 @@ pub struct SubtitleRun {
     observed: Observations,
     sampled: Option<u64>,
     outputs: Vec<SubtitleOutputSampler>,
-    resolve: CueResolver,
+    resolve: SampleResolver,
     cadence: Rational,
     /// Current output window generation; a seek fences pending cue state.
     generation: u64,
@@ -358,7 +413,19 @@ impl SubtitleRun {
     #[must_use]
     pub fn new(
         outputs: Vec<SubtitleOutputSampler>,
-        resolve: CueResolver,
+        mut resolve: CueResolver,
+        cadence: Rational,
+    ) -> Self {
+        Self::with_samples(
+            outputs,
+            Box::new(move |id, pts| resolve(id, pts).map(Into::into)),
+            cadence,
+        )
+    }
+
+    pub(crate) fn with_samples(
+        outputs: Vec<SubtitleOutputSampler>,
+        resolve: SampleResolver,
         cadence: Rational,
     ) -> Self {
         Self {
@@ -741,6 +808,65 @@ mod tests {
         );
         let last = seen.last().unwrap();
         assert!(last.is_open() && last.start == at(50), "{seen:?}");
+    }
+
+    #[test]
+    fn identical_text_splits_only_the_reconnected_source_on_the_output_grid() {
+        let make_store = || Arc::new(CaptionCueStore::<CaptionCue>::new());
+        let publish = |store: &CaptionCueStore<CaptionCue>| {
+            store.publish(
+                at(0),
+                at(100),
+                CaptionCue::try_text(at(0), at(100), vec!["same".into()], None).unwrap(),
+            );
+        };
+        let cam = make_store();
+        let fixed = make_store();
+        publish(&cam);
+        publish(&fixed);
+        // Use a weak reader so the fixture itself cannot retain a retired
+        // store in a previous RCU publication slot.
+        let old = Arc::downgrade(&cam);
+        let reader = old.clone();
+        let replacement = make_store();
+        replacement.begin_generation(2);
+        publish(&replacement);
+        let (feed, rx) = subtitle_feed_with_capacity(8);
+        let routes = subtitle_routes(vec![Some("cam".into()), Some("fixed".into())]);
+        let output = SubtitleOutputSampler::new(routes, feed, 2);
+        let mut run = SubtitleRun::with_samples(
+            vec![output],
+            Box::new(move |id, _| {
+                let store = if id == "cam" {
+                    reader.upgrade().unwrap_or_else(|| Arc::clone(&replacement))
+                } else {
+                    Arc::clone(&fixed)
+                };
+                text_cue_sample(&store, at(1), store.generation())
+            }),
+            Rational::new(25, 1),
+        );
+        run.tick(0);
+        assert_eq!(rx.drain().len(), 2);
+        run.tick(1);
+        assert_eq!(rx.drain(), Vec::new());
+        cam.begin_generation(2);
+        publish(&cam);
+        let check = |from, to| {
+            let cues = rx.drain();
+            assert_eq!(cues.len(), 2, "{cues:?}");
+            assert!(cues
+                .iter()
+                .all(|cue| cue.slot == 0 && cue.lines == ["same"]));
+            assert_eq!((cues[0].start, cues[0].end), (at(from), at(to)));
+            assert!(cues[1].is_open() && cues[1].start == at(to));
+        };
+        run.tick(3);
+        check(0, 3);
+        drop(cam);
+        assert!(old.upgrade().is_none());
+        run.tick(4);
+        check(3, 4);
     }
 
     #[test]
