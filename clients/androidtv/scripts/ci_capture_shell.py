@@ -162,7 +162,8 @@ NOT_CLAIMED = [
     "Not end-to-end proof of the approved screen route or a locally enabled source (gate 2 stays open).",
     "The release APK carries a throwaway test signature; it is not the Play-signed or Play-delivered build.",
     "On TV approval focus is shown on Review, then Reject (D-pad Down), then Accept (D-pad Right); OK/Enter is never sent. "
-    "Confirmation dialogs are opened and dismissed by injected taps; only their initial focus and order are read.",
+    "Confirmation dialogs are opened by injected taps on every form, so reaching a dialog's button by remote is not shown. On TV "
+    "they are answered by D-pad Right and OK; on phone and tablet by taps. A Start is only ever cancelled.",
     "Instance A's rows may be proven across several overlapping frames, tied to that instance by stacked-row adjacency and a "
     "consistent scroll shift in the text dump; no single frame is claimed to show the whole group.",
     "A row is shown unclipped when its reported bounds lie inside the scroller inset by the 28dp fading edge; UIAutomator bounds "
@@ -934,6 +935,34 @@ class Driver:
         self.device.shell("input", "keyevent", *args)
         return started, time.monotonic()
 
+    def answer_dialog(self, component: str, nodes: list[dict], button_id: str) -> dict:
+        """Answer an open confirmation dialog; returns the evidence for the shot that follows.
+
+        Phone and tablet tap the platform button. TV uses the remote only: Cancel must already hold focus, so OK presses it;
+        for the action, one D-pad Right must move focus onto it before OK is sent. Never used to confirm a Start.
+        """
+        if self.form != "tv":
+            self.tap_id(nodes, button_id)
+            return {}
+        def focused(ns: list[dict]) -> str:
+            return next((n["id"] for n in ns if n["focused"] and n["id"] in ("android:id/button1", "android:id/button2")), "none")
+
+        if focused(nodes) != "android:id/button2":
+            raise cc.fail(f"dialog does not open with Cancel focused: {focused(nodes)}")
+        keys = []
+        if button_id == "android:id/button1":
+            self.press("KEYCODE_DPAD_RIGHT")
+            keys.append("KEYCODE_DPAD_RIGHT")
+            time.sleep(1)
+            now = self.dump()
+            self.foreground(component)
+            if focused(now) != button_id:
+                raise cc.fail(f"D-pad Right did not move dialog focus to the action: {focused(now)}")
+        self.press("KEYCODE_DPAD_CENTER")
+        keys.append("KEYCODE_DPAD_CENTER")
+        time.sleep(1)
+        return {"dialog_remote": {"answered": button_id.split("/")[-1], "keys_sent": keys}}
+
     def tv_accept_proof(self, component: str, tag: str) -> None:
         """Device proof of the guarded Accept on the debug FIXTURE only, with remote key injection (no tap, no click).
 
@@ -1239,8 +1268,8 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
     def opened(check):
         return lambda nodes: check(nodes) and cancel_first(nodes, tv)
 
-    how = ("; Cancel first" + (" and holding initial focus" if tv else "")
-           + "; dialog opened and dismissed by injected taps, not a remote")
+    how = ("; Cancel first" + (" and holding initial focus; opened by an injected tap, answered by remote keys" if tv
+                                else "; dialog opened and dismissed by injected taps"))
     if tv:
         # Receive-only TV fixture: rendering only, no sensor right, source control or Start.
         drv.launch(FIXTURE, "receive-approval")
@@ -1274,8 +1303,8 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
                      "FIXTURE-ONLY Start confirmation for the camera: visible target and chosen source; Start is never confirmed, "
                      "no camera or microphone opened, no capture active" + how,
                      opened(lambda n: start_dialog_ok(n, "start_sources_camera")))
-    drv.tap_id(nodes, "android:id/button2")  # Cancel
-    drv.shot(f"{f}-start-cancelled", FIXTURE, "after Cancel on Start: chosen but not running, no sharing, no Stop", started_nothing_ok, seek=True)
+    answered = drv.answer_dialog(FIXTURE, nodes, "android:id/button2")  # Cancel
+    drv.shot(f"{f}-start-cancelled", FIXTURE, "after Cancel on Start: chosen but not running, no sharing, no Stop", started_nothing_ok, seek=True, extra=answered)
     drv.launch(FIXTURE, "denied")
     drv.shot(f"{f}-linked-top", FIXTURE,
              "fixture linked page, top: Linked title and the pinned Forget action; no dialog, not unlinked or pending",
@@ -1288,23 +1317,23 @@ def run_fixture_states(drv: Driver, large_text: bool) -> None:
     drv.tap(clear)
     dialog = dialog_ok(TEXT["clear_title"], TEXT["clear_confirm"])
     nodes = drv.shot(f"{f}-clear-block-confirm", FIXTURE, "clear-block confirmation open (dark dialog), nothing cleared" + how, opened(dialog))
-    drv.tap_id(nodes, "android:id/button2")  # Cancel
-    drv.shot(f"{f}-clear-block-cancelled", FIXTURE, "after Cancel: still blocked, nothing cleared", linked_denied_ok, seek=True)
+    answered = drv.answer_dialog(FIXTURE, nodes, "android:id/button2")  # Cancel
+    drv.shot(f"{f}-clear-block-cancelled", FIXTURE, "after Cancel: still blocked, nothing cleared", linked_denied_ok, seek=True, extra=answered)
     drv.tap(drv.reveal(FIXTURE, TEXT["clear_button"]))
     nodes = drv.wait(FIXTURE, dialog, "second clear-block confirmation")
-    drv.tap_id(nodes, "android:id/button1")  # Clear block
+    answered = drv.answer_dialog(FIXTURE, nodes, "android:id/button1")  # Clear block
     drv.shot(f"{f}-clear-block-cleared", FIXTURE,
              "after confirming: Conspect's block removed, camera back to its off default, still linked; no source opened",
-             linked_cleared_ok, seek=True)
+             linked_cleared_ok, seek=True, extra=answered)
     drv.tap(drv.reveal(FIXTURE, TEXT["forget_button"]))
     dialog = dialog_ok(TEXT["forget_title"], TEXT["forget_confirm"])
     nodes = drv.shot(f"{f}-forget-confirm", FIXTURE, "forget confirmation open (dark dialog), nothing forgotten" + how, opened(dialog))
-    drv.tap_id(nodes, "android:id/button2")
-    drv.shot(f"{f}-forget-cancelled", FIXTURE, "after Cancel: still linked, nothing forgotten", linked_cleared_ok, seek=True)
+    answered = drv.answer_dialog(FIXTURE, nodes, "android:id/button2")
+    drv.shot(f"{f}-forget-cancelled", FIXTURE, "after Cancel: still linked, nothing forgotten", linked_cleared_ok, seek=True, extra=answered)
     drv.tap(drv.reveal(FIXTURE, TEXT["forget_button"]))
     nodes = drv.wait(FIXTURE, dialog, "second forget confirmation")
-    drv.tap_id(nodes, "android:id/button1")
-    drv.shot(f"{f}-forget-forgotten", FIXTURE, "after confirming: link removed locally, unlinked state", forgotten_ok)
+    answered = drv.answer_dialog(FIXTURE, nodes, "android:id/button1")
+    drv.shot(f"{f}-forget-forgotten", FIXTURE, "after confirming: link removed locally, unlinked state", forgotten_ok, extra=answered)
 
     drv.launch(FIXTURE, "sharing")
     drv.shot(f"{f}-fixture-sharing-state", FIXTURE,
@@ -1572,6 +1601,18 @@ def require_accept_proof(shots: dict) -> None:
             raise cc.fail(f"{name}: does not record an ignored {case} press")
 
 
+# TV shot after each answered dialog -> (button answered, the only key sequence that answers it).
+DIALOG_ANSWERS = {name: ("button2", ["KEYCODE_DPAD_CENTER"]) for name in ("start-cancelled", "clear-block-cancelled", "forget-cancelled")} | {
+    name: ("button1", ["KEYCODE_DPAD_RIGHT", "KEYCODE_DPAD_CENTER"]) for name in ("clear-block-cleared", "forget-forgotten")}
+
+
+def require_dialog_answers(shots: dict) -> None:
+    for name, (answered, keys) in DIALOG_ANSWERS.items():
+        where = f"tv-{name}.png"
+        if shots[where].get("dialog_remote") != {"answered": answered, "keys_sent": keys}:
+            raise cc.fail(f"{where}: the dialog was not answered by the expected remote keys")
+
+
 def require_attested(record: dict, staged: pathlib.Path) -> None:
     empty = empty_paths(record, "provenance")
     if empty:
@@ -1606,6 +1647,7 @@ def require_attested(record: dict, staged: pathlib.Path) -> None:
     require_builds(record, form, shots)
     if form == "tv":
         require_accept_proof(shots)
+        require_dialog_answers(shots)
     for name, shot in shots.items():
         flow = re.fullmatch(rf"{form}-(100|200|receive|accept)-(approval-final|approval-intermediate|focus-reject|focus-accept)\.png", name)
         if not flow:

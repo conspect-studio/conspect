@@ -791,6 +791,43 @@ class AcceptProofDriverTests(unittest.TestCase):
             self.run_proof([self.view("Accept"), self.view("Accept")])
 
 
+class DialogRemoteTests(unittest.TestCase):
+    def dialog(self, focus):
+        def b(i):
+            return (f'<node text="x" resource-id="android:id/button{i}" class="android.widget.Button" package="{APP}" enabled="true" '
+                    f'focused="{"true" if focus == i else "false"}" bounds="[0,0][9,9]"/>')
+        return cs.ui_nodes(f"<hierarchy>{b(2)}{b(1)}</hierarchy>")
+
+    def answer(self, form, first, after, button):
+        driver = FakeDriver([after], form=form)
+        calls = []
+        driver.device.shell = lambda *a, **k: calls.append(a) or ""
+        driver.tap_id = lambda nodes, ident: calls.append(("tap", ident))
+        with mock.patch.object(cs.time, "sleep"):
+            return driver.answer_dialog(cs.FIXTURE, first, button), calls
+
+    def test_tv_uses_only_the_remote(self):
+        got, calls = self.answer("tv", self.dialog(2), self.dialog(1), "android:id/button1")
+        self.assertEqual([c[-1] for c in calls], ["KEYCODE_DPAD_RIGHT", "KEYCODE_DPAD_CENTER"])
+        self.assertEqual(got["dialog_remote"]["answered"], "button1")
+        _, calls = self.answer("tv", self.dialog(2), self.dialog(2), "android:id/button2")
+        self.assertEqual([c[-1] for c in calls], ["KEYCODE_DPAD_CENTER"])
+
+    def test_tv_never_presses_ok_on_the_wrong_focus(self):
+        for first, after, button in ((self.dialog(1), self.dialog(1), "android:id/button2"),
+                                     (self.dialog(2), self.dialog(2), "android:id/button1")):
+            driver = FakeDriver([after], form="tv")
+            calls = []
+            driver.device.shell = lambda *a, **k: calls.append(a) or ""
+            with mock.patch.object(cs.time, "sleep"), self.assertRaises(cs.es.Fail):
+                driver.answer_dialog(cs.FIXTURE, first, button)
+            self.assertNotIn(("input", "keyevent", "KEYCODE_DPAD_CENTER"), calls)
+
+    def test_handheld_still_taps(self):
+        got, calls = self.answer("phone", self.dialog(None), self.dialog(None), "android:id/button2")
+        self.assertEqual((got, calls), ({}, [("tap", "android:id/button2")]))
+
+
 class FlowOrderTests(unittest.TestCase):
     """The driven flow must produce exactly the attested shot set, and never confirm a Start."""
 
@@ -801,6 +838,7 @@ class FlowOrderTests(unittest.TestCase):
             drv.size.return_value = (1000, 2000)
             drv.shot.side_effect = lambda name, *a, **k: names.append(name.removeprefix(form + "-")) or []
             drv.tap_id.side_effect = lambda nodes, ident: taps.append((names[-1], ident))
+            drv.answer_dialog.side_effect = lambda component, nodes, ident: taps.append((names[-1], ident)) or {}
 
             def read(component, tag, scale, expected=None, may_fit_one_screen=False, rights_frame=False):
                 t = tag.removeprefix(form + "-")
@@ -984,6 +1022,9 @@ def full_record(form: str, staged: pathlib.Path) -> dict:
                  "expected": "ignored"},
                 {"case": "valid", "command": "input keyevent KEYCODE_DPAD_CENTER", "dwell_lower_bound_s": 3.3, "dwell": "d",
                  "expected": "accepted"}]}}
+        for dialog, (answered, keys) in cs.DIALOG_ANSWERS.items():
+            if name == f"tv-{dialog}.png":
+                shot["dialog_remote"] = {"answered": answered, "keys_sent": list(keys)}
         for case in ("early", "held"):
             if name == f"tv-accept-{case}-ignored.png":
                 shot |= {"accept_proof_case": case, "accept_pressed": False}
@@ -1118,6 +1159,12 @@ class AttestationTests(unittest.TestCase):
         self.refused("tv", lambda r, s, d: s["tv-accept-early-ignored.png"].__setitem__("accept_pressed", True))
         self.refused("tv", lambda r, s, d: s["tv-accept-held-ignored.png"].__setitem__("accept_proof_case", "early"))
         self.refused("tv", lambda r, s, d: s["tv-accept-held-ignored.png"].pop("accept_proof_case"))
+
+    def test_tv_dialog_answers_must_be_the_remote_keys(self):
+        for name in cs.DIALOG_ANSWERS:
+            self.refused("tv", lambda r, s, d: s[f"tv-{name}.png"].pop("dialog_remote"))
+        self.refused("tv", lambda r, s, d: s["tv-start-cancelled.png"]["dialog_remote"].__setitem__("answered", "button1"))
+        self.refused("tv", lambda r, s, d: s["tv-forget-forgotten.png"]["dialog_remote"].__setitem__("keys_sent", ["KEYCODE_DPAD_CENTER"]))
 
     def test_focus_evidence(self):
         for name in ("tv-100-focus-accept.png", "tv-receive-focus-accept.png"):
