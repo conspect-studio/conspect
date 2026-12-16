@@ -10122,22 +10122,21 @@ fn consumer_main<D: WindowDelivery>(
             .get(key)
             .cloned()
             .unwrap_or_else(crate::output_routing::force_cell);
-        // A base key at a non-canvas format encodes its format's convert
-        // thread's newest picture (never converting, never failing on a
-        // convert); the canvas format keeps the zero-copy path untouched.
-        let encode: Box<dyn VideoEncodeWorker> = match base_formats.get(key).copied().flatten() {
-            Some(format) => {
-                let slot = convert_stages
-                    .slot_for(format, convert_hook.as_ref())
-                    .map_err(|e| PipelineError::thread_spawn("format-convert", e))?;
-                Box::new(crate::format_convert::ConvertedWorker::new(
-                    slot,
+        // Bind once. Select the shared formatted picture before worker queues
+        // can diverge, never by sampling the latest slot at encode time.
+        let binding = base_formats
+            .get(key)
+            .copied()
+            .flatten()
+            .map(|format| {
+                convert_stages.bind(
                     format,
-                    Box::new(PipelineVideoWorker(encoder, None)),
-                ))
-            }
-            None => Box::new(PipelineVideoWorker(encoder, None)),
-        };
+                    baker.canvas_color.output_tag(),
+                    convert_hook.as_ref(),
+                )
+            })
+            .transpose()?;
+        let encode = Box::new(PipelineVideoWorker(encoder, None));
         let worker = RenditionWorker::spawn(
             key,
             cadence,
@@ -10150,7 +10149,7 @@ fn consumer_main<D: WindowDelivery>(
                 })
             },
         )?;
-        workers.push(worker);
+        workers.push((worker, binding));
     }
     let audio_specs = audio_encoder
         .as_ref()
@@ -10490,12 +10489,13 @@ fn consumer_main<D: WindowDelivery>(
                 canvas,
             );
             convert_stages.offer(missing_tick, canvas);
-            for worker in &workers {
+            convert_stages.latch(missing_tick);
+            for (worker, binding) in &workers {
                 worker
                     .offer_within(
                         BakedTick {
                             tick: missing_tick,
-                            canvas: Arc::clone(canvas),
+                            canvas: convert_stages.canvas_for(*binding, canvas),
                         },
                         offer_horizon,
                     )
@@ -10516,12 +10516,13 @@ fn consumer_main<D: WindowDelivery>(
         convert_stages.offer(item.tick_index, &overlaid);
         // #343: one wait-free latch publish for the rate lanes (no-op without).
         lane_taps.publish(item.tick_index, tick_pts, &overlaid);
-        for worker in &workers {
+        convert_stages.latch(item.tick_index);
+        for (worker, binding) in &workers {
             worker
                 .offer_within(
                     BakedTick {
                         tick: item.tick_index,
-                        canvas: Arc::clone(&overlaid),
+                        canvas: convert_stages.canvas_for(*binding, &overlaid),
                     },
                     offer_horizon,
                 )
@@ -10761,7 +10762,7 @@ fn consumer_main<D: WindowDelivery>(
     let joiner = std::thread::Builder::new()
         .name("multiview-worker-join".to_owned())
         .spawn(move || -> Result<(), PipelineError> {
-            for worker in workers {
+            for (worker, _) in workers {
                 worker.join()?;
             }
             if let Some(worker) = audio_worker {
