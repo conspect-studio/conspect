@@ -7149,6 +7149,24 @@ fn on_layout(x: &mut Harness, bus: &PictureBus) -> u64 {
     t
 }
 
+fn return_authority() -> (
+    multiview_control::auth::ApiKeyStore,
+    multiview_control::auth::KeyEpoch,
+) {
+    use multiview_control::auth::{ApiKeyStore, Principal, Role};
+    let mut keys = ApiKeyStore::new(b"test");
+    let op = Principal {
+        key_id: "op".into(),
+        role: Role::Operator,
+        scoped_object_ids: None,
+        scoped_output_ids: None,
+        scoped_discovery_domains: None,
+    };
+    keys.register("op", "test", op.clone());
+    let epoch = keys.epoch_for(&op).unwrap();
+    (keys, epoch)
+}
+
 #[test]
 fn formatted_control_offer_is_bound_to_the_reviewed_run_wall_and_history_cost() {
     use multiview_control::output_routing::{OutputRouting, ReturnRequest};
@@ -7234,9 +7252,10 @@ fn formatted_control_offer_is_bound_to_the_reviewed_run_wall_and_history_cost() 
     assert_eq!(offer.end(), t + 30);
     assert_eq!(offer.sample().tick, t);
     slot.store(None);
-    assert!(offer.enqueue().is_none());
+    let (_keys, epoch) = return_authority();
+    assert!(offer.enqueue(epoch.clone()).is_none());
     slot.store(Some(handle));
-    let lease = adapter.plan_return(req).unwrap().enqueue().unwrap();
+    let lease = adapter.plan_return(req).unwrap().enqueue(epoch).unwrap();
     x.tick_layouts(t + 1, std::slice::from_ref(&bus));
     assert_eq!(lease.applied_tick(), Some(t + 1));
     assert!(!lease.finished());
@@ -7266,7 +7285,9 @@ fn formatted_return_swaps_only_the_reviewed_wall_at_a_tick_boundary() {
     let reviewed = x.h.snapshot();
     let old = x.r.slot(&bus).unwrap();
     let img = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let (keys, epoch) = return_authority();
     let request = || FormattedReturn {
+        epoch: epoch.clone(),
         upstream: 0,
         source: "cam",
         destination: 1,
@@ -7346,6 +7367,40 @@ fn formatted_return_swaps_only_the_reviewed_wall_at_a_tick_boundary() {
     assert!(restored(&x), "upstream change must retire the return");
     assert!(replacement.finished());
     check_return_supersession(&mut x, request(), &wall, t);
+    check_return_revocation(&mut x, request(), &bus, t, &meter, &keys);
+}
+
+fn check_return_revocation(
+    x: &mut Harness,
+    request: FormattedReturn<'_>,
+    bus: &PictureBus,
+    t: u64,
+    meter: &FormattedMeter,
+    keys: &multiview_control::auth::ApiKeyStore,
+) {
+    let PictureBus::Layout(wall) = bus else {
+        panic!()
+    };
+    assert!(x.r.refresh_layout_body(wall, t + 13));
+    x.r.publish_snapshot_at(t + 13);
+    let lease = x.h.try_formatted_return(&x.h.snapshot(), request).unwrap();
+    x.tick_layouts(t + 14, std::slice::from_ref(bus));
+    assert_eq!(lease.applied_tick(), Some(t + 14));
+    let PictureBus::Layout(active) = &x.r.outputs[1].bus else {
+        panic!()
+    };
+    meter.record(&BakedTick {
+        tick: t + 15,
+        canvas: Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap()),
+    });
+    assert!(active.delayed_picture(0, t + 17, &[]).is_some());
+    assert!(keys.revoke("op"));
+    assert!(
+        active.delayed_picture(0, t + 17, &[]).is_none(),
+        "no polling interval for revoked samples"
+    );
+    x.tick_layouts(t + 15, std::slice::from_ref(bus));
+    assert!(lease.finished());
 }
 
 fn check_return_supersession(

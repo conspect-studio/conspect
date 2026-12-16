@@ -60,12 +60,19 @@ impl ReturnOffer for Offer {
     fn end(&self) -> u64 {
         self.end
     }
-    fn enqueue(self: Box<Self>) -> Option<Box<dyn ReturnControl>> {
+    fn enqueue(
+        self: Box<Self>,
+        epoch: multiview_control::auth::KeyEpoch,
+    ) -> Option<Box<dyn ReturnControl>> {
+        if !epoch.current() {
+            return None;
+        }
         let h = self.run.current()?;
         let r = &self.request;
         let lease = h.try_formatted_return(
             &self.snapshot,
             FormattedReturn {
+                epoch,
                 upstream: self.upstream,
                 destination: self.destination,
                 source: &r.source,

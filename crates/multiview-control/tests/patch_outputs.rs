@@ -226,7 +226,10 @@ impl ReturnOffer for TestOffer {
     fn end(&self) -> u64 {
         119
     }
-    fn enqueue(self: Box<Self>) -> Option<Box<dyn ReturnControl>> {
+    fn enqueue(
+        self: Box<Self>,
+        _: multiview_control::auth::KeyEpoch,
+    ) -> Option<Box<dyn ReturnControl>> {
         panic!("planning must not enqueue a return")
     }
 }

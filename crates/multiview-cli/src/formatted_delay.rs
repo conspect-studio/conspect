@@ -151,6 +151,7 @@ pub struct SourceGrant {
 
 #[derive(Clone)]
 struct SourceWindow {
+    epoch: Option<multiview_control::auth::KeyEpoch>,
     owner: Weak<()>,
     source: Arc<str>,
     ticks: std::ops::Range<u64>,
@@ -159,6 +160,10 @@ struct SourceWindow {
 impl SourceWindow {
     fn allows(&self, landing: &Landing, routes: &RoutingSnapshot) -> bool {
         self.owner.strong_count() != 0
+            && self
+                .epoch
+                .as_ref()
+                .is_none_or(multiview_control::auth::KeyEpoch::current)
             && routes
                 .outputs
                 .get(landing.output)
@@ -177,6 +182,11 @@ pub struct FormattedDelay {
 }
 
 impl FormattedDelay {
+    pub(super) fn bind_epoch(&mut self, epoch: multiview_control::auth::KeyEpoch) -> Option<()> {
+        self.guard.as_mut()?.epoch = Some(epoch);
+        Some(())
+    }
+
     /// Read exactly `output_tick - delay`. Return a gap for contention,
     /// late, evicted, incompatible or missing submissions and retired workers.
     #[must_use]
@@ -237,6 +247,7 @@ impl FormattedTap {
         let routes = landing.current(&self.0)?;
         let owner = Arc::new(());
         let guard = SourceWindow {
+            epoch: None,
             owner: Arc::downgrade(&owner),
             source: Arc::from(source),
             ticks: window,

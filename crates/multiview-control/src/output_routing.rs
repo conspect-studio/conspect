@@ -732,7 +732,7 @@ pub trait ReturnOffer: Send {
     /// First excluded display tick.
     fn end(&self) -> u64;
     /// Off clock only. Transfers control of the lease to the caller.
-    fn enqueue(self: Box<Self>) -> Option<Box<dyn ReturnControl>>;
+    fn enqueue(self: Box<Self>, epoch: crate::auth::KeyEpoch) -> Option<Box<dyn ReturnControl>>;
 }
 
 /// Held by the authorization controller. Drop to revoke.

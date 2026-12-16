@@ -12,6 +12,8 @@ use std::sync::{
 
 /// Off-clock request. Indices refer to the caller's reviewed run snapshot.
 pub struct FormattedReturn<'a> {
+    /// Per-key authorization captured before reviewing the proposal.
+    pub epoch: multiview_control::auth::KeyEpoch,
     /// Output carrying the fixed source.
     pub upstream: usize,
     /// Authorized direct input ID.
@@ -61,6 +63,7 @@ impl ReturnLease {
 }
 
 pub(super) struct Command {
+    epoch: multiview_control::auth::KeyEpoch,
     request: LayoutRef,
     slot: WorkSlot,
     target: usize,
@@ -87,15 +90,20 @@ impl OutputRoutingHandle {
     ) -> Option<ReturnLease> {
         let dest = reviewed.outputs.get(r.destination)?;
         let body = &dest.cells.layout.as_ref()?.0;
-        if body.id != r.layout || dest.pending.is_some() || r.upstream == r.destination {
+        if !r.epoch.current()
+            || body.id != r.layout
+            || dest.pending.is_some()
+            || r.upstream == r.destination
+        {
             return None;
         }
         let tap = &reviewed.outputs.get(r.upstream)?.formatted;
         let first = r.window.start;
         let end = r.window.end;
         let last_start = r.window.end.checked_sub(u64::from(r.delay))?;
-        let (reader, grant) =
+        let (mut reader, grant) =
             tap.subscribe_source_delay(r.format, r.delay, r.budget, r.source, r.window)?;
+        reader.bind_epoch(r.epoch.clone())?;
         let (request, cell) = LayoutRef::new(Arc::new((**body).clone()))
             .with_formatted_cell(r.cell, reader, first)?;
         let applied = Arc::new(AtomicU64::new(0));
@@ -103,6 +111,7 @@ impl OutputRoutingHandle {
         let lifetime = Arc::downgrade(&owner);
         self.returns
             .try_send(Command {
+                epoch: r.epoch,
                 request,
                 original: LayoutRef::new(body.clone()),
                 _lifetime: owner,
@@ -179,7 +188,8 @@ impl OutputRouter {
                 .find(|d| d.key == source.key && d.bus == source.bus)
                 .map(|d| &d.formatted)
         })?;
-        if !cmd.worker.ptr_eq(&tap.0)
+        if !cmd.epoch.current()
+            || !cmd.worker.ptr_eq(&tap.0)
             || cmd.worker.strong_count() == 0
             || self.pass.on_key(cmd.upstream, source.key)
             || target.since != cmd.destination_since
