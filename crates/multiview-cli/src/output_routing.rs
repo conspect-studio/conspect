@@ -1955,10 +1955,11 @@ impl OutputRouter {
         }
     }
 
-    /// Whether any output has a private audio bus (no take = `false`, and
-    /// the consumer then does no routed-audio work at all).
+    /// Whether routed audio has a live stage or a pending recovery.
     pub(crate) fn has_private_audio(&self) -> bool {
-        self.audio.as_ref().is_some_and(|a| a.private_buses() > 0)
+        self.audio
+            .as_ref()
+            .is_some_and(crate::routing_audio::RoutedAudio::has_audio_work)
     }
 
     /// Feed this tick's program block and per-source clean blocks to every

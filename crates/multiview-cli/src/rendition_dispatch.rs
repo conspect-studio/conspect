@@ -509,6 +509,8 @@ struct PendingMove {
     /// The atomic set this move belongs to (#308): it lands only at
     /// `at_tick`, together with every other member, or not at all.
     group: Option<u64>,
+    /// Preflight requires an accompanying audio move for this member.
+    audio_required: bool,
 }
 
 /// One atomic set's output moves (#308): decided ONCE for every member at
@@ -1631,24 +1633,22 @@ impl RenditionDispatcher {
             if !pending || !usable {
                 return Some(Err(MoveRefusal::EncoderNotReady));
             }
-            if b.video_key == Some(key) {
+            let stays = b.video_key == Some(key);
+            if (stays || b.mv.is_some_and(|m| m.audio_required))
+                && !b.audio_mv.is_some_and(|am| {
+                    am.after_video == Some((key, generation))
+                        && self.audio_usable(am.key, am.generation)
+                })
+            {
+                return Some(Err(MoveRefusal::EncoderNotReady));
+            }
+            if stays {
                 // A member that stays on its key (its audio changes at `at`,
                 // review A-3): no RAP, no decoder-config decision, but window
                 // `at` must not have gone out yet, and its audio move gated
                 // on this move must still stand (a staged or new private bus
                 // that failed or was refused refuses the set, review A-4).
                 if b.pending.front().is_some_and(|head| head.index > g.at) {
-                    return Some(Err(MoveRefusal::EncoderNotReady));
-                }
-                let audio_ok = b.audio_mv.is_some_and(|am| {
-                    am.after_video == Some((key, generation))
-                        && am.key.is_none_or(|k| {
-                            self.dyn_audio.get(k).is_some_and(|a| {
-                                !a.failed && !a.retired && a.generation == am.generation
-                            })
-                        })
-                });
-                if !audio_ok {
                     return Some(Err(MoveRefusal::EncoderNotReady));
                 }
                 continue;
@@ -2948,6 +2948,7 @@ impl RenditionDispatcher {
                 failed: 0,
                 forced,
                 group: None,
+                audio_required: false,
             });
         }
         self.reconcile_audio_gates();
@@ -3019,6 +3020,7 @@ impl RenditionDispatcher {
                     failed: 0,
                     forced: false,
                     group: Some(group),
+                    audio_required: false,
                 });
             }
         }
@@ -3301,14 +3303,40 @@ impl RenditionDispatcher {
 
     /// Cancel a pending opportunistic AAC join. Do not touch the on-air key
     /// or cancel another take's move.
-    pub(crate) fn cancel_audio_rebind(&mut self, output: usize, key: usize) {
+    pub(crate) fn cancel_audio_rebind(&mut self, output: usize, key: Option<usize>) {
         if let Some(b) = self.bindings.iter_mut().find(|b| b.output_index == output) {
-            if b.audio_mv
-                .is_some_and(|m| m.key == Some(key) && m.after_video.is_none())
-            {
+            if b.audio_mv.is_some_and(|m| m.key == key) {
                 b.audio_mv = None;
             }
         }
+    }
+
+    /// The set cannot land if this member's prepared audio move disappears.
+    pub(crate) fn require_group_audio(&mut self, output: usize, group: u64) {
+        if let Some(m) = self
+            .bindings
+            .iter_mut()
+            .find(|b| b.output_index == output)
+            .and_then(|b| b.mv.as_mut())
+            .filter(|m| m.group == Some(group))
+        {
+            m.audio_required = true;
+        }
+    }
+
+    /// A retry gated on a video key must not run if that move did not land.
+    pub(crate) fn video_slot_key(&self, output: usize) -> Option<usize> {
+        self.bindings
+            .iter()
+            .find(|b| b.output_index == output)
+            .and_then(|b| b.video_key)
+    }
+
+    /// A fallback retry must wait rather than run ahead of its video move.
+    pub(crate) fn video_rebind_pending(&self, output: usize, key: usize) -> bool {
+        self.bindings
+            .iter()
+            .any(|b| b.output_index == output && b.mv.is_some_and(|m| m.key == key))
     }
     /// Stage one dynamic audio stage's emission (`finish` = its EOF tail),
     /// then commit every ready window exactly as [`Self::dispatch`] does. A

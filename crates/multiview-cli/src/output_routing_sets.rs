@@ -917,6 +917,9 @@ impl OutputRouter {
             .outputs
             .get(index)
             .map_or(PictureBus::Program, |o| o.bus.clone());
+        if let Some(audio) = self.audio.as_mut() {
+            audio.unreserve(index);
+        }
         if let (Some(choice), Some(audio)) = (p.take.audio, self.audio.as_mut()) {
             match audio.take_audio(index, choice, &bus, tick, dispatcher) {
                 AudioTakeStart::Unchanged | AudioTakeStart::Refused => {}
@@ -987,24 +990,33 @@ impl OutputRouter {
         // Members staying on their video that change audio (review A-3):
         // part of the shared decision, their audio prepared before `T`.
         let mut stays: Vec<(usize, usize)> = Vec::new();
+        let mut requires_audio = Vec::new();
         for &(i, p) in pending {
             let Phase::Ready { key } = p else { continue };
-            let Some((bus, Some(choice))) = self
-                .outputs
-                .get(i)
-                .filter(|o| o.key == key)
-                .and_then(|o| o.pending.as_ref())
-                .map(|p| (p.take.bus.clone(), p.take.audio.clone()))
-            else {
+            let Some((current_key, bus, choice)) = self.outputs.get(i).and_then(|o| {
+                o.pending
+                    .as_ref()
+                    .map(|p| (o.key, p.take.bus.clone(), p.take.audio.clone()))
+            }) else {
                 continue;
             };
             let bus = bus.unwrap_or(PictureBus::Program);
-            let prep = self.audio.as_mut().map_or(AudioPrep::Failed, |a| {
-                a.prepare(i, &bus, &choice, tick, dispatcher)
-            });
+            let prep = if current_key == key {
+                let Some(choice) = choice.as_ref() else {
+                    continue;
+                };
+                self.audio.as_mut().map_or(AudioPrep::Failed, |a| {
+                    a.prepare(i, &bus, choice, tick, dispatcher)
+                })
+            } else {
+                self.audio.as_mut().map_or(AudioPrep::Unchanged, |a| {
+                    a.prepare_moving(i, &bus, choice.as_ref())
+                })
+            };
             match prep {
                 AudioPrep::Unchanged => {}
-                AudioPrep::Ready => stays.push((i, key)),
+                AudioPrep::Ready if current_key == key => stays.push((i, key)),
+                AudioPrep::Ready => requires_audio.push(i),
                 AudioPrep::Pending => return,
                 AudioPrep::Failed => {
                     self.end_set(
@@ -1068,6 +1080,9 @@ impl OutputRouter {
                 dispatcher.cancel_group(id);
                 return;
             }
+        }
+        for output in requires_audio {
+            dispatcher.require_group_audio(output, id);
         }
         if let Some(s) = self.sets.active.iter_mut().find(|s| s.id == id) {
             s.proposed = Some(at);

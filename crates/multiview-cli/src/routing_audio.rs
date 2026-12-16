@@ -44,7 +44,7 @@
 //! gates a base window. The consumer never joins or waits for a bus thread.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
@@ -73,6 +73,10 @@ const WARM_FRAMES: u64 = 2;
 /// its last fade before the output returns to the shared program stream
 /// (4 AAC frames, 85 ms at 48 kHz; design §5.2).
 pub(crate) const RETURN_AFTER_SAMPLES: u64 = 4 * AAC_FRAME_SAMPLES;
+/// At most one background re-prime attempt per output per interval.
+const RETRY_TICKS: u64 = 30;
+/// Includes retiring threads that have not returned from the encoder yet.
+const MAX_AUDIO_THREADS: usize = 10;
 
 /// Per-source linear route gain (`gain_db`, `mute`) of `audio-routing`
 /// (§5.5), read live on the consumer.
@@ -306,6 +310,7 @@ impl PrivateBus {
 
 /// An audio-only take in flight on one output.
 struct Watch {
+    fallback_done: Option<u64>,
     /// The grid boundary of its crossfade, once scheduled.
     g: Option<u64>,
     failed: bool,
@@ -360,6 +365,7 @@ enum Mode {
     Quiet,
 }
 
+#[derive(Clone, Copy)]
 enum Change {
     Unchanged,
     Scheduled(Option<u64>),
@@ -424,6 +430,10 @@ struct OutputAudio {
     /// private stage primes. `joining` pins a destination until the splice.
     steady: Option<usize>,
     joining: Option<usize>,
+    /// An escape to Program without a new PCM queue or encoder.
+    program_exit: Option<u64>,
+    /// An automatic fallback or recovery, independent of an operator take.
+    retry: Option<Retry>,
     /// A passthrough-capable source can change its time mode asynchronously.
     source_time_capable: bool,
     /// An atomic set member's audio change while the output reads `bus`
@@ -439,6 +449,12 @@ struct OutputAudio {
     delay: SourceDelay,
     /// A cast HEVC follower: carries its parent's audio, never its own.
     inert: bool,
+}
+
+struct Retry {
+    source: AudioSource,
+    next: u64,
+    after: Option<usize>,
 }
 
 /// Longest source-time delay applied to a passthrough output's audio, in
@@ -624,6 +640,8 @@ pub(crate) struct RoutedAudio {
     channels: usize,
     outputs: Vec<OutputAudio>,
     steady: HashMap<usize, SteadyBus>,
+    feed_tick: u64,
+    live_workers: Arc<AtomicUsize>,
     events_tx: SyncSender<AudioEvent>,
     events: Receiver<AudioEvent>,
     dropped: Arc<AtomicU64>,
@@ -683,6 +701,8 @@ impl RoutedAudio {
                     bus: None,
                     steady: None,
                     joining: None,
+                    program_exit: None,
+                    retry: None,
                     source_time_capable: false,
                     staged: None,
                     watch: None,
@@ -691,6 +711,8 @@ impl RoutedAudio {
                 })
                 .collect(),
             steady: HashMap::new(),
+            feed_tick: 0,
+            live_workers: Arc::new(AtomicUsize::new(0)),
             events_tx,
             events,
             dropped: Arc::new(AtomicU64::new(0)),
@@ -740,9 +762,10 @@ impl RoutedAudio {
                 .sum::<usize>()
     }
 
-    /// Whether `output` owns a worker available for a private transition.
+    /// Whether `output` can reuse an encoder for a private transition.
     pub(crate) fn has_private_bus(&self, output: usize) -> bool {
         self.outputs.get(output).is_some_and(|o| o.bus.is_some())
+            || self.exclusive_steady(output).is_some()
     }
 
     /// The output's audio choice.
@@ -766,6 +789,9 @@ impl RoutedAudio {
 
     fn carried_source(&self, output: usize) -> Option<&AudioSource> {
         self.outputs.get(output).and_then(|o| {
+            if o.program_exit.is_some() {
+                return None;
+            }
             o.staged
                 .as_ref()
                 .map(|s| &s.bus)
@@ -838,6 +864,7 @@ impl RoutedAudio {
             return;
         };
         let to = choice.unwrap_or(&o.choice).resolve(target);
+        self.cancel_program_exit(output, dispatcher);
         let carried = self.carried(output);
         self.cancel_join(output, dispatcher);
         if carried != to {
@@ -899,6 +926,8 @@ impl RoutedAudio {
         let Some(bus) = o.bus.as_ref() else {
             return if self.carried(output) == to {
                 AudioPrep::Unchanged
+            } else if to == AudioSource::Program && o.steady.is_some() {
+                AudioPrep::Ready
             } else {
                 AudioPrep::Failed
             };
@@ -946,6 +975,31 @@ impl RoutedAudio {
         Self::bus_ready(&mut staged.bus, program_config.as_ref())
     }
 
+    /// A moving set member leaving a shared bus must have a private fade
+    /// ready before the switcher is armed, or a direct Program exit.
+    pub(crate) fn prepare_moving(
+        &mut self,
+        output: usize,
+        target: &PictureBus,
+        choice: Option<&AudioChoice>,
+    ) -> AudioPrep {
+        let carried = self.carried(output);
+        let Some(o) = self.outputs.get_mut(output).filter(|o| o.steady.is_some()) else {
+            return AudioPrep::Unchanged;
+        };
+        let to = choice.unwrap_or(&o.choice).resolve(target);
+        if carried == to && o.bus.is_none() {
+            return AudioPrep::Unchanged;
+        }
+        match o.bus.as_mut() {
+            Some(bus) if !bus.encoder.failed.load(Ordering::Acquire) => {
+                Self::bus_ready(bus, self.program_config.as_ref())
+            }
+            _ if to == AudioSource::Program => AudioPrep::Ready,
+            _ => AudioPrep::Failed,
+        }
+    }
+
     /// Whether `bus` is warm (rule 2: it coded `WARM_FRAMES` before any `G`
     /// it may fade at) and its encoder reported the program's configuration.
     fn bus_ready(bus: &mut PrivateBus, program_config: Option<&Vec<u8>>) -> AudioPrep {
@@ -961,7 +1015,7 @@ impl RoutedAudio {
                 Ok(cfg) => bus.encoder.config_seen = ConfigState::Known(cfg),
                 Err(TryRecvError::Empty) => return AudioPrep::Pending,
                 Err(TryRecvError::Disconnected) => {
-                    bus.encoder.config_seen = ConfigState::Known(None)
+                    bus.encoder.config_seen = ConfigState::Known(None);
                 }
             }
         }
@@ -1007,6 +1061,10 @@ impl RoutedAudio {
     ) -> Option<PrivateBus> {
         let start = grid_ceil(self.clock.total_at(tick), AAC_FRAME_SAMPLES);
         let start_i64 = i64::try_from(start).ok()?;
+        let Some(permit) = WorkerPermit::acquire(&self.live_workers) else {
+            self.counters.refused = self.counters.refused.saturating_add(1);
+            return None;
+        };
         let Ok((key, generation)) = dispatcher.add_audio_key() else {
             self.counters.refused = self.counters.refused.saturating_add(1);
             return None;
@@ -1029,6 +1087,7 @@ impl RoutedAudio {
                 progress: Arc::clone(&progress),
             },
             Arc::clone(&failed),
+            permit,
         );
         let Ok(jobs) = spawned else {
             let _ = dispatcher.retire_audio_key(key);
@@ -1130,7 +1189,7 @@ impl RoutedAudio {
             return;
         }
         if let Some(key) = self.outputs.get_mut(output).and_then(|o| o.joining.take()) {
-            dispatcher.cancel_audio_rebind(output, key);
+            dispatcher.cancel_audio_rebind(output, Some(key));
             self.retire_unused_steady(key, dispatcher);
         }
     }
@@ -1153,22 +1212,9 @@ impl RoutedAudio {
     /// An exclusive steady encoder can become private again without a splice
     /// or a new worker. A stage pinned by a pending join is not exclusive.
     fn reclaim_steady(&mut self, output: usize) {
-        let Some(key) = self
-            .outputs
-            .get(output)
-            .filter(|o| o.bus.is_none())
-            .and_then(|o| o.steady)
-        else {
+        let Some(key) = self.exclusive_steady(output) else {
             return;
         };
-        if self
-            .outputs
-            .iter()
-            .enumerate()
-            .any(|(i, o)| o.joining == Some(key) || (i != output && o.steady == Some(key)))
-        {
-            return;
-        }
         if let (Some(bus), Some(o)) = (self.steady.remove(&key), self.outputs.get_mut(output)) {
             o.steady = None;
             o.bus = Some(PrivateBus {
@@ -1180,6 +1226,68 @@ impl RoutedAudio {
                 bind: Bind::Bound,
                 reserved: false,
             });
+        }
+    }
+
+    fn exclusive_steady(&self, output: usize) -> Option<usize> {
+        let key = self
+            .outputs
+            .get(output)
+            .filter(|o| o.bus.is_none())
+            .and_then(|o| o.steady)?;
+        if self
+            .outputs
+            .iter()
+            .enumerate()
+            .any(|(i, o)| o.joining == Some(key) || (i != output && o.steady == Some(key)))
+        {
+            return None;
+        }
+        Some(key)
+    }
+
+    /// Last-resort Program exit: splice whole AAC frames without a new
+    /// encoder. This can be a content step, but never changes another reader.
+    fn exit_to_program(
+        &mut self,
+        output: usize,
+        tick: u64,
+        after: Option<usize>,
+        dispatcher: &mut RenditionDispatcher,
+    ) -> Change {
+        let g = grid_ceil(self.clock.total_at(tick), AAC_FRAME_SAMPLES);
+        let Some(o) = self.outputs.get_mut(output).filter(|o| o.steady.is_some()) else {
+            return Change::Refused;
+        };
+        let Ok(at) = i64::try_from(g) else {
+            return Change::Refused;
+        };
+        if dispatcher.rebind_audio(output, None, at, after).is_err() {
+            return Change::Refused;
+        }
+        o.program_exit = Some(g);
+        Change::Scheduled(Some(g))
+    }
+
+    fn cancel_program_exit(&mut self, output: usize, dispatcher: &mut RenditionDispatcher) {
+        let Some(o) = self.outputs.get_mut(output) else {
+            return;
+        };
+        if o.program_exit.take().is_none() {
+            return;
+        }
+        if dispatcher.audio_slot_key(output).is_none() {
+            if let Some(key) = o.steady.take() {
+                self.retire_unused_steady(key, dispatcher);
+            }
+        } else {
+            dispatcher.cancel_audio_rebind(output, None);
+        }
+    }
+
+    pub(crate) fn unreserve(&mut self, output: usize) {
+        if let Some(bus) = self.outputs.get_mut(output).and_then(|o| o.bus.as_mut()) {
+            bus.reserved = false;
         }
     }
 
@@ -1229,6 +1337,7 @@ impl RoutedAudio {
             bus.reserved = false;
         }
         let to = o.choice.resolve(target);
+        o.retry = None;
         if o.staged.is_some() {
             // A set member staying on its video (review A-4): the staged
             // bus takes the change; the bus on air is untouched until the
@@ -1244,6 +1353,8 @@ impl RoutedAudio {
             if let Some(o) = self.outputs.get_mut(output) {
                 o.pending_change = Some(before);
             }
+        } else if matches!(changed, Change::Refused) {
+            self.schedule_retry(output, to, move_tick, after_video);
         }
     }
 
@@ -1261,7 +1372,15 @@ impl RoutedAudio {
             return;
         };
         let to = o.choice.resolve(target);
-        let _ = self.change(output, &to, move_tick, Mode::Bind(after_video), dispatcher);
+        if let Some(o) = self.outputs.get_mut(output) {
+            o.retry = None;
+        }
+        if !matches!(
+            self.change(output, &to, move_tick, Mode::Bind(after_video), dispatcher),
+            Change::Unchanged
+        ) {
+            self.schedule_retry(output, to, move_tick, after_video);
+        }
     }
 
     /// The output's video move was applied: the take's audio stays.
@@ -1285,11 +1404,15 @@ impl RoutedAudio {
         // A staged change (review A-4) never reached the output: close it;
         // the bus on air carried the old audio throughout, nothing fades.
         self.close_staged(output, true, dispatcher);
+        self.cancel_program_exit(output, dispatcher);
         let Some(o) = self.outputs.get_mut(output) else {
             return;
         };
         if let Some(old) = o.restore.take() {
             o.choice = old;
+        }
+        if o.retry.as_ref().is_some_and(|r| r.after.is_some()) {
+            o.retry = None;
         }
         let back = o.pending_change.take();
         let Some(bus) = o.bus.as_mut() else {
@@ -1341,7 +1464,12 @@ impl RoutedAudio {
         o.choice = choice;
         let to = o.choice.resolve(bus);
         match self.change(output, &to, tick, Mode::Bind(None), dispatcher) {
-            Change::Unchanged => AudioTakeStart::Unchanged,
+            Change::Unchanged => {
+                if let Some(o) = self.outputs.get_mut(output) {
+                    o.retry = None;
+                }
+                AudioTakeStart::Unchanged
+            }
             Change::Refused => {
                 if let Some(o) = self.outputs.get_mut(output) {
                     o.choice = restore;
@@ -1350,7 +1478,9 @@ impl RoutedAudio {
             }
             Change::Scheduled(g) => {
                 if let Some(o) = self.outputs.get_mut(output) {
+                    o.retry = None;
                     o.watch = Some(Watch {
+                        fallback_done: None,
                         g,
                         failed: false,
                         restore,
@@ -1371,6 +1501,12 @@ impl RoutedAudio {
         };
         if w.failed {
             return AudioTakeProgress::Failed;
+        }
+        if let Some(g) = w.fallback_done {
+            return AudioTakeProgress::Done(g);
+        }
+        if o.program_exit.is_some() {
+            return AudioTakeProgress::Waiting;
         }
         let Some(bus) = o.bus.as_ref() else {
             return AudioTakeProgress::Failed;
@@ -1402,7 +1538,61 @@ impl RoutedAudio {
         }
         o.choice = w.restore;
         let to = o.choice.resolve(bus);
+        self.cancel_program_exit(output, dispatcher);
         let _ = self.change(output, &to, tick, Mode::Quiet, dispatcher);
+    }
+
+    fn prepare_change(
+        &mut self,
+        output: usize,
+        to: &AudioSource,
+        tick: u64,
+        mode: Mode,
+        dispatcher: &mut RenditionDispatcher,
+    ) -> Result<(), Change> {
+        if self.outputs.get(output).is_some_and(|o| o.inert) {
+            return Err(Change::Unchanged);
+        }
+        if *to == AudioSource::Program
+            && self
+                .outputs
+                .get(output)
+                .is_some_and(|o| o.program_exit.is_some())
+        {
+            return Err(Change::Unchanged);
+        }
+        self.cancel_program_exit(output, dispatcher);
+        // A staged change (review A-4) already heading to `to` stands; any
+        // other change supersedes it (at most one staged bus per output).
+        let staged_to = self
+            .outputs
+            .get(output)
+            .and_then(|o| o.staged.as_ref())
+            .map(|s| s.bus.target() == to);
+        if staged_to == Some(true) {
+            return Err(Change::Unchanged);
+        }
+        if staged_to.is_some() {
+            self.close_staged(output, false, dispatcher);
+        }
+        self.cancel_join(output, dispatcher);
+        if self.carried(output) != *to {
+            self.reclaim_steady(output);
+        }
+        let has_bus = self.outputs.get(output).is_some_and(|o| o.bus.is_some());
+        if !has_bus {
+            let current = self.carried(output);
+            if *to == current || matches!(mode, Mode::Quiet) {
+                return Err(Change::Unchanged);
+            }
+            if !self.open(output, tick, current, dispatcher) {
+                if let (AudioSource::Program, Mode::Bind(after)) = (to, mode) {
+                    return Err(self.exit_to_program(output, tick, after, dispatcher));
+                }
+                return Err(Change::Refused);
+            }
+        }
+        Ok(())
     }
 
     /// Schedule the output's audio to become `to` from the drain/move tick
@@ -1417,35 +1607,8 @@ impl RoutedAudio {
         mode: Mode,
         dispatcher: &mut RenditionDispatcher,
     ) -> Change {
-        if self.outputs.get(output).is_some_and(|o| o.inert) {
-            return Change::Unchanged;
-        }
-        // A staged change (review A-4) already heading to `to` stands; any
-        // other change supersedes it (at most one staged bus per output).
-        let staged_to = self
-            .outputs
-            .get(output)
-            .and_then(|o| o.staged.as_ref())
-            .map(|s| s.bus.target() == to);
-        if staged_to == Some(true) {
-            return Change::Unchanged;
-        }
-        if staged_to.is_some() {
-            self.close_staged(output, false, dispatcher);
-        }
-        self.cancel_join(output, dispatcher);
-        if self.carried(output) != *to {
-            self.reclaim_steady(output);
-        }
-        let has_bus = self.outputs.get(output).is_some_and(|o| o.bus.is_some());
-        if !has_bus {
-            let current = self.carried(output);
-            if *to == current || matches!(mode, Mode::Quiet) {
-                return Change::Unchanged;
-            }
-            if !self.open(output, tick, current, dispatcher) {
-                return Change::Refused;
-            }
+        if let Err(result) = self.prepare_change(output, to, tick, mode, dispatcher) {
+            return result;
         }
         let len = take_fade_len(&self.clock, tick);
         let at = self.clock.total_at(tick);
@@ -1454,6 +1617,12 @@ impl RoutedAudio {
             return Change::Refused;
         };
         if bus.encoder.failed.load(Ordering::Acquire) {
+            if let (AudioSource::Program, Mode::Bind(after)) = (to, mode) {
+                if self.outputs.get(output).is_some_and(|o| o.steady.is_some()) {
+                    self.close(output, dispatcher);
+                    return self.exit_to_program(output, tick, after, dispatcher);
+                }
+            }
             return Change::Refused;
         }
         // The slot must move onto the bus unless the bus is (moving) on
@@ -1548,7 +1717,7 @@ impl RoutedAudio {
                 Ok(cfg) => bus.encoder.config_seen = ConfigState::Known(cfg),
                 Err(TryRecvError::Empty) => return true,
                 Err(TryRecvError::Disconnected) => {
-                    bus.encoder.config_seen = ConfigState::Known(None)
+                    bus.encoder.config_seen = ConfigState::Known(None);
                 }
             }
         }
@@ -1581,6 +1750,32 @@ impl RoutedAudio {
         true
     }
 
+    fn finish_program_exit(
+        &mut self,
+        output_index: usize,
+        key: Option<usize>,
+        dispatcher: &mut RenditionDispatcher,
+    ) -> bool {
+        let Some(o) = self.outputs.get_mut(output_index) else {
+            return false;
+        };
+        if let Some(g) = o
+            .program_exit
+            .filter(|_| key.is_none() && dispatcher.audio_slot_key(output_index).is_none())
+        {
+            o.program_exit = None;
+            if let Some(w) = o.watch.as_mut() {
+                w.fallback_done = Some(g);
+            }
+            if let Some(old) = o.steady.take() {
+                self.retire_unused_steady(old, dispatcher);
+            }
+            self.counters.returned = self.counters.returned.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
     /// A dispatcher move outcome for routed audio.
     pub(crate) fn on_outcome(
         &mut self,
@@ -1591,7 +1786,9 @@ impl RoutedAudio {
             MoveOutcome::AudioApplied {
                 output_index, key, ..
             } => {
-                if self.finish_join(output_index, dispatcher) {
+                if self.finish_join(output_index, dispatcher)
+                    || self.finish_program_exit(output_index, key, dispatcher)
+                {
                     return;
                 }
                 let Some(o) = self.outputs.get_mut(output_index) else {
@@ -1668,6 +1865,12 @@ impl RoutedAudio {
                 let Some(o) = self.outputs.get_mut(output_index) else {
                     return;
                 };
+                if o.program_exit.take().is_some() {
+                    if let Some(w) = o.watch.as_mut() {
+                        w.failed = true;
+                    }
+                    return;
+                }
                 if let Some(bus) = o.bus.as_mut() {
                     if matches!(bus.bind, Bind::Gated | Bind::Requested) {
                         bus.bind = Bind::Unbound;
@@ -1692,6 +1895,8 @@ impl RoutedAudio {
         inputs: &[(&str, &AudioBlock)],
         dispatcher: &mut RenditionDispatcher,
     ) {
+        self.feed_tick = tick;
+        self.retry_audio(tick, dispatcher);
         let frames = program.frame_count();
         if frames == 0
             || (self.steady.is_empty()
@@ -1706,12 +1911,13 @@ impl RoutedAudio {
         let preview: Option<Arc<str>> = self.preview.as_ref().and_then(|p| p.load());
         let program_config = self.program_config.clone();
         let aliases = self.aliases.as_ref().map(|load| load()).unwrap_or_default();
+        let gain = Arc::clone(&self.route_gain);
         let ctx = FeedCtx {
             program,
             inputs,
             aliases: &aliases,
             preview: preview.as_deref(),
-            gain: &*self.route_gain,
+            gain: &*gain,
             frames,
             channels: self.channels,
             end,
@@ -1719,17 +1925,35 @@ impl RoutedAudio {
             len: take_fade_len(&self.clock, tick),
             program_config: program_config.as_ref(),
         };
+        let failed_steady: Vec<_> = self
+            .steady
+            .values_mut()
+            .filter_map(|b| {
+                let failed = matches!(Self::feed_steady(b, &ctx, &mut self.scratch.2), Fed::Failed);
+                failed.then_some(b.encoder.key)
+            })
+            .collect();
+        for key in failed_steady {
+            self.fail_steady(key, dispatcher);
+        }
+        self.feed_private(&ctx, dispatcher);
+        self.settle(dispatcher);
+        self.share_settled(dispatcher);
+    }
+
+    fn feed_private(&mut self, ctx: &FeedCtx<'_>, dispatcher: &mut RenditionDispatcher) {
         let mut failed = Vec::new();
         let mut refused = Vec::new();
         let mut staged_failed = Vec::new();
         for (output, o) in self.outputs.iter_mut().enumerate() {
             // Audio by source time (#344 D2b): a passthrough output's own
             // source is read `d` ticks back from its bounded ring.
-            let delayed = Self::delay_source(o, inputs, ctx.block_start, &mut self.counters);
+            let delayed = Self::delay_source(o, ctx.inputs, ctx.block_start, &mut self.counters);
             let swapped: Vec<(&str, &AudioBlock)>;
             let ctx_delayed;
             let ctx = if let Some((id, block)) = delayed.as_ref() {
-                swapped = inputs
+                swapped = ctx
+                    .inputs
                     .iter()
                     .map(|(i, b)| {
                         if *i == id.as_str() {
@@ -1741,11 +1965,11 @@ impl RoutedAudio {
                     .collect();
                 ctx_delayed = FeedCtx {
                     inputs: &swapped,
-                    ..ctx
+                    ..*ctx
                 };
                 &ctx_delayed
             } else {
-                &ctx
+                ctx
             };
             if let Some(bus) = o.bus.as_mut() {
                 let fed = Self::feed_bus(
@@ -1780,17 +2004,6 @@ impl RoutedAudio {
                 }
             }
         }
-        let failed_steady: Vec<_> = self
-            .steady
-            .values_mut()
-            .filter_map(|b| {
-                let failed = matches!(Self::feed_steady(b, &ctx, &mut self.scratch.2), Fed::Failed);
-                failed.then_some(b.encoder.key)
-            })
-            .collect();
-        for key in failed_steady {
-            self.fail_steady(key, dispatcher);
-        }
         for output in refused {
             self.counters.refused = self.counters.refused.saturating_add(1);
             if let Some(w) = self.outputs.get_mut(output).and_then(|o| o.watch.as_mut()) {
@@ -1804,8 +2017,6 @@ impl RoutedAudio {
         for output in staged_failed {
             self.fail_staged(output, dispatcher);
         }
-        self.settle(dispatcher);
-        self.share_settled(dispatcher);
     }
 
     fn feed_steady(bus: &mut SteadyBus, ctx: &FeedCtx<'_>, scratch: &mut Vec<f32>) -> Fed {
@@ -1821,6 +2032,70 @@ impl RoutedAudio {
             return Fed::Failed;
         };
         bus.encoder.offer(pcm.to_vec(), ctx.end)
+    }
+
+    pub(crate) fn has_audio_work(&self) -> bool {
+        self.private_buses() != 0 || self.outputs.iter().any(|o| o.retry.is_some())
+    }
+
+    fn schedule_retry(
+        &mut self,
+        output: usize,
+        source: AudioSource,
+        tick: u64,
+        after: Option<usize>,
+    ) {
+        if let Some(o) = self.outputs.get_mut(output).filter(|o| !o.inert) {
+            o.retry = Some(Retry {
+                source,
+                next: tick.saturating_add(RETRY_TICKS),
+                after,
+            });
+        }
+    }
+
+    fn retry_audio(&mut self, tick: u64, dispatcher: &mut RenditionDispatcher) {
+        for output in 0..self.outputs.len() {
+            let due = self.outputs.get(output).is_some_and(|o| {
+                o.watch.is_none()
+                    && o.restore.is_none()
+                    && o.pending_change.is_none()
+                    && o.staged.is_none()
+                    && o.bus.as_ref().is_none_or(|b| {
+                        !b.reserved
+                            && !matches!(
+                                b.bind,
+                                Bind::Deferred { .. } | Bind::Requested | Bind::Gated
+                            )
+                    })
+                    && o.retry.as_ref().is_some_and(|r| r.next <= tick)
+            });
+            if !due {
+                continue;
+            }
+            let Some(r) = self.outputs.get_mut(output).and_then(|o| o.retry.take()) else {
+                continue;
+            };
+            if let Some(key) = r
+                .after
+                .filter(|_| r.after != dispatcher.video_slot_key(output))
+            {
+                if dispatcher.video_rebind_pending(output, key) {
+                    self.schedule_retry(output, r.source, tick, r.after);
+                }
+                continue;
+            }
+            let result = self.change(output, &r.source, tick, Mode::Bind(None), dispatcher);
+            if !matches!(result, Change::Unchanged) {
+                if let Some(o) = self.outputs.get_mut(output) {
+                    o.retry = Some(Retry {
+                        next: tick.saturating_add(RETRY_TICKS),
+                        after: None,
+                        ..r
+                    });
+                }
+            }
+        }
     }
 
     /// The delayed source block of a passthrough output (#344 D2b): its
@@ -2193,9 +2468,29 @@ impl RoutedAudio {
             key,
             "routing: steady audio bus failed; subscribers fall back"
         );
+        for output in 0..self.outputs.len() {
+            if self
+                .outputs
+                .get(output)
+                .is_some_and(|o| o.joining == Some(key))
+            {
+                self.finish_join(output, dispatcher);
+            }
+        }
         for o in &mut self.outputs {
             if o.steady == Some(key) {
                 o.steady = None;
+                if o.program_exit.take().is_none()
+                    && o.bus.is_none()
+                    && o.staged.is_none()
+                    && o.retry.is_none()
+                {
+                    o.retry = Some(Retry {
+                        source: bus.source.clone(),
+                        next: self.feed_tick.saturating_add(RETRY_TICKS),
+                        after: None,
+                    });
+                }
             }
             if o.joining == Some(key) {
                 o.joining = None;
@@ -2351,11 +2646,13 @@ struct BusWorker {
 fn spawn_bus_worker(
     worker: BusWorker,
     failed: Arc<AtomicBool>,
+    permit: WorkerPermit,
 ) -> std::io::Result<SyncSender<Vec<f32>>> {
     let (jobs_tx, jobs) = mpsc::sync_channel::<Vec<f32>>(PRIVATE_AUDIO_QUEUE);
     std::thread::Builder::new()
         .name("routing-audio".to_owned())
         .spawn(move || {
+            let _permit = permit;
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 bus_worker(&worker, &jobs, &failed)
             }));
@@ -2364,6 +2661,25 @@ fn spawn_bus_worker(
             }
         })?;
     Ok(jobs_tx)
+}
+
+struct WorkerPermit(Arc<AtomicUsize>);
+
+impl WorkerPermit {
+    fn acquire(live: &Arc<AtomicUsize>) -> Option<Self> {
+        // Exactly one producer acquires permits. Only workers decrement.
+        if live.load(Ordering::Acquire) >= MAX_AUDIO_THREADS {
+            return None;
+        }
+        live.fetch_add(1, Ordering::AcqRel);
+        Some(Self(Arc::clone(live)))
+    }
+}
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// Counts one processed job on drop (test observation, #461).

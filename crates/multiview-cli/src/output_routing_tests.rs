@@ -8981,7 +8981,7 @@ fn steady_aac_worker_failure_does_not_touch_an_incompatible_feed() {
     let failed = x.r.audio.as_ref().unwrap().counters().failed;
 
     panic.store(true, Ordering::Release);
-    x.run(t, 15);
+    let t = x.run(t, 15);
     assert_eq!(x.r.audio.as_ref().unwrap().counters().failed, failed + 1);
     assert_eq!(x.d.binding_audio_key(1), None);
     assert_eq!(x.d.binding_audio_key(2), None);
@@ -8989,6 +8989,222 @@ fn steady_aac_worker_failure_does_not_touch_an_incompatible_feed() {
     assert!(x.d.is_audio_key_failed(key));
     assert_pts_step(&x.audio_pts(0), "program through shared failure");
     assert_pts_step(&x.audio_pts(3), "unlike feed through shared failure");
+    panic.store(false, Ordering::Release);
+    x.run(t, 60);
+    assert_eq!(x.h.snapshot().outputs[1].audio, "none");
+    assert_eq!(x.h.snapshot().outputs[2].audio, "none");
+    assert!(x.d.binding_audio_key(1).is_some());
+    assert_eq!(x.d.binding_audio_key(1), x.d.binding_audio_key(2));
+    assert_eq!(x.d.binding_audio_key(3), Some(unlike));
+}
+
+fn saturate_audio(d: &mut RenditionDispatcher) -> Vec<usize> {
+    let mut filler = Vec::new();
+    while let Ok((key, _)) = d.add_audio_key() {
+        filler.push(key);
+    }
+    assert!(!filler.is_empty());
+    filler
+}
+
+#[test]
+fn steady_aac_program_exit_and_atomic_set_work_at_capacity() {
+    let mut x = audio_harness(4, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let (key, mut t) = silence_on_private_bus(&mut x);
+    for output in [1, 3] {
+        x.h.try_take(audio_only("join", output, AudioChoice::Silence))
+            .unwrap();
+        let (outcome, next) = x.until(t, "join", 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+        assert_eq!(x.d.binding_audio_key(output), Some(key));
+    }
+    let _filler = saturate_audio(&mut x.d);
+    let opened = x.r.audio.as_ref().unwrap().counters().opened;
+    x.h.try_take(audio_only("direct", 1, AudioChoice::Program))
+        .unwrap();
+    let (outcome, next) = x.until(t, "direct", 30);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    assert_eq!(x.d.binding_audio_key(1), None);
+    assert_eq!(x.d.binding_audio_key(2), Some(key));
+    assert_eq!(x.d.binding_audio_key(3), Some(key));
+    t = next;
+
+    let mut set = take_set(
+        "set-program",
+        "p",
+        &[(2, PictureBus::Program), (0, PictureBus::Program)],
+        None,
+    );
+    set.members[0].audio = Some(AudioChoice::Program);
+    x.h.try_take_set(set).unwrap();
+    t = x.run(t, 40);
+    assert_eq!(x.d.binding_audio_key(2), None);
+    assert_eq!(x.d.binding_audio_key(3), Some(key));
+    assert_eq!(x.r.audio.as_ref().unwrap().counters().opened, opened);
+    assert!(
+        x.h.snapshot().outputs[3].private_audio,
+        "last subscriber reclaims the encoder"
+    );
+
+    x.h.try_take(audio_only("exclusive", 3, bars_src()))
+        .unwrap();
+    let (outcome, next) = x.until(t, "exclusive", 30);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    x.run(next, 10);
+    assert_eq!(x.d.binding_audio_key(3), Some(key));
+    assert_eq!(x.r.audio.as_ref().unwrap().counters().opened, opened);
+    for output in 0..=3 {
+        assert_pts_step(&x.audio_pts(output), "Program exit at capacity");
+    }
+}
+
+#[test]
+fn steady_aac_noop_set_releases_the_private_reservation() {
+    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".into())));
+    let (key, t) = silence_on_private_bus(&mut x);
+    let mut set = take_set(
+        "no-op",
+        "p",
+        &[(2, PictureBus::Program), (0, PictureBus::Program)],
+        None,
+    );
+    set.members[0].audio = Some(AudioChoice::Silence);
+    x.h.try_take_set(set).unwrap();
+    let t = x.run(t, 20);
+    assert!(x
+        .outcomes
+        .try_iter()
+        .any(|o| o.output_index == 2 && o.outcome == TakeResult::Applied));
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (_, t) = x.until(t, "join", 60);
+    x.run(t, 15);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    assert_eq!(x.d.binding_audio_key(2), Some(key));
+    assert_eq!(x.r.worker_progress().len(), 1);
+}
+
+#[test]
+fn steady_aac_retries_incompatible_layout_edit_after_capacity_returns() {
+    let encoded = Arc::new(AtomicUsize::new(0));
+    let open: OpenFn = Box::new(move |_| {
+        Ok(Box::new(FakeEnc {
+            forced: false,
+            encoded: Arc::clone(&encoded),
+        }))
+    });
+    let mut x = audio_harness(3, CADENCE, open);
+    let (key, mut t) = silence_on_private_bus(&mut x);
+    x.h.try_take(take(
+        "layout",
+        1,
+        layout_bus_with_audio("L", multiview_config::LayoutAudio::None),
+    ))
+    .unwrap();
+    let drive = |x: &mut AudioHarness, t: &mut u64, n| {
+        for _ in 0..n {
+            x.compose_layouts(*t);
+            x.tick(*t);
+            *t += 1;
+        }
+    };
+    drive(&mut x, &mut t, 45);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    let filler = saturate_audio(&mut x.d);
+    let PictureBus::Layout(edited) =
+        layout_bus_with_audio("L", multiview_config::LayoutAudio::Source("bars".into()))
+    else {
+        unreachable!()
+    };
+    x.h.try_layout_change(crate::output_routing::LayoutChange::Edited(edited))
+        .unwrap();
+    drive(&mut x, &mut t, 40);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    x.d.retire_audio_key(filler[0]).unwrap();
+    drive(&mut x, &mut t, 45);
+    assert_eq!(x.h.snapshot().outputs[1].audio, "src:bars");
+    assert_eq!(x.d.binding_audio_key(1), Some(filler[0]));
+    assert_eq!(x.d.binding_audio_key(2), Some(key));
+    assert_pts_step(&x.audio_pts(1), "retry after stage became available");
+    assert_pts_step(&x.audio_pts(2), "peer through incompatible layout edit");
+}
+
+#[test]
+fn steady_aac_layout_drop_and_aux_failure_exit_at_capacity() {
+    use crate::output_routing::LayoutChange;
+    for drop_layout in [true, false] {
+        let encoded = Arc::new(AtomicUsize::new(0));
+        let open: OpenFn = Box::new(move |_| {
+            Ok(Box::new(FakeEnc {
+                forced: false,
+                encoded: Arc::clone(&encoded),
+            }))
+        });
+        let mut x = audio_harness(3, CADENCE, open);
+        let (key, mut t) = silence_on_private_bus(&mut x);
+        let layout = layout_bus_with_audio("L", multiview_config::LayoutAudio::None);
+        x.h.try_take(take("follow-layout", 1, layout)).unwrap();
+        for _ in 0..45 {
+            x.compose_layouts(t);
+            x.tick(t);
+            t += 1;
+        }
+        assert_eq!(x.d.binding_audio_key(1), Some(key));
+        assert_eq!(x.h.snapshot().outputs[1].bus, "aux:L");
+        let _filler = saturate_audio(&mut x.d);
+        if drop_layout {
+            x.h.try_layout_change(LayoutChange::Removed {
+                id: "L".into(),
+                revision: crate::output_routing::next_layout_revision(),
+            })
+            .unwrap();
+        } else {
+            x.r.aux.failed.store(true, Ordering::Release);
+        }
+        x.run(t, 40);
+        assert_eq!(x.h.snapshot().outputs[1].bus, "program");
+        assert_eq!(x.h.snapshot().outputs[1].audio, "program");
+        assert_eq!(x.d.binding_audio_key(1), None);
+        assert_eq!(x.d.binding_audio_key(2), Some(key));
+        assert_pts_step(&x.audio_pts(2), "peer through layout loss");
+    }
+}
+
+#[test]
+fn steady_aac_queue_full_retries_without_waiting_for_the_stalled_worker() {
+    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".into())));
+    let stall = Arc::new(AtomicBool::new(false));
+    let worker = Arc::clone(&stall);
+    x.r.set_audio_worker_hook(Arc::new(move |_| {
+        while worker.load(Ordering::Acquire) {
+            std::thread::park_timeout(std::time::Duration::from_millis(1));
+        }
+    }));
+    let (key, t) = silence_on_private_bus(&mut x);
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (_, t) = x.until(t, "join", 60);
+    let t = x.run(t, 12);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    let failed = x.r.audio.as_ref().unwrap().counters().failed;
+    x.settle = std::time::Duration::ZERO;
+    stall.store(true, Ordering::Release);
+    let t = x.run(
+        t,
+        u64::try_from(crate::routing_audio::PRIVATE_AUDIO_QUEUE).unwrap() + 5,
+    );
+    stall.store(false, Ordering::Release);
+    assert_eq!(x.r.audio.as_ref().unwrap().counters().failed, failed + 1);
+    assert_eq!(x.d.binding_audio_key(1), None);
+    assert_eq!(x.d.binding_audio_key(2), None);
+    x.settle = SETTLE_BOUND;
+    x.run(t, 60);
+    assert!(x.d.binding_audio_key(1).is_some());
+    assert_eq!(x.d.binding_audio_key(1), x.d.binding_audio_key(2));
+    assert_eq!(x.h.snapshot().outputs[1].audio, "none");
+    assert_eq!(x.h.snapshot().outputs[2].audio, "none");
+    assert_pts_step(&x.audio_pts(0), "program through full PCM queue");
 }
 
 /// A-4: a set member staying on its video whose output already reads a
