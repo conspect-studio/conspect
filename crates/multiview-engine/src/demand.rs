@@ -586,6 +586,14 @@ struct ScheduledSource {
 }
 
 impl<T> Entry<T> {
+    fn apply_warm_policy(&mut self, enabled: bool) {
+        self.warmed = if enabled && !self.close_now && !self.restart && !self.stale {
+            self.running
+        } else {
+            Rails::NONE
+        };
+    }
+
     fn new(now: Instant) -> Self {
         Self {
             leases: HashMap::new(),
@@ -955,8 +963,42 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
     /// Retention never creates a start by itself and force Stop/reset/deletion
     /// still override it.
     pub fn set_warm_sources(&self, ids: impl IntoIterator<Item = String>) {
-        *lock(&self.inner.warm_sources) = ids.into_iter().collect();
+        let next: BTreeSet<_> = ids.into_iter().collect();
+        let mut book = lock(&self.inner.book);
+        let mut current = lock(&self.inner.warm_sources);
+        for id in current.symmetric_difference(&next) {
+            if let Some(entry) = book.entries.get_mut(id.as_str()) {
+                entry.apply_warm_policy(next.contains(id));
+            }
+        }
+        *current = next;
+        drop(current);
+        drop(book);
         self.inner.wake();
+    }
+
+    /// Apply one catalogue edit without overwriting another source's policy.
+    /// Called by the hub, never on the output clock.
+    pub fn set_source_warm(&self, id: &str, warm: bool) {
+        let mut book = lock(&self.inner.book);
+        let mut current = lock(&self.inner.warm_sources);
+        let changed = if warm {
+            current.insert(id.to_owned())
+        } else {
+            current.remove(id)
+        };
+        if changed {
+            if let Some(entry) = book.entries.get_mut(id) {
+                entry.apply_warm_policy(warm);
+            }
+            self.inner.wake();
+        }
+    }
+
+    /// True when sources without an explicit activation idle until consumed.
+    #[must_use]
+    pub fn automatic(&self) -> bool {
+        self.inner.config.automatic
     }
 
     /// Stop the worker and join it. Leases stay booked and nothing is stopped:
@@ -1233,6 +1275,9 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
         let fresh = entry.running.is_empty();
         entry.running = entry.running.union(rails);
         entry.booted = true;
+        if lock(&self.inner.warm_sources).contains(id) {
+            entry.warmed = entry.warmed.union(rails);
+        }
         // Boot started it: that start is a generation of its own.
         if fresh {
             entry.generation = entry.generation.wrapping_add(1);
@@ -1270,9 +1315,8 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
     /// [`MAX_PENDING_RESTARTS`] the oldest request is shed (a later edit of the
     /// same source re-requests it).
     pub fn request_restart(&self, id: &str) {
-        if let Some(entry) = lock(&self.inner.book).entries.get_mut(id) {
-            entry.warmed = Rails::NONE;
-        }
+        // The worker clears retained rails in `restart` when it consumes
+        // this request. Even a short book lock here stalls the output clock.
         let id: Arc<str> = Arc::from(id);
         self.inner.restarts.rcu(|pending| {
             let mut next = pending.as_ref().clone();
@@ -2715,6 +2759,58 @@ mod tests {
         wait("record removed", || manager.active_len() == 0);
         assert_eq!(fake.video_starts.load(Ordering::SeqCst), 1, "one decode");
         manager.shutdown();
+    }
+
+    #[test]
+    fn clock_restart_never_waits_for_the_worker_book() {
+        let manager =
+            DemandManager::new(SourceRegistry::new(), Arc::new(Fake::default()), config(0));
+        let book = lock(&manager.inner.book);
+        let (done, received) = std::sync::mpsc::channel();
+        let clock = manager.clone();
+        let thread = std::thread::spawn(move || {
+            clock.request_restart("cam");
+            let _ = done.send(());
+        });
+        let result = received.recv_timeout(Duration::from_secs(1));
+        drop(book);
+        thread.join().unwrap();
+        assert!(result.is_ok(), "clock blocked behind the demand book");
+        assert_eq!(manager.inner.restarts.load()[0].as_ref(), "cam");
+    }
+
+    #[test]
+    fn boot_and_hot_warm_retention_keep_only_existing_rails() {
+        let mut cfg = config(0);
+        cfg.warm_sources.insert("boot".into());
+        let manager = DemandManager::new(SourceRegistry::new(), Arc::new(Fake::default()), cfg);
+        manager.adopt("boot", Rails::VIDEO);
+        manager.adopt("edited", Rails::AUDIO);
+        manager.set_warm_sources(["boot".into(), "edited".into(), "cold".into()]);
+        let book = lock(&manager.inner.book);
+        assert_eq!(book.entries["boot"].warmed, Rails::VIDEO);
+        assert_eq!(book.entries["edited"].warmed, Rails::AUDIO);
+        assert!(!book.entries.contains_key("cold"));
+        drop(book);
+        manager.set_source_warm("edited", false);
+        assert_eq!(
+            lock(&manager.inner.book).entries["edited"].warmed,
+            Rails::NONE
+        );
+        assert_eq!(
+            lock(&manager.inner.book).entries["boot"].warmed,
+            Rails::VIDEO
+        );
+        manager.set_source_warm("edited", true);
+        assert_eq!(
+            lock(&manager.inner.book).entries["edited"].warmed,
+            Rails::AUDIO
+        );
+        manager.set_warm_sources(["boot".into()]);
+        assert_eq!(
+            lock(&manager.inner.book).entries["edited"].warmed,
+            Rails::NONE
+        );
     }
 
     #[test]

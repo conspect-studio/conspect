@@ -3402,13 +3402,14 @@ impl Pipeline {
         // consumer needs at boot are built below. Every other configured source
         // gets a catalogue entry (one empty store) and costs nothing until a
         // consumer leases it: no probe, no plan, no thread, no connection.
+        let demand_config = crate::source_demand::demand_config(config);
         let boot_demand = crate::source_demand::startup_demand_with_policy(
             config,
             layout
                 .cells
                 .iter()
                 .filter_map(|cell| cell.source.as_deref()),
-            crate::source_demand::demand_config(config).automatic,
+            demand_config.automatic,
         );
         let wants = |id: &str| boot_demand.get(id).map_or(Rails::NONE, |d| d.rails);
 
@@ -4069,14 +4070,13 @@ impl Pipeline {
                 );
             }
         }
-        let demand_config = crate::source_demand::demand_config(config);
         let boot_pins: Vec<(String, Vec<crate::source_demand::StandingPin>)> = config
             .sources
             .iter()
             .map(|source| {
                 (
                     source.id.clone(),
-                    crate::source_demand::standing_pins(source),
+                    crate::source_demand::standing_pins(source, demand_config.automatic),
                 )
             })
             .filter(|(_, pins)| !pins.is_empty())
@@ -9362,7 +9362,7 @@ fn cuda_resident_lease_matches_one_picture_and_evicts_without_pinning_host() {
     };
     let mut leases = CudaSourcePictures {
         ordinal: None,
-        pictures: Default::default(),
+        pictures: std::collections::VecDeque::default(),
     };
     let original = picture();
     leases.offer(&original, 0);
@@ -12943,10 +12943,7 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
             return false;
         };
         crate::source_rails::catalogue_upsert_with(catalogue, &spawn.source, &spawn.store);
-        manager.set_pins(
-            &spawn.source.id,
-            crate::source_demand::standing_pins(&spawn.source),
-        );
+        crate::source_demand::apply_policy(manager, &spawn.source);
         manager.restart(&spawn.source.id);
         true
     }
@@ -12961,7 +12958,7 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
             return false;
         };
         crate::source_rails::catalogue_alias(catalogue, source, store, unavailable.as_deref());
-        manager.set_pins(&source.id, crate::source_demand::standing_pins(source));
+        crate::source_demand::apply_policy(manager, source);
         // A repoint re-baselines readiness on the new player's store.
         manager.restart(&source.id);
         true
@@ -13040,10 +13037,7 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
         }
         // Keep the catalogued store: the running producer publishes into it.
         let _ = crate::source_rails::catalogue_upsert(catalogue, &spawn.source);
-        manager.set_pins(
-            &spawn.source.id,
-            crate::source_demand::standing_pins(&spawn.source),
-        );
+        crate::source_demand::apply_policy(manager, &spawn.source);
         true
     }
 

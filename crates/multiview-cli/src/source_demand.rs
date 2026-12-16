@@ -72,7 +72,7 @@ pub fn demand_config(config: &MultiviewConfig) -> DemandConfig {
 /// rail, so it runs whenever the source is ready. An `always_on` source is
 /// always ready, which keeps its event history.
 #[must_use]
-pub fn standing_pins(source: &Source) -> Vec<StandingPin> {
+pub fn standing_pins(source: &Source, automatic: bool) -> Vec<StandingPin> {
     let mut pins = Vec::new();
     if matches!(source.kind, multiview_config::SourceKind::Aes67 { .. }) {
         // AES67 is a local multicast join outside demand; it always runs.
@@ -81,7 +81,9 @@ pub fn standing_pins(source: &Source) -> Vec<StandingPin> {
     let activation = source.effective_activation();
     if activation == multiview_config::SourceActivation::AlwaysActive
         || (activation == multiview_config::SourceActivation::AlwaysOn
-            && !(source.activation.is_none() && source.demand.and_then(|d| d.always_on).is_none()))
+            && (!automatic
+                || source.activation.is_some()
+                || source.demand.and_then(|d| d.always_on).is_some()))
     {
         // Exactly today's boot set: the picture of every source, and its audio
         // only where boot built audio before (audio-bearing kinds).
@@ -110,6 +112,20 @@ pub fn standing_pins(source: &Source) -> Vec<StandingPin> {
         pins.push((rule.on_break_start.target.clone(), rails, target));
     }
     pins
+}
+
+/// Update retention before releasing any old always-on lease. This runs on
+/// the hub worker so an activation edit never waits on the output clock.
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn apply_policy<T: Send + Sync + 'static>(
+    manager: &multiview_engine::DemandManager<T>,
+    source: &Source,
+) {
+    manager.set_source_warm(
+        &source.id,
+        source.effective_activation() == multiview_config::SourceActivation::Warm,
+    );
+    manager.set_pins(&source.id, standing_pins(source, manager.automatic()));
 }
 
 /// Whether `a` and `b` define the same media: they differ at most in
@@ -217,20 +233,7 @@ pub fn startup_demand_with_policy<'a>(
         want(&item.id, Rails::AUDIO);
     }
     for source in &config.sources {
-        let activation = source.effective_activation();
-        let uses_process_default =
-            source.activation.is_none() && source.demand.and_then(|d| d.always_on).is_none();
-        let should_pin = matches!(activation, multiview_config::SourceActivation::AlwaysActive)
-            || (activation == multiview_config::SourceActivation::AlwaysOn
-                && !uses_process_default)
-            || (uses_process_default && !automatic);
-        if should_pin && !matches!(source.kind, multiview_config::SourceKind::Aes67 { .. }) {
-            want(&source.id, Rails::ALL);
-        }
-        for (id, rails, _) in standing_pins(source)
-            .into_iter()
-            .filter(|(_, _, tag)| tag.class == ConsumerClass::EventAutomation)
-        {
+        for (id, rails, _) in standing_pins(source, automatic) {
             want(&id, rails);
         }
     }
@@ -535,6 +538,18 @@ input_id = "bound"
 
     fn demand(config: &MultiviewConfig) -> BTreeMap<String, StartupDemand> {
         startup_demand(config, std::iter::once("bound"))
+    }
+
+    #[test]
+    fn legacy_boot_and_standing_rails_match_for_unconfigured_sources() {
+        let cfg = config("", "");
+        let source = cfg.sources.iter().find(|s| s.id == "unused").unwrap();
+        let startup = demand(&cfg);
+        let pins = standing_pins(source, false);
+        assert_eq!(standing_pins(source, true).len(), 0);
+        assert!(pins.iter().any(|(id, rails, tag)| id == "unused"
+            && *rails == startup[id].rails
+            && tag.class == ConsumerClass::AlwaysOn));
     }
 
     #[test]
