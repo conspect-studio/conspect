@@ -293,6 +293,13 @@ fn source_id(source: &Value) -> Option<&str> {
     source.get("source").and_then(Value::as_str)
 }
 
+fn layout_id(source: &Value) -> Option<&str> {
+    source
+        .get("layout")
+        .and_then(Value::as_str)
+        .or_else(|| source.pointer("/cell/layout").and_then(Value::as_str))
+}
+
 /// Authorize both ends of every crosspoint (BOLA), before any existence check.
 pub(crate) fn authorize(
     principal: &Principal,
@@ -316,7 +323,7 @@ pub(crate) fn authorize(
         }
         // A layout: its id AND its whole current source closure, before any
         // output or feed existence answer (#342 review T-A1).
-        if let Some(id) = xp.source.get("layout").and_then(Value::as_str) {
+        if let Some(id) = layout_id(&xp.source) {
             let read = layouts.iter().find(|l| l.id == id);
             super::output_routing::authorize_layout_feed(principal, id, read)?;
         }
@@ -350,7 +357,7 @@ pub(crate) async fn read_patch_layouts(
     for id in req
         .crosspoints
         .iter()
-        .filter_map(|xp| xp.source.get("layout").and_then(Value::as_str))
+        .filter_map(|xp| layout_id(&xp.source))
     {
         if !ids.contains(&id) {
             ids.push(id);
@@ -720,7 +727,7 @@ pub(crate) async fn plan_request(
         };
         return Ok(
             match super::patch_output::plan(state, principal, req, &patch, layouts.first())? {
-                Ok(plan) => (StatusCode::OK, Json(plan)).into_response(),
+                Ok(slot) => (StatusCode::OK, Json(slot.plan)).into_response(),
                 Err(response) => response,
             },
         );

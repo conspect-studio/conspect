@@ -86,6 +86,9 @@ pub(super) fn patch_source(plane: &str, value: Value) -> Result<Value, &'static 
         Producer::Mixer { id } if plane == "audio" && id == "program" => Ok(json!({"bus":id})),
         _ if plane == "audio" => Err("only source audio and Program mix are routable by address"),
         Producer::Layout { id } => Ok(json!({"layout":id})),
+        Producer::Cell { layout, cell } if plane == "video" => {
+            Ok(json!({"cell":{ "layout":layout, "cell":cell }}))
+        }
         Producer::Mixer { id } => Ok(json!({"bus":id})),
         _ => Err("unsupported patch producer"),
     }

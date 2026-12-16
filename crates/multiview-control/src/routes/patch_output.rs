@@ -67,6 +67,11 @@ fn video_feed(xp: &PatchCrosspoint) -> Result<VideoFeed, Box<Response>> {
     if let Some(id) = map.get("layout").and_then(Value::as_str) {
         return Ok(VideoFeed::Layout(id.to_owned()));
     }
+    if let Some(cell) = map.get("cell") {
+        return serde_json::from_value(cell.clone())
+            .map(VideoFeed::Cell)
+            .map_err(|_| refuse("invalid layout cell address"));
+    }
     match map.get("bus").and_then(Value::as_str) {
         Some("program") => Ok(VideoFeed::Bus(OutputBus::Program)),
         Some("preview") => Ok(VideoFeed::Bus(OutputBus::Preview)),
@@ -225,6 +230,12 @@ fn refusal(kind: &str, detail: impl Into<String>) -> PatchRefusal {
     }
 }
 
+/// Audio and aggregate cost must use the same resolved owner as video.
+pub(super) struct SlotPlan {
+    pub plan: PatchPlan,
+    pub feed: Option<crate::output_routing::RoutedFeed>,
+}
+
 /// Plan an output patch (after role, count, authorization and shape).
 fn video_plan(
     state: &AppState,
@@ -233,7 +244,7 @@ fn video_plan(
     output: &str,
     video: &VideoFeed,
     layout: Option<&super::output_routing::LayoutRead>,
-) -> ControlResult<Result<PatchPlan, Response>> {
+) -> ControlResult<Result<SlotPlan, Response>> {
     let Some(control) = state.output_routing.as_ref() else {
         return Ok(Err(routing_unavailable()));
     };
@@ -247,7 +258,9 @@ fn video_plan(
     let mut passthrough: Option<String> = None;
     let mut cost = None;
     let mut refused: Option<PatchRefusal> = None;
-    match resolve_feed(state, principal, video, layout)? {
+    let resolved = resolve_feed(state, principal, video, layout)?;
+    let owner = resolved.as_ref().ok().map(|(feed, _)| feed.clone());
+    match resolved {
         Err((_, "unknown-feed", _)) => {
             refused = Some(refusal(
                 "unknown-source",
@@ -325,10 +338,13 @@ fn video_plan(
             note: None,
         });
     }
-    Ok(Ok(PatchPlan {
-        class: "class1",
-        can_take: refused.is_none(),
-        crosspoints,
+    Ok(Ok(SlotPlan {
+        feed: owner,
+        plan: PatchPlan {
+            class: "class1",
+            can_take: refused.is_none(),
+            crosspoints,
+        },
     }))
 }
 
@@ -338,7 +354,7 @@ pub(super) fn plan(
     req: &PatchRequest,
     patch: &OutputPatch,
     layout: Option<&super::output_routing::LayoutRead>,
-) -> ControlResult<Result<PatchPlan, Response>> {
+) -> ControlResult<Result<SlotPlan, Response>> {
     plan_slots(
         state,
         principal,
@@ -358,29 +374,32 @@ fn plan_slots(
     video: Option<&VideoFeed>,
     selection: (Option<&AudioFeed>, Option<&str>),
     layout: Option<&super::output_routing::LayoutRead>,
-) -> ControlResult<Result<PatchPlan, Response>> {
+) -> ControlResult<Result<SlotPlan, Response>> {
     let mut result = if let Some(feed) = video {
         match video_plan(state, principal, req, output_id, feed, layout)? {
             Ok(plan) => plan,
             Err(response) => return Ok(Err(response)),
         }
     } else {
-        PatchPlan {
-            class: "class1",
-            can_take: true,
-            crosspoints: req
-                .crosspoints
-                .iter()
-                .map(|xp| PlannedCrosspoint {
-                    destination: xp.destination.clone(),
-                    path: "follow",
-                    passthrough: None,
-                    on_air: false,
-                    cost: None,
-                    refusal: None,
-                    note: None,
-                })
-                .collect(),
+        SlotPlan {
+            feed: None,
+            plan: PatchPlan {
+                class: "class1",
+                can_take: true,
+                crosspoints: req
+                    .crosspoints
+                    .iter()
+                    .map(|xp| PlannedCrosspoint {
+                        destination: xp.destination.clone(),
+                        path: "follow",
+                        passthrough: None,
+                        on_air: false,
+                        cost: None,
+                        refusal: None,
+                        note: None,
+                    })
+                    .collect(),
+            },
         }
     };
     let (Some(audio), owner) = selection else {
@@ -395,7 +414,7 @@ fn plan_slots(
             id: output_id.to_owned(),
         }
     })?;
-    let video = video.and_then(crate::output_routing::RoutedFeed::of);
+    let video = &result.feed;
     let reason =
         match super::output_routing::resolve_audio(state, principal, &output, audio, owner)? {
             Err((_, r)) => Some(refusal(&r.kind, r.detail)),
@@ -416,8 +435,8 @@ fn plan_slots(
                 }
             }
         };
-    result.can_take &= reason.is_none();
-    for (xp, row) in req.crosspoints.iter().zip(&mut result.crosspoints) {
+    result.plan.can_take &= reason.is_none();
+    for (xp, row) in req.crosspoints.iter().zip(&mut result.plan.crosspoints) {
         if xp.plane == "audio" {
             if !matches!(audio, AudioFeed::Follow) {
                 row.path = "audio";

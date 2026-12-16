@@ -452,6 +452,83 @@ fn store_layout(rig: &Rig, id: &str, right: &str) {
         .unwrap();
 }
 
+fn typed_cell(id: &str) -> Value {
+    json!({"node":"local","producer":{"kind":"cell","layout":"NewsOne","cell":id},"plane":"video","tap":{"stage":"auto"}})
+}
+
+#[tokio::test]
+async fn typed_cell_set_counts_the_bound_encoder_once_and_links_follow() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "secret");
+    let body = set(vec![
+        video(0, typed_cell("l")),
+        follow(0),
+        video(1, typed_cell("l")),
+    ]);
+    let plan = body_json(
+        send(
+            &rig.router,
+            post("/api/v1/patch/plan", OPERATOR_TOKEN, None, &body),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(plan["can_take"], true, "{plan}");
+    assert_eq!(plan["set"]["new_encoders"], 1, "{plan}");
+    let (status, denied) = take(&rig, LIMITED, "linked", &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert!(!denied.to_string().contains("secret"));
+    assert!(rig.fake.sets().is_empty());
+    let (status, accepted) = take(&rig, OPERATOR_TOKEN, "linked", &body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let replay = take(&rig, OPERATOR_TOKEN, "linked", &body).await.1;
+    assert_eq!(accepted["operation_id"], replay["operation_id"]);
+    let sets = rig.fake.sets();
+    assert_eq!(sets.len(), 1);
+    let members = &sets[0].members;
+    assert_eq!(members.len(), 2);
+    let Some(RoutedFeed::Cell(a)) = &members[0].video else {
+        panic!("no cell")
+    };
+    let Some(RoutedFeed::Cell(b)) = &members[1].video else {
+        panic!("no cell")
+    };
+    assert_eq!(a.input, "bars");
+    assert_eq!(a.revision, b.revision);
+    assert!(members.iter().all(|m| m.layout.is_none()));
+    assert_eq!(
+        members[0].audio,
+        Some(multiview_control::output_routing::RoutedAudio::Follow)
+    );
+}
+
+#[tokio::test]
+async fn typed_cell_single_refuses_missing_input_and_keeps_owner_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let body = |id| set(vec![video(0, typed_cell(id))]);
+    let bad = body_json(
+        send(
+            &rig.router,
+            post("/api/v1/patch/plan", LIMITED, None, &body("missing")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(bad["can_take"], false, "{bad}");
+    assert_eq!(
+        bad["crosspoints"][0]["refusal"]["type"], "unknown-source",
+        "{bad}"
+    );
+    let (status, result) = take(&rig, LIMITED, "left", &body("l")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+    assert!(
+        matches!(&rig.fake.state.lock().unwrap().takes[0].video,Some(RoutedFeed::Cell(b)) if b.input=="bars")
+    );
+}
+
 /// A mixed set (mixer input + two outputs, one with audio follow) is one
 /// switcher `PatchArmed` and one `try_take_set` with every output member,
 /// sharing one arm; the plan reports every member and the set's cost.

@@ -219,6 +219,7 @@ fn shape_set(req: &PatchRequest) -> Result<Shaped, Box<Response>> {
 fn layout_for<'a>(video: &VideoFeed, layouts: &'a [LayoutRead]) -> Option<&'a LayoutRead> {
     match video {
         VideoFeed::Layout(id) => layouts.iter().find(|l| l.id == *id),
+        VideoFeed::Cell(address) => layouts.iter().find(|l| l.id == address.layout),
         _ => None,
     }
 }
@@ -306,17 +307,18 @@ pub(crate) fn plan_set(
     let mut global = None;
     for (sub, patch) in &shaped.outputs {
         let layout = patch.video.as_ref().and_then(|v| layout_for(v, layouts));
-        let plan = match super::patch_output::plan(state, principal, sub, patch, layout)? {
+        let slot = match super::patch_output::plan(state, principal, sub, patch, layout)? {
             Ok(plan) => plan,
             Err(response) => return Ok(response),
         };
+        let plan = slot.plan;
         can_take &= plan.can_take;
         for (xp, member) in sub.crosspoints.iter().zip(&plan.crosspoints) {
             if let Some(cost) = member.cost.as_ref().filter(|c| c.new_encoders == 1) {
-                let feed = patch.video.as_ref().and_then(RoutedFeed::of);
+                let feed = slot.feed.as_ref();
                 let output = output_of(state, &patch.output)?;
                 if let (Some(feed), Some(output)) = (feed, output) {
-                    let key = encoder_key(state, &output.id(), &feed);
+                    let key = encoder_key(state, &output.id(), feed);
                     if !encoders.contains(&key) {
                         encoders.push(key);
                     }
@@ -532,8 +534,18 @@ pub(crate) fn take_set(
     // set may hold the very encoders a fresh plan would count); a different
     // body is 409 `conflict`. Nothing is enqueued either way.
     let digest = digest(req);
+    let replay = |op: crate::command::OperationId| {
+        let owners = state
+            .patch_sets
+            .cell_owners(key, &op)
+            .ok_or_else(super::output_routing::key_reused)?;
+        for owner in owners {
+            crate::auth::authorize_object(principal, &owner)?;
+        }
+        Ok(Ok(op.to_string()))
+    };
     match state.patch_sets.peek(key, &digest) {
-        Some(Ok(op)) => return Ok(Ok(op.to_string())),
+        Some(Ok(op)) => return replay(op),
         Some(Err(())) => return Err(super::output_routing::key_reused()),
         None => {}
     }
@@ -668,6 +680,13 @@ pub(crate) fn take_set(
         &digest,
         &principal.key_id,
         &SetMembers {
+            cell_owners: outputs
+                .iter()
+                .filter_map(|o| match &o.feed {
+                    Some(RoutedFeed::Cell(binding)) => Some(binding.input.clone()),
+                    _ => None,
+                })
+                .collect(),
             outputs: outputs.iter().map(|o| o.api_id.clone()).collect(),
             mixer: mixer.is_some(),
         },
@@ -679,7 +698,7 @@ pub(crate) fn take_set(
         // reaches the engine.
         SetReservation::Capacity => return Err(ControlError::IdempotencyCapacity),
         SetReservation::Conflict => return Err(super::output_routing::key_reused()),
-        SetReservation::Replay(op) => return Ok(Ok(op.to_string())),
+        SetReservation::Replay(op) => return replay(op),
         SetReservation::Fresh(op) => op,
     };
     let arm = (mixer.is_some() && !outputs.is_empty()).then(|| Arc::new(SetArm::new()));
