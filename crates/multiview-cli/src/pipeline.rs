@@ -947,10 +947,47 @@ struct LiveIsland {
     /// runtime decode so NVDEC co-locates with the compositor). `None` when
     /// the device resolved no ordinal — then decode is software-only.
     cuda_ordinal: Option<String>,
-    /// The startup island's picture producer count — the base demand
-    /// a runtime add extends by one decode.
-    tile_count: usize,
+    /// Pinned producer plans including reconnects and retiring workers.
+    decoders: Arc<AtomicUsize>,
     nvenc_renditions: Vec<multiview_hal::TileLoad>,
+}
+
+/// Owned by the ingest plan, never the caller's join handle. A failed spawn,
+/// unwind or normal worker exit releases the booking, but stopping a worker
+/// does not release it while the decoder can still be in use.
+#[cfg(feature = "gpu")]
+struct DecoderSlot(Arc<AtomicUsize>);
+
+#[cfg(feature = "gpu")]
+impl Drop for DecoderSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl LiveIsland {
+    fn decoder_count(&self) -> usize {
+        self.decoders.load(Ordering::Acquire)
+    }
+    fn book_decoder(&self) -> DecoderSlot {
+        self.decoders.fetch_add(1, Ordering::AcqRel);
+        DecoderSlot(Arc::clone(&self.decoders))
+    }
+
+    // Startup books before publication. The single live hub serializes
+    // subsequent admits; concurrent worker exits can only lower the estimate.
+    fn admit_decode(
+        &self,
+        loads: &dyn multiview_hal::LoadSource,
+        width: u32,
+        height: u32,
+        cadence: Rational,
+    ) -> (DecodePlacement, Option<DecoderSlot>) {
+        let placement = select_live_decode_placement(loads, self, width, height, cadence);
+        let slot = matches!(placement, DecodePlacement::Pinned(_)).then(|| self.book_decoder());
+        (placement, slot)
+    }
 }
 
 /// The shared slot `drive_streaming` publishes the pinned [`LiveIsland`] into
@@ -1098,7 +1135,7 @@ fn choose_addressable_island(
 ///   — operator-pins-always-win — which would defeat the §7 reject →
 ///   software-decode ladder, so the implementation restricts the candidate set
 ///   instead: identical never-fragment guarantee, headroom still gates.)
-/// * the demand is the startup tile set **plus** the new decode
+/// * the demand is the pinned producer population **plus** the new decode
 ///   (`TileLoad::new(Decode, …)`), re-polling NVML at decision time. The
 ///   demand opens **no** new encode session (the island's NVENC session is
 ///   already open and counted in the *measured* snapshot — modelling it again
@@ -1140,15 +1177,17 @@ fn select_live_decode_placement(
     };
 
     let canvas_res = Resolution::new(canvas_w.max(1), canvas_h.max(1));
-    // Startup baseline plus this new decode. No additional encoder session.
+    // All still-booked producers plus this new decode. No additional encoder session.
+    let existing = island.decoder_count();
     let demand = crate::placement::live_decode_demand(
         cadence,
         canvas_res,
-        island.tile_count,
+        existing,
         &island.nvenc_renditions,
     );
     tracing::info!(
         island = island.device.stable_id(),
+        booked_decoders = existing,
         estimated_nv12_bytes = demand.predicted_pool_bytes(),
         "live GPU admission: incremental canvas-based payload estimate"
     );
@@ -1507,7 +1546,7 @@ mod admission_target_tests {
         LiveIsland {
             device: DeviceId::new(Vendor::Nvidia, uuid, index),
             cuda_ordinal: Some(ordinal.to_owned()),
-            tile_count: 4,
+            decoders: std::sync::Arc::new(super::AtomicUsize::new(4)),
             nvenc_renditions: vec![HD_ENCODER],
         }
     }
@@ -1519,7 +1558,7 @@ mod admission_target_tests {
         LiveIsland {
             device: DeviceId::new(Vendor::Nvidia, uuid, index),
             cuda_ordinal: None,
-            tile_count: 4,
+            decoders: std::sync::Arc::new(super::AtomicUsize::new(4)),
             nvenc_renditions: vec![HD_ENCODER],
         }
     }
@@ -1600,6 +1639,25 @@ mod admission_target_tests {
         assert_eq!(place(3_659_000), super::DecodePlacement::SoftwareOnly);
         assert_eq!(place(3_110_400), super::DecodePlacement::SoftwareOnly);
         assert_eq!(place(3_110_399), super::DecodePlacement::SoftwareOnly);
+    }
+
+    #[test]
+    fn live_decode_population_tracks_overlapping_workers_not_spawn_history() {
+        let gpu = island(FakeTwoGpu::GPU1_UUID, 1, "1");
+        let admit = || gpu.admit_decode(&FakeTwoGpu, 1920, 1080, Rational::new(25, 1));
+        let (first, a) = admit();
+        let (_, b) = admit();
+        assert_eq!(first, super::DecodePlacement::Pinned("1".into()));
+        assert_eq!(gpu.decoder_count(), 6);
+        let (fallback, none) = gpu.admit_decode(&NullLoadPoller, 1920, 1080, Rational::new(25, 1));
+        assert_eq!(fallback, super::DecodePlacement::SoftwareOnly);
+        assert!(none.is_none());
+        assert_eq!(gpu.decoder_count(), 6);
+        let worker = std::thread::spawn(move || drop(a));
+        worker.join().expect("producer exit");
+        assert_eq!(gpu.decoder_count(), 5);
+        drop(b);
+        assert_eq!(gpu.decoder_count(), 4);
     }
 
     #[test]
@@ -1796,7 +1854,8 @@ segment_ms = 1000
             }),
         };
 
-        let placement = spawner.decode_placement_for("live1");
+        let (placement, slot) = spawner.decode_placement_for("live1");
+        assert!(slot.is_none());
         assert_eq!(
             placement,
             super::DecodePlacement::SoftwareOnly,
@@ -3191,6 +3250,8 @@ struct IngestPlan {
     /// different GPU). Consumed by [`open_and_stream`] → [`decoder_open_args`]
     /// → [`StreamVideoDecoder::new_preferring_hw`].
     decode_placement: DecodePlacement,
+    #[cfg(feature = "gpu")]
+    decoder_slot: Option<DecoderSlot>,
     /// The shared WHIP publisher rendezvous (ADR-T014), present only for a
     /// `webrtc` source under `webrtc-native`: [`drive_webrtc`] samples this
     /// registry for the source's connected publisher (the negotiated RTP ring).
@@ -6413,12 +6474,18 @@ impl Pipeline {
             // when admission named no device (the live spawner then skips the
             // consult, in lockstep with the startup plans' `None`).
             if let Some(device) = pick.device.clone() {
-                self.live_island.store(Some(Arc::new(LiveIsland {
+                let island = Arc::new(LiveIsland {
                     device,
                     cuda_ordinal: pick.cuda_ordinal.clone(),
-                    tile_count: self.boot_picture_count(),
+                    decoders: Arc::new(AtomicUsize::new(0)),
                     nvenc_renditions,
-                })));
+                });
+                if matches!(decode, DecodePlacement::Pinned(_)) {
+                    for plan in &mut self.ingest_plans {
+                        plan.decoder_slot = Some(island.book_decoder());
+                    }
+                }
+                self.live_island.store(Some(island));
             }
             drive.with_backend(RunBackend::select(target))
         };
@@ -13736,7 +13803,7 @@ impl LiveIngestSpawner {
         // Hardware re-assessment on every change (ADR-W018 §7), under `gpu`.
         #[cfg(feature = "gpu")]
         {
-            plan.decode_placement = self.decode_placement_for(&plan.id);
+            (plan.decode_placement, plan.decoder_slot) = self.decode_placement_for(&plan.id);
         }
         // A live-added `YouTube` source resolves with the run's `yt-dlp` and
         // keeps its master fresh exactly like a startup one (issue #420).
@@ -14010,11 +14077,10 @@ impl LiveIngestSpawner {
     /// so a runtime-added decode forces `SoftwareOnly` instead (fail closed).
     /// The GPU-free build carries no `island` field at all and keeps the
     /// constructor `Default` (no NVDEC compiled to mis-place).
-    fn decode_placement_for(&self, source_id: &str) -> DecodePlacement {
+    fn decode_placement_for(&self, source_id: &str) -> (DecodePlacement, Option<DecoderSlot>) {
         if let Some(island) = self.island.load() {
-            select_live_decode_placement(
+            island.admit_decode(
                 self.load_source.as_ref(),
-                &island,
                 self.layout.canvas.width,
                 self.layout.canvas.height,
                 self.cadence,
@@ -14027,7 +14093,7 @@ impl LiveIngestSpawner {
                  runtime-added source (the default device would over-subscribe \
                  or mis-place the decode — ADR-W018 §7)"
             );
-            DecodePlacement::SoftwareOnly
+            (DecodePlacement::SoftwareOnly, None)
         }
     }
 }
@@ -17613,6 +17679,8 @@ fn ingest_plan_for(
         // add's outcome. `Default` is the default-device / GPU-free path, in
         // lockstep with the compositor's default adapter.
         decode_placement: DecodePlacement::Default,
+        #[cfg(feature = "gpu")]
+        decoder_slot: None,
         // The WHIP publisher rendezvous + audio store are stamped after build
         // (the registry/store are owned by the run wiring), like `cuda_ordinal`.
         #[cfg(feature = "webrtc-native")]
@@ -18026,6 +18094,8 @@ fn build_media_player_boot_with_state(
             canvas_color,
             cadence,
             decode_placement: DecodePlacement::Default,
+            #[cfg(feature = "gpu")]
+            decoder_slot: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
@@ -28379,6 +28449,8 @@ mod media_player_loop_tests {
             canvas_color: super::CanvasColor::default(),
             cadence,
             decode_placement: super::DecodePlacement::Default,
+            #[cfg(feature = "gpu")]
+            decoder_slot: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
@@ -28552,6 +28624,8 @@ mod media_player_loop_tests {
             canvas_color: super::CanvasColor::default(),
             cadence,
             decode_placement: super::DecodePlacement::Default,
+            #[cfg(feature = "gpu")]
+            decoder_slot: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
@@ -28669,6 +28743,8 @@ mod media_player_loop_tests {
             canvas_color: super::CanvasColor::default(),
             cadence,
             decode_placement: super::DecodePlacement::Default,
+            #[cfg(feature = "gpu")]
+            decoder_slot: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]

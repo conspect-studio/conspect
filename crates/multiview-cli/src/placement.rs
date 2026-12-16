@@ -206,7 +206,7 @@ pub(crate) fn build_demand(
     picture_demand(cadence, canvas, tile_count, encoders, false)
 }
 
-/// Throughput includes the startup island, but its resident allocations
+/// Throughput includes the still-booked producers, but resident allocations
 /// already reduce the sampled free VRAM. Only price the new decode here.
 #[cfg(feature = "gpu")]
 pub(crate) fn live_decode_demand(
