@@ -677,7 +677,13 @@ export function PatchMatrix(): JSX.Element {
     setPlanError(undefined);
     try {
       // Bound to the revision it answered: shown only while that revision is current (E3-08).
-      setPlan({ key, plan: await planPatch(requestFor(planOnAir)) });
+      const answer = await planPatch(requestFor(planOnAir));
+      if (!answer.cellPlan && planTakeable(answer) && crosspoints.some(({ source }) => typeof source === 'object' && 'cell' in source)) {
+        setPlan(undefined);
+        setPlanError({ key, message: t`Cannot verify` });
+        return;
+      }
+      setPlan({ key, plan: answer });
     } catch (error) {
       setPlanError({ key, message: error instanceof OperationApiError ? (error.detail ?? error.message) : t`Plan failed` });
     } finally {
@@ -694,7 +700,7 @@ export function PatchMatrix(): JSX.Element {
     setTakeError(undefined);
     clearAwaiting();
     try {
-      const accepted = await takePatch(body, { idempotencyKey: newIdempotencyKey() });
+      const accepted = await takePatch(body, { idempotencyKey: newIdempotencyKey(), cellPlan: currentPlan.cellPlan });
       // E3-12: an accepted take retires its plan and disarms the taken
       // members, so their cells follow the readback (pending → on air).
       const taken = new Set(members.map((m) => `${selectionKey(m.selection.plane, m.selection.column)}|${m.selection.rowId}`));
@@ -703,6 +709,7 @@ export function PatchMatrix(): JSX.Element {
       setPlan(undefined);
       beginAwaiting({ operationId: accepted.operation_id, path, label: 'patch' });
     } catch (error) {
+      if (error instanceof OperationApiError && error.status === 412) setPlan(undefined);
       setTakeError(error instanceof OperationApiError ? (error.detail ?? error.message) : t`Take failed`);
     } finally {
       setTaking(false);
@@ -828,6 +835,10 @@ export function PatchMatrix(): JSX.Element {
         void queryClient.invalidateQueries({ queryKey: salvoKeys.list });
         return;
       }
+      if (!answer.cellPlan && planTakeable(answer) && parseCrosspoints(after.salvo.patch).crosspoints.some(({ source }) => typeof source === 'object' && 'cell' in source)) {
+        setRecallError(t`Cannot verify`);
+        return;
+      }
       setRecallPlan({ id, generation, etag: after.etag, content: salvoContentKey(after.salvo), plan: answer });
       // The list must show the content this plan answered, else the binding hides it.
       if (salvoContentKey(after.salvo) !== salvoContentKey(recalled)) void queryClient.invalidateQueries({ queryKey: salvoKeys.list });
@@ -859,10 +870,14 @@ export function PatchMatrix(): JSX.Element {
         void queryClient.invalidateQueries({ queryKey: salvoKeys.list });
         return;
       }
-      const accepted = await takePatchSalvo(bound.id);
+      const accepted = await takePatchSalvo(bound.id, { cellPlan: bound.plan.cellPlan });
       // A patch salvo always settles on `patch.take`, one destination too.
       beginAwaiting({ operationId: accepted.operation_id, path: 'set', label: 'salvo' });
     } catch (error) {
+      if (error instanceof OperationApiError && error.status === 412 && recallGeneration.current === generation) {
+        bumpRecallGeneration();
+        setRecallPlan(undefined);
+      }
       setRecallError(error instanceof OperationApiError ? (error.detail ?? error.message) : t`Take failed`);
     } finally {
       setRecallingGen((busy) => (busy === generation ? undefined : busy));

@@ -684,7 +684,75 @@ pub(crate) async fn plan_patch(
     principal: Principal,
     Json(req): Json<PatchRequest>,
 ) -> ControlResult<Response> {
-    plan_request(&state, &principal, &req).await
+    plan_request(&state, &principal, &req, None).await
+}
+
+pub(super) const CELL_PLAN: &str = "x-cell-plan";
+
+// Optimistic concurrency only, never an authorization token. Hash only the
+// requested bindings from the authorized reads, not private layout metadata
+// or process-local read revisions. Direct takes can confirm on-air changes
+// after review; a saved salvo includes its own fixed on-air policy.
+fn cell_plan(
+    req: &PatchRequest,
+    layouts: &[super::output_routing::LayoutRead],
+    salvo: Option<&multiview_config::Salvo>,
+) -> Option<HeaderValue> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut owners = Vec::new();
+    for read in layouts {
+        let mut cells = req
+            .crosspoints
+            .iter()
+            .filter_map(|xp| {
+                let address = xp.source.get("cell")?;
+                (address.get("layout")?.as_str()? == read.id)
+                    .then(|| address.get("cell")?.as_str())
+                    .flatten()
+            })
+            .peekable();
+        if cells.peek().is_none() {
+            continue;
+        }
+        let doc = multiview_config::LayoutDocument::from_body(read.body.as_ref()?).ok()?;
+        let index = doc.binding_index().ok()?;
+        for cell in cells {
+            owners.push((
+                &read.id,
+                cell,
+                index.get(cell).copied().flatten()?.to_owned(),
+            ));
+        }
+    }
+    if owners.is_empty() {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&(&req.crosspoints, owners, salvo)).ok()?;
+    let mut proof = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(&mut proof, "{byte:02x}").ok()?;
+    }
+    HeaderValue::from_str(&proof).ok()
+}
+
+pub(super) fn stale_cell_plan(
+    headers: &axum::http::HeaderMap,
+    req: &PatchRequest,
+    layouts: &[super::output_routing::LayoutRead],
+    salvo: Option<&multiview_config::Salvo>,
+) -> Option<Response> {
+    let mut values = headers.get_all(CELL_PLAN).iter();
+    let expected = values.next()?;
+    (values.next().is_some() || cell_plan(req, layouts, salvo).as_ref() != Some(expected)).then(
+        || {
+            problem(
+                412,
+                "cell-plan-changed",
+                "Cell binding or selection changed; review again",
+            )
+        },
+    )
 }
 
 /// The whole plan of a patch request (role → count → layout reads →
@@ -694,6 +762,7 @@ pub(crate) async fn plan_request(
     state: &AppState,
     principal: &Principal,
     req: &PatchRequest,
+    salvo: Option<&multiview_config::Salvo>,
 ) -> ControlResult<Response> {
     principal.role.require(Action::Write)?;
     validate_count(req)?;
@@ -717,8 +786,16 @@ pub(crate) async fn plan_request(
         Err(response) => return Ok(response),
     };
     authorize(principal, req, &layouts)?;
+    let reviewed = |mut response: Response| {
+        if response.status().is_success() {
+            if let Some(value) = cell_plan(req, &layouts, salvo) {
+                response.headers_mut().insert(CELL_PLAN, value);
+            }
+        }
+        response
+    };
     if super::patch_set::is_set(req) {
-        return super::patch_set::plan_set(state, principal, req, &layouts);
+        return super::patch_set::plan_set(state, principal, req, &layouts).map(reviewed);
     }
     if super::patch_output::has_output(req) {
         let patch = match super::patch_output::shape(req) {
@@ -727,7 +804,7 @@ pub(crate) async fn plan_request(
         };
         return Ok(
             match super::patch_output::plan(state, principal, req, &patch, layouts.first())? {
-                Ok(slot) => (StatusCode::OK, Json(slot.plan)).into_response(),
+                Ok(slot) => reviewed((StatusCode::OK, Json(slot.plan)).into_response()),
                 Err(response) => response,
             },
         );
@@ -773,6 +850,7 @@ pub(crate) async fn take_patch(
     State(state): State<AppState>,
     principal: Principal,
     idem: IdempotencyKey,
+    headers: axum::http::HeaderMap,
     Json(req): Json<PatchRequest>,
 ) -> ControlResult<Response> {
     principal.role.require(Action::Write)?;
@@ -780,6 +858,9 @@ pub(crate) async fn take_patch(
     if super::patch_subtitle::has_subtitle(&req) {
         // As the plan: authorize every end first (a replay re-authorizes).
         authorize(&principal, &req, &[])?;
+        if let Some(refusal) = stale_cell_plan(&headers, &req, &[], None) {
+            return Ok(refusal);
+        }
         let patch = match super::patch_subtitle::shape(&req) {
             Ok(patch) => patch,
             Err(response) => return Ok(*response),
@@ -796,6 +877,9 @@ pub(crate) async fn take_patch(
         Err(response) => return Ok(response),
     };
     authorize(&principal, &req, &layouts)?;
+    if let Some(refusal) = stale_cell_plan(&headers, &req, &layouts, None) {
+        return Ok(refusal);
+    }
     if super::patch_set::is_set(&req) {
         let key = super::patch_set::set_key(&idem, "patch-set")?;
         return Ok(

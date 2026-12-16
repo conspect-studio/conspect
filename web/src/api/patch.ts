@@ -60,7 +60,18 @@ export interface SetCost {
   readonly fits: boolean;
 }
 /** A plan response: a plain `PatchPlan`, or a `SetPlan` for an atomic set. */
-export type PatchPlanResponse = PatchPlan & { readonly set?: SetCost };
+export type PatchPlanResponse = PatchPlan & { readonly set?: SetCost; readonly cellPlan?: string };
+
+export function reviewedPlan(body: PatchPlanResponse, response: Response): PatchPlanResponse {
+  const proof = response.headers.get('X-Cell-Plan');
+  return proof && /^[a-f0-9]{64}$/.test(proof) ? { ...body, cellPlan: proof } : body;
+}
+
+export function reviewedHeaders(options: RequestOptions & { readonly cellPlan?: string | undefined }, json: boolean): Headers {
+  const headers = buildHeaders(options, json);
+  if (options.cellPlan) headers.set('X-Cell-Plan', options.cellPlan);
+  return headers;
+}
 
 /** One mixer input as the engine reports it. */
 export interface MixerInputView {
@@ -358,14 +369,14 @@ export async function planPatch(request: PatchRequest, options: RequestOptions =
   if (!response.ok) throw await readPendingProblem(response);
   const body: unknown = await response.json();
   if (!isPlan(body)) throw new OperationApiError('Invalid patch plan');
-  return body;
+  return reviewedPlan(body, response);
 }
 
 /** Take once; 202 is acceptance. One destination settles on `switcher.operation`/`route.output`; a set of 2+ on `patch.take`. */
-export async function takePatch(request: PatchRequest, options: RequestOptions = {}): Promise<PatchAccepted> {
+export async function takePatch(request: PatchRequest, options: RequestOptions & { readonly cellPlan?: string | undefined } = {}): Promise<PatchAccepted> {
   const requestOptions = { ...options, idempotencyKey: options.idempotencyKey ?? newIdempotencyKey() };
   const response = await fetch(apiUrl(requestOptions, '/api/v1/patch/take'), {
-    method: 'POST', headers: buildHeaders(requestOptions, true), body: JSON.stringify(request),
+    method: 'POST', headers: reviewedHeaders(requestOptions, true), body: JSON.stringify(request),
   });
   if (!response.ok) throw await readPendingProblem(response);
   if (response.status !== 202) throw new OperationApiError('Patch take was not accepted', response.status);

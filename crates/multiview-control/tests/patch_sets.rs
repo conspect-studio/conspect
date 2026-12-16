@@ -1500,6 +1500,79 @@ async fn cell_salvo_validates_and_reauthorizes_current_binding_on_recall() {
     assert!(matches!(&sets[0].members[0].video,Some(RoutedFeed::Cell(b)) if b.input=="secret"));
 }
 
+#[tokio::test]
+async fn reviewed_cell_takes_refuse_an_intervening_edit_without_burning_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let direct = set(vec![video(0, typed_cell("r")), follow(0)]);
+    let salvo = json!({"id":"news","patch":direct["crosspoints"]});
+    assert_eq!(
+        send(&rig.router, put_salvo(OPERATOR_TOKEN, "news", &salvo))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let routes = [
+        ("/api/v1/patch", direct),
+        ("/api/v1/salvos/news", json!({})),
+    ];
+    let mut old = Vec::new();
+    for (path, body) in &routes {
+        let reviewed = send(
+            &rig.router,
+            post(&format!("{path}/plan"), OPERATOR_TOKEN, None, body),
+        )
+        .await;
+        old.push(reviewed.headers()["x-cell-plan"].clone());
+    }
+    let path = "/api/v1/layouts/NewsOne";
+    let tag = support::etag(&send(&rig.router, support::get(path, OPERATOR_TOKEN)).await).unwrap();
+    let mut wall = rig
+        .state
+        .repository
+        .get_layout("NewsOne")
+        .unwrap()
+        .layout
+        .body;
+    wall["cells"][1]["source"]["input_id"] = "vt1".into();
+    let update = support::put_json(
+        path,
+        OPERATOR_TOKEN,
+        Some(&tag),
+        &json!({"name":"NewsOne","body":wall}),
+    );
+    assert_eq!(send(&rig.router, update).await.status(), StatusCode::OK);
+    for ((path, body), stale) in routes.iter().zip(old) {
+        let request = |proof| {
+            let mut req = post(
+                &format!("{path}/take"),
+                OPERATOR_TOKEN,
+                Some("reviewed"),
+                body,
+            );
+            req.headers_mut().insert("x-cell-plan", proof);
+            req
+        };
+        let rejected = send(&rig.router, request(stale)).await;
+        assert_eq!(rejected.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(!body_json(rejected).await.to_string().contains("vt1"));
+        let fresh = send(
+            &rig.router,
+            post(&format!("{path}/plan"), OPERATOR_TOKEN, None, body),
+        )
+        .await;
+        assert_eq!(
+            send(&rig.router, request(fresh.headers()["x-cell-plan"].clone()))
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    assert_eq!(rig.fake.sets().len(), 1);
+    assert_eq!(rig.fake.state.lock().unwrap().takes.len(), 1);
+}
+
 fn discrete_salvo(input: &str) -> Value {
     let mut audio = follow(0);
     audio["source"] = json!({"source": input, "track": "eng"});

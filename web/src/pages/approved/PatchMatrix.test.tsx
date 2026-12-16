@@ -121,7 +121,7 @@ const server = createStrictServer(
     // probe and answers 422 (count) for a Write principal, planning nothing.
     if (isEmptyPlan(body)) return HttpResponse.json({ title: 'validation', status: 422 }, { status: 422 });
     planRequests.push(body);
-    return HttpResponse.json(planResponse);
+    return HttpResponse.json(planResponse, JSON.stringify(body).includes('"cell":') ? { headers: { 'X-Cell-Plan': 'a'.repeat(64) } } : {});
   }),
   http.post('*/api/v1/patch/take', async ({ request }) => {
     takeRequests.push(await request.json());
@@ -794,6 +794,32 @@ describe('E3-09 planned and disabled glyphs', () => {
 });
 
 describe('named cell patching', () => {
+  it('returns the review proof on recall and retires a rejected cell plan', async () => {
+    const proof = 'a'.repeat(64);
+    salvoDocs = [{ version: 1, doc: { id: 'studio', display_name: 'Studio cell', on_air: 'protect',
+      patch: [{ plane: 'video', destination: { output: 'hls-1', slot: 0 }, source: { cell: { layout: 'studio', cell: 'hero' } } }] } }];
+    let sent: string | null = null;
+    server.use(
+      http.post('*/api/v1/salvos/:id/plan', () => HttpResponse.json({ can_take: true, class: 'class1', crosspoints: [] }, { headers: { 'X-Cell-Plan': proof } })),
+      http.post('*/api/v1/salvos/:id/take', ({ request }) => {
+        sent = request.headers.get('X-Cell-Plan');
+        return HttpResponse.json({ status: 412, title: 'Changed', detail: 'Review new cell owner' }, { status: 412 });
+      }),
+    );
+    const user = userEvent.setup();
+    renderMatrix();
+    await screen.findByTestId('cell-video-source:cnn-usa-output:srt-1:0');
+    await user.click(screen.getByRole('combobox', { name: 'Salvo' }));
+    await user.click(await screen.findByRole('option', { name: 'Studio cell' }));
+    await user.click(screen.getByRole('button', { name: 'Classify salvo' }));
+    await screen.findByTestId('matrix-recall-plan-line');
+    const take = screen.getByRole('button', { name: 'Take salvo' });
+    await user.click(take);
+    expect(await screen.findByText(/Review new cell owner/)).toBeInTheDocument();
+    expect(sent).toBe(proof);
+    expect(take).toBeDisabled();
+  });
+
   it('plans the logical cell and retires the plan on an owner change', async () => {
     const cell = {layout:'studio',cell:'hero'};
     const address = {node:'local',plane:'video',producer:{kind:'cell',...cell}};

@@ -401,6 +401,7 @@ pub(crate) async fn take_salvo(
     State(state): State<AppState>,
     principal: Principal,
     idem: IdempotencyKey,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Query(head): Query<HeadQuery>,
 ) -> ControlResult<Response> {
@@ -411,6 +412,13 @@ pub(crate) async fn take_salvo(
     }
     let salvo = crate::boot_model::accepted_salvo(&state, &id)?.salvo;
     if salvo.patch.is_empty() {
+        if headers.contains_key(super::patch::CELL_PLAN) {
+            return Ok(super::patch::problem(
+                412,
+                "cell-plan-changed",
+                "Salvo changed; review again",
+            ));
+        }
         // A salvo with only legacy recalls: today's path, byte-for-byte.
         return submit_for_existing_salvo(
             &state,
@@ -426,7 +434,7 @@ pub(crate) async fn take_salvo(
             },
         );
     }
-    take_patch_salvo(&state, &principal, &idem, &id, head.head, &salvo).await
+    take_patch_salvo(&state, &principal, &idem, &id, head.head, &salvo, &headers).await
 }
 
 /// Whether a salvo recalls anything besides its patch.
@@ -449,6 +457,7 @@ async fn take_patch_salvo(
     id: &str,
     head: Option<String>,
     salvo: &Salvo,
+    headers: &axum::http::HeaderMap,
 ) -> ControlResult<Response> {
     let recall = has_recall(salvo);
     if recall {
@@ -461,6 +470,9 @@ async fn take_patch_salvo(
         Err(response) => return Ok(response),
     };
     crate::routes::patch::authorize(principal, &req, &layouts)?;
+    if let Some(refusal) = super::patch::stale_cell_plan(headers, &req, &layouts, Some(salvo)) {
+        return Ok(refusal);
+    }
     let key = crate::routes::patch_set::set_key(idem, &format!("salvo-take:{id}"))?;
     let op = match crate::routes::patch_set::take_set(state, principal, &key, &req, &layouts)? {
         Ok(op) => op,
@@ -538,7 +550,7 @@ pub(crate) async fn plan_salvo(
             "a salvo cannot carry subtitle crosspoints: take them with POST /patch/take",
         ));
     }
-    crate::routes::patch::plan_request(&state, &principal, &req).await
+    crate::routes::patch::plan_request(&state, &principal, &req, Some(&salvo)).await
 }
 
 /// `POST /api/v1/salvos/{id}/cancel` — cancel an armed salvo (role: write; 202).
