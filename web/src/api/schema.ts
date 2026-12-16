@@ -5965,6 +5965,42 @@ export interface components {
          * @enum {string}
          */
         FrameCounter: "rvfc" | "quality";
+        /**
+         * @description Measured payload and activity of one shared clean writer since its last
+         *     reset, before overlays. A tick may have many reads but at most one copy.
+         */
+        FrameStoreWork: {
+            /**
+             * Format: int64
+             * @description Actual bytes copied into the detached pool.
+             */
+            copied_bytes: number;
+            /**
+             * Format: int64
+             * @description Commits lost because all writer buffers were in use.
+             */
+            exhausted: number;
+            /**
+             * Format: int64
+             * @description Commits rejected because the source format differed.
+             */
+            incompatible: number;
+            /**
+             * Format: int64
+             * @description Per-cell reads without a picture, including startup and skipped ticks.
+             */
+            missing_reads: number;
+            /**
+             * Format: int64
+             * @description Allocated NV12 payload including the writer spare.
+             */
+            reserved_bytes: number;
+            /**
+             * Format: int64
+             * @description Unchanged publications committed without copying.
+             */
+            reused: number;
+        };
         /** @description Fetch freshness of one product. */
         FreshnessDoc: {
             /** @description Last attempt, good or bad (RFC 3339 UTC). */
@@ -8321,6 +8357,7 @@ export interface components {
              * @description Feed height.
              */
             height: number;
+            history?: components["schemas"]["FrameStoreWork"] | null;
             /**
              * Format: int64
              * @description Frames published, including shared frames.

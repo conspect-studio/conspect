@@ -494,6 +494,28 @@ pub struct PictureWork {
     pub forwarded: u64,
     /// Successful layout overlay bakes.
     pub baked: u64,
+    /// Only when this feed's current clean writer owns a frame store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<FrameStoreWork>,
+}
+
+/// Measured payload and activity of one shared clean writer since its last
+/// reset, before overlays. A tick may have many reads but at most one copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FrameStoreWork {
+    /// Allocated NV12 payload including the writer spare.
+    pub reserved_bytes: u64,
+    /// Actual bytes copied into the detached pool.
+    pub copied_bytes: u64,
+    /// Unchanged publications committed without copying.
+    pub reused: u64,
+    /// Per-cell reads without a picture, including startup and skipped ticks.
+    pub missing_reads: u64,
+    /// Commits lost because all writer buffers were in use.
+    pub exhausted: u64,
+    /// Commits rejected because the source format differed.
+    pub incompatible: u64,
 }
 
 /// Last successful NV12 input to a rendition, after fit and gap fill. Totals

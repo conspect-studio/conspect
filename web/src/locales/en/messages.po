@@ -2421,6 +2421,10 @@ msgstr "Bus unavailable"
 msgid "Buses"
 msgstr "Buses"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Bytes copied"
+msgstr "Bytes copied"
+
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Cadence"
 msgstr "Cadence"
@@ -3192,6 +3196,10 @@ msgstr "Clean feedback requires a routed output. Edit delays in Layers."
 msgid "Clean feedback: {delay} ticks. Clear the delay in Layers to patch a source."
 msgstr "Clean feedback: {delay} ticks. Clear the delay in Layers to patch a source."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Clean frame store"
+msgstr "Clean frame store"
+
 #: src/devices/FromDevice.tsx
 #: src/pages/SettingsPage.tsx
 msgid "Clear"
@@ -3768,6 +3776,10 @@ msgstr "Copied as text"
 #: src/iptv/NetworkDialog.tsx
 msgid "Copied curl commands"
 msgstr "Copied curl commands"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Copies avoided"
+msgstr "Copies avoided"
 
 #. placeholder {0}: row.label
 #: src/pages/IptvPage.tsx
@@ -7030,6 +7042,10 @@ msgstr "Inbound video stopped progressing."
 msgid "Include"
 msgstr "Include"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Incompatible frames"
+msgstr "Incompatible frames"
+
 #: src/pages/ProbesPage.tsx
 msgid "Indeterminate"
 msgstr "Indeterminate"
@@ -8633,6 +8649,10 @@ msgstr "Minor"
 msgid "missing area: {0}"
 msgstr "missing area: {0}"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Missing cell reads"
+msgstr "Missing cell reads"
+
 #: src/layout/components/LayoutEditor.tsx
 msgid "Missing source"
 msgstr "Missing source"
@@ -9514,6 +9534,10 @@ msgstr "No sources match this filter."
 msgid "No sources yet. Add a source to start the wall."
 msgstr "No sources yet. Add a source to start the wall."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "No spare buffer"
+msgstr "No spare buffer"
+
 #: src/cast/StatsForNerds.tsx
 msgid "No step-downs: the TV has stayed on its first rung."
 msgstr "No step-downs: the TV has stayed on its first rung."
@@ -10038,6 +10062,10 @@ msgstr "One accumulated total, not an evolving forecast."
 #: src/pages/WindyFillDialog.tsx
 msgid "One accumulated total. This recording holds the same weather interval."
 msgstr "One accumulated total. This recording holds the same weather interval."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "One writer for all delayed cells. Counts restart when the writer changes. Missing reads include startup and skipped ticks."
+msgstr "One writer for all delayed cells. Counts restart when the writer changes. Missing reads include startup and skipped ticks."
 
 #: src/devices/DeviceStateBadge.tsx
 msgid "Online"
@@ -11907,6 +11935,10 @@ msgstr "Requires an active output; saved settings do not confirm playback."
 #: src/pages/docs/ContainerPage.tsx
 msgid "Requires the NVIDIA driver and the NVIDIA Container Toolkit on the host. The modern path requests devices through CDI; NVENC and NVDEC also need the <0>video</0> driver capability."
 msgstr "Requires the NVIDIA driver and the NVIDIA Container Toolkit on the host. The modern path requests devices through CDI; NVENC and NVDEC also need the <0>video</0> driver capability."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Reserved bytes"
+msgstr "Reserved bytes"
 
 #: src/pages/LayoutsPage.tsx
 msgid "Reset to defaults"

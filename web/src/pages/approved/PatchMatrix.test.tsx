@@ -231,6 +231,19 @@ describe('PatchMatrix readback', () => {
     emitStatus('closed');
     await waitFor(() => { expect(screen.queryByText('Shared feed work')).not.toBeInTheDocument(); });
   });
+  it('distinguishes actual history copies from missing delayed cell reads', async () => {
+    availableBuses = [{ address: { node: 'local', plane: 'video', producer: { kind: 'output', id: 'wall' } }, label: 'Echo output', consumers: [], selectable: false,
+      work: { tick: 412, width: 16, height: 8, published: 400, fitted: 0, shared_cells: 0, box_blits: 0, reused: 0, forwarded: 0, baked: 0,
+        history: { reserved_bytes: 384, copied_bytes: 1920, missing_reads: 3, exhausted: 0, incompatible: 0, reused: 6 } } }];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    await user.click(await screen.findByText('Inspect bus connections'));
+    await user.click(await screen.findByRole('button', { name: /Echo output/ }));
+    expect(screen.getByText('Bytes copied').nextElementSibling).toHaveTextContent('1920');
+    expect(screen.getByText('Copies avoided').nextElementSibling).toHaveTextContent('6');
+    expect(screen.getByText('Missing cell reads').nextElementSibling).toHaveTextContent('3');
+  });
   it('counts each visible bus once through fan-out and delayed feedback, ignoring undiscovered addresses', async () => {
     const address = (id: string) => ({ node: 'local', plane: 'audio', track: 'eng', producer: { kind: 'output', id } });
     const delay = { ...address('history'), producer: { kind: 'delay', id: 'history', ticks: 2 } };

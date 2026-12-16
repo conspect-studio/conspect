@@ -48,6 +48,18 @@ function FeedWork({ work }: { work: NonNullable<BusEntry['work']> }): JSX.Elemen
       <div><dt><Trans>Layouts forwarded</Trans></dt><dd>{work.forwarded}</dd></div>
       <div><dt><Trans>Overlay bakes</Trans></dt><dd>{work.baked}</dd></div>
     </dl>
+    {work.history ? <>
+      <h4 className="font-semibold"><Trans>Clean frame store</Trans></h4>
+      <p className="text-xs text-muted-foreground"><Trans>One writer for all delayed cells. Counts restart when the writer changes. Missing reads include startup and skipped ticks.</Trans></p>
+      <dl className="grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-3">
+        <div><dt><Trans>Reserved bytes</Trans></dt><dd>{work.history.reserved_bytes}</dd></div>
+        <div><dt><Trans>Bytes copied</Trans></dt><dd>{work.history.copied_bytes}</dd></div>
+        <div><dt><Trans>Copies avoided</Trans></dt><dd>{work.history.reused}</dd></div>
+        <div><dt><Trans>Missing cell reads</Trans></dt><dd>{work.history.missing_reads}</dd></div>
+        <div><dt><Trans>No spare buffer</Trans></dt><dd>{work.history.exhausted}</dd></div>
+        <div><dt><Trans>Incompatible frames</Trans></dt><dd>{work.history.incompatible}</dd></div>
+      </dl>
+    </> : null}
   </div>;
 }
 

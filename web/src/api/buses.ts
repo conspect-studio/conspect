@@ -46,6 +46,11 @@ function isBusAddress(value: unknown): value is BusAddress {
 
 function isPictureWork(value: unknown): value is components['schemas']['PictureWork'] {
   if (!isRecord(value)) return false;
+  const history = value.history;
+  if (history != null && (!isRecord(history) || !['reserved_bytes', 'copied_bytes', 'reused', 'missing_reads', 'exhausted', 'incompatible'].every((key) => {
+    const count = history[key];
+    return typeof count === 'number' && Number.isSafeInteger(count) && count >= (key === 'reserved_bytes' ? 1 : 0);
+  }))) return false;
   return ['tick', 'width', 'height', 'published', 'fitted', 'reused', 'shared_cells', 'box_blits', 'forwarded', 'baked'].every((key) => {
     const count = value[key];
     return typeof count === 'number' && Number.isSafeInteger(count) && count >= (key === 'width' || key === 'height' ? 1 : 0);

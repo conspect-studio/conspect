@@ -19400,6 +19400,56 @@
           "quality"
         ]
       },
+      "FrameStoreWork": {
+        "type": "object",
+        "description": "Measured payload and activity of one shared clean writer since its last\nreset, before overlays. A tick may have many reads but at most one copy.",
+        "required": [
+          "reserved_bytes",
+          "copied_bytes",
+          "reused",
+          "missing_reads",
+          "exhausted",
+          "incompatible"
+        ],
+        "properties": {
+          "copied_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Actual bytes copied into the detached pool.",
+            "minimum": 0
+          },
+          "exhausted": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Commits lost because all writer buffers were in use.",
+            "minimum": 0
+          },
+          "incompatible": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Commits rejected because the source format differed.",
+            "minimum": 0
+          },
+          "missing_reads": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Per-cell reads without a picture, including startup and skipped ticks.",
+            "minimum": 0
+          },
+          "reserved_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Allocated NV12 payload including the writer spare.",
+            "minimum": 0
+          },
+          "reused": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unchanged publications committed without copying.",
+            "minimum": 0
+          }
+        }
+      },
       "FreshnessDoc": {
         "type": "object",
         "description": "Fetch freshness of one product.",
@@ -24248,6 +24298,17 @@
             "format": "int32",
             "description": "Feed height.",
             "minimum": 0
+          },
+          "history": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FrameStoreWork",
+                "description": "Only when this feed's current clean writer owns a frame store."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "published": {
             "type": "integer",

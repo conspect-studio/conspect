@@ -2421,6 +2421,10 @@ msgstr ""
 msgid "Buses"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Bytes copied"
+msgstr ""
+
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Cadence"
 msgstr ""
@@ -3192,6 +3196,10 @@ msgstr ""
 msgid "Clean feedback: {delay} ticks. Clear the delay in Layers to patch a source."
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Clean frame store"
+msgstr ""
+
 #: src/devices/FromDevice.tsx
 #: src/pages/SettingsPage.tsx
 msgid "Clear"
@@ -3767,6 +3775,10 @@ msgstr ""
 
 #: src/iptv/NetworkDialog.tsx
 msgid "Copied curl commands"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Copies avoided"
 msgstr ""
 
 #. placeholder {0}: row.label
@@ -7030,6 +7042,10 @@ msgstr ""
 msgid "Include"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Incompatible frames"
+msgstr ""
+
 #: src/pages/ProbesPage.tsx
 msgid "Indeterminate"
 msgstr ""
@@ -8633,6 +8649,10 @@ msgstr ""
 msgid "missing area: {0}"
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Missing cell reads"
+msgstr ""
+
 #: src/layout/components/LayoutEditor.tsx
 msgid "Missing source"
 msgstr ""
@@ -9514,6 +9534,10 @@ msgstr ""
 msgid "No sources yet. Add a source to start the wall."
 msgstr ""
 
+#: src/pages/approved/BusInspector.tsx
+msgid "No spare buffer"
+msgstr ""
+
 #: src/cast/StatsForNerds.tsx
 msgid "No step-downs: the TV has stayed on its first rung."
 msgstr ""
@@ -10037,6 +10061,10 @@ msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
 msgid "One accumulated total. This recording holds the same weather interval."
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "One writer for all delayed cells. Counts restart when the writer changes. Missing reads include startup and skipped ticks."
 msgstr ""
 
 #: src/devices/DeviceStateBadge.tsx
@@ -11906,6 +11934,10 @@ msgstr ""
 
 #: src/pages/docs/ContainerPage.tsx
 msgid "Requires the NVIDIA driver and the NVIDIA Container Toolkit on the host. The modern path requests devices through CDI; NVENC and NVDEC also need the <0>video</0> driver capability."
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Reserved bytes"
 msgstr ""
 
 #: src/pages/LayoutsPage.tsx

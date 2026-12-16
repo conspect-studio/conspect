@@ -132,6 +132,8 @@ impl LayoutRef {
 }
 
 struct Feedback {
+    writer: Bus,
+    missing_reads: u64,
     run: multiview_compositor::pipeline::history::PictureHistory,
     indices: Vec<usize>,
     frames: Vec<Option<Arc<Nv12Image>>>,
@@ -162,6 +164,8 @@ impl Feedback {
             order.insert(tap, index);
         }
         Some(Self {
+            writer: clean,
+            missing_reads: 0,
             run: PictureHistory::compile(&graph, inputs.cadence, plan.bytes, |_| Some(format))
                 .ok()?,
             indices: order.into_values().collect(),
@@ -179,6 +183,9 @@ impl Feedback {
             // Delay nodes are read-only steps. The sole render is the clean
             // canvas. Inputs iterate in the canonical order captured above.
             for (&index, (_, frame)) in self.indices.iter().zip(reads.iter()) {
+                if frame.is_none() {
+                    self.missing_reads = self.missing_reads.saturating_add(1);
+                }
                 *self.frames.get_mut(index)? = frame.cloned();
             }
             result = draw(&self.frames);
@@ -267,6 +274,60 @@ pub struct AuxFrame {
     pub frame: Arc<Nv12Image>,
 }
 
+/// One aux writer, diagnostics readers. A racing sample is omitted rather
+/// than mixing two writer generations. No retry or allocation on either end.
+#[derive(Debug, Default)]
+struct HistoryMeter {
+    sequence: AtomicU64,
+    generation: AtomicU64,
+    reserved: AtomicU64,
+    copied: AtomicU64,
+    reused: AtomicU64,
+    missing: AtomicU64,
+    exhausted: AtomicU64,
+    incompatible: AtomicU64,
+}
+
+impl HistoryMeter {
+    fn publish(&self, feedback: &Feedback, generation: u64) {
+        let Some(work) = feedback.run.work(&feedback.writer) else {
+            return;
+        };
+        self.sequence.fetch_add(1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.generation.store(generation, Ordering::Relaxed);
+        self.reserved.store(
+            u64::try_from(work.reserved_bytes).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.copied.store(work.copied_bytes, Ordering::Relaxed);
+        self.reused.store(work.reused, Ordering::Relaxed);
+        self.missing
+            .store(feedback.missing_reads, Ordering::Relaxed);
+        self.exhausted.store(work.exhausted, Ordering::Relaxed);
+        self.incompatible
+            .store(work.incompatible, Ordering::Relaxed);
+        self.sequence.fetch_add(1, Ordering::Release);
+    }
+
+    fn read(&self, generation: u64) -> Option<multiview_control::output_routing::FrameStoreWork> {
+        let seq = self.sequence.load(Ordering::Acquire);
+        if seq == 0 || seq & 1 != 0 || generation != self.generation.load(Ordering::Relaxed) {
+            return None;
+        }
+        let work = multiview_control::output_routing::FrameStoreWork {
+            reserved_bytes: self.reserved.load(Ordering::Relaxed),
+            copied_bytes: self.copied.load(Ordering::Relaxed),
+            reused: self.reused.load(Ordering::Relaxed),
+            missing_reads: self.missing.load(Ordering::Relaxed),
+            exhausted: self.exhausted.load(Ordering::Relaxed),
+            incompatible: self.incompatible.load(Ordering::Relaxed),
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        (seq == self.sequence.load(Ordering::Relaxed)).then_some(work)
+    }
+}
+
 /// A picture bus's wait-free slot: the newest composed frame.
 #[derive(Debug, Default)]
 pub struct PictureBusSlot {
@@ -284,6 +345,7 @@ pub struct PictureBusSlot {
     shared_cells: AtomicU64,
     box_blits: AtomicU64,
     forwarded: AtomicU64,
+    history: HistoryMeter,
 }
 
 impl PictureBusSlot {
@@ -302,6 +364,7 @@ impl PictureBusSlot {
             box_blits: self.box_blits.load(Ordering::Relaxed),
             forwarded: self.forwarded.load(Ordering::Relaxed),
             baked: self.baked.load(Ordering::Relaxed),
+            history: self.history.read(latest.generation),
         })
     }
 
@@ -1702,7 +1765,11 @@ impl AuxState {
                 )
             };
             let picture = match &mut entry.feedback {
-                Some(feedback) => feedback.render(window, draw),
+                Some(feedback) => {
+                    let result = feedback.render(window, draw);
+                    feed.slot.history.publish(feedback, entry.generation);
+                    result
+                }
                 None if layout.feedback.is_none() => draw(&[]),
                 None => return, // never retry a failed allocation every tick or bypass the delay
             };
@@ -2316,7 +2383,16 @@ mod tests {
         inputs.layout_canvas.width = 16;
         inputs.layout_canvas.height = 8;
         let mut state = AuxState::default();
-        for index in [0_u64, 1, 2, 4, 5, 6, 7] {
+        // Tick, copies, missing cell reads. Tick 3 is skipped; tick 6 reopens.
+        for (index, copies, missing) in [
+            (0_u64, 1, 1),
+            (1, 2, 1),
+            (2, 3, 1),
+            (4, 4, 2),
+            (5, 5, 2),
+            (6, 1, 1),
+            (7, 2, 1),
+        ] {
             if index == 2 {
                 inputs.feeds.store(Arc::new(vec![
                     live.clone(),
@@ -2342,6 +2418,11 @@ mod tests {
                 y - 1
             };
             assert_eq!(current.frame.y_plane()[8], expected, "tick {index}");
+            let work = live.slot.work().unwrap().history.unwrap();
+            assert_eq!(work.reserved_bytes, 384);
+            assert_eq!(work.copied_bytes, 192 * copies);
+            assert_eq!(work.missing_reads, missing);
+            assert_eq!((work.reused, work.exhausted, work.incompatible), (0, 0, 0));
         }
         let mut newcomer = make(3);
         newcomer.id = "other".into();

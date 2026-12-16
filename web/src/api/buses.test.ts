@@ -4,6 +4,18 @@ import { createApiClient } from './client';
 
 afterEach(() => vi.unstubAllGlobals());
 
+it('rejects partial or impossible history counters without removing output addresses', async () => {
+  const history = { reserved_bytes: 384, copied_bytes: 192, missing_reads: 1, exhausted: 0, incompatible: 0, reused: 0 };
+  const buses = [history, { ...history, exhausted: -1 }, { reserved_bytes: 384 }, { ...history, reserved_bytes: 0 }].map((sample, i) => ({
+    address: { node: 'local', plane: 'video', producer: { kind: 'output', id: `out-${String(i)}` } },
+    label: 'Wall', consumers: [], selectable: false,
+    work: { tick: 0, width: 16, height: 8, published: 1, fitted: 0, reused: 0, shared_cells: 0, box_blits: 0, forwarded: 0, baked: 0, history: sample },
+  }));
+  vi.stubGlobal('fetch', () => Promise.resolve(Response.json({ buses })));
+  const result = await getBuses(createApiClient({ baseUrl: 'http://[::1]', token: '' }));
+  expect(result.map((bus) => bus.work)).toEqual([buses[0]?.work, undefined, undefined, undefined]);
+});
+
 it('only accepts valid submission evidence on formatted output video', async () => {
   const sample = { tick: 0, width: 1080, height: 1920, submitted: 1 };
   const buses = [sample, { ...sample, submitted: 0 }, { ...sample, width: -1 }, sample].map((formatted, i) => ({
