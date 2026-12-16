@@ -503,23 +503,24 @@ export function PatchMatrix(): JSX.Element {
         : undefined;
 
   const playerIds = useMemo(() => (players.data ?? []).map((p) => ({ id: p.id })), [players.data]);
+  const inventory = busInventory.isSuccess ? busInventory.data : undefined;
   const rows = useMemo(
     () =>
       buildRows(
         (sources.data ?? []).map((s) => ({ id: s.id, name: s.name, rawKind: s.rawKind })),
         (layouts.data ?? []).map((l) => ({ id: l.id, name: l.name })),
         playerIds,
-        [...(['program', 'preview', 'clean'] as const), ...(busInventory.data ?? []).flatMap(({ address, selectable, label }) => {
+        [...(['program', 'preview', 'clean'] as const), ...(inventory ?? []).flatMap(({ address, selectable, label }) => {
           if (!selectable || address.node !== 'local' || address.plane !== 'video' || address.track != null
             || address.tap?.stage !== 'auto' || address.producer.kind !== 'source' || !address.producer.id) return [];
           return [{ id: `source:${address.producer.id}`, label }];
         })],
       ),
-    [sources.data, layouts.data, playerIds, busInventory.data],
+    [sources.data, layouts.data, playerIds, inventory],
   );
   const audioRowList = useMemo(
-    () => audioRows((sources.data ?? []).map((s) => ({ id: s.id, name: s.name }))),
-    [sources.data],
+    () => audioRows((sources.data ?? []).map((s) => ({ id: s.id, name: s.name })), inventory),
+    [sources.data, inventory],
   );
 
   const mixer = patchQuery.data?.mixer[0];
@@ -565,6 +566,16 @@ export function PatchMatrix(): JSX.Element {
   // bumps the revision, so a late response for an older selection (even one
   // toggled back to the same cells) never re-enables Take.
   const [revision, setRevision] = useState(0);
+  // Never submit a linked set with a vanished bus silently omitted. Retire
+  // the entire plan, even when a later inventory restores the same address.
+  const missingBus = selections.some(({ plane: medium, rowId }) => rowId.startsWith('bus:')
+    && !(medium === 'audio' ? audioRowList : rows).some((row) => row.id === rowId));
+  const [wasMissing, setWasMissing] = useState(false);
+  if (missingBus !== wasMissing) {
+    setWasMissing(missingBus);
+    setRevision((r) => r + 1);
+    setConfirm(undefined);
+  }
   const requestKey = `${String(revision)}|${locked ? 'locked' : 'unlocked'}|${JSON.stringify(crosspoints)}`;
   const currentPlan = plan?.key === requestKey ? plan.plan : undefined;
   const currentPlanError = planError?.key === requestKey ? planError.message : undefined;
@@ -653,7 +664,7 @@ export function PatchMatrix(): JSX.Element {
   const planOnAir: OnAir = locked ? 'protect' : 'allow';
 
   const runPlan = async (): Promise<void> => {
-    if (!canAct || crosspoints.length === 0) return;
+    if (!canAct || missingBus || crosspoints.length === 0) return;
     const key = requestKey;
     setPlanning(true);
     setPlanError(undefined);
@@ -669,7 +680,7 @@ export function PatchMatrix(): JSX.Element {
 
   const runTake = async (onAir: OnAir): Promise<void> => {
     setConfirm(undefined);
-    if (!canAct || crosspoints.length === 0 || currentPlan === undefined) return;
+    if (!canAct || missingBus || crosspoints.length === 0 || currentPlan === undefined) return;
     const body = requestFor(onAir);
     const path = takePathOf(body.crosspoints);
     setTaking(true);
@@ -725,7 +736,8 @@ export function PatchMatrix(): JSX.Element {
       ...(confirmNote !== undefined ? [confirmNote] : []),
     ].join(' ');
 
-  const takeDisabledReason = actDisabledReason
+  const selectionDisabled = actDisabledReason ?? (missingBus ? t`An armed bus is unavailable. Clear the selection or wait for it to return.` : undefined);
+  const takeDisabledReason = selectionDisabled
     ?? (selections.length === 0
       ? t`Select crosspoints first`
       : crosspoints.length === 0
@@ -735,7 +747,7 @@ export function PatchMatrix(): JSX.Element {
             : !planTakeable(currentPlan)
               ? t`The plan refuses this take`
               : undefined);
-  const planDisabledReason = actDisabledReason
+  const planDisabledReason = selectionDisabled
     ?? (selections.length === 0
       ? t`Select crosspoints first`
       : crosspoints.length === 0
@@ -743,7 +755,7 @@ export function PatchMatrix(): JSX.Element {
           : undefined);
 
   const onStore = (): void => {
-    if (!canAct || crosspoints.length === 0 || storeId.trim() === '') return;
+    if (!canAct || missingBus || crosspoints.length === 0 || storeId.trim() === '') return;
     // `Salvo.patch` is typed with the generated schema's opaque
     // `Record<string, never>` source/destination; the wire JSON the model
     // builds matches it exactly (no structural overlap for the checker).
@@ -1106,7 +1118,7 @@ export function PatchMatrix(): JSX.Element {
             <Button variant="outline" className="min-h-12" onClick={(): void => { setStoreOpen(false); }}>
               <Trans>Cancel</Trans>
             </Button>
-            <Button className="min-h-12" disabled={storeId.trim() === '' || !canAct} onClick={onStore}>
+            <Button className="min-h-12" disabled={storeId.trim() === '' || !canAct || missingBus} onClick={onStore}>
               <Trans>Store salvo</Trans>
             </Button>
           </DialogFooter>

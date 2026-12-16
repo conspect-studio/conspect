@@ -747,6 +747,32 @@ describe('E3-09 planned and disabled glyphs', () => {
 });
 
 describe('E3-10 audio and subtitle planes', () => {
+  it('retires the whole linked plan when its discrete audio route disappears', async () => {
+    const route = { label: 'News English clean', selectable: false, consumers: [], address: {
+      node: 'local', producer: { kind: 'source', id: 'abc-news' }, plane: 'audio', track: 'eng', tap: { stage: 'derived', key: 'audio-route' },
+    } };
+    availableBuses = [route];
+    const user = userEvent.setup();
+    renderMatrix();
+    await user.click(await screen.findByTestId('cell-video-source:abc-news-output:hls-1:0'));
+    await user.click(screen.getByRole('tab', { name: 'Audio' }));
+    const id = 'cell-audio-bus:audio:["abc-news","eng"]-output:hls-1:0';
+    await user.click(await screen.findByTestId(id));
+    const review = screen.getByRole('button', { name: 'Review selected routes' });
+    await user.click(review);
+    await screen.findByTestId('matrix-plan-line');
+    expect(planRequests).toEqual([{ on_air: 'protect', crosspoints: [
+      { plane: 'video', destination: { output: 'hls-1', slot: 0 }, source: { source: 'abc-news' } },
+      { plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: { source: 'abc-news', track: 'eng' } },
+    ] }]);
+    availableBuses = [];
+    await waitFor(() => { expect(review).toBeDisabled(); }, { timeout: 3000 });
+    expect(screen.queryByTestId('matrix-plan-line')).toBeNull();
+    availableBuses = [route];
+    await waitFor(() => { expect(review).toBeEnabled(); }, { timeout: 3000 });
+    expect(screen.queryByTestId('matrix-plan-line')).toBeNull();
+  });
+
   it('the Audio tab plans a source without video and explains fixed feeds', async () => {
     const user = userEvent.setup();
     renderMatrix();

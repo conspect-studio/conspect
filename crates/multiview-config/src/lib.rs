@@ -2361,7 +2361,9 @@ impl MultiviewConfig {
         sources: &HashSet<&str>,
     ) -> Result<(), ConfigError> {
         for xp in &salvo.patch {
-            if let PatchSourceSpec::Source { id, .. } = &xp.source {
+            if let PatchSourceSpec::Source { id, .. } | PatchSourceSpec::AudioRoute { id, .. } =
+                &xp.source
+            {
                 if !sources.contains(id.as_str()) {
                     return Err(ConfigError::Validation(format!(
                         "salvo {:?} patches unknown source {id:?}",

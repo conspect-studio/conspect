@@ -115,6 +115,13 @@ pub enum PatchSourceSpec {
         /// The source's track index, when the plane selects one.
         track: Option<u32>,
     },
+    /// A configured audio route pinned to its owning source, not a stream index.
+    AudioRoute {
+        /// Source id.
+        id: String,
+        /// Configured route name.
+        track: String,
+    },
     /// A stored layout.
     Layout(String),
     /// A switcher bus.
@@ -132,6 +139,7 @@ impl PatchSourceSpec {
         use serde_json::json;
         match self {
             Self::Source { id, track: None } => json!({ "source": id }),
+            Self::AudioRoute { id, track } => json!({ "source": id, "track": track }),
             Self::Source {
                 id,
                 track: Some(track),
@@ -166,6 +174,12 @@ impl PatchSourceSpec {
                     }
                     let track = match map.get("track") {
                         None => None,
+                        Some(Value::String(name)) if !name.is_empty() && !id.is_empty() => {
+                            return Ok(Self::AudioRoute {
+                                id: id.to_owned(),
+                                track: name.clone(),
+                            });
+                        }
                         Some(t) => Some(
                             t.as_u64()
                                 .and_then(|t| u32::try_from(t).ok())
@@ -193,6 +207,15 @@ impl PatchSourceSpec {
             _ => Err(SHAPES.to_owned()),
         }
     }
+}
+
+#[test]
+fn named_audio_route_round_trips_without_becoming_a_numeric_track() {
+    let wire = serde_json::json!({"source":"cam:1", "track":"03"});
+    let spec: PatchSourceSpec = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&spec).unwrap(), wire);
+    assert_eq!(spec.to_json(), wire);
+    assert!(PatchSourceSpec::from_json(&serde_json::json!({"source":"cam", "track":""})).is_err());
 }
 
 impl Serialize for PatchSourceSpec {
@@ -406,6 +429,12 @@ impl Salvo {
                 return refuse(format!("unknown plane {:?}", xp.plane));
             }
             let empty = match &xp.source {
+                PatchSourceSpec::AudioRoute { id, track } => {
+                    if !output || d.slot.unwrap_or(0) != 0 || xp.plane != "audio" {
+                        return refuse("a named audio route requires output audio slot 0".into());
+                    }
+                    id.is_empty() || track.is_empty()
+                }
                 PatchSourceSpec::Source { id, .. } | PatchSourceSpec::Layout(id) => id.is_empty(),
                 _ => false,
             };

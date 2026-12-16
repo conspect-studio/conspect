@@ -1485,6 +1485,10 @@ msgstr "Amber"
 msgid "AMD"
 msgstr "AMD"
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "An armed bus is unavailable. Clear the selection or wait for it to return."
+msgstr "An armed bus is unavailable. Clear the selection or wait for it to return."
+
 #: src/components/switcher/ArmStrip.tsx
 msgid "An armed key's sources are hidden from you, so the arm set cannot be changed here"
 msgstr "An armed key's sources are hidden from you, so the arm set cannot be changed here"

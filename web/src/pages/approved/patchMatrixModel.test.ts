@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { parseCrosspoints } from '../../api/patch';
 import {
   affectsProgram,
   audioCell,
@@ -251,6 +252,22 @@ describe('E3-09 displayCell: armed selection + plan member', () => {
 });
 
 describe('E3-10 audio plane rows and builders', () => {
+  it('keeps both halves of a discrete route through selection and salvo recall, never a source default', () => {
+    const address = { node: 'local', plane: 'audio', producer: { kind: 'source', id: 'cam:1' }, track: 'eng:clean', tap: { stage: 'derived', key: 'audio-route' } } as const;
+    const entry = { address, label: 'Camera · English', selectable: false, consumers: [] };
+    const routes = audioRows([], [entry, { ...entry, address: { ...address, node: 'remote' } },
+      { ...entry, address: { ...address, tap: { stage: 'original' } } }]).filter((row) => row.group === 'buses');
+    expect(routes).toHaveLength(1);
+    const route = routes[0]!;
+    expect(route.label).toBe(entry.label);
+    expect(audioCell(route, { slot: 0, source: 'follow' }).state).toBe('available');
+    expect(audioCell(route, { slot: 1, source: 'follow' }).state).toBe('disabled');
+    const column = { kind: 'output', output: 'aux', slot: 0, label: 'Aux' } as const;
+    const xp = crosspointOf({ column, rowId: route.id, plane: 'audio' });
+    expect(xp).toEqual({ plane: 'audio', destination: { output: 'aux', slot: 0 }, source: { source: 'cam:1', track: 'eng:clean' } });
+    expect(parseCrosspoints([xp])).toEqual({ crosspoints: [xp], invalid: 0 });
+    expect(parseCrosspoints([{ ...xp, plane: 'video' }, { ...xp, source: { source: 'cam:1', track: 3 } }]).invalid).toBe(2);
+  });
   const rows = audioRows([{ id: 'cam-1', name: 'Camera 1' }]);
   it('lists follow, program mix, silence, then sources — not video buses/layouts', () => {
     expect(rows.map((r) => r.id)).toEqual(['audio:follow', 'audio:program', 'audio:none', 'source:cam-1']);

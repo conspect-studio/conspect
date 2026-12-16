@@ -12,6 +12,7 @@ import type {
   PatchSource,
 } from '../../api/patch';
 import { mixerCrosspoint, outputAudioCrosspoint, outputVideoCrosspoint } from '../../api/patch';
+import type { BusEntry } from '../../api/buses';
 
 /** A matrix row: one patchable source, grouped per §12.9/§8. */
 export interface MatrixRow {
@@ -106,11 +107,18 @@ export function buildRows(
 /** The Audio tab's feed rows: Follow, Program mix, read-only silence, and independent sources. */
 export function audioRows(
   sources: readonly { readonly id: string; readonly name: string }[],
+  inventory: readonly BusEntry[] = [],
 ): readonly MatrixRow[] {
   return [
     { id: 'audio:follow', label: 'Follow', group: 'feeds' },
     { id: 'audio:program', label: 'Program mix', group: 'feeds' },
     { id: 'audio:none', label: 'Silence', group: 'feeds' },
+    ...inventory.flatMap(({ address, label }): MatrixRow[] => {
+      const { node, producer, plane, tap, track } = address;
+      if (node !== 'local' || producer.kind !== 'source' || !producer.id || plane !== 'audio'
+        || tap?.stage !== 'derived' || tap.key !== 'audio-route' || !track) return [];
+      return [{ id: `bus:audio:${JSON.stringify([producer.id, track])}`, label, group: 'buses' }];
+    }),
     ...sources.map((source): MatrixRow => ({ id: `source:${source.id}`, label: source.name, group: 'sources' })),
   ];
 }
@@ -126,6 +134,14 @@ function audioRowIdOf(value: unknown): string | undefined {
 
 /** Share eligibility between the grid and the submitted request. */
 function audioChoice(id: string) {
+  if (id.startsWith('bus:audio:')) {
+    try {
+      const pair: unknown = JSON.parse(id.slice('bus:audio:'.length));
+      if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && pair[0] && typeof pair[1] === 'string' && pair[1]) {
+        return { source: pair[0], track: pair[1] };
+      }
+    } catch { return undefined; }
+  }
   if (id === 'audio:follow') return 'follow' as const;
   if (id === 'audio:program') return { bus: 'program' } as const;
   if (id.startsWith('source:') && id.length > 'source:'.length) return { source: id.slice('source:'.length) };

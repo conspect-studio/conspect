@@ -14,7 +14,7 @@ import type { RequestOptions } from './operations';
 export type OnAir = components['schemas']['OnAir'];
 /** A crosspoint source: the generated schema types it as an opaque object. */
 export type PatchSource =
-  | { readonly source: string }
+  | { readonly source: string; readonly track?: string }
   | { readonly layout: string }
   | { readonly bus: 'program' | 'preview' | 'clean' }
   | 'follow'
@@ -384,6 +384,10 @@ export interface DestinationRef {
 function parseSource(value: unknown): PatchSource | undefined {
   if (value === 'follow' || value === 'none') return value;
   if (!isRecord(value)) return undefined;
+  if ('track' in value) {
+    return typeof value.source === 'string' && value.source !== '' && typeof value.track === 'string' && value.track !== '' && Object.keys(value).length === 2
+      ? { source: value.source, track: value.track } : undefined;
+  }
   if (typeof value.source === 'string') return { source: value.source };
   if (typeof value.layout === 'string') return { layout: value.layout };
   if (value.bus === 'program' || value.bus === 'preview' || value.bus === 'clean') return { bus: value.bus };
@@ -407,7 +411,8 @@ export function parseCrosspoints(value: unknown): { readonly crosspoints: readon
     }
     const source = parseSource(item.source);
     const d = item.destination;
-    if (source === undefined || !isRecord(d)) {
+    if (source === undefined || !isRecord(d) || (typeof source === 'object' && 'track' in source
+      && (item.plane !== 'audio' || (d.slot ?? 0) !== 0))) {
       invalid += 1;
       continue;
     }
