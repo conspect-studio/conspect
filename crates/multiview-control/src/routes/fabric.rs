@@ -269,10 +269,27 @@ fn add_outputs(
             continue;
         };
         let address = Bus::local(Producer::Output { id: id.clone() }, Plane::Video);
-        let feed = live
-            .as_ref()
-            .and_then(|l| l.outputs.get(&body.id()))
-            .and_then(|r| RoutedFeed::from_bus_name(&r.bus));
+        let route = live.as_ref().and_then(|l| l.outputs.get(&body.id()));
+        // The carried signal can differ from both the picture and the
+        // selected audio during a fade or fallback. Do not infer it from
+        // desired slots or expose hidden source ids through the label.
+        if let Some(signal) = route.and_then(|r| r.audio.as_deref()) {
+            let audio = Bus {
+                plane: Plane::Audio,
+                ..address.clone()
+            };
+            if let Some(input) = signal.strip_prefix("src:") {
+                let upstream = Bus {
+                    plane: Plane::Audio,
+                    ..source(input)
+                };
+                if let Some(row) = entries.get_mut(&upstream) {
+                    row.consumers.insert(audio.clone());
+                }
+            }
+            entries.insert(audio, entry(format!("{id} / audio"), false));
+        }
+        let feed = route.and_then(|r| RoutedFeed::from_bus_name(&r.bus));
         let upstream = match feed {
             Some(RoutedFeed::Source(id)) => Some(source(&id)),
             Some(RoutedFeed::Layout(id)) => Some(Bus::local(Producer::Layout { id }, Plane::Video)),

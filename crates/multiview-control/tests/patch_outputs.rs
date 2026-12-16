@@ -397,6 +397,64 @@ fn alias(output: &str, feed: Value) -> Value {
 }
 
 #[tokio::test]
+async fn inventory_uses_carried_audio_not_picture_or_pending_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let live = |audio: Option<&str>| OutputLive {
+        bus: "src:bars".into(),
+        since_tick: 7,
+        pending: None,
+        degraded: false,
+        audio: audio.map(str::to_owned),
+        pending_audio: Some("src:bars".into()),
+        private_audio: false,
+    };
+    rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+        outputs: HashMap::from([
+            (OUT_A.into(), live(None)),
+            (OUT_B.into(), live(Some("src:secret-cam"))),
+        ]),
+        ..RoutingLive::default()
+    });
+    let all = body_json(send(&rig.router, get("/api/v1/buses", OPERATOR_TOKEN)).await).await;
+    let rows = all["buses"].as_array().unwrap();
+    let output = rows
+        .iter()
+        .find(|r| r["address"]["producer"]["kind"] == "output" && r["address"]["plane"] == "audio")
+        .expect("live audio bus");
+    assert_eq!(output["address"]["producer"]["id"], "output-1");
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["address"]["producer"]["kind"] == "output"
+                && r["address"]["plane"] == "audio")
+            .count(),
+        1
+    );
+    for id in ["bars", "secret-cam"] {
+        let source = rows
+            .iter()
+            .find(|r| r["address"]["producer"]["id"] == id && r["address"]["plane"] == "audio")
+            .unwrap();
+        assert_eq!(
+            source["consumers"]
+                .as_array()
+                .unwrap()
+                .contains(&output["address"]),
+            id == "secret-cam"
+        );
+    }
+    let scoped = body_json(send(&rig.router, get("/api/v1/buses", OUT1)).await).await;
+    assert!(!scoped.to_string().contains("secret-cam"));
+    assert!(scoped["buses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["address"] == output["address"]));
+    let none = body_json(send(&rig.router, get("/api/v1/buses", NO_OUTPUT_AXIS)).await).await;
+    assert!(!none.to_string().contains("output-1"));
+}
+
+#[tokio::test]
 async fn get_lists_output_slots_with_redaction_and_per_object_omission() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));
