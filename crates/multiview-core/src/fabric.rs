@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
 
+mod execution;
+pub use execution::{CompileError, Execution, Inputs};
+
 /// Broad routing class. The track carries the stable stream identifier, not its demux index.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -196,6 +199,141 @@ mod tests {
 
     fn tap(id: &str) -> Bus {
         Bus::local(Producer::Layout { id: id.into() }, Plane::Video)
+    }
+
+    #[test]
+    fn bounded_history_reads_exact_commits_and_fences_discontinuities() {
+        let output = tap("wall");
+        let delay = Bus::local(
+            Producer::Delay {
+                id: "history".into(),
+                ticks: 2.try_into().unwrap(),
+            },
+            Plane::Video,
+        );
+        let mut graph = Graph::default();
+        graph.connect(&output, &delay).unwrap();
+        graph.connect(&delay, &output).unwrap();
+        let cadence = crate::time::Rational::new(30000, 1001);
+        assert!(matches!(
+            graph.compile::<u64>(cadence, 1),
+            Err(CompileError::HistoryBudget)
+        ));
+        let mut run = graph.compile::<u64>(cadence, 2).unwrap();
+        let mut sample = |tick, generation, expected: Option<u64>| {
+            let mut called = false;
+            let window =
+                crate::presentation::PresentationWindow::new(tick, cadence, generation).unwrap();
+            let accepted = run.tick(window, |address, inputs| {
+                assert_eq!(address, &output);
+                assert!(!called);
+                called = true;
+                assert_eq!(inputs.get(&delay).copied(), expected);
+                Some(tick)
+            });
+            assert_eq!(called, accepted);
+            accepted
+        };
+        assert!(sample(0, 0, None));
+        assert!(sample(1, 0, None));
+        assert!(sample(2, 0, Some(0)));
+        assert!(!sample(2, 1, None));
+        assert!(sample(4, 0, Some(2)));
+        assert!(sample(5, 0, None)); // missing 3, not the old 1
+        assert!(sample(6, 1, None));
+        assert!(!sample(7, 0, None));
+        assert!(sample(7, 1, None));
+        assert!(sample(8, 1, Some(6)));
+    }
+
+    #[test]
+    fn history_requires_a_single_writer_and_cycles_still_fail_compilation() {
+        let (a, b) = (tap("a"), tap("b"));
+        let delay = Bus::local(
+            Producer::Delay {
+                id: "store".into(),
+                ticks: 1.try_into().unwrap(),
+            },
+            Plane::Video,
+        );
+        let mut graph = Graph::default();
+        let cadence = crate::time::Rational::new(25, 1);
+        graph.connect(&a, &delay).unwrap();
+        assert!(matches!(
+            graph.compile::<u8>(cadence, 4),
+            Err(CompileError::Writer)
+        ));
+        graph.connect(&delay, &a).unwrap();
+        graph.connect(&a, &b).unwrap();
+        graph.connect(&b, &a).unwrap();
+        assert!(matches!(
+            graph.compile::<u8>(cadence, 4),
+            Err(CompileError::Graph(GraphError::Feedback))
+        ));
+        let mut ambiguous = Graph::default();
+        ambiguous.connect(&delay, &a).unwrap();
+        ambiguous.connect(&delay, &b).unwrap();
+        assert!(matches!(
+            ambiguous.compile::<u8>(cadence, 4),
+            Err(CompileError::Writer)
+        ));
+    }
+
+    #[test]
+    fn shared_inputs_and_chained_delays_survive_gaps_without_retaining_scratch() {
+        use std::sync::Arc;
+        let cadence = crate::time::Rational::new(60000, 1001);
+        let source = tap("source");
+        let delay = |name: &str| {
+            Bus::local(
+                Producer::Delay {
+                    id: name.into(),
+                    ticks: 1.try_into().unwrap(),
+                },
+                Plane::Video,
+            )
+        };
+        let (first, second) = (delay("z"), delay("a"));
+        let mut graph = Graph::default();
+        graph.connect(&first, &source).unwrap();
+        graph.connect(&second, &first).unwrap();
+        for sink in [tap("left"), tap("right")] {
+            graph.connect(&sink, &second).unwrap();
+            graph.connect(&sink, &source).unwrap();
+        }
+        assert!(matches!(
+            graph.compile::<Arc<u64>>(cadence, 1),
+            Err(CompileError::HistoryBudget)
+        ));
+        let mut run = graph.compile::<Arc<u64>>(cadence, 2).unwrap();
+        let mut held = None;
+        for tick in 0..50_000_u64 {
+            if tick % 17 == 0 {
+                continue;
+            }
+            let window =
+                crate::presentation::PresentationWindow::new(tick, cadence, tick / 101).unwrap();
+            let frame = Arc::new(tick);
+            let mut calls = 0;
+            assert!(run.tick(window, |bus, inputs| {
+                calls += 1;
+                if bus == &source {
+                    return Some(Arc::clone(&frame));
+                }
+                assert!(Arc::ptr_eq(inputs.get(&source).unwrap(), &frame));
+                let expected = tick
+                    .checked_sub(2)
+                    .filter(|&t| t / 101 == tick / 101 && t % 17 != 0 && (t + 1) % 17 != 0);
+                assert_eq!(inputs.get(&second).map(|v| **v), expected);
+                if tick == 1 {
+                    held = Some(Arc::clone(&frame));
+                }
+                Some(Arc::clone(&frame))
+            }));
+            assert_eq!(calls, 3);
+            assert_eq!(Arc::strong_count(&frame), 2 + usize::from(tick == 1));
+        }
+        assert_eq!(Arc::strong_count(&held.unwrap()), 1);
     }
 
     #[test]
