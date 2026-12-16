@@ -897,6 +897,25 @@ struct AdmissionPick {
 
 #[cfg(feature = "gpu")]
 impl AdmissionPick {
+    fn place_renditions(&self, configs: &mut [EncodeConfig]) -> Result<(), PipelineError> {
+        for cfg in configs
+            .iter_mut()
+            .filter(|cfg| cfg.codec_name.ends_with("_nvenc"))
+        {
+            if !self.unobserved && self.cuda_ordinal.is_none() {
+                return Err(PipelineError::Output {
+                    kind: "encode",
+                    reason: format!(
+                        "{} needs a CUDA device but no usable GPU was admitted",
+                        cfg.codec_name
+                    ),
+                });
+            }
+            cfg.cuda_ordinal.clone_from(&self.cuda_ordinal);
+        }
+        Ok(())
+    }
+
     fn startup_paths(&self) -> (DecodePlacement, Option<multiview_compositor::GpuTarget>) {
         if self.unobserved {
             return (
@@ -958,17 +977,8 @@ type LiveIslandSlot = Arc<multiview_framestore::SwapCell<Option<Arc<LiveIsland>>
 /// software decode. A resolved target without a CUDA ordinal may still
 /// composite on that target but cannot pin hardware decode.
 ///
-/// # NVDEC pinned here; NVENC device-bind is the remaining Tier-2 item
-///
-/// The chosen device's `cuda_ordinal` is plumbed into the NVDEC (`*_cuvid`)
-/// decode open ([`StreamVideoDecoder::new_preferring_hw`] →
-/// `HwDeviceContext::create(Cuda, Some(ordinal))`), so decode co-locates with the
-/// compositor. NVENC (`*_nvenc`) encode currently opens via libav's encoder
-/// context without an explicit `hw_device_ctx` bind, so it uses the default CUDA
-/// device (ordinal 0); binding the encoder context to this same ordinal is the
-/// remaining Tier-2 item (it needs an encoder-side `hw_device_ctx` seam in
-/// `multiview-ffmpeg`'s `VideoEncoder`). Decode + composite — the bulk of the
-/// pipeline — ARE co-located on the one chosen GPU.
+/// Program-rate NVENC keys require a usable ordinal when inventory is
+/// available. Their base and live opens share the same admitted configs.
 #[cfg(feature = "gpu")]
 fn select_admission_pick(
     load_source: &dyn multiview_hal::LoadSource,
@@ -1368,6 +1378,38 @@ mod admission_target_tests {
             adapter.unwrap().pci_bus_id.as_deref(),
             Some(FakeTwoGpu::GPU1_BUS)
         );
+    }
+
+    #[test]
+    fn startup_pins_nvenc_even_when_primary_codec_is_software() {
+        let mut configs = vec![super::EncodeConfig::mpeg2(320, 240); 3];
+        configs[1].codec_name = "hevc_nvenc".into();
+        configs[2].codec_name = "h264_nvenc".into();
+        let pick = select_admission_pick(&FakeTwoGpu, 1920, 1080, Rational::new(30, 1), 4, true);
+        pick.place_renditions(&mut configs).unwrap();
+        assert_eq!(configs[0].cuda_ordinal, None);
+        for cfg in &configs[1..] {
+            assert_eq!(cfg.cuda_ordinal.as_deref(), Some("1"));
+        }
+    }
+
+    #[test]
+    fn startup_refuses_unplaced_nvenc_but_keeps_unobserved_and_software_paths() {
+        let mut configs = [super::EncodeConfig::mpeg2(320, 240)];
+        let denied = super::AdmissionPick::default();
+        denied.place_renditions(&mut configs).unwrap();
+        configs[0].codec_name = "hevc_nvenc".into();
+        let blind = select_admission_pick(
+            &NullLoadPoller::new(),
+            1920,
+            1080,
+            Rational::new(30, 1),
+            4,
+            true,
+        );
+        blind.place_renditions(&mut configs).unwrap();
+        assert!(configs[0].cuda_ordinal.is_none());
+        assert!(denied.place_renditions(&mut configs).is_err());
     }
 
     #[test]
@@ -3833,9 +3875,7 @@ impl Pipeline {
             // drive_streaming (subsequent slice); `None` keeps the muxer
             // single-stream so the existing run output is unchanged.
             audio: None,
-            // NVENC device-affinity pin (Tier-2 P1a): `None` until the admission
-            // pick threads the chosen ordinal in (separate integration); behaviour
-            // is unchanged from before the seam existed.
+            // The GPU startup decision stamps distinct rendition keys later.
             cuda_ordinal: None,
             color: Some(multiview_core::color::ColorInfo {
                 primaries: multiview_core::color::ColorPrimaries::Bt709,
@@ -6267,7 +6307,10 @@ impl Pipeline {
         let drive = {
             use multiview_compositor::backend::RunBackend;
             let load_source = crate::system_metrics::default_load_source();
-            let opens_encode_session = self.encoder.name.ends_with("_nvenc");
+            let opens_encode_session = self
+                .rendition_configs
+                .iter()
+                .any(|cfg| cfg.codec_name.ends_with("_nvenc"));
             let pick = select_admission_pick(
                 load_source.as_ref(),
                 self.layout.canvas.width,
@@ -6276,6 +6319,9 @@ impl Pipeline {
                 self.boot_picture_count(),
                 opens_encode_session,
             );
+            // Stamp before cloning into live and reformat openers, and before
+            // spawning ingest. Never partially start a known unplaceable run.
+            pick.place_renditions(&mut self.rendition_configs)?;
             let (decode, target) = pick.startup_paths();
             for plan in &mut self.ingest_plans {
                 plan.decode_placement.clone_from(&decode);

@@ -670,7 +670,7 @@ impl VideoRenditionEncoder {
         let target = config.target();
         let encoder = match device {
             Some(device) => VideoEncoder::new_on_cuda(&target, &options, device),
-            None => VideoEncoder::new_with_options(&target, &options),
+            None => VideoEncoder::new_admitted(&target, &options),
         }
         .map_err(ff)?;
         let params = StreamCodecParameters::from_encoder(&encoder);

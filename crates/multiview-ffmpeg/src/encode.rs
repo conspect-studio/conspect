@@ -139,7 +139,17 @@ impl VideoEncoder {
     /// * [`FfmpegError::Rational`] — the time-base does not fit an `AVRational`.
     /// * [`FfmpegError::OpenEncoder`] — libav rejected the configuration.
     pub fn new_with_options(target: &VideoEncodeTarget, options: &CodecOptions) -> Result<Self> {
-        Self::open(target, options, None)
+        Self::open(target, options, None, false)
+    }
+
+    /// Open an admitted host-input rendition. Unlike the legacy best-effort
+    /// constructor, never open a default-device session after a pin failure.
+    ///
+    /// # Errors
+    /// Returns the device bind or encoder open error. An unpinned target
+    /// and non-NVENC codecs retain their normal open semantics.
+    pub fn new_admitted(target: &VideoEncodeTarget, options: &CodecOptions) -> Result<Self> {
+        Self::open(target, options, None, true)
     }
 
     /// Open NVENC with CUDA inputs on an existing source device context. Host
@@ -173,13 +183,14 @@ impl VideoEncoder {
                 initial_pool_size: 0,
             },
         )?;
-        Self::open(target, options, Some(pool))
+        Self::open(target, options, Some(pool), false)
     }
 
     fn open(
         target: &VideoEncodeTarget,
         options: &CodecOptions,
         cuda_pool: Option<crate::hwframe::HwFramesContext>,
+        require_pin: bool,
     ) -> Result<Self> {
         ensure_initialized()?;
         // Leak-safe: `codec_name` is matched against a static set of LGPL codecs
@@ -220,10 +231,7 @@ impl VideoEncoder {
         // that ordinal onto the not-yet-opened encoder so encode lands on the
         // admission-selected GPU instead of defaulting to ordinal 0. The bind is
         // gated by the `_nvenc` suffix so naming an ordinal on a software codec
-        // is inert. A create/attach failure (no GPU, no such ordinal, OOM) is
-        // logged once and degraded to a default-device open — mirroring the
-        // decode-side HW->default graceful degradation, never a panic
-        // (`hw_device` then stays `None`).
+        // is inert. Only legacy callers permit a default-device retry.
         if let Some(pool) = &cuda_pool {
             pool.attach_to_encoder(&mut ctx)?;
         }
@@ -231,6 +239,7 @@ impl VideoEncoder {
             Some(ordinal) if cuda_pool.is_none() && target.codec_name.ends_with("_nvenc") => {
                 match Self::bind_nvenc_device(&mut ctx, ordinal) {
                     Ok(device) => Some(device),
+                    Err(err) if require_pin => return Err(err),
                     Err(err) => {
                         tracing::warn!(
                             codec = %target.codec_name,
