@@ -952,6 +952,27 @@ class AcceptInputEvidenceTests(unittest.TestCase):
         self.refused("back", lambda c: control(c)[1].__setitem__("down_time_ms", 1))
         self.refused("back", lambda c: control(c)[0].__setitem__("seq", 0))
 
+    def test_the_control_press_is_one_ordered_down_then_up_on_accept_after_the_case(self):
+        control = lambda c: c["control"]["events"]
+        def up_first(c):
+            down, up = control(c)
+            c["control"]["events"] = [dict(up, seq=50, before_ms=9000, after_ms=9001), dict(down, seq=51, before_ms=9010, after_ms=9011)]
+        def before_case(c):  # the case's last event happens after the control press
+            c["events"][-1].update(before_ms=20000, after_ms=20001)
+        for name in ("early", "back", "second_key"):
+            self.refused(name, up_first)
+            self.refused(name, before_case)
+            self.refused(name, lambda c: control(c)[1].__setitem__("focus", "Reject"))
+            self.refused(name, lambda c: control(c)[1].update(focus_from_ms=8000, focus_by_ms=8001))  # another bracket
+            self.refused(name, lambda c: control(c)[1].__setitem__("focus_by_ms", -1))
+            self.refused(name, lambda c: control(c)[1].__setitem__("before_ms", 9000))               # overlaps the down
+            self.refused(name, lambda c: control(c)[1].__setitem__("canceled", True))
+            self.refused(name, lambda c: control(c)[0].__setitem__("repeat", 1))
+            self.refused(name, lambda c: [e.__setitem__("down_time_ms", 1) for e in control(c)])     # pressed before the case
+            self.refused(name, lambda c: control(c).insert(1, dict(control(c)[0], key="KEYCODE_ENTER", seq=50)))
+            self.refused(name, lambda c: control(c).append(dict(control(c)[1], seq=52, key="KEYCODE_ENTER", before_ms=9020,
+                                                                after_ms=9021)))
+
     def test_the_case_set_is_exact(self):
         for cases in (input_cases()[1:], input_cases() + [input_case("valid")]):
             with self.assertRaises(cs.es.Fail):

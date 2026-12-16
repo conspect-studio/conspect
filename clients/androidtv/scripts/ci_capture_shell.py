@@ -1433,15 +1433,24 @@ def same_focus(a: dict, b: dict) -> bool:
     return (a["focus_from_ms"], a["focus_by_ms"]) == (b["focus_from_ms"], b["focus_by_ms"])
 
 
-def require_control(control, after_seq: int, where: str) -> None:
+def require_control(control, last: dict, where: str) -> None:
+    """Exactly one CENTER down then its up, wholly after the case's last event, both on Accept under one focus bracket."""
     require_typed(control if isinstance(control, dict) else {}, {"outcome": str, "events": list}, where)
     events = control["events"]
     require_events(events, where)
-    downs, ups = center_presses(events, "down"), center_presses(events, "up")
-    if (control["outcome"] != "linked" or len(events) != 2 or len(downs) != 1 or len(ups) != 1 or downs[0]["seq"] <= after_seq
-            or downs[0]["repeat"] or ups[0]["canceled"] or not same_focus(downs[0], ups[0])
-            or dwell_bounds(downs[0], where)[0] < INPUT_HOLD_MS):
-        raise cc.fail(f"{where}: no accepted control press in the same activity")
+    if control["outcome"] != "linked" or [(e["key"], e["action"]) for e in events] != [
+            ("KEYCODE_DPAD_CENTER", "down"), ("KEYCODE_DPAD_CENTER", "up")]:
+        raise cc.fail(f"{where}: not exactly one accepted CENTER down then up")
+    down, up = events
+    if (down["seq"] <= last["seq"] or down["before_ms"] < last["after_ms"] or down["down_time_ms"] < last["after_ms"]
+            or up["before_ms"] < down["after_ms"]):
+        raise cc.fail(f"{where}: the press is not wholly after the case, down before up")
+    if any(e["repeat"] or e["canceled"] for e in events):
+        raise cc.fail(f"{where}: the press is a repeat or cancelled")
+    lower = dwell_bounds(down, where)[0]
+    dwell_bounds(up, where)
+    if not same_focus(down, up) or lower < INPUT_HOLD_MS:
+        raise cc.fail(f"{where}: no accepted control press under one Accept focus after the hold")
 
 
 def require_input_case(case: dict) -> None:
@@ -1507,7 +1516,7 @@ def require_input_case(case: dict) -> None:
         if control is not None:
             raise cc.fail(f"{where}: unexpected control")
         return
-    require_control(control, events[-1]["seq"], f"{where} control")
+    require_control(control, events[-1], f"{where} control")
 
 
 def input_evidence(cases: list[dict], test_apk_sha256: str) -> dict:
