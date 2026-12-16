@@ -9,7 +9,7 @@ use multiview_core::{
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Fixed representation of one history writer. A format change needs a new plan.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PictureFormat {
     /// Even pixel width.
     pub width: u32,
@@ -76,15 +76,48 @@ pub struct HistoryWork {
     pub incompatible: u64,
 }
 
-struct Store {
+/// Fixed detached payload pool for a single writer. Reader references never
+/// retain a decoder lease or converted input ring. Construct off clock.
+pub struct PicturePool {
     format: PictureFormat,
     frames: Vec<Arc<Nv12Image>>,
     last: Option<usize>,
     work: HistoryWork,
 }
 
-impl Store {
-    fn commit(&mut self, src: &Nv12Image) -> Option<Arc<Nv12Image>> {
+impl PicturePool {
+    /// Refuse invalid sizes, empty pools and reservations exceeding `budget`.
+    #[must_use]
+    pub fn reserve(format: PictureFormat, count: usize, budget: usize) -> Option<Self> {
+        let reserved_bytes = format.bytes()?.checked_mul(count)?;
+        if count == 0 || reserved_bytes > budget {
+            return None;
+        }
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(count).ok()?;
+        for _ in 0..count {
+            frames.push(format.allocate()?);
+        }
+        Some(Self {
+            format,
+            frames,
+            last: None,
+            work: HistoryWork {
+                reserved_bytes,
+                ..HistoryWork::default()
+            },
+        })
+    }
+
+    /// Snapshot of work for this pool only.
+    #[must_use]
+    pub fn work(&self) -> HistoryWork {
+        self.work
+    }
+
+    /// Reuse an unchanged publication or copy once into an exclusive spare.
+    /// Missing is a gap, never permission to return a different publication.
+    pub fn commit(&mut self, src: &Nv12Image) -> Option<Arc<Nv12Image>> {
         if src.width != self.format.width
             || src.height != self.format.height
             || src.color != self.format.color
@@ -130,7 +163,7 @@ impl Store {
 /// history. No growth, decoder retention, waiting or locks in the store path.
 pub struct PictureHistory {
     run: Execution<Arc<Nv12Image>>,
-    stores: BTreeMap<Bus, Store>,
+    stores: BTreeMap<Bus, PicturePool>,
 }
 
 impl PictureHistory {
@@ -177,22 +210,9 @@ impl PictureHistory {
         })?;
         let mut stores = BTreeMap::new();
         for (writer, (format, count, reserved_bytes)) in plans {
-            let frames = (0..count)
-                .map(|_| format.allocate())
-                .collect::<Option<Vec<_>>>()
+            let pool = PicturePool::reserve(format, count, reserved_bytes)
                 .ok_or(CompileError::HistoryBytes)?;
-            stores.insert(
-                writer.clone(),
-                Store {
-                    format,
-                    frames,
-                    last: None,
-                    work: HistoryWork {
-                        reserved_bytes,
-                        ..HistoryWork::default()
-                    },
-                },
-            );
+            stores.insert(writer.clone(), pool);
         }
         Ok(Self { run, stores })
     }

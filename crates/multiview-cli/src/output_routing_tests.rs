@@ -14,6 +14,62 @@ use std::sync::atomic::AtomicUsize;
 const CADENCE: Rational = Rational::new(5, 1);
 
 #[test]
+fn formatted_delay_is_exact_shared_and_does_not_pin_the_producer() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let meter = Arc::new(FormattedMeter::default());
+    let tap = FormattedTap::new(&meter);
+    let mut image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let bytes = 64 * 32 * 3 / 2 * 4;
+    assert!(tap.subscribe_delay(format, 0, bytes).is_none());
+    assert!(tap.subscribe_delay(format, 2, bytes - 1).is_none());
+    let feed = tap.subscribe_delay(format, 2, bytes).unwrap();
+    let sibling = tap.clone().subscribe_delay(format, 2, bytes).unwrap();
+    assert!(tap.subscribe_delay(format, 1, bytes).is_none());
+    let mut held = Vec::new();
+    for tick in 0..10_000 {
+        Arc::get_mut(&mut image)
+            .unwrap()
+            .planes_mut()
+            .0
+            .fill(u8::try_from(tick % 200).unwrap());
+        meter.record(&BakedTick {
+            tick,
+            canvas: image.clone(),
+        });
+        assert_eq!(Arc::strong_count(&image), 1);
+        if tick < 2 {
+            assert!(feed.at(tick).is_none());
+            continue;
+        }
+        if tick < 6 {
+            let frame = feed.at(tick).unwrap();
+            assert_eq!(u64::from(frame.y_plane()[0]), tick - 2);
+            assert!(Arc::ptr_eq(&frame, &sibling.at(tick).unwrap()));
+            held.push(frame);
+        } else {
+            assert!(feed.at(tick).is_none());
+        }
+    }
+    assert!(feed.work().unwrap().exhausted > 0);
+    assert_eq!(feed.work().unwrap().reserved_bytes, bytes);
+    drop(held);
+    meter.record(&BakedTick {
+        tick: 10_000,
+        canvas: image,
+    });
+    assert!(feed.at(10_001).is_none());
+    assert!(feed.at(10_002).is_some());
+    drop(meter);
+    assert!(feed.at(10_002).is_none());
+}
+
+#[test]
 fn formatted_picture_request_borrows_one_submission_without_pinning_the_ring_at_idle() {
     let meter = Arc::new(FormattedMeter::default());
     let tap = FormattedTap::new(&meter);

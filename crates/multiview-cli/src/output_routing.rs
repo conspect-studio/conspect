@@ -456,6 +456,9 @@ impl WorkSlot {
 }
 
 pub use multiview_control::output_routing::FormattedVideo;
+#[path = "formatted_delay.rs"]
+mod formatted_delay;
+pub use formatted_delay::FormattedDelay;
 
 #[derive(Debug, Default)]
 pub(crate) struct FormattedMeter {
@@ -463,6 +466,7 @@ pub(crate) struct FormattedMeter {
     tick: AtomicU64,
     dimensions: AtomicU64,
     requested: AtomicBool,
+    delay: formatted_delay::Publisher,
     reader: std::sync::Mutex<std::sync::Weak<std::sync::OnceLock<BakedTick>>>,
 }
 
@@ -476,6 +480,7 @@ impl FormattedMeter {
             Ordering::SeqCst,
         );
         self.sequence.fetch_add(1, Ordering::SeqCst);
+        self.delay.offer(item);
         if self.requested.load(Ordering::Acquire) {
             // Contention simply defers the optional sample. Never execute
             // consumer code, wait for a reader, or allocate a picture here.
