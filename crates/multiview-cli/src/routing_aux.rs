@@ -51,6 +51,9 @@ use multiview_config::{OutputBus, OutputFit, VideoFeed};
 #[cfg(test)]
 use multiview_control::preview::WallCell;
 use multiview_core::color::ColorInfo;
+use multiview_core::fabric::{Bus, CompileError, Execution, Graph, Plane, Producer, Tap};
+use multiview_core::presentation::PresentationWindow;
+use multiview_core::time::Rational;
 use multiview_engine::AuxTick;
 use multiview_framestore::{SwapCell, TileStore};
 
@@ -380,6 +383,8 @@ pub struct RoutingAuxHandle {
 
 /// Everything the aux thread reads.
 pub struct AuxInputs {
+    /// Exact program cadence. The rounded back-off threshold is not a clock.
+    pub cadence: Rational,
     /// Ticks from the clock.
     pub rx: Receiver<AuxTick>,
     /// The active feeds.
@@ -596,6 +601,8 @@ fn run(inputs: &AuxInputs, failed: &AtomicBool, halved: &AtomicBool) {
 
 #[derive(Default)]
 struct AuxState {
+    source_plan: Option<SourcePlan>,
+    last_window: Option<u64>,
     /// Exactly one observation per source in this aux tick, including absence.
     /// Distinct from post-bake M/E stores, which publish later in this tick.
     samples: TickSamples,
@@ -825,13 +832,64 @@ struct FeedState {
     bake: Option<crate::aux_overlays::LayoutOverlayBake>,
 }
 
+/// The first graph partition: source or dynamic preview selection -> requested
+/// video representations. A missing picture still carries source identity for
+/// the generation fence. Layout-backed selections are finished after bake.
+struct SourcePlan {
+    run: Execution<(Arc<str>, Option<Arc<Nv12Image>>)>,
+    names: HashMap<String, Arc<str>>,
+    destinations: HashMap<Arc<str>, usize>,
+}
+
+impl SourcePlan {
+    fn compile(feeds: &[AuxFeed], cadence: Rational) -> Result<Self, CompileError> {
+        let mut graph = Graph::default();
+        let mut names = HashMap::new();
+        let mut destinations = HashMap::new();
+        for (index, feed) in feeds.iter().enumerate() {
+            let producer = match &feed.bus {
+                PictureBus::Source(id) => {
+                    names
+                        .entry(id.clone())
+                        .or_insert_with(|| Arc::from(id.as_str()));
+                    Producer::Source { id: id.clone() }
+                }
+                PictureBus::Preview => Producer::Mixer {
+                    id: "preview".into(),
+                },
+                _ => continue,
+            };
+            let root = Bus::local(producer, Plane::Video);
+            let mut fit = root.clone();
+            fit.tap = Tap::Derived {
+                key: feed.key.to_string(),
+            };
+            graph.connect(&fit, &root)?;
+            destinations.insert(Arc::clone(&feed.key), index);
+        }
+        Ok(Self {
+            run: graph.compile(cadence, 0)?,
+            names,
+            destinations,
+        })
+    }
+}
+
 impl AuxState {
-    fn update_demand(&mut self, feeds: &Arc<Vec<AuxFeed>>, me: Option<&Arc<Vec<MeLayoutCompose>>>) {
+    fn update_demand(
+        &mut self,
+        feeds: &Arc<Vec<AuxFeed>>,
+        me: Option<&Arc<Vec<MeLayoutCompose>>>,
+        cadence: Rational,
+    ) -> Result<(), CompileError> {
         let changed = self
             .feeds_seen
             .as_ref()
             .is_none_or(|seen| !Arc::ptr_eq(seen, feeds));
         if changed {
+            // Compile only on revision changes, on routing-aux, never on the
+            // program clock. Never execute an old plan against new slots.
+            self.source_plan = Some(SourcePlan::compile(feeds, cadence)?);
             // Rare (a take or a close): forget state of feeds no longer active.
             self.per_feed
                 .retain(|key, _| feeds.iter().any(|f| f.key == *key));
@@ -897,48 +955,64 @@ impl AuxState {
                 }
             }
         }
+        Ok(())
     }
 
     fn tick(&mut self, inputs: &AuxInputs, tick: AuxTick) {
+        if self.last_window.is_some_and(|last| last >= tick.index) {
+            return;
+        }
+        let Some(window) = PresentationWindow::new(tick.index, inputs.cadence, 0) else {
+            return;
+        };
         let feeds = inputs.feeds.load();
         let me = inputs.me_layouts.as_ref().map(|set| set.load());
-        self.update_demand(&feeds, me.as_ref());
+        if let Err(error) = self.update_demand(&feeds, me.as_ref(), inputs.cadence) {
+            tracing::error!(%error, "invalid aux video graph");
+            return;
+        }
         // Latch preview once across all output formats. A layout bus is an
         // edge from this tick's M/E render, not a one-tick frame store.
         let preview = inputs.preview_selection.as_ref().and_then(|s| s.load());
         let mut delayed_reads = false;
-        for feed in feeds.iter() {
-            let source: Arc<str> = match &feed.bus {
-                // Program and Clean come from the bake consumer, never here.
-                PictureBus::Program | PictureBus::Clean | PictureBus::Layout(_) => continue,
-                PictureBus::Source(id) => match self.per_feed.get(&feed.key) {
-                    Some(FeedState {
-                        source: Some(s), ..
-                    }) => Arc::clone(s),
-                    _ => Arc::from(id.as_str()),
-                },
-                PictureBus::Preview => match &preview {
-                    Some(id) => Arc::clone(id),
-                    None => continue,
-                },
+        let Some(mut plan) = self.source_plan.take() else {
+            return;
+        };
+        let accepted = plan.run.tick(window, |bus, dependencies| {
+            let Tap::Derived { key } = &bus.tap else {
+                let source = match &bus.producer {
+                    Producer::Source { id } => plan.names.get(id)?,
+                    Producer::Mixer { .. } => preview.as_ref()?,
+                    _ => return None,
+                };
+                let frame = if source.starts_with("layout:") && me.is_some() {
+                    delayed_reads = true;
+                    None
+                } else {
+                    self.samples.observe(source, inputs, tick).frame().cloned()
+                };
+                return Some((Arc::clone(source), frame));
             };
+            let feed = feeds.get(*plan.destinations.get(key.as_str())?)?;
+            let (source, frame) = dependencies.iter().next()?.1?;
             // A switch through a temporarily missing input still fences the
             // generation when the old input is selected again.
             let entry = self.per_feed.entry(Arc::clone(&feed.key)).or_default();
-            if entry.source.as_ref() != Some(&source) {
+            if entry.source.as_ref() != Some(source) {
                 entry.generation = entry.generation.wrapping_add(1);
-                entry.source = Some(Arc::clone(&source));
+                entry.source = Some(Arc::clone(source));
                 entry.registration = None;
             }
-            if source.starts_with("layout:") && me.is_some() {
-                delayed_reads = true;
-                continue;
-            }
-            let read = self.samples.observe(&source, inputs, tick);
-            if let Some(tile) = read.frame() {
+            if let Some(tile) = frame {
                 self.publish_input(inputs, tick, feed, tile);
             }
+            None
+        });
+        self.source_plan = Some(plan);
+        if !accepted {
+            return;
         }
+        self.last_window = Some(tick.index);
         self.fitted.retain(|_, frame| frame.tick == tick.index);
         // Resolve source fits first regardless of route insertion order. Only
         // this tick's successful fits may participate in a layout render.
@@ -1744,6 +1818,7 @@ mod tests {
                 background: [16, 128, 128],
             },
             program_lateness: None,
+            cadence: Rational::new(30_000, 1001),
             tick_ns: 0,
             me_layouts: None,
             #[cfg(feature = "overlay")]
@@ -1811,6 +1886,7 @@ mod tests {
                 background: [16, 128, 128],
             },
             program_lateness: None,
+            cadence: Rational::new(30_000, 1001),
             tick_ns: 0,
             me_layouts: Some(Arc::clone(&set)),
             #[cfg(feature = "overlay")]
@@ -1901,6 +1977,7 @@ mod tests {
                 background: [16, 128, 128],
             },
             program_lateness: None,
+            cadence: Rational::new(30_000, 1001),
             tick_ns: 0,
             me_layouts: Some(Arc::clone(set)),
             #[cfg(feature = "overlay")]
@@ -1964,6 +2041,40 @@ mod tests {
         state.tick(&inputs, tick(2));
         assert_eq!(count.load(Ordering::Relaxed), 3);
         assert_eq!(source.slot.latest.load().unwrap().tick, 1);
+    }
+
+    #[test]
+    fn aux_revision_swap_cannot_replay_a_completed_window_or_regress_a_live_slot() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        cam.publish(gradient(1920, 1080, canvas().color), tick(0).pts);
+        let stores: StoreLookup = Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Some(Arc::clone(&cam))
+        });
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let source = AuxFeed::new(PictureBus::Source("cam".into()));
+        let small = AuxFeed::with_format(
+            PictureBus::Source("cam".into()),
+            Some(AuxFormat::new(320, 180, OutputFit::default())),
+        );
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(rx, vec![source.clone()], stores, None, &set);
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(4));
+        state.tick(&inputs, tick(4));
+        inputs
+            .feeds
+            .store(Arc::new(vec![source.clone(), small.clone()]));
+        state.tick(&inputs, tick(3));
+        state.tick(&inputs, tick(4));
+        assert_eq!(source.slot.work().unwrap().published, 1);
+        assert!(small.slot.latest.load().is_none());
+        state.tick(&inputs, tick(8));
+        assert_eq!(source.slot.work().unwrap().published, 2);
+        assert_eq!(small.slot.work().unwrap().tick, 8);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -2934,6 +3045,7 @@ codec = "h264"
                 background: [16, 128, 128],
             },
             program_lateness: None,
+            cadence: Rational::new(30_000, 1001),
             tick_ns: 0,
             me_layouts: None,
             overlays: Some(crate::aux_overlays::AuxOverlayInputs {
@@ -3024,6 +3136,7 @@ codec = "h264"
             canvas: canvas(),
             layout_canvas: fx::spec(1920, 1080),
             program_lateness: None,
+            cadence: Rational::new(30_000, 1001),
             tick_ns: 0,
             me_layouts: None,
             overlays: Some(crate::aux_overlays::AuxOverlayInputs {

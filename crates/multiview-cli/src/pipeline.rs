@@ -4580,6 +4580,7 @@ impl Pipeline {
         #[cfg(feature = "overlay")]
         let (aux_overlays, aux_signals) = self.aux_overlay_inputs(aux_tx.active_flag());
         let aux = crate::routing_aux::spawn_routing_aux(crate::routing_aux::AuxInputs {
+            cadence: self.encode_cfg.cadence,
             rx: aux_rx,
             feeds: Arc::clone(&feeds),
             stores: Arc::clone(&stores),
