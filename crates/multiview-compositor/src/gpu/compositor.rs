@@ -431,6 +431,14 @@ impl GpuCompositor {
         self.pool.lock().map_or(0, |p| p.alloc_count())
     }
 
+    /// Cumulative source-plane payload passed to `Queue::write_texture`.
+    /// Includes fill Y/UV, straight alpha and key luma. Excludes uniforms,
+    /// overlay images, readback, and backend staging or driver padding.
+    #[must_use]
+    pub fn gpu_upload_bytes(&self) -> u64 {
+        self.pool.lock().map_or(0, |pool| pool.tile_upload_bytes)
+    }
+
     /// Composite a back-to-front stack of [`Tile`]s onto a `canvas_w x
     /// canvas_h` NV12 output, running the full fixed-order pipeline on the GPU.
     ///
@@ -946,6 +954,10 @@ impl GpuCompositor {
             y_array,
             uv_array,
             a_array,
+            y_uploads,
+            uv_uploads,
+            a_uploads,
+            tile_upload_bytes,
             canvas_lin,
             comp_uniform,
             tile_buf,
@@ -995,7 +1007,7 @@ impl GpuCompositor {
             height: max_h / 2,
             layers: MAX_TILES,
         };
-        let y_tex = SurfacePool::grow_texture(y_array, alloc_count, y_need, |d| {
+        let y_tex = SurfacePool::grow_texture(y_array, alloc_count, y_uploads, y_need, |d| {
             tile_plane_texture(
                 device,
                 "multiview tile Y planes",
@@ -1007,7 +1019,7 @@ impl GpuCompositor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..wgpu::TextureViewDescriptor::default()
         });
-        let uv_tex = SurfacePool::grow_texture(uv_array, alloc_count, uv_need, |d| {
+        let uv_tex = SurfacePool::grow_texture(uv_array, alloc_count, uv_uploads, uv_need, |d| {
             tile_plane_texture(
                 device,
                 "multiview tile UV planes",
@@ -1023,14 +1035,20 @@ impl GpuCompositor {
         // Straight R8 alpha array (ADR-0058): grow-only on the max ALPHA-tile
         // extent + alpha-tile count; a 1x1x1 placeholder while every tile is
         // opaque (the bind group must be complete, the shader never samples it).
-        let a_tex = SurfacePool::grow_texture(a_array, alloc_count, alpha_array_need(tiles), |d| {
-            tile_plane_texture(
-                device,
-                "multiview tile alpha planes",
-                d,
-                wgpu::TextureFormat::R8Unorm,
-            )
-        });
+        let a_tex = SurfacePool::grow_texture(
+            a_array,
+            alloc_count,
+            a_uploads,
+            alpha_array_need(tiles),
+            |d| {
+                tile_plane_texture(
+                    device,
+                    "multiview tile alpha planes",
+                    d,
+                    wgpu::TextureFormat::R8Unorm,
+                )
+            },
+        );
         // Explicit `D2Array`: the 1-layer placeholder's default view would be `D2`
         // and fail the bind-group layout (caught on a real adapter).
         let a_array_view = a_tex.create_view(&wgpu::TextureViewDescriptor {
@@ -1038,61 +1056,75 @@ impl GpuCompositor {
             ..wgpu::TextureViewDescriptor::default()
         });
 
-        // --- upload each tile's NV12 (+ alpha, when present) planes ----------
-        for (params, tile) in tile_params.iter().zip(tiles) {
-            if let (Some(layer), Some(alpha)) = (params.alpha_layer(), tile.image.alpha_plane()) {
-                write_tile_plane(
-                    queue,
-                    a_tex,
-                    layer,
-                    tile.image.width(),
-                    tile.image.height(),
-                    1,
-                    alpha,
-                );
-            }
-        }
-        for (layer, tile) in tiles.iter().enumerate() {
+        // Track the actual physical layer written, not the source's logical
+        // tile index. A key can overwrite a former fill Y layer (and vice versa),
+        // while alpha layers can move independently as opaque tiles come/go.
+        for (index, ((params, key), tile)) in tile_params
+            .iter()
+            .zip(key_params.iter())
+            .zip(tiles)
+            .enumerate()
+        {
             let img = tile.image;
-            let layer_u32 = u32::try_from(layer)
+            let layer = u32::try_from(index)
                 .map_err(|_| Error::GpuLimit("tile layer overflows u32".to_owned()))?;
-            write_tile_plane(
-                queue,
-                y_tex,
-                layer_u32,
-                img.width(),
-                img.height(),
-                1,
-                img.y_plane(),
-            );
-            write_tile_plane(
-                queue,
-                uv_tex,
-                layer_u32,
-                img.width() / 2,
-                img.height() / 2,
-                2,
-                img.uv_plane(),
-            );
-        }
-        // Key sources: only their Y plane (the matte reads luma only), into
-        // the layer `KeyParams::build` recorded (after the fill layers).
-        for (kp, tile) in key_params.iter().zip(tiles) {
-            if let (Some(layer), Some(src)) = (
-                kp.key_layer(),
-                tile.key
-                    .as_ref()
-                    .and_then(crate::key::TileKey::signal_source),
-            ) {
+            if y_uploads.needs_upload(layer, img) {
                 write_tile_plane(
                     queue,
                     y_tex,
                     layer,
-                    src.width(),
-                    src.height(),
+                    img.width(),
+                    img.height(),
                     1,
-                    src.y_plane(),
+                    img.y_plane(),
+                    tile_upload_bytes,
                 );
+            }
+            if uv_uploads.needs_upload(layer, img) {
+                write_tile_plane(
+                    queue,
+                    uv_tex,
+                    layer,
+                    img.width() / 2,
+                    img.height() / 2,
+                    2,
+                    img.uv_plane(),
+                    tile_upload_bytes,
+                );
+            }
+            if let (Some(layer), Some(alpha)) = (params.alpha_layer(), img.alpha_plane()) {
+                if a_uploads.needs_upload(layer, img) {
+                    write_tile_plane(
+                        queue,
+                        a_tex,
+                        layer,
+                        img.width(),
+                        img.height(),
+                        1,
+                        alpha,
+                        tile_upload_bytes,
+                    );
+                }
+            }
+            // The matte uses key luma only. Its physical layer is after fill.
+            if let (Some(layer), Some(src)) = (
+                key.key_layer(),
+                tile.key
+                    .as_ref()
+                    .and_then(crate::key::TileKey::signal_source),
+            ) {
+                if y_uploads.needs_upload(layer, src) {
+                    write_tile_plane(
+                        queue,
+                        y_tex,
+                        layer,
+                        src.width(),
+                        src.height(),
+                        1,
+                        src.y_plane(),
+                        tile_upload_bytes,
+                    );
+                }
             }
         }
 
@@ -1634,6 +1666,7 @@ fn pack_params(
 }
 
 /// Upload one NV12 plane into a layer of a texture array.
+#[allow(clippy::too_many_arguments)] // one explicit texture write and its payload counter
 fn write_tile_plane(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
@@ -1642,6 +1675,7 @@ fn write_tile_plane(
     height: u32,
     bytes_per_px: u32,
     data: &[u8],
+    uploaded_bytes: &mut u64,
 ) {
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -1666,6 +1700,7 @@ fn write_tile_plane(
             depth_or_array_layers: 1,
         },
     );
+    *uploaded_bytes = uploaded_bytes.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
 }
 
 /// Build a pooled tile-plane texture-array (`R8Unorm` Y or `Rg8Unorm` UV) at

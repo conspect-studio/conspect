@@ -152,6 +152,37 @@ impl Keyed for CachedBuffer {
     }
 }
 
+// The bounded texture-layer count fits even the smallest supported usize.
+const _: () = assert!(MAX_TILES <= 65_535);
+#[allow(clippy::as_conversions)] // const widening/narrowing is bounded above
+const UPLOAD_LAYERS: usize = MAX_TILES as usize;
+
+/// One identity per physical array layer. Fill and key share the Y cache;
+/// alpha slots are compacted separately. Entries never own host pixels.
+#[derive(Debug)]
+pub(crate) struct PlaneUploads([Option<std::num::NonZeroU64>; UPLOAD_LAYERS]);
+
+impl Default for PlaneUploads {
+    fn default() -> Self {
+        Self([None; UPLOAD_LAYERS])
+    }
+}
+
+impl PlaneUploads {
+    pub(crate) fn invalidate(&mut self) {
+        self.0.fill(None);
+    }
+
+    pub(crate) fn needs_upload(&mut self, layer: u32, image: &crate::pipeline::Nv12Image) -> bool {
+        let Some(slot) = usize::try_from(layer).ok().and_then(|n| self.0.get_mut(n)) else {
+            return true;
+        };
+        let id = image.publication_id();
+        let previous = std::mem::replace(slot, id);
+        id.is_none() || previous != id
+    }
+}
+
 /// The run-stable GPU resource pool owned by the compositor. Every field is
 /// allocated lazily on first use (or first use at a given size) and reused
 /// thereafter; nothing here is freed-and-reallocated per tick.
@@ -164,6 +195,12 @@ pub(crate) struct SurfacePool {
     /// `&mut slot` in one statement, which a `self.counter()` accessor — aliasing
     /// the whole pool — could not).
     pub(crate) alloc_count: AtomicU64,
+
+    /// Actual payload bytes submitted by tile/key plane writes to the queue.
+    pub(crate) tile_upload_bytes: u64,
+    pub(crate) y_uploads: PlaneUploads,
+    pub(crate) uv_uploads: PlaneUploads,
+    pub(crate) a_uploads: PlaneUploads,
 
     // --- tile upload arrays (grow-only on dims, always MAX_TILES layers) -----
     /// Tile Y planes (`R8Unorm` texture-array).
@@ -251,6 +288,7 @@ impl SurfacePool {
     pub(crate) fn grow_texture<'a, F>(
         slot: &'a mut Option<CachedTexture>,
         counter: &AtomicU64,
+        uploads: &mut PlaneUploads,
         need: Dim3,
         make: F,
     ) -> &'a wgpu::Texture
@@ -269,9 +307,12 @@ impl SurfacePool {
                 .as_ref()
                 .map_or(need.layers, |c| c.dim.layers.max(need.layers)),
         };
-        &ensure_cached(slot, counter, need, build, fits, |d| CachedTexture {
-            dim: d,
-            texture: make(d),
+        &ensure_cached(slot, counter, need, build, fits, |d| {
+            uploads.invalidate();
+            CachedTexture {
+                dim: d,
+                texture: make(d),
+            }
         })
         .texture
     }
@@ -674,4 +715,29 @@ mod tests {
             "a larger request grows once"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn publication_cache_tracks_physical_layers_and_texture_reset() -> crate::error::Result<()> {
+    use crate::pipeline::{CanvasColor, Nv12Image};
+    let tag = CanvasColor::default().output_tag();
+    let a = Nv12Image::solid(8, 8, 100, 128, 128, tag)?;
+    let mut b = a.clone();
+    b.planes_mut().0.fill(130);
+    let mut y = PlaneUploads::default();
+    let mut uv = PlaneUploads::default();
+    assert!(y.needs_upload(0, &a));
+    assert!(uv.needs_upload(0, &a));
+    assert!(!y.needs_upload(0, &a.clone()));
+    assert!(y.needs_upload(1, &b));
+    assert!(!y.needs_upload(1, &b));
+    // Fill/key remap overwrites the same physical luma layer.
+    assert!(y.needs_upload(1, &a));
+    assert!(y.needs_upload(1, &b));
+    y.invalidate();
+    assert!(y.needs_upload(0, &a));
+    assert!(y.needs_upload(1, &b));
+    assert!(!uv.needs_upload(0, &a));
+    Ok(())
 }
