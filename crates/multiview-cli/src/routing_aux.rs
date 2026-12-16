@@ -596,6 +596,9 @@ fn run(inputs: &AuxInputs, failed: &AtomicBool, halved: &AtomicBool) {
 
 #[derive(Default)]
 struct AuxState {
+    /// Exactly one observation per source in this aux tick, including absence.
+    /// Distinct from post-bake M/E stores, which publish later in this tick.
+    samples: TickSamples,
     /// Last tick's physical fits. No source reference (even a Weak would
     /// deny exclusive mutation of reusable decoder slots). The weak output
     /// targets the publication wrapper, not a mutable ring image.
@@ -624,6 +627,27 @@ struct AuxState {
     /// set), never per tick.
     #[cfg(feature = "overlay")]
     me_bound: MeBound,
+}
+
+#[derive(Default)]
+struct TickSamples(HashMap<Arc<str>, multiview_framestore::TileRead<Nv12Image>>);
+
+impl TickSamples {
+    fn observe(
+        &mut self,
+        id: &Arc<str>,
+        inputs: &AuxInputs,
+        tick: AuxTick,
+    ) -> multiview_framestore::TileRead<Nv12Image> {
+        self.0
+            .entry(Arc::clone(id))
+            .or_insert_with(|| {
+                (inputs.stores)(id).map_or(multiview_framestore::TileRead::NoSignal, |store| {
+                    store.read_at(tick.pts)
+                })
+            })
+            .clone()
+    }
 }
 
 struct SharedLayoutRender {
@@ -904,9 +928,8 @@ impl AuxState {
                 delayed_reads = true;
                 continue;
             }
-            if let Some(store) = (inputs.stores)(&source) {
-                self.publish_input(inputs, tick, feed, &store);
-            }
+            let read = self.samples.observe(&source, inputs, tick);
+            self.publish_input(inputs, tick, feed, &read);
         }
         self.fitted.retain(|_, frame| frame.tick == tick.index);
         // Resolve source fits first regardless of route insertion order. Only
@@ -919,8 +942,11 @@ impl AuxState {
         if let Some(set) = &me {
             self.compose_me_layouts(inputs, tick, set);
         }
+        // Release the sampled decoder surfaces before any overlay work. Keep
+        // only the map allocation, bounded by the largest active source set.
+        self.samples.0.clear();
         #[cfg(feature = "overlay")]
-        self.bake_layouts(inputs, tick);
+        self.bake_layouts(inputs, tick, preview.as_deref());
         if let Some(set) = me.filter(|_| delayed_reads) {
             // Read only the exact store in the captured registry. A concurrent
             // replacement must not substitute an uncomposed layout revision.
@@ -934,7 +960,7 @@ impl AuxState {
                     continue;
                 };
                 if let Some(layout) = set.iter().find(|l| l.key.as_ref() == id) {
-                    self.publish_input(inputs, tick, feed, &layout.store);
+                    self.publish_input(inputs, tick, feed, &layout.store.read_at(tick.pts));
                 }
             }
         }
@@ -948,12 +974,11 @@ impl AuxState {
         inputs: &AuxInputs,
         tick: AuxTick,
         feed: &AuxFeed,
-        store: &TileStore<Nv12Image>,
+        read: &multiview_framestore::TileRead<Nv12Image>,
     ) {
         let Some(entry) = self.per_feed.get_mut(&feed.key) else {
             return;
         };
-        let read = store.read_at(tick.pts);
         let Some(tile) = read.frame() else {
             return; // never live: publish nothing (hold)
         };
@@ -1004,7 +1029,7 @@ impl AuxState {
     /// propagates out of the scope, so `run`'s `catch_unwind` raises
     /// `failed` (§4.4).
     #[cfg(feature = "overlay")]
-    fn bake_layouts(&mut self, inputs: &AuxInputs, tick: AuxTick) {
+    fn bake_layouts(&mut self, inputs: &AuxInputs, tick: AuxTick, preview: Option<&str>) {
         if self.pending.is_empty() {
             return;
         }
@@ -1013,8 +1038,6 @@ impl AuxState {
             .as_ref()
             .map(|o| o.signals.load())
             .unwrap_or_default();
-        let preview = inputs.preview_selection.as_ref().and_then(|s| s.load());
-        let preview = preview.as_deref();
         let signals = signals.as_ref();
         let tally = MeTally {
             signals,
@@ -1031,6 +1054,7 @@ impl AuxState {
                 signals,
                 tally,
             ));
+            item.canvas.release_probe_frames();
         };
         if let Some((first, rest)) = self.pending.split_first_mut() {
             if rest.is_empty() {
@@ -1191,11 +1215,10 @@ impl AuxState {
                 canvas.note_shared_render();
                 Arc::clone(&render.picture)
             } else {
-                let Some(picture) =
-                    canvas.compose_with_fits(&inputs.stores, tick.pts, |tile, w, h| {
-                        cell_fit(&self.fitted, tile, w, h)
-                    })
-                else {
+                let Some(picture) = canvas.compose_with_fits(
+                    |id| self.samples.observe(id, inputs, tick),
+                    |tile, w, h| cell_fit(&self.fitted, tile, w, h),
+                ) else {
                     continue; // every buffer in use downstream: the store holds
                 };
                 if self.shared_ids.contains(cache_key) {
@@ -1289,9 +1312,10 @@ impl AuxState {
             Arc::clone(&render.picture)
         } else {
             let before = canvas.counters();
-            let Some(picture) = canvas.compose_with_fits(&inputs.stores, tick.pts, |tile, w, h| {
-                cell_fit(&self.fitted, tile, w, h)
-            }) else {
+            let Some(picture) = canvas.compose_with_fits(
+                |id| self.samples.observe(id, inputs, tick),
+                |tile, w, h| cell_fit(&self.fitted, tile, w, h),
+            ) else {
                 return;
             };
             feed.slot.record_layout(before, canvas.counters());
@@ -1856,6 +1880,64 @@ mod tests {
             #[cfg(feature = "overlay")]
             overlays: None,
         }
+    }
+
+    #[test]
+    fn one_source_observation_per_tick_including_misses_across_preview_layouts_and_routes() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = Arc::clone(&count);
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let frame = Arc::new(gradient(1920, 1080, canvas().color));
+        cam.publish_arc(Arc::clone(&frame), tick(0).pts);
+        let stores: StoreLookup = Arc::new(move |id| {
+            assert_eq!(id, "cam");
+            (reads.fetch_add(1, Ordering::Relaxed) == 1).then(|| Arc::clone(&cam))
+        });
+        let me = Arc::new(TileStore::<Nv12Image>::with_defaults("layout:other"));
+        let mut other = (*wall_body(
+            1,
+            vec![cell(0., 0., 0.5, 1., "cam"), cell(0.5, 0., 0.5, 1., "cam")],
+        ))
+        .clone();
+        other.id = "other".into();
+        let set = Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
+            key: Arc::from("layout:other"),
+            body: Arc::new(other),
+            store: Arc::clone(&me),
+        }]));
+        let preview = Arc::new(SwapCell::new(Some(Arc::from("cam"))));
+        let pvw = AuxFeed::new(PictureBus::Preview);
+        let source = AuxFeed::new(PictureBus::Source("cam".into()));
+        let wall = AuxFeed::new(PictureBus::Layout(LayoutRef::new(wall_body(
+            1,
+            vec![cell(0., 0., 1., 1., "cam")],
+        ))));
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(
+            rx,
+            vec![source.clone(), pvw.clone(), wall.clone()],
+            stores,
+            Some(preview),
+            &set,
+        );
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(0));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(source.slot.latest.load().is_none() && pvw.slot.latest.load().is_none());
+        state.tick(&inputs, tick(1));
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        for feed in [&source, &pvw, &wall] {
+            let current = feed.slot.latest.load().unwrap();
+            assert_eq!(current.tick, 1);
+            assert!(Arc::ptr_eq(&frame, &current.frame));
+        }
+        let current = me.read_at(tick(1).pts);
+        let y = current.frame().unwrap().y_plane();
+        assert_eq!(y.get(..960), y.get(960..1920));
+        assert!(y.iter().any(|&sample| sample != 16));
+        state.tick(&inputs, tick(2));
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert_eq!(source.slot.latest.load().unwrap().tick, 1);
     }
 
     #[test]

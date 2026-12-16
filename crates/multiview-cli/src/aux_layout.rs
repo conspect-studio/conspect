@@ -275,6 +275,12 @@ impl LayoutCanvas {
         &self.frames
     }
 
+    /// Release decoder references after the bake without disabling next tick's probes.
+    #[cfg(feature = "overlay")]
+    pub(crate) fn release_probe_frames(&mut self) {
+        self.frames.clear();
+    }
+
     fn slate(&mut self, policy: FailoverSlate) -> Option<Arc<Nv12Image>> {
         if let Some(image) = self.slates.get(&policy) {
             return Some(Arc::clone(image));
@@ -335,15 +341,21 @@ impl LayoutCanvas {
     /// buffer is still in use downstream). Never blocks: one `read_at` per
     /// bound cell and integer copies into a reused buffer.
     pub fn compose(&mut self, stores: &StoreLookup, pts: MediaTime) -> Option<Arc<Nv12Image>> {
-        self.compose_with_fits(stores, pts, |_, _, _| None)
+        self.compose_with_fits(
+            |id| {
+                stores(id).map_or(multiview_framestore::TileRead::NoSignal, |store| {
+                    store.read_at(pts)
+                })
+            },
+            |_, _, _| None,
+        )
     }
 
     /// Exact box-filter surfaces are optional. The cache miss and hit paths
     /// must be byte-identical, including when an output is removed mid-show.
     pub(crate) fn compose_with_fits(
         &mut self,
-        stores: &StoreLookup,
-        pts: MediaTime,
+        mut observe: impl FnMut(&Arc<str>) -> multiview_framestore::TileRead<Nv12Image>,
         mut fitted: impl FnMut(&Nv12Image, u32, u32) -> Option<Arc<Nv12Image>>,
     ) -> Option<Arc<Nv12Image>> {
         let use_box = self.layout.sampling == multiview_config::layout_doc::RoutedSampling::Box;
@@ -358,11 +370,7 @@ impl LayoutCanvas {
                 break;
             };
             let policy = cell.slate;
-            let read = cell
-                .source
-                .as_deref()
-                .and_then(|id| stores(id))
-                .map(|store| store.read_at(pts));
+            let read = cell.source.as_ref().map(&mut observe);
             if let Some(source) = cell.source.as_ref() {
                 let state = read
                     .as_ref()
@@ -394,6 +402,8 @@ impl LayoutCanvas {
                 }
             };
             let Some(picture) = picture else {
+                pictures.clear();
+                self.frames.clear();
                 self.pictures = pictures;
                 return None;
             };
@@ -425,6 +435,7 @@ impl LayoutCanvas {
         let Some(index) = self.free_buffer() else {
             self.counters.held_no_buffer += 1;
             pictures.clear();
+            self.frames.clear();
             self.pictures = pictures;
             return None;
         };
