@@ -220,9 +220,9 @@ class ReadingTests(unittest.TestCase):
     def test_every_form_has_an_exact_shot_set(self):
         self.assertEqual(len(cs.expected_shots("phone")), 24)
         self.assertEqual(len(cs.expected_shots("tablet")), 20)
-        self.assertEqual(len(cs.expected_shots("tv")), 29)
+        self.assertEqual(len(cs.expected_shots("tv")), 36)
         self.assertEqual(len(cs.expected_shots("phone", True)), 27)
-        self.assertEqual(len(cs.expected_shots("tv", True)), 32)
+        self.assertEqual(len(cs.expected_shots("tv", True)), 40)
         self.assertTrue(all(any(k in n for n in cs.expected_shots("tv")) for k in ("focus-reject", "focus-accept", "will-share-to")))
         self.assertFalse(any("focus-" in n for n in cs.expected_shots("phone")))
         self.assertTrue(any("200-approval-final" in n for n in cs.expected_shots("phone")))
@@ -732,6 +732,65 @@ class DistinctIntermediateTests(unittest.TestCase):
         self.assertIn("byte-identical", str(ctx.exception))
 
 
+class AcceptProofDriverTests(unittest.TestCase):
+    def view(self, focus, accept=True, linked=False):
+        def btn(label, enabled=True):
+            return (f'<node text="{label}" class="android.widget.Button" package="{APP}" enabled="{str(enabled).lower()}" '
+                    f'focused="{"true" if focus == label else "false"}" bounds="[0,900][9,1000]"/>')
+        body = (f'<node text="Linked" class="android.widget.TextView" package="{APP}" enabled="true" bounds="[0,0][9,9]"/>' if linked else
+                f'<node text="Approve this link?" class="android.widget.TextView" package="{APP}" enabled="true" bounds="[0,0][9,9]"/>')
+        return cs.ui_nodes(f"<hierarchy>{body}{btn('Reject')}{btn('Accept', accept)}</hierarchy>")
+
+    def run_proof(self, dumps):
+        driver = FakeDriver(dumps, form="tv")
+        driver.size = lambda: (1920, 1080)
+        calls = []
+        driver.device.shell = lambda *a, **k: calls.append(a) or ""
+        driver.shot = lambda name, component, state, ok, extra=None, **kw: (driver.shot_names.append(name), driver.shots.append(
+            {"file": name} | (extra or {})), driver.dumps[min(driver.index, len(driver.dumps) - 1)])[2]
+        with mock.patch.object(cs.time, "sleep") as slept, mock.patch.object(cs.time, "monotonic", side_effect=iter(range(0, 1000, 1))):
+            driver.tv_accept_proof(cs.FIXTURE, "tv-accept")
+        return driver, calls, slept
+
+    def good(self):
+        return [self.view("Accept"), self.view("Reject"), self.view("Accept"), self.view("Accept"), self.view("Accept"),
+                self.view("Accept"), self.view("Accept"), self.view("Accept"), self.view("Accept")]
+
+    def test_only_key_events_in_the_documented_order_and_never_a_tap(self):
+        driver, calls, slept = self.run_proof(self.good())
+        commands = [a[2:] for a in calls if a[:2] == ("input", "keyevent")]
+        self.assertEqual(commands, [("KEYCODE_DPAD_LEFT",), ("KEYCODE_DPAD_RIGHT", "KEYCODE_DPAD_CENTER"),
+                                    ("--longpress", "KEYCODE_DPAD_CENTER"), ("KEYCODE_DPAD_CENTER",)])
+        self.assertFalse([a for a in calls if a[:2] == ("input", "tap") or a[:2] == ("input", "swipe")])
+        self.assertEqual(driver.shot_names, ["tv-accept-early-ignored", "tv-accept-held-ignored", "tv-accept-pressed"])
+        self.assertGreaterEqual([c.args[0] for c in slept.call_args_list].count(cs.ACCEPT_DWELL_S), 2)
+        proof = driver.shots[-1]["accept_proof"]
+        self.assertEqual([c["case"] for c in proof["cases"]], ["early", "held", "valid"])
+        self.assertTrue(all(c["dwell_lower_bound_s"] >= 0 for c in proof["cases"][1:]))
+
+    def test_an_early_press_that_accepts_fails_closed(self):
+        dumps = self.good()
+        dumps[2] = self.view("Accept", linked=True)  # the early press linked the fixture
+        with self.assertRaises(cs.es.Fail) as ctx:
+            self.run_proof(dumps)
+        self.assertIn("early press was not ignored", str(ctx.exception))
+
+    def test_a_held_press_that_accepts_fails_closed(self):
+        dumps = self.good()
+        for i in range(3, len(dumps)):
+            dumps[i] = self.view("Accept", linked=True)
+        with self.assertRaises(cs.es.Fail) as ctx:
+            self.run_proof(dumps)
+        self.assertIn("held press was not ignored", str(ctx.exception))
+
+    def test_focus_not_on_accept_or_accept_disabled_at_the_start_fails(self):
+        for first in (self.view("Reject"), self.view("Accept", accept=False)):
+            with self.assertRaises(cs.es.Fail):
+                self.run_proof([first])
+        with self.assertRaises(cs.es.Fail):  # Left did not reach Reject
+            self.run_proof([self.view("Accept"), self.view("Accept")])
+
+
 class FlowOrderTests(unittest.TestCase):
     """The driven flow must produce exactly the attested shot set, and never confirm a Start."""
 
@@ -748,6 +807,8 @@ class FlowOrderTests(unittest.TestCase):
                 focus = [f"{t}-focus-reject", f"{t}-focus-accept"] if form == "tv" else []
                 names.extend([f"{t}-approval-initial", f"{t}-approval-final", *focus])
             drv.read_approval.side_effect = read
+            drv.tv_accept_proof.side_effect = lambda component, tag: names.extend(
+                [f"{tag.removeprefix(form + '-')}-{n}" for n in ("early-ignored", "held-ignored", "pressed")])
             with mock.patch.object(cs.cc, "set_font_scale"), mock.patch.object(cs, "button", return_value={}):
                 cs.run_fixture_states(drv, large)
             self.assertEqual([f"{form}-{n}.png" for n in names], cs.expected_shots(form), form)
@@ -916,7 +977,17 @@ def full_record(form: str, staged: pathlib.Path) -> dict:
             keys = list(cs.rights_wanted(tv))
             shot["rights_frame"] = {"area": [0, 100, 1000, 900], "margin_px": 40, "scroll_offset_px": 0,
                                     "shows_whole": {k: [10, 200, 400, 260] for k in keys}, "newly_proven": keys}
-        for tag in ("100", "200", "receive"):
+        if name == "tv-accept-pressed.png":
+            shot |= {"accept_pressed": True, "accept_proof": {"dwell_s": 3.0, "limits": cs.ACCEPT_LIMITS, "cases": [
+                {"case": "early", "command": "input keyevent KEYCODE_DPAD_RIGHT KEYCODE_DPAD_CENTER", "dwell": "d", "expected": "ignored"},
+                {"case": "held", "command": "input keyevent --longpress KEYCODE_DPAD_CENTER", "dwell_lower_bound_s": 3.4, "dwell": "d",
+                 "expected": "ignored"},
+                {"case": "valid", "command": "input keyevent KEYCODE_DPAD_CENTER", "dwell_lower_bound_s": 3.3, "dwell": "d",
+                 "expected": "accepted"}]}}
+        for case in ("early", "held"):
+            if name == f"tv-accept-{case}-ignored.png":
+                shot |= {"accept_proof_case": case, "accept_pressed": False}
+        for tag in ("100", "200", "receive", "accept"):
             if name == f"{form}-{tag}-approval-final.png":
                 expected = [[cs.norm(t) for t in c] for c in cs.RECEIVE_TV] if tag == "receive" else cs.expected_columns(tv)
                 required = (tv and tag == "100") or (form == "phone" and tag == "200")
@@ -1031,6 +1102,22 @@ class AttestationTests(unittest.TestCase):
     def test_signer_text_is_what_the_signer_records(self):
         source = pathlib.Path(cs.cc.__file__).read_text(encoding="utf-8")
         self.assertIn(f'"signer": "{cs.TEST_SIGNER}"', source)
+
+    def test_the_accept_proof_must_be_the_three_key_event_cases_with_real_dwell(self):
+        pressed = "tv-accept-pressed.png"
+        proof = lambda s: s[pressed]["accept_proof"]
+        self.refused("tv", lambda r, s, d: s[pressed].pop("accept_proof"))
+        self.refused("tv", lambda r, s, d: proof(s)["cases"].pop())
+        self.refused("tv", lambda r, s, d: proof(s)["cases"].reverse())
+        self.refused("tv", lambda r, s, d: proof(s)["cases"][2].__setitem__("command", "input tap 10 10"))
+        self.refused("tv", lambda r, s, d: proof(s)["cases"][1].__setitem__("command", "input keyevent KEYCODE_DPAD_CENTER"))
+        self.refused("tv", lambda r, s, d: proof(s)["cases"][2].__setitem__("dwell_lower_bound_s", 0.2))
+        self.refused("tv", lambda r, s, d: proof(s)["cases"][1].pop("dwell_lower_bound_s"))
+        self.refused("tv", lambda r, s, d: proof(s)["cases"][0].__setitem__("expected", "accepted"))
+        self.refused("tv", lambda r, s, d: proof(s).__setitem__("limits", "none"))
+        self.refused("tv", lambda r, s, d: s["tv-accept-early-ignored.png"].__setitem__("accept_pressed", True))
+        self.refused("tv", lambda r, s, d: s["tv-accept-held-ignored.png"].__setitem__("accept_proof_case", "early"))
+        self.refused("tv", lambda r, s, d: s["tv-accept-held-ignored.png"].pop("accept_proof_case"))
 
     def test_focus_evidence(self):
         for name in ("tv-100-focus-accept.png", "tv-receive-focus-accept.png"):
