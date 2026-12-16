@@ -17,7 +17,6 @@ import {
   outputSlotCell,
   outputSubtitleColumns,
   outputVideoColumns,
-  selectionProblem,
   sourceOfRow,
   subtitleRows,
   takePathOf,
@@ -253,11 +252,12 @@ describe('E3-10 audio plane rows and builders', () => {
   it('lists follow, program mix, silence, then sources — not video buses/layouts', () => {
     expect(rows.map((r) => r.id)).toEqual(['audio:follow', 'audio:program', 'audio:none', 'source:cam-1']);
   });
-  it('slot 0: follow is available, every other feed is disabled as fixed by configuration', () => {
+  it('slot 0: follow and sources are available but silence remains fixed', () => {
     const slot = { slot: 0, source: 'program' };
     expect(audioCell(rows[0]!, slot)).toEqual({ state: 'available' });
     expect(audioCell(rows[1]!, slot)).toEqual({ state: 'on-air' });
-    expect(audioCell(rows[3]!, slot)).toEqual({ state: 'disabled', disabledReason: 'audio-fixed' });
+    expect(audioCell(rows[3]!, slot)).toEqual({ state: 'available' });
+    expect(audioCell(rows[2]!, slot)).toEqual({ state: 'disabled', disabledReason: 'audio-fixed' });
   });
   it('a track slot (> 0) is never patchable, even to follow', () => {
     expect(audioCell(rows[0]!, { slot: 1, track: 'fr', source: { track: 'fr' } }))
@@ -266,24 +266,21 @@ describe('E3-10 audio plane rows and builders', () => {
   it('an on-air follow shows on air', () => {
     expect(audioCell(rows[0]!, { slot: 0, source: 'follow' })).toEqual({ state: 'on-air' });
   });
-  it('emits only output audio slot 0 `follow`; never a plane-video crosspoint for audio', () => {
+  it('emits slot 0 follow or a source; never a plane-video crosspoint for audio', () => {
     const col = { kind: 'output', output: 'hls-1', slot: 0, label: 'hls-1' } as const;
     expect(crosspointOf({ column: col, rowId: 'audio:follow', plane: 'audio' }))
       .toEqual({ plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: 'follow' });
-    expect(crosspointOf({ column: col, rowId: 'source:cam-1', plane: 'audio' })).toBeUndefined();
+    expect(crosspointOf({ column: col, rowId: 'source:cam-1', plane: 'audio' }))
+      .toEqual({ plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: { source: 'cam-1' } });
+    expect(crosspointOf({ column: col, rowId: 'audio:none', plane: 'audio' })).toBeUndefined();
     expect(crosspointOf({ column: { ...col, slot: 1 }, rowId: 'audio:follow', plane: 'audio' })).toBeUndefined();
   });
   it('a subtitle selection never emits a crosspoint (no plane video)', () => {
     const col = { kind: 'output', output: 'hls-1', slot: 0, label: 'English' } as const;
     expect(crosspointOf({ column: col, rowId: 'source:cam-1', plane: 'subtitle' })).toBeUndefined();
   });
-  it('audio follow without its output video take is a selection problem', () => {
-    const col = { kind: 'output', output: 'hls-1', slot: 0, label: 'hls-1' } as const;
-    expect(selectionProblem([{ column: col, rowId: 'audio:follow', plane: 'audio' }])).toBe('audio-needs-video');
-    expect(selectionProblem([
-      { column: col, rowId: 'audio:follow', plane: 'audio' },
-      { column: col, rowId: 'source:cam-1', plane: 'video' },
-    ])).toBeUndefined();
+  it('settles audio-only follow on its own output', () => {
+    expect(takePathOf([{ plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: 'follow' }])).toBe('output');
   });
 });
 

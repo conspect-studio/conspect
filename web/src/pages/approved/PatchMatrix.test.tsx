@@ -683,19 +683,27 @@ describe('E3-09 planned and disabled glyphs', () => {
 });
 
 describe('E3-10 audio and subtitle planes', () => {
-  it('the Audio tab lists audio feeds; only slot-0 Follow is armable, others carry the reason', async () => {
+  it('the Audio tab plans a source without video and explains fixed feeds', async () => {
     const user = userEvent.setup();
     renderMatrix();
     await screen.findByTestId('cell-video-source:abc-news-output:hls-1:0');
     await user.click(screen.getByRole('tab', { name: 'Audio' }));
     expect(screen.getByTestId('cell-audio-audio:follow-output:hls-1:0')).toHaveTextContent('●');
     const source = screen.getByTestId('cell-audio-source:abc-news-output:hls-1:0');
-    expect(source).toBeDisabled();
-    expect(source).toHaveAccessibleName(/only audio slot 0 Follow is patchable/);
+    expect(source).toBeEnabled();
+    const silence = screen.getByTestId('cell-audio-audio:none-output:hls-1:0');
+    expect(silence).toBeDisabled();
+    expect(silence).toHaveAccessibleName(/fixed by the output/);
+    await user.click(source);
+    await user.click(screen.getByRole('button', { name: 'Review selected routes' }));
+    await waitFor(() => { expect(planRequests).toEqual([{
+      crosspoints: [{ plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: { source: 'abc-news' } }],
+      on_air: 'protect',
+    }]); });
     expect(screen.queryByTestId('cell-audio-layout:news-one-output:hls-1:0')).toBeNull();
   });
 
-  it('audio Follow alone cannot be planned; with its output video it is sent as plane audio follow', async () => {
+  it('audio Follow can be planned alone; with its output video it is sent as plane audio follow', async () => {
     const programAudio = {
       mixer: [],
       outputs: [{ ...patchBody.outputs[0]!, audio: [{ slot: 0, source: 'program' }] }, patchBody.outputs[1]!],
@@ -706,8 +714,7 @@ describe('E3-10 audio and subtitle planes', () => {
     await screen.findByTestId('cell-video-source:abc-news-output:hls-1:0');
     await user.click(screen.getByRole('tab', { name: 'Audio' }));
     await user.click(screen.getByTestId('cell-audio-audio:follow-output:hls-1:0'));
-    expect(screen.getByRole('button', { name: 'Review selected routes' })).toBeDisabled();
-    expect(screen.getAllByText(/Audio Follow rides its output's video take/).length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: 'Review selected routes' })).toBeEnabled();
     await user.click(screen.getByRole('tab', { name: 'Video' }));
     await user.click(screen.getByTestId('cell-video-source:abc-news-output:hls-1:0'));
     await user.click(screen.getByRole('button', { name: 'Review selected routes' }));
