@@ -3461,10 +3461,9 @@ impl OutputRouter {
                         self.parameter_set_changes = self.parameter_set_changes.saturating_add(1);
                         self.dirty = true;
                     }
-                    if self.reformat_applied(output_index, key, at, dispatcher) {
-                        continue;
-                    }
-                    if self.passthrough_applied(output_index, key, at, dispatcher) {
+                    if self.reformat_applied(output_index, key, at, dispatcher)
+                        || self.passthrough_applied(output_index, key, at, dispatcher)
+                    {
                         continue;
                     }
                     let Some(out) = self.outputs.get_mut(output_index) else {
@@ -3473,13 +3472,19 @@ impl OutputRouter {
                     let expected = matches!(out.pending.as_ref().map(|p| p.phase), Some(Phase::Moving(k)) if k == key);
                     if expected {
                         if let Some(p) = out.pending.take() {
-                            let scheduled = p.take.bus.clone();
-                            if let Some(bus) = p.take.bus.clone() {
-                                out.bus = bus;
-                                out.principal = Some(p.take.principal.clone());
+                            let scheduled = p.take.bus;
+                            // Grouped stays receive Applied for the audio fence
+                            // too. That is not a new on-air picture interval.
+                            if key != out.key
+                                || scheduled.as_ref().is_some_and(|bus| *bus != out.bus)
+                            {
+                                out.since = at;
+                            }
+                            if let Some(bus) = &scheduled {
+                                out.bus.clone_from(bus);
+                                out.principal = Some(p.take.principal);
                             }
                             out.key = key;
-                            out.since = at;
                             let landed = out.bus.clone();
                             self.audio_applied(
                                 output_index,

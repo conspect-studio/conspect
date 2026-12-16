@@ -8566,6 +8566,7 @@ fn atomic_audio_only_stays_on_current_picture_and_fades_at_commit() {
     let mut t = x.run(0, 4);
     let arm = Arc::new(SetArm::new());
     assert!(arm.switcher_ready());
+    let before = x.h.snapshot();
     let mut set = take_set("audio-only", "p", &[(1, src()), (2, src())], Some(&arm));
     for member in &mut set.members {
         member.bus = None;
@@ -8599,6 +8600,11 @@ fn atomic_audio_only_stays_on_current_picture_and_fades_at_commit() {
             && o.outcome == TakeResult::Applied
             && o.audio == Some(bars_src())));
         assert_eq!(x.d.binding_video_key(output), Some(0));
+        let after = x.h.snapshot();
+        assert_eq!(
+            after.outputs[output].since_tick, before.outputs[output].since_tick,
+            "audio-only commit must not restart the picture's on-air duration"
+        );
         let moves: Vec<_> = x
             .tap
             .lock()
@@ -8638,6 +8644,7 @@ fn a_set_member_staying_on_its_video_switches_its_audio_at_t() {
         Some(&arm),
     );
     set.members[1].audio = Some(bars_src());
+    let before = x.h.snapshot();
     x.h.try_take_set(set).unwrap();
     let mut got = Vec::new();
     for _ in 0..120 {
@@ -8682,6 +8689,12 @@ fn a_set_member_staying_on_its_video_switches_its_audio_at_t() {
     let _ = t;
     assert!(x.d.binding_audio_key(2).is_some(), "on its private bus");
     assert_eq!(x.d.binding_video_key(2), Some(0), "video unchanged");
+    let after = x.h.snapshot();
+    assert_eq!(after.outputs[1].since_tick, at, "new picture starts at T");
+    assert_eq!(
+        after.outputs[2].since_tick, before.outputs[2].since_tick,
+        "explicit picture stay preserves duration"
+    );
 }
 
 /// A-3: when the staying member's audio cannot be prepared, the whole set is
