@@ -60,6 +60,15 @@ Run `CONSPECT_MEASURE_UHD=1 cargo test --config 'profile.test.package.multiview-
 
 Development container, CLI package optimized, dependencies at test defaults, before further blitter changes: isolated upper median / p95 / maximum 46.919 / 52.164 / 91.580 ms; shared 23.076 / 26.692 / 45.346 ms. The shared maximum still exceeds a 33.37 ms frame period. This measures CPU aux work including dispatch, not paced delivery, codec cost, GPU throughput or production headroom. Timing is diagnostic; CI asserts work and correctness rather than host speed.
 
+After specializing exact full-frame 2:1 NV12 reduction, three repeats of the same 60-pair witness gave the following ranges (ms):
+
+| CPU aux path | Upper median | p95 | Maximum |
+| --- | ---: | ---: | ---: |
+| Isolated | 5.096–5.125 | 5.361–6.879 | 50.453–52.269 |
+| Shared | 2.199–2.231 | 2.423–2.725 | 24.890–25.370 |
+
+The specialization walks adjacent rows and preserves the scalar integer floor of four luma samples and the nearest interleaved chroma pair. Partial buffers, crops, offsets, padding between rows and other ratios use the scalar path. Scalar parity is tested separately from shared-versus-isolated equality. The outliers remain in the data; these short runs are not a deadline guarantee.
+
 ## Proof before release
 
 On clean EOF only, close live video inputs and drain their generation-checked tail events before draining base windows. Retain dispatcher bindings until those base windows close. Budget one shared routing shutdown grace, never a timeout per key; a worker that exceeds it is isolated rather than delaying healthy sinks indefinitely. This is not a per-tick wait. Verify exact packet indices on both a still-routed output and its Program sibling through the final tick.
