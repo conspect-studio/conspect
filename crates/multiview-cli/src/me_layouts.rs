@@ -390,6 +390,7 @@ mod tests {
 
     fn body(id: &str, revision: u64) -> LayoutBody {
         LayoutBody(Arc::new(RoutedLayout {
+            cell_indices: std::collections::HashMap::new(),
             sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: id.to_owned(),
             layout: multiview_core::layout::Layout {

@@ -173,6 +173,22 @@ pub(crate) fn before_change(
     report(state, revoked, actor)
 }
 
+/// A missing cell is not a request for Program. Revoke rather than clearing
+/// a replacement identity when the new closure cannot be established.
+pub(crate) fn unresolved_cell(state: &AppState, config_id: &str, actor: &str) {
+    let change = Change {
+        op: None,
+        bus: None,
+        needs: None,
+        ids: Vec::new(),
+    };
+    let revoked =
+        state
+            .cast_streams
+            .commit(config_id, change, sink(state, config_id), &check(state));
+    report(state, revoked, actor);
+}
+
 /// The engine's content labels of cast output `config_id` (`None`: no run).
 pub(crate) fn labels(
     state: &AppState,
@@ -792,13 +808,12 @@ fn video_needs(
         RoutedFeed::Program | RoutedFeed::Preview | RoutedFeed::Clean => vec![Need::Bus],
         RoutedFeed::Source(id) => vec![Need::Object(id.clone())],
         RoutedFeed::Cell(binding) => {
-            let library = crate::routes::routing::layout_sources(state).ok()?;
-            let stored = library.get(&binding.address.layout)?;
-            let mut needs = vec![
-                Need::Object(binding.address.layout.clone()),
-                Need::Object(binding.input.clone()),
-            ];
-            needs.extend(stored.sources.iter().cloned().map(Need::Object));
+            let mut needs = video_needs(
+                state,
+                &RoutedFeed::Layout(binding.address.layout.clone()),
+                layout,
+            )?;
+            needs.push(Need::Object(binding.input.clone()));
             needs
         }
         RoutedFeed::Layout(id) => {

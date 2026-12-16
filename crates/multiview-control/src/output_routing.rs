@@ -151,6 +151,8 @@ pub struct RoutedLayout {
     pub id: String,
     /// The solved layout (its canvas is the running canvas).
     pub layout: multiview_core::layout::Layout,
+    /// Named cells only, indexed against this exact solved revision off clock.
+    pub cell_indices: std::collections::HashMap<String, usize>,
     /// Per cell, in `layout.cells` order: the slate a down cell shows.
     pub slates: Vec<multiview_config::FailoverSlate>,
     /// The layout's `audio` attribute: what an output carries when it routes
@@ -177,6 +179,25 @@ pub fn next_layout_revision() -> u64 {
 }
 
 impl RoutedLayout {
+    /// Resolve a local, bound pre-placement input without walking the wall on
+    /// the clock. Never substitute another instance, a virtual bus or Program.
+    #[must_use]
+    pub fn cell_binding(&self, address: &Arc<multiview_config::CellFeed>) -> Option<CellBinding> {
+        if address.layout != self.id || address.cell.is_empty() || self.revision == 0 {
+            return None;
+        }
+        let index = *self.cell_indices.get(&address.cell)?;
+        let input = self.layout.cells.get(index)?.source.as_ref()?;
+        if input.is_empty() || input.starts_with("layout:") || input.starts_with("bus:") {
+            return None;
+        }
+        Some(CellBinding {
+            address: Arc::clone(address),
+            input: input.clone(),
+            revision: self.revision,
+        })
+    }
+
     /// Whether every cell can be drawn by the integer aux path (§7): opacity
     /// exactly 1. A translucent cell needs a linear-light blend, which only
     /// Program's compositor does.

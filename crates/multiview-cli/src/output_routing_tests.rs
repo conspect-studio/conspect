@@ -6199,6 +6199,7 @@ fn layout_bus(id: &str) -> PictureBus {
     use multiview_core::layout::{Canvas, Cell, Layout};
     PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::new(
         crate::aux_layout::RoutedLayout {
+            cell_indices: std::collections::HashMap::new(),
             sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: id.to_owned(),
             layout: Layout {

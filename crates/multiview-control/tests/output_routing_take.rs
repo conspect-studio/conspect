@@ -2145,6 +2145,79 @@ async fn a_stored_layout_routes_to_an_output_with_typed_refusals() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_or_pending_cell_protects_its_output_during_layout_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"), true);
+    store_layout(&rig, "NewsOne", layout_body(640, 1.0));
+    let path = "/api/v1/layouts/NewsOne";
+    let current = send(&rig.router, get(path, OPERATOR_TOKEN)).await;
+    let tag = support::etag(&current).unwrap();
+    let address = multiview_config::CellFeed {
+        layout: "NewsOne".into(),
+        cell: "l".into(),
+    };
+    let mut edited = layout_body(640, 1.0);
+    edited["cells"].as_array_mut().unwrap().reverse();
+    edited["cells"][1]["source"]["input_id"] = "bars".into();
+    edited["cells"][0]["source"]["input_id"] = "a".into();
+    let request = |token: &str| {
+        support::put_json(
+            path,
+            token,
+            Some(&tag),
+            &serde_json::json!({"name":"NewsOne", "body":edited}),
+        )
+    };
+    for pending in [false, true] {
+        let output = multiview_control::output_routing::OutputLive {
+            bus: if pending {
+                "program".into()
+            } else {
+                address.picture_bus()
+            },
+            since_tick: 1,
+            pending: pending.then(|| (address.picture_bus(), 2)),
+            degraded: false,
+            audio: None,
+            pending_audio: None,
+            private_audio: false,
+        };
+        rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+            outputs: HashMap::from([(OUT_B_CONFIG_ID.to_owned(), output)]),
+            encoders: 2,
+            sessions_in_use: 1,
+            sessions_max: 6,
+            dropped_ticks: 0,
+            passthrough: multiview_control::output_routing::PassthroughTotals::default(),
+        });
+        let denied = send(&rig.router, request("layout-editor.layout-editor-secret")).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let problem = body_json(denied).await.to_string();
+        assert!(problem.contains("routed-layout") && !problem.contains("output-1"));
+        let delete = support::delete_if_match(path, "layout-admin.layout-admin-secret", Some(&tag));
+        assert_eq!(
+            send(&rig.router, delete).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(rig.fake.state.lock().unwrap().layout_changes.len(), 0);
+    }
+    assert_eq!(
+        send(&rig.router, request(OPERATOR_TOKEN)).await.status(),
+        StatusCode::OK
+    );
+    let s = rig.fake.state.lock().unwrap();
+    let body = &s.layout_changes.last().unwrap().1.as_ref().unwrap().0;
+    let binding = body.cell_binding(&Arc::new(address.clone())).unwrap();
+    assert_eq!(binding.input, "bars");
+    assert_eq!(binding.revision, body.revision);
+    let other = multiview_config::CellFeed {
+        layout: "NewsTwo".into(),
+        ..address
+    };
+    assert!(body.cell_binding(&Arc::new(other)).is_none());
+}
+
 /// PR 2 (#306): a stored layout's `audio` attribute is what `follow`
 /// resolves to on it (the plan says so and asks the engine with it); an edit
 /// of a layout on air on an output needs Write on that output (403

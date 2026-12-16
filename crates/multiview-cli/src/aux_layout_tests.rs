@@ -150,6 +150,7 @@ impl Stores {
 fn routed(layout: Layout) -> Arc<RoutedLayout> {
     let slates = vec![FailoverSlate::Black; layout.cells.len()];
     Arc::new(RoutedLayout {
+        cell_indices: std::collections::HashMap::new(),
         sampling: multiview_config::layout_doc::RoutedSampling::Reference,
         id: layout.name.clone(),
         layout,
@@ -301,6 +302,7 @@ fn a_dead_or_undrawable_cell_shows_its_slate_and_never_blocks() {
     let mut slates = vec![FailoverSlate::Black; 2];
     slates[1] = FailoverSlate::Bars;
     let body = Arc::new(RoutedLayout {
+        cell_indices: std::collections::HashMap::new(),
         sampling: multiview_config::layout_doc::RoutedSampling::Reference,
         id: "x".to_owned(),
         layout: layout.clone(),

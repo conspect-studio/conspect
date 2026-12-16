@@ -1950,6 +1950,7 @@ mod tests {
             Arc::new(move |id: &str| (id == "cam").then(|| Arc::clone(&lookup_store)));
         let body = |revision: u64| {
             Arc::new(crate::aux_layout::RoutedLayout {
+                cell_indices: std::collections::HashMap::new(),
                 sampling: multiview_config::layout_doc::RoutedSampling::Reference,
                 id: "wall".to_owned(),
                 layout: multiview_core::layout::Layout {
@@ -2038,6 +2039,7 @@ mod tests {
         cells: Vec<multiview_core::layout::Cell>,
     ) -> Arc<crate::aux_layout::RoutedLayout> {
         Arc::new(crate::aux_layout::RoutedLayout {
+            cell_indices: std::collections::HashMap::new(),
             sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "wall".to_owned(),
             layout: multiview_core::layout::Layout {
@@ -3277,6 +3279,7 @@ codec = "h264"
             ..Cell::default()
         };
         let body = Arc::new(crate::aux_layout::RoutedLayout {
+            cell_indices: std::collections::HashMap::new(),
             sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "news".to_owned(),
             layout: Layout {

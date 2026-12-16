@@ -585,15 +585,7 @@ fn resolve_layout(
     authorize_layout_sources(principal, &resolved.solved)?;
     // The revision of the request's one read, taken before that read (#306).
     let revision = read.map_or(0, |r| r.revision);
-    let routed = RoutedLayout {
-        id: id.to_owned(),
-        sampling: resolved.document.routed_sampling,
-        slates: resolved.document.cell_slates(),
-        audio: resolved.document.audio.clone(),
-        overlays: resolved.document.overlays,
-        layout: resolved.solved,
-        revision,
-    };
+    let routed = routed_body(id, resolved, revision);
     if !routed.integer_drawable() {
         return Ok(Err((
             422,
@@ -604,6 +596,27 @@ fn resolve_layout(
         )));
     }
     Ok(Ok(routed))
+}
+
+// solve_named validates unique cell IDs and preserves declaration order.
+fn routed_body(id: &str, resolved: crate::command::ResolvedLayout, revision: u64) -> RoutedLayout {
+    let cell_indices = resolved
+        .document
+        .cell_ids()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, id)| id.map(|id| (id, index)))
+        .collect();
+    RoutedLayout {
+        id: id.to_owned(),
+        cell_indices,
+        sampling: resolved.document.routed_sampling,
+        slates: resolved.document.cell_slates(),
+        audio: resolved.document.audio.clone(),
+        overlays: resolved.document.overlays,
+        layout: resolved.solved,
+        revision,
+    }
 }
 
 /// The 422 kind and detail of a layout that is not admissible as an M/E
@@ -671,15 +684,7 @@ pub(crate) fn resolve_me_layout_body(
             ControlError::Validation(detail) => detail,
             other => other.to_string(),
         })?;
-    let routed = RoutedLayout {
-        id: id.to_owned(),
-        sampling: resolved.document.routed_sampling,
-        slates: resolved.document.cell_slates(),
-        audio: resolved.document.audio.clone(),
-        overlays: resolved.document.overlays,
-        layout: resolved.solved,
-        revision: crate::output_routing::next_layout_revision(),
-    };
+    let routed = routed_body(id, resolved, crate::output_routing::next_layout_revision());
     if !routed.integer_drawable() {
         return Err(
             "this layout has a translucent cell; an M/E layout source draws opaque cells \
@@ -693,8 +698,11 @@ pub(crate) fn resolve_me_layout_body(
     Ok(LayoutBody(std::sync::Arc::new(routed)))
 }
 
-/// The outputs (config ids) whose live feed or pending take is layout `id`.
-fn outputs_on_layout(state: &AppState, id: &str) -> Vec<String> {
+/// The affected ends, including a pending take not yet carrying pictures.
+fn outputs_on_layout(
+    state: &AppState,
+    id: &str,
+) -> Vec<(String, Option<multiview_config::CellFeed>)> {
     let bus = RoutedFeed::Layout(id.to_owned()).bus_name();
     let Some(live) = state
         .output_routing
@@ -703,13 +711,24 @@ fn outputs_on_layout(state: &AppState, id: &str) -> Vec<String> {
     else {
         return Vec::new();
     };
-    let mut outputs: Vec<String> = live
-        .outputs
-        .iter()
-        .filter(|(_, o)| o.bus == bus || o.pending.as_ref().is_some_and(|(p, _)| *p == bus))
-        .map(|(output, _)| output.clone())
-        .collect();
-    outputs.sort_unstable();
+    let mut outputs = Vec::new();
+    for (output, route) in &live.outputs {
+        let next = route
+            .pending
+            .as_ref()
+            .map(|(p, _)| p)
+            .filter(|p| **p != route.bus);
+        for name in std::iter::once(&route.bus).chain(next) {
+            if *name == bus {
+                outputs.push((output.clone(), None));
+            } else if let Some(address) =
+                multiview_config::CellFeed::from_bus_name(name).filter(|a| a.layout == id)
+            {
+                outputs.push((output.clone(), Some(address)));
+            }
+        }
+    }
+    outputs.sort_by(|a, b| a.0.cmp(&b.0));
     outputs
 }
 
@@ -737,7 +756,7 @@ pub(crate) fn authorize_routed_layout_edit(
                 .to_owned(),
         )
     };
-    let writable = outputs.iter().all(|output| {
+    let writable = outputs.iter().all(|(output, _)| {
         crate::routes::routing::api_id_of(state, output)
             .is_some_and(|api| authorize_output_end(principal, &api).is_ok())
     });
@@ -775,42 +794,37 @@ pub(crate) fn notify_layout_change(state: &AppState, id: &str, body: Option<&ser
         let resolved =
             crate::command::resolve_layout_document(id, body, state.running_canvas.as_ref())
                 .ok()?;
-        let routed = RoutedLayout {
-            id: id.to_owned(),
-            sampling: resolved.document.routed_sampling,
-            slates: resolved.document.cell_slates(),
-            audio: resolved.document.audio.clone(),
-            overlays: resolved.document.overlays,
-            layout: resolved.solved,
-            revision: crate::output_routing::next_layout_revision(),
-        };
+        let routed = routed_body(id, resolved, crate::output_routing::next_layout_revision());
         routed
             .integer_drawable()
             .then(|| LayoutBody(std::sync::Arc::new(routed)))
     });
     // ABUSE-1: an output on this layout now carries the new body (or falls
     // back to Program): re-check its cast tokens before the engine hears.
-    for output in outputs_on_layout(state, id) {
-        match &resolved {
-            Some(body) => crate::cast_streams::reauth::before_change(
-                state,
-                &output,
-                None,
-                Some(&RoutedFeed::Layout(id.to_owned())),
-                Some(body.0.as_ref()),
-                None,
-                actor,
-            ),
-            None => crate::cast_streams::reauth::before_change(
-                state,
-                &output,
-                None,
-                Some(&RoutedFeed::Program),
-                None,
-                None,
-                actor,
-            ),
+    for (output, cell) in outputs_on_layout(state, id) {
+        let layout = resolved.as_ref().map(|body| body.0.as_ref());
+        let video = match cell {
+            Some(address) => {
+                let Some(binding) =
+                    layout.and_then(|body| body.cell_binding(&std::sync::Arc::new(address)))
+                else {
+                    crate::cast_streams::reauth::unresolved_cell(state, &output, actor);
+                    continue;
+                };
+                RoutedFeed::Cell(binding)
+            }
+            None if layout.is_some() => RoutedFeed::Layout(id.to_owned()),
+            None => RoutedFeed::Program,
         };
+        crate::cast_streams::reauth::before_change(
+            state,
+            &output,
+            None,
+            Some(&video),
+            layout,
+            None,
+            actor,
+        );
     }
     if !control.routing.layout_changed(id, resolved) {
         tracing::warn!(layout = %id, "output routing: a layout change was not delivered to the engine; outputs on it keep their picture until a re-take");
