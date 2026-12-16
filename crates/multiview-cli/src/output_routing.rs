@@ -501,6 +501,7 @@ impl FormattedTap {
 /// One output's routing state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRouteView {
+    pub(crate) cells: multiview_control::output_routing::CellOwners,
     /// The landed key's pre-encode input; never inferred from desired format.
     pub formatted: FormattedTap,
     pub(crate) work_slot: WorkSlot,
@@ -1599,6 +1600,22 @@ struct OutputState {
     /// The principal whose take patched the output's current feed (#344
     /// D2b: an on-demand picture bridge is charged to it).
     principal: Option<String>,
+}
+
+impl OutputState {
+    fn cell_owners(&self) -> multiview_control::output_routing::CellOwners {
+        let cell = |bus: &PictureBus| match bus {
+            PictureBus::Cell(binding) => Some(binding.clone()),
+            _ => None,
+        };
+        multiview_control::output_routing::CellOwners {
+            current: cell(&self.bus),
+            pending: self
+                .pending
+                .as_ref()
+                .and_then(|p| cell(p.take.bus.as_ref().unwrap_or(&self.bus))),
+        }
+    }
 }
 
 /// One live format reset's progress.
@@ -4751,6 +4768,7 @@ impl OutputRouter {
             .map(|(i, o)| {
                 let (audio_settled, owner) = self.audio_binding(i);
                 OutputRouteView {
+                    cells: o.cell_owners(),
                     formatted: if self.pass.on_key(i, o.key) {
                         FormattedTap::default()
                     } else {

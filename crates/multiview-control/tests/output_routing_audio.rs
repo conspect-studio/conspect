@@ -785,6 +785,7 @@ async fn track_impact_requires_the_settled_owner_not_a_name_or_pending_target() 
                 outputs: [(
                     OUT_B.to_owned(),
                     multiview_control::output_routing::OutputLive {
+                        cells: multiview_control::output_routing::CellOwners::default(),
                         bus: "program".into(),
                         since_tick: 1,
                         pending: None,
@@ -837,6 +838,7 @@ async fn readback_effective_audio_is_the_live_audio_redacted_per_object() {
     outputs.insert(
         OUT_B.to_owned(),
         multiview_control::output_routing::OutputLive {
+            cells: multiview_control::output_routing::CellOwners::default(),
             bus: "program".into(),
             since_tick: 1,
             pending: Some(("program".into(), 3)),

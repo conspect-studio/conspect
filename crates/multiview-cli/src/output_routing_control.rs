@@ -553,7 +553,7 @@ impl OutputRouting for OutputRoutingAdapter {
         if view.path.as_deref() == Some("P0") {
             return Some(PlanPath::P0);
         }
-        let feed = RoutedFeed::from_bus_name(&view.bus)?;
+        let feed = RoutedFeed::from_snapshot(&view.bus, view.cells.current.as_ref())?;
         // P1 exactly when the plan would say +0 for this feed (#342 review
         // M5): Program (its base key) or a live key of its own (feed name,
         // settings) carries the output's current bus.
@@ -904,6 +904,7 @@ impl OutputRoutingAdapter {
                 outputs.insert(
                     id.clone(),
                     OutputLive {
+                        cells: view.cells.clone(),
                         bus: view.bus.clone(),
                         since_tick: view.since_tick,
                         pending: view.pending.as_ref().map(|p| (p.bus.clone(), p.held_ticks)),
@@ -1108,6 +1109,7 @@ mod tests {
         private: bool,
     ) -> crate::output_routing::OutputRouteView {
         crate::output_routing::OutputRouteView {
+            cells: multiview_control::output_routing::CellOwners::default(),
             formatted: crate::output_routing::FormattedTap::default(),
             work_slot: crate::output_routing::WorkSlot::default(),
             audio_settled: true,

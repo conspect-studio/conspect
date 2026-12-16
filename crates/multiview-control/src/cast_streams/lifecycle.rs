@@ -27,7 +27,7 @@ pub fn live_feed(state: &AppState, config_id: &str) -> Option<RoutedFeed> {
     if live.pending.is_some() {
         return None;
     }
-    RoutedFeed::from_bus_name(&live.bus)
+    live.current_feed()
 }
 
 /// How a cast take ended.

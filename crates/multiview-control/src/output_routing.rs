@@ -524,9 +524,35 @@ pub struct EncodedVideoWork {
     pub keyframes: u64,
 }
 
+/// Exact execution bindings captured atomically with the public bus names.
+/// During replacement those names can be equal and the two owners different.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CellOwners {
+    /// Currently on air.
+    pub current: Option<CellBinding>,
+    /// Frozen target, including a pending audio-only stay.
+    pub pending: Option<CellBinding>,
+}
+
+impl RoutedFeed {
+    /// A logical cell name alone is never enough to identify live content.
+    #[must_use]
+    pub fn from_snapshot(bus: &str, owner: Option<&CellBinding>) -> Option<Self> {
+        match owner {
+            Some(cell) => {
+                (cell.revision != 0 && !cell.input.is_empty() && cell.address.picture_bus() == bus)
+                    .then(|| Self::Cell(cell.clone()))
+            }
+            None => Self::from_bus_name(bus),
+        }
+    }
+}
+
 /// One output's live routing readback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputLive {
+    /// Internal ownership proof, not a client-supplied binding.
+    pub cells: CellOwners,
     /// The current picture bus name.
     pub bus: String,
     /// The tick its current feed started.
@@ -543,6 +569,20 @@ pub struct OutputLive {
     pub pending_audio: Option<String>,
     /// Whether the output runs a private encoded audio bus now.
     pub private_audio: bool,
+}
+
+impl OutputLive {
+    /// The exact landed feed, never resolved from a newer desired document.
+    #[must_use]
+    pub fn current_feed(&self) -> Option<RoutedFeed> {
+        RoutedFeed::from_snapshot(&self.bus, self.cells.current.as_ref())
+    }
+
+    /// Pending intent from the same observation.
+    #[must_use]
+    pub fn pending_feed(&self) -> Option<RoutedFeed> {
+        RoutedFeed::from_snapshot(&self.pending.as_ref()?.0, self.cells.pending.as_ref())
+    }
 }
 
 /// The engine's routing readback.

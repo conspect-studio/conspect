@@ -492,6 +492,7 @@ async fn mixer_audio_impact_uses_only_the_visible_carried_mix() {
             outputs: HashMap::from([(
                 OUT_B.into(),
                 OutputLive {
+                    cells: multiview_control::output_routing::CellOwners::default(),
                     bus: "src:bars".into(),
                     since_tick: 7,
                     pending: None,
@@ -535,6 +536,7 @@ async fn encoded_video_is_a_distinct_observed_tap_not_aux_work_or_a_layout_sourc
                 outputs: HashMap::from([(
                     OUT_B.into(),
                     OutputLive {
+                        cells: multiview_control::output_routing::CellOwners::default(),
                         bus: "src:secret-cam".into(),
                         since_tick: 7,
                         pending: None,
@@ -607,6 +609,7 @@ async fn picture_work_requires_both_output_and_upstream_visibility() {
         outputs: HashMap::from([(
             OUT_B.into(),
             OutputLive {
+                cells: multiview_control::output_routing::CellOwners::default(),
                 bus: "src:secret-cam".into(),
                 since_tick: 7,
                 pending: None,
@@ -643,6 +646,7 @@ async fn inventory_uses_carried_audio_not_picture_or_pending_choice() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));
     let live = |audio: Option<&str>| OutputLive {
+        cells: multiview_control::output_routing::CellOwners::default(),
         bus: "src:bars".into(),
         since_tick: 7,
         pending: None,
@@ -705,6 +709,7 @@ async fn get_lists_output_slots_with_redaction_and_per_object_omission() {
             (
                 OUT_A.to_owned(),
                 OutputLive {
+                    cells: multiview_control::output_routing::CellOwners::default(),
                     bus: "program".to_owned(),
                     since_tick: 1,
                     pending: None,
@@ -717,6 +722,7 @@ async fn get_lists_output_slots_with_redaction_and_per_object_omission() {
             (
                 OUT_B.to_owned(),
                 OutputLive {
+                    cells: multiview_control::output_routing::CellOwners::default(),
                     bus: "src:secret-cam".to_owned(),
                     since_tick: 5,
                     pending: Some(("src:bars".to_owned(), 3)),
@@ -2213,6 +2219,7 @@ async fn get_without_a_readback_reports_the_live_state_unknown() {
         outputs: HashMap::from([(
             OUT_A.to_owned(),
             OutputLive {
+                cells: multiview_control::output_routing::CellOwners::default(),
                 bus: "src:bars".to_owned(),
                 since_tick: 1,
                 pending: None,
@@ -2391,6 +2398,63 @@ async fn layout_reads_without_a_free_permit_are_503_and_never_touch_the_reposito
     assert_eq!(gets(), 1);
 }
 
+#[tokio::test]
+async fn cell_impact_does_not_claim_the_desired_owner_before_cutover() {
+    use multiview_control::output_routing::{CellBinding, CellOwners};
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let cell = Arc::new(multiview_config::CellFeed {
+        layout: "NewsOne".into(),
+        cell: "l".into(),
+    });
+    for input in ["bars", "a"] {
+        let route = OutputLive {
+            cells: CellOwners {
+                current: Some(CellBinding {
+                    address: Arc::clone(&cell),
+                    revision: 1,
+                    input: input.into(),
+                }),
+                pending: None,
+            },
+            bus: cell.picture_bus(),
+            since_tick: 1,
+            pending: None,
+            degraded: false,
+            audio: None,
+            pending_audio: None,
+            private_audio: false,
+        };
+        rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+            outputs: HashMap::from([(OUT_A.to_owned(), route)]),
+            ..RoutingLive::default()
+        });
+        let patch = body_json(send(&rig.router, get("/api/v1/patch", OPERATOR_TOKEN)).await).await;
+        assert_eq!(
+            patch["outputs"][0]["video"][0]["source"],
+            json!({"cell":cell.as_ref()})
+        );
+        let inventory =
+            body_json(send(&rig.router, get("/api/v1/buses", OPERATOR_TOKEN)).await).await;
+        let addr = serde_json::to_value((*cell).clone().into_video_bus()).unwrap();
+        let tap = inventory["buses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["address"] == addr)
+            .unwrap();
+        assert_eq!(
+            tap["consumers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["producer"]["id"] == "output-0"),
+            input == "a"
+        );
+    }
+}
+
 /// Review T-I2: `GET /patch` never lists the layout library on the async
 /// handler. It reads only the layouts the live readback names for outputs the
 /// caller may see (each once, through the bounded off-handler read); with no
@@ -2410,6 +2474,7 @@ async fn get_patch_reads_only_the_layouts_on_air_and_never_lists_the_library() {
     assert_eq!((gets(), lists()), (0, 0), "no layout on air, no read");
     // A layout on air (and pending on another output): one read each.
     let live = |bus: &str, pending: Option<&str>| OutputLive {
+        cells: multiview_control::output_routing::CellOwners::default(),
         bus: bus.to_owned(),
         since_tick: 1,
         pending: pending.map(|p| (p.to_owned(), 3)),
@@ -2531,6 +2596,7 @@ async fn plan_and_get_report_p0_and_the_passthrough_state() {
             outputs: HashMap::from([(
                 OUT_A.to_owned(),
                 OutputLive {
+                    cells: multiview_control::output_routing::CellOwners::default(),
                     bus: "src:bars".to_owned(),
                     since_tick: 1,
                     pending: None,

@@ -503,10 +503,10 @@ pub(crate) async fn outputs_view(
             continue;
         };
         let readback = live.as_ref().and_then(|l| l.outputs.get(&body.id()));
-        let feed_view = |bus: &str| {
-            crate::output_routing::RoutedFeed::from_bus_name(bus)
+        let feed_view = |resolved: Option<crate::output_routing::RoutedFeed>| {
+            resolved
+                .filter(|feed| super::routing::may_read_live(principal, &layouts, feed))
                 .map(|feed| feed.video_feed())
-                .filter(|feed| super::routing::may_read_feed(principal, &layouts, feed))
                 .and_then(|feed| serde_json::to_value(feed).ok())
                 .unwrap_or_else(|| redacted.clone())
         };
@@ -514,10 +514,12 @@ pub(crate) async fn outputs_view(
         // not in this run): the live state is unknown and reported as such
         // (`source`/`path` null, `live: false`), never an invented Program
         // P1 (#342 review T-M2).
-        let video_source = readback.map_or(Value::Null, |r| feed_view(&r.bus));
-        let pending = readback
-            .and_then(|r| r.pending.as_ref())
-            .map(|(bus, held)| json!({ "source": feed_view(bus), "held_ticks": held }));
+        let video_source = readback.map_or(Value::Null, |r| feed_view(r.current_feed()));
+        let pending = readback.and_then(|r| {
+            r.pending.as_ref().map(
+                |(_, held)| json!({ "source": feed_view(r.pending_feed()), "held_ticks": held }),
+            )
+        });
         let path = readback
             .and(state.output_routing.as_ref())
             .and_then(|c| c.routing.current_path(&body.id()))
@@ -601,7 +603,11 @@ async fn layouts_on_air(
             let buses = std::iter::once(readback.bus.as_str())
                 .chain(readback.pending.as_ref().map(|(bus, _)| bus.as_str()));
             for bus in buses {
-                if let Some(id) = bus.strip_prefix("aux:") {
+                let cell = multiview_config::CellFeed::from_bus_name(bus);
+                if let Some(id) = bus
+                    .strip_prefix("aux:")
+                    .or_else(|| cell.as_ref().map(|c| c.layout.as_str()))
+                {
                     if crate::auth::authorize_object(principal, id).is_ok()
                         && !wanted.iter().any(|w| w == id)
                     {

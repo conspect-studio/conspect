@@ -454,12 +454,32 @@ fn add_video_stages(
     }
 }
 
+fn live_upstream(entries: &Inventory, route: &crate::output_routing::OutputLive) -> Option<Bus> {
+    use crate::output_routing::RoutedFeed;
+    match route.current_feed()? {
+        RoutedFeed::Source(id) => Some(source(&id)),
+        RoutedFeed::Cell(binding) => {
+            // The library may already show a successor. Join the live
+            // output only through its exact, visible input-to-cell edge.
+            let cell = (*binding.address).clone().into_video_bus();
+            entries
+                .get(&source(&binding.input))?
+                .consumers
+                .contains(&cell)
+                .then_some(cell)
+        }
+        RoutedFeed::Layout(id) => Some(Bus::local(Producer::Layout { id }, Plane::Video)),
+        feed @ (RoutedFeed::Program | RoutedFeed::Preview | RoutedFeed::Clean) => {
+            Some(mixer(&feed.bus_name()))
+        }
+    }
+}
+
 fn add_outputs(
     state: &AppState,
     principal: &Principal,
     entries: &mut Inventory,
 ) -> ControlResult<()> {
-    use crate::output_routing::RoutedFeed;
     let mut work = std::collections::HashMap::new();
     let mut track_inputs = std::collections::HashMap::new();
     let mut formatted = std::collections::HashMap::new();
@@ -536,15 +556,7 @@ fn add_outputs(
             }
             entries.insert(audio, entry(format!("{id} / audio"), false));
         }
-        let feed = route.and_then(|r| RoutedFeed::from_bus_name(&r.bus));
-        let upstream = match feed {
-            Some(RoutedFeed::Source(id)) => Some(source(&id)),
-            Some(RoutedFeed::Layout(id)) => Some(Bus::local(Producer::Layout { id }, Plane::Video)),
-            Some(feed @ (RoutedFeed::Program | RoutedFeed::Preview | RoutedFeed::Clean)) => {
-                Some(mixer(&feed.bus_name()))
-            }
-            _ => None,
-        };
+        let upstream = route.and_then(|r| live_upstream(entries, r));
         let mut video = entry(id, false);
         if let Some(row) = upstream.and_then(|key| entries.get_mut(&key)) {
             row.consumers.insert(address.clone());

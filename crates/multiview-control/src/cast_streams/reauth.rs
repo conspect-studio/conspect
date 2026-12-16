@@ -563,12 +563,17 @@ pub(crate) fn recheck_all(state: &AppState, actor: &str) -> Vec<String> {
 /// The picture bus the readback shows the output on now and its grants
 /// (with the output's configured audio choice; `None` grants: unknown).
 fn live_needs(state: &AppState, config_id: &str) -> (Option<String>, Option<Vec<Need>>) {
-    let Some(bus) = live_bus(state, config_id) else {
+    let snapshot = state
+        .output_routing
+        .as_ref()
+        .and_then(|c| c.routing.snapshot());
+    let Some(live) = snapshot.as_ref().and_then(|s| s.outputs.get(config_id)) else {
         return (None, closure(state, config_id, None, None, None, None));
     };
-    let needs = RoutedFeed::from_bus_name(&bus)
+    let needs = live
+        .current_feed()
         .and_then(|feed| closure(state, config_id, Some(&feed), None, None, None));
-    (Some(bus), needs)
+    (Some(live.bus.clone()), needs)
 }
 
 /// The picture bus the engine readback shows the output on now.
@@ -795,8 +800,11 @@ fn subtitle_needs(
 fn current_video(state: &AppState, config_id: &str) -> Option<RoutedFeed> {
     let snapshot = state.output_routing.as_ref()?.routing.snapshot()?;
     let live = snapshot.outputs.get(config_id)?;
-    let bus = live.pending.as_ref().map_or(&live.bus, |(bus, _)| bus);
-    RoutedFeed::from_bus_name(bus)
+    if live.pending.is_some() {
+        live.pending_feed()
+    } else {
+        live.current_feed()
+    }
 }
 
 fn video_needs(

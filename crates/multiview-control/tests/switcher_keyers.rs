@@ -216,6 +216,7 @@ impl Routing {
             outputs.insert(
                 "out-a".to_owned(),
                 multiview_control::output_routing::OutputLive {
+                    cells: multiview_control::output_routing::CellOwners::default(),
                     bus: "clean".to_owned(),
                     since_tick: 0,
                     pending: None,

@@ -5135,6 +5135,10 @@ fn cell_edit_primes_only_authorized_outputs_and_keeps_old_owner_until_fresh() {
     }
     assert!(x.r.outputs[0].pending.is_some());
     assert!(x.r.outputs[1].pending.is_none());
+    let preparing = x.h.snapshot();
+    let owners = &preparing.outputs[0].cells;
+    assert_eq!(owners.current.as_ref().unwrap().input, "cam");
+    assert_eq!(owners.pending.as_ref().unwrap().input, "cam2");
     let start = t;
     while x.r.outputs[0].bus != new {
         assert!(t < start + OPEN_DEADLINE_TICKS);
@@ -5144,6 +5148,10 @@ fn cell_edit_primes_only_authorized_outputs_and_keeps_old_owner_until_fresh() {
     }
     assert_ne!(x.d.binding_video_key(0), old_key);
     assert_eq!(x.h.snapshot().outputs[0].bus, address.picture_bus());
+    let landed = x.h.snapshot();
+    assert_eq!(landed.outputs[0].cells.current, owners.pending);
+    assert_eq!(landed.outputs[0].cells.pending, None);
+    assert_eq!(landed.outputs[1].cells.current, owners.current);
     assert!(
         x.outcomes.try_recv().is_err(),
         "no synthetic operator outcome"

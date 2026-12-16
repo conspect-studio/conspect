@@ -866,6 +866,7 @@ async fn readback_carries_live_state_and_redacts_unreadable_pending_feeds() {
     outputs.insert(
         OUT_B_CONFIG_ID.to_owned(),
         OutputLive {
+            cells: multiview_control::output_routing::CellOwners::default(),
             bus: "src:bars".into(),
             since_tick: 900,
             pending: Some(("src:secret-cam".into(), 12)),
@@ -1332,6 +1333,7 @@ async fn readback_reports_the_live_bus_and_the_configured_feed_separately() {
     outputs.insert(
         OUT_B_CONFIG_ID.to_owned(),
         OutputLive {
+            cells: multiview_control::output_routing::CellOwners::default(),
             bus: "program".into(),
             since_tick: 3,
             pending: None,
@@ -1784,6 +1786,7 @@ async fn readback_redacts_live_and_configured_video_independently() {
     outputs.insert(
         OUT_B_CONFIG_ID.to_owned(),
         OutputLive {
+            cells: multiview_control::output_routing::CellOwners::default(),
             bus: "program".into(),
             since_tick: 3,
             pending: None,
@@ -2181,6 +2184,7 @@ async fn a_live_or_pending_cell_protects_its_output_during_layout_edits() {
     };
     for pending in [false, true] {
         let output = multiview_control::output_routing::OutputLive {
+            cells: multiview_control::output_routing::CellOwners::default(),
             bus: if pending {
                 "program".into()
             } else {
@@ -2311,6 +2315,7 @@ async fn layout_audio_and_live_edits_of_a_routed_layout() {
         outputs.insert(
             OUT_B_CONFIG_ID.to_owned(),
             multiview_control::output_routing::OutputLive {
+                cells: multiview_control::output_routing::CellOwners::default(),
                 bus: "aux:NewsOne".to_owned(),
                 since_tick: 1,
                 pending: None,
