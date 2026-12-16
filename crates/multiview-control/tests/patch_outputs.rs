@@ -1786,6 +1786,68 @@ fn store_layout(rig: &Rig, id: &str, right: &str) {
 }
 
 #[tokio::test]
+async fn layout_inventory_requires_matching_landed_cell_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let (status, accepted) = take(
+        &rig,
+        OPERATOR_TOKEN,
+        "proof",
+        patch(vec![video("output-0", json!({"layout":"NewsOne"}))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let landed = rig.fake.takes()[0].layout.clone().unwrap();
+    let mut swapped = (*landed.0).clone();
+    swapped.layout.cells.swap(0, 1);
+    for (layout, visible) in [
+        (None, false),
+        (
+            Some(multiview_control::output_routing::LayoutBody(Arc::new(
+                swapped,
+            ))),
+            false,
+        ),
+        (Some(landed), true),
+    ] {
+        let route = OutputLive {
+            cells: multiview_control::output_routing::CellOwners {
+                layout,
+                ..Default::default()
+            },
+            bus: "aux:NewsOne".into(),
+            since_tick: 1,
+            pending: None,
+            degraded: false,
+            audio: None,
+            pending_audio: None,
+            private_audio: false,
+        };
+        rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+            outputs: HashMap::from([(OUT_A.to_owned(), route)]),
+            ..RoutingLive::default()
+        });
+        let inventory =
+            body_json(send(&rig.router, get("/api/v1/buses", OPERATOR_TOKEN)).await).await;
+        let row = inventory["buses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row["address"]["producer"]["id"] == "NewsOne"
+                    && row["address"]["producer"]["kind"] == "layout"
+            })
+            .unwrap();
+        assert_eq!(
+            row["consumers"].as_array().unwrap().len(),
+            usize::from(visible),
+            "{row}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn frame_store_plans_share_one_wall_but_charge_distinct_writers() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));
@@ -2455,6 +2517,7 @@ async fn cell_impact_does_not_claim_the_desired_owner_before_cutover() {
     for input in ["bars", "a"] {
         let route = OutputLive {
             cells: CellOwners {
+                layout: None,
                 current: Some(CellBinding {
                     address: Arc::clone(&cell),
                     revision: 1,

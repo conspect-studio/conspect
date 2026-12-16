@@ -1821,6 +1821,12 @@ impl OutputState {
             _ => None,
         };
         multiview_control::output_routing::CellOwners {
+            layout: match &self.bus {
+                PictureBus::Layout(l) => Some(multiview_control::output_routing::LayoutBody(
+                    Arc::clone(&l.body),
+                )),
+                _ => None,
+            },
             current: cell(&self.bus),
             pending: self
                 .pending

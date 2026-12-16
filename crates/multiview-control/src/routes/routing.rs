@@ -1102,6 +1102,7 @@ mod redaction_tests {
         let mut current = live(&address.picture_bus());
         current.pending = Some((address.picture_bus(), 2));
         current.cells = CellOwners {
+            layout: None,
             current: Some(owner("private")),
             pending: Some(owner("bars")),
         };

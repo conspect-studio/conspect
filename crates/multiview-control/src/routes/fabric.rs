@@ -283,6 +283,7 @@ pub(crate) async fn inventory(
 ) -> ControlResult<Json<BusInventory>> {
     principal.role.require(Action::Read)?;
     let mut entries = source_entries(&state, &principal)?;
+    let mut visible_layouts = BTreeMap::new();
     let Json(layouts) = super::list_layouts(State(state.clone()), principal.clone()).await?;
     for layout in layouts {
         let Ok(doc) = LayoutDocument::from_body(&layout.body) else {
@@ -344,9 +345,10 @@ pub(crate) async fn inventory(
             row.consumers.insert(canvas.clone());
             entries.insert(bus, row);
         }
+        visible_layouts.insert(layout.id, doc);
     }
     add_mixer(&state, &principal, &mut entries);
-    add_outputs(&state, &principal, &mut entries)?;
+    add_outputs(&state, &principal, &mut entries, &visible_layouts)?;
     let buses = entries
         .into_iter()
         .map(|(address, row)| BusEntry {
@@ -483,7 +485,11 @@ fn add_video_stages(
     }
 }
 
-fn live_upstream(entries: &Inventory, route: &crate::output_routing::OutputLive) -> Option<Bus> {
+fn live_upstream(
+    entries: &Inventory,
+    route: &crate::output_routing::OutputLive,
+    layouts: &BTreeMap<String, LayoutDocument>,
+) -> Option<Bus> {
     use crate::output_routing::RoutedFeed;
     match route.current_feed()? {
         RoutedFeed::Source(id) => Some(source(&id)),
@@ -497,7 +503,31 @@ fn live_upstream(entries: &Inventory, route: &crate::output_routing::OutputLive)
                 .contains(&cell)
                 .then_some(cell)
         }
-        RoutedFeed::Layout(id) => Some(Bus::local(Producer::Layout { id }, Plane::Video)),
+        RoutedFeed::Layout(id) => {
+            // An authorized library successor is not proof of the sources
+            // still feeding the encoder. Check every cell, not just the set
+            // of inputs (swapped cells give the wrong impact graph too).
+            let body = &route.cells.layout.as_ref()?.0;
+            let doc = layouts.get(&id)?;
+            if body.id != id
+                || body.revision == 0
+                || body.layout.cells.len() != doc.cells.len()
+                || body.cell_indices.len() != doc.cells.len()
+                || body.feedback.as_deref() != doc.feedback_plan().ok()?.as_ref()
+            {
+                return None;
+            }
+            let mut seen = vec![false; doc.cells.len()];
+            for cell in &doc.cells {
+                let i = *body.cell_indices.get(&cell.id)?;
+                if std::mem::replace(seen.get_mut(i)?, true)
+                    || body.layout.cells.get(i)?.source != cell.source.input_id
+                {
+                    return None;
+                }
+            }
+            Some(Bus::local(Producer::Layout { id }, Plane::Video))
+        }
         feed @ (RoutedFeed::Program | RoutedFeed::Preview | RoutedFeed::Clean) => {
             Some(mixer(&feed.bus_name()))
         }
@@ -508,6 +538,7 @@ fn add_outputs(
     state: &AppState,
     principal: &Principal,
     entries: &mut Inventory,
+    layouts: &BTreeMap<String, LayoutDocument>,
 ) -> ControlResult<()> {
     let mut work = std::collections::HashMap::new();
     let mut track_inputs = std::collections::HashMap::new();
@@ -585,7 +616,7 @@ fn add_outputs(
             }
             entries.insert(audio, entry(format!("{id} / audio"), false));
         }
-        let upstream = route.and_then(|r| live_upstream(entries, r));
+        let upstream = route.and_then(|r| live_upstream(entries, r, layouts));
         let mut video = entry(id, false);
         if let Some(row) = upstream.and_then(|key| entries.get_mut(&key)) {
             row.consumers.insert(address.clone());

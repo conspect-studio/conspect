@@ -552,6 +552,8 @@ pub struct EncodedVideoWork {
 /// During replacement those names can be equal and the two owners different.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CellOwners {
+    /// Actual layout on the picture output, not the latest library edit.
+    pub layout: Option<LayoutBody>,
     /// Currently on air.
     pub current: Option<CellBinding>,
     /// Frozen target, including a pending audio-only stay.
