@@ -852,6 +852,8 @@ def input_case(name, status=None):
             bracket = (-1, -1)
         if name == "early" and i:
             at = 30 + 10 * i
+        if name == "back" and i:
+            at += 500
         events.append(input_event(i, key, action, focus or "Accept", at, bracket, pressed.setdefault(key, at)))
     if name == "repeat":
         events[1]["repeat"] = 1
@@ -941,6 +943,12 @@ class AcceptInputEvidenceTests(unittest.TestCase):
         self.refused("second_key", lambda c: c["events"][-1].__setitem__("focus_by_ms", 102))  # focus moved mid-press
         self.refused("focus_loss", lambda c: c["events"][-1].update(focus_from_ms=100, focus_by_ms=101))
         self.refused("early", lambda c: c["events"][0].__setitem__("before_ms", 25))   # focus predates Right
+
+    def test_back_must_be_delivered_and_outside_the_tv_key_chord(self):
+        self.refused("back", lambda c: c["events"].pop(1))
+        self.refused("back", lambda c: [e.__setitem__("down_time_ms", 2150) for e in c["events"] if e["key"] == "KEYCODE_BACK"])
+        # What the chord produced on the emulator: no Back at all, and a cancelled OK up.
+        self.refused("back", lambda c: c.update(outcome="approval", events=[c["events"][0], dict(c["events"][-1], canceled=True)]))
 
     def test_the_control_press_is_recomputed_from_its_own_events(self):
         control = lambda c: c["control"]["events"]

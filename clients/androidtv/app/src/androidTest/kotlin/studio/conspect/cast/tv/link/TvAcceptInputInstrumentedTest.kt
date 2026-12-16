@@ -140,7 +140,11 @@ class TvAcceptInputInstrumentedTest {
         left != null && left.focus == accept() && right != null && right.focus == reject() && find(CENTER, UP)?.focus == accept()
     }
 
-    @Test fun backDuringPress() = interrupted("back", PENDING, listOf(KeyEvent.KEYCODE_BACK)) {
+    /**
+     * Android TV treats OK and Back pressed within 150 ms as a system key chord (PhoneWindowManager's DPAD_CENTER + BACK
+     * rule): Back is then never delivered and OK arrives cancelled. So OK is held well past that window first.
+     */
+    @Test fun backDuringPress() = interrupted("back", PENDING, listOf(KeyEvent.KEYCODE_BACK), CHORD_CLEAR_MS) {
         find("KEYCODE_BACK", DOWN)?.focus == accept() && find("KEYCODE_BACK", UP) != null && find(CENTER, UP) != null
     }
 
@@ -201,12 +205,13 @@ class TvAcceptInputInstrumentedTest {
     // ------------------------------------------------------------ shared case shape
 
     /** A valid press is opened after the dwell, [keys] are tapped while it is held, then it is released. */
-    private fun interrupted(name: String, expected: String, keys: List<Int>, deliveredAsNeeded: () -> Boolean) {
+    private fun interrupted(name: String, expected: String, keys: List<Int>, holdFirstMs: Long = 0L, deliveredAsNeeded: () -> Boolean) {
         launch()
         goToAccept()
         Thread.sleep(DWELL_MS)
         clearDelivered()
         val downTime = inject(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.ACTION_DOWN)
+        Thread.sleep(holdFirstMs)
         for (key in keys) tap(key)
         inject(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.ACTION_UP, downTime = downTime)
         val outcome = settledOutcome()
@@ -430,6 +435,7 @@ class TvAcceptInputInstrumentedTest {
     private companion object {
         const val HOLD_MS = PressGuard.ACCEPT_HOLD_MS
         const val DWELL_MS = 1500L
+        const val CHORD_CLEAR_MS = 500L
         const val SETTLE_MS = 600L
         const val WAIT_MS = 10_000L
         const val MAX_STEPS = 30

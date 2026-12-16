@@ -48,6 +48,7 @@ TEST_APK = es.APKS[es.TEST_APK]
 INPUT_TEST_CLASS = es.APP_ID + ".link.TvAcceptInputInstrumentedTest"
 INPUT_TIMEOUT = 600
 INPUT_HOLD_MS = 1000  # PressGuard.ACCEPT_HOLD_MS
+TV_CHORD_MS = 150  # Android TV's OK + Back system key chord window: a Back inside it never reaches the app
 # case -> (screen it must leave, [(key, action, focused control or None for any)] that must be delivered in this order)
 INPUT_CASES = {
     "early": ("approval", [("DPAD_RIGHT", "down", "Reject"), ("CENTER", "down", "Accept"), ("CENTER", "up", None)]),
@@ -66,7 +67,7 @@ INPUT_CASES = {
 INPUT_MAY_BE_INCONCLUSIVE = ("repeat", "cancel", "directional")
 INPUT_LIMITS = ("Injected key events on one emulator image against the debug fixture activity; not a physical remote, the release "
                 "activity or a live grant. Dwell is bracketed by test-side focus and dispatch times; the exact 1 s boundary and "
-                "system interruptions are not covered.")
+                "system interruptions are not covered. OK and Back within 150 ms is an Android TV system chord and is not covered.")
 DEBUG_VARIANT = "debug, fixture source set src/debug only"
 # Exactly what ci_capture.sign_release records (a contract test keeps the two equal).
 TEST_SIGNER = "ephemeral test-only key generated for this run; NOT the Play upload or app signing key"
@@ -1506,6 +1507,8 @@ def require_input_case(case: dict) -> None:
         raise cc.fail(f"{where}: Accept focus does not follow the Right key")
     elif name == "held_before_focus" and down["after_ms"] > up["focus_from_ms"]:
         raise cc.fail(f"{where}: the key was not down before Accept focus")
+    elif name == "back" and matched[1]["down_time_ms"] - down["down_time_ms"] <= TV_CHORD_MS:
+        raise cc.fail(f"{where}: Back was pressed inside the OK + Back system chord window")
     elif name == "focus_loss":
         dwell_bounds(up, where)
         if up["focus_from_ms"] < down["after_ms"]:
