@@ -1450,6 +1450,11 @@ msgid "Also known as"
 msgstr "Also known as"
 
 #: src/pages/approved/SourcesSurface.tsx
+#: src/pages/SourcesPage.tsx
+msgid "Always active"
+msgstr "Always active"
+
+#: src/pages/approved/SourcesSurface.tsx
 #: src/pages/DataPage.tsx
 #: src/pages/MeshPage.tsx
 msgid "Always on"
@@ -1983,6 +1988,7 @@ msgstr "Auto frames"
 msgid "AUTO frames"
 msgstr "AUTO frames"
 
+#: src/pages/approved/SourcesSurface.tsx
 #: src/pages/RelayManagementPage.tsx
 msgid "Automatic"
 msgstr "Automatic"
@@ -1994,6 +2000,10 @@ msgstr "Automatic (default)"
 #: src/pages/OutputsPage.tsx
 msgid "Automatic (EDID preferred mode)"
 msgstr "Automatic (EDID preferred mode)"
+
+#: src/pages/SourcesPage.tsx
+msgid "Automatic (follow engine policy)"
+msgstr "Automatic (follow engine policy)"
 
 #: src/pages/SourcesPage.tsx
 msgid "Automatic (resolve the guide automatically)"
@@ -7532,6 +7542,10 @@ msgstr "Leave empty for all resources"
 #: src/layout/components/CellsForm.tsx
 msgid "Left (%)"
 msgstr "Left (%)"
+
+#: src/pages/SourcesPage.tsx
+msgid "Legacy default (started at boot)"
+msgstr "Legacy default (started at boot)"
 
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Letting many viewers watch the composed wall: HLS, or LL-HLS when delay matters."
@@ -15998,6 +16012,14 @@ msgstr "Wall-clock time"
 #: src/pages/docs/concepts/TimingSyncPage.tsx
 msgid "Wall-clock time is ordinary time-of-day (UTC), kept by the host's system clock and disciplined by NTP or PTP. Conspect uses it for <0>labels only</0>: on-screen clock overlays, log timestamps, and the date-time stamps in HLS playlists. It never paces frames, because a system clock can step backwards or jump when corrected — exactly what an output clock must never do."
 msgstr "Wall-clock time is ordinary time-of-day (UTC), kept by the host's system clock and disciplined by NTP or PTP. Conspect uses it for <0>labels only</0>: on-screen clock overlays, log timestamps, and the date-time stamps in HLS playlists. It never paces frames, because a system clock can step backwards or jump when corrected — exactly what an output clock must never do."
+
+#: src/pages/approved/SourcesSurface.tsx
+msgid "Warm"
+msgstr "Warm"
+
+#: src/pages/SourcesPage.tsx
+msgid "Warm (keep used streams ready)"
+msgstr "Warm (keep used streams ready)"
 
 #: src/components/HealthBanner.tsx
 #: src/pages/DevicesPage.tsx

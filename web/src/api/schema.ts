@@ -9595,7 +9595,7 @@ export interface components {
          * @description When a source starts (`sources[].activation`).
          * @enum {string}
          */
-        SourceActivationView: "automatic" | "warm" | "always_on" | "on_demand";
+        SourceActivationView: "automatic" | "warm" | "always_on" | "always_active" | "on_demand";
         /** @description `OpenAPI` mirror of `multiview_config::SourceAuth` (reference-only secret). */
         SourceAuthDoc: {
             /** @description A secret reference (e.g. `op://Servers/cam/credentials`), never plaintext. */

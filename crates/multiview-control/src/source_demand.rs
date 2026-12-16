@@ -49,6 +49,8 @@ pub enum SourceActivationView {
     Warm,
     /// Started at boot and kept running.
     AlwaysOn,
+    /// Explicit always-active lifecycle.
+    AlwaysActive,
     /// Idle until something consumes it.
     OnDemand,
 }
@@ -58,7 +60,7 @@ impl From<multiview_config::SourceActivation> for SourceActivationView {
         match value {
             multiview_config::SourceActivation::Automatic => Self::Automatic,
             multiview_config::SourceActivation::Warm => Self::Warm,
-            multiview_config::SourceActivation::AlwaysActive => Self::AlwaysOn,
+            multiview_config::SourceActivation::AlwaysActive => Self::AlwaysActive,
             multiview_config::SourceActivation::AlwaysOn => Self::AlwaysOn,
             multiview_config::SourceActivation::OnDemand => Self::OnDemand,
         }

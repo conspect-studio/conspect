@@ -455,6 +455,11 @@ describe('source EPG + IPTV playlist metadata (epg-playlist)', () => {
 });
 
 describe('sourceFormFromRecord', () => {
+  it.each(['warm', 'automatic', 'always_active', 'on_demand', 'always_on'])('preserves explicit activation %s across edits', (activation) => {
+    const form = defined(sourceFormFromRecord({ id: 't', name: 'T', body: { id: 't', kind: 'test', activation } }));
+    expect(form.activation).toBe(activation);
+    expect(sourceFormToBody(form)).toMatchObject({ activation });
+  });
   it('refuses an unknown kind with the undefined sentinel (never folds)', () => {
     expect(
       sourceFormFromRecord({

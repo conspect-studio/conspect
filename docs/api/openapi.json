@@ -26721,6 +26721,7 @@
           "automatic",
           "warm",
           "always_on",
+          "always_active",
           "on_demand"
         ]
       },

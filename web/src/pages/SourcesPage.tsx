@@ -143,7 +143,8 @@ function fromTransportChoice(value: RtspTransportChoice): RtspTransport {
   return value === 'auto' ? '' : value;
 }
 const WALLCLOCK_CHOICES: readonly WallClockChoice[] = ['default', 'use', 'discard'];
-const ACTIVATION_CHOICES: readonly SourceActivationChoice[] = ['always_on', 'on_demand'];
+const newSourceForm = (): SourceFormState => ({ ...emptySourceForm(), activation: 'automatic' });
+const ACTIVATION_CHOICES: readonly SourceActivationChoice[] = ['automatic', 'on_demand', 'warm', 'always_active', 'always_on', 'default'];
 
 /**
  * The `youtube` source kind's live-only note + VT redirect, plus an honest
@@ -735,6 +736,14 @@ function SourceAdvancedFields({
   };
   const activationLabel = (choice: SourceActivationChoice): JSX.Element => {
     switch (choice) {
+      case 'default':
+        return <Trans>Legacy default (started at boot)</Trans>;
+      case 'automatic':
+        return <Trans>Automatic (follow engine policy)</Trans>;
+      case 'warm':
+        return <Trans>Warm (keep used streams ready)</Trans>;
+      case 'always_active':
+        return <Trans>Always active</Trans>;
       case 'always_on':
         return <Trans>Always on (started at boot)</Trans>;
       case 'on_demand':
@@ -1179,7 +1188,7 @@ export function SourcesPage(): JSX.Element {
   const [consumedQueryOpen, setConsumedQueryOpen] = useState(false);
   if (openedByQuery && !consumedQueryOpen) {
     setConsumedQueryOpen(true);
-    setSeed({ key: -1, creating: true, form: emptySourceForm() });
+    setSeed({ key: -1, creating: true, form: { ...emptySourceForm(), activation: 'automatic' } });
   }
 
   // The approved surface owns presentation only; the original action
@@ -1295,7 +1304,7 @@ export function SourcesPage(): JSX.Element {
       renderItems={renderItems}
       rowId={(row): string => row.id}
       rowName={(row): string => row.name}
-      emptyForm={emptySourceForm}
+      emptyForm={newSourceForm}
       formFromRecord={sourceFormFromRecord}
       validate={validateSourceForm}
       toSaveVars={(form, creating): SaveResourceVars => ({

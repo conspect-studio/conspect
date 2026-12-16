@@ -1450,6 +1450,11 @@ msgid "Also known as"
 msgstr ""
 
 #: src/pages/approved/SourcesSurface.tsx
+#: src/pages/SourcesPage.tsx
+msgid "Always active"
+msgstr ""
+
+#: src/pages/approved/SourcesSurface.tsx
 #: src/pages/DataPage.tsx
 #: src/pages/MeshPage.tsx
 msgid "Always on"
@@ -1983,6 +1988,7 @@ msgstr ""
 msgid "AUTO frames"
 msgstr ""
 
+#: src/pages/approved/SourcesSurface.tsx
 #: src/pages/RelayManagementPage.tsx
 msgid "Automatic"
 msgstr ""
@@ -1993,6 +1999,10 @@ msgstr ""
 
 #: src/pages/OutputsPage.tsx
 msgid "Automatic (EDID preferred mode)"
+msgstr ""
+
+#: src/pages/SourcesPage.tsx
+msgid "Automatic (follow engine policy)"
 msgstr ""
 
 #: src/pages/SourcesPage.tsx
@@ -7531,6 +7541,10 @@ msgstr ""
 
 #: src/layout/components/CellsForm.tsx
 msgid "Left (%)"
+msgstr ""
+
+#: src/pages/SourcesPage.tsx
+msgid "Legacy default (started at boot)"
 msgstr ""
 
 #: src/pages/docs/concepts/TransportsPage.tsx
@@ -15997,6 +16011,14 @@ msgstr ""
 
 #: src/pages/docs/concepts/TimingSyncPage.tsx
 msgid "Wall-clock time is ordinary time-of-day (UTC), kept by the host's system clock and disciplined by NTP or PTP. Conspect uses it for <0>labels only</0>: on-screen clock overlays, log timestamps, and the date-time stamps in HLS playlists. It never paces frames, because a system clock can step backwards or jump when corrected — exactly what an output clock must never do."
+msgstr ""
+
+#: src/pages/approved/SourcesSurface.tsx
+msgid "Warm"
+msgstr ""
+
+#: src/pages/SourcesPage.tsx
+msgid "Warm (keep used streams ready)"
 msgstr ""
 
 #: src/components/HealthBanner.tsx
