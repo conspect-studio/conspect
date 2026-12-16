@@ -856,8 +856,8 @@ gpu_budget_policy = "{policy}"
         // whose evaluation admits", X becomes shadow's pick.
         let device_x = DeviceId::new(Vendor::Nvidia, "GPU-x-encode-hot", 0);
         let mut load_x = DeviceLoad::unknown(device_x.clone());
-        load_x.vram_used_bytes = Some(100);
-        load_x.vram_total_bytes = Some(1_000_000); // ~0% VRAM.
+        load_x.vram_used_bytes = Some(100_000);
+        load_x.vram_total_bytes = Some(1_000_000_000); // ~0% VRAM.
         load_x.dec_util_frac = Some(0.05); // decode free.
         load_x.enc_util_frac = Some(0.99); // encode saturated: legacy's dominant gate rejects X.
         load_x.nvenc_session_count = Some(0);
@@ -867,8 +867,8 @@ gpu_budget_policy = "{policy}"
         // admits Y (the only scored survivor) and picks it — the LEGACY pick.
         let device_y = DeviceId::new(Vendor::Nvidia, "GPU-y-moderate", 1);
         let mut load_y = DeviceLoad::unknown(device_y.clone());
-        load_y.vram_used_bytes = Some(400_000);
-        load_y.vram_total_bytes = Some(1_000_000); // 40% VRAM.
+        load_y.vram_used_bytes = Some(400_000_000);
+        load_y.vram_total_bytes = Some(1_000_000_000); // 40% VRAM.
         load_y.dec_util_frac = Some(0.3);
         load_y.enc_util_frac = Some(0.3);
         load_y.nvenc_session_count = Some(0);
