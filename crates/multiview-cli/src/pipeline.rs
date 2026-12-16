@@ -950,7 +950,7 @@ struct LiveIsland {
     /// The startup island's picture producer count — the base demand
     /// a runtime add extends by one decode.
     tile_count: usize,
-    nvenc_renditions: Vec<multiview_hal::Resolution>,
+    nvenc_renditions: Vec<multiview_hal::TileLoad>,
 }
 
 /// The shared slot `drive_streaming` publishes the pinned [`LiveIsland`] into
@@ -987,7 +987,7 @@ fn select_admission_pick(
     canvas_h: u32,
     cadence: Rational,
     tile_count: usize,
-    nvenc_renditions: &[multiview_hal::Resolution],
+    nvenc_renditions: &[multiview_hal::TileLoad],
 ) -> AdmissionPick {
     use multiview_core::pixel::PixelFormat;
     use multiview_core::traits::BackendKind;
@@ -1325,6 +1325,11 @@ mod admission_target_tests {
         }
     }
 
+    const HD_ENCODER: multiview_hal::TileLoad = multiview_hal::TileLoad::new(
+        multiview_hal::Stage::Encode,
+        multiview_hal::Resolution::HD1080,
+    );
+
     #[test]
     fn no_visible_gpu_falls_back_to_none_in_lockstep() {
         // The NullLoadPoller (the GPU-free / no-NVML host — the dev container, CI)
@@ -1340,7 +1345,7 @@ mod admission_target_tests {
             1080,
             Rational::new(30, 1),
             4,
-            &[multiview_hal::Resolution::HD1080], // opens an NVENC session
+            &[HD_ENCODER], // opens an NVENC session
         );
         assert!(
             pick.wgpu_target.is_none(),
@@ -1365,15 +1370,8 @@ mod admission_target_tests {
             }
         }
         let paths = |source: &dyn LoadSource| {
-            select_admission_pick(
-                source,
-                1920,
-                1080,
-                Rational::new(30, 1),
-                4,
-                &[multiview_hal::Resolution::HD1080],
-            )
-            .startup_paths()
+            select_admission_pick(source, 1920, 1080, Rational::new(30, 1), 4, &[HD_ENCODER])
+                .startup_paths()
         };
         let (blind, adapter) = paths(&NullLoadPoller::new());
         assert_eq!(blind, super::DecodePlacement::Default);
@@ -1406,7 +1404,7 @@ mod admission_target_tests {
             1080,
             Rational::new(30, 1),
             4,
-            &[multiview_hal::Resolution::HD1080],
+            &[HD_ENCODER],
         );
         pick.place_renditions(&mut configs).unwrap();
         assert_eq!(configs[0].cuda_ordinal, None);
@@ -1427,7 +1425,7 @@ mod admission_target_tests {
             1080,
             Rational::new(30, 1),
             4,
-            &[multiview_hal::Resolution::HD1080],
+            &[HD_ENCODER],
         );
         blind.place_renditions(&mut configs).unwrap();
         assert!(configs[0].cuda_ordinal.is_none());
@@ -1463,7 +1461,7 @@ mod admission_target_tests {
             1080,
             Rational::new(30, 1),
             4,
-            &[multiview_hal::Resolution::HD1080], // opens an NVENC session
+            &[HD_ENCODER], // opens an NVENC session
         );
 
         let target = pick
@@ -1538,7 +1536,7 @@ mod admission_target_tests {
             device: DeviceId::new(Vendor::Nvidia, uuid, index),
             cuda_ordinal: Some(ordinal.to_owned()),
             tile_count: 4,
-            nvenc_renditions: vec![multiview_hal::Resolution::HD1080],
+            nvenc_renditions: vec![HD_ENCODER],
         }
     }
 
@@ -1550,7 +1548,7 @@ mod admission_target_tests {
             device: DeviceId::new(Vendor::Nvidia, uuid, index),
             cuda_ordinal: None,
             tile_count: 4,
-            nvenc_renditions: vec![multiview_hal::Resolution::HD1080],
+            nvenc_renditions: vec![HD_ENCODER],
         }
     }
 
@@ -4533,14 +4531,28 @@ impl Pipeline {
         )
     }
 
+    #[cfg(feature = "gpu")]
+    fn place_boot_encoders(&mut self, pick: &AdmissionPick) -> Result<(), PipelineError> {
+        pick.place_renditions(&mut self.rendition_configs)?;
+        for lane in &mut self.rate_outputs {
+            pick.place_renditions(std::slice::from_mut(&mut lane.encode))?;
+        }
+        Ok(())
+    }
+
     /// Base encoder keys are already deduplicated across output bindings.
     /// Equal geometry with different codecs, bitrates or fits still costs two.
     #[must_use]
-    pub fn nvenc_renditions(&self) -> Vec<multiview_hal::Resolution> {
+    pub fn nvenc_renditions(&self) -> Vec<multiview_hal::TileLoad> {
         self.rendition_configs
             .iter()
+            // Rate lanes each open an independent session even at equal sizes.
+            .chain(self.rate_outputs.iter().map(|lane| &lane.encode))
             .filter(|cfg| cfg.codec_name.ends_with("_nvenc"))
-            .map(|cfg| multiview_hal::Resolution::new(cfg.width, cfg.height))
+            .map(|cfg| {
+                let size = multiview_hal::Resolution::new(cfg.width, cfg.height);
+                multiview_hal::TileLoad::encode_at(size, cfg.cadence)
+            })
             .collect()
     }
 
@@ -6345,7 +6357,7 @@ impl Pipeline {
             );
             // Stamp before cloning into live and reformat openers, and before
             // spawning ingest. Never partially start a known unplaceable run.
-            pick.place_renditions(&mut self.rendition_configs)?;
+            self.place_boot_encoders(&pick)?;
             let (decode, target) = pick.startup_paths();
             for plan in &mut self.ingest_plans {
                 plan.decode_placement.clone_from(&decode);
