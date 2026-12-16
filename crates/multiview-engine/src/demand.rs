@@ -1544,7 +1544,7 @@ fn reservation_blocks(
         .guarantees
         .iter()
         .map(|(class, limit)| {
-            if !active.contains(class) {
+            if !active.contains(class) || candidate.classes.contains(class) {
                 return 0;
             }
             if class_priority(*class, &config.priorities) <= candidate.reserve_priority {
@@ -1754,6 +1754,43 @@ impl<T: Send + Sync + 'static> Inner<T> {
         next
     }
 
+    // Eligibility for a reserved START is not eligibility for a lifecycle pass.
+    // Running sources still need health checks and stops, and sources in
+    // backoff must arm their next wake even if no new lease ever arrives.
+    fn lifecycle_schedule(
+        &self,
+        book: &Book<T>,
+        now: Instant,
+    ) -> (Vec<ScheduledSource>, BTreeSet<ConsumerClass>) {
+        let mut schedule = schedule_sources(book, &self.config, now, |id, entry| {
+            self.driver
+                .bounds(id)
+                .retry_cap
+                .is_none_or(|cap| entry.failures < cap)
+        });
+        let active = schedule
+            .iter()
+            .flat_map(|s| s.classes.iter().copied())
+            .collect();
+        if schedule.len() < book.entries.len() {
+            let selected: std::collections::HashSet<_> =
+                schedule.iter().map(|s| Arc::clone(&s.id)).collect();
+            schedule.extend(
+                book.entries
+                    .keys()
+                    .filter(|id| !selected.contains(*id))
+                    .map(|id| ScheduledSource {
+                        id: Arc::clone(id),
+                        classes: BTreeSet::new(),
+                        protected: false,
+                        priority: self.config.default_priority,
+                        reserve_priority: self.config.default_priority,
+                    }),
+            );
+        }
+        (schedule, active)
+    }
+
     /// One pass over active sources. Returns the next wake-up.
     fn step(self: &Arc<Self>, now: Instant) -> Option<Instant> {
         self.step_inner(now)
@@ -1794,18 +1831,8 @@ impl<T: Send + Sync + 'static> Inner<T> {
             // the cap no new start may add another (review R2-03).
             let mut opens = self.open_budget(&book);
             let warm_sources = lock(&self.warm_sources);
-            let schedule = schedule_sources(&book, config, now, |id, entry| {
-                self.driver
-                    .bounds(id)
-                    .retry_cap
-                    .is_none_or(|cap| entry.failures < cap)
-            });
-            let active_classes: BTreeSet<_> = schedule
-                .iter()
-                .flat_map(|scheduled| scheduled.classes.iter().copied())
-                .collect();
+            let (schedule, active_classes) = self.lifecycle_schedule(&book, now);
             let mut reserved_in_use = reserved_slots(&book);
-            let mut deferred = Vec::new();
             for scheduled in schedule {
                 let id = Arc::clone(&scheduled.id);
                 let Some(entry) = book.entries.get_mut(&id) else {
@@ -1823,6 +1850,7 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 let bounds = self.driver.bounds(&id);
                 if !entry.running.is_empty() && !entry.in_flight {
                     self.check_health(&id, entry, now);
+                    sooner(now + config.health_period);
                 }
                 if entry.in_flight {
                     continue;
@@ -1837,7 +1865,9 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 };
                 let target = match move_target(entry, wanted, now, close_after) {
                     Desired::Hold(deadline) => {
-                        deferred.push((Arc::clone(&id), deadline));
+                        if let Some(at) = deadline {
+                            sooner(at);
+                        }
                         continue;
                     }
                     Desired::Move(target) => target,
@@ -1900,17 +1930,6 @@ impl<T: Send + Sync + 'static> Inner<T> {
                     baseline,
                     deadline,
                 });
-                if !entry.running.is_empty() {
-                    sooner(now + config.health_period);
-                }
-            }
-            for (id, deadline) in deferred {
-                if let Some(deadline) = deadline {
-                    sooner(deadline);
-                }
-                if let Some(entry) = book.entries.get_mut(&id) {
-                    self.note(&id, entry, &mut events);
-                }
             }
             for (id, entry) in &mut book.entries {
                 self.note(id, entry, &mut events);

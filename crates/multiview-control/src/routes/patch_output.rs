@@ -183,7 +183,7 @@ pub(super) fn single_shape(req: &PatchRequest) -> Result<SinglePatch, Box<Respon
                     return Err(Box::new(problem(
                         422,
                         "slot-medium-mismatch",
-                        "only audio slot 0 is patchable",
+                        "audio slots above 0 are fixed by the output's configuration",
                     )));
                 }
                 if audio.is_some() {
