@@ -66,7 +66,11 @@ impl Landing {
         .then_some(routes)
     }
 
-    pub(super) fn accepts(&self, worker: &Weak<FormattedMeter>, tick: u64) -> Option<()> {
+    pub(super) fn accepts(
+        &self,
+        worker: &Weak<FormattedMeter>,
+        tick: u64,
+    ) -> Option<Arc<RoutingSnapshot>> {
         if tick < self.since {
             return None;
         }
@@ -76,7 +80,7 @@ impl Landing {
                 return None;
             }
         }
-        self.current(worker).map(|_| ())
+        self.current(worker)
     }
 
     fn check(&self, worker: &Weak<FormattedMeter>, extra: usize) -> Option<()> {
@@ -138,10 +142,35 @@ impl Publisher {
     }
 }
 
+/// Control-side lifetime for one direct-source subscription. Intentionally
+/// not cloneable: no reader, even during an in-flight sample, owns the grant.
+#[must_use]
+pub struct SourceGrant {
+    _owner: Arc<()>,
+}
+
+#[derive(Clone)]
+struct SourceWindow {
+    owner: Weak<()>,
+    source: Arc<str>,
+    ticks: std::ops::Range<u64>,
+}
+
+impl SourceWindow {
+    fn allows(&self, landing: &Landing, routes: &RoutingSnapshot) -> bool {
+        self.owner.strong_count() != 0
+            && routes
+                .outputs
+                .get(landing.output)
+                .is_some_and(|view| view.bus.strip_prefix("src:") == Some(&*self.source))
+    }
+}
+
 /// Shared detached history of one specific encoder worker. The caller must
 /// separately fence output ownership and route changes before using a sample.
 #[derive(Clone)]
 pub struct FormattedDelay {
+    guard: Option<SourceWindow>,
     worker: Weak<FormattedMeter>,
     landing: Option<Landing>,
     history: Arc<History>,
@@ -162,7 +191,15 @@ impl FormattedDelay {
             return None;
         }
         if let Some(landing) = &self.landing {
-            landing.accepts(&self.worker, tick)?;
+            let routes = landing.accepts(&self.worker, tick)?;
+            if let Some(guard) = &self.guard {
+                if tick < guard.ticks.start
+                    || output_tick >= guard.ticks.end
+                    || !guard.allows(landing, &routes)
+                {
+                    return None;
+                }
+            }
         }
         let slot = self.history.slot(tick)?.try_lock().ok()?;
         let item = slot.as_ref()?;
@@ -177,6 +214,44 @@ impl FormattedDelay {
 }
 
 impl FormattedTap {
+    /// Subscribe only to the direct source reviewed by the controller.
+    /// The caller must authorize both the source and this output. Dropping
+    /// the returned grant revokes every clone of this reader, not its peers.
+    #[must_use]
+    pub fn subscribe_source_delay(
+        &self,
+        format: PictureFormat,
+        delay: u16,
+        budget: usize,
+        source: &str,
+        window: std::ops::Range<u64>,
+    ) -> Option<(FormattedDelay, SourceGrant)> {
+        if source.is_empty()
+            || source.starts_with("layout:")
+            || source.starts_with("bus:")
+            || window.start.checked_add(u64::from(delay))? >= window.end
+        {
+            return None;
+        }
+        let landing = self.1.as_ref()?;
+        let routes = landing.current(&self.0)?;
+        let owner = Arc::new(());
+        let guard = SourceWindow {
+            owner: Arc::downgrade(&owner),
+            source: Arc::from(source),
+            ticks: window,
+        };
+        if !guard.allows(landing, &routes) {
+            return None;
+        }
+        let mut reader = self.subscribe_delay(format, delay, budget)?;
+        if !guard.allows(landing, landing.current(&self.0)?.as_ref()) {
+            return None;
+        }
+        reader.guard = Some(guard);
+        Some((reader, SourceGrant { _owner: owner }))
+    }
+
     pub(super) fn layout_body(&self) -> Weak<crate::aux_layout::RoutedLayout> {
         self.1
             .as_ref()
@@ -238,6 +313,7 @@ impl FormattedTap {
             history
         };
         Some(FormattedDelay {
+            guard: None,
             worker: self.0.clone(),
             landing: self.1.clone(),
             history,

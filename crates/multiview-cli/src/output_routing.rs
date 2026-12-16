@@ -461,7 +461,7 @@ impl WorkSlot {
 pub use multiview_control::output_routing::FormattedVideo;
 #[path = "formatted_delay.rs"]
 mod formatted_delay;
-pub use formatted_delay::FormattedDelay;
+pub use formatted_delay::{FormattedDelay, SourceGrant};
 
 #[derive(Debug, Default)]
 pub(crate) struct FormattedMeter {

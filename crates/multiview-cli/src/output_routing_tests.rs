@@ -14,6 +14,61 @@ use std::sync::atomic::AtomicUsize;
 const CADENCE: Rational = Rational::new(5, 1);
 
 #[test]
+fn formatted_source_grants_check_both_ends_of_the_window_and_each_live_owner() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.add_base_tap(FormattedTap::new(&meter));
+    x.r.publish_snapshot();
+    let mut routes = (*x.h.snapshot()).clone();
+    let tap = routes.outputs[0].formatted.clone();
+    let canvas = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: canvas.color(),
+        alpha: false,
+    };
+    let open = |range| tap.subscribe_source_delay(format, 2, usize::MAX, "cam", range);
+    assert!(open(10..16).is_none(), "Program is not a fixed source");
+    for indirect in ["layout:wall", "bus:program"] {
+        routes.outputs[0].bus = format!("src:{indirect}");
+        x.h.snapshot.store(Arc::new(routes.clone()));
+        assert!(tap
+            .subscribe_source_delay(format, 2, usize::MAX, indirect, 10..16)
+            .is_none());
+    }
+    routes.outputs[0].bus = "src:cam".into();
+    x.h.snapshot.store(Arc::new(routes.clone()));
+    assert!(open(10..12).is_none(), "no authorized display tick");
+    let (reader, grant) = open(10..16).unwrap();
+    let (sibling, _other) = open(9..20).unwrap();
+    for tick in 9..=14 {
+        meter.record(&BakedTick {
+            tick,
+            canvas: canvas.clone(),
+        });
+        assert_eq!(
+            reader.at(tick + 2).is_some(),
+            (10..14).contains(&tick),
+            "tick {tick}"
+        );
+        assert!(sibling.at(tick + 2).is_some());
+    }
+    assert!(reader.at(15).is_some());
+    drop(grant);
+    assert!(reader.at(15).is_none());
+    assert!(sibling.at(15).is_some());
+    routes.outputs[0].bus = "src:cam2".into();
+    x.h.snapshot.store(Arc::new(routes));
+    assert!(
+        sibling.at(15).is_none(),
+        "same worker and since tick but wrong owner"
+    );
+    assert!(open(10..20).is_none());
+}
+
+#[test]
 fn formatted_open_respects_unallocated_layout_peak_and_landed_output_lifetime() {
     use multiview_compositor::pipeline::history::PictureFormat;
     let mut x = harness(2, 6, None);
