@@ -1892,6 +1892,7 @@ pub struct OutputRouter {
     takes: Receiver<RouterMsg>,
     reformats: Receiver<Reformat>,
     returns: Receiver<formatted_return::Command>,
+    active_returns: Vec<formatted_return::Command>,
     /// Whether this run has a reformat opener (else `restart-required`).
     can_reformat: bool,
     layout_changes: LayoutInbox,
@@ -2164,6 +2165,7 @@ impl OutputRouter {
         };
         let pass = passthrough::PassState::new(pass_traits, pass_reset);
         let mut router = Self {
+            active_returns: Vec::with_capacity(cfg.base_keys.len()),
             cfg,
             aux,
             video_demand: None,
@@ -2723,6 +2725,7 @@ impl OutputRouter {
         self.advance_sets(tick, dispatcher);
         self.advance_reformats(tick, dispatcher);
         self.advance_passthrough(tick, dispatcher);
+        self.retire_returns(tick);
         self.feed(tick, dispatcher);
         self.feed_passthrough(tick, dispatcher);
         self.check_aux(tick, dispatcher);

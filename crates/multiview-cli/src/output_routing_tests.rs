@@ -7195,6 +7195,7 @@ fn formatted_return_swaps_only_the_reviewed_wall_at_a_tick_boundary() {
     x.tick_layouts(t + 2, std::slice::from_ref(&bus));
     assert_eq!(stale.applied_tick(), None);
     assert!(stale.rejected());
+    assert!(stale.finished());
     let PictureBus::Layout(active) = &x.r.outputs[1].bus else {
         panic!()
     };
@@ -7210,6 +7211,70 @@ fn formatted_return_swaps_only_the_reviewed_wall_at_a_tick_boundary() {
     }
     drop(lease);
     assert!(active.delayed_picture(0, t + 4, &[]).is_none());
+    let restored = |x: &Harness| {
+        x.h.snapshot().outputs[1]
+            .cells
+            .layout
+            .as_ref()
+            .is_some_and(|body| Arc::ptr_eq(&body.0, &wall.body))
+    };
+    x.tick_layouts(t + 3, std::slice::from_ref(&bus));
+    assert!(
+        restored(&x),
+        "revocation must restore the original wall proof"
+    );
+    let short =
+        x.h.try_formatted_return(
+            &x.h.snapshot(),
+            FormattedReturn {
+                window: t..t + 8,
+                ..request()
+            },
+        )
+        .unwrap();
+    for i in 4..=8 {
+        x.tick_layouts(t + i, std::slice::from_ref(&bus));
+        assert_eq!(restored(&x), i == 8, "expiry at {i}");
+        assert_eq!(short.finished(), i == 8);
+    }
+    assert_eq!(short.applied_tick(), Some(t + 4));
+    let replacement =
+        x.h.try_formatted_return(&x.h.snapshot(), request())
+            .unwrap();
+    x.tick_layouts(t + 9, std::slice::from_ref(&bus));
+    assert_eq!(replacement.applied_tick(), Some(t + 9));
+    x.r.outputs[0].bus = PictureBus::Source("new-owner".into());
+    x.tick_layouts(t + 10, std::slice::from_ref(&bus));
+    assert!(restored(&x), "upstream change must retire the return");
+    assert!(replacement.finished());
+    check_return_supersession(&mut x, request(), &wall, t);
+}
+
+fn check_return_supersession(
+    x: &mut Harness,
+    request: FormattedReturn<'_>,
+    wall: &LayoutRef,
+    t: u64,
+) {
+    let bus = PictureBus::Layout(wall.clone());
+    x.r.outputs[0].bus = PictureBus::Source("cam".into());
+    x.r.publish_snapshot_at(t + 10);
+    let last = x.h.try_formatted_return(&x.h.snapshot(), request).unwrap();
+    x.tick_layouts(t + 11, std::slice::from_ref(&bus));
+    assert_eq!(last.applied_tick(), Some(t + 11));
+    let mut edited = (*wall.body).clone();
+    edited.layout.cells[0].source = Some("edited".into());
+    let edited = LayoutRef::new(Arc::new(edited));
+    assert!(x.r.refresh_layout_body(&edited, t + 12));
+    x.tick_layouts(t + 12, std::slice::from_ref(&bus));
+    assert!(last.finished());
+    assert!(
+        Arc::ptr_eq(
+            &x.h.snapshot().outputs[1].cells.layout.as_ref().unwrap().0,
+            &edited.body
+        ),
+        "same-revision replacement must survive retirement"
+    );
 }
 
 #[test]

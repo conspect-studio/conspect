@@ -38,6 +38,7 @@ pub struct ReturnLease {
     _grant: SourceGrant,
     _cell: Arc<FormattedCell>,
     applied: Arc<AtomicU64>,
+    lifetime: Weak<()>,
 }
 
 impl ReturnLease {
@@ -51,6 +52,12 @@ impl ReturnLease {
     pub fn rejected(&self) -> bool {
         self.applied.load(Ordering::Acquire) == 1
     }
+
+    /// No longer queued or live. Release the lease and its history reader.
+    #[must_use]
+    pub fn finished(&self) -> bool {
+        self.lifetime.strong_count() == 0
+    }
 }
 
 pub(super) struct Command {
@@ -60,7 +67,9 @@ pub(super) struct Command {
     upstream: usize,
     source: String,
     applied: Weak<AtomicU64>,
-    body: Weak<crate::aux_layout::RoutedLayout>,
+    original: LayoutRef,
+    _lifetime: Arc<()>,
+    end: u64,
     since: u64,
     destination_since: u64,
     worker: Weak<super::FormattedMeter>,
@@ -83,16 +92,21 @@ impl OutputRoutingHandle {
         }
         let tap = &reviewed.outputs.get(r.upstream)?.formatted;
         let first = r.window.start;
+        let end = r.window.end;
         let last_start = r.window.end.checked_sub(u64::from(r.delay))?;
         let (reader, grant) =
             tap.subscribe_source_delay(r.format, r.delay, r.budget, r.source, r.window)?;
         let (request, cell) = LayoutRef::new(Arc::new((**body).clone()))
             .with_formatted_cell(r.cell, reader, first)?;
         let applied = Arc::new(AtomicU64::new(0));
+        let owner = Arc::new(());
+        let lifetime = Arc::downgrade(&owner);
         self.returns
             .try_send(Command {
                 request,
-                body: Arc::downgrade(body),
+                original: LayoutRef::new(body.clone()),
+                _lifetime: owner,
+                end,
                 since: reviewed.outputs.get(r.upstream)?.since_tick,
                 destination_since: dest.since_tick,
                 worker: tap.0.clone(),
@@ -108,6 +122,7 @@ impl OutputRoutingHandle {
             _grant: grant,
             _cell: cell,
             applied,
+            lifetime,
         })
     }
 }
@@ -121,25 +136,50 @@ impl OutputRouter {
             return;
         };
         let result = self.apply_return(&cmd, tick).unwrap_or(1);
+        if result != 1 {
+            self.active_returns.push(cmd);
+        }
         status.store(result, Ordering::Release);
     }
 
-    fn apply_return(&mut self, cmd: &Command, tick: u64) -> Option<u64> {
-        let success = tick.checked_add(2)?;
+    // At most one entry per output. No allocation or inbox lock on a
+    // continuing lease. Retire before offering the next picture to a worker.
+    pub(super) fn retire_returns(&mut self, tick: u64) {
+        for i in (0..self.active_returns.len()).rev() {
+            let Some(cmd) = self.active_returns.get(i) else {
+                continue;
+            };
+            if tick < cmd.end
+                && cmd.applied.strong_count() != 0
+                && self.check_return(cmd, &cmd.request).is_some()
+            {
+                continue;
+            }
+            let cmd = self.active_returns.swap_remove(i);
+            // Even late aux readers holding this body must never resume.
+            let _ = cmd.request.activate_return(u64::MAX);
+            let key = (PictureBus::Layout(cmd.request.clone()), None);
+            if self.feeds.get(&key).is_some_and(|feed| {
+                matches!(&feed.bus, PictureBus::Layout(current) if Arc::ptr_eq(&current.body, &cmd.request.body))
+            }) {
+                self.refresh_layout_body(&cmd.original, tick);
+            }
+        }
+    }
+
+    fn check_return(&self, cmd: &Command, expected: &LayoutRef) -> Option<()> {
         let source = self.outputs.get(cmd.upstream)?;
         let target = self.outputs.get(cmd.target)?;
         let PictureBus::Layout(wall) = &target.bus else {
             return None;
         };
-        let feed = self.feeds.get(&(target.bus.clone(), None))?;
         let tap = self.base_formatted.get(source.key).or_else(|| {
             self.dynamic
                 .iter()
                 .find(|d| d.key == source.key && d.bus == source.bus)
                 .map(|d| &d.formatted)
         })?;
-        if tick + 1 >= cmd.last_start
-            || !cmd.worker.ptr_eq(&tap.0)
+        if !cmd.worker.ptr_eq(&tap.0)
             || cmd.worker.strong_count() == 0
             || self.pass.on_key(cmd.upstream, source.key)
             || target.since != cmd.destination_since
@@ -147,14 +187,28 @@ impl OutputRouter {
             || !matches!(&source.bus,PictureBus::Source(id) if id==&cmd.source)
             || target.pending.is_some()
             || target.reformat.is_some()
-            || !cmd.body.ptr_eq(&Arc::downgrade(&wall.body))
-            || !cmd.slot.0.ptr_eq(&Arc::downgrade(&feed.slot))
+            || !Arc::ptr_eq(&expected.body, &wall.body)
             || self.outputs.iter().enumerate().any(|(i, o)| {
                 i != cmd.target
                     && (o.bus == target.bus
                         || o.pending.as_ref().and_then(|p| p.take.bus.as_ref())
                             == Some(&target.bus))
             })
+        {
+            return None;
+        }
+        Some(())
+    }
+
+    fn apply_return(&mut self, cmd: &Command, tick: u64) -> Option<u64> {
+        let success = tick.checked_add(2)?;
+        self.check_return(cmd, &cmd.original)?;
+        let feed = self
+            .feeds
+            .get(&(PictureBus::Layout(cmd.original.clone()), None))?;
+        if tick + 1 >= cmd.last_start
+            || !cmd.slot.0.ptr_eq(&Arc::downgrade(&feed.slot))
+            || self.active_returns.iter().any(|c| c.target == cmd.target)
         {
             return None;
         }
