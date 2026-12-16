@@ -416,10 +416,11 @@ pub struct DemandSettings {
     /// historical always-active default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automatic: Option<bool>,
-    /// Relative resource-admission priority. Larger values are admitted first.
+    /// Relative source-start concurrency priority. This does not guarantee running resources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i64>,
-    /// Minimum number of source start slots protected for this policy class.
+    /// Maximum number of source-start slots reserved from lower priority classes.
+    /// This does not reserve CPU, memory, bandwidth, or running resources.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guaranteed_starts: Option<u32>,
     /// "Close after": seconds an `on_demand` source keeps running after its
@@ -852,6 +853,16 @@ impl MultiviewConfig {
         }
 
         self.validate_unique_ids()?;
+        if let Some(demand) = self.system.as_ref().and_then(|system| system.demand) {
+            if let Some(guaranteed) = demand.guaranteed_starts {
+                if guaranteed > demand.max_concurrent_starts.unwrap_or(8) {
+                    return Err(ConfigError::Validation(format!(
+                        "system.demand.guaranteed_starts ({guaranteed}) cannot exceed max_concurrent_starts ({})",
+                        demand.max_concurrent_starts.unwrap_or(8)
+                    )));
+                }
+            }
+        }
         if let Some(iptv) = &self.iptv {
             // Structural only: references are resolved when the publication is
             // edited and again when it is served, so deleting a published

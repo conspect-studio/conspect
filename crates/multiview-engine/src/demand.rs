@@ -356,9 +356,12 @@ pub struct DemandConfig {
     /// across the whole process (review R2-03). At the cap every new start
     /// is refused, reading `failed`, until one of them returns.
     pub max_stuck_opens: usize,
-    /// Per-class protected portions of the start budget. Unspecified classes
-    /// have no reservation. Existing leases are never dropped to enforce this.
+    /// Per-class concurrent start-slot reservations. This is not a guarantee
+    /// of CPU, memory, bandwidth, or other running resources. Existing leases
+    /// are never dropped to enforce these reservations.
     pub guarantees: BTreeMap<ConsumerClass, usize>,
+    /// Additional class-specific admission priority, added to built-in priority.
+    pub priorities: BTreeMap<ConsumerClass, i64>,
     /// Default admission priority for sources whose configured class has no
     /// explicit reservation.
     pub default_priority: i64,
@@ -367,6 +370,9 @@ pub struct DemandConfig {
     /// Whether the process-wide automatic policy idles sources not explicitly
     /// always-active. Boot policy consumes this at pipeline construction.
     pub automatic: bool,
+    /// Warm-mode source ids whose rails should be held after their first
+    /// successful demand. Configured outside the clock/manager lock.
+    pub warm_sources: std::collections::BTreeSet<String>,
 }
 
 /// The default [`DemandConfig::close_after`].
@@ -401,9 +407,11 @@ impl Default for DemandConfig {
             retry_cap: None,
             max_stuck_opens: DEFAULT_MAX_STUCK_OPENS,
             guarantees: BTreeMap::new(),
+            priorities: BTreeMap::new(),
             default_priority: 0,
             default_guaranteed_starts: 0,
             automatic: false,
+            warm_sources: Default::default(),
         }
     }
 }
@@ -540,6 +548,8 @@ struct Entry<T> {
     restart: bool,
     /// When the running rails last exceeded what is wanted.
     surplus_since: Option<Instant>,
+    /// Rails successfully produced at least once while warm policy applied.
+    warmed: Rails,
     phase: DemandPhase,
     detail: Option<String>,
     failures: u32,
@@ -578,6 +588,7 @@ impl<T> Entry<T> {
             stale: false,
             restart: false,
             surplus_since: None,
+            warmed: Rails::NONE,
             phase: DemandPhase::Starting,
             detail: None,
             failures: 0,
@@ -724,6 +735,7 @@ struct Inner<T> {
     registry: Arc<SourceRegistry<T>>,
     driver: Arc<dyn RailDriver<T>>,
     config: DemandConfig,
+    warm_sources: Mutex<std::collections::BTreeSet<String>>,
     worker: OnceLock<Thread>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
     stopping: AtomicBool,
@@ -892,6 +904,7 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
                 }),
                 registry,
                 driver,
+                warm_sources: Mutex::new(config.warm_sources.clone()),
                 config,
                 worker: OnceLock::new(),
                 worker_handle: Mutex::new(None),
@@ -928,6 +941,14 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
             }
             Err(error) => tracing::error!(%error, "could not spawn the source demand worker"),
         }
+    }
+
+    /// Replace the IDs whose successful rails remain resident with no leases.
+    /// Retention never creates a start by itself and force Stop/reset/deletion
+    /// still override it.
+    pub fn set_warm_sources(&self, ids: impl IntoIterator<Item = String>) {
+        *lock(&self.inner.warm_sources) = ids.into_iter().collect();
+        self.inner.wake();
     }
 
     /// Stop the worker and join it. Leases stay booked and nothing is stopped:
@@ -1015,6 +1036,7 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
             self.inner.driver.teardown(&id, rails);
             if let Some(entry) = lock(&self.inner.book).entries.get_mut(&id) {
                 entry.running = Rails::NONE;
+                entry.warmed = Rails::NONE;
             }
         }
     }
@@ -1143,6 +1165,7 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
             }
         };
         drop(previous);
+        self.inner.wake();
     }
 
     /// Source `id` was deleted (review DMD-05): drop every pin it owns (its
@@ -1150,6 +1173,7 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
     /// reconcile so its rails stop. Leases other consumers still hold cannot
     /// start it: a deleted source resolves to no rails.
     pub fn remove_source(&self, id: &str) {
+        lock(&self.inner.warm_sources).remove(id);
         let (pins, timed) = {
             let mut book = lock(&self.inner.book);
             let keys: Vec<(String, PinKind)> = book
@@ -1174,6 +1198,7 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
             if let Some(entry) = book.entries.get_mut(id) {
                 entry.close_now = true;
                 entry.surplus_since = None;
+                entry.warmed = Rails::NONE;
             }
             (pins, timed)
         };
@@ -1222,6 +1247,7 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
         {
             let mut book = lock(&self.inner.book);
             if let Some(entry) = book.entries.get_mut(id) {
+                entry.warmed = Rails::NONE;
                 entry.restart = true;
                 entry.not_before = None;
                 entry.failures = 0;
@@ -1236,6 +1262,9 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
     /// [`MAX_PENDING_RESTARTS`] the oldest request is shed (a later edit of the
     /// same source re-requests it).
     pub fn request_restart(&self, id: &str) {
+        if let Some(entry) = lock(&self.inner.book).entries.get_mut(id) {
+            entry.warmed = Rails::NONE;
+        }
         let id: Arc<str> = Arc::from(id);
         self.inner.restarts.rcu(|pending| {
             let mut next = pending.as_ref().clone();
@@ -1349,6 +1378,7 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
             if let Some(entry) = book.entries.get_mut(id) {
                 entry.close_now = true;
                 entry.surplus_since = None;
+                entry.warmed = Rails::NONE;
             }
             book.pins.remove(&(id.to_owned(), PinKind::Manual))
         };
@@ -1412,6 +1442,17 @@ fn holders<T>(entry: &Entry<T>) -> Vec<ConsumerTag> {
     consumers.sort();
     consumers.dedup();
     consumers
+}
+
+fn class_priority(class: ConsumerClass, overrides: &BTreeMap<ConsumerClass, i64>) -> i64 {
+    let base = match class {
+        ConsumerClass::Manual | ConsumerClass::Keyer | ConsumerClass::AlwaysOn => i64::MAX,
+        ConsumerClass::LayoutCell | ConsumerClass::AudioRoute | ConsumerClass::SubtitleRoute => 100,
+        ConsumerClass::EventAutomation => 80,
+        ConsumerClass::HlsSession => 40,
+        ConsumerClass::Preview => 10,
+    };
+    base.saturating_add(overrides.get(&class).copied().unwrap_or(0))
 }
 
 fn report<T: Send + Sync + 'static>(
@@ -1613,7 +1654,7 @@ impl<T: Send + Sync + 'static> Inner<T> {
 
     /// One pass over active sources. Returns the next wake-up.
     fn step(self: &Arc<Self>, now: Instant) -> Option<Instant> {
-        let config = self.config.clone();
+        let config = &self.config;
         let mut wake: Option<Instant> = None;
         let mut sooner = |at: Instant| {
             wake = Some(wake.map_or(at, |current: Instant| current.min(at)));
@@ -1645,43 +1686,26 @@ impl<T: Send + Sync + 'static> Inner<T> {
             // Timed-out opens keep their thread and cannot be cancelled: past
             // the cap no new start may add another (review R2-03).
             let mut opens = self.open_budget(&book);
-            let mut schedule: Vec<(Arc<str>, i64, bool)> = book
+            let warm_sources = lock(&self.warm_sources);
+            let mut schedule: Vec<(Arc<str>, i64, bool, Option<ConsumerClass>)> = book
                 .entries
                 .iter()
                 .map(|(id, entry)| {
-                    let priority = entry
+                    let class = entry
                         .leases
                         .values()
-                        .map(|lease| {
-                            let class_priority = match lease.tag.class {
-                                ConsumerClass::Manual
-                                | ConsumerClass::Keyer
-                                | ConsumerClass::AlwaysOn => i64::MAX,
-                                ConsumerClass::LayoutCell
-                                | ConsumerClass::AudioRoute
-                                | ConsumerClass::SubtitleRoute => 100,
-                                ConsumerClass::EventAutomation => 80,
-                                ConsumerClass::HlsSession => 40,
-                                ConsumerClass::Preview => 10,
-                            };
-                            let policy = config
-                                .guarantees
-                                .get(&lease.tag.class)
-                                .copied()
-                                .unwrap_or(0);
-                            class_priority.saturating_add(i64::try_from(policy).unwrap_or(i64::MAX))
-                        })
-                        .max()
-                        .unwrap_or(config.default_priority);
-                    let protected = entry.leases.values().any(|lease| {
-                        config
-                            .guarantees
-                            .get(&lease.tag.class)
-                            .copied()
-                            .unwrap_or(0)
-                            > 0
+                        .map(|lease| lease.tag.class)
+                        .max_by_key(|class| class_priority(*class, &config.priorities));
+                    let priority = class.map_or(config.default_priority, |class| {
+                        class_priority(class, &config.priorities)
                     });
-                    (Arc::clone(id), priority, protected)
+                    let protected = class.is_some_and(|class| {
+                        matches!(
+                            class,
+                            ConsumerClass::Manual | ConsumerClass::Keyer | ConsumerClass::AlwaysOn
+                        )
+                    });
+                    (Arc::clone(id), priority, protected, class)
                 })
                 .collect();
             schedule.sort_by(|a, b| {
@@ -1689,12 +1713,27 @@ impl<T: Send + Sync + 'static> Inner<T> {
                     .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| a.0.cmp(&b.0))
             });
-            for (id, _, _) in schedule {
+            let mut reserved_in_use: BTreeMap<ConsumerClass, usize> = BTreeMap::new();
+            for entry in book.entries.values() {
+                if entry.holds_start_slot() {
+                    for class in entry.leases.values().map(|lease| lease.tag.class) {
+                        *reserved_in_use.entry(class).or_default() += 1;
+                    }
+                }
+            }
+            for (id, _, protected, class) in schedule {
                 let Some(entry) = book.entries.get_mut(&id) else {
                     continue;
                 };
                 let asked = entry.wanted();
-                let wanted = self.driver.resolve(&id, asked);
+                let desired = if entry.close_now {
+                    Rails::NONE
+                } else if warm_sources.contains(&*id) {
+                    asked.union(entry.warmed)
+                } else {
+                    asked
+                };
+                let wanted = self.driver.resolve(&id, desired);
                 let bounds = self.driver.bounds(&id);
                 if !entry.running.is_empty() && !entry.in_flight {
                     self.check_health(&id, entry, now);
@@ -1702,6 +1741,9 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 }
                 if entry.in_flight {
                     continue;
+                }
+                if !warm_sources.contains(&*id) {
+                    entry.warmed = Rails::NONE;
                 }
                 let close_after = if entry.close_now {
                     Duration::ZERO
@@ -1717,6 +1759,9 @@ impl<T: Send + Sync + 'static> Inner<T> {
                     }
                     Desired::Move(target) => target,
                 };
+                if wanted.is_empty() && target.is_empty() {
+                    entry.warmed = Rails::NONE;
+                }
                 // Backoff gates every move: a failed stop must not spin either.
                 if let Some(at) = entry.not_before.filter(|at| *at > now) {
                     sooner(at);
@@ -1729,6 +1774,25 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 }
                 let starting = !entry.running.covers(target);
                 if starting {
+                    let held_for_higher_priority = class.is_some_and(|candidate| {
+                        config.guarantees.iter().any(|(reserved_class, reserved)| {
+                            class_priority(*reserved_class, &config.priorities)
+                                > class_priority(candidate, &config.priorities)
+                                && reserved_in_use.get(reserved_class).copied().unwrap_or(0)
+                                    < *reserved
+                                && slots_used
+                                    + reserved.saturating_sub(
+                                        reserved_in_use.get(reserved_class).copied().unwrap_or(0),
+                                    )
+                                    >= config.max_concurrent_starts.max(1)
+                        })
+                    });
+                    if !protected && held_for_higher_priority {
+                        continue;
+                    }
+                    if let Some(class) = class {
+                        *reserved_in_use.entry(class).or_default() += 1;
+                    }
                     let cap = bounds.retry_cap.or(config.retry_cap);
                     if !opens.admit(&id, entry)
                         || !admit_start(entry, cap, &mut slots_used, &config, now)
@@ -1982,6 +2046,14 @@ impl<T: Send + Sync + 'static> Inner<T> {
                     entry.stale = true;
                 }
                 entry.running = running;
+                if !late && !running.is_empty() && !to.is_empty() {
+                    if lock(&self.warm_sources).contains(&*id) {
+                        entry.warmed = entry.warmed.union(Rails {
+                            video: running.video && to.video,
+                            audio: running.audio && to.audio,
+                        });
+                    }
+                }
                 if !running.video {
                     surplus = entry.handle.take();
                 } else if handle.is_some() {
@@ -2272,9 +2344,16 @@ mod tests {
             ))
         }
         fn resolve(&self, id: &str, asked: Rails) -> Rails {
-            Rails {
-                video: asked.video,
-                audio: asked.audio && !id.starts_with("mute"),
+            if id == "audio" {
+                Rails {
+                    video: false,
+                    audio: asked.audio,
+                }
+            } else {
+                Rails {
+                    video: asked.video,
+                    audio: asked.audio && !id.starts_with("mute"),
+                }
             }
         }
         fn transition(
@@ -2343,9 +2422,11 @@ mod tests {
             retry_cap: None,
             max_stuck_opens: DEFAULT_MAX_STUCK_OPENS,
             guarantees: BTreeMap::new(),
+            priorities: BTreeMap::new(),
             default_priority: 0,
             default_guaranteed_starts: 0,
             automatic: false,
+            warm_sources: Default::default(),
         }
     }
 
@@ -2414,6 +2495,76 @@ mod tests {
         );
         wait("record removed", || manager.active_len() == 0);
         assert_eq!(fake.video_starts.load(Ordering::SeqCst), 1, "one decode");
+        manager.shutdown();
+    }
+
+    #[test]
+    fn warm_retains_only_demanded_rails_after_success_and_force_stop_clears_it() {
+        let fake = Arc::new(Fake::default());
+        let offset = Arc::new(Mutex::new(Duration::ZERO));
+        let base = Instant::now();
+        let clock_offset = Arc::clone(&offset);
+        fake.publish_on_start.store(true, Ordering::SeqCst);
+        let driver: Arc<dyn RailDriver<u8>> = Arc::<Fake>::clone(&fake);
+        let mut cfg = config(10);
+        cfg.warm_sources.insert("warm".into());
+        let manager = DemandManager::with_clock(
+            SourceRegistry::new(),
+            driver,
+            cfg,
+            Arc::new(move || base + *lock(&clock_offset)),
+        );
+        manager.start();
+        let lease = manager.acquire("warm", Rails::VIDEO, tag("warm"), None);
+        wait("warm first success", || {
+            manager.status("warm").phase == DemandPhase::Ready
+        });
+        drop(lease);
+        *lock(&offset) += Duration::from_secs(100);
+        manager.inner.wake();
+        wait("warm retained", || manager.status("warm").running.video);
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), 1);
+        assert!(!manager.status("warm").running.audio);
+        manager.start_source("warm");
+        wait("manual pin", || {
+            manager
+                .status("warm")
+                .consumers
+                .iter()
+                .any(|c| c.class == ConsumerClass::Manual)
+        });
+        assert!(manager.stop_source("warm").is_ok());
+        wait("force stop clears warm retention", || {
+            !manager.status("warm").running.video
+        });
+        manager.shutdown();
+    }
+
+    #[test]
+    fn protected_class_reservation_prevents_preview_from_using_last_slot() {
+        let fake = Arc::new(Fake::default());
+        fake.publish_on_start.store(true, Ordering::SeqCst);
+        let driver: Arc<dyn RailDriver<u8>> = Arc::<Fake>::clone(&fake);
+        let mut cfg = config(0);
+        cfg.max_concurrent_starts = 2;
+        cfg.guarantees.insert(ConsumerClass::LayoutCell, 1);
+        let manager = DemandManager::new(SourceRegistry::new(), driver, cfg);
+        manager.start();
+        let _preview = manager.acquire(
+            "preview",
+            Rails::VIDEO,
+            ConsumerTag::new(ConsumerClass::Preview, "p"),
+            None,
+        );
+        let _layout = manager.acquire(
+            "audio",
+            Rails::AUDIO,
+            ConsumerTag::new(ConsumerClass::LayoutCell, "l"),
+            None,
+        );
+        wait("both classes admitted", || {
+            manager.status("preview").running.video && manager.status("audio").running.audio
+        });
         manager.shutdown();
     }
 

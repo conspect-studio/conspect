@@ -129,3 +129,12 @@ fn the_legacy_alias_survives_a_json_and_toml_round_trip() {
     let json = serde_json::to_value(&built).unwrap();
     assert_eq!(json["activation"], "on_demand", "{json}");
 }
+
+#[test]
+fn demand_guarantee_cannot_exceed_start_concurrency() {
+    let config = multiview_config::MultiviewConfig::load_from_toml(
+        "schema_version = 1\n[canvas]\nwidth = 1280\nheight = 720\nfps = \"30/1\"\npixel_format = \"nv12\"\nbackground = \"#000000\"\n[canvas.color]\nprofile = \"sdr-bt709-limited\"\n[layout]\nkind = \"preset\"\npreset = \"2x2\"\n[system.demand]\nguaranteed_starts = 3\nmax_concurrent_starts = 2\n",
+    )
+    .unwrap();
+    assert!(config.validate().is_err());
+}

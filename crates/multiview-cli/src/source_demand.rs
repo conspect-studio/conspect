@@ -28,6 +28,12 @@ pub type StandingPin = (String, Rails, ConsumerTag);
 #[must_use]
 pub fn demand_config(config: &MultiviewConfig) -> DemandConfig {
     let mut tuned = DemandConfig::default();
+    tuned.warm_sources = config
+        .sources
+        .iter()
+        .filter(|source| source.effective_activation() == multiview_config::SourceActivation::Warm)
+        .map(|source| source.id.clone())
+        .collect();
     if let Some(settings) = config.system.as_ref().and_then(|s| s.demand) {
         tuned.automatic = settings.automatic.unwrap_or(false);
         if let Some(priority) = settings.priority {
@@ -571,6 +577,8 @@ activation = "always_active""#;
         assert_eq!(tuned.default_priority, 12);
         assert_eq!(tuned.default_guaranteed_starts, 2);
         assert_eq!(tuned.guarantees.get(&ConsumerClass::AlwaysOn), Some(&2));
+        let warm = config("[[sources]]\nid = \"warm\"\nkind = \"hls\"\nurl = \"https://example.test/w.m3u8\"\nactivation = \"warm\"", "");
+        assert!(demand_config(&warm).warm_sources.contains("warm"));
         let automatic = config("", "[system.demand]\nautomatic = true");
         assert!(demand_config(&automatic).automatic);
     }

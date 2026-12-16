@@ -1253,10 +1253,10 @@ impl Source {
         if let Some(activation) = self.activation {
             return activation;
         }
-        match self.demand.and_then(|d| d.always_on) {
-            Some(false) => SourceActivation::OnDemand,
-            Some(true) => SourceActivation::AlwaysOn,
-            _ => SourceActivation::AlwaysOn,
+        if self.demand.and_then(|d| d.always_on) == Some(false) {
+            SourceActivation::OnDemand
+        } else {
+            SourceActivation::AlwaysOn
         }
     }
 
