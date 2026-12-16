@@ -6,7 +6,85 @@ use multiview_core::{
     presentation::PresentationWindow,
     time::Rational,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
+
+/// Shared hard ceiling on detached history payloads across writer lifetimes.
+#[derive(Debug)]
+pub struct PictureBudget {
+    limit: usize,
+    used: Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+pub(super) struct Charge {
+    used: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Release);
+    }
+}
+
+impl PictureBudget {
+    /// Create an independent domain. Share one instance across competing writers.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: Arc::default(),
+        }
+    }
+
+    /// Payload bytes charged, including partially constructed or retiring pools.
+    #[must_use]
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    fn charge(&self, bytes: usize) -> Option<Arc<Charge>> {
+        let mut used = self.used();
+        loop {
+            let total = used
+                .checked_add(bytes)
+                .filter(|total| *total <= self.limit)?;
+            match self
+                .used
+                .compare_exchange_weak(used, total, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(current) => used = current,
+            }
+        }
+        Some(Arc::new(Charge {
+            used: self.used.clone(),
+            bytes,
+        }))
+    }
+
+    /// Reserve before allocation against both this domain and the caller's
+    /// per-pool allowance. A failed allocation returns the entire charge.
+    #[must_use]
+    pub fn reserve(
+        &self,
+        format: PictureFormat,
+        count: usize,
+        allowance: usize,
+    ) -> Option<PicturePool> {
+        let bytes = format.bytes()?.checked_mul(count)?;
+        if bytes > allowance || count == 0 {
+            return None;
+        }
+        PicturePool::allocate(format, count, bytes, &self.charge(bytes)?)
+    }
+}
 
 /// Fixed representation of one history writer. A format change needs a new plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +116,7 @@ impl PictureFormat {
             .checked_add(if self.alpha { pixels } else { 0 })
     }
 
-    fn allocate(self) -> Option<Arc<Nv12Image>> {
+    fn allocate(self, charge: &Arc<Charge>) -> Option<Arc<Nv12Image>> {
         let plane = |len| {
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(len).ok()?;
@@ -57,6 +135,7 @@ impl PictureFormat {
         if self.alpha {
             image.alpha_plane = Some(plane(n)?);
         }
+        image.history_charge = Some(Arc::clone(charge));
         Some(Arc::new(image))
     }
 }
@@ -86,17 +165,16 @@ pub struct PicturePool {
 }
 
 impl PicturePool {
-    /// Refuse invalid sizes, empty pools and reservations exceeding `budget`.
-    #[must_use]
-    pub fn reserve(format: PictureFormat, count: usize, budget: usize) -> Option<Self> {
-        let reserved_bytes = format.bytes()?.checked_mul(count)?;
-        if count == 0 || reserved_bytes > budget {
-            return None;
-        }
+    fn allocate(
+        format: PictureFormat,
+        count: usize,
+        reserved_bytes: usize,
+        charge: &Arc<Charge>,
+    ) -> Option<Self> {
         let mut frames = Vec::new();
         frames.try_reserve_exact(count).ok()?;
         for _ in 0..count {
-            frames.push(format.allocate()?);
+            frames.push(format.allocate(charge)?);
         }
         Some(Self {
             format,
@@ -177,7 +255,22 @@ impl PictureHistory {
         graph: &Graph,
         cadence: Rational,
         budget: usize,
+        resolve: impl FnMut(&Bus) -> Option<PictureFormat>,
+    ) -> Result<Self, CompileError> {
+        Self::compile_in(graph, cadence, budget, resolve, &PictureBudget::new(budget))
+    }
+
+    /// As [`Self::compile`], atomically charging all graph writers together
+    /// against a shared domain before allocating any planes.
+    ///
+    /// # Errors
+    /// Also rejects if other graphs or outstanding readers leave too little room.
+    pub fn compile_in(
+        graph: &Graph,
+        cadence: Rational,
+        budget: usize,
         mut resolve: impl FnMut(&Bus) -> Option<PictureFormat>,
+        domain: &PictureBudget,
     ) -> Result<Self, CompileError> {
         if graph
             .order()?
@@ -208,9 +301,12 @@ impl PictureHistory {
         let run = graph.compile_reserved(cadence, slots, budget, |writer| {
             plans.get(writer)?.0.bytes()
         })?;
+        let charge = domain
+            .charge(budget - remaining)
+            .ok_or(CompileError::HistoryBytes)?;
         let mut stores = BTreeMap::new();
         for (writer, (format, count, reserved_bytes)) in plans {
-            let pool = PicturePool::reserve(format, count, reserved_bytes)
+            let pool = PicturePool::allocate(format, count, reserved_bytes, &charge)
                 .ok_or(CompileError::HistoryBytes)?;
             stores.insert(writer.clone(), pool);
         }
@@ -270,6 +366,56 @@ mod tests {
             color: ColorInfo::default(),
             alpha: false,
         }
+    }
+
+    #[test]
+    fn concurrent_history_opens_cannot_spend_the_same_spare() {
+        let budget = PictureBudget::new(24);
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let held = budget.reserve(format(), 2, 24);
+                    barrier.wait();
+                    let used = budget.used();
+                    barrier.wait();
+                    drop(held);
+                    assert_eq!(used, 24);
+                });
+            }
+        });
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn shared_budget_counts_retired_history_until_the_last_picture_drops() {
+        let budget = PictureBudget::new(48);
+        let mut pool = budget.reserve(format(), 2, 24).unwrap();
+        let image = Nv12Image::solid(4, 2, 32, 128, 128, format().color).unwrap();
+        let reader = pool.commit(&image).unwrap();
+        let mut graph = Graph::default();
+        connect(&mut graph, &source("a"), "wall", 1);
+        let run = PictureHistory::compile_in(
+            &graph,
+            Rational::new(25, 1),
+            24,
+            |_| Some(format()),
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(budget.used(), 48);
+        drop(pool);
+        assert!(budget.reserve(format(), 1, 12).is_none());
+        let detached = reader.as_ref().clone();
+        drop(reader);
+        assert_eq!(budget.used(), 24);
+        assert_eq!(detached.y_plane()[0], 32);
+        assert!(budget.reserve(format(), 2, 23).is_none());
+        let next = budget.reserve(format(), 2, 24).unwrap();
+        assert_eq!(budget.used(), 48);
+        drop((run, next));
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

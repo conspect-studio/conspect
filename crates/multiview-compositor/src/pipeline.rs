@@ -222,6 +222,8 @@ pub struct Nv12Image {
     /// public constructors leave this `None`; only the persistent CPU backend
     /// leases planes from its pool and installs a return path.
     plane_return: Option<Arc<PlaneReturn>>,
+    // Dropped after the planes, including when a reader outlives its writer.
+    history_charge: Option<Arc<history::Charge>>,
 }
 
 impl Clone for Nv12Image {
@@ -240,6 +242,7 @@ impl Clone for Nv12Image {
             alpha_return: None,
             color: self.color,
             plane_return: None,
+            history_charge: None,
         }
     }
 }
@@ -510,6 +513,7 @@ impl Nv12Image {
             alpha_return: None,
             color,
             plane_return: None,
+            history_charge: None,
         })
     }
 
@@ -564,6 +568,7 @@ impl Nv12Image {
             alpha_return: None,
             color,
             plane_return: None,
+            history_charge: None,
         })
     }
 

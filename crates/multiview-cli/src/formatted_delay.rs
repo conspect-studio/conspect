@@ -109,11 +109,7 @@ impl FormattedTap {
             history
         } else {
             let count = usize::from(delay) + 1;
-            let pool = PicturePool::reserve(
-                format,
-                count + 1,
-                budget.min(crate::routing_aux::MAX_HISTORY_BYTES),
-            )?;
+            let pool = crate::routing_aux::HISTORY_PAYLOAD.reserve(format, count + 1, budget)?;
             let history = Arc::new(History {
                 format,
                 delay,

@@ -71,6 +71,14 @@ use multiview_config::layout_doc::FeedbackPlan;
 /// writer spares. Does not include ordinary compositor or encoder surfaces.
 pub use multiview_config::layout_doc::MAX_HISTORY_BYTES;
 
+/// Physical backstop shared by all local runs, including overlapping workers
+/// during restart. Logical per-run impact and plan checks remain separate.
+pub(crate) static HISTORY_PAYLOAD: std::sync::LazyLock<
+    multiview_compositor::pipeline::history::PictureBudget,
+> = std::sync::LazyLock::new(|| {
+    multiview_compositor::pipeline::history::PictureBudget::new(MAX_HISTORY_BYTES)
+});
+
 /// A routed layout on a picture bus: its id and the body resolved by the
 /// control plane at take time. Two refs are the same bus when their ids are
 /// equal (the body is what that bus composes; a re-take may carry a newer one).
@@ -166,8 +174,14 @@ impl Feedback {
         Some(Self {
             writer: clean,
             missing_reads: 0,
-            run: PictureHistory::compile(&graph, inputs.cadence, plan.bytes, |_| Some(format))
-                .ok()?,
+            run: PictureHistory::compile_in(
+                &graph,
+                inputs.cadence,
+                plan.bytes,
+                |_| Some(format),
+                &HISTORY_PAYLOAD,
+            )
+            .ok()?,
             indices: order.into_values().collect(),
             frames: vec![None; layout.body.layout.cells.len()],
         })
