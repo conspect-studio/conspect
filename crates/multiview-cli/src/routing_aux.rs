@@ -560,6 +560,8 @@ struct AuxState {
     /// Immutable layout renders shared by M/E and routed feeds during one tick.
     /// Cleared at each tick; output ownership remains independently retained.
     shared_layouts: HashMap<String, SharedLayoutRender>,
+    /// Cache only layouts with at least two consumers.
+    shared_ids: std::collections::HashSet<String>,
     /// Set when the feed set or a layout body changed: `wanted` is
     /// recomputed at the end of that tick only (never per tick).
     #[cfg(feature = "overlay")]
@@ -737,6 +739,29 @@ impl AuxState {
                 self.bakes_changed = true;
             }
         }
+        let me = inputs.me_layouts.as_ref().map(|set| set.load());
+        if changed
+            || me.as_ref().is_some_and(|set| {
+                self.me_seen
+                    .as_ref()
+                    .is_none_or(|old| !Arc::ptr_eq(old, set))
+            })
+        {
+            self.shared_ids.clear();
+            let mut seen = std::collections::HashSet::new();
+            let routed = feeds.iter().filter_map(|feed| match &feed.bus {
+                PictureBus::Layout(layout) => Some(&layout.body.id),
+                _ => None,
+            });
+            let mixer = me
+                .iter()
+                .flat_map(|set| set.iter().map(|item| &item.body.id));
+            for id in routed.chain(mixer) {
+                if !seen.insert(id) {
+                    self.shared_ids.insert(id.clone());
+                }
+            }
+        }
         for feed in feeds.iter() {
             let source: Arc<str> = match &feed.bus {
                 // Program and Clean come from the bake consumer, never here.
@@ -780,7 +805,9 @@ impl AuxState {
             })));
             feed.slot.composed.fetch_add(1, Ordering::Relaxed);
         }
-        self.compose_me_layouts(inputs, tick);
+        if let Some(set) = me {
+            self.compose_me_layouts(inputs, tick, &set);
+        }
         #[cfg(feature = "overlay")]
         self.bake_layouts(inputs, tick);
         #[cfg(feature = "overlay")]
@@ -928,19 +955,20 @@ impl AuxState {
     /// and (overlay builds) its overlay bake. A layout with overlays is
     /// published after its bake this tick (`bake_layouts`), exactly like a
     /// routed layout; one without is published now.
-    fn compose_me_layouts(&mut self, inputs: &AuxInputs, tick: AuxTick) {
-        let Some(set) = inputs.me_layouts.as_ref() else {
-            return;
-        };
-        let set = set.load();
+    fn compose_me_layouts(
+        &mut self,
+        inputs: &AuxInputs,
+        tick: AuxTick,
+        set: &Arc<Vec<MeLayoutCompose>>,
+    ) {
         let changed = self
             .me_seen
             .as_ref()
-            .is_none_or(|seen| !Arc::ptr_eq(seen, &set));
+            .is_none_or(|seen| !Arc::ptr_eq(seen, set));
         if changed {
             self.per_me_layout
                 .retain(|key, _| set.iter().any(|entry| entry.key == *key));
-            self.me_seen = Some(Arc::clone(&set));
+            self.me_seen = Some(Arc::clone(set));
             // The tally's per-key bound sources (and the keys in `wanted`);
             // a set change (a key added or dropped, with or without a
             // bake) recomputes `wanted` once.
@@ -994,7 +1022,7 @@ impl AuxState {
             let Some(canvas) = layout_state.canvas.as_mut() else {
                 continue; // another canvas size: never composed (the store ages)
             };
-            let cache_key = entry.body.id.clone();
+            let cache_key = entry.body.id.as_str();
             let needs_frames = {
                 #[cfg(feature = "overlay")]
                 {
@@ -1008,36 +1036,30 @@ impl AuxState {
                     false
                 }
             };
-            let reused = self.shared_layouts.get(&cache_key).is_some_and(|render| {
-                same_layout_render(render.body.as_ref(), entry.body.as_ref())
-                    && shared_render_metadata_ok(render, needs_frames)
-            });
-            let picture = if let Some(render) = self.shared_layouts.get(&cache_key).filter(|r| {
+            let picture = if let Some(render) = self.shared_layouts.get(cache_key).filter(|r| {
                 same_layout_render(r.body.as_ref(), entry.body.as_ref())
                     && shared_render_metadata_ok(r, needs_frames)
             }) {
                 canvas.use_shared_render(&render.states, &render.frames);
+                canvas.note_shared_render();
                 Arc::clone(&render.picture)
             } else {
                 let Some(picture) = canvas.compose(&inputs.stores, tick.pts) else {
                     continue; // every buffer in use downstream: the store holds
                 };
-                self.shared_layouts.insert(
-                    cache_key,
-                    SharedLayoutRender {
-                        body: Arc::clone(&entry.body),
-                        picture: Arc::clone(&picture),
-                        states: canvas.cell_states().to_vec(),
-                        frames: canvas.cell_frames().to_vec(),
-                    },
-                );
+                if self.shared_ids.contains(cache_key) {
+                    self.shared_layouts.insert(
+                        cache_key.to_owned(),
+                        SharedLayoutRender {
+                            body: Arc::clone(&entry.body),
+                            picture: Arc::clone(&picture),
+                            states: canvas.cell_states().to_vec(),
+                            frames: canvas.cell_frames().to_vec(),
+                        },
+                    );
+                }
                 picture
             };
-            if reused {
-                if let Some(canvas) = layout_state.canvas.as_mut() {
-                    canvas.note_shared_render();
-                }
-            }
             #[cfg(feature = "overlay")]
             if layout_state.bake.is_some() {
                 if let (Some(canvas), Some(bake)) =
@@ -1098,48 +1120,39 @@ impl AuxState {
         let Some(canvas) = entry.layout.as_mut() else {
             return; // a layout for another canvas size: never composed (hold)
         };
-        let cache_key = layout.body.id.clone();
-        let needs_frames = {
+        let shared = self.shared_ids.contains(&layout.body.id);
+        let cached = self.shared_layouts.get(&layout.body.id).filter(|r| {
             #[cfg(feature = "overlay")]
-            {
-                entry
-                    .bake
-                    .as_ref()
-                    .is_some_and(crate::aux_overlays::LayoutOverlayBake::wants_frames)
-            }
+            let needs_frames = entry
+                .bake
+                .as_ref()
+                .is_some_and(crate::aux_overlays::LayoutOverlayBake::wants_frames);
             #[cfg(not(feature = "overlay"))]
-            {
-                false
-            }
-        };
-        let reused = self.shared_layouts.get(&cache_key).is_some_and(|r| {
-            same_layout_render(r.body.as_ref(), layout.body.as_ref())
-                && shared_render_metadata_ok(r, needs_frames)
+            let needs_frames = false;
+            same_layout_render(&r.body, &layout.body) && shared_render_metadata_ok(r, needs_frames)
         });
-        let picture = if let Some(render) = self.shared_layouts.get(&cache_key).filter(|r| {
-            same_layout_render(r.body.as_ref(), layout.body.as_ref())
-                && shared_render_metadata_ok(r, needs_frames)
-        }) {
+        let picture = if let Some(render) = cached {
             canvas.use_shared_render(&render.states, &render.frames);
+            canvas.note_shared_render();
+            feed.slot.reused.fetch_add(1, Ordering::Relaxed);
             Arc::clone(&render.picture)
         } else {
             let Some(picture) = canvas.compose(&inputs.stores, tick.pts) else {
                 return;
             };
-            self.shared_layouts.insert(
-                cache_key,
-                SharedLayoutRender {
-                    body: Arc::clone(&layout.body),
-                    picture: Arc::clone(&picture),
-                    states: canvas.cell_states().to_vec(),
-                    frames: canvas.cell_frames().to_vec(),
-                },
-            );
+            if shared {
+                self.shared_layouts.insert(
+                    layout.body.id.clone(),
+                    SharedLayoutRender {
+                        body: Arc::clone(&layout.body),
+                        picture: Arc::clone(&picture),
+                        states: canvas.cell_states().to_vec(),
+                        frames: canvas.cell_frames().to_vec(),
+                    },
+                );
+            }
             picture
         };
-        if reused {
-            feed.slot.reused.fetch_add(1, Ordering::Relaxed);
-        }
         // A layout with overlays is published after its bake (this tick,
         // see `bake_layouts`); one without is published now.
         #[cfg(feature = "overlay")]
