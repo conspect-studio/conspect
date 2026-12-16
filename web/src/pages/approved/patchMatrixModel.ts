@@ -111,6 +111,10 @@ function localVideo({ node, plane, tap, track }: BusAddress): boolean {
   return node === 'local' && plane === 'video' && track == null && (tap?.stage ?? 'auto') === 'auto';
 }
 
+export function cellRowId(layout: string, cell: string, owner: string): string {
+  return `bus:cell:${JSON.stringify([layout, cell, owner])}`;
+}
+
 /** A pre-placement cell is an output choice, not a layout binding candidate.
  * Include the observed owner in UI identity only, so a rebind retires an
  * armed plan without making a saved salvo follow the old camera forever. */
@@ -130,7 +134,7 @@ export function cellBusRows(inventory: readonly BusEntry[] = []): MatrixRow[] {
     const owner = owners.get(JSON.stringify([layout, cell]));
     if (!layout.trim() || !cell.trim() || !owner || owner.startsWith('bus:') || owner.startsWith('layout:')) return [];
     const outputs = new Set(consumers.flatMap((target) => localVideo(target) && target.producer.kind === 'output' ? [target.producer.id] : []));
-    return [{ id: `bus:cell:${JSON.stringify([layout, cell, owner])}`, label: `${label} ← ${owner}`, group: 'buses', cellTap: { layout, cell, outputs } }];
+    return [{ id: cellRowId(layout, cell, owner), label: `${label} ← ${owner}`, group: 'buses', cellTap: { layout, cell, outputs } }];
   });
 }
 

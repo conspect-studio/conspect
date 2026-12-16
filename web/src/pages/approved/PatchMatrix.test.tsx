@@ -807,6 +807,22 @@ describe('E3-09 planned and disabled glyphs', () => {
 });
 
 describe('named cell patching', () => {
+  it.each(['vt1', undefined])('blocks a reviewed cell with changed or absent owner %s before the next poll', async (owner) => {
+    const address = { node: 'local', plane: 'video', producer: { kind: 'cell', layout: 'studio', cell: 'hero' } };
+    availableBuses = [
+      { address, label: 'Studio / hero', selectable: false, consumers: [] },
+      { address: { ...address, producer: { kind: 'source', id: 'abc-news' } }, label: 'ABC', selectable: true, consumers: [address] },
+    ];
+    planResponse = { can_take: true, class: 'class1', crosspoints: [
+      { destination: { output: 'hls-1', slot: 0 }, path: 'P3', on_air: false, refusal: null, cell_owner: owner },
+    ] };
+    const user = userEvent.setup();
+    renderMatrix();
+    await armAndClassify(user, 'cell-video-bus:cell:["studio","hero","abc-news"]-output:hls-1:0');
+    expect(await screen.findByText('Cannot verify')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Take this crosspoint' })).toBeDisabled();
+  });
+
   it('returns the review proof on recall and retires a rejected cell plan', async () => {
     const proof = 'a'.repeat(64);
     salvoDocs = [{ version: 1, doc: { id: 'studio', display_name: 'Studio cell', on_air: 'protect',
@@ -827,7 +843,7 @@ describe('named cell patching', () => {
     await user.click(screen.getByRole('combobox', { name: 'Salvo' }));
     await user.click(await screen.findByRole('option', { name: 'Studio cell' }));
     await user.click(screen.getByRole('button', { name: 'Classify salvo' }));
-    await screen.findByTestId('matrix-recall-plan-line');
+    expect(await screen.findByTestId('matrix-recall-plan-line')).toHaveTextContent('studio / hero ← vt1 → hls-1');
     const take = screen.getByRole('button', { name: 'Take salvo' });
     await user.click(take);
     expect(await screen.findByText(/Review new cell owner/)).toBeInTheDocument();

@@ -55,6 +55,7 @@ import {
   settledAudioRows,
   buildRows,
   cellBusRows,
+  cellRowId,
   crosspointsAffectProgram,
   displayCell,
   hasSubtitleData,
@@ -160,6 +161,24 @@ function hardRefusal(plan: PatchPlanResponse): { readonly type: string; readonly
   const refusal = plan.crosspoints.find((xp) => xp.refusal !== null && xp.refusal !== undefined && xp.refusal.type !== ON_AIR_REFUSAL)?.refusal;
   return refusal ?? undefined;
 }
+// The proof protects plan → take, not selection → plan. Compare a direct
+// selection with its armed owner. Saved cells intentionally follow rebinds:
+// show the owner from the reviewed plan rather than a separate inventory poll.
+function reviewedCells(points: readonly PatchCrosspoint[], plan: PatchPlanResponse, armed?: ReturnType<typeof membersOf>): string[] | undefined {
+  const lines: string[] = [];
+  for (const [index, { source, destination }] of points.entries()) {
+    if (typeof source !== 'object' || !('cell' in source)) continue;
+    const row = plan.crosspoints[index];
+    const owner = row?.cell_owner;
+    if (!plan.cellPlan || !row || typeof owner !== 'string' || !owner.trim() || !('output' in destination)
+      || row.destination.output !== destination.output || row.destination.slot !== destination.slot) return undefined;
+    const { layout, cell } = source.cell;
+    if (armed && armed[index]?.selection.rowId !== cellRowId(layout, cell, owner)) return undefined;
+    lines.push(`${layout} / ${cell} ← ${owner} → ${destination.output}`);
+  }
+  return lines;
+}
+
 /** Whether a take of this plan can proceed (possibly after an on-air confirm). */
 function planTakeable(plan: PatchPlanResponse): boolean {
   if (plan.crosspoints.some((xp) => xp.cost?.history?.fits === false)) return false;
@@ -679,8 +698,9 @@ export function PatchMatrix(): JSX.Element {
     try {
       // Bound to the revision it answered: shown only while that revision is current (E3-08).
       const answer = await planPatch(requestFor(planOnAir));
-      if (!answer.cellPlan && planTakeable(answer) && crosspoints.some(({ source }) => typeof source === 'object' && 'cell' in source)) {
+      if (planTakeable(answer) && !reviewedCells(crosspoints, answer, members)) {
         setPlan(undefined);
+        void queryClient.invalidateQueries({ queryKey: ['buses'] });
         setPlanError({ key, message: t`Cannot verify` });
         return;
       }
@@ -843,7 +863,8 @@ export function PatchMatrix(): JSX.Element {
         void queryClient.invalidateQueries({ queryKey: salvoKeys.list });
         return;
       }
-      if (!answer.cellPlan && planTakeable(answer) && parseCrosspoints(after.salvo.patch).crosspoints.some(({ source }) => typeof source === 'object' && 'cell' in source)) {
+      if (planTakeable(answer) && !reviewedCells(parseCrosspoints(after.salvo.patch).crosspoints, answer)) {
+        setRecallPlan(undefined);
         setRecallError(t`Cannot verify`);
         return;
       }
@@ -916,6 +937,7 @@ export function PatchMatrix(): JSX.Element {
     ? undefined
     : [
       planTakeable(currentRecallPlan) ? t`Can take.` : t`Cannot take.`,
+      ...(reviewedCells(recalledMembers.crosspoints, currentRecallPlan) ?? []),
       ...historyLine(currentRecallPlan),
       ...(recallNeedsConfirm ? [t`Changes Program: needs confirmation.`] : []),
     ].join(' ');
