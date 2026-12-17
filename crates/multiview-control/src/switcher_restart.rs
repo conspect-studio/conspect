@@ -17,6 +17,8 @@ pub struct SwitcherRestartCoordinator {
     state: Mutex<SwitcherRestartRecord>,
     gate: Arc<tokio::sync::Mutex<()>>,
     initialized: std::sync::atomic::AtomicBool,
+    // Process-only proof of actual enqueue; never inferred from a journal load.
+    enqueued: std::sync::atomic::AtomicU64,
     uncertain: std::sync::atomic::AtomicBool,
 }
 
@@ -37,6 +39,7 @@ impl SwitcherRestartCoordinator {
             )),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             initialized: std::sync::atomic::AtomicBool::new(false),
+            enqueued: std::sync::atomic::AtomicU64::new(0),
             uncertain: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -253,18 +256,18 @@ impl SwitcherRestartCoordinator {
         Ok(())
     }
 
-    /// Resolve a repeated durable idempotency key; pending and interrupted
-    /// records do not establish a successful admission.
+    /// A pending write alone never establishes successful admission.
     pub(crate) fn lookup(&self, key: &str, hash: &str) -> Result<Option<String>, ()> {
         let state = self.state.lock().map_err(|_| ())?;
         let Some(entry) = state.operation_for_key(key) else {
             return Ok(None);
         };
         if entry.request_hash != hash
-            || matches!(
-                entry.status,
-                OperationStatus::Interrupted | OperationStatus::Pending
-            )
+            || entry.status == OperationStatus::Interrupted
+            || (entry.status == OperationStatus::Pending
+                && (entry.generation == 0
+                    || self.enqueued.load(std::sync::atomic::Ordering::Acquire)
+                        != entry.generation))
         {
             return Err(());
         }
@@ -368,6 +371,8 @@ impl SwitcherRestartCoordinator {
                 }
                 return;
             };
+            self.enqueued
+                .store(generation, std::sync::atomic::Ordering::Release);
             let _ = reply.send(());
             let Ok(outcome) = terminal.await else {
                 return;
@@ -424,6 +429,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_validates_resources_before_interrupting_an_unconfirmed_take() {
+        use crate::switcher_restart_store::StoreError;
+        let (_dir, owner, intent) = ready().await;
+        let old = owner.completed();
+        let generation = owner
+            .admit(
+                intent.operation_id,
+                intent.key,
+                intent.hash,
+                "auto".into(),
+                intent.target,
+                old.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(owner.lookup("key1", "hash1").is_err());
+        let restarted = SwitcherRestartCoordinator::new(owner.store.clone(), "me1");
+        let defaults = BusPair {
+            program: "new-a".into(),
+            preview: "new-b".into(),
+        };
+        assert!(restarted
+            .initialize_checked(defaults.clone(), |pair| {
+                assert_eq!(
+                    pair,
+                    &BusPair {
+                        program: "left".into(),
+                        preview: "right".into()
+                    }
+                );
+                Err::<(), _>(StoreError::InvalidRecord)
+            })
+            .await
+            .is_err());
+        assert!(restarted.try_gate().is_err());
+        assert_eq!(restarted.initialize(defaults).await.unwrap(), old);
+        assert_eq!(restarted.generation_floor(), generation + 1);
+        assert_eq!(
+            restarted.state.lock().unwrap().status,
+            OperationStatus::Interrupted
+        );
+        assert!(restarted.lookup("key1", "hash1").is_err());
+        assert!(restarted.try_gate().is_ok());
+    }
+
+    #[tokio::test]
     async fn enqueue_failure_interrupts_exact_record_without_advancing_program() {
         let (_dir, owner, intent) = ready().await;
         let gate = owner.try_gate().unwrap();
@@ -452,6 +504,11 @@ mod tests {
             .await
             .unwrap();
         assert!(owner.try_gate().is_err());
+        assert_eq!(
+            owner.lookup("key1", "hash1").unwrap().as_deref(),
+            Some("op1")
+        );
+        assert!(owner.lookup("key1", "different").is_err());
         drop(tx);
         drop(owner.gate.lock().await);
         assert!(owner.is_uncertain());
@@ -466,13 +523,19 @@ mod tests {
         let (started, accepted) = tokio::sync::oneshot::channel();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let gate = owner.try_gate().unwrap();
-        let task = tokio::spawn(owner.clone().submit(gate, intent, move |generation| {
+        let mut response = Box::pin(owner.clone().submit(gate, intent, move |generation| {
             started.send(generation).unwrap();
             Ok(rx)
         }));
+        // On this current-thread runtime the worker cannot run before we drop
+        // the response future. A raced abort after enqueue wouldn't prove it.
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(response.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(response);
         let generation = accepted.await.unwrap();
-        task.abort();
-        let _ = task.await;
         assert!(owner.try_gate().is_err());
         tx.send(SwitcherOutcome {
             operation_id: "op1".into(),
