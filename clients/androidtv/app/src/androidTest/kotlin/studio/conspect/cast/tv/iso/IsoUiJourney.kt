@@ -37,7 +37,7 @@ internal class IsoUiJourney {
     private val context = instrumentation.targetContext
     private val monitor = ActivityLifecycleMonitorRegistry.getInstance()
 
-    fun run(decode: (File) -> String): String {
+    fun run(camera: String, decode: (File) -> String): String {
         stage("shell")
         val store = IsoClipStore(context.noBackupFilesDir) { file, mic -> IsoClipProbe.inspect(file, mic) != null }
         check(store.list().isEmpty() && store.incompleteIds().isEmpty())
@@ -72,6 +72,19 @@ internal class IsoUiJourney {
             val clip = store.list().single()
             val file = store.playbackFile(clip.id)
             val decoded = decode(file)
+            stage("timing")
+            val timing = checkNotNull(store.timing(clip.id))
+            check(timing.clipId == clip.id && timing.cameraId == camera && timing.fps > 0)
+            val sensor = timing.sensor
+            val media = timing.media
+            check(sensor.stopElapsedNs > sensor.startElapsedNs)
+            // Compare only intervals, never absolute timestamps across different clock domains.
+            val sensorUs = (sensor.lastNs - sensor.firstNs) / 1000
+            val mediaUs = media.lastUs - media.firstUs
+            val durationUs = decoded.substringBefore(',').toLong()
+            check(sensor.frames >= 2 && media.frames >= 2 && sensor.regressions == 0L && media.regressions == 0L)
+            // Allow encoder startup and drain, and the final sample duration, on the short synthetic take.
+            check(listOf(sensorUs, mediaUs).all { it >= 1_000_000 && kotlin.math.abs(it - durationUs) <= 1_000_000 })
             // AAPT normalizes whitespace in iso_library_metadata. Format the compiled resource,
             // using the same container duration as the library (not the video track duration).
             val length = MediaMetadataRetriever().use { reader ->
@@ -134,21 +147,29 @@ internal class IsoUiJourney {
             stage("delete")
             await(IsoLibraryActivity::class.java) { _, views -> views.clickLabel(context.getString(R.string.iso_library_delete)) }
             stage("confirm")
-            check(file.isFile)
+            check(file.isFile && store.timing(clip.id) == timing)
             await(IsoLibraryActivity::class.java, dialog = true) { _, views ->
                 views.clickLabel(context.getString(R.string.iso_library_permanent))
             }
             stage("empty")
             await(IsoLibraryActivity::class.java) { _, views -> views.has(context.getString(R.string.iso_library_empty)) }
             check(!file.exists() && store.list().isEmpty() && store.incompleteIds().isEmpty())
+            stage("timing-deleted")
+            // Looking up an unpublished clip alone could mask an orphaned sidecar or staging file.
+            val directory = checkNotNull(file.parentFile)
+            check(store.timing(clip.id) == null && (!directory.exists() || directory.list()?.isEmpty() == true))
             stage("retained-copy")
             check(picker.readVerifiedCopy().delete())
+            instrumentation.sendStatus(2, Bundle().apply {
+                putString("iso_timing", listOf(sensor.frames, sensorUs, sensor.gaps, sensor.regressions,
+                    media.frames, mediaUs, media.gaps, media.regressions).joinToString(","))
+            })
             // The exported copy lives only on the disposable AVD until teardown.
             return decoded
         }
     }
 
-    // Only a fixed stage vocabulary leaves the device, even on failure.
+    // Only fixed stage names and successful aggregate proof leave the device.
     private fun stage(name: String) = instrumentation.sendStatus(2, Bundle().apply { putString("iso_stage", name) })
 
     private fun Activity.secure() = window.attributes.flags and FLAG_SECURE != 0

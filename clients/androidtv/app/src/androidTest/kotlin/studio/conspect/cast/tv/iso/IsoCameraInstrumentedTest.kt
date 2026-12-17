@@ -67,7 +67,7 @@ class IsoCameraInstrumentedTest {
         }
         if (args.containsKey("isoUi")) {
             check(!audio && args.getString("isoUi") == "record-play-delete" && manager.cameraIdList.size == 1)
-            val decoded = IsoUiJourney().run { decode(it, false) }
+            val decoded = IsoUiJourney().run(camera) { decode(it, false) }
             report("UI_DELETED", false, decoded)
             return
         }

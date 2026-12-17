@@ -70,9 +70,9 @@ def parse_takes(output: str, audio: bool, reasons: list[str], extra_statuses: in
     return results
 
 
-UI_STAGES = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'detail', 'play', 'render',
+UI_STAGES = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'timing', 'library', 'detail', 'play', 'render',
              'progress', 'pause', 'destination', 'export', 'picker', 'cancel', 'retry', 'save-copy', 'verify-copy',
-             'decode-copy', 'delete', 'confirm', 'empty', 'retained-copy']
+             'decode-copy', 'delete', 'confirm', 'empty', 'timing-deleted', 'retained-copy']
 
 
 def parse_ui_results(output: str) -> dict:
@@ -81,12 +81,23 @@ def parse_ui_results(output: str) -> dict:
     try:
         if stages != UI_STAGES:
             raise cc.fail('missing or out-of-order UI steps')
-        take, = parse_takes(output, False, ['UI_DELETED'], len(stages))
+        take, = parse_takes(output, False, ['UI_DELETED'], len(stages) + 1)
+        records = re.findall(r'^INSTRUMENTATION_STATUS: iso_timing=([^\r\n]*)', output, re.M)
+        if len(records) != 1 or not re.fullmatch(r'[0-9]{1,10}(?:,[0-9]{1,10}){7}', records[0]):
+            raise cc.fail('missing or malformed timing summary')
+        values = iter(map(int, records[0].split(',')))
+        timing = {}
+        for clock in ('sensor', 'media'):
+            frames, span, gaps, regressions = (next(values) for _ in range(4))
+            if frames < 2 or span < 1_000_000 or abs(span - take['duration_us']) > 1_000_000 or regressions:
+                raise cc.fail('implausible timing summary')
+            timing.update({f'{clock}_frames': frames, f'{clock}_span_us': span,
+                           f'{clock}_gaps': gaps, f'{clock}_regressions': regressions})
     except es.Fail as exc:
         # Never echo a stack trace, screen content, private filename or arbitrary status text.
         last = next((stage for stage in reversed(stages) if stage in UI_STAGES), 'preflight')
         raise cc.fail(f'ISO UI failed at {last}: {exc}') from None
-    return dict(stages=stages, take=take)
+    return dict(stages=stages, take=take, timing=timing)
 
 
 def instrument_ui(device: cs.OwnedDevice) -> dict:
