@@ -95,3 +95,56 @@ export async function getBuses(client: MultiviewApiClient): Promise<readonly Bus
   if (buses.some((bus) => bus === undefined)) throw new OperationApiError('The server returned an invalid bus address.');
   return buses.filter((bus): bus is BusEntry => bus !== undefined);
 }
+
+export type ReturnPatch = components['schemas']['ReturnPatch'];
+export type ReturnPlan = components['schemas']['ReturnPlan'];
+export type ReturnStatus = components['schemas']['ReturnStatus'];
+
+function checkPlan(data: unknown, patch: ReturnPatch): ReturnPlan {
+  if (!isRecord(data) || !isFormattedVideo(data.sample) || data.change_class !== 1
+    || typeof data.submission_enabled !== 'boolean' || typeof data.review !== 'string' || !/^[a-f0-9]{64}$/.test(data.review)
+    || !Number.isSafeInteger(data.end_tick) || data.end_tick !== data.sample.tick + patch.duration
+    || !Number.isSafeInteger(data.history_bytes) || data.history_bytes !== data.sample.width * data.sample.height * 1.5 * (patch.delay + 2)) {
+    throw new OperationApiError('Invalid return plan.');
+  }
+  return { sample: data.sample, review: data.review, change_class: 1, submission_enabled: data.submission_enabled,
+    end_tick: data.end_tick, history_bytes: data.history_bytes };
+}
+
+function checkStatus(data: unknown, id?: string): ReturnStatus {
+  if (!isRecord(data) || typeof data.operation_id !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(data.operation_id)
+    || (id !== undefined && data.operation_id !== id) || typeof data.finished !== 'boolean'
+    || (data.applied_tick != null && (typeof data.applied_tick !== 'number' || !Number.isSafeInteger(data.applied_tick) || data.applied_tick < 0))) {
+    throw new OperationApiError('Invalid return operation.');
+  }
+  return { operation_id: data.operation_id, finished: data.finished, applied_tick: data.applied_tick ?? null };
+}
+
+export async function planReturn(client: MultiviewApiClient, body: ReturnPatch): Promise<ReturnPlan> {
+  const { data, response } = await client.POST('/api/v1/buses/returns/plan', { body });
+  if (response.status !== 200) throw new OperationApiError(response.statusText, response.status);
+  return checkPlan(data, body);
+}
+
+export async function applyReturn(client: MultiviewApiClient, body: ReturnPatch, plan: ReturnPlan, key: string): Promise<ReturnStatus> {
+  if (!checkPlan(plan, body).submission_enabled || !key) throw new OperationApiError('Return not enabled.');
+  const { data, response } = await client.POST('/api/v1/buses/returns', {
+    body, params: { header: { 'If-Match': `"${plan.review}"`, 'Idempotency-Key': key } },
+  });
+  if (response.status !== 202) throw new OperationApiError(response.statusText, response.status);
+  return checkStatus(data);
+}
+
+export async function getReturn(client: MultiviewApiClient, id: string): Promise<ReturnStatus> {
+  const { data, response } = await client.GET('/api/v1/buses/returns/{id}', { params: { path: { id } } });
+  if (response.status !== 200) throw new OperationApiError(response.statusText, response.status);
+  return checkStatus(data, id);
+}
+
+export async function cancelReturn(client: MultiviewApiClient, id: string): Promise<ReturnStatus> {
+  const { data, response } = await client.DELETE('/api/v1/buses/returns/{id}', { params: { path: { id } } });
+  if (response.status !== 200) throw new OperationApiError(response.statusText, response.status);
+  const status = checkStatus(data, id);
+  if (!status.finished) throw new OperationApiError('Return not released.');
+  return status;
+}
