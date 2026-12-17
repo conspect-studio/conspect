@@ -43,6 +43,7 @@ class ShellScreen(
     private val onReview: () -> Unit,
     /** True only for the debug fixture: its active state is a pure simulation and must say so. */
     private val simulated: Boolean = false,
+    private val onOfflineSetup: (() -> Unit)? = null,
     private val sink: (LinkEvent) -> Unit,
 ) {
     val root = LinearLayout(context).apply {
@@ -170,14 +171,20 @@ class ShellScreen(
     private fun unlinked(body: LinearLayout) {
         body.addView(brandRow())
         title(body, R.string.shell_unlinked_title)
-        text(body, R.string.shell_unlinked_body)
-        // Truthful empty state: nothing can be linked from this build, so say exactly that and offer no control.
+        val setup = onOfflineSetup?.takeUnless { tv || simulated }
+        if (setup == null) text(body, R.string.shell_unlinked_body) else {
+            text(body, R.string.offline_entry_description)
+            val entry = button(context.getString(R.string.offline_entry_label), primary = true, onClick = setup)
+            val width = if (form == FormFactor.TABLET) dp(320) else LinearLayout.LayoutParams.MATCH_PARENT
+            body.addView(entry, LinearLayout.LayoutParams(width, -2).apply { topMargin = dp(16) })
+        }
         val panel = column().apply {
             background = card(); setPadding(dp(16), dp(14), dp(16), dp(14))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20) }
             addView(tv(context.getString(R.string.shell_unconfigured), 18f, ACCENT, true))
         }
         body.addView(panel)
+        if (setup != null) text(body, R.string.shell_unlinked_body)
     }
 
     private fun pendingCard(s: LinkState, body: LinearLayout, bar: LinearLayout) {
@@ -664,4 +671,3 @@ class ShellScreen(
         const val ON_PRIMARY = 0xFF08111F.toInt()
     }
 }
-

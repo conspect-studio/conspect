@@ -3,6 +3,7 @@ package studio.conspect.cast.tv.link
 import android.app.Activity
 import android.app.UiModeManager
 import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
 import android.view.KeyEvent
@@ -37,7 +38,11 @@ open class ShellActivity : Activity() {
         val form = formFactor()
         state = initialState()
         reviewing = initiallyReviewing()
-        screen = ShellScreen(this, form, captureAvailable, onReview = { reviewing = true; draw() }, simulated = simulated) { dispatch(it) }
+        screen = ShellScreen(this, form, captureAvailable, onReview = { reviewing = true; draw() }, simulated = simulated,
+            onOfflineSetup = {
+                // Never forward launch extras, deep links or grants to the private setup screen.
+                startActivity(Intent().setClassName(this, "$packageName.iso.ui.IsoActivity"))
+            }) { dispatch(it) }
         setContentView(screen.root)
         draw()
     }
