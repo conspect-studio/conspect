@@ -1215,6 +1215,17 @@ impl CompositorDrive<Nv12Image> {
         // The job now owns the images. Release pooled refs even on deadline
         // errors; an off-clock worker can still finish with its own handles.
         held.clear();
+        let reusable = !backend.is_offclock() && self.mix_overlay.is_none();
+        if let Some(canvas) = scratch.previous.lookup(&job, self.scene_epoch, reusable) {
+            return Ok(CompositedFrame {
+                tick,
+                canvas,
+                source_states,
+                source_times,
+                repeat: false,
+                mix: None,
+            });
+        }
         drop(scratch);
 
         // Dispatch the composite through the selected backend (CPU reference by
@@ -1227,6 +1238,31 @@ impl CompositorDrive<Nv12Image> {
             multiview_compositor::Error::GpuDeadline(why) => Error::ComposeDeadline(why),
             other => Error::Canvas(other.to_string()),
         })?;
+        let mix = self.resolve_mix(&output, &mut source_states, &mut source_times)?;
+        let canvas = Arc::new(output.image);
+        if reusable {
+            let mut scratch = self.scratch.borrow_mut();
+            if scratch.previous.signature.is_some() {
+                scratch.previous.image = Arc::downgrade(&canvas);
+            }
+        }
+
+        Ok(CompositedFrame {
+            tick,
+            canvas,
+            source_states,
+            source_times,
+            repeat: false,
+            mix,
+        })
+    }
+
+    fn resolve_mix(
+        &self,
+        output: &multiview_compositor::offclock::JobOutput,
+        source_states: &mut HashMap<String, SourceState>,
+        source_times: &mut HashMap<String, multiview_framestore::tile::SourceFrameTime>,
+    ) -> Result<Option<MixOverlay>> {
         // An adopted late result is the picture of an EARLIER job of the same
         // scene: report that job's source states, times and transition step
         // with it (issue #415 review MC-R2-1), never this tick's.
@@ -1236,7 +1272,7 @@ impl CompositorDrive<Nv12Image> {
             .mix_overlay
             .clone()
             .filter(|_| self.transition_background);
-        if let Some(adopted) = output.adopted {
+        if let Some(adopted) = &output.adopted {
             let meta = adopted
                 .as_ref()
                 .and_then(|m| m.0.downcast_ref::<FrameMeta>())
@@ -1247,16 +1283,7 @@ impl CompositorDrive<Nv12Image> {
             source_times.clone_from(&meta.source_times);
             mix.clone_from(&meta.mix);
         }
-        let canvas_image = output.image;
-
-        Ok(CompositedFrame {
-            tick,
-            canvas: Arc::new(canvas_image),
-            source_states,
-            source_times,
-            repeat: false,
-            mix,
-        })
+        Ok(mix)
     }
 
     /// The transition tiles of this frame: grouped (K3) when a key changes,
@@ -1836,6 +1863,7 @@ fn shared_key(placed: PlacedKey, held: &[Arc<Nv12Image>]) -> SharedKey {
 /// surfaces it for the allocation-count gate and telemetry.
 #[derive(Default)]
 struct ComposeScratch {
+    previous: PreviousComposite,
     /// Keeps each sampled frame's `Arc` alive across the composite call.
     held: Vec<Arc<Nv12Image>>,
     /// The resolved tile placements (small `Copy` records).
@@ -1845,6 +1873,57 @@ struct ComposeScratch {
     /// Cumulative count of backing-store reservations (pool growths) — the
     /// per-tick-allocation gate's odometer.
     reservations: u64,
+}
+
+/// One exact inline job. Never own an input or pin the prior output pool.
+/// Canvas colour and linear background are immutable within a drive.
+#[derive(Default)]
+struct PreviousComposite {
+    signature: Option<(u64, u32, u32)>,
+    tiles: Vec<(std::num::NonZeroU64, [u32; 5])>,
+    image: std::sync::Weak<Nv12Image>,
+}
+
+impl PreviousComposite {
+    fn lookup(&mut self, job: &FrameJob, epoch: u64, eligible: bool) -> Option<Arc<Nv12Image>> {
+        // Invalidate first: a failed dispatch or unsupported tile cannot leave
+        // an older image associated with a partially rewritten key.
+        let prior = std::mem::take(&mut self.image);
+        let signature = (epoch, job.canvas_w, job.canvas_h);
+        let mut same =
+            self.signature.take() == Some(signature) && self.tiles.len() == job.tiles.len();
+        if !eligible {
+            return None;
+        }
+        for (i, tile) in job.tiles.iter().enumerate() {
+            if tile.key.is_some() || tile.mask.is_some() || !matches!(tile.group, TileGroup::Top) {
+                return None;
+            }
+            let key = (
+                tile.image.publication_id()?,
+                [
+                    tile.dst_x,
+                    tile.dst_y,
+                    tile.dst_w,
+                    tile.dst_h,
+                    tile.opacity.to_bits(),
+                ],
+            );
+            if let Some(old) = self.tiles.get_mut(i) {
+                same &= *old == key;
+                *old = key;
+            } else {
+                self.tiles.push(key);
+            }
+        }
+        self.tiles.truncate(job.tiles.len());
+        self.signature = Some(signature);
+        if !same {
+            return None;
+        }
+        self.image = prior;
+        self.image.upgrade()
+    }
 }
 
 fn draw_order(layout: &Layout) -> Vec<usize> {
@@ -1900,6 +1979,12 @@ impl ComposeScratch {
         // on a cleared non-empty-capacity vector and re-counted a growth on
         // every tick above the high-water mark.)
         let mut grew = false;
+        if self.previous.tiles.capacity() < cell_count {
+            self.previous
+                .tiles
+                .reserve(cell_count.saturating_sub(self.previous.tiles.len()));
+            grew = true;
+        }
         if self.held.capacity() < cell_count {
             self.held.reserve(cell_count);
             grew = true;

@@ -116,6 +116,52 @@ fn tick_at(index: u64) -> Tick {
 }
 
 #[test]
+fn held_cpu_scene_shares_only_pixels_and_invalidates_on_edit_or_publication() {
+    let (mut layout, stores) = grid_layout(16, 8, 2);
+    let mut drive = make_drive(layout.clone(), stores.clone());
+    let mut prior = drive.compose(tick_at(0)).unwrap();
+    let weak = Arc::downgrade(&prior.canvas);
+    for i in 1..=10_000 {
+        let tick = tick_at(i);
+        // Republish the same immutable pixels with a new source time.
+        if i == 1 {
+            let picture = solid(16, 8, 180);
+            stores["cam-0"].publish(picture.clone(), tick.pts);
+            let fresh = drive.compose(tick).unwrap();
+            assert_ne!(fresh.canvas.sample(1, 1), prior.canvas.sample(1, 1));
+            prior = fresh;
+            let pts = tick_at(2).pts;
+            stores["cam-0"].publish_arc_with_source_time(
+                Arc::new(picture),
+                pts,
+                Some(multiview_framestore::tile::SourceFrameTime {
+                    pts,
+                    generation: 2,
+                    event_clock: None,
+                }),
+            );
+            continue;
+        }
+        let frame = drive.compose(tick).unwrap();
+        if i == 2 {
+            assert!(Arc::ptr_eq(&prior.canvas, &frame.canvas));
+            assert_ne!(prior.source_times, frame.source_times);
+        }
+        assert_eq!(frame.tick.index, i);
+        assert!(!frame.repeat);
+        prior = frame;
+    }
+    assert!(weak.upgrade().is_none());
+    layout.cells[0].x = 0.5;
+    drive.set_layout(Arc::new(layout)).unwrap();
+    let edited = drive.compose(tick_at(10_001)).unwrap();
+    assert!(!Arc::ptr_eq(&prior.canvas, &edited.canvas));
+    let last = Arc::downgrade(&edited.canvas);
+    drop(edited);
+    assert!(last.upgrade().is_none());
+}
+
+#[test]
 fn shared_cells_latch_once_even_on_loss_and_rebind_without_pool_growth() {
     use multiview_config::FailoverSlate;
     let (mut layout, mut stores) = grid_layout(64, 32, 2);
