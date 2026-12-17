@@ -4,6 +4,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LocalConsentTest {
+    @Test fun busyBeforeStartKeepsPreviewButCannotQueueRecording() {
+        val gate = LocalConsent()
+        gate.openPreview(true, true)
+        gate.surfaceReady()
+        gate.live()
+        assertFalse(gate.start(busy = true))
+        assertTrue(gate.enabled)
+        assertFalse(gate.handoff(true, true, busy = false))
+        assertTrue(gate.start(busy = false)) // a fresh tap
+    }
+
+    @Test fun busyWhileCameraClosesPermanentlyInvalidatesHandoff() {
+        val gate = LocalConsent()
+        gate.openPreview(true, true)
+        gate.surfaceReady()
+        gate.live()
+        assertTrue(gate.start(busy = false))
+        assertFalse(gate.handoff(true, true, busy = true))
+        assertFalse(gate.enabled)
+        assertFalse(gate.handoff(true, true, busy = false))
+    }
+
     @Test fun permissionDoesNotAuthorizePreviewOrRecording() {
         val gate = LocalConsent()
         assertFalse(gate.openPreview(foreground = true, permitted = false))

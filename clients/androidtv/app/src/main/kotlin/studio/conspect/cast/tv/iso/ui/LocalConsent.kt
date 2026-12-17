@@ -16,9 +16,9 @@ internal class LocalConsent {
         foreground && permitted && move(Step.NEW, Step.WAITING)
     fun surfaceReady() = move(Step.WAITING, Step.OPENING)
     fun live() = move(Step.OPENING, Step.LIVE)
-    fun start() = move(Step.LIVE, Step.TRANSFER)
-    fun handoff(foreground: Boolean, permitted: Boolean): Boolean {
-        if (!foreground || !permitted) revoke()
+    fun start(busy: Boolean = false) = !busy && move(Step.LIVE, Step.TRANSFER)
+    fun handoff(foreground: Boolean, permitted: Boolean, busy: Boolean = false): Boolean {
+        if (!foreground || !permitted || busy) revoke()
         return move(Step.TRANSFER, Step.RECORD)
     }
     fun revoke() { step = Step.CLOSED }

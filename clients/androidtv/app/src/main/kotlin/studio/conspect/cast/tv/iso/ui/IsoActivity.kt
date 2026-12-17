@@ -251,7 +251,10 @@ class IsoActivity : Activity() {
 
         private fun start() {
             if (!foreground() || missing() != null) return interrupt()
-            if (!gate.start()) return
+            if (!gate.start(controller.busy)) {
+                if (controller.busy) title.text = "Recordings busy. Tap Start again later."
+                return
+            }
             edit?.visibility = View.GONE
             title.text = "Starting…"
             views.primary("Stop recording", color = RED) { interrupt() }
@@ -261,19 +264,27 @@ class IsoActivity : Activity() {
         private fun finishedPreview(reason: IsoReason) {
             preview = null
             val surface = texture.output
-            if (reason == IsoReason.STOPPED && surface?.isValid == true && !controller.busy &&
-                gate.handoff(foreground(), missing() == null)) {
-                sent = true
+            val before = controller.state
+            if (reason == IsoReason.STOPPED && surface?.isValid == true &&
+                gate.handoff(foreground(), missing() == null, controller.busy)) {
+                // start() publishes synchronously on main, or returns unchanged if declined.
+                // Ignore its initial observer callback until we know this Surface has an owner.
                 controller.start(lens.id, audio, { gate.enabled && unlocked() }, surface)
-            } else {
-                notice = when (reason) {
-                    IsoReason.ERROR -> "Preview unavailable. Check camera access and 720p support."
-                    IsoReason.PERMISSION_LOST -> "Camera access lost. Check Settings and try again."
-                    else -> "Preview closed. Nothing was recorded."
+                val after = controller.state
+                if (after !== before) {
+                    sent = after.active
+                    recordState(after)
+                    return
                 }
-                close()
-                if (resumed && !isDestroyed && !isFinishing) showSetup()
             }
+            notice = when (reason) {
+                IsoReason.ERROR -> "Preview unavailable. Check camera access and 720p support."
+                IsoReason.PERMISSION_LOST -> "Camera access lost. Check Settings and try again."
+                IsoReason.STOPPED -> "Recording did not start. Preview again to retry."
+                else -> "Preview closed. Nothing was recorded."
+            }
+            close()
+            if (resumed && !isDestroyed && !isFinishing) showSetup()
         }
 
         fun interrupt() {
@@ -304,7 +315,7 @@ class IsoActivity : Activity() {
                 if (isDestroyed) unsubscribe?.invoke() else if (!isFinishing) showResult(state)
                 return@with
             }
-            if (isDestroyed) return@with
+            if (isDestroyed || isFinishing) return@with
             title.text = "Record ISO"
             status.text = state.message
             status.setTextColor(if (state.recording) RED else BLUE)
@@ -321,8 +332,10 @@ class IsoActivity : Activity() {
         private fun close() {
             gate.revoke()
             status.removeCallbacks(timer)
-            texture.keepScreenOn = false
-            texture.visibility = View.INVISIBLE
+            if (!isDestroyed) {
+                texture.keepScreenOn = false
+                texture.visibility = View.INVISIBLE
+            }
             texture.retire()
             capture = null
             if (!isDestroyed && !isFinishing) {
