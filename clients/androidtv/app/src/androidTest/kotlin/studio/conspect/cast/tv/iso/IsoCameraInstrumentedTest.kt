@@ -53,6 +53,12 @@ class IsoCameraInstrumentedTest {
         val camera = manager.cameraIdList.single { id ->
             manager.getCameraCharacteristics(id)[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_BACK
         }
+        if (args.containsKey("isoDual")) {
+            check(!audio && !args.containsKey("isoUi") && args.getString("isoDual") == "drained-yuv")
+            check(manager.cameraIdList.size == 1)
+            IsoDualSink().use { take(camera, false, IsoReason.STOPPED, it) }
+            return
+        }
         if (args.containsKey("isoUi")) {
             check(!audio && args.getString("isoUi") == "record-play-delete" && manager.cameraIdList.size == 1)
             val decoded = IsoUiJourney().run { decode(it, false) }
@@ -68,7 +74,7 @@ class IsoCameraInstrumentedTest {
         instrumentation.uiAutomation.executeShellCommand(command),
     ).bufferedReader().use { it.readText().trim() }
 
-    private fun take(camera: String, audio: Boolean, expected: IsoReason) {
+    private fun take(camera: String, audio: Boolean, expected: IsoReason, dual: IsoDualSink? = null) {
         val file = File.createTempFile("iso-test-", ".mp4", context.noBackupFilesDir)
         try {
             ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
@@ -89,14 +95,23 @@ class IsoCameraInstrumentedTest {
                     scenario.onActivity {
                         check(monitor.getLifecycleStageOf(it) == Stage.RESUMED)
                         resumed.set(true)
-                        recorder = LocalIsoRecorder.startFromLocalAction(
-                            context, camera, file, resumed::get, microphone = audio, preview = null,
-                            onStarted = { started.countDown() },
-                            onFinished = { final -> result.set(final); finished.countDown(); started.countDown() },
-                        )
+                        val complete = { final: IsoResult -> result.set(final); finished.countDown(); started.countDown() }
+                        recorder = if (dual == null) {
+                            LocalIsoRecorder.startFromLocalAction(
+                                context, camera, file, resumed::get, microphone = audio, preview = null,
+                                onStarted = started::countDown, onFinished = complete,
+                            )
+                        } else {
+                            LocalIsoRecorder.startFromLocalAction(
+                                context, camera, file, resumed::get, live = dual.begin(), microphone = false,
+                                onStarted = started::countDown, onFinished = complete,
+                            )
+                        }
                     }
                     check(started.await(30, SECONDS) && result.get() == null) { "start: ${result.get()?.reason}" }
+                    dual?.detach()
                     check(!finished.await(4, SECONDS)) { "premature stop: ${result.get()?.reason}" }
+                    dual?.beforeStop()
                     if (expected == IsoReason.STOPPED) scenario.onActivity { checkNotNull(recorder).stop() }
                     else scenario.moveToState(Lifecycle.State.CREATED)
                     check(finished.await(30, SECONDS)) { "camera did not close" }
@@ -108,7 +123,8 @@ class IsoCameraInstrumentedTest {
                     recorder?.let { if (result.get() == null) { it.cancel(); finished.await(30, SECONDS) } }
                 }
             }
-            report(expected.name, audio, decode(file, audio))
+            if (dual == null) report(expected.name, audio, decode(file, audio))
+            else report("DUAL_DETACHED", false, dual.verify(file))
         } finally {
             check(file.delete())
         }

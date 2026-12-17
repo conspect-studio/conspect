@@ -8,6 +8,41 @@ import emulator_smoke as es
 
 
 class IsoPhoneTests(unittest.TestCase):
+    def test_dual_requires_distinct_silent_invocation_and_no_ui_or_mic(self):
+        device = Mock()
+        with patch.object(iso, 'parse_dual_results'):
+            iso.instrument_dual(device)
+        calls = [c.args for c in device.shell.call_args_list]
+        self.assertIn(('pm', 'grant', es.APP_ID, 'android.permission.CAMERA'), calls)
+        self.assertFalse(any('android.permission.RECORD_AUDIO' in args for args in calls))
+        self.assertNotIn('isoUi', calls[-1])
+        for key, value in [('isoCamera', 'synthetic-ci-avd'), ('isoAudio', 'off'), ('isoDual', 'drained-yuv')]:
+            self.assertEqual(calls[-1][calls[-1].index(key) + 1], value)
+        with self.assertRaises(es.Fail):
+            iso.collect(Path('.'), True, dual=True)
+
+    def test_dual_needs_confirmed_detach_quiet_sink_and_late_decoded_samples(self):
+        def event(field, value):
+            return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
+        stages = ['dual-open', 'dual-frames', 'dual-detach', 'dual-quiet', 'dual-stop', 'dual-probe', 'dual-decode']
+        prefix = 'INSTRUMENTATION_STATUS_CODE: 1\n' + ''.join(event('iso_stage', stage) for stage in stages)
+        counts = '31,32,32,2100000,10,3540000'
+        good = (prefix + event('iso_dual', counts) + event('iso_result', 'DUAL_DETACHED,false,6100000,1280x720')
+                + 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        proof = iso.parse_dual_results(good)
+        self.assertEqual(proof['stages'], stages)
+        self.assertEqual(proof['decoded_after_detach'], 10)
+        for old, new in [('31,32,32', '0,32,32'), ('31,32,32', '31,30,30'), ('31,32,32', '31,32,33'),
+                         ('2100000', '5000000'), ('10,3540000', '1,3540000'), ('3540000', '7000000'),
+                         ('6100000', '3000000'), ('false', 'true'), ('DUAL_DETACHED', 'STOPPED'),
+                         ('dual-detach', 'unsupported'), ('CODE: 0', 'CODE: -3'), (counts, 'untrusted')]:
+            with self.assertRaises(es.Fail):
+                iso.parse_dual_results(good.replace(old, new))
+        with self.assertRaises(es.Fail) as failure:
+            iso.parse_dual_results(prefix + event('iso_stage', 'untrusted') + 'untrusted' * 1000)
+        self.assertIn('dual-decode', str(failure.exception))
+        self.assertNotIn('untrusted', str(failure.exception))
+
     def test_ui_is_a_separate_silent_invocation_with_all_guards(self):
         device = Mock()
         with patch.object(iso, 'parse_ui_results'):
@@ -73,6 +108,7 @@ class IsoPhoneTests(unittest.TestCase):
             with self.assertRaises(es.Fail):
                 iso.require_host('phone')
             self.assertEqual(iso.require_host('iso-phone-mic'), 'a' * 40)
+            self.assertEqual(iso.require_host('iso-phone-dual'), 'a' * 40)
 
     def test_deny_before_grants(self):
         device = Mock()

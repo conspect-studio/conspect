@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Manual hosted-only #860 backend test plus silent UI journey. No screenshots, logcat, file pull, host audio or webcam.
 
-ci_iso_phone.py iso-phone|iso-phone-mic <out-dir>   (same checkout and SDK prerequisites as ci_capture_shell)
+ci_iso_phone.py iso-phone|iso-phone-mic|iso-phone-dual <out-dir>   (same checkout and SDK prerequisites as ci_capture_shell)
 """
 import hashlib
 import json
@@ -23,7 +23,7 @@ AVD = 'conspect-iso-phone-ci'
 
 def require_host(mode: str) -> str:
     head = os.environ.get('HEAD_SHA', '')
-    if (mode not in ('iso-phone', 'iso-phone-mic') or os.environ.get('GITHUB_ACTIONS') != 'true'
+    if (mode not in ('iso-phone', 'iso-phone-mic', 'iso-phone-dual') or os.environ.get('GITHUB_ACTIONS') != 'true'
             or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
             or os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
             or not re.fullmatch('[0-9a-f]{40}', head) or head != os.environ.get('GITHUB_SHA')
@@ -91,9 +91,44 @@ def instrument_ui(device: cs.OwnedDevice) -> dict:
     return parse_ui_results(output)
 
 
-def instrument(device: cs.OwnedDevice, audio: bool) -> list[dict]:
+DUAL_STAGES = ['dual-open', 'dual-frames', 'dual-detach', 'dual-quiet', 'dual-stop', 'dual-probe', 'dual-decode']
+
+
+def parse_dual_results(output: str) -> dict:
+    stages = re.findall(r'^INSTRUMENTATION_STATUS: iso_stage=([^\r\n]*)', output, re.M)
+    try:
+        if stages != DUAL_STAGES:
+            raise cc.fail('missing or out-of-order dual steps')
+        take, = parse_takes(output, False, ['DUAL_DETACHED'], len(stages) + 1)
+        records = re.findall(r'^INSTRUMENTATION_STATUS: iso_dual=([^\r\n]*)', output, re.M)
+        if len(records) != 1 or not re.fullmatch(r'[0-9]{1,10}(?:,[0-9]{1,10}){5}', records[0]):
+            raise cc.fail('missing dual counters')
+        accepted, drained, final, detach_us, decoded, late_us = map(int, records[0].split(','))
+        if not (10 <= accepted <= drained == final and decoded >= 2 and detach_us > 0
+                and detach_us + 1_000_000 <= late_us <= take['duration_us']):
+            raise cc.fail('unconfirmed local continuation or live stop')
+    except es.Fail as exc:
+        last = next((stage for stage in reversed(stages) if stage in DUAL_STAGES), 'preflight')
+        raise cc.fail(f'ISO dual failed at {last}: {exc}') from None
+    return dict(stages=stages, take=take, accepted_frames=accepted, drained_frames=drained, final_frames=final,
+                detach_bound_us=detach_us, decoded_after_detach=decoded, last_decoded_us=late_us)
+
+
+def grant_camera(device: cs.OwnedDevice) -> None:
     device.shell('settings', 'put', 'global', 'conspect_iso_test', 'synthetic-ci-avd')
     device.shell('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
+
+
+def instrument_dual(device: cs.OwnedDevice) -> dict:
+    grant_camera(device)
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoDual', 'drained-yuv',
+                          f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=240)
+    return parse_dual_results(output)
+
+
+def instrument(device: cs.OwnedDevice, audio: bool) -> list[dict]:
+    grant_camera(device)
     if audio:
         device.shell('pm', 'grant', es.APP_ID, 'android.permission.RECORD_AUDIO')
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
@@ -102,7 +137,9 @@ def instrument(device: cs.OwnedDevice, audio: bool) -> list[dict]:
     return parse_results(output, audio)
 
 
-def collect(work: Path, audio: bool) -> dict:
+def collect(work: Path, audio: bool, *, dual: bool = False) -> dict:
+    if dual and audio:
+        raise cc.fail('dual is silent only')
     sdk = Path(os.environ['ANDROID_HOME'])
     if not all(cs.port_free(port) for port in (5037, cs.ADB_PORT, *cs.CONSOLE_PORTS)):
         raise cc.fail('refusing to use an existing adb server or emulator')
@@ -129,6 +166,11 @@ def collect(work: Path, audio: bool) -> dict:
             raise cc.fail('instrumentation install failed')
         if server.poll() is not None or emulator.poll() is not None:
             raise cc.fail('lost owned adb server or emulator')
+        if dual:
+            return dict(dual=instrument_dual(device), debug_sha256=debug_sha, test_sha256=test_sha,
+                        profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
+                        limits='Synthetic phone camera to silent private MP4 and a drained local YUV sink only. '
+                               'No network, receiver, microphone, preview, physical device or live sharing proof.')
         result = dict(takes=instrument(device, audio), debug_sha256=debug_sha, test_sha256=test_sha,
                       profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                       limits='Debug app, synthetic emulator camera, host audio disabled. Silent UI uses button listeners '
@@ -144,7 +186,7 @@ def collect(work: Path, audio: bool) -> dict:
 def run(mode: str, out: Path) -> None:
     head = require_host(mode)
     with tempfile.TemporaryDirectory(prefix='conspect-iso-') as work:
-        result = collect(Path(work), mode == 'iso-phone-mic')
+        result = collect(Path(work), mode == 'iso-phone-mic', dual=mode == 'iso-phone-dual')
     evidence = out / 'evidence'
     evidence.mkdir(parents=True)
     record = dict(head_sha=head, mode=mode, **result)
@@ -154,5 +196,5 @@ def run(mode: str, out: Path) -> None:
 
 if __name__ == '__main__':
     if len(sys.argv) != 3:
-        sys.exit('usage: ci_iso_phone.py iso-phone|iso-phone-mic <out-dir>')
+        sys.exit('usage: ci_iso_phone.py iso-phone|iso-phone-mic|iso-phone-dual <out-dir>')
     run(sys.argv[1], Path(sys.argv[2]))

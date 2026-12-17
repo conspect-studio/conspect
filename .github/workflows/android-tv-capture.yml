@@ -11,11 +11,11 @@ on:
     # and skips the TV idle capture. The default `none` keeps dispatch behaviour exactly as before.
     inputs:
       shell_form:
-        description: 'Shell form, none for TV idle, or synthetic ISO phone (silent backend + UI; -mic virtual audio backend only)'
+        description: 'Shell form, none for TV idle, or synthetic ISO phone (silent + UI; -mic virtual audio; -dual local YUV sink)'
         required: false
         default: none
         type: choice
-        options: [none, phone, tablet, tv, iso-phone, iso-phone-mic]
+        options: [none, phone, tablet, tv, iso-phone, iso-phone-mic, iso-phone-dual]
       sha:
         description: 'Exact 40-hex commit for the shell capture (required unless shell_form is none)'
         required: false
@@ -144,7 +144,7 @@ jobs:
       - name: install official SDK packages under the runner's existing licence acceptance
         run: |
           case "$FORM_FACTOR" in
-            phone|iso-phone|iso-phone-mic) IMAGE="system-images;android-36;google_apis;x86_64" ;;
+            phone|iso-phone|iso-phone-mic|iso-phone-dual) IMAGE="system-images;android-36;google_apis;x86_64" ;;
             tablet) IMAGE="system-images;android-36;google_apis_tablet;x86_64" ;;
             tv) IMAGE="system-images;android-36;android-tv;x86_64" ;;
             *) echo "::error::unknown form factor"; exit 1 ;;
@@ -162,7 +162,7 @@ jobs:
           tasks=(assembleDebug assembleRelease)
           case "$FORM_FACTOR" in
             tv) tasks+=(assembleDebugAndroidTest) ;;
-            iso-phone|iso-phone-mic) tasks=(assembleDebug assembleDebugAndroidTest) ;;
+            iso-phone|iso-phone-mic|iso-phone-dual) tasks=(assembleDebug assembleDebugAndroidTest) ;;
           esac
           ./gradlew --no-daemon "${tasks[@]}"
       - name: boot and capture
@@ -171,7 +171,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           case "$FORM_FACTOR" in
-            iso-phone|iso-phone-mic) python3 scripts/ci_iso_phone.py "$FORM_FACTOR" "$RUNNER_TEMP/android-shell-capture" ;;
+            iso-phone|iso-phone-mic|iso-phone-dual) python3 scripts/ci_iso_phone.py "$FORM_FACTOR" "$RUNNER_TEMP/android-shell-capture" ;;
             *) python3 scripts/ci_capture_shell.py "$FORM_FACTOR" "$RUNNER_TEMP/android-shell-capture" ;;
           esac
       - name: upload evidence (ISO modes produce metadata only)
