@@ -68,6 +68,8 @@ class LiveRouteTest {
     @Test fun unsupportedCombinationAndAliasingAreRejected() {
         assertThrows(IllegalArgumentException::class.java) { LiveRoute(local, "preview", { 1 }, {}) }
         assertFalse(liveCombinationAllowed(3, 27) { true })
+        assertFalse(liveCombinationAllowed(3, 28) { error("API 29 required") })
+        assertTrue(liveCombinationAllowed(3, 29) { true })
         assertFalse(liveCombinationAllowed(3, 35) { false })
         assertTrue(liveCombinationAllowed(3, 35) { true })
         assertTrue(liveCombinationAllowed(2, 23) { error("no API 28 call") })

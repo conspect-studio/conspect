@@ -43,7 +43,7 @@ internal open class LiveOptIn {
 }
 
 internal fun liveCombinationAllowed(count: Int, sdk: Int, supported: () -> Boolean): Boolean =
-    count == 2 || (count == 3 && sdk >= 28 && supported())
+    count == 2 || (count == 3 && sdk >= 29 && supported())
 
 /** Camera-worker confined. Never stop repeating, close the session or restart the recorder here. */
 internal class LiveRoute<T : Any>(

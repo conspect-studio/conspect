@@ -301,7 +301,7 @@ private class CameraRun(
                 }
                 targets = targets + live.surface
                 require(liveCombinationAllowed(targets.size, Build.VERSION.SDK_INT) {
-                    Build.VERSION.SDK_INT >= 28 && device.isSessionConfigurationSupported(
+                    Build.VERSION.SDK_INT >= 29 && device.isSessionConfigurationSupported(
                         SessionConfiguration(
                             SessionConfiguration.SESSION_REGULAR, targets.map(::OutputConfiguration),
                             { task -> worker.post(task) }, sessionCallback,
