@@ -194,6 +194,7 @@ describe('LayoutsPage independent instances', () => {
       await user.click(toggle);
       const dialog = screen.getByRole('dialog');
       await waitFor(() => { expect(dialog.querySelectorAll('img[src="blob:camera-one"]')).toHaveLength(2); });
+      expect(within(dialog).getAllByText('Input still · not output')).toHaveLength(2);
       expect(requests).toEqual(['cam-1.jpg']);
       await user.click(toggle);
       expect(dialog.querySelector('img')).toBeNull();
@@ -288,6 +289,7 @@ describe('LayoutsPage independent instances', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Layout changed since opening.');
     expect(screen.getByLabelText('a')).toHaveDisplayValue('Camera Two');
     expect(save).toBeDisabled();
+    await userEvent.click(save);
     expect(edits).toEqual([{ bindings: { a: { node: 'local', producer: { kind: 'source', id: 'cam-2' }, plane: 'video', tap: { stage: 'auto' } } } }]);
   });
 

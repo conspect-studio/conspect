@@ -65,6 +65,7 @@ export function WallPatch({ model, delays, choices, filtered, original, bindings
           style={{ left: `${String(rect.x * 100)}%`, top: `${String(rect.y * 100)}%`, width: `${String(rect.w * 100)}%`, height: `${String(rect.h * 100)}%`, zIndex: cell.z, transform: `rotate(${String(cell.rotation)}deg)` }}
           className={`absolute flex flex-col items-center justify-center overflow-hidden border-2 px-1 text-center focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-white ${selected ? 'border-sky-400 bg-sky-950' : 'border-black bg-slate-900 enabled:hover:border-slate-500'}`}>
           {picture && <img key={picture} src={picture} alt="" draggable={false} className="absolute inset-0 size-full object-contain" />}
+          {picture && <span className="absolute start-1 top-1 rounded bg-black/90 px-2 py-1 text-xs font-semibold text-white"><Trans>Input still · not output</Trans></span>}
           <span className={`flex w-full flex-col items-center ${picture ? 'absolute inset-x-0 bottom-0 bg-black/85 py-1' : ''}`}>
           <span className="text-xs font-medium tracking-wide text-slate-300">{String(index + 1).padStart(2, '0')} · {label}</span>
           {changed(id) && original[id] && <span className="text-sm text-slate-300 line-through">{source(cell, original[id])}</span>}

@@ -24,6 +24,38 @@ function selectReturn() {
   fireEvent.click(screen.getByRole('button', { name: 'Review return' }));
 }
 
+it('retires a refused review on HTTP 412 without offering a replay', async () => {
+  const client = createApiClient();
+  const post = vi.spyOn(client, 'POST')
+    .mockResolvedValueOnce({ response: new Response(), data: review })
+    .mockResolvedValueOnce({ response: new Response(null, { status: 412 }), error: { title: 'Stale review', detail: 'The wall changed.' } });
+  renderWithProviders(<ReturnPanel client={client} outputs={outputs} layouts={layouts} entries={[entry]} locked={false} enabled />);
+  selectReturn();
+  fireEvent.click(await screen.findByRole('button', { name: 'Apply return' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('Wall changed');
+  expect(screen.getByRole('alert')).toHaveTextContent('The wall changed.');
+  expect(screen.queryByText('Retry same return')).toBeNull();
+  fireEvent.click(screen.getByText('Dismiss operation'));
+  expect(screen.queryByText('Apply return')).toBeNull();
+  expect(post).toHaveBeenCalledTimes(2);
+});
+
+it('keeps an applied return and its release control above the matrix outside the disclosure', async () => {
+  const client = createApiClient();
+  const banner = document.createElement('div');
+  vi.spyOn(client, 'POST')
+    .mockResolvedValueOnce({ response: new Response(), data: review })
+    .mockResolvedValueOnce({ response: new Response(null, { status: 202 }), data: accepted });
+  vi.spyOn(client, 'GET').mockResolvedValue({ response: new Response(), data: { ...accepted, applied_tick: 9 } });
+  renderWithProviders(<ReturnPanel banner={banner} client={client} outputs={outputs} layouts={layouts} entries={[entry]} locked={false} enabled />);
+  selectReturn();
+  fireEvent.click(await screen.findByRole('button', { name: 'Apply return' }));
+  await vi.waitFor(() => { expect(banner).toHaveTextContent('Applied at tick 9'); });
+  expect(banner).toHaveTextContent('out-2');
+  expect(banner).toHaveTextContent('News / right');
+  expect(banner).toHaveTextContent('Release return');
+});
+
 it('honors the take lock and only retries the same reviewed operation after a lost response', async () => {
   const client = createApiClient();
   const post = vi.spyOn(client, 'POST')

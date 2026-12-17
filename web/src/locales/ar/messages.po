@@ -2381,6 +2381,10 @@ msgstr ""
 msgid "Buffer (video / audio)"
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Buffer size (bytes, unshared)"
+msgstr ""
+
 #: src/pages/LogsPage.tsx
 msgid "Buffered log records, oldest first."
 msgstr ""
@@ -5766,7 +5770,7 @@ msgid "Estimate at"
 msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
-msgid "Estimated end tick (exclusive)"
+msgid "Estimated stop tick"
 msgstr ""
 
 #: src/components/SourceDemandBadge.tsx
@@ -6793,10 +6797,6 @@ msgstr ""
 msgid "History beyond 1 hour needs Windy Premium. Enable Premium or choose 1 hour or less."
 msgstr ""
 
-#: src/pages/approved/ReturnPanel.tsx
-msgid "History bytes before sharing"
-msgstr ""
-
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "HLS (HTTP Live Streaming) delivers video as a playlist of small media segments over plain HTTP. That makes it the most firewall-friendly and scalable transport — any web server or CDN can fan it out to thousands of viewers — at the cost of latency: a player typically starts several segments behind the live edge, so 6–30 seconds of delay is normal. Low-Latency HLS (LL-HLS) publishes partial segments and lets players request the next part before it is complete, bringing latency down to roughly 2–5 seconds while keeping HTTP delivery."
 msgstr ""
@@ -7174,6 +7174,10 @@ msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Input receiving"
+msgstr ""
+
+#: src/layout/WallPatch.tsx
+msgid "Input still · not output"
 msgstr ""
 
 #: src/pages/MonitoringPage.tsx
@@ -10642,6 +10646,10 @@ msgstr ""
 msgid "Per-family result for {0}"
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Permission denied. Check your access."
+msgstr ""
+
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Permission unavailable (retrying)"
 msgstr ""
@@ -12210,7 +12218,7 @@ msgid "Return not applied. The router rejected it or the lease ended before acce
 msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
-msgid "Return refused. Check permissions and review the current wall again."
+msgid "Return refused. Review the current wall again."
 msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
@@ -14430,6 +14438,11 @@ msgstr ""
 msgid "Temporary video return"
 msgstr ""
 
+#. placeholder {0}: attempt.body.destination
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Temporary video return · {0}"
+msgstr ""
+
 #: src/events/AutomationPanel.tsx
 #: src/events/SourceEventsButton.tsx
 msgid "Test"
@@ -14884,6 +14897,10 @@ msgstr ""
 
 #: src/vision/VisualRouting.tsx
 msgid "The matching source must be available on a mixer input. A Program selection can go straight to air."
+msgstr ""
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "The matrix shows the base route. Check the output for the actual picture."
 msgstr ""
 
 #: src/pages/DataPage.tsx
@@ -15645,6 +15662,10 @@ msgstr ""
 msgid "Too many layouts are on air at once. Cast something else or free a layout output."
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Too many requests. Wait before a new review."
+msgstr ""
+
 #: src/components/broadcast/useOperationFeedback.ts
 msgid "Too many unresolved commands. Wait for an outcome or resolve an unknown command before retrying."
 msgstr ""
@@ -16338,6 +16359,10 @@ msgstr ""
 msgid "View licence details"
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "View return status and controls"
+msgstr ""
+
 #: src/pages/DataPage.tsx
 msgid "View the full telemetry schema"
 msgstr ""
@@ -16484,6 +16509,10 @@ msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Waiting for write access and current routing readback."
+msgstr ""
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Wall changed. Dismiss and review the current wall again."
 msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx

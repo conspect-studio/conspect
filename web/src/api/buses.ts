@@ -120,18 +120,27 @@ function checkStatus(data: unknown, id?: string): ReturnStatus {
   return { operation_id: data.operation_id, finished: data.finished, applied_tick: data.applied_tick ?? null };
 }
 
+// openapi-fetch consumes the problem body. Only the actual HTTP status
+// determines whether a failed submission can be safely classified.
+function returnProblem(response: Response, error: unknown): OperationApiError {
+  const problem = isRecord(error) ? error : {};
+  return new OperationApiError(typeof problem.title === 'string' ? problem.title : response.statusText,
+    response.status, typeof problem.detail === 'string' ? problem.detail : undefined,
+    typeof problem.type === 'string' ? problem.type : undefined);
+}
+
 export async function planReturn(client: MultiviewApiClient, body: ReturnPatch): Promise<ReturnPlan> {
-  const { data, response } = await client.POST('/api/v1/buses/returns/plan', { body });
-  if (response.status !== 200) throw new OperationApiError(response.statusText, response.status);
+  const { data, response, error } = await client.POST('/api/v1/buses/returns/plan', { body });
+  if (response.status !== 200) throw returnProblem(response, error);
   return checkPlan(data, body);
 }
 
 export async function applyReturn(client: MultiviewApiClient, body: ReturnPatch, plan: ReturnPlan, key: string): Promise<ReturnStatus> {
   if (!checkPlan(plan, body).submission_enabled || !key) throw new OperationApiError('Return not enabled.');
-  const { data, response } = await client.POST('/api/v1/buses/returns', {
+  const { data, response, error } = await client.POST('/api/v1/buses/returns', {
     body, params: { header: { 'If-Match': `"${plan.review}"`, 'Idempotency-Key': key } },
   });
-  if (response.status !== 202) throw new OperationApiError(response.statusText, response.status);
+  if (response.status !== 202) throw returnProblem(response, error);
   return checkStatus(data);
 }
 

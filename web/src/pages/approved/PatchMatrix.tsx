@@ -388,6 +388,7 @@ export function PatchMatrix(): JSX.Element {
   const { locked } = useTakeLock();
   const [status, setStatus] = useState<RealtimeStatus>('connecting');
   const [plane, setPlane] = useState<Plane>('video');
+  const [returnBanner, setReturnBanner] = useState<HTMLDivElement | null>(null);
   const [busSearch, setBusSearch] = useState('');
   const [selections, setSelections] = useState<readonly ArmedSelection[]>([]);
   const [plan, setPlan] = useState<BoundPlan | undefined>();
@@ -957,6 +958,7 @@ export function PatchMatrix(): JSX.Element {
 
   return (
     <div className="space-y-4">
+      <div ref={setReturnBanner} className="empty:hidden" />
       <p className="text-sm"><Trans>Find the destination across the top. Select a source in its column to cue a change. Review before taking.</Trans></p>
       <p role="status" data-testid="matrix-page-state" aria-live="polite">
         {pageStateLabel()}
@@ -1121,7 +1123,7 @@ export function PatchMatrix(): JSX.Element {
       </div>
 
       {busInventory.data && !busInventory.isError && <BusInspector entries={busInventory.data} confirmed={fabricConfirmed} />}
-      <ReturnPanel enabled={canAct && fabricConfirmed && inventory !== undefined && layouts.isSuccess} locked={locked} client={apiClient} entries={inventory ?? []} outputs={outputs} layouts={layouts.data ?? []} />
+      <ReturnPanel banner={returnBanner} enabled={canAct && fabricConfirmed && inventory !== undefined && layouts.isSuccess} locked={locked} client={apiClient} entries={inventory ?? []} outputs={outputs} layouts={layouts.data ?? []} />
       <div className="plan-panel" data-testid="matrix-recall-panel">
         <h3><Trans>Recall a stored salvo</Trans></h3>
         <div className="matrix-actions flex flex-wrap items-end gap-2">

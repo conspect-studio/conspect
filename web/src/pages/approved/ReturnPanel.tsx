@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type JSX } from 'react';
 import { Trans } from '@lingui/react/macro';
+import { createPortal } from 'react-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { applyReturn, cancelReturn, getReturn, planReturn, type BusEntry, type ReturnPatch, type ReturnPlan, type ReturnStatus } from '../../api/buses';
 import { newIdempotencyKey, OperationApiError } from '../../api/operations';
@@ -10,6 +11,7 @@ import { Input } from '../../components/ui/input';
 import { Button } from '../../components/ui/button';
 
 interface Props {
+  banner?: HTMLElement | null;
   client: MultiviewApiClient;
   entries: readonly BusEntry[];
   outputs: readonly OutputPatchView[];
@@ -24,7 +26,7 @@ function emptyCells(body: unknown): string[] {
   return (body.cells as unknown[]).flatMap((cell) => {
     if (!cell || typeof cell !== 'object' || !('id' in cell) || typeof cell.id !== 'string' || !cell.id
       || !('source' in cell) || !cell.source || typeof cell.source !== 'object' || Array.isArray(cell.source)) return [];
-    return 'input_id' in cell.source && cell.source.input_id != null ? [] : [cell.id];
+    return Object.entries(cell.source).every(([key, value]) => key === 'input_id' && value == null) ? [cell.id] : [];
   });
 }
 
@@ -114,15 +116,15 @@ function Review({ client, body, locked, submit }: { client: MultiviewApiClient; 
   const plan = review.data;
   return <div className="space-y-3">
     <Button type="button" variant="outline" disabled={review.isPending} onClick={() => { review.mutate(); }}><Trans>Review return</Trans></Button>
-    {review.isError && <p role="alert"><Trans>Return unavailable. Check that the wall is exclusive, the cell is empty and both outputs are settled.</Trans></p>}
+    {review.isError && <p role="alert">{review.error instanceof OperationApiError && review.error.detail ? review.error.detail : <Trans>Return unavailable. Check that the wall is exclusive, the cell is empty and both outputs are settled.</Trans>}</p>}
     {plan && <div className="space-y-2 rounded border p-3" role="status">
       <strong><Trans>Class 1 · Temporary video only</Trans></strong>
       <p className="break-all font-mono">{body.source} → {body.upstream} → {body.layout} / {body.cell} → {body.destination}</p>
       <dl className="grid grid-cols-2 gap-2 tabular-nums md:grid-cols-4">
         <div><dt><Trans>Submitted size</Trans></dt><dd>{plan.sample.width} × {plan.sample.height}</dd></div>
-        <div><dt><Trans>History bytes before sharing</Trans></dt><dd>{plan.history_bytes}</dd></div>
+        <div><dt><Trans>Buffer size (bytes, unshared)</Trans></dt><dd>{plan.history_bytes}</dd></div>
         <div><dt><Trans>Sample tick</Trans></dt><dd>{plan.sample.tick}</dd></div>
-        <div><dt><Trans>Estimated end tick (exclusive)</Trans></dt><dd>{plan.end_tick}</dd></div>
+        <div><dt><Trans>Estimated stop tick</Trans></dt><dd>{plan.end_tick}</dd></div>
       </dl>
       <p><Trans>The end tick is recalculated at submission. Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate.</Trans></p>
       {!plan.submission_enabled && <p><Trans>Planning only. Submission requires an unrestricted operator and an enabled engine.</Trans></p>}
@@ -150,7 +152,8 @@ export function ReturnPanel(props: Props): JSX.Element {
     active.current = true;
     apply.mutate(submission);
   };
-  const close = () => { active.current = false; apply.reset(); };
+  const summary = useRef<HTMLElement>(null);
+  const close = () => { active.current = false; apply.reset(); summary.current?.focus(); };
   const attempt = apply.variables;
   const refused = apply.error instanceof OperationApiError && [403, 409, 412, 422, 428, 429].includes(apply.error.status ?? 0);
   const { sources, cells } = choices(props);
@@ -158,19 +161,31 @@ export function ReturnPanel(props: Props): JSX.Element {
   const dest = cells.get(target);
   const valid = Number.isInteger(+delay) && +delay > 0 && Number.isInteger(+duration) && +duration > +delay + 1 && +duration <= 9000;
   const body = input && dest && valid ? { upstream, source: input.source, ...dest, delay: +delay, duration: +duration } : undefined;
-  return <details className="rounded border p-3 text-sm">
-    <summary className="cursor-pointer font-semibold"><Trans>Temporary video return</Trans></summary>
-    {attempt ? <div className="mt-3 space-y-2">
+  const notice = useRef<HTMLElement>(null);
+  useEffect(() => { if (attempt) notice.current?.focus(); }, [attempt]);
+  const operation = attempt && <section tabIndex={-1} ref={notice} className="scroll-mt-24 space-y-2 rounded border border-amber-400 bg-slate-950 p-4 text-sm text-white">
+      <h3 className="font-bold text-amber-300"><Trans>Temporary video return · {attempt.body.destination}</Trans></h3>
+      <p><Trans>The matrix shows the base route. Check the output for the actual picture.</Trans></p>
       <p className="break-all font-mono">{attempt.body.source} → {attempt.body.upstream} → {attempt.body.layout} / {attempt.body.cell} → {attempt.body.destination}</p>
       {apply.isPending && <p role="status"><Trans>Submitting reviewed return…</Trans></p>}
       {apply.data && <Monitor client={props.client} accepted={apply.data} close={close} />}
       {apply.isError && <div className="space-y-2">
-        {refused ? <p role="alert"><Trans>Return refused. Check permissions and review the current wall again.</Trans></p>
+        {refused && apply.error instanceof OperationApiError ? <p role="alert">
+          {apply.error.status === 412 ? <Trans>Wall changed. Dismiss and review the current wall again.</Trans>
+            : apply.error.status === 429 ? <Trans>Too many requests. Wait before a new review.</Trans>
+              : apply.error.status === 403 ? <Trans>Permission denied. Check your access.</Trans>
+                : <Trans>Return refused. Review the current wall again.</Trans>} {apply.error.detail}
+        </p>
           : <p role="alert"><Trans>Submission unconfirmed. Check the output. Retry only with the same key within four minutes.</Trans></p>}
         {!refused && <Retry attempt={attempt} disabled={!props.enabled || props.locked} retry={() => { apply.mutate(attempt); }} />}
         <Button type="button" variant="outline" onClick={close}><Trans>Dismiss operation</Trans></Button>
       </div>}
-    </div> : !props.enabled ? <p role="status"><Trans>Waiting for write access and current routing readback.</Trans></p>
+    </section>;
+  return <>
+    {props.banner && operation ? createPortal(operation, props.banner) : operation}
+    <details className="rounded border p-3 text-sm">
+    <summary ref={summary} className="cursor-pointer font-semibold"><Trans>Temporary video return</Trans></summary>
+    {attempt ? <Button type="button" variant="outline" onClick={() => { notice.current?.focus(); }}><Trans>View return status and controls</Trans></Button> : !props.enabled ? <p role="status"><Trans>Waiting for write access and current routing readback.</Trans></p>
       : !sources.size || !cells.size ? <p><Trans>Route a direct source to an encoder and a layout with an empty named cell to another output.</Trans></p>
         : <div className="mt-3 space-y-3">
           <p><Trans>Send a delayed copy of the formatted picture before encoding. This changes a live output, not the saved layout.</Trans></p>
@@ -193,5 +208,5 @@ export function ReturnPanel(props: Props): JSX.Element {
           {!valid && <p role="alert"><Trans>Use a positive whole delay and allow at least two more ticks for duration, up to 9000.</Trans></p>}
           {body && <Review key={JSON.stringify([body, input, props.locked])} client={props.client} body={body} locked={props.locked} submit={submit} />}
         </div>}
-  </details>;
+  </details></>;
 }
