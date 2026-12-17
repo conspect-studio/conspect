@@ -3601,13 +3601,17 @@ mod tests {
 
     #[test]
     fn higher_priority_waiter_is_admitted_before_lower_priority_waiter() {
-        let fake = Arc::new(Fake {
-            hold: Some(Duration::from_millis(30)),
-            ..Fake::default()
-        });
+        // This checks admission order, not hung-open recovery. A 30 ms
+        // synthetic sleep can overrun the accelerated 100 ms watchdog under
+        // load and a compensating stop also appears in Fake::start_order.
+        // Both leases are queued before start, so no delay is needed.
+        let fake = Arc::new(Fake::default());
+        fake.publish_on_start.store(true, Ordering::SeqCst);
         let driver: Arc<dyn RailDriver<u8>> = Arc::<Fake>::clone(&fake);
         let mut cfg = config(0);
         cfg.max_concurrent_starts = 1;
+        cfg.start_timeout = DEFAULT_START_TIMEOUT;
+        cfg.stall_after = DemandConfig::default().stall_after;
         cfg.guarantees.insert(ConsumerClass::LayoutCell, 1);
         let manager = DemandManager::new(SourceRegistry::new(), driver, cfg);
         // Both must be waiters at the first admission decision. Otherwise
@@ -3629,6 +3633,8 @@ mod tests {
             fake.video_starts.load(Ordering::SeqCst) == 2 && lock(&fake.start_order).len() >= 2
         });
         assert_eq!(&lock(&fake.start_order)[..2], &["z-program", "a-preview"]);
+        assert_eq!(fake.video_stops.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.peak.load(Ordering::SeqCst), 1);
         // Explicit status confirms no lease was shed under the guarantee.
         assert_eq!(manager.status("z-program").consumers.len(), 1);
         assert_eq!(manager.status("a-preview").consumers.len(), 1);
