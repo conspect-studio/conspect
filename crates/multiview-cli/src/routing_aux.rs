@@ -434,6 +434,7 @@ impl HistoryMeter {
 pub struct PictureBusSlot {
     // Assigned only by off-clock return planning. The clock never reads or
     // initializes this cell, even when it rotates the publication slot.
+    #[cfg(feature = "ffmpeg")]
     review_generation: std::sync::OnceLock<u64>,
     /// The newest frame (read by the bake consumer without waiting).
     pub latest: SwapCell<Option<Arc<AuxFrame>>>,
@@ -453,6 +454,7 @@ pub struct PictureBusSlot {
 }
 
 impl PictureBusSlot {
+    #[cfg(feature = "ffmpeg")]
     pub(crate) fn review_generation(&self) -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         *self
