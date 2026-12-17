@@ -219,12 +219,17 @@ internal class IsoController(
                 if (cancelled) IsoState(message = "Cancelled", outcome = IsoOutcome.CANCELLED)
                 else failure("No clip recorded")
             } else {
-                val clip = clips.publish(reservation.id) ?: return@io failure("Clip failed validation")
-                when {
-                    current.lowSpace -> IsoState(message = "Low space: partial clip available",
-                        outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)
+                val status = when {
+                    current.lowSpace -> IsoClipStore.Status.LOW_SPACE
                     result.finalized && result.reason == IsoReason.STOPPED &&
-                        (current.requested == null || current.requested == IsoReason.STOPPED) ->
+                        (current.requested == null || current.requested == IsoReason.STOPPED) -> IsoClipStore.Status.COMPLETE
+                    else -> IsoClipStore.Status.INTERRUPTED
+                }
+                val clip = clips.publish(reservation.id, status) ?: return@io failure("Clip failed validation")
+                when (status) {
+                    IsoClipStore.Status.LOW_SPACE -> IsoState(message = "Low space: partial clip available",
+                        outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)
+                    IsoClipStore.Status.COMPLETE ->
                         IsoState(message = "Saved locally", outcome = IsoOutcome.SAVED, clipId = clip.id)
                     else -> IsoState(message = "Interrupted: partial clip available",
                         outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)

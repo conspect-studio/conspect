@@ -58,10 +58,29 @@ class IsoClipStoreTest {
         val library = store()
         assertEquals(setOf(audio.id, silent.id), library.recover().map { it.id }.toSet())
         assertTrue(store().recover().isEmpty())
+        assertTrue(store().list().all { it.status == IsoClipStore.Status.RECOVERED })
         assertEquals(setOf(empty.id, mismatch.id), library.incompleteIds().toSet())
         assertThrows(IOException::class.java) { library.playbackFile(mismatch.id) }
         assertTrue(library.delete(mismatch.id))
         assertEquals(listOf(empty.id), library.incompleteIds())
+    }
+
+    @Test fun interruptedTakesRetainStatusAndMediaAcrossRestarts() {
+        val old = store()
+        for (status in IsoClipStore.Status.values()) {
+            val take = old.reserve(false, 10)
+            take.file.writeText("silent")
+            val clip = requireNotNull(old.publish(take.id, status))
+            val reopened = store()
+            assertTrue(reopened.recover().isEmpty())
+            assertEquals(status, reopened.list().single().status)
+            assertEquals(clip, reopened.list().single())
+            val out = ByteArrayOutputStream()
+            reopened.export(clip.id, out)
+            assertEquals("silent", out.toString())
+            assertTrue(reopened.delete(clip.id))
+            assertTrue(store().list().isEmpty())
+        }
     }
 
     @Test fun invalidCloseIsQuarantinedAndNeverRevalidated() {

@@ -78,6 +78,7 @@ class IsoControllerTest {
         assertTrue(controller.busy)
         drain()
         assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+        assertEquals(IsoClipStore.Status.COMPLETE, store.list().single { it.id == controller.state.clipId }.status)
         assertEquals(2, store.list().size)
         controller.library({ it.list() }) { assertEquals(2, it.getOrThrow().size) }
         start()
@@ -123,6 +124,7 @@ class IsoControllerTest {
         sessions.single().finish(IsoReason.PERMISSION_LOST)
         drain()
         assertEquals(IsoOutcome.INTERRUPTED, controller.state.outcome)
+        assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single().status)
     }
 
     @Test fun staleCallbacksCannotPublishOrStopAnotherTake() {
