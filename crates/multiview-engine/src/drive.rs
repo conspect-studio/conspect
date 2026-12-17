@@ -1244,10 +1244,7 @@ impl CompositorDrive<Nv12Image> {
         let mix = self.resolve_mix(&output, &mut source_states, &mut source_times)?;
         let canvas = Arc::new(output.image);
         if reusable {
-            let mut scratch = self.scratch.borrow_mut();
-            if scratch.previous.signature.is_some() {
-                scratch.previous.image = Arc::downgrade(&canvas);
-            }
+            self.scratch.borrow_mut().previous.remember(&canvas);
         }
 
         Ok(CompositedFrame {
@@ -1889,6 +1886,12 @@ struct PreviousComposite {
 }
 
 impl PreviousComposite {
+    fn remember(&mut self, canvas: &Arc<Nv12Image>) {
+        if self.signature.is_some() {
+            self.image = Arc::downgrade(canvas);
+        }
+    }
+
     fn lookup(
         &mut self,
         job: &FrameJob,
