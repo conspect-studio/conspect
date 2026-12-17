@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Manual hosted-only #860 backend test plus silent UI journey. No screenshots, logcat, file pull, host audio or webcam.
+"""Manual hosted-only #860 tests. Only sensor-free library review modes return screenshots, never raw clips.
 
-ci_iso_phone.py iso-phone|iso-phone-mic|iso-phone-dual <out-dir>   (same checkout and SDK prerequisites as ci_capture_shell)
+ci_iso_phone.py <mode> <out-dir>   (same checkout and SDK prerequisites as ci_capture_shell)
 """
 import hashlib
 import json
@@ -19,11 +19,14 @@ import emulator_smoke as es
 PROFILE = cs.PROFILES['phone']
 TEST_CLASS = es.APP_ID + '.iso.IsoCameraInstrumentedTest'
 AVD = 'conspect-iso-phone-ci'
+REVIEW = {'iso-review-phone': 'phone', 'iso-review-tablet': 'tablet'}
+REVIEW_CLASS = es.APP_ID + '.iso.IsoLibraryReviewTest'
+REVIEW_STATES = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown', 'unplayable']
 
 
 def require_host(mode: str) -> str:
     head = os.environ.get('HEAD_SHA', '')
-    if (mode not in ('iso-phone', 'iso-phone-mic', 'iso-phone-dual') or os.environ.get('GITHUB_ACTIONS') != 'true'
+    if (mode not in ('iso-phone', 'iso-phone-mic', 'iso-phone-dual', *REVIEW) or os.environ.get('GITHUB_ACTIONS') != 'true'
             or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
             or os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
             or not re.fullmatch('[0-9a-f]{40}', head) or head != os.environ.get('GITHUB_SHA')
@@ -32,13 +35,13 @@ def require_host(mode: str) -> str:
     return head
 
 
-def verify_device(device: cs.OwnedDevice) -> None:
+def verify_device(device: cs.OwnedDevice, form: str = 'phone') -> None:
     for key, value in {'ro.boot.qemu': '1', 'ro.hardware': 'ranchu', 'ro.build.version.sdk': '36',
                        'ro.product.cpu.abi': 'x86_64'}.items():
         if device.shell('getprop', key) != value:
             raise cc.fail(f'wrong emulator property: {key}')
-    if not cs.form_matches('phone', cs.parse_ui_mode(device.shell('am', 'get-config'))):
-        raise cc.fail('not a phone')
+    if not cs.form_matches(form, cs.parse_ui_mode(device.shell('am', 'get-config'))):
+        raise cc.fail('unexpected form factor')
 
 
 def parse_results(output: str, audio: bool) -> list[dict]:
@@ -137,7 +140,45 @@ def instrument(device: cs.OwnedDevice, audio: bool) -> list[dict]:
     return parse_results(output, audio)
 
 
-def collect(work: Path, audio: bool, *, dual: bool = False) -> dict:
+def review_png(data: bytes) -> tuple[int, int, int]:
+    width, height, lit = cc.png_stats(data)
+    if not data.endswith(b'IEND\xaeB`\x82') or lit < cs.MIN_LIT_PIXELS:
+        raise cc.fail('invalid library screenshot')
+    return width, height, lit
+
+
+def instrument_review(device: cs.OwnedDevice, staged: Path, form: str) -> list[dict]:
+    if form not in REVIEW.values():
+        raise cc.fail('unsupported review form')
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', REVIEW_CLASS,
+                          '-e', 'isoReview', 'private-blue-fixtures', '-e', 'isoForm', form,
+                          f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=360)
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    states = [line.partition('=')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS: iso_review=')]
+    codes = [line.partition(': ')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS_CODE:')]
+    if (states != REVIEW_STATES or codes != ['1'] + ['2'] * len(REVIEW_STATES) + ['0']
+            or [line for line in lines if line.startswith('OK (')] != ['OK (1 test)']
+            or lines[-1:] != ['INSTRUMENTATION_CODE: -1']
+            or any(line.startswith(('FAILURES!!!', 'INSTRUMENTATION_FAILED', 'INSTRUMENTATION_ABORTED')) for line in lines)):
+        last = next((state for state in reversed(states) if state in REVIEW_STATES), 'preflight')
+        raise cc.fail(f'library review failed at or after {last}')
+    shots = []
+    for state in REVIEW_STATES:
+        name = state + '.png'
+        data = device.checked('shell', '-T', 'run-as', es.APP_ID, 'cat', 'cache/iso-review/' + name)
+        width, height, lit = review_png(data)
+        sha = hashlib.sha256(data).hexdigest()
+        if any(shot['sha256'] == sha for shot in shots):
+            raise cc.fail('duplicate library screenshot')
+        (staged / name).write_bytes(data)
+        shots.append(dict(state=state, file=name, width=width, height=height, lit_pixels=lit, sha256=sha))
+    return shots
+
+
+def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None = None) -> dict:
+    if review is not None and (review not in REVIEW.values() or audio or dual):
+        raise cc.fail('review requires a supported sensor-free AVD')
+    profile = cs.PROFILES[review] if review else PROFILE
     if dual and audio:
         raise cc.fail('dual is silent only')
     sdk = Path(os.environ['ANDROID_HOME'])
@@ -146,7 +187,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False) -> dict:
     os.environ['ANDROID_AVD_HOME'] = str(work / 'avd')
     (work / 'avd').mkdir()
     subprocess.run([str(sdk / 'cmdline-tools/latest/bin/avdmanager'), 'create', 'avd', '-n', AVD,
-                    '-k', PROFILE['image'], '-d', PROFILE['device']], input='no\n', text=True, timeout=120, check=True)
+                    '-k', profile['image'], '-d', profile['device']], input='no\n', text=True, timeout=120, check=True)
     device = cs.OwnedDevice(sdk)
     server = emulator = None
     try:
@@ -154,10 +195,10 @@ def collect(work: Path, audio: bool, *, dual: bool = False) -> dict:
         emulator = subprocess.Popen(
             [str(sdk / 'emulator/emulator'), '-avd', AVD, '-port', str(cc.PORT), '-accel', 'on',
              '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-no-metrics', '-gpu', 'swiftshader_indirect',
-             '-camera-back', 'emulated', '-camera-front', 'none'],
+             '-camera-back', 'none' if review else 'emulated', '-camera-front', 'none'],
             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, start_new_session=True, env=cs.owned_env())
         cc.wait_for_boot(device, emulator)
-        verify_device(device)
+        verify_device(device, review or 'phone')
         cs.prepare_screen(device)
         debug_sha = hashlib.sha256(cs.DEBUG_APK.read_bytes()).hexdigest()
         test_sha = hashlib.sha256(cs.TEST_APK.read_bytes()).hexdigest()
@@ -166,6 +207,15 @@ def collect(work: Path, audio: bool, *, dual: bool = False) -> dict:
             raise cc.fail('instrumentation install failed')
         if server.poll() is not None or emulator.poll() is not None:
             raise cc.fail('lost owned adb server or emulator')
+        if review:
+            staged = work / 'screens'
+            staged.mkdir()
+            return dict(screenshots=instrument_review(device, staged, review), debug_sha256=debug_sha, test_sha256=test_sha,
+                        profile=profile['device'], image=profile['image'], test_class=REVIEW_CLASS, form_factor=review,
+                        run_url=os.environ['RUN_URL'], fingerprint=device.shell('getprop', 'ro.build.fingerprint'),
+                        fixture_sha256='66da9f3cc77b779a0f17e1f1eefaf737c73dcd36e760ad27ae2178468673daca',
+                        limits='Debug library UI, private synthetic silent blue clips and a truncated fixture. '
+                               'Status fixtures, not actual low storage, crash or recording. Export cancelled; no picker or copy.')
         if dual:
             return dict(dual=instrument_dual(device), debug_sha256=debug_sha, test_sha256=test_sha,
                         profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
@@ -186,15 +236,20 @@ def collect(work: Path, audio: bool, *, dual: bool = False) -> dict:
 def run(mode: str, out: Path) -> None:
     head = require_host(mode)
     with tempfile.TemporaryDirectory(prefix='conspect-iso-') as work:
-        result = collect(Path(work), mode == 'iso-phone-mic', dual=mode == 'iso-phone-dual')
-    evidence = out / 'evidence'
-    evidence.mkdir(parents=True)
-    record = dict(head_sha=head, mode=mode, **result)
-    (evidence / 'provenance.json').write_text(json.dumps(record, indent=2) + '\n')
+        result = collect(Path(work), mode == 'iso-phone-mic', dual=mode == 'iso-phone-dual', review=REVIEW.get(mode))
+        evidence = out / 'evidence'
+        evidence.mkdir(parents=True)
+        record = dict(head_sha=head, mode=mode, **result)
+        (evidence / 'provenance.json').write_text(json.dumps(record, indent=2) + '\n')
+        if mode in REVIEW:
+            for state in REVIEW_STATES:
+                name = state + '.png'
+                (evidence / name).write_bytes((Path(work) / 'screens' / name).read_bytes())
+            cs.write_sums(evidence)
     print(json.dumps(record))
 
 
 if __name__ == '__main__':
     if len(sys.argv) != 3:
-        sys.exit('usage: ci_iso_phone.py iso-phone|iso-phone-mic|iso-phone-dual <out-dir>')
+        sys.exit('usage: ci_iso_phone.py iso-phone|iso-phone-mic|iso-phone-dual|iso-review-phone|iso-review-tablet <out-dir>')
     run(sys.argv[1], Path(sys.argv[2]))

@@ -1,0 +1,181 @@
+package studio.conspect.cast.tv.iso
+
+import android.Manifest.permission.CAMERA
+import android.Manifest.permission.RECORD_AUDIO
+import android.content.pm.PackageManager.PERMISSION_DENIED
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.view.View
+import android.view.ViewGroup
+import android.view.inspector.WindowInspector
+import android.widget.Button
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.media3.common.util.UnstableApi
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import studio.conspect.cast.tv.R.string as S
+import studio.conspect.cast.tv.iso.library.IsoLibraryActivity
+import studio.conspect.cast.tv.iso.store.IsoClipStore
+import studio.conspect.cast.tv.iso.store.IsoClipStore.Status
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.FutureTask
+
+/** Gate 2: actual app windows; only the private files are fixtures. Never launch capture or an export picker. */
+@RunWith(AndroidJUnit4::class)
+@androidx.annotation.OptIn(UnstableApi::class)
+class IsoLibraryReviewTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val app = instrumentation.targetContext
+    private val shots = File(app.cacheDir, "iso-review")
+    private data class Case(val name: String, val status: Status?, val label: Int, val reason: Int? = null)
+    private val cases = listOf(
+        Case("normal", Status.COMPLETE, S.iso_library_saved),
+        Case("partial", Status.INTERRUPTED, S.iso_library_interrupted, S.iso_library_interrupted_reason),
+        Case("low-space", Status.LOW_SPACE, S.iso_library_low, S.iso_library_low_reason),
+        Case("recovered", Status.RECOVERED, S.iso_library_recovered, S.iso_library_recovered_reason),
+        Case("unknown", Status.UNKNOWN, S.iso_library_unknown, S.iso_library_unknown_reason),
+        Case("unplayable", null, S.iso_library_incomplete, S.iso_library_reason),
+    )
+    private fun Case.id() = "8600000${cases.indexOf(this) + 1}-0000-4000-8000-000000000000"
+    private fun Case.title() = app.getString(S.iso_library_take, id().take(8))
+
+    @Test fun review() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("isoReview") == "private-blue-fixtures")
+        if (Build.VERSION.SDK_INT != 36) error("requires API 36")
+        check(Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64")
+        check(ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand("getprop ro.boot.qemu"))
+            .bufferedReader().use { it.readText().trim() } == "1")
+        val tablet = app.resources.configuration.smallestScreenWidthDp >= 600
+        check(args.getString("isoForm") == if (tablet) "tablet" else "phone")
+        check(app.checkSelfPermission(CAMERA) == PERMISSION_DENIED && app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_DENIED)
+        check(shots.mkdir())
+        val store = seed()
+        val initial = store.list()
+        try {
+            for (case in cases) ActivityScenario.launch(IsoLibraryActivity::class.java).use { scenario ->
+                lateinit var root: View
+                scenario.onActivity { root = it.window.decorView }
+                await(root) { views -> cases.all { item ->
+                    val row = views.singleOrNull { it.tag == item.id() }
+                    row != null && row.tree().has(item.title()) && row.tree().has(app.getString(item.label))
+                } }
+                if (case == cases.first()) capture("list", root) { it.visible(app.getString(S.iso_library_title)) }
+                await(root) { views -> views.single { it.tag == case.id() }.click() }
+                val label = app.getString(case.label)
+                val reason = case.reason?.let { app.getString(it) }
+                val export = app.getString(S.iso_library_export)
+                await(root) { views ->
+                    if (!views.has(app.getString(S.iso_library_delete))) return@await false
+                    val title = views.filterIsInstance<TextView>().single { it.text.toString() == case.title() }
+                    generateSequence(title.parent) { it.parent }.filterIsInstance<ScrollView>().first().scrollTo(0, 0)
+                    true
+                }
+                capture(case.name, root) { views ->
+                    val playable = case.status != null
+                    views.visible(case.title()) && views.visible(label) && (reason == null || views.visible(reason)) &&
+                        views.has(export) == playable && views.has(app.getString(S.iso_library_silent)) == playable &&
+                        views.filterIsInstance<Button>().any { it.text.startsWith(app.getString(S.iso_library_play)) } == playable &&
+                        (playable || views.has(app.getString(S.iso_library_keep)))
+                }
+                if (case.status == Status.INTERRUPTED) {
+                    await(root) { views -> views.button(export).click() }
+                    capture("export-warning", root, dialog = true) { views ->
+                        listOf(case.title(), label, checkNotNull(reason), app.getString(S.iso_library_confirm_export),
+                            app.getString(S.iso_library_available), app.getString(S.iso_library_choose),
+                            app.getString(S.iso_library_cancel)).all { views.visible(it) }
+                    }
+                    await(root, dialog = true) { it.button(app.getString(S.iso_library_cancel)).click() }
+                    capture("cancel", root) { views ->
+                        views.button(export).hasFocus() && views.visible(export) && views.has(case.title()) &&
+                            views.has(label) && !views.has(app.getString(S.iso_library_choose))
+                    }
+                }
+            }
+            check(initial == store.list() && store.incompleteIds() == listOf(cases.last().id()))
+        } finally {
+            cases.forEach { check(store.delete(it.id())) }
+        }
+    }
+
+    private fun seed(): IsoClipStore {
+        val bytes = instrumentation.context.assets.open("iso/silent.mp4").use { it.readBytes() }
+        val sha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        check(sha == "66da9f3cc77b779a0f17e1f1eefaf737c73dcd36e760ad27ae2178468673daca")
+        val store = IsoClipStore(app.noBackupFilesDir) { file, audio -> !audio && IsoClipProbe.inspect(file, false) != null }
+        val root = File(app.noBackupFilesDir, "iso-clips")
+        check(checkNotNull(root.list()).isEmpty())
+        cases.forEachIndexed { index, case ->
+            val dir = File(root, case.id())
+            check(dir.mkdir())
+            val file = File(dir, "pending-silent.mp4")
+            file.writeBytes(if (case.status == null) bytes.copyOf(32) else bytes)
+            check(file.setLastModified(1_735_732_800_000L - index * 60_000L))
+            if (case.status != null && case.status != Status.RECOVERED) {
+                check(store.publish(case.id(), case.status)?.status == case.status)
+            }
+        }
+        check(store.recover().single().status == Status.RECOVERED)
+        check(store.list().map { it.status } == cases.mapNotNull { it.status })
+        check(store.incompleteIds() == listOf(cases.last().id()))
+        return store
+    }
+
+    private fun View.tree(): List<View> = buildList {
+        if (!isShown) return@buildList
+        add(this@tree)
+        if (this@tree is ViewGroup) for (i in 0 until childCount) addAll(getChildAt(i).tree())
+    }
+    private fun List<View>.has(label: String) = any { it is TextView && it.text.toString() == label }
+    private fun List<View>.button(label: String) = filterIsInstance<Button>().single { it.text.toString() == label }
+    private fun List<View>.visible(label: String) = any {
+        it is TextView && it.text.toString() == label && it.fullyVisible()
+    }
+    private fun View.fullyVisible(): Boolean {
+        val box = Rect()
+        return isLaidOut && getGlobalVisibleRect(box) && box.height() == height && box.width() == width
+    }
+    private fun View.click(): Boolean {
+        if (!isLaidOut || !isEnabled) return false
+        if (requestRectangleOnScreen(Rect(0, 0, width, height), true)) return false
+        return fullyVisible() && performClick()
+    }
+
+    private fun await(root: View, dialog: Boolean = false, action: (List<View>) -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + 12_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val checkWindow = FutureTask {
+                val focused = WindowInspector.getGlobalWindowViews().singleOrNull { it.hasWindowFocus() }
+                focused != null && (focused !== root) == dialog && action(focused.tree())
+            }
+            instrumentation.runOnMainSync(checkWindow)
+            if (checkWindow.get()) return
+            SystemClock.sleep(100)
+        }
+        error("Library state not visible")
+    }
+
+    private fun capture(name: String, root: View, dialog: Boolean = false, expected: (List<View>) -> Boolean) {
+        instrumentation.sendStatus(2, Bundle().apply { putString("iso_review", name) })
+        instrumentation.waitForIdleSync()
+        await(root, dialog, expected)
+        instrumentation.uiAutomation.waitForIdle(300, 5000)
+        val bitmap = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+        try {
+            await(root, dialog, expected)
+            File(shots, "$name.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+}
