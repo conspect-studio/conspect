@@ -135,7 +135,7 @@ class IsoLibraryActivity : Activity() {
         val data = requireNotNull(page)
         val camera = button(S.iso_library_camera) { finish() }
         val content = column(18)
-        val setup = button(S.iso_library_setup, blue) { finish() }
+        val setup = button(if (data.rows.isEmpty()) S.iso_library_first else S.iso_library_setup, blue) { finish() }
         var target: View? = null
         with(content) {
             if (!expanded) item(header(camera), 0)
@@ -161,7 +161,10 @@ class IsoLibraryActivity : Activity() {
         }
         val pane = column().apply {
             addView(scroll(content), LayoutParams(MATCH_PARENT, 0, 1f))
-            addView(setup, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(18), dp(8), dp(18), dp(16)) })
+            addView(setup, LayoutParams(if (expanded) dp(360) else MATCH_PARENT, WRAP_CONTENT).apply {
+                gravity = Gravity.START
+                setMargins(dp(18), dp(8), dp(18), dp(16))
+            })
         }
         display(if (expanded) rail(camera, pane) else pane, target ?: camera)
     }
@@ -173,7 +176,7 @@ class IsoLibraryActivity : Activity() {
                 item(text(getString(S.iso_library_brand), 20, white, true))
                 item(camera, 36)
                 item(button(S.iso_library_title, blue) { showList(selected) })
-            }), dp(206), MATCH_PARENT)
+            }).apply { isFillViewport = true }, dp(206), MATCH_PARENT)
             addView(pane, LayoutParams(0, MATCH_PARENT, 1f))
         }
     }

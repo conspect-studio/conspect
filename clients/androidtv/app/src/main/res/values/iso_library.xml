@@ -2,6 +2,7 @@
     <string name="iso_library_brand">Conspect</string>
     <string name="iso_library_title">Recordings</string>
     <string name="iso_library_camera">Camera</string>
+    <string name="iso_library_first">Set up a take</string>
     <string name="iso_library_setup">Set up another take</string>
     <string name="iso_library_loading">Opening recordings…</string>
     <string name="iso_library_error">Recordings unavailable. Finish any active take and try again.</string>
