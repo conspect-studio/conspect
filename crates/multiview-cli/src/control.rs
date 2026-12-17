@@ -412,7 +412,8 @@ where
     #[cfg(feature = "ffmpeg")]
     if let Some(slot) = crate::output_routing_control::installed_output_routing() {
         state = state.with_output_routing(std::sync::Arc::new(
-            crate::output_routing_control::OutputRoutingAdapter::new(slot),
+            crate::output_routing_control::OutputRoutingAdapter::new(slot)
+                .with_windows(crate::cast_output::installed_cast_windows()),
         ));
     }
     // The custom Cast receiver app id (ADR-0111): `MULTIVIEW_CAST_APP_ID`

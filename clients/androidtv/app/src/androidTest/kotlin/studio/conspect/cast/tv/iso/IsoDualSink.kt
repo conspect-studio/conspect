@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Test-only consumer. Never retain, copy, display, or transmit camera images. */
-internal class IsoDualSink : AutoCloseable {
+internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val reader = ImageReader.newInstance(1280, 720, ImageFormat.YUV_420_888, 3)
     private val thread = HandlerThread("iso-yuv-drain").apply { start() }
@@ -42,14 +42,17 @@ internal class IsoDualSink : AutoCloseable {
     private fun stage(value: String) = instrumentation.sendStatus(2, Bundle().apply { putString("iso_stage", value) })
 
     fun begin(): LocalLiveVideo {
-        stage("dual-open")
+        stage(if (reverse == null) "dual-open" else "reverse-open")
         reader.setOnImageAvailableListener({ source ->
             try {
                 // Count all deliveries, even queued buffers after stop. Only the open gate counts as live.
                 source.acquireNextImage()?.use { image ->
                     raw.incrementAndGet()
                     if (image.width != 1280 || image.height != 720 || image.format != ImageFormat.YUV_420_888) failed.set(true)
-                    if (live.acceptingFrames) accepted.incrementAndGet()
+                    if (live.acceptingFrames) {
+                        accepted.incrementAndGet()
+                        reverse?.accept(image)
+                    }
                 }
             } catch (_: RuntimeException) {
                 failed.set(true)
@@ -59,14 +62,17 @@ internal class IsoDualSink : AutoCloseable {
         return live
     }
 
-    fun detach() {
-        stage("dual-frames")
+    fun awaitFrames() {
+        stage(if (reverse == null) "dual-frames" else "reverse-both")
         val initial = accepted.get()
         val deadline = SystemClock.elapsedRealtime() + 15_000
         while (accepted.get() - initial < 10) {
             check(!failed.get() && live.acceptingFrames && SystemClock.elapsedRealtime() < deadline)
             SystemClock.sleep(50)
         }
+    }
+
+    fun detach() {
         stage("dual-detach")
         check(detached.count == 1L)
         instrumentation.runOnMainSync { live.stop() }
@@ -88,6 +94,19 @@ internal class IsoDualSink : AutoCloseable {
     private fun checkQuiet() {
         barrier()
         check(confirmed.get() && !live.acceptingFrames && accepted.get() == acceptedAtDrain && raw.get() == drained)
+    }
+
+    fun assertGate(open: Boolean) = check(live.acceptingFrames == open && !failed.get())
+
+    fun verifyReverseClosed(file: File): String {
+        stage("reverse-closed")
+        check(detached.await(5, SECONDS) && confirmed.get() && !live.acceptingFrames)
+        barrier()
+        acceptedAtDrain = accepted.get()
+        drained = raw.get()
+        SystemClock.sleep(500)
+        checkQuiet()
+        return checkNotNull(reverse).verify(file)
     }
 
     fun beforeStop() {

@@ -153,9 +153,9 @@ pub use rendition::{
     MAX_VIDEO_RENDITIONS_PER_PROGRAM,
 };
 pub use routing::{
-    AudioCrosspoint, AudioFeed, FollowAudio, OutputBus, OutputCrosspoint, OutputRef, RoutingRefs,
-    RoutingTable, StreamRef, StreamSelector, SubtitleCrosspoint, VideoCrosspoint, VideoFeed,
-    DEFAULT_MAX_OUTPUT_CLOCKS, MAIN_PROGRAM, MAX_OUTPUT_CLOCKS_LIMIT,
+    AudioCrosspoint, AudioFeed, CellFeed, FollowAudio, OutputBus, OutputCrosspoint, OutputRef,
+    RoutingRefs, RoutingTable, StreamRef, StreamSelector, SubtitleCrosspoint, VideoCrosspoint,
+    VideoFeed, DEFAULT_MAX_OUTPUT_CLOCKS, MAIN_PROGRAM, MAX_OUTPUT_CLOCKS_LIMIT,
 };
 pub use salvo::{
     PatchCrosspoint, PatchDestinationSpec, PatchOnAir, PatchSourceSpec, Salvo, SourceRecall,
@@ -411,6 +411,19 @@ pub enum YoutubeAddressFamily {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DemandSettings {
+    /// Process-wide default for automatic source lifecycle. When true,
+    /// unconfigured sources are idle until demanded; false preserves the
+    /// historical always-active default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<bool>,
+    /// Default source `start_priority` within equal consumer ranks, higher first.
+    /// This does not guarantee running resources or change class reservations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+    /// Maximum number of source-start slots reserved from lower priority classes.
+    /// This does not reserve CPU, memory, bandwidth, or running resources.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guaranteed_starts: Option<u32>,
     /// "Close after": seconds an `on_demand` source keeps running after its
     /// last consumer leaves. Default 30. (`linger_secs` is read as an alias.)
     #[serde(
@@ -426,6 +439,16 @@ pub struct DemandSettings {
     /// How many sources may start at once. Default 8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_starts: Option<u32>,
+    /// Refuse a new preview-only source once this many demand-managed sources
+    /// are resident or transitioning. Zero allows shared previews only.
+    /// Not a limit on protected demand or on adding rails to an open source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_source_ceiling: Option<u32>,
+    /// Refuse optional new preview video rails once this many video rails are
+    /// resident or opening. Includes audio-only sources gaining video. Zero
+    /// permits sharing existing pictures but not adding optional video decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_video_ceiling: Option<u32>,
     /// How many timed-out source opens may still hold a thread before new
     /// starts are refused. Default 8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -841,6 +864,16 @@ impl MultiviewConfig {
         }
 
         self.validate_unique_ids()?;
+        if let Some(demand) = self.system.as_ref().and_then(|system| system.demand) {
+            if let Some(guaranteed) = demand.guaranteed_starts {
+                if guaranteed > demand.max_concurrent_starts.unwrap_or(8) {
+                    return Err(ConfigError::Validation(format!(
+                        "system.demand.guaranteed_starts ({guaranteed}) cannot exceed max_concurrent_starts ({})",
+                        demand.max_concurrent_starts.unwrap_or(8)
+                    )));
+                }
+            }
+        }
         if let Some(iptv) = &self.iptv {
             // Structural only: references are resolved when the publication is
             // edited and again when it is served, so deleting a published
@@ -2087,6 +2120,16 @@ impl MultiviewConfig {
                     )));
                 }
             }
+            // A document carries logical names only. The accepted envelope
+            // and the pipeline build both require the exact library owner.
+            VideoFeed::Cell(address) => {
+                if address.layout.trim().is_empty() || address.cell.trim().is_empty() {
+                    return Err(ConfigError::Validation(format!(
+                        "output {:?}: a cell feed needs a layout id and a cell id",
+                        xp.output
+                    )));
+                }
+            }
         }
         self.validate_output_audio_feed(xp)
     }
@@ -2334,7 +2377,9 @@ impl MultiviewConfig {
         sources: &HashSet<&str>,
     ) -> Result<(), ConfigError> {
         for xp in &salvo.patch {
-            if let PatchSourceSpec::Source { id, .. } = &xp.source {
+            if let PatchSourceSpec::Source { id, .. } | PatchSourceSpec::AudioRoute { id, .. } =
+                &xp.source
+            {
                 if !sources.contains(id.as_str()) {
                     return Err(ConfigError::Validation(format!(
                         "salvo {:?} patches unknown source {id:?}",

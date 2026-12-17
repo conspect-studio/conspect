@@ -92,16 +92,20 @@ fn pin_vendor(vendor: PinVendor) -> Option<Vendor> {
 /// than fabricating a device.
 #[must_use]
 pub fn resolve_device_pin(pin: &DevicePin, load_source: &dyn LoadSource) -> Option<DeviceId> {
+    pin_from_sample(pin, &load_source.poll())
+}
+
+fn pin_from_sample(pin: &DevicePin, loads: &[DeviceLoad]) -> Option<DeviceId> {
     let want_vendor = pin_vendor(pin.vendor)?;
     // A DeviceId compares by (vendor, stable_id); build the candidate identity
     // and find a visible device equal to it. The enumeration index in the probe
     // result is the real one — we keep it (a DeviceId built from the pin alone
     // would carry a placeholder index; matching the live device gives the true
     // ordinal the hardware paths address).
-    load_source.poll().into_iter().find_map(|load| {
-        let id = load.device_id;
+    loads.iter().find_map(|load| {
+        let id = &load.device_id;
         if id.vendor() == want_vendor && id.stable_id() == pin.stable_id {
-            Some(id)
+            Some(id.clone())
         } else {
             None
         }
@@ -167,7 +171,7 @@ fn clamp_weight(value: f32) -> multiview_hal::select::ScoreWeight {
 /// caller then does not run the placement loop (a single-GPU/no-GPU host has no
 /// migration target — zero placement behaviour, ADR-0018 consequences).
 #[must_use]
-fn build_candidates(load_source: &dyn LoadSource, canvas: Resolution) -> Vec<GpuCandidate> {
+pub(crate) fn build_candidates(loads: &[DeviceLoad], canvas: Resolution) -> Vec<GpuCandidate> {
     use multiview_core::pixel::PixelFormat;
     use multiview_core::traits::BackendKind;
     use multiview_hal::CostBudget;
@@ -175,11 +179,10 @@ fn build_candidates(load_source: &dyn LoadSource, canvas: Resolution) -> Vec<Gpu
     let budget = CostBudget::new(100_000.0, 100_000.0, 100_000.0);
     let cap =
         |stage: Stage| Capability::new(BackendKind::Cuda, stage, canvas, vec![PixelFormat::Nv12]);
-    load_source
-        .poll()
-        .into_iter()
+    loads
+        .iter()
         .map(|load| GpuCandidate {
-            device_id: load.device_id,
+            device_id: load.device_id.clone(),
             stage_caps: StageCaps::new(
                 cap(Stage::Decode),
                 cap(Stage::Composite),
@@ -190,32 +193,123 @@ fn build_candidates(load_source: &dyn LoadSource, canvas: Resolution) -> Vec<Gpu
         .collect()
 }
 
-/// Build the pipeline demand from the canvas geometry + cadence + tile count (the
-/// same shape the admission path admits).
+/// One estimate for the control loop, startup admission and live additions.
+/// Charge each picture producer once, never each binding. Until stream probes
+/// report coded sizes this uses canvas pixels, not measured decode throughput.
 #[must_use]
-fn build_demand(
+pub(crate) fn build_demand(
     cadence: multiview_core::time::Rational,
     canvas: Resolution,
     tile_count: usize,
-    opens_encode_session: bool,
+    encoders: &[multiview_hal::TileLoad],
+) -> PipelineDemand {
+    picture_demand(cadence, canvas, tile_count, encoders, false)
+}
+
+/// Throughput includes the still-booked producers, but resident allocations
+/// already reduce the sampled free VRAM. Only price the new decode here.
+#[cfg(feature = "gpu")]
+pub(crate) fn live_decode_demand(
+    cadence: multiview_core::time::Rational,
+    canvas: Resolution,
+    existing: usize,
+    encoders: &[multiview_hal::TileLoad],
+) -> PipelineDemand {
+    picture_demand(cadence, canvas, existing + 1, encoders, true)
+}
+
+fn nv12_bytes(size: Resolution) -> u64 {
+    let chroma = u64::from(size.width.div_ceil(2)) * u64::from(size.height.div_ceil(2)) * 2;
+    size.pixels().saturating_add(chroma)
+}
+
+/// Off-clock open of one additional encoder. Restrict candidates rather than
+/// using an operator pin (which would bypass the headroom check). Already
+/// running sessions are reflected in the sample, not new allocations.
+#[cfg(feature = "gpu")]
+pub(crate) fn live_encode_fits(
+    load: &DeviceLoad,
+    size: Resolution,
+    cadence: multiview_core::time::Rational,
+) -> bool {
+    use multiview_core::pixel::PixelFormat;
+    let demand = PipelineDemand::new(
+        cadence,
+        vec![multiview_hal::TileLoad::encode_at(size, cadence)],
+        size,
+        PixelFormat::Nv12,
+        nv12_bytes(size),
+        true,
+    );
+    live_add_fits(load, size, &demand)
+}
+
+/// Check the projected payload against reserved headroom, then run the
+/// scorer on the original sample (it already accounts for incremental bytes).
+#[cfg(feature = "gpu")]
+pub(crate) fn live_add_fits(load: &DeviceLoad, size: Resolution, demand: &PipelineDemand) -> bool {
+    let Some((used, total)) = load.vram_used_bytes.zip(load.vram_total_bytes) else {
+        return false;
+    };
+    let Some(projected) = used.checked_add(demand.predicted_pool_bytes()) else {
+        return false;
+    };
+    let policy = PlacementPolicy::default();
+    // The live-open policy reserves exactly 15% of physical bytes. Do not
+    // round the projection to a telemetry fraction before enforcing it.
+    if total == 0 || u128::from(projected) * 100 > u128::from(total) * 85 {
+        return false;
+    }
+    let loads = std::slice::from_ref(load);
+    multiview_hal::select_device(
+        &build_candidates(loads, size),
+        demand,
+        loads,
+        &Pins::none(),
+        policy,
+    )
+    .is_ok()
+}
+
+fn picture_demand(
+    cadence: multiview_core::time::Rational,
+    canvas: Resolution,
+    tile_count: usize,
+    encoders: &[multiview_hal::TileLoad],
+    live_add: bool,
 ) -> PipelineDemand {
     use multiview_core::pixel::PixelFormat;
     use multiview_hal::TileLoad;
 
-    let mut tile_loads: Vec<TileLoad> = Vec::with_capacity(tile_count + 2);
-    for _ in 0..tile_count.max(1) {
+    let (payload, sessions) = if live_add {
+        (nv12_bytes(canvas), 0)
+    } else {
+        let pictures = u64::try_from(tile_count)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let base = nv12_bytes(canvas).saturating_mul(pictures);
+        (
+            encoders.iter().fold(base, |bytes, load| {
+                bytes.saturating_add(nv12_bytes(load.resolution))
+            }),
+            encoders.len(),
+        )
+    };
+    let mut tile_loads: Vec<TileLoad> = Vec::with_capacity(tile_count + 1 + encoders.len());
+    for _ in 0..tile_count {
         tile_loads.push(TileLoad::new(Stage::Decode, canvas));
     }
     tile_loads.push(TileLoad::new(Stage::Composite, canvas));
-    tile_loads.push(TileLoad::new(Stage::Encode, canvas));
+    tile_loads.extend_from_slice(encoders);
     PipelineDemand::new(
         cadence,
         tile_loads,
         canvas,
         PixelFormat::Nv12,
-        0,
-        opens_encode_session,
+        payload,
+        sessions > 0,
     )
+    .with_nvenc_sessions(sessions)
 }
 
 /// The inputs the placement loop needs from the run, gathered once at startup
@@ -227,10 +321,10 @@ pub struct PlacementInputs {
     pub canvas: Resolution,
     /// The output cadence.
     pub cadence: multiview_core::time::Rational,
-    /// The number of layout tiles (decode demand).
+    /// The number of producer tiles (decode plans, not layout cells).
     pub tile_count: usize,
-    /// Whether the program's encode opens an NVENC session.
-    pub opens_encode_session: bool,
+    /// One load per Program key and independent rate encoder; sizes may repeat.
+    pub nvenc_renditions: Vec<multiview_hal::TileLoad>,
 }
 
 /// Construct the [`PlacementController`] for this run, or `None` when adaptive
@@ -245,7 +339,8 @@ pub fn build_controller(
     config: &MultiviewConfig,
     inputs: &PlacementInputs,
 ) -> Option<PlacementController> {
-    let candidates = build_candidates(inputs.load_source.as_ref(), inputs.canvas);
+    let loads = inputs.load_source.poll();
+    let candidates = build_candidates(&loads, inputs.canvas);
     if candidates.len() < 2 {
         // One (or zero) visible GPU: there is no other candidate to migrate to,
         // so the controller would only ever Hold/Shed — zero placement behaviour
@@ -256,19 +351,17 @@ pub fn build_controller(
         inputs.cadence,
         inputs.canvas,
         inputs.tile_count,
-        inputs.opens_encode_session,
+        &inputs.nvenc_renditions,
     );
     let cfg = controller_config_from(config);
 
     // Resolve a gpu_pin (the first source carrying one) to a live device, if any.
-    let pin =
-        first_gpu_pin(config).and_then(|pin| resolve_device_pin(pin, inputs.load_source.as_ref()));
+    let pin = first_gpu_pin(config).and_then(|pin| pin_from_sample(pin, &loads));
     let pins = pin.clone().map_or_else(Pins::none, Pins::pin_pipeline);
 
     // The current home: a pinned device wins; otherwise the admission-chosen
     // least-contended viable device; otherwise the first visible candidate (the
     // controller never starts "nowhere").
-    let loads = inputs.load_source.poll();
     let legacy_outcome =
         multiview_hal::select_device(&candidates, &demand, &loads, &pins, cfg.select_policy);
 
@@ -680,6 +773,11 @@ gpu_budget_policy = "{policy}"
         MultiviewConfig::load_from_toml(&toml).expect("minimal config parses")
     }
 
+    const HD_ENCODER: multiview_hal::TileLoad = multiview_hal::TileLoad::new(
+        multiview_hal::Stage::Encode,
+        multiview_hal::Resolution::HD1080,
+    );
+
     #[test]
     fn resolve_device_pin_matches_by_vendor_and_stable_id() {
         let pin = DevicePin::new(PinVendor::Nvidia, "GPU-idle");
@@ -695,13 +793,151 @@ gpu_budget_policy = "{policy}"
     }
 
     #[test]
+    #[cfg(feature = "gpu")]
+    fn live_encode_keeps_headroom_after_the_new_submission() {
+        let mut load = FakeTwoGpu.poll().remove(1);
+        let fits = |l: &DeviceLoad| {
+            live_encode_fits(
+                l,
+                Resolution::HD1080,
+                multiview_core::time::Rational::new(30, 1),
+            )
+        };
+        load.vram_total_bytes = Some(100_000_000);
+        load.vram_used_bytes = Some(81_880_000);
+        assert!(fits(&load));
+        load.vram_used_bytes = Some(81_900_000);
+        assert!(!fits(&load));
+        // A boundary-crossing byte disappears when VRAM is rounded to f32.
+        load.vram_total_bytes = Some(20_000_000_000);
+        load.vram_used_bytes = Some(17_000_000_000 - 3_110_400);
+        assert!(fits(&load));
+        load.vram_used_bytes = Some(17_000_000_001 - 3_110_400);
+        assert!(!fits(&load));
+        load.vram_used_bytes = Some(0);
+        load.enc_util_frac = Some(0.97);
+        assert!(!fits(&load));
+        load.enc_util_frac = Some(0.1);
+        load.vram_total_bytes = None;
+        assert!(!fits(&load));
+    }
+
+    #[test]
+    fn distinct_renditions_price_actual_pixels_even_at_equal_resolution() {
+        let hd = Resolution::HD1080;
+        let small = Resolution::new(640, 360);
+        let cadence = multiview_core::time::Rational::new(60000, 1001);
+        let demand = build_demand(
+            cadence,
+            Resolution::UHD4K,
+            1,
+            &[hd, hd, small].map(|size| multiview_hal::TileLoad::encode_at(size, cadence)),
+        );
+        assert_eq!(
+            demand.predicted_pool_bytes(),
+            2 * 12_441_600 + 2 * 3_110_400 + 345_600
+        );
+        assert_eq!(demand.peak_output_resolution(), hd);
+        let expected = (2.0 * 1920.0 * 1080.0 + 640.0 * 360.0) * 60000.0 / 1001.0 / 1e6;
+        assert!((demand.stage_load_mpps(Stage::Encode) - expected).abs() < 1e-6);
+        let software = build_demand(cadence, hd, 1, &[]);
+        assert!(software.stage_load_mpps(Stage::Encode).abs() < 1e-6);
+    }
+
+    #[test]
+    fn admission_prices_distinct_picture_payloads_before_ranking() {
+        let canvas = Resolution::UHD4K;
+        let candidates = build_candidates(&FakeTwoGpu.poll(), canvas);
+        let fits = |count, encode, free| {
+            let mut loads = FakeTwoGpu.poll();
+            for load in &mut loads {
+                load.vram_total_bytes = Some(free);
+                load.vram_used_bytes = Some(0);
+            }
+            let cadence = multiview_core::time::Rational::new(60000, 1001);
+            let submission = multiview_hal::TileLoad::encode_at(canvas, cadence);
+            let demand = build_demand(
+                cadence,
+                canvas,
+                count,
+                if encode {
+                    std::slice::from_ref(&submission)
+                } else {
+                    &[]
+                },
+            );
+            multiview_hal::select_device(
+                &candidates,
+                &demand,
+                &loads,
+                &Pins::none(),
+                PlacementPolicy::default(),
+            )
+            .is_ok()
+        };
+        // Two distinct decoded pictures, composite, and optional submission.
+        let picture = 12_441_600;
+        assert!(fits(2, true, 4 * picture));
+        assert!(!fits(2, true, 4 * picture - 1));
+        assert!(fits(2, false, 3 * picture));
+        assert!(!fits(2, false, 3 * picture - 1));
+    }
+
+    #[test]
+    fn controller_uses_one_load_sample_for_enumeration_and_ranking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Once(AtomicUsize);
+        impl LoadSource for Once {
+            fn poll(&self) -> Vec<DeviceLoad> {
+                assert_eq!(self.0.fetch_add(1, Ordering::Relaxed), 0);
+                FakeTwoGpu.poll()
+            }
+        }
+        let inputs = PlacementInputs {
+            load_source: Box::new(Once(AtomicUsize::new(0))),
+            canvas: Resolution::HD1080,
+            cadence: multiview_core::time::Rational::new(30, 1),
+            tile_count: 4,
+            nvenc_renditions: vec![HD_ENCODER],
+        };
+        assert!(build_controller(&config_with_placement(), &inputs).is_some());
+    }
+
+    #[test]
+    fn empty_program_requires_no_phantom_decode_capacity() {
+        let loads = FakeTwoGpu.poll();
+        let mut candidates = build_candidates(&loads, Resolution::HD1080);
+        for candidate in &mut candidates {
+            candidate.budget = multiview_hal::CostBudget::new(1.0, 1000.0, 1000.0);
+        }
+        let fits = |count| {
+            let demand = build_demand(
+                multiview_core::time::Rational::new(30, 1),
+                Resolution::HD1080,
+                count,
+                &[],
+            );
+            multiview_hal::select_device(
+                &candidates,
+                &demand,
+                &loads,
+                &Pins::none(),
+                PlacementPolicy::default(),
+            )
+            .is_ok()
+        };
+        assert!(fits(0));
+        assert!(!fits(1));
+    }
+
+    #[test]
     fn build_controller_is_none_on_a_single_gpu_host() {
         let inputs = PlacementInputs {
             load_source: Box::new(NullLoadPoller::new()),
             canvas: Resolution::HD1080,
             cadence: multiview_core::time::Rational::new(30, 1),
             tile_count: 4,
-            opens_encode_session: true,
+            nvenc_renditions: vec![HD_ENCODER],
         };
         // No visible GPU => no controller (zero placement behaviour).
         assert!(build_controller(&config_with_placement(), &inputs).is_none());
@@ -714,7 +950,7 @@ gpu_budget_policy = "{policy}"
             canvas: Resolution::HD1080,
             cadence: multiview_core::time::Rational::new(30, 1),
             tile_count: 4,
-            opens_encode_session: true,
+            nvenc_renditions: vec![HD_ENCODER],
         };
         let controller =
             build_controller(&config_with_placement(), &inputs).expect("two GPUs => a controller");
@@ -758,7 +994,7 @@ gpu_budget_policy = "{policy}"
             canvas: Resolution::HD1080,
             cadence: multiview_core::time::Rational::new(30, 1),
             tile_count: 4,
-            opens_encode_session: true,
+            nvenc_renditions: vec![HD_ENCODER],
         };
 
         let legacy_controller = build_controller(&config_with_policy("legacy"), &inputs_for())
@@ -828,8 +1064,8 @@ gpu_budget_policy = "{policy}"
         // whose evaluation admits", X becomes shadow's pick.
         let device_x = DeviceId::new(Vendor::Nvidia, "GPU-x-encode-hot", 0);
         let mut load_x = DeviceLoad::unknown(device_x.clone());
-        load_x.vram_used_bytes = Some(100);
-        load_x.vram_total_bytes = Some(1_000_000); // ~0% VRAM.
+        load_x.vram_used_bytes = Some(100_000);
+        load_x.vram_total_bytes = Some(1_000_000_000); // ~0% VRAM.
         load_x.dec_util_frac = Some(0.05); // decode free.
         load_x.enc_util_frac = Some(0.99); // encode saturated: legacy's dominant gate rejects X.
         load_x.nvenc_session_count = Some(0);
@@ -839,8 +1075,8 @@ gpu_budget_policy = "{policy}"
         // admits Y (the only scored survivor) and picks it — the LEGACY pick.
         let device_y = DeviceId::new(Vendor::Nvidia, "GPU-y-moderate", 1);
         let mut load_y = DeviceLoad::unknown(device_y.clone());
-        load_y.vram_used_bytes = Some(400_000);
-        load_y.vram_total_bytes = Some(1_000_000); // 40% VRAM.
+        load_y.vram_used_bytes = Some(400_000_000);
+        load_y.vram_total_bytes = Some(1_000_000_000); // 40% VRAM.
         load_y.dec_util_frac = Some(0.3);
         load_y.enc_util_frac = Some(0.3);
         load_y.nvenc_session_count = Some(0);
@@ -864,7 +1100,7 @@ gpu_budget_policy = "{policy}"
             multiview_core::time::Rational::new(30, 1),
             Resolution::HD1080,
             4,
-            true,
+            &[HD_ENCODER],
         );
         let select_policy = PlacementPolicy {
             weights: multiview_hal::select::LoadWeights::new_default(),
@@ -991,7 +1227,7 @@ gpu_budget_policy = "{policy}"
             multiview_core::time::Rational::new(30, 1),
             Resolution::HD1080,
             4,
-            true,
+            &[HD_ENCODER],
         );
         let legacy_outcome: SelectOutcome = multiview_hal::select_device(
             std::slice::from_ref(&candidate),

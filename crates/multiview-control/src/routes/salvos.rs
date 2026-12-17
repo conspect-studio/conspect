@@ -45,7 +45,7 @@ use crate::audit::AuditAction;
 use crate::auth::{Action, Principal};
 use crate::command::Command;
 use crate::concurrency::{IdempotencyKey, IfMatch};
-use crate::error::ControlResult;
+use crate::error::{ControlError, ControlResult};
 use crate::routes::submit_accepted;
 use crate::salvo_store::{VersionedSalvo, SALVO_KIND};
 use crate::state::AppState;
@@ -70,6 +70,27 @@ fn salvo_response(status: StatusCode, versioned: &VersionedSalvo) -> Response {
     response
 }
 
+/// A definition contains its entire patch. Never serve a partial definition:
+/// recalling a filtered set would change its atomic meaning.
+async fn authorize_definition(
+    state: &AppState,
+    principal: &Principal,
+    salvo: &Salvo,
+) -> ControlResult<()> {
+    if salvo.patch.is_empty() {
+        return Ok(());
+    }
+    let req = super::patch_set::salvo_request(salvo);
+    if principal.scoped_object_ids.is_none() {
+        // No source restrictions, but output and Program axes still apply.
+        return super::patch::authorize(principal, &req, &[]);
+    }
+    let layouts = super::patch::read_patch_layouts(state, principal, &req)
+        .await?
+        .map_err(|_| ControlError::Forbidden("cannot verify salvo layout closure".into()))?;
+    super::patch::authorize(principal, &req, &layouts)
+}
+
 /// `GET /api/v1/salvos` — list salvo definitions (role: read).
 #[cfg_attr(
     feature = "openapi",
@@ -89,16 +110,18 @@ pub(crate) async fn list_salvos(
     principal: Principal,
 ) -> ControlResult<Json<Vec<Salvo>>> {
     principal.role.require(Action::Read)?;
-    // Per-object ROW visibility (BOLA, ADR-W005/ADR-W025): a salvo is gated by
-    // its OWN id (`get_salvo` 403s an out-of-scope id), so the list must drop
-    // rows outside the allowlist — exactly as `list_devices` does. A salvo
-    // carries no embedded device_ref, so the row filter alone is complete; it is
-    // a no-op for an unscoped principal.
-    let salvos = crate::boot_model::accepted_salvos(&state)?
-        .into_iter()
-        .map(|v| v.salvo)
-        .filter(|salvo| crate::auth::authorize_object(&principal, &salvo.id).is_ok())
-        .collect();
+    let mut salvos = Vec::new();
+    for versioned in crate::boot_model::accepted_salvos(&state)? {
+        let salvo = versioned.salvo;
+        if crate::auth::authorize_object(&principal, &salvo.id).is_err() {
+            continue;
+        }
+        match authorize_definition(&state, &principal, &salvo).await {
+            Ok(()) => salvos.push(salvo),
+            Err(ControlError::Forbidden(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok(Json(salvos))
 }
 
@@ -111,6 +134,7 @@ pub(crate) async fn get_salvo(
     principal.role.require(Action::Read)?;
     crate::auth::authorize_object(&principal, &id)?;
     let versioned = crate::boot_model::accepted_salvo(&state, &id)?;
+    authorize_definition(&state, &principal, &versioned.salvo).await?;
     Ok(salvo_response(StatusCode::OK, &versioned))
 }
 
@@ -156,6 +180,9 @@ pub(crate) async fn put_salvo(
     // principal cannot store a salvo it could not take; then the shape and
     // the outputs/layouts it names (the document validation checks sources
     // and mixer inputs).
+    // Serialize the bounded library reads with durable edits as well as
+    // the commit: no binding may change between authorization and storage.
+    let _mutation = state.lock_config_mutation().await;
     if !salvo.patch.is_empty() {
         let req = crate::routes::patch_set::salvo_request(&salvo);
         let layouts =
@@ -164,12 +191,8 @@ pub(crate) async fn put_salvo(
                 Err(response) => return Ok(response),
             };
         crate::routes::patch::authorize(&principal, &req, &layouts)?;
-        crate::routes::patch_set::validate_stored(&state, &req, &layouts)?;
+        super::patch_set::validate_stored(&state, &principal, &req, &layouts)?;
     }
-
-    // Review H1: serialize with every other durable config mutation and
-    // commit the desired envelope before the store projection changes.
-    let _mutation = state.lock_config_mutation().await;
     let durable = crate::boot_model::config_value(&salvo)?;
     match crate::boot_model::accepted_salvo(&state, &id) {
         Ok(current) => {
@@ -361,8 +384,10 @@ impl utoipa::ToSchema for SalvoTakeAcceptedDoc {}
         post,
         path = "/api/v1/salvos/{id}/take",
         tag = "salvos",
-        params(("id" = String, Path, description = "Salvo id to take."), HeadQuery),
+        params(("id" = String, Path, description = "Salvo id to take."), HeadQuery,
+               ("X-Cell-Plan" = Option<String>, Header, description = "Echo once from this salvo's plan to check the saved salvo and resolved cell bindings. Omit for an unconditional binding read.")),
         responses(
+            (status = 412, description = "cell-plan-changed: the supplied review value is duplicated or no longer matches. Plan and review the salvo again.", body = crate::problem::Problem, content_type = "application/problem+json"),
             (status = 202, description = "Take accepted; outcome on the realtime stream. A salvo with only legacy recalls answers `AcceptedBody` (outcome `salvo.taken`). A patch salvo (#308) answers `{operation_id, status: \"accepted\", recall_operation_id?}`: its crosspoints are taken atomically through the `POST /patch/take` set path (outcome `patch.take`, for one destination too) and a legacy recall, when present, is submitted too (`recall_operation_id`).", body = SalvoTakeAcceptedDoc),
             (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not authorized to take (a patch salvo: every member's both ends are re-authorized under the caller's current grants).", body = crate::problem::Problem),
@@ -378,6 +403,7 @@ pub(crate) async fn take_salvo(
     State(state): State<AppState>,
     principal: Principal,
     idem: IdempotencyKey,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Query(head): Query<HeadQuery>,
 ) -> ControlResult<Response> {
@@ -388,6 +414,13 @@ pub(crate) async fn take_salvo(
     }
     let salvo = crate::boot_model::accepted_salvo(&state, &id)?.salvo;
     if salvo.patch.is_empty() {
+        if headers.contains_key(super::patch::CELL_PLAN) {
+            return Ok(super::patch::problem(
+                412,
+                "cell-plan-changed",
+                "Salvo changed; review again",
+            ));
+        }
         // A salvo with only legacy recalls: today's path, byte-for-byte.
         return submit_for_existing_salvo(
             &state,
@@ -403,7 +436,7 @@ pub(crate) async fn take_salvo(
             },
         );
     }
-    take_patch_salvo(&state, &principal, &idem, &id, head.head, &salvo).await
+    take_patch_salvo(&state, &principal, &idem, &id, head.head, &salvo, &headers).await
 }
 
 /// Whether a salvo recalls anything besides its patch.
@@ -426,6 +459,7 @@ async fn take_patch_salvo(
     id: &str,
     head: Option<String>,
     salvo: &Salvo,
+    headers: &axum::http::HeaderMap,
 ) -> ControlResult<Response> {
     let recall = has_recall(salvo);
     if recall {
@@ -438,6 +472,9 @@ async fn take_patch_salvo(
         Err(response) => return Ok(response),
     };
     crate::routes::patch::authorize(principal, &req, &layouts)?;
+    if let Some(refusal) = super::patch::stale_cell_plan(headers, &req, &layouts, Some(salvo)) {
+        return Ok(refusal);
+    }
     let key = crate::routes::patch_set::set_key(idem, &format!("salvo-take:{id}"))?;
     let op = match crate::routes::patch_set::take_set(state, principal, &key, &req, &layouts)? {
         Ok(op) => op,
@@ -478,7 +515,8 @@ async fn take_patch_salvo(
         tag = "salvos",
         params(("id" = String, Path, description = "Salvo id to plan.")),
         responses(
-            (status = 200, description = "The patch plan of the salvo's crosspoints (as `POST /patch/plan`): a `PatchPlan`, or a `SetPlan` with `set: {new_encoders, fits}` for two or more destinations.", body = crate::routes::patch::PatchPlanResponseDoc),
+            (status = 200, description = "The patch plan of the salvo's crosspoints (as `POST /patch/plan`): a `PatchPlan`, or a `SetPlan` with `set: {new_encoders, fits}` for two or more destinations.", body = crate::routes::patch::PatchPlanResponseDoc,
+                headers(("X-Cell-Plan" = String, description = "Present for resolved cell crosspoints. Echo this opaque value on salvo take to check the saved salvo and bindings. It neither grants access nor reserves capacity."))),
             (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
             (status = 403, description = "Not authorized for the salvo or for a patch member's destination or source.", body = crate::problem::Problem),
             (status = 404, description = "No salvo with that id.", body = crate::problem::Problem),
@@ -515,7 +553,7 @@ pub(crate) async fn plan_salvo(
             "a salvo cannot carry subtitle crosspoints: take them with POST /patch/take",
         ));
     }
-    crate::routes::patch::plan_request(&state, &principal, &req).await
+    crate::routes::patch::plan_request(&state, &principal, &req, Some(&salvo)).await
 }
 
 /// `POST /api/v1/salvos/{id}/cancel` — cancel an armed salvo (role: write; 202).

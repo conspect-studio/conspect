@@ -133,7 +133,7 @@ export function SourcesSurface(props: SourcesSurfaceProps): JSX.Element {
   const count = (phase: SourceDemand['phase']): number =>
     props.rows.filter((r) => demandOf(r.id)?.phase === phase).length;
   const unknown = props.rows.filter((r) => demandOf(r.id) === undefined).length;
-  const alwaysOn = props.rows.filter((r) => demandOf(r.id)?.activation === 'always_on').length;
+  const alwaysOn = props.rows.filter((r) => ['always_on', 'always_active'].includes(demandOf(r.id)?.activation ?? '')).length;
 
   const toggle = (id: string): void => {
     setOpen((prev) => {
@@ -225,7 +225,7 @@ export function SourcesSurface(props: SourcesSurfaceProps): JSX.Element {
     const a = demandOf(source.id)?.activation;
     return (
       <span className="src-activation" data-activation={a ?? 'unknown'}>
-        {a === 'always_on' ? <Trans>Always on</Trans> : a === 'on_demand' ? <Trans>On demand</Trans> : <Trans>Activation unknown</Trans>}
+        {a === 'always_on' ? <Trans>Always on</Trans> : a === 'on_demand' ? <Trans>On demand</Trans> : a === 'warm' ? <Trans>Warm</Trans> : a === 'automatic' ? <Trans>Automatic</Trans> : a === 'always_active' ? <Trans>Always active</Trans> : <Trans>Activation unknown</Trans>}
       </span>
     );
   };

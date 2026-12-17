@@ -122,6 +122,54 @@ pub struct DesiredState {
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
+/// Resolve only pre-placement cell taps, against this candidate's own library.
+/// The working canvas is not the saved instance. No owner from an earlier
+/// process, including the rejected candidate during fallback, is reused.
+///
+/// # Errors
+/// A missing, disconnected, virtual or undeclared input cannot be booted.
+pub fn output_cell_owners(
+    config: &MultiviewConfig,
+    layouts: &[crate::repository::Layout],
+) -> ControlResult<Vec<(String, multiview_config::CellFeed, String)>> {
+    let mut owners = Vec::new();
+    for xp in config.output_feeds() {
+        let multiview_config::VideoFeed::Cell(address) = xp.effective_video() else {
+            continue;
+        };
+        if layouts.is_empty() {
+            return Err(ControlError::Validation(format!(
+                "output {:?}: a cell feed requires live layout resolution",
+                xp.output
+            )));
+        }
+        let unavailable = || {
+            ControlError::Validation(format!(
+                "output {:?}: unavailable layout cell input",
+                xp.output
+            ))
+        };
+        let mut matching = layouts.iter().filter(|l| l.id == address.layout);
+        let layout = matching.next().ok_or_else(unavailable)?;
+        if matching.next().is_some() {
+            return Err(unavailable());
+        }
+        let document =
+            multiview_config::LayoutDocument::from_body(&layout.body).map_err(|_| unavailable())?;
+        let input = address
+            .resolve(&layout.id, &document)
+            .map_err(|_| unavailable())?;
+        if input.starts_with("layout:")
+            || input.starts_with("bus:")
+            || !config.sources.iter().any(|s| s.id == input)
+        {
+            return Err(unavailable());
+        }
+        owners.push((xp.output, address, input.to_owned()));
+    }
+    Ok(owners)
+}
+
 impl DesiredState {
     /// Check the envelope and its cross-resource configuration.
     ///
@@ -178,6 +226,7 @@ impl DesiredState {
                 )));
             }
         }
+        output_cell_owners(&self.config, &self.layouts)?;
         Ok(())
     }
 }

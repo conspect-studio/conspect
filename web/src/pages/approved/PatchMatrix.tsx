@@ -45,12 +45,18 @@ import { useSources } from '../../resources/queries';
 import { useLayouts } from '../../api/queries';
 import { useMediaPlayers } from '../../api/media-playersQueries';
 import { createApiClient } from '../../api/client';
+import { getBuses } from '../../api/buses';
+import { BusInspector } from './BusInspector';
+import { ReturnPanel } from './ReturnPanel';
 import {
   ON_AIR_REFUSAL,
   affectsProgram,
   audioCell,
   audioRows,
+  settledAudioRows,
   buildRows,
+  cellBusRows,
+  cellRowId,
   crosspointsAffectProgram,
   displayCell,
   hasSubtitleData,
@@ -63,7 +69,6 @@ import {
   outputSubtitleColumns,
   outputVideoColumns,
   selectionKey,
-  selectionProblem,
   subtitleRows,
   takePathOf,
 } from './patchMatrixModel';
@@ -94,6 +99,7 @@ type Plane = 'video' | 'audio' | 'subtitle';
 function glyphOf(cell: MatrixCell): string {
   switch (cell.state) {
     case 'on-air': return '●';
+    case 'configured': return '□';
     case 'planned': return '◐';
     case 'pending': return '◌';
     case 'available': return '○';
@@ -156,8 +162,27 @@ function hardRefusal(plan: PatchPlanResponse): { readonly type: string; readonly
   const refusal = plan.crosspoints.find((xp) => xp.refusal !== null && xp.refusal !== undefined && xp.refusal.type !== ON_AIR_REFUSAL)?.refusal;
   return refusal ?? undefined;
 }
+// The proof protects plan → take, not selection → plan. Compare a direct
+// selection with its armed owner. Saved cells intentionally follow rebinds:
+// show the owner from the reviewed plan rather than a separate inventory poll.
+function reviewedCells(points: readonly PatchCrosspoint[], plan: PatchPlanResponse, armed?: ReturnType<typeof membersOf>): string[] | undefined {
+  const lines: string[] = [];
+  for (const [index, { source, destination }] of points.entries()) {
+    if (typeof source !== 'object' || !('cell' in source)) continue;
+    const row = plan.crosspoints[index];
+    const owner = row?.cell_owner;
+    if (!plan.cellPlan || !row || typeof owner !== 'string' || !owner.trim() || !('output' in destination)
+      || row.destination.output !== destination.output || row.destination.slot !== destination.slot) return undefined;
+    const { layout, cell } = source.cell;
+    if (armed && armed[index]?.selection.rowId !== cellRowId(layout, cell, owner)) return undefined;
+    lines.push(`${layout} / ${cell} ← ${owner} → ${destination.output}`);
+  }
+  return lines;
+}
+
 /** Whether a take of this plan can proceed (possibly after an on-air confirm). */
 function planTakeable(plan: PatchPlanResponse): boolean {
+  if (plan.crosspoints.some((xp) => xp.cost?.history?.fits === false)) return false;
   if (hardRefusal(plan) !== undefined) return false;
   if (plan.set !== undefined && !plan.set.fits) return false;
   return plan.can_take || plan.crosspoints.some((xp) => xp.refusal?.type === ON_AIR_REFUSAL);
@@ -169,19 +194,25 @@ function MatrixGrid({
   rows,
   columns,
   cellOf,
+  readback,
   isArmed,
   onToggle,
   interactive,
   rowLabel,
+  busSearch,
+  setBusSearch,
 }: {
   readonly plane: Plane;
   readonly rows: readonly MatrixRow[];
   readonly columns: readonly MatrixColumn[];
   readonly cellOf: (row: MatrixRow, column: MatrixColumn) => MatrixCell;
+  readonly readback: (row: MatrixRow, column: MatrixColumn) => MatrixCell;
   readonly isArmed: (row: MatrixRow, column: MatrixColumn) => boolean;
   readonly onToggle: (row: MatrixRow, column: MatrixColumn) => void;
   readonly interactive: boolean;
   readonly rowLabel: (row: MatrixRow) => string;
+  readonly busSearch: string;
+  readonly setBusSearch: (value: string) => void;
 }): JSX.Element {
   const { t } = useLingui();
   const groupLabel = (group: MatrixRow['group']): string => {
@@ -195,6 +226,9 @@ function MatrixGrid({
       case 'sources': return t`Sources`;
     }
   };
+  const visibleRows = plane === 'video' && busSearch.trim() !== ''
+    ? rows.filter((row) => row.group !== 'buses' || `${row.label} ${row.id}`.toLocaleLowerCase().includes(busSearch.trim().toLocaleLowerCase()))
+    : rows;
   const reasonLabel = (cell: MatrixCell): string | undefined => {
     const reason: DisabledReason | undefined = cell.disabledReason;
     switch (reason) {
@@ -205,7 +239,7 @@ function MatrixGrid({
       case 'not-authorized': return t`not authorized`;
       case 'switcher-required': return t`switcher required`;
       case 'unroutable-output': return t`unroutable output`;
-      case 'audio-fixed': return t`fixed by the output's configuration; only audio slot 0 Follow is patchable in this release`;
+      case 'audio-fixed': return t`fixed by the output's configuration; choose Follow, Program mix or a source on audio slot 0`;
       case 'subtitle-panel': return t`patch subtitles in the Subtitle patch panel`;
       case 'refused': return cell.refusal?.detail ?? t`refused by the plan`;
     }
@@ -214,6 +248,7 @@ function MatrixGrid({
   const stateLabel = (cell: MatrixCell): string => {
     switch (cell.state) {
       case 'on-air': return t`on air`;
+      case 'configured': return t`Configured`;
       case 'planned': return cell.needsConfirm === true ? t`planned, needs on-air confirmation` : t`planned`;
       case 'pending': return cell.heldTicks !== undefined
         ? t`pending (${cell.heldTicks} of 50 ticks)`
@@ -227,7 +262,7 @@ function MatrixGrid({
       case 'unknown': return t`unknown`;
     }
   };
-  if (rows.length === 0 || columns.length === 0) {
+  if (columns.length === 0) {
     return (
       <p role="status" data-testid={`matrix-empty-${plane}`} className="rp-note">
         {plane === 'subtitle' ? (
@@ -241,26 +276,40 @@ function MatrixGrid({
       </p>
     );
   }
-  const groupHeaders = rows.map((row, index) => index === 0 || row.group !== rows[index - 1]?.group);
+  const groupHeaders = visibleRows.map((row, index) => index === 0 || row.group !== visibleRows[index - 1]?.group);
+  // Search and local plans must never obscure or replace the routed source.
+  const destinationHead = (col: MatrixColumn): JSX.Element => {
+    const next = rows.find((row) => isArmed(row, col));
+    const active = rows.find((row) => !row.id.startsWith('bus:source:') && readback(row, col).state === 'on-air')
+      ?? rows.find((row) => row.id.startsWith('bus:source:') && readback(row, col).state === 'on-air');
+    const pending = rows.find((row) => readback(row, col).state === 'pending');
+    return <th key={columnKey(col)} scope="col" className="dest-h" title={col.label}>
+      <strong>{col.label}</strong>
+      {active ? <span className="route-now"><Trans>Now</Trans> <bdi>{rowLabel(active)}</bdi></span>
+        : <span className="route-unverified"><Trans>Cannot verify</Trans></span>}
+      {pending && <span className="route-next"><Trans>Pending</Trans> <bdi>{rowLabel(pending)}</bdi></span>}
+      {next && <span className="route-next"><Trans>Next</Trans> <bdi>{rowLabel(next)}</bdi></span>}
+    </th>;
+  };
   return (
     // A scroll container must be keyboard-focusable (WCAG 2.1.1); region provides its name.
     // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
     <div className="patch-wrap" role="region" aria-label={t`Source to output routing matrix`} tabIndex={0} data-testid={`matrix-grid-${plane}`}>
+      {plane === 'video' ? <div className="mb-3 max-w-sm space-y-1">
+        <label htmlFor="patch-bus-search" className="text-sm font-medium">{t`Search buses`}</label>
+        <Input id="patch-bus-search" value={busSearch} onChange={(event): void => { setBusSearch(event.target.value); }} placeholder={t`Filter bus rows`} />
+      </div> : null}
       <table className="patch-table">
         <thead>
           <tr>
             <th className="src-h" scope="col">
               <Trans>Source ↓ / Dest →</Trans>
             </th>
-            {columns.map((col) => (
-              <th key={columnKey(col)} scope="col" className="dest-h" title={col.label}>
-                {col.label}
-              </th>
-            ))}
+            {columns.map(destinationHead)}
           </tr>
         </thead>
         <tbody>
-          {rows.map((row, index) => {
+          {visibleRows.map((row, index) => {
             const groupHeader = groupHeaders[index] ?? false;
             const label = rowLabel(row);
             return (
@@ -297,7 +346,7 @@ function MatrixGrid({
                           }}
                         >
                           <span aria-hidden="true">{glyphOf(cell)}{pathGlyph(cell)}</span>
-                          <span>{cell.state === 'unknown' ? t`Cannot verify` : cell.state === 'available' ? t`Not routed` : cell.state === 'on-air' ? label : stateLabel(cell)}</span>
+                          <span className={cell.state === 'available' ? 'sr-only' : undefined}>{cell.state === 'unknown' ? t`Cannot verify` : cell.state === 'available' ? t`Not routed` : cell.state === 'on-air' && !row.id.startsWith('bus:source:') ? label : stateLabel(cell)}</span>
                         </button>
                       </td>
                     );
@@ -339,6 +388,8 @@ export function PatchMatrix(): JSX.Element {
   const { locked } = useTakeLock();
   const [status, setStatus] = useState<RealtimeStatus>('connecting');
   const [plane, setPlane] = useState<Plane>('video');
+  const [returnBanner, setReturnBanner] = useState<HTMLDivElement | null>(null);
+  const [busSearch, setBusSearch] = useState('');
   const [selections, setSelections] = useState<readonly ArmedSelection[]>([]);
   const [plan, setPlan] = useState<BoundPlan | undefined>();
   const [planError, setPlanError] = useState<{ readonly key: string; readonly message: string } | undefined>();
@@ -373,6 +424,8 @@ export function PatchMatrix(): JSX.Element {
     retry: false,
     refetchInterval: READBACK_MS,
   });
+  const apiClient = useMemo(() => createApiClient(), []);
+  const busInventory = useQuery({ queryKey: ['buses'], queryFn: () => getBuses(apiClient), retry: false, refetchInterval: READBACK_MS });
   // §8 `read-only`: the principal lacks Write (E3-03). No role read exists in
   // the API; `probePatchWrite` asks the plan route's first (role) check.
   // Only a definite `true` enables a mutation control; an inconclusive probe
@@ -390,7 +443,6 @@ export function PatchMatrix(): JSX.Element {
     staleTime: 60_000,
   });
   const sources = useSources();
-  const apiClient = useMemo(() => createApiClient(), []);
   const layouts = useLayouts(apiClient);
   const players = useMediaPlayers();
   const salvos = useSalvos();
@@ -489,18 +541,27 @@ export function PatchMatrix(): JSX.Element {
         : undefined;
 
   const playerIds = useMemo(() => (players.data ?? []).map((p) => ({ id: p.id })), [players.data]);
+  const inventory = busInventory.isSuccess ? busInventory.data : undefined;
+  const fabricConfirmed = connected && !unconfirmed && patchQuery.isSuccess;
+  const settledAudio = useMemo(() => settledAudioRows(fabricConfirmed ? inventory : undefined), [fabricConfirmed, inventory]);
   const rows = useMemo(
     () =>
       buildRows(
         (sources.data ?? []).map((s) => ({ id: s.id, name: s.name, rawKind: s.rawKind })),
         (layouts.data ?? []).map((l) => ({ id: l.id, name: l.name })),
         playerIds,
+        [...(['program', 'preview', 'clean'] as const), ...(inventory ?? []).flatMap(({ address, selectable, label }) => {
+          if (!selectable || address.node !== 'local' || address.plane !== 'video' || address.track != null
+            || address.tap?.stage !== 'auto' || address.producer.kind !== 'source' || !address.producer.id) return [];
+          return [{ id: `source:${address.producer.id}`, label }];
+        })],
+        cellBusRows(inventory),
       ),
-    [sources.data, layouts.data, playerIds],
+    [sources.data, layouts.data, playerIds, inventory],
   );
   const audioRowList = useMemo(
-    () => audioRows((sources.data ?? []).map((s) => ({ id: s.id, name: s.name }))),
-    [sources.data],
+    () => audioRows((sources.data ?? []).map((s) => ({ id: s.id, name: s.name })), inventory),
+    [sources.data, inventory],
   );
 
   const mixer = patchQuery.data?.mixer[0];
@@ -540,13 +601,22 @@ export function PatchMatrix(): JSX.Element {
 
   // The request the armed selection sends; its identity binds a plan (E3-08).
   const members = membersOf(selections);
-  const problem = selectionProblem(selections);
   const crosspoints: readonly PatchCrosspoint[] = members.map((m) => m.crosspoint);
   const changesProgram = affectsProgram(selections, programInput, programOutputs);
   // A plan answers one selection revision under one lock state; any toggle
   // bumps the revision, so a late response for an older selection (even one
   // toggled back to the same cells) never re-enables Take.
   const [revision, setRevision] = useState(0);
+  // Never submit a linked set with a vanished bus silently omitted. Retire
+  // the entire plan, even when a later inventory restores the same address.
+  const missingBus = selections.some(({ plane: medium, rowId }) => rowId.startsWith('bus:')
+    && !(medium === 'audio' ? audioRowList : rows).some((row) => row.id === rowId));
+  const [wasMissing, setWasMissing] = useState(false);
+  if (missingBus !== wasMissing) {
+    setWasMissing(missingBus);
+    setRevision((r) => r + 1);
+    setConfirm(undefined);
+  }
   const requestKey = `${String(revision)}|${locked ? 'locked' : 'unlocked'}|${JSON.stringify(crosspoints)}`;
   const currentPlan = plan?.key === requestKey ? plan.plan : undefined;
   const currentPlanError = planError?.key === requestKey ? planError.message : undefined;
@@ -569,11 +639,11 @@ export function PatchMatrix(): JSX.Element {
   const withPlan = (p: Plane, row: MatrixRow, col: MatrixColumn, base: MatrixCell): MatrixCell => {
     const armed = isArmedIn(p)(row, col);
     // §8 `unknown`: no readback, the tick stopped, or no tick is visible (E3-06).
-    const shown: MatrixCell = unconfirmed && base.state !== 'na' && base.state !== 'disabled' ? { state: 'unknown' } : base;
+    const shown: MatrixCell = !fabricConfirmed && base.state !== 'na' && base.state !== 'disabled' ? { state: 'unknown' } : base;
     return displayCell(shown, armed, armed ? planned.get(selectionKey(p, col)) : undefined);
   };
 
-  const cellOfVideo = (row: MatrixRow, col: MatrixColumn): MatrixCell => {
+  const videoReadback = (row: MatrixRow, col: MatrixColumn): MatrixCell => {
     let base: MatrixCell;
     if (col.kind === 'mixer') {
       const input = mixer?.inputs.find((i) => i.number === col.input);
@@ -581,15 +651,15 @@ export function PatchMatrix(): JSX.Element {
     } else {
       const output = outputs.find((o) => o.output === col.output);
       const slot = output?.video.find((v) => v.slot === col.slot);
-      base = slot === undefined ? { state: 'unknown' } : outputSlotCell(row, slot);
+      base = slot === undefined ? { state: 'unknown' } : outputSlotCell(row, slot, col.output);
     }
-    return withPlan('video', row, col, base);
+    return !fabricConfirmed && base.state !== 'na' ? { state: 'unknown' } : base;
   };
-  const cellOfAudio = (row: MatrixRow, col: MatrixColumn): MatrixCell => {
+  const audioReadback = (row: MatrixRow, col: MatrixColumn): MatrixCell => {
     if (col.kind === 'mixer') return { state: 'na' };
     const output = outputs.find((o) => o.output === col.output);
     const slot = output?.audio.find((a) => a.slot === col.slot);
-    return withPlan('audio', row, col, slot === undefined ? { state: 'unknown' } : audioCell(row, slot));
+    return !fabricConfirmed || slot === undefined ? { state: 'unknown' } : audioCell(row, slot, settledAudio.get(col.output));
   };
   const cellOfSubtitle = (row: MatrixRow, col: MatrixColumn): MatrixCell => {
     if (col.kind === 'mixer') return { state: 'na' };
@@ -603,7 +673,7 @@ export function PatchMatrix(): JSX.Element {
     // one, so the two take paths cannot disagree. A `live: false` slot is
     // the accepted config, not on-air evidence.
     if (current !== row.id) return { state: 'disabled', disabledReason: 'subtitle-panel' };
-    return unconfirmed || !slot.live ? { state: 'unknown' } : { state: 'on-air' };
+    return !fabricConfirmed || !slot.live ? { state: 'unknown' } : { state: 'on-air' };
   };
 
   const resetArming = (): void => {
@@ -635,13 +705,20 @@ export function PatchMatrix(): JSX.Element {
   const planOnAir: OnAir = locked ? 'protect' : 'allow';
 
   const runPlan = async (): Promise<void> => {
-    if (!canAct || crosspoints.length === 0 || problem !== undefined) return;
+    if (!canAct || missingBus || crosspoints.length === 0) return;
     const key = requestKey;
     setPlanning(true);
     setPlanError(undefined);
     try {
       // Bound to the revision it answered: shown only while that revision is current (E3-08).
-      setPlan({ key, plan: await planPatch(requestFor(planOnAir)) });
+      const answer = await planPatch(requestFor(planOnAir));
+      if (planTakeable(answer) && !reviewedCells(crosspoints, answer, members)) {
+        setPlan(undefined);
+        void queryClient.invalidateQueries({ queryKey: ['buses'] });
+        setPlanError({ key, message: t`Cannot verify` });
+        return;
+      }
+      setPlan({ key, plan: answer });
     } catch (error) {
       setPlanError({ key, message: error instanceof OperationApiError ? (error.detail ?? error.message) : t`Plan failed` });
     } finally {
@@ -651,14 +728,14 @@ export function PatchMatrix(): JSX.Element {
 
   const runTake = async (onAir: OnAir): Promise<void> => {
     setConfirm(undefined);
-    if (!canAct || crosspoints.length === 0 || currentPlan === undefined) return;
+    if (!canAct || missingBus || crosspoints.length === 0 || currentPlan === undefined) return;
     const body = requestFor(onAir);
     const path = takePathOf(body.crosspoints);
     setTaking(true);
     setTakeError(undefined);
     clearAwaiting();
     try {
-      const accepted = await takePatch(body, { idempotencyKey: newIdempotencyKey() });
+      const accepted = await takePatch(body, { idempotencyKey: newIdempotencyKey(), cellPlan: currentPlan.cellPlan });
       // E3-12: an accepted take retires its plan and disarms the taken
       // members, so their cells follow the readback (pending → on air).
       const taken = new Set(members.map((m) => `${selectionKey(m.selection.plane, m.selection.column)}|${m.selection.rowId}`));
@@ -667,6 +744,7 @@ export function PatchMatrix(): JSX.Element {
       setPlan(undefined);
       beginAwaiting({ operationId: accepted.operation_id, path, label: 'patch' });
     } catch (error) {
+      if (error instanceof OperationApiError && error.status === 412) setPlan(undefined);
       setTakeError(error instanceof OperationApiError ? (error.detail ?? error.message) : t`Take failed`);
     } finally {
       setTaking(false);
@@ -693,6 +771,12 @@ export function PatchMatrix(): JSX.Element {
         : 'pending';
 
   const set = currentPlan?.set;
+  const historyLine = (plan: PatchPlanResponse): string[] => {
+    const history = plan.set ? plan.set.history : plan.crosspoints.find((xp) => xp.cost?.history)?.cost?.history;
+    if (!history) return [];
+    const size = (history.bytes / 1048576).toFixed(2);
+    return [history.fits ? t`Shared frame store: ${size} MiB required.` : t`Shared frame store: ${size} MiB required. Not enough capacity.`];
+  };
   const refusal = currentPlan !== undefined ? hardRefusal(currentPlan) : undefined;
   const confirmNote = currentPlan !== undefined && locked && planNeedsConfirm(currentPlan)
     ? t`Changes Program: needs confirmation.`
@@ -704,32 +788,30 @@ export function PatchMatrix(): JSX.Element {
         ? refusal === undefined ? t`Can take.` : t`Cannot take: ${refusal.detail}`
         : t`class ${currentPlan.class} · +${String(set.new_encoders)} encoder${set.new_encoders === 1 ? '' : 's'} · ${set.fits ? t`fits` : t`does not fit`}`,
       ...(set !== undefined && refusal !== undefined ? [t`Cannot take: ${refusal.detail}`] : []),
+      ...historyLine(currentPlan),
       ...(confirmNote !== undefined ? [confirmNote] : []),
     ].join(' ');
 
-  const takeDisabledReason = actDisabledReason
+  const selectionDisabled = actDisabledReason ?? (missingBus ? t`An armed bus is unavailable. Clear the selection or wait for it to return.` : undefined);
+  const takeDisabledReason = selectionDisabled
     ?? (selections.length === 0
       ? t`Select crosspoints first`
-      : problem === 'audio-needs-video'
-        ? t`Audio Follow rides its output's video take: also arm that output's video`
-        : crosspoints.length === 0
+      : crosspoints.length === 0
           ? t`Nothing in this selection can be taken in this release`
           : currentPlan === undefined
             ? t`Classify the selection first`
             : !planTakeable(currentPlan)
               ? t`The plan refuses this take`
               : undefined);
-  const planDisabledReason = actDisabledReason
+  const planDisabledReason = selectionDisabled
     ?? (selections.length === 0
       ? t`Select crosspoints first`
-      : problem === 'audio-needs-video'
-        ? t`Audio Follow rides its output's video take: also arm that output's video`
-        : crosspoints.length === 0
+      : crosspoints.length === 0
           ? t`Nothing in this selection can be taken in this release`
           : undefined);
 
   const onStore = (): void => {
-    if (!canAct || crosspoints.length === 0 || problem !== undefined || storeId.trim() === '') return;
+    if (!canAct || missingBus || crosspoints.length === 0 || storeId.trim() === '') return;
     // `Salvo.patch` is typed with the generated schema's opaque
     // `Record<string, never>` source/destination; the wire JSON the model
     // builds matches it exactly (no structural overlap for the checker).
@@ -795,6 +877,11 @@ export function PatchMatrix(): JSX.Element {
         void queryClient.invalidateQueries({ queryKey: salvoKeys.list });
         return;
       }
+      if (planTakeable(answer) && !reviewedCells(parseCrosspoints(after.salvo.patch).crosspoints, answer)) {
+        setRecallPlan(undefined);
+        setRecallError(t`Cannot verify`);
+        return;
+      }
       setRecallPlan({ id, generation, etag: after.etag, content: salvoContentKey(after.salvo), plan: answer });
       // The list must show the content this plan answered, else the binding hides it.
       if (salvoContentKey(after.salvo) !== salvoContentKey(recalled)) void queryClient.invalidateQueries({ queryKey: salvoKeys.list });
@@ -826,10 +913,14 @@ export function PatchMatrix(): JSX.Element {
         void queryClient.invalidateQueries({ queryKey: salvoKeys.list });
         return;
       }
-      const accepted = await takePatchSalvo(bound.id);
+      const accepted = await takePatchSalvo(bound.id, { cellPlan: bound.plan.cellPlan });
       // A patch salvo always settles on `patch.take`, one destination too.
       beginAwaiting({ operationId: accepted.operation_id, path: 'set', label: 'salvo' });
     } catch (error) {
+      if (error instanceof OperationApiError && error.status === 412 && recallGeneration.current === generation) {
+        bumpRecallGeneration();
+        setRecallPlan(undefined);
+      }
       setRecallError(error instanceof OperationApiError ? (error.detail ?? error.message) : t`Take failed`);
     } finally {
       setRecallingGen((busy) => (busy === generation ? undefined : busy));
@@ -860,12 +951,15 @@ export function PatchMatrix(): JSX.Element {
     ? undefined
     : [
       planTakeable(currentRecallPlan) ? t`Can take.` : t`Cannot take.`,
+      ...(reviewedCells(recalledMembers.crosspoints, currentRecallPlan) ?? []),
+      ...historyLine(currentRecallPlan),
       ...(recallNeedsConfirm ? [t`Changes Program: needs confirmation.`] : []),
     ].join(' ');
 
   return (
     <div className="space-y-4">
-      <p className="text-sm"><Trans>Select a source → select an output → review the route → send to output. A crosspoint is one source-to-output connection. A salvo is a saved group of routes.</Trans></p>
+      <div ref={setReturnBanner} className="empty:hidden" />
+      <p className="text-sm"><Trans>Find the destination across the top. Select a source in its column to cue a change. Review before taking.</Trans></p>
       <p role="status" data-testid="matrix-page-state" aria-live="polite">
         {pageStateLabel()}
         {selections.length > 0 ? <span data-testid="matrix-arming"> · {t`Salvo arming (${String(selections.length)} selected)`}</span> : null}
@@ -890,11 +984,11 @@ export function PatchMatrix(): JSX.Element {
         <p>{writeQuery.error instanceof OperationApiError ? (writeQuery.error.detail ?? writeQuery.error.message) : t`Cannot verify route permission`}</p>
         <Button type="button" variant="outline" disabled={writeQuery.isFetching} onClick={() => { void writeQuery.refetch(); }}><Trans>Retry status</Trans></Button>
       </div>}
+      {busInventory.isError ? <p role="status" className="text-xs text-muted-foreground"><Trans>Fabric bus inventory is unavailable. Legacy Program, Preview and Clean rows remain available.</Trans></p> : null}
       <Tabs
         value={plane}
         onValueChange={(value): void => {
-          // Arming survives a tab change: an output's audio Follow rides its
-          // video take, so the two are armed together across tabs.
+          // Keep independent audio and picture selections in one take.
           if (value === 'video' || value === 'audio' || value === 'subtitle') setPlane(value);
         }}
       >
@@ -909,30 +1003,35 @@ export function PatchMatrix(): JSX.Element {
             plane="video"
             rows={rows}
             columns={videoCols}
-            cellOf={cellOfVideo}
+            readback={videoReadback}
+            cellOf={(row, col) => withPlan('video', row, col, videoReadback(row, col))}
             isArmed={isArmedIn('video')}
             onToggle={toggleIn('video')}
             interactive={canAct}
             rowLabel={rowLabel}
+            busSearch={busSearch}
+            setBusSearch={setBusSearch}
           />
         </TabsContent>
         <TabsContent value="audio">
           <p className="rp-note text-xs" data-testid="matrix-audio-note">
             <Trans>
-              In this release only an output's audio slot 0 can be patched, and
-              only to Follow, which rides that output's video take: arm both.
-              Other audio feeds are fixed by the output's configuration.
+              Choose a source on audio slot 0 to change sound without changing the picture.
+              Choose Follow to use the picture’s audio. Arm both tabs for one synchronized take.
             </Trans>
           </p>
           <MatrixGrid
             plane="audio"
             rows={audioRowList}
             columns={audioCols}
-            cellOf={cellOfAudio}
+            readback={audioReadback}
+            cellOf={(row, col) => withPlan('audio', row, col, audioReadback(row, col))}
             isArmed={isArmedIn('audio')}
             onToggle={toggleIn('audio')}
             interactive={canAct}
             rowLabel={rowLabel}
+            busSearch={busSearch}
+            setBusSearch={setBusSearch}
           />
         </TabsContent>
         <TabsContent value="subtitle">
@@ -953,10 +1052,13 @@ export function PatchMatrix(): JSX.Element {
                 rows={subtitleRowList}
                 columns={subtitleCols}
                 cellOf={cellOfSubtitle}
+                readback={cellOfSubtitle}
                 isArmed={isArmedIn('subtitle')}
                 onToggle={toggleIn('subtitle')}
                 interactive={canAct}
                 rowLabel={rowLabel}
+                busSearch={busSearch}
+                setBusSearch={setBusSearch}
               />
             </>
           )}
@@ -1020,6 +1122,8 @@ export function PatchMatrix(): JSX.Element {
         ) : null}
       </div>
 
+      {busInventory.data && !busInventory.isError && <BusInspector entries={busInventory.data} confirmed={fabricConfirmed} />}
+      <ReturnPanel banner={returnBanner} enabled={canAct && fabricConfirmed && inventory !== undefined && layouts.isSuccess} locked={locked} client={apiClient} entries={inventory ?? []} outputs={outputs} layouts={layouts.data ?? []} />
       <div className="plan-panel" data-testid="matrix-recall-panel">
         <h3><Trans>Recall a stored salvo</Trans></h3>
         <div className="matrix-actions flex flex-wrap items-end gap-2">
@@ -1086,7 +1190,7 @@ export function PatchMatrix(): JSX.Element {
             <Button variant="outline" className="min-h-12" onClick={(): void => { setStoreOpen(false); }}>
               <Trans>Cancel</Trans>
             </Button>
-            <Button className="min-h-12" disabled={storeId.trim() === '' || !canAct} onClick={onStore}>
+            <Button className="min-h-12" disabled={storeId.trim() === '' || !canAct || missingBus} onClick={onStore}>
               <Trans>Store salvo</Trans>
             </Button>
           </DialogFooter>

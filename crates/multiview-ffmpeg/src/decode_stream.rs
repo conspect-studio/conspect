@@ -245,6 +245,46 @@ impl StreamVideoDecoder {
         cuda_device: Option<&str>,
         display_resize: Option<crate::hwdecode::TileSize>,
     ) -> Result<(Self, bool)> {
+        Self::open_prefer_hw(
+            parameters,
+            time_base,
+            want_hw,
+            cuda_device,
+            display_resize,
+            false,
+        )
+    }
+
+    /// Request opaque NVDEC output, including the existing fused CUVID resize.
+    /// Unsupported builds, devices or decoder opens follow the normal fallback.
+    ///
+    /// # Errors
+    /// Returns an error only when no decoder can open.
+    pub fn new_preferring_resident_at(
+        parameters: ffmpeg::codec::Parameters,
+        time_base: Rational,
+        want_hw: bool,
+        cuda_device: Option<&str>,
+        display_resize: Option<crate::hwdecode::TileSize>,
+    ) -> Result<(Self, bool)> {
+        Self::open_prefer_hw(
+            parameters,
+            time_base,
+            want_hw,
+            cuda_device,
+            display_resize,
+            true,
+        )
+    }
+
+    fn open_prefer_hw(
+        parameters: ffmpeg::codec::Parameters,
+        time_base: Rational,
+        want_hw: bool,
+        cuda_device: Option<&str>,
+        display_resize: Option<crate::hwdecode::TileSize>,
+        resident: bool,
+    ) -> Result<(Self, bool)> {
         if let Some(name) = crate::hwdecode::select_decoder_for_id(parameters.id(), want_hw) {
             let opened = match display_resize {
                 Some(target) => Self::try_open_cuvid(
@@ -253,6 +293,7 @@ impl StreamVideoDecoder {
                     name,
                     cuda_device,
                     Some(target),
+                    resident,
                 )
                 .or_else(|err| {
                     tracing::warn!(
@@ -260,11 +301,23 @@ impl StreamVideoDecoder {
                         error = %err,
                         "NVDEC fused resize rejected; retrying NVDEC at source size"
                     );
-                    Self::try_open_cuvid(parameters.clone(), time_base, name, cuda_device, None)
+                    Self::try_open_cuvid(
+                        parameters.clone(),
+                        time_base,
+                        name,
+                        cuda_device,
+                        None,
+                        resident,
+                    )
                 }),
-                None => {
-                    Self::try_open_cuvid(parameters.clone(), time_base, name, cuda_device, None)
-                }
+                None => Self::try_open_cuvid(
+                    parameters.clone(),
+                    time_base,
+                    name,
+                    cuda_device,
+                    None,
+                    resident,
+                ),
             };
             match opened {
                 Ok(decoder) => return Ok((decoder, true)),
@@ -280,6 +333,18 @@ impl StreamVideoDecoder {
                     );
                 }
             }
+        }
+        if resident {
+            // A rejected CUDA-output open must not disable an otherwise usable
+            // host-output CUVID decoder (including its existing resize policy).
+            return Self::open_prefer_hw(
+                parameters,
+                time_base,
+                want_hw,
+                cuda_device,
+                display_resize,
+                false,
+            );
         }
         let decoder = Self::new(parameters, time_base)?;
         Ok((decoder, false))
@@ -301,6 +366,7 @@ impl StreamVideoDecoder {
         name: &'static str,
         cuda_device: Option<&str>,
         resize: Option<crate::hwdecode::TileSize>,
+        resident: bool,
     ) -> Result<Self> {
         let codec =
             ffmpeg::decoder::find_by_name(name).ok_or(FfmpegError::CodecNotFound("cuvid"))?;
@@ -319,6 +385,9 @@ impl StreamVideoDecoder {
         // Must be set BEFORE the decoder is opened — libav reads `hw_device_ctx`
         // only during `avcodec_open2`.
         device.attach_to_decoder(&mut ctx)?;
+        if resident {
+            crate::hwframe::request_cuda_decode(&mut ctx);
+        }
 
         // Open as the cuvid codec specifically (not the context's own software
         // codec id), then take the video decoder.
@@ -461,6 +530,20 @@ impl StreamVideoDecoder {
     /// Returns [`FfmpegError::Decode`] for a real libav error, or
     /// [`FfmpegError::Convert`] if the NV12 conversion fails.
     pub fn receive_frame(&mut self) -> Result<Option<DecodedVideoFrame>> {
+        self.receive_frame_with_cuda(|_| {})
+            .map(|out| out.map(|(host, ())| host))
+    }
+
+    /// Receive a canonical host image and optionally retain its matching GPU
+    /// surface. The callback runs only after the download succeeds; returning
+    /// `None` from it is an inexpensive way to reject excess resident leases.
+    ///
+    /// # Errors
+    /// Returns a decoder, transfer or conversion error.
+    pub fn receive_frame_with_cuda<T>(
+        &mut self,
+        retain: impl FnOnce(Option<crate::hwframe::CudaDecodedSurface>) -> T,
+    ) -> Result<Option<(DecodedVideoFrame, T)>> {
         let mut decoded = Video::empty();
         match self.decoder.receive_frame(&mut decoded) {
             Ok(()) => {}
@@ -473,18 +556,12 @@ impl StreamVideoDecoder {
             Err(other) => return Err(FfmpegError::Decode(other)),
         }
 
-        // If NVDEC handed back a CUDA device surface, download it to a host frame
-        // first — the budgeted CPU↔GPU copy (core-engine §8.1). The `*_cuvid`
-        // wrappers usually emit host NV12 directly (internal download), in which
-        // case this is a no-op; the predicate keeps the loop correct either way.
-        // A transfer failure is recoverable: the frame is dropped (ride last-good)
-        // rather than crashing the output (invariants #1/#2).
-        let decoded = if crate::hwframe::is_cuda_frame(&decoded) {
+        let (decoded, resident) = if crate::hwframe::is_cuda_frame(&decoded) {
             let mut host = Video::empty();
             crate::hwframe::transfer_hwframe_to_host(&decoded, &mut host)?;
-            host
+            (host, crate::hwframe::CudaDecodedSurface::take_from(decoded))
         } else {
-            decoded
+            (decoded, None)
         };
 
         let color = color_from_ff(
@@ -531,13 +608,16 @@ impl StreamVideoDecoder {
             format: multiview_format,
             color,
         };
-        Ok(Some(DecodedVideoFrame {
-            frame: nv12,
-            meta,
-            raw_pts,
-            a53_cc,
-            alpha,
-        }))
+        Ok(Some((
+            DecodedVideoFrame {
+                frame: nv12,
+                meta,
+                raw_pts,
+                a53_cc,
+                alpha,
+            },
+            retain(resident),
+        )))
     }
 
     /// Convert a decoded frame to NV12 if it is not already a canonical working

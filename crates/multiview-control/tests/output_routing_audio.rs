@@ -145,6 +145,7 @@ struct FakeState {
     carried: String,
     private_audio: bool,
     live: Option<RoutingLive>,
+    settled_input: Option<String>,
 }
 
 struct Fake {
@@ -207,6 +208,25 @@ impl OutputRouting for Fake {
     }
     fn snapshot(&self) -> Option<RoutingLive> {
         self.state.lock().unwrap().live.clone()
+    }
+    fn snapshot_for_fabric(
+        &self,
+        _: Option<
+            &mut std::collections::HashMap<String, multiview_control::output_routing::PictureWork>,
+        >,
+        inputs: Option<&mut std::collections::HashMap<String, String>>,
+        _: Option<
+            &mut std::collections::HashMap<
+                String,
+                multiview_control::output_routing::FormattedVideo,
+            >,
+        >,
+    ) -> Option<RoutingLive> {
+        let s = self.state.lock().unwrap();
+        if let (Some(map), Some(input)) = (inputs, &s.settled_input) {
+            map.insert(OUT_B.to_owned(), input.clone());
+        }
+        s.live.clone()
     }
     fn subscribe_outcomes(&self) -> Option<Receiver<OutputOutcome>> {
         self.rx.lock().unwrap().take()
@@ -643,6 +663,174 @@ async fn an_applied_audio_only_take_persists_audio_and_keeps_the_video() {
 }
 
 #[tokio::test]
+async fn typed_discrete_patch_pins_the_route_owner_and_replays_the_slot_alias() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"), DOC);
+    let patch = |input: &str| {
+        json!({"crosspoints":[{
+            "plane":"audio", "destination":{"output":"output-1","slot":0},
+            "source":{"node":"local","producer":{"kind":"source","id":input},"track":"eng","plane":"audio","tap":{"stage":"derived","key":"audio-route"}}
+        }]})
+    };
+    let body = patch("secret-cam");
+    let plan = "/api/v1/patch/plan";
+    let apply = "/api/v1/patch/take";
+    for path in [plan, apply] {
+        for (token, input) in [(TRACK_ONLY, "secret-cam"), (SCOPED, "bars")] {
+            let resp = send(&rig.router, post(path, token, Some("typed"), &patch(input))).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+    }
+    let stale = send(
+        &rig.router,
+        post(plan, OPERATOR_TOKEN, None, &patch("bars")),
+    )
+    .await;
+    assert_eq!(body_json(stale).await["can_take"], false);
+    let stale = send(
+        &rig.router,
+        post(apply, OPERATOR_TOKEN, Some("stale"), &patch("bars")),
+    )
+    .await;
+    assert_eq!(stale.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        rig.fake.takes().is_empty(),
+        "stale or unauthorized track was enqueued"
+    );
+    let ok = send(&rig.router, post(plan, TRACK_AND_INPUT, None, &body)).await;
+    assert_eq!(body_json(ok).await["can_take"], true);
+    let result = send(
+        &rig.router,
+        post(apply, TRACK_AND_INPUT, Some("typed"), &body),
+    )
+    .await;
+    assert_eq!(result.status(), StatusCode::ACCEPTED);
+    let replay = take(
+        &rig,
+        TRACK_AND_INPUT,
+        "typed",
+        audio_body("output-1", json!({"tracks":["eng"]})),
+    )
+    .await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        body_json(result).await["operation_id"],
+        body_json(replay).await["operation_id"]
+    );
+    let takes = rig.fake.takes();
+    assert_eq!(takes.len(), 1);
+    assert_eq!(takes[0].video, None);
+    assert_eq!(
+        takes[0].audio,
+        Some(RoutedAudio::Track {
+            name: "eng".into(),
+            input: "secret-cam".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn configured_discrete_audio_buses_require_track_and_input_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"), DOC);
+    for (token, expected) in [
+        (TRACK_ONLY, vec![]),
+        (SCOPED, vec![]),
+        (TRACK_AND_INPUT, vec![("secret-cam", "eng")]),
+        (OPERATOR_TOKEN, vec![("bars", "deu"), ("secret-cam", "eng")]),
+    ] {
+        let body = body_json(send(&rig.router, get("/api/v1/buses", token)).await).await;
+        let buses = body["buses"].as_array().unwrap();
+        let discrete: Vec<_> = buses
+            .iter()
+            .filter(|row| row["address"]["tap"]["key"] == "audio-route")
+            .collect();
+        assert_eq!(discrete.len(), expected.len());
+        for (input, track) in expected {
+            let address = serde_json::json!({"node":"local","plane":"audio","producer":{"kind":"source","id":input},"track":track,"tap":{"stage":"derived","key":"audio-route"}});
+            let row = discrete
+                .iter()
+                .find(|row| row["address"] == address)
+                .unwrap();
+            assert_eq!(row["selectable"], false);
+            assert!(row["label"].as_str().unwrap().contains(track));
+            let parent = buses
+                .iter()
+                .find(|row| {
+                    let bus = &row["address"];
+                    bus["producer"]["id"] == input
+                        && bus["plane"] == "audio"
+                        && bus["tap"]["stage"] == "auto"
+                })
+                .unwrap();
+            assert!(parent["consumers"].as_array().unwrap().contains(&address));
+        }
+    }
+}
+
+#[tokio::test]
+async fn track_impact_requires_the_settled_owner_not_a_name_or_pending_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"), DOC);
+    for (input, expected) in [
+        (None, false),
+        (Some("bars"), false),
+        (Some("secret-cam"), true),
+    ] {
+        {
+            let mut s = rig.fake.state.lock().unwrap();
+            s.settled_input = input.map(str::to_owned);
+            s.live = Some(RoutingLive {
+                outputs: [(
+                    OUT_B.to_owned(),
+                    multiview_control::output_routing::OutputLive {
+                        cells: multiview_control::output_routing::CellOwners::default(),
+                        bus: "program".into(),
+                        since_tick: 1,
+                        pending: None,
+                        degraded: false,
+                        audio: Some("track:eng".into()),
+                        pending_audio: Some("track:deu".into()),
+                        private_audio: true,
+                    },
+                )]
+                .into(),
+                encoders: 1,
+                sessions_in_use: 0,
+                sessions_max: 6,
+                dropped_ticks: 0,
+                passthrough: multiview_control::output_routing::PassthroughTotals::default(),
+            });
+        }
+        for token in [OPERATOR_TOKEN, TRACK_AND_INPUT, TRACK_ONLY] {
+            let body = body_json(send(&rig.router, get("/api/v1/buses", token)).await).await;
+            let tracks: Vec<_> =
+                body["buses"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row["address"]["tap"]["key"] == "audio-route")
+                    .filter(|row| {
+                        row["consumers"].as_array().unwrap().iter().any(|bus| {
+                            bus["producer"]["id"] == "output-1" && bus["plane"] == "audio"
+                        })
+                    })
+                    .map(|row| row["address"]["track"].as_str().unwrap())
+                    .collect();
+            assert_eq!(
+                tracks,
+                if expected && token != TRACK_ONLY {
+                    vec!["eng"]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn readback_effective_audio_is_the_live_audio_redacted_per_object() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"), DOC);
@@ -650,6 +838,7 @@ async fn readback_effective_audio_is_the_live_audio_redacted_per_object() {
     outputs.insert(
         OUT_B.to_owned(),
         multiview_control::output_routing::OutputLive {
+            cells: multiview_control::output_routing::CellOwners::default(),
             bus: "program".into(),
             since_tick: 1,
             pending: Some(("program".into(), 3)),

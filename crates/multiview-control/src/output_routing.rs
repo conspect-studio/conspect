@@ -21,6 +21,46 @@ use std::time::{Duration, Instant};
 
 use multiview_config::{AudioFeed, VideoFeed};
 
+/// One resolved pre-placement input. Unlike the public address, execution
+/// and cast identity must distinguish both sides of an overlapping rebind.
+/// This type is internal: never deserialize the owner from a request.
+#[derive(Debug, Clone)]
+pub struct CellBinding {
+    /// Before-read fence, not part of the reusable picture or cast identity.
+    pub revision: u64,
+    /// Stable instance and cell.
+    pub address: Arc<multiview_config::CellFeed>,
+    /// Authorized input resolved from that instance's immutable body.
+    pub input: String,
+}
+
+impl PartialEq for CellBinding {
+    fn eq(&self, other: &Self) -> bool {
+        self.address == other.address && self.input == other.input
+    }
+}
+
+impl Eq for CellBinding {}
+
+impl std::hash::Hash for CellBinding {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (&self.address, &self.input).hash(state);
+    }
+}
+
+impl CellBinding {
+    /// Owner-specific key for internal work and cast content, not discovery.
+    #[must_use]
+    pub fn content_name(&self) -> String {
+        format!(
+            "bound:{}:{}{}",
+            self.input.len(),
+            self.input,
+            self.address.picture_bus()
+        )
+    }
+}
+
 /// The picture bus a take routes onto an output (every [`VideoFeed`]: slice 3
 /// added stored layouts).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -35,6 +75,8 @@ pub enum RoutedFeed {
     Source(String),
     /// A stored layout (ADR-0108 slice 3): an aux canvas of its cells.
     Layout(String),
+    /// A resolved layout input. A logical bus label alone cannot authorize it.
+    Cell(CellBinding),
 }
 
 impl RoutedFeed {
@@ -63,6 +105,7 @@ impl RoutedFeed {
             Self::Clean => "clean".to_owned(),
             Self::Source(id) => format!("src:{id}"),
             Self::Layout(id) => format!("aux:{id}"),
+            Self::Cell(binding) => binding.address.picture_bus(),
         }
     }
 
@@ -92,6 +135,7 @@ impl RoutedFeed {
             Self::Clean => VideoFeed::Bus(multiview_config::OutputBus::Clean),
             Self::Source(id) => VideoFeed::Source(id.clone()),
             Self::Layout(id) => VideoFeed::Layout(id.clone()),
+            Self::Cell(binding) => VideoFeed::Cell((*binding.address).clone()),
         }
     }
 }
@@ -101,10 +145,16 @@ impl RoutedFeed {
 /// composes it (no I/O, no solving off the control plane).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutedLayout {
+    /// Sampling used by the routed integer compositor.
+    pub sampling: multiview_config::layout_doc::RoutedSampling,
     /// The stored layout id (the bus is `aux:<id>`).
     pub id: String,
     /// The solved layout (its canvas is the running canvas).
     pub layout: multiview_core::layout::Layout,
+    /// Named cells only, indexed against this exact solved revision off clock.
+    pub cell_indices: std::collections::HashMap<String, usize>,
+    /// Clean delayed self-edges admitted only for routed output layouts.
+    pub feedback: Option<std::sync::Arc<multiview_config::layout_doc::FeedbackPlan>>,
     /// Per cell, in `layout.cells` order: the slate a down cell shows.
     pub slates: Vec<multiview_config::FailoverSlate>,
     /// The layout's `audio` attribute: what an output carries when it routes
@@ -131,6 +181,25 @@ pub fn next_layout_revision() -> u64 {
 }
 
 impl RoutedLayout {
+    /// Resolve a local, bound pre-placement input without walking the wall on
+    /// the clock. Never substitute another instance, a virtual bus or Program.
+    #[must_use]
+    pub fn cell_binding(&self, address: &Arc<multiview_config::CellFeed>) -> Option<CellBinding> {
+        if address.layout != self.id || address.cell.is_empty() || self.revision == 0 {
+            return None;
+        }
+        let index = *self.cell_indices.get(&address.cell)?;
+        let input = self.layout.cells.get(index)?.source.as_ref()?;
+        if input.is_empty() || input.starts_with("layout:") || input.starts_with("bus:") {
+            return None;
+        }
+        Some(CellBinding {
+            address: Arc::clone(address),
+            input: input.clone(),
+            revision: self.revision,
+        })
+    }
+
     /// Whether every cell can be drawn by the integer aux path (§7): opacity
     /// exactly 1. A translucent cell needs a linear-light blend, which only
     /// Program's compositor does.
@@ -399,9 +468,119 @@ pub enum ReformatSubmitError {
     Busy,
 }
 
+/// Diagnostic sample of a shared auxiliary picture feed, before any encoder
+/// worker conversion. Counts are approximate slot-lifetime totals, not per
+/// consumer charges. Neither frames sent nor encoded packets are inferred.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PictureWork {
+    /// Most recent published output tick.
+    pub tick: u64,
+    /// Feed width, not necessarily the encoded width.
+    pub width: u32,
+    /// Feed height.
+    pub height: u32,
+    /// Frames published, including shared frames.
+    pub published: u64,
+    /// Source or preview fits actually performed.
+    pub fitted: u64,
+    /// Whole-picture cache hits, excluding individual cell hits.
+    pub reused: u64,
+    /// Layout cells using an existing fitted surface.
+    pub shared_cells: u64,
+    /// Layout cell box-filter operations actually performed.
+    pub box_blits: u64,
+    /// Layout compositions forwarding a whole surface before overlays.
+    pub forwarded: u64,
+    /// Successful layout overlay bakes.
+    pub baked: u64,
+    /// Only when this feed's current clean writer owns a frame store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<FrameStoreWork>,
+}
+
+/// Measured payload and activity of one shared clean writer since its last
+/// reset, before overlays. A tick may have many reads but at most one copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FrameStoreWork {
+    /// Allocated NV12 payload including the writer spare.
+    pub reserved_bytes: u64,
+    /// Actual bytes copied into the detached pool.
+    pub copied_bytes: u64,
+    /// Unchanged publications committed without copying.
+    pub reused: u64,
+    /// Per-cell reads without a picture, including startup and skipped ticks.
+    pub missing_reads: u64,
+    /// Commits lost because all writer buffers were in use.
+    pub exhausted: u64,
+    /// Commits rejected because the source format differed.
+    pub incompatible: u64,
+}
+
+/// Last successful NV12 input to a rendition, after fit and gap fill. Totals
+/// belong to the worker, not the output or the current selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FormattedVideo {
+    /// Output clock index submitted to the encoder.
+    pub tick: u64,
+    /// Surface width in pixels.
+    pub width: u32,
+    /// Surface height in pixels.
+    pub height: u32,
+    /// Successful submissions, including holds and encoder delay.
+    pub submitted: u64,
+}
+
+/// Actual video offered at the physical output's complete-window boundary.
+/// Run totals span route changes, not a sink acknowledgement or additive cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct EncodedVideoWork {
+    /// Windows with at least one non-empty video payload.
+    pub windows: u64,
+    /// Non-empty video packets.
+    pub packets: u64,
+    /// Encoded video payload bytes, excluding container overhead.
+    pub bytes: u64,
+    /// Video packets marked as keyframes.
+    pub keyframes: u64,
+}
+
+/// Exact execution bindings captured atomically with the public bus names.
+/// During replacement those names can be equal and the two owners different.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CellOwners {
+    /// Actual layout on the picture output, not the latest library edit.
+    pub layout: Option<LayoutBody>,
+    /// Frozen layout target, including an audio-only stay on the same wall.
+    pub pending_layout: Option<LayoutBody>,
+    /// Currently on air.
+    pub current: Option<CellBinding>,
+    /// Frozen target, including a pending audio-only stay.
+    pub pending: Option<CellBinding>,
+}
+
+impl RoutedFeed {
+    /// A logical cell name alone is never enough to identify live content.
+    #[must_use]
+    pub fn from_snapshot(bus: &str, owner: Option<&CellBinding>) -> Option<Self> {
+        match owner {
+            Some(cell) => {
+                (cell.revision != 0 && !cell.input.is_empty() && cell.address.picture_bus() == bus)
+                    .then(|| Self::Cell(cell.clone()))
+            }
+            None => Self::from_bus_name(bus),
+        }
+    }
+}
+
 /// One output's live routing readback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputLive {
+    /// Internal ownership proof, not a client-supplied binding.
+    pub cells: CellOwners,
     /// The current picture bus name.
     pub bus: String,
     /// The tick its current feed started.
@@ -418,6 +597,20 @@ pub struct OutputLive {
     pub pending_audio: Option<String>,
     /// Whether the output runs a private encoded audio bus now.
     pub private_audio: bool,
+}
+
+impl OutputLive {
+    /// The exact landed feed, never resolved from a newer desired document.
+    #[must_use]
+    pub fn current_feed(&self) -> Option<RoutedFeed> {
+        RoutedFeed::from_snapshot(&self.bus, self.cells.current.as_ref())
+    }
+
+    /// Pending intent from the same observation.
+    #[must_use]
+    pub fn pending_feed(&self) -> Option<RoutedFeed> {
+        RoutedFeed::from_snapshot(&self.pending.as_ref()?.0, self.cells.pending.as_ref())
+    }
 }
 
 /// The engine's routing readback.
@@ -507,8 +700,69 @@ pub enum SubtitleTakeError {
     NotInRun,
 }
 
+/// A temporary, video-only return from a direct source's encoder input.
+/// Output IDs are config IDs, never engine indices or API aliases.
+#[derive(Clone, Debug)]
+pub struct ReturnRequest {
+    /// Output supplying the pre-encode picture.
+    pub upstream: String,
+    /// Required landed direct source.
+    pub source: String,
+    /// Exclusive wall output.
+    pub destination: String,
+    /// Required landed layout instance.
+    pub layout: String,
+    /// Empty named cell in the instance.
+    pub cell: String,
+    /// Positive delay in program ticks.
+    pub delay: u16,
+    /// Maximum lifetime from the sampled encoder submission, in ticks.
+    pub duration: u32,
+}
+
+/// Snapshot-bound offer. Inspect and authorize the actual layout closure
+/// before enqueueing. Dropping an offer does not reserve any history.
+pub trait ReturnOffer: Send {
+    /// Process-local run, upstream and destination landing ticks, and wall
+    /// slot generation. Stable as samples advance; never expose raw in HTTP.
+    fn landing(&self) -> [u64; 4];
+    /// Whether this engine explicitly enables HTTP submission, not just planning.
+    fn submission_enabled(&self) -> bool {
+        false
+    }
+    /// Frozen wall body, not its successor in the library.
+    fn wall(&self) -> &LayoutBody;
+    /// Observed worker input, including dimensions and tick.
+    fn sample(&self) -> FormattedVideo;
+    /// Full detached payload ceiling, before writer sharing.
+    fn bytes(&self) -> usize;
+    /// First excluded display tick.
+    fn end(&self) -> u64;
+    /// Off clock only. Transfers control of the lease to the caller.
+    fn enqueue(self: Box<Self>, epoch: crate::auth::KeyEpoch) -> Option<Box<dyn ReturnControl>>;
+}
+
+/// Held by the authorization controller. Drop to revoke.
+pub trait ReturnControl: Send + Sync {
+    /// Fence pending acceptance and report the final boundary tick. The
+    /// default is only for implementations with immutable acceptance.
+    fn close_before_release(&self) -> Option<u64> {
+        self.applied_tick()
+    }
+    /// Boundary acceptance, not delivery confirmation.
+    fn applied_tick(&self) -> Option<u64>;
+    /// Rejected, retired, or no longer on the same run.
+    fn finished(&self) -> bool;
+}
+
 /// The engine seam the binary implements (all calls non-blocking).
 pub trait OutputRouting: Send + Sync {
+    /// Prepare a temporary return without allocating frames. Unsupported
+    /// engines refuse, rather than falling back to an unformatted source.
+    fn plan_return(&self, _request: ReturnRequest) -> Option<Box<dyn ReturnOffer>> {
+        None
+    }
+
     /// Predict a take's cost and refusals.
     ///
     /// # Errors
@@ -577,6 +831,17 @@ pub trait OutputRouting: Send + Sync {
         let _ = (output, feed);
         None
     }
+    /// Check the peak overlap for distinct requested layout writers against
+    /// current, pending and retiring writers. No reservation or identity leak.
+    fn history_take_fits(&self, writers: &[(&str, usize)]) -> bool {
+        writers.is_empty()
+    }
+    /// Preflight a positive frame-store requirement before persisting an edit.
+    /// Adapters without per-writer accounting cannot admit a live store.
+    /// This is not a reservation: clock admission remains authoritative.
+    fn history_edit_fits(&self, id: &str, _bytes: usize) -> bool {
+        !self.routed_layouts().iter().any(|active| active == id)
+    }
     /// A stored layout changed in the accepted library (ADR-0108 §10.1):
     /// `Some(body)` is its newly resolved body (outputs on it follow it live,
     /// at an IDR); `None` means it was deleted or no longer routes (outputs
@@ -586,6 +851,16 @@ pub trait OutputRouting: Send + Sync {
         let _ = (id, body);
         false
     }
+    /// As `layout_changed`, with authorized output/address pairs for refreshing
+    /// existing cell feeds. No other output may acquire an edited cell owner.
+    fn layout_changed_with_cells(
+        &self,
+        id: &str,
+        body: Option<LayoutBody>,
+        _cells: Vec<(String, CellBinding)>,
+    ) -> bool {
+        self.layout_changed(id, body)
+    }
     /// The layout ids on air or pending on any output, from the latest
     /// readback (empty with no run).
     fn routed_layouts(&self) -> Vec<String> {
@@ -593,6 +868,30 @@ pub trait OutputRouting: Send + Sync {
     }
     /// The latest readback (`None` before a run published one).
     fn snapshot(&self) -> Option<RoutingLive>;
+    /// Independent per-run physical egress totals by output configuration id.
+    /// Missing means unobserved, not zero. Not tied to a particular route tick.
+    fn encoded_video(&self) -> HashMap<String, EncodedVideoWork> {
+        HashMap::new()
+    }
+    /// Sample shared auxiliary feeds by output config id from the same route
+    /// revision. Missing data means unobserved, not zero work.
+    fn snapshot_with_work(
+        &self,
+        _work: Option<&mut HashMap<String, PictureWork>>,
+    ) -> Option<RoutingLive> {
+        self.snapshot()
+    }
+    /// Capture settled audio labels and discrete owners from one publication.
+    /// `transition` denotes a live slot without a confirmed upstream; never
+    /// infer a missing owner or an ambiguous signal from the desired config.
+    fn snapshot_for_fabric(
+        &self,
+        work: Option<&mut HashMap<String, PictureWork>>,
+        _track_inputs: Option<&mut HashMap<String, String>>,
+        _formatted: Option<&mut HashMap<String, FormattedVideo>>,
+    ) -> Option<RoutingLive> {
+        self.snapshot_with_work(work)
+    }
     /// The outcome stream; `Some` exactly once.
     fn subscribe_outcomes(&self) -> Option<std::sync::mpsc::Receiver<OutputOutcome>>;
     /// Reset `output` live to its new format / video bitrate (#342 B3):
@@ -1283,6 +1582,9 @@ impl Drop for SetChargeGuard<'_> {
     }
 }
 
+/// Bounded temporary-return operations, separate from persistent takes.
+pub mod return_leases;
+
 /// The control-plane state of output routing (installed via
 /// [`crate::AppState::with_output_routing`]).
 pub struct OutputRoutingControl {
@@ -1290,6 +1592,8 @@ pub struct OutputRoutingControl {
     pub routing: SharedOutputRouting,
     /// The take rate limits.
     pub limiter: TakeLimiter,
+    /// Volatile formatted-return operations for this router only.
+    pub returns: Arc<return_leases::Registry>,
     /// The take-scoped idempotency store. It alone owns the replay decision
     /// of `POST /routing/output/take`: the route does not use the
     /// process-global [`crate::concurrency::IdempotencyStore`], so a foreign
@@ -1317,6 +1621,7 @@ impl OutputRoutingControl {
         Self {
             routing,
             limiter: TakeLimiter::default(),
+            returns: Arc::default(),
             records: Mutex::new(TakeStore::new(
                 MAX_TAKE_RECORDS,
                 MAX_TAKE_RECORDS_PER_PRINCIPAL,
@@ -1775,6 +2080,10 @@ pub async fn persist_route(
     let (kept_video, kept_audio) = previous.map_or((VideoFeed::PROGRAM, AudioFeed::Follow), |xp| {
         (xp.effective_video(), xp.audio)
     });
+    let applied_cell = match video {
+        Some(RoutedFeed::Cell(binding)) => Some(binding),
+        _ => None,
+    };
     let video = video.map_or(kept_video, RoutedFeed::video_feed);
     let audio = audio.cloned().unwrap_or(kept_audio);
     // A start-up seeds an output with no accepted row from the BOOT file's
@@ -1808,6 +2117,17 @@ pub async fn persist_route(
         .validate()
         .map_err(|e| crate::ControlError::Validation(e.to_string()))?;
     let layouts = crate::boot_model::layout_library(state)?;
+    if let Some(binding) = applied_cell {
+        // Don't let a delayed outcome authorize the newer owner on restart.
+        let owners = crate::boot_model::output_cell_owners(&config, &layouts)?;
+        if !owners.iter().any(|(id, addr, owner)| {
+            id == output && addr == binding.address.as_ref() && *owner == binding.input
+        }) {
+            return Err(crate::ControlError::Conflict(
+                "cell changed before route persistence".into(),
+            ));
+        }
+    }
     crate::boot_model::commit_desired(state, config, layouts).await
 }
 

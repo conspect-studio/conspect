@@ -1112,7 +1112,7 @@ pub fn take_leases(
     let label = format!("keyer:{object}");
     let mut leases = Vec::with_capacity(sources.len());
     for source in sources {
-        let lease = demand.preview_lease(source, &label)?;
+        let lease = demand.keyer_lease(source, &label)?;
         leases.push(crate::source_demand::SwitcherPreviewLease::new(lease));
     }
     Some(leases)

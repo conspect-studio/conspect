@@ -84,7 +84,7 @@ pub struct PatchDestination {
 }
 
 /// One crosspoint `{ plane, destination, source }`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PatchCrosspoint {
@@ -92,15 +92,40 @@ pub struct PatchCrosspoint {
     pub plane: String,
     /// Where the source is patched.
     pub destination: PatchDestination,
+    /// A local default-track bus address from `GET /buses`, or a legacy feed.
     /// A mixer input: `{"source": id}`, `{"layout": id}` (a stored layout as
     /// an M/E source, #307: Read on it AND on every source its cells bind;
     /// it must solve on the running canvas with opaque cells and bind no other
     /// layout or bus) or `"none"`; `{"bus": ..}` is refused. An output video slot 0:
     /// `{"source": id}`, `{"layout": id}` (a stored layout; Read on it AND on
-    /// every source its cells bind) or `{"bus": ..}`; audio slot 0: `"follow"`;
+    /// every source its cells bind) or `{"bus": ..}`; audio slot 0: `"follow"` or `{"source": id}`;
     /// an output subtitle slot: `{"source": id}` or `"none"`.
     #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub source: Value,
+}
+
+impl<'de> Deserialize<'de> for PatchCrosspoint {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            plane: String,
+            destination: PatchDestination,
+            source: Value,
+        }
+        let Wire {
+            plane,
+            destination,
+            source,
+        } = Wire::deserialize(d)?;
+        let source =
+            super::fabric::patch_source(&plane, source).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            plane,
+            destination,
+            source,
+        })
+    }
 }
 
 /// `on_air`: whether a crosspoint may re-patch the input on Program.
@@ -142,6 +167,9 @@ pub struct PatchRefusal {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SlotCost {
+    /// Required payload of the requested layout, not an incremental charge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<super::output_routing::FrameStoreCost>,
     /// `0` (P1: an encoded bus already carries it) or `1`.
     pub new_encoders: u8,
     /// `1` when a P3 needs a convert whose (picture, format) feed is not
@@ -153,7 +181,7 @@ pub struct SlotCost {
     /// The session limit (whole-system principals only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions_max: Option<usize>,
-    /// Whether the take fits the encoder budget now.
+    /// Whether the take fits the encoder and frame-store budgets now.
     pub fits: bool,
 }
 
@@ -161,10 +189,14 @@ pub struct SlotCost {
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct PlannedCrosspoint {
+    /// Authorized source id resolved from a video cell in this plan. Compare
+    /// with the reviewed selection before echoing X-Cell-Plan on take.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell_owner: Option<String>,
     /// The destination as requested.
     pub destination: PatchDestination,
     /// The path this crosspoint takes: `mixer-input`, `P0`, `P1`, `P2`, `P3`
-    /// (§12.4), `follow` (an audio slot riding the video take) or
+    /// (§12.4), `follow`, `audio` (independent source), or
     /// `subtitle` (a subtitle slot's route-table re-point).
     pub path: &'static str,
     /// For an output video slot fed by a source that is not P0: the first
@@ -268,6 +300,13 @@ fn source_id(source: &Value) -> Option<&str> {
     source.get("source").and_then(Value::as_str)
 }
 
+fn layout_id(source: &Value) -> Option<&str> {
+    source
+        .get("layout")
+        .and_then(Value::as_str)
+        .or_else(|| source.pointer("/cell/layout").and_then(Value::as_str))
+}
+
 /// Authorize both ends of every crosspoint (BOLA), before any existence check.
 pub(crate) fn authorize(
     principal: &Principal,
@@ -286,9 +325,12 @@ pub(crate) fn authorize(
         if let Some(object) = source_id(&xp.source) {
             authorize_object(principal, object)?;
         }
+        if let Some(track) = xp.source.get("track").and_then(Value::as_str) {
+            authorize_object(principal, track)?;
+        }
         // A layout: its id AND its whole current source closure, before any
         // output or feed existence answer (#342 review T-A1).
-        if let Some(id) = xp.source.get("layout").and_then(Value::as_str) {
+        if let Some(id) = layout_id(&xp.source) {
             let read = layouts.iter().find(|l| l.id == id);
             super::output_routing::authorize_layout_feed(principal, id, read)?;
         }
@@ -322,7 +364,7 @@ pub(crate) async fn read_patch_layouts(
     for id in req
         .crosspoints
         .iter()
-        .filter_map(|xp| xp.source.get("layout").and_then(Value::as_str))
+        .filter_map(|xp| layout_id(&xp.source))
     {
         if !ids.contains(&id) {
             ids.push(id);
@@ -543,6 +585,7 @@ pub(crate) fn check(
             first_refusal.clone_from(&refusal);
         }
         planned.push(PlannedCrosspoint {
+            cell_owner: None,
             destination: xp.destination.clone(),
             path: "mixer-input",
             passthrough: None,
@@ -637,7 +680,8 @@ pub(crate) async fn get_patch(
 /// fit the caller's caps); no change.
 #[cfg_attr(feature = "openapi", utoipa::path(post, path = "/api/v1/patch/plan", tag = "patch", request_body = PatchRequest,
     responses(
-        (status = 200, description = "The plan: a `PatchPlan`, or for an atomic set of two or more destinations a `SetPlan` that adds `set: {new_encoders, fits}` (#308).", body = PatchPlanResponseDoc),
+        (status = 200, description = "The plan: a `PatchPlan`, or for an atomic set of two or more destinations a `SetPlan` that adds `set: {new_encoders, fits}` (#308).", body = PatchPlanResponseDoc,
+            headers(("X-Cell-Plan" = String, description = "Present for resolved cell crosspoints. Echo this opaque value on take to check the reviewed selection and bindings. It neither grants access nor reserves capacity."))),
         (status = 403, description = "Not authorized for a destination (M/E object + Program scope; an output: object + output axis) or a source.", body = crate::problem::Problem),
         (status = 404, description = "Unknown output.", body = crate::problem::Problem),
         (status = 409, description = "`switcher-unavailable` or `routing-unavailable`.", body = crate::problem::Problem),
@@ -649,7 +693,75 @@ pub(crate) async fn plan_patch(
     principal: Principal,
     Json(req): Json<PatchRequest>,
 ) -> ControlResult<Response> {
-    plan_request(&state, &principal, &req).await
+    plan_request(&state, &principal, &req, None).await
+}
+
+pub(super) const CELL_PLAN: &str = "x-cell-plan";
+
+// Optimistic concurrency only, never an authorization token. Hash only the
+// requested bindings from the authorized reads, not private layout metadata
+// or process-local read revisions. Direct takes can confirm on-air changes
+// after review; a saved salvo includes its own fixed on-air policy.
+fn cell_plan(
+    req: &PatchRequest,
+    layouts: &[super::output_routing::LayoutRead],
+    salvo: Option<&multiview_config::Salvo>,
+) -> Option<HeaderValue> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut owners = Vec::new();
+    for read in layouts {
+        let mut cells = req
+            .crosspoints
+            .iter()
+            .filter_map(|xp| {
+                let address = xp.source.get("cell")?;
+                (address.get("layout")?.as_str()? == read.id)
+                    .then(|| address.get("cell")?.as_str())
+                    .flatten()
+            })
+            .peekable();
+        if cells.peek().is_none() {
+            continue;
+        }
+        let doc = multiview_config::LayoutDocument::from_body(read.body.as_ref()?).ok()?;
+        let index = doc.binding_index().ok()?;
+        for cell in cells {
+            owners.push((
+                &read.id,
+                cell,
+                index.get(cell).copied().flatten()?.to_owned(),
+            ));
+        }
+    }
+    if owners.is_empty() {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&(&req.crosspoints, owners, salvo)).ok()?;
+    let mut proof = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(&mut proof, "{byte:02x}").ok()?;
+    }
+    HeaderValue::from_str(&proof).ok()
+}
+
+pub(super) fn stale_cell_plan(
+    headers: &axum::http::HeaderMap,
+    req: &PatchRequest,
+    layouts: &[super::output_routing::LayoutRead],
+    salvo: Option<&multiview_config::Salvo>,
+) -> Option<Response> {
+    let mut values = headers.get_all(CELL_PLAN).iter();
+    let expected = values.next()?;
+    (values.next().is_some() || cell_plan(req, layouts, salvo).as_ref() != Some(expected)).then(
+        || {
+            problem(
+                412,
+                "cell-plan-changed",
+                "Cell binding or selection changed; review again",
+            )
+        },
+    )
 }
 
 /// The whole plan of a patch request (role → count → layout reads →
@@ -659,6 +771,7 @@ pub(crate) async fn plan_request(
     state: &AppState,
     principal: &Principal,
     req: &PatchRequest,
+    salvo: Option<&multiview_config::Salvo>,
 ) -> ControlResult<Response> {
     principal.role.require(Action::Write)?;
     validate_count(req)?;
@@ -682,8 +795,16 @@ pub(crate) async fn plan_request(
         Err(response) => return Ok(response),
     };
     authorize(principal, req, &layouts)?;
+    let reviewed = |mut response: Response| {
+        if response.status().is_success() {
+            if let Some(value) = cell_plan(req, &layouts, salvo) {
+                response.headers_mut().insert(CELL_PLAN, value);
+            }
+        }
+        response
+    };
     if super::patch_set::is_set(req) {
-        return super::patch_set::plan_set(state, principal, req, &layouts);
+        return super::patch_set::plan_set(state, principal, req, &layouts).map(reviewed);
     }
     if super::patch_output::has_output(req) {
         let patch = match super::patch_output::shape(req) {
@@ -692,7 +813,7 @@ pub(crate) async fn plan_request(
         };
         return Ok(
             match super::patch_output::plan(state, principal, req, &patch, layouts.first())? {
-                Ok(plan) => (StatusCode::OK, Json(plan)).into_response(),
+                Ok(slot) => reviewed((StatusCode::OK, Json(slot.plan)).into_response()),
                 Err(response) => response,
             },
         );
@@ -721,8 +842,10 @@ pub(crate) async fn plan_request(
 /// and limits; the outcome rides `route.output`), or an atomic set over many
 /// destinations (#308; outcome `patch.take`).
 #[cfg_attr(feature = "openapi", utoipa::path(post, path = "/api/v1/patch/take", tag = "patch", request_body = PatchRequest,
-    params(("Idempotency-Key" = String, Header, description = "Required; a replay answers the first 202.")),
+    params(("Idempotency-Key" = String, Header, description = "Required; a replay answers the first 202."),
+           ("X-Cell-Plan" = Option<String>, Header, description = "Echo once from POST /patch/plan to require the same crosspoints and cell owners. Omit for an unconditional binding read.")),
     responses(
+        (status = 412, description = "cell-plan-changed: the supplied review value is duplicated or no longer matches. Plan and review again before taking.", body = crate::problem::Problem, content_type = "application/problem+json"),
         (status = 202, description = "Accepted. A set of two or more destinations (#308) settles on `patch.take` (one delivery per destination, scoped by it); mixer inputs alone on `switcher.operation`; one output on `route.output`.", body = PatchAccepted),
         (status = 403, description = "Not authorized for a destination (M/E object + Program scope; an output: object AND output axis) or a source (a layout: its id and whole source closure) of ANY member; nothing is enqueued and no key is burned; a replayed key is re-authorized.", body = crate::problem::Problem),
         (status = 404, description = "Unknown output.", body = crate::problem::Problem),
@@ -738,6 +861,7 @@ pub(crate) async fn take_patch(
     State(state): State<AppState>,
     principal: Principal,
     idem: IdempotencyKey,
+    headers: axum::http::HeaderMap,
     Json(req): Json<PatchRequest>,
 ) -> ControlResult<Response> {
     principal.role.require(Action::Write)?;
@@ -745,6 +869,9 @@ pub(crate) async fn take_patch(
     if super::patch_subtitle::has_subtitle(&req) {
         // As the plan: authorize every end first (a replay re-authorizes).
         authorize(&principal, &req, &[])?;
+        if let Some(refusal) = stale_cell_plan(&headers, &req, &[], None) {
+            return Ok(refusal);
+        }
         let patch = match super::patch_subtitle::shape(&req) {
             Ok(patch) => patch,
             Err(response) => return Ok(*response),
@@ -761,6 +888,9 @@ pub(crate) async fn take_patch(
         Err(response) => return Ok(response),
     };
     authorize(&principal, &req, &layouts)?;
+    if let Some(refusal) = stale_cell_plan(&headers, &req, &layouts, None) {
+        return Ok(refusal);
+    }
     if super::patch_set::is_set(&req) {
         let key = super::patch_set::set_key(&idem, "patch-set")?;
         return Ok(

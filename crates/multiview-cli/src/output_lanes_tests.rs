@@ -46,6 +46,48 @@ const STEP: LanePacing = LanePacing::Stepped(Duration::from_millis(2));
 /// (`ProgramLatch::capacity_for` sizes it from this delay).
 const WIDE_LATCH: Duration = Duration::from_millis(500);
 
+#[cfg(feature = "gpu")]
+#[test]
+fn place_rate_encoders_with_program_at_each_exact_cadence() {
+    let text = document(
+        "admission",
+        Doc {
+            sibling: true,
+            second_rate: true,
+            ..Doc::default()
+        },
+    );
+    let config = multiview_config::MultiviewConfig::load_from_toml(&text).unwrap();
+    let mut pipeline = Pipeline::build(&config).unwrap();
+    assert_eq!(pipeline.rendition_configs.len(), 1);
+    assert_eq!(pipeline.rate_outputs.len(), 2);
+    // Substitute resolved names after build: no hardware codec needed.
+    pipeline.rendition_configs[0].codec_name = "hevc_nvenc".into();
+    for lane in &mut pipeline.rate_outputs {
+        lane.encode.codec_name = "h264_nvenc".into();
+    }
+    let keys = pipeline.nvenc_renditions();
+    assert_eq!(keys.len(), 3);
+    let pick = super::AdmissionPick {
+        cuda_ordinal: Some("1".into()),
+        ..Default::default()
+    };
+    pipeline.place_boot_encoders(&pick).unwrap();
+    assert!(pipeline
+        .rate_outputs
+        .iter()
+        .all(|lane| lane.encode.cuda_ordinal.as_deref() == Some("1")));
+    let demand =
+        crate::placement::build_demand(pipeline.cadence, pipeline.canvas_resolution(), 0, &keys);
+    let mpps = 64.0 * 64.0 * (30000.0 / 1001.0 + 25.0 + 24.0) / 1e6;
+    assert!((demand.stage_load_mpps(multiview_hal::Stage::Encode) - mpps).abs() < 1e-10);
+    assert_eq!(demand.predicted_pool_bytes(), 4 * 64 * 64 * 3 / 2);
+    pipeline.rendition_configs[0].codec_name = "mpeg2video".into();
+    assert!(pipeline
+        .place_boot_encoders(&super::AdmissionPick::default())
+        .is_err());
+}
+
 /// What to put in the document.
 #[derive(Clone, Copy, Default)]
 #[allow(clippy::struct_excessive_bools)] // Independent document switches.

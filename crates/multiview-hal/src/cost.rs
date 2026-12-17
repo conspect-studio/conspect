@@ -83,13 +83,30 @@ pub struct TileLoad {
     pub stage: Stage,
     /// The tile/rendition resolution.
     pub resolution: Resolution,
+    /// Independent output lanes keep their rational rate. None follows Program.
+    cadence: Option<Rational>,
 }
 
 impl TileLoad {
     /// Construct a tile load for a stage at a resolution.
     #[must_use]
     pub const fn new(stage: Stage, resolution: Resolution) -> Self {
-        Self { stage, resolution }
+        Self {
+            stage,
+            resolution,
+            cadence: None,
+        }
+    }
+
+    /// One physical encoder at its configured output cadence. This affects
+    /// cost only; the scheduler retains its own exact tick sequence.
+    #[must_use]
+    pub const fn encode_at(resolution: Resolution, cadence: Rational) -> Self {
+        Self {
+            stage: Stage::Encode,
+            resolution,
+            cadence: Some(cadence),
+        }
     }
 
     /// The load in megapixels/sec at the given `cadence` (frames/sec).
@@ -98,6 +115,7 @@ impl TileLoad {
     /// should validate the cadence with [`Rational::is_valid`] first.
     #[must_use]
     pub fn megapixels_per_sec(&self, cadence: Rational) -> f64 {
+        let cadence = self.cadence.unwrap_or(cadence);
         if !cadence.is_valid() {
             return 0.0;
         }

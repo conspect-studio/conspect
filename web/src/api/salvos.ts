@@ -23,7 +23,7 @@ import {
 } from './operations';
 import type { AcceptedBody, RequestOptions } from './operations';
 import type { components } from './types';
-import { isPatchPlanResponse } from './patch';
+import { isPatchPlanResponse, reviewedHeaders, reviewedPlan } from './patch';
 import type { PatchPlanResponse } from './patch';
 
 /** A salvo definition, exactly as the control plane returns it. */
@@ -193,7 +193,7 @@ export async function planSalvo(
   if (!isPatchPlanResponse(body)) {
     throw new OperationApiError('The server returned an unexpected salvo plan.');
   }
-  return body;
+  return reviewedPlan(body, response);
 }
 
 /**
@@ -205,13 +205,13 @@ export async function planSalvo(
  */
 export async function takePatchSalvo(
   id: string,
-  options: RequestOptions & { readonly head?: string } = {},
+  options: RequestOptions & { readonly head?: string; readonly cellPlan?: string | undefined } = {},
 ): Promise<PatchSalvoAccepted> {
   const requestOptions = { ...options, idempotencyKey: options.idempotencyKey ?? newIdempotencyKey() };
   const query = options.head !== undefined ? `?head=${encodeURIComponent(options.head)}` : '';
   const response = await fetch(apiUrl(requestOptions, `${itemPath(id)}/take${query}`), {
     method: 'POST',
-    headers: buildHeaders(requestOptions, false),
+    headers: reviewedHeaders(requestOptions, false),
   });
   if (!response.ok) {
     throw await readProblem(response);

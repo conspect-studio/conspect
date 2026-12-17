@@ -27,8 +27,38 @@ pub type StandingPin = (String, Rails, ConsumerTag);
 /// The manager tuning for `config`.
 #[must_use]
 pub fn demand_config(config: &MultiviewConfig) -> DemandConfig {
-    let mut tuned = DemandConfig::default();
+    let warm_sources = config
+        .sources
+        .iter()
+        .filter(|source| source.effective_activation() == multiview_config::SourceActivation::Warm)
+        .map(|source| source.id.clone())
+        .collect();
+    let mut tuned = DemandConfig {
+        warm_sources,
+        source_priorities: config
+            .sources
+            .iter()
+            .filter_map(|source| source.start_priority.map(|rank| (source.id.clone(), rank)))
+            .collect(),
+        ..DemandConfig::default()
+    };
     if let Some(settings) = config.system.as_ref().and_then(|s| s.demand) {
+        tuned.automatic = settings.automatic.unwrap_or(false);
+        tuned.preview_source_ceiling = settings
+            .preview_source_ceiling
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        tuned.preview_video_ceiling = settings
+            .preview_video_ceiling
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX));
+        if let Some(priority) = settings.priority {
+            tuned.default_priority = priority;
+        }
+        if let Some(guaranteed) = settings.guaranteed_starts {
+            tuned.default_guaranteed_starts = usize::try_from(guaranteed).unwrap_or(usize::MAX);
+            tuned
+                .guarantees
+                .insert(ConsumerClass::AlwaysOn, tuned.default_guaranteed_starts);
+        }
         if let Some(close_after) = settings.close_after_secs {
             tuned.close_after = std::time::Duration::from_secs(u64::from(close_after));
         }
@@ -45,21 +75,27 @@ pub fn demand_config(config: &MultiviewConfig) -> DemandConfig {
     tuned
 }
 
-/// The standing leases `source`'s own settings imply: `always_on` activation
-/// (the default) and armed automation (the watched source plus its
+/// The standing leases `source`'s own settings imply: always-active activation
+/// and armed automation (the watched source plus its
 /// replacement, so a take has a picture at once).
 ///
 /// There is no separate journaling pin: event observation rides the video
 /// rail, so it runs whenever the source is ready. An `always_on` source is
 /// always ready, which keeps its event history.
 #[must_use]
-pub fn standing_pins(source: &Source) -> Vec<StandingPin> {
+pub fn standing_pins(source: &Source, automatic: bool) -> Vec<StandingPin> {
+    use multiview_config::SourceActivation;
     let mut pins = Vec::new();
     if matches!(source.kind, multiview_config::SourceKind::Aes67 { .. }) {
         // AES67 is a local multicast join outside demand; it always runs.
         return pins;
     }
-    if !source.is_on_demand() {
+    let pinned = match source.declared_activation() {
+        SourceActivation::Automatic => !automatic,
+        SourceActivation::AlwaysActive | SourceActivation::AlwaysOn => true,
+        SourceActivation::Warm | SourceActivation::OnDemand => false,
+    };
+    if pinned {
         // Exactly today's boot set: the picture of every source, and its audio
         // only where boot built audio before (audio-bearing kinds).
         let tag = ConsumerTag::new(ConsumerClass::AlwaysOn, "always_on");
@@ -87,6 +123,21 @@ pub fn standing_pins(source: &Source) -> Vec<StandingPin> {
         pins.push((rule.on_break_start.target.clone(), rails, target));
     }
     pins
+}
+
+/// Exchange retention and standing demand without an idle gap. This runs on
+/// the hub worker so an activation edit never waits on the output clock.
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn apply_policy<T: Send + Sync + 'static>(
+    manager: &multiview_engine::DemandManager<T>,
+    source: &Source,
+) {
+    manager.set_start_priority(&source.id, source.start_priority);
+    manager.set_source_policy(
+        &source.id,
+        source.effective_activation() == multiview_config::SourceActivation::Warm,
+        standing_pins(source, manager.automatic()),
+    );
 }
 
 /// Whether `a` and `b` define the same media: they differ at most in
@@ -171,6 +222,22 @@ pub fn startup_demand<'a>(
     config: &MultiviewConfig,
     bound: impl Iterator<Item = &'a str>,
 ) -> BTreeMap<String, StartupDemand> {
+    let automatic = config
+        .system
+        .as_ref()
+        .and_then(|s| s.demand)
+        .and_then(|s| s.automatic)
+        .unwrap_or(false);
+    startup_demand_with_policy(config, bound, automatic)
+}
+
+/// Startup demand using the process-wide automatic policy.
+#[must_use]
+pub fn startup_demand_with_policy<'a>(
+    config: &MultiviewConfig,
+    bound: impl Iterator<Item = &'a str>,
+    automatic: bool,
+) -> BTreeMap<String, StartupDemand> {
     let mut demand: BTreeMap<String, StartupDemand> = BTreeMap::new();
     let mut want = |id: &str, rails: Rails| {
         let entry = demand.entry(id.to_owned()).or_default();
@@ -184,7 +251,7 @@ pub fn startup_demand<'a>(
         want(&item.id, Rails::AUDIO);
     }
     for source in &config.sources {
-        for (id, rails, _) in standing_pins(source) {
+        for (id, rails, _) in standing_pins(source, automatic) {
             want(&id, rails);
         }
     }
@@ -325,6 +392,10 @@ pub fn lifecycle_event(event: &multiview_engine::TransitionEvent) -> multiview_e
 
 #[cfg(feature = "ffmpeg")]
 impl multiview_control::SourceDemandProvider for ControlDemand {
+    fn automatic(&self) -> bool {
+        self.manager.automatic()
+    }
+
     fn start_source(&self, id: &str) -> bool {
         if !self.catalogue.load().contains_key(id) {
             return false;
@@ -364,6 +435,23 @@ impl multiview_control::SourceDemandProvider for ControlDemand {
         ))))
     }
 
+    fn keyer_lease(
+        &self,
+        id: &str,
+        label: &str,
+    ) -> Option<Box<dyn multiview_control::SourceDemandLease>> {
+        if !self.catalogue.load().contains_key(id) {
+            return None;
+        }
+        let tag = ConsumerTag::new(ConsumerClass::Keyer, label);
+        Some(Box::new(HeldLease(self.manager.acquire(
+            id,
+            Rails::VIDEO,
+            tag,
+            None,
+        ))))
+    }
+
     fn switcher_preview_lease(
         &self,
         id: &str,
@@ -372,7 +460,7 @@ impl multiview_control::SourceDemandProvider for ControlDemand {
         if !self.catalogue.load().contains_key(id) {
             return None;
         }
-        let tag = ConsumerTag::new(ConsumerClass::Preview, label);
+        let tag = ConsumerTag::new(ConsumerClass::Prepared, label);
         Some(Box::new(HeldLease(self.manager.acquire(
             id,
             Rails::ALL,
@@ -492,6 +580,18 @@ input_id = "bound"
     }
 
     #[test]
+    fn legacy_boot_and_standing_rails_match_for_unconfigured_sources() {
+        let cfg = config("", "");
+        let source = cfg.sources.iter().find(|s| s.id == "unused").unwrap();
+        let startup = demand(&cfg);
+        let pins = standing_pins(source, false);
+        assert_eq!(standing_pins(source, true).len(), 0);
+        assert!(pins.iter().any(|(id, rails, tag)| id == "unused"
+            && *rails == startup[id].rails
+            && tag.class == ConsumerClass::AlwaysOn));
+    }
+
+    #[test]
     fn an_existing_source_starts_at_boot_whether_or_not_it_is_consumed() {
         let demand = demand(&config("", ""));
         assert_eq!(demand["bound"].rails, Rails::ALL);
@@ -503,6 +603,95 @@ input_id = "bound"
         let extra = "[[sources]]\nid = \"lazy\"\nkind = \"hls\"\nurl = \"https://example.test/z.m3u8\"\nactivation = \"on_demand\"";
         let demand = demand(&config(extra, ""));
         assert!(!demand.contains_key("lazy"));
+    }
+
+    #[test]
+    fn explicit_automatic_inherits_the_same_process_policy_as_omission() {
+        let extra = r#"[[sources]]
+id = "inherit"
+kind = "hls"
+url = "https://example.test/i.m3u8"
+activation = "automatic"
+[[sources]]
+id = "forced"
+kind = "hls"
+url = "https://example.test/f.m3u8"
+activation = "always_on""#;
+        let cfg = config(extra, "");
+        let inherited = config(extra, "[system.demand]\nautomatic = true");
+        assert_eq!(
+            startup_demand(&inherited, std::iter::empty())
+                .keys()
+                .collect::<Vec<_>>(),
+            vec!["forced"]
+        );
+        for automatic in [false, true] {
+            let map = startup_demand_with_policy(&cfg, std::iter::empty(), automatic);
+            assert_eq!(map.contains_key("inherit"), !automatic);
+            assert_eq!(map.contains_key("unused"), !automatic);
+            assert!(map.contains_key("forced"));
+        }
+    }
+
+    #[test]
+    fn automatic_boot_policy_and_explicit_overrides_are_distinct() {
+        let extra = r#"[[sources]]
+id = "warm"
+kind = "hls"
+url = "https://example.test/w.m3u8"
+activation = "warm"
+[[sources]]
+id = "active"
+kind = "hls"
+url = "https://example.test/a.m3u8"
+activation = "always_active""#;
+        let config = config(extra, "");
+        let automatic = startup_demand_with_policy(&config, std::iter::empty(), true);
+        assert!(!automatic.contains_key("unused"));
+        assert!(!automatic.contains_key("warm"));
+        assert!(automatic.contains_key("active"));
+        let legacy = startup_demand_with_policy(&config, std::iter::empty(), false);
+        assert!(legacy.contains_key("unused"));
+        assert!(!legacy.contains_key("warm"));
+    }
+
+    #[test]
+    fn source_start_priority_is_policy_not_media() {
+        let base =
+            "[[sources]]\nid = \"cam\"\nkind = \"hls\"\nurl = \"https://example.test/w.m3u8\"";
+        let normal = config(base, "");
+        let edited = config(&format!("{base}\nstart_priority = 42"), "");
+        assert_eq!(edited.sources[2].id, "cam");
+        assert!(same_media(&normal.sources[2], &edited.sources[2]));
+        assert_eq!(
+            demand_config(&edited).source_priorities.get("cam"),
+            Some(&42)
+        );
+        assert_eq!(
+            serde_json::to_value(&edited.sources[2]).unwrap()["start_priority"],
+            42
+        );
+    }
+
+    #[test]
+    fn video_admission_budget_is_independent_of_source_count() {
+        let cfg = config("", "[system.demand]\npreview_video_ceiling = 0");
+        let active = demand_config(&cfg);
+        assert_eq!(active.preview_video_ceiling, Some(0));
+        assert_eq!(active.preview_source_ceiling, None);
+    }
+
+    #[test]
+    fn system_priority_and_start_guarantee_reach_engine_config() {
+        let cfg = config("", "[system.demand]\npriority = 12\nguaranteed_starts = 2");
+        let tuned = demand_config(&cfg);
+        assert_eq!(tuned.default_priority, 12);
+        assert_eq!(tuned.default_guaranteed_starts, 2);
+        assert_eq!(tuned.guarantees.get(&ConsumerClass::AlwaysOn), Some(&2));
+        let warm = config("[[sources]]\nid = \"warm\"\nkind = \"hls\"\nurl = \"https://example.test/w.m3u8\"\nactivation = \"warm\"", "");
+        assert!(demand_config(&warm).warm_sources.contains("warm"));
+        let automatic = config("", "[system.demand]\nautomatic = true");
+        assert!(demand_config(&automatic).automatic);
     }
 
     #[test]
@@ -633,12 +822,13 @@ target = "slate""#
     fn close_after_start_timeout_and_concurrency_come_from_system_demand() {
         let tuned = demand_config(&config(
             "",
-            "[system.demand]\nclose_after_secs = 5\nstart_timeout_secs = 7\nmax_concurrent_starts = 2\nmax_stuck_opens = 3\n",
+            "[system.demand]\nclose_after_secs = 5\nstart_timeout_secs = 7\nmax_concurrent_starts = 2\nmax_stuck_opens = 3\npreview_source_ceiling = 0\n",
         ));
         assert_eq!(tuned.max_stuck_opens, 3);
         assert_eq!(tuned.close_after, std::time::Duration::from_secs(5));
         assert_eq!(tuned.start_timeout, std::time::Duration::from_secs(7));
         assert_eq!(tuned.max_concurrent_starts, 2);
+        assert_eq!(tuned.preview_source_ceiling, Some(0));
         // The old name still loads.
         let legacy = demand_config(&config("", "[system.demand]\nlinger_secs = 9\n"));
         assert_eq!(legacy.close_after, std::time::Duration::from_secs(9));

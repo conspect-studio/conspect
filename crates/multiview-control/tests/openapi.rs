@@ -14,6 +14,26 @@ use axum::http::{header, StatusCode};
 use support::{body_json, harness, send, ADMIN_TOKEN, VIEWER_TOKEN};
 
 #[test]
+fn generated_client_operation_names_are_unique_across_route_modules() {
+    use multiview_control::openapi::ApiDoc;
+    use utoipa::OpenApi;
+    let doc = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI serializes");
+    let mut names = std::collections::BTreeMap::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            if let Some(id) = operation["operationId"].as_str() {
+                let previous = names.insert(id, (method, path));
+                assert!(
+                    previous.is_none(),
+                    "{id} duplicates {previous:?} at {method} {path}"
+                );
+            }
+        }
+    }
+    assert!(names.contains_key("cancel_formatted_return"));
+}
+
+#[test]
 fn openapi_document_builds_as_3_1_and_lists_routes() {
     use multiview_control::openapi::ApiDoc;
     use utoipa::OpenApi;
@@ -486,6 +506,33 @@ fn salvo_take_202_is_accepted_body_or_patch_accepted() {
             "#/components/schemas/PatchAccepted"
         ]
     );
+}
+
+#[test]
+fn cell_plan_round_trip_is_discoverable_on_direct_and_saved_patch_routes() {
+    use multiview_control::openapi::ApiDoc;
+    use utoipa::OpenApi;
+
+    let doc = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI serializes");
+    for root in ["/api/v1/patch", "/api/v1/salvos/{id}"] {
+        let plan = &doc["paths"][format!("{root}/plan")]["post"]["responses"]["200"];
+        assert_eq!(
+            plan["headers"]["X-Cell-Plan"]["schema"]["type"], "string",
+            "{root}"
+        );
+        let take = &doc["paths"][format!("{root}/take")]["post"];
+        let params = take["parameters"].as_array().expect("take parameters");
+        let proof = params
+            .iter()
+            .find(|p| p["name"] == "X-Cell-Plan")
+            .expect("cell proof");
+        assert_eq!(proof["in"], "header");
+        assert_ne!(proof["required"], true);
+        assert!(take["responses"]["412"]["content"]["application/problem+json"].is_object());
+        assert!(take["responses"]["412"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("cell-plan-changed")));
+    }
 }
 
 /// #308 review A4: both plan endpoints declare a set's `SetPlan` (with

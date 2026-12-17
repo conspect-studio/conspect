@@ -294,12 +294,21 @@ impl OutputRouter {
     /// clock owns it (the refusal lost to `begin_apply`/`commit`, or its
     /// dispatcher group is decided): it finishes its `T` decision.
     pub(super) fn try_supersede_set(&self, group: u64, dispatcher: &RenditionDispatcher) -> bool {
+        self.try_cancel_set(group, dispatcher, TakeResult::Superseded)
+    }
+
+    pub(super) fn try_cancel_set(
+        &self,
+        group: u64,
+        dispatcher: &RenditionDispatcher,
+        result: TakeResult,
+    ) -> bool {
         let Some(set) = self.sets.get(group) else {
             return true;
         };
         match set.arm.as_ref() {
             Some(arm) => {
-                arm.refuse(SetRefusal::Superseded)
+                arm.refuse(arm_reason(result))
                     || !matches!(arm.state(), ArmState::Applying | ArmState::Committed)
             }
             None => !(set.proposed.is_some() && set.grouped && !dispatcher.group_undecided(group)),
@@ -312,6 +321,13 @@ impl OutputRouter {
     pub(super) fn defer(&mut self, op: DeferredOp) {
         self.sets.deferred.push(op);
         self.dirty = true;
+    }
+
+    pub(super) fn deferred_on(&self, index: usize) -> bool {
+        self.sets.deferred.iter().any(|op| match op {
+            DeferredOp::Take(t) => t.output_index == index,
+            DeferredOp::Set(s) => s.members.iter().any(|m| m.output_index == index),
+        })
     }
 
     /// Supersede every deferred op naming one of `outputs` (newest wins):
@@ -414,10 +430,9 @@ impl OutputRouter {
             let needs_switcher = matches!(m.bus, Some(PictureBus::Preview | PictureBus::Clean));
             let audio_ok =
                 m.audio.is_none() || (self.audio.is_some() && dispatcher.has_program_audio(index));
-            let stale =
-                matches!(&m.bus, Some(PictureBus::Layout(l)) if self.layout_take_is_stale(l));
+            let stale = m.bus.as_ref().is_some_and(|bus| self.stale_resolution(bus));
             routable &= index < self.outputs.len()
-                && m.bus.is_some()
+                && (m.bus.is_some() || m.audio.is_some())
                 && (!needs_switcher || self.cfg.has_preview)
                 && audio_ok
                 && !stale
@@ -437,6 +452,13 @@ impl OutputRouter {
                 .all(|index| self.hold_clean(index));
         if !routable {
             self.refuse_unadmitted(&set, RefuseReason::Unroutable, tick);
+            return;
+        }
+        if !self.history_fits(set.members.iter().filter_map(|m| match &m.bus {
+            Some(PictureBus::Layout(layout)) => Some(layout),
+            _ => None,
+        })) {
+            self.refuse_unadmitted(&set, RefuseReason::Capacity, tick);
             return;
         }
         // Newest wins over older deferred ops on these outputs; while a set
@@ -572,10 +594,21 @@ impl OutputRouter {
                 self.pass_take_started(index, bus);
             }
             if let Some(out) = self.outputs.get_mut(index) {
+                // An audio-only take pins the current key for preflight but
+                // does not acquire its video bus or change its owner.
+                let phase = if m.bus.is_none() {
+                    if let Some(audio) = self.audio.as_mut() {
+                        audio.admit(index, &out.bus, m.audio.as_ref(), tick, dispatcher);
+                    }
+                    Phase::Ready { key: out.key }
+                } else {
+                    Phase::Priming
+                };
                 out.pending = Some(Pending {
+                    refresh: None,
                     take: m,
                     started: tick,
-                    phase: Phase::Priming,
+                    phase,
                     group: Some(id),
                 });
             }
@@ -917,6 +950,9 @@ impl OutputRouter {
             .outputs
             .get(index)
             .map_or(PictureBus::Program, |o| o.bus.clone());
+        if let Some(audio) = self.audio.as_mut() {
+            audio.unreserve(index);
+        }
         if let (Some(choice), Some(audio)) = (p.take.audio, self.audio.as_mut()) {
             match audio.take_audio(index, choice, &bus, tick, dispatcher) {
                 AudioTakeStart::Unchanged | AudioTakeStart::Refused => {}
@@ -958,6 +994,15 @@ impl OutputRouter {
                 );
             }
         }
+        // A fallback since admission must never turn a stay into a video
+        // move back to an obsolete key. Refuse before the mixer can arm.
+        if pending.iter().any(|&(i, phase)| self.outputs.get(i).is_some_and(|out| {
+            out.pending.as_ref().is_some_and(|p| p.take.bus.is_none())
+                && matches!(phase, Phase::Ready { key } if key != out.key || dispatcher.is_key_failed(key))
+        })) {
+            self.end_set(id, TakeResult::Refused(RefuseReason::EncoderNotReady), tick, dispatcher);
+            return;
+        }
         // Members that move (a no-op member already reads its key).
         let moves: Vec<(usize, usize)> = pending
             .iter()
@@ -987,24 +1032,37 @@ impl OutputRouter {
         // Members staying on their video that change audio (review A-3):
         // part of the shared decision, their audio prepared before `T`.
         let mut stays: Vec<(usize, usize)> = Vec::new();
+        let mut requires_audio = Vec::new();
         for &(i, p) in pending {
             let Phase::Ready { key } = p else { continue };
-            let Some((bus, Some(choice))) = self
-                .outputs
-                .get(i)
-                .filter(|o| o.key == key)
-                .and_then(|o| o.pending.as_ref())
-                .map(|p| (p.take.bus.clone(), p.take.audio.clone()))
-            else {
+            let Some((current_key, bus, choice)) = self.outputs.get(i).and_then(|o| {
+                o.pending.as_ref().map(|p| {
+                    (
+                        o.key,
+                        p.take.bus.clone().unwrap_or_else(|| o.bus.clone()),
+                        p.take.audio.clone(),
+                    )
+                })
+            }) else {
                 continue;
             };
-            let bus = bus.unwrap_or(PictureBus::Program);
-            let prep = self.audio.as_mut().map_or(AudioPrep::Failed, |a| {
-                a.prepare(i, &bus, &choice, tick, dispatcher)
-            });
+            if current_key == key && choice.is_none() {
+                continue;
+            }
+            let prep = self.audio.as_mut().map_or_else(
+                || {
+                    if choice.is_some() {
+                        AudioPrep::Failed
+                    } else {
+                        AudioPrep::Unchanged
+                    }
+                },
+                |a| a.prepare(i, &bus, choice.as_ref(), tick, dispatcher),
+            );
             match prep {
                 AudioPrep::Unchanged => {}
-                AudioPrep::Ready => stays.push((i, key)),
+                AudioPrep::Ready if current_key == key => stays.push((i, key)),
+                AudioPrep::Ready => requires_audio.push(i),
                 AudioPrep::Pending => return,
                 AudioPrep::Failed => {
                     self.end_set(
@@ -1062,12 +1120,8 @@ impl OutputRouter {
             );
             return;
         }
-        if let Some(arm) = arm.as_ref() {
-            if !arm.propose(at) {
-                // Refused meanwhile: settled next tick through the arm.
-                dispatcher.cancel_group(id);
-                return;
-            }
+        for output in requires_audio {
+            dispatcher.require_group_audio(output, id);
         }
         if let Some(s) = self.sets.active.iter_mut().find(|s| s.id == id) {
             s.proposed = Some(at);
@@ -1077,13 +1131,37 @@ impl OutputRouter {
             let (bus, choice) = self
                 .outputs
                 .get(index)
-                .and_then(|o| o.pending.as_ref())
-                .map_or((None, None), |p| (p.take.bus.clone(), p.take.audio.clone()));
+                .and_then(|o| {
+                    o.pending.as_ref().map(|p| {
+                        (
+                            Some(p.take.bus.clone().unwrap_or_else(|| o.bus.clone())),
+                            p.take.audio.clone(),
+                        )
+                    })
+                })
+                .unwrap_or_default();
             if let Some(p) = self.outputs.get_mut(index).and_then(|o| o.pending.as_mut()) {
                 p.phase = Phase::Moving(key);
             }
-            if let (Some(audio), Some(bus)) = (self.audio.as_mut(), bus) {
-                audio.follow(index, &bus, choice, at, Some(key), dispatcher);
+            if let Some(bus) = bus {
+                if self.audio.as_mut().is_some_and(|audio| {
+                    !audio.follow(index, &bus, choice, at, Some(key), dispatcher)
+                }) {
+                    self.end_set(
+                        id,
+                        TakeResult::Refused(RefuseReason::EncoderNotReady),
+                        tick,
+                        dispatcher,
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(arm) = arm.as_ref() {
+            if !arm.propose(at) {
+                // Refused meanwhile: settled next tick through the arm.
+                dispatcher.cancel_group(id);
+                return;
             }
         }
         self.dirty = true;

@@ -174,3 +174,71 @@ fn resize_then_reuse_resumes_pooling_after_one_resize() {
         "after a resize the pool must resume reuse (0 alloc/tick at the new geometry)"
     );
 }
+
+#[test]
+fn publication_uploads_match_cold_render_through_key_remap_alpha_and_growth() {
+    use multiview_compositor::key::TileKey;
+    use multiview_compositor::pipeline::AlphaPlanePool;
+    use std::sync::Arc;
+
+    let Some(gpu) = try_gpu() else {
+        assert!(
+            std::env::var_os("CONSPECT_REQUIRE_GPU").is_none(),
+            "GPU witness requires an adapter"
+        );
+        return;
+    };
+    let canvas = CanvasColor::default();
+    let bg = LinearRgba::opaque(0.01, 0.02, 0.03);
+    let alpha = Arc::new(AlphaPlanePool::default());
+    let fill = alpha
+        .attach(flat_tile(32, 32), &[155; 1024])
+        .expect("alpha fill");
+    let mut key = flat_tile(32, 32);
+    key.planes_mut().0.fill(16);
+    let other = flat_tile(32, 32);
+    let big = flat_tile(64, 64);
+    let render = |fill: &Nv12Image, key: &Nv12Image, extra: Option<&Nv12Image>| {
+        let one = Tile::placed(fill, 0, 0, 1.0).with_key(TileKey::luma(0.0, 1.0).with_source(key));
+        match extra {
+            Some(extra) => {
+                gpu.composite(128, 64, canvas, bg, &[one, Tile::placed(extra, 64, 0, 1.0)])
+            }
+            None => gpu.composite(128, 64, canvas, bg, &[one]),
+        }
+        .expect("render")
+    };
+    let first = render(&fill, &key, None);
+    assert_eq!(gpu.gpu_upload_bytes(), 1536 + 1024 + 1024);
+    assert_eq!(render(&fill, &key, None), first);
+    assert_eq!(gpu.gpu_upload_bytes(), 3584);
+
+    key.planes_mut().0.fill(235);
+    let second = render(&fill, &key, None);
+    assert_ne!(first, second);
+    assert_eq!(gpu.gpu_upload_bytes(), 3584 + 1024);
+
+    // A second fill occupies the former key Y layer. Then the now-moved key
+    // goes back to its original layer and must overwrite that fill's luma.
+    let before = gpu.gpu_upload_bytes();
+    render(&fill, &key, Some(&other));
+    assert_eq!(gpu.gpu_upload_bytes() - before, 1536 + 1024);
+    let before = gpu.gpu_upload_bytes();
+    assert_eq!(render(&fill, &key, None), second);
+    assert_eq!(gpu.gpu_upload_bytes() - before, 1024);
+
+    let before = gpu.gpu_upload_bytes();
+    let warmed = render(&fill, &key, Some(&big));
+    // Y and UV arrays grow, so all active Y/UV + key Y upload again; the
+    // independent alpha array still has the unchanged fill's alpha.
+    assert_eq!(gpu.gpu_upload_bytes() - before, 1536 + 6144 + 1024);
+    let mut cold_fill = fill.clone();
+    let _ = cold_fill.planes_mut();
+    let mut cold_key = key.clone();
+    let _ = cold_key.planes_mut();
+    let mut cold_big = big.clone();
+    let _ = cold_big.planes_mut();
+    let before = gpu.gpu_upload_bytes();
+    assert_eq!(render(&cold_fill, &cold_key, Some(&cold_big)), warmed);
+    assert_eq!(gpu.gpu_upload_bytes() - before, 1536 + 6144 + 1024 + 1024);
+}

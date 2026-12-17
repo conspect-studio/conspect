@@ -115,6 +115,15 @@ impl RuntimeReader {
         &self,
         selected: &HashMap<String, SourceFrameTime>,
     ) -> HashMap<String, EventOverlay> {
+        self.sample_matching(selected, |_| true)
+    }
+
+    /// Apply the live-state gate without copying selected frame metadata.
+    pub(crate) fn sample_matching(
+        &self,
+        selected: &HashMap<String, SourceFrameTime>,
+        live: impl Fn(&str) -> bool,
+    ) -> HashMap<String, EventOverlay> {
         let contexts = self.contexts.load();
         // Retain bounded historical projections, but never call an omitted source fresh.
         let mut sampled = (*self.sampled.load()).clone();
@@ -125,7 +134,7 @@ impl RuntimeReader {
         let mut overlays = HashMap::new();
         // Iterate the bounded context map, not an untrusted selection map.
         for (id, context) in contexts.iter() {
-            let Some(&frame) = selected.get(id) else {
+            let Some(&frame) = selected.get(id).filter(|_| live(id)) else {
                 continue;
             };
             let Some(read) = self.registry.snapshot(id) else {
@@ -1195,6 +1204,10 @@ mod tests {
         assert_eq!(timer.nanoseconds, "500000000");
         let api = serde_json::to_value(reader.source_events("s").expect("known")).expect("json");
         assert_eq!(api["events"][0]["timer"]["nanoseconds"], "500000000");
+        // Held source time remains available to captions, but is not a live
+        // event clock. Filtering it must match omitting the picture entirely.
+        assert!(reader.sample_matching(&selected, |_| false).is_empty());
+        assert!(!reader.sample_matching(&selected, |id| id == "s").is_empty());
         selected.get_mut("s").expect("frame").pts = MediaTime::from_nanos(2_000_000_000);
         let overlays = reader.sample(&selected);
         assert_eq!(

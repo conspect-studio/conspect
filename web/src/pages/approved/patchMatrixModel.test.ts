@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import type { BusEntry } from '../../api/buses';
+import { parseCrosspoints } from '../../api/patch';
 import {
   affectsProgram,
   audioCell,
   audioRows,
   buildRows,
+  cellBusRows,
   crosspointOf,
   crosspointsAffectProgram,
   displayCell,
@@ -17,13 +20,34 @@ import {
   outputSlotCell,
   outputSubtitleColumns,
   outputVideoColumns,
-  selectionProblem,
+  settledAudioRows,
   sourceOfRow,
   subtitleRows,
   takePathOf,
 } from './patchMatrixModel';
 import type { ArmedSelection } from './patchMatrixModel';
 import type { MixerPatchView, OutputPatchView } from '../../api/patch';
+
+describe('named cell rows', () => {
+  const cell = {layout:'a:b',cell:'一:two'};
+  const address = {node:'local',plane:'video',producer:{kind:'cell',...cell}} as const;
+  const out = {...address,producer:{kind:'output',id:'out'}} as const;
+  const row: BusEntry = {address, label:'Wall / hero',consumers:[out],selectable:false};
+  const input = (id:string): BusEntry => ({address:{...address,producer:{kind:'source',id}},label:id,selectable:true,consumers:[address]});
+  it('requires one local automatic owner and direct output proof for tally', () => {
+    expect(cellBusRows([row])).toEqual([]);
+    expect(cellBusRows([row,input('a'),input('b')])).toEqual([]);
+    const [bound] = cellBusRows([row,input('a')]);
+    if (!bound) throw new Error('expected a bound row');
+    expect(sourceOfRow(bound.id)).toEqual({cell});
+    const slot = {slot:0,live:true,source:{cell},pending:null,degraded:false,path:'P1'} as const;
+    expect(outputSlotCell(bound,slot,'out').state).toBe('on-air');
+    expect(outputSlotCell(bound,slot,'other').state).toBe('unknown');
+    expect(crosspointOf({rowId:bound.id,plane:'video',column:{kind:'mixer',me:'me1',input:1,label:'1'}})).toBeUndefined();
+    const xp={plane:'video',destination:{output:'out',slot:0},source:{cell}};
+    expect(parseCrosspoints([xp,{...xp,plane:'audio'},{...xp,source:{cell:{...cell,input:'a'}}}])).toEqual({crosspoints:[xp],invalid:2});
+  });
+});
 
 describe('groupOf', () => {
   it('classifies a media player by id membership', () => {
@@ -42,6 +66,15 @@ describe('groupOf', () => {
 });
 
 describe('buildRows', () => {
+  it('includes named fabric buses alongside legacy mixer rows', () => {
+    const rows = buildRows([], [{ id: 'template', name: 'Template' }], [], [...(['program', 'preview', 'clean'] as const), { id: 'address-json', label: 'Instance program' }]);
+    expect(rows.slice(0, 2)).toEqual([
+      { id: 'bus:program', label: 'Program', group: 'buses' },
+      { id: 'bus:preview', label: 'Preview', group: 'buses' },
+    ]);
+    expect(rows[3]).toEqual({ id: 'bus:address-json', label: 'Instance program', group: 'buses' });
+  });
+
   it('orders Buses, Layouts, Players, Generators, Sources', () => {
     const rows = buildRows(
       [
@@ -174,6 +207,9 @@ describe('outputSlotCell', () => {
 });
 
 describe('sourceOfRow', () => {
+  it('never substitutes Program for an unsupported address', () => {
+    expect(sourceOfRow('bus:unknown')).toBeUndefined();
+  });
   it('builds a bus source', () => { expect(sourceOfRow('bus:program')).toEqual({ bus: 'program' }); });
   it('builds a layout source', () => { expect(sourceOfRow('layout:news-one')).toEqual({ layout: 'news-one' }); });
   it('builds a plain source', () => { expect(sourceOfRow('source:cam-1')).toEqual({ source: 'cam-1' }); });
@@ -240,41 +276,76 @@ describe('E3-09 displayCell: armed selection + plan member', () => {
 });
 
 describe('E3-10 audio plane rows and builders', () => {
+  it('requires an unambiguous local edge to a visible audio output, not just matching ids', () => {
+    const address = { node: 'local', plane: 'audio', producer: { kind: 'output', id: 'out' } } as const;
+    const sink = { address, label: 'Output', selectable: false, consumers: [] };
+    const mix: BusEntry = { ...sink, address: { ...address, producer: { kind: 'mixer', id: 'program' } }, consumers: [address] } as const;
+    const src: BusEntry = { ...mix, address: { ...address, producer: { kind: 'source', id: 'cam' } } } as const;
+    const row = (...entries: BusEntry[]) => settledAudioRows(entries).get('out');
+    expect(row(sink, mix)).toBe('audio:program');
+    expect(row(src)).toBeUndefined();
+    expect(row(sink, { ...src, consumers: [{ ...address, node: 'remote' }, { ...address, track: '1' }, { ...address, tap: { stage: 'encoded' } }] })).toBeUndefined();
+    expect(row(sink, mix, src, mix)).toBeUndefined();
+    expect(row(sink, { ...src, address: { ...src.address, tap: { stage: 'original' } }, consumers: [address] })).toBeUndefined();
+  });
+  it('keeps both halves of a discrete route through selection and salvo recall, never a source default', () => {
+    const address = { node: 'local', plane: 'audio', producer: { kind: 'source', id: 'cam:1' }, track: 'eng:clean', tap: { stage: 'derived', key: 'audio-route' } } as const;
+    const entry = { address, label: 'Camera · English', selectable: false, consumers: [] };
+    const routes = audioRows([], [entry, { ...entry, address: { ...address, node: 'remote' } },
+      { ...entry, address: { ...address, tap: { stage: 'original' } } }]).filter((row) => row.group === 'buses');
+    expect(routes).toHaveLength(1);
+    const route = routes[0]!;
+    expect(route.label).toBe(entry.label);
+    expect(audioCell(route, { slot: 0, source: 'follow' }, 'audio:program').state).toBe('available');
+    expect(audioCell(route, { slot: 1, source: 'follow' }).state).toBe('disabled');
+    const column = { kind: 'output', output: 'aux', slot: 0, label: 'Aux' } as const;
+    const xp = crosspointOf({ column, rowId: route.id, plane: 'audio' });
+    expect(xp).toEqual({ plane: 'audio', destination: { output: 'aux', slot: 0 }, source: { source: 'cam:1', track: 'eng:clean' } });
+    expect(parseCrosspoints([xp])).toEqual({ crosspoints: [xp], invalid: 0 });
+    expect(parseCrosspoints([{ ...xp, plane: 'video' }, { ...xp, source: { source: 'cam:1', track: 3 } }]).invalid).toBe(2);
+  });
   const rows = audioRows([{ id: 'cam-1', name: 'Camera 1' }]);
   it('lists follow, program mix, silence, then sources — not video buses/layouts', () => {
     expect(rows.map((r) => r.id)).toEqual(['audio:follow', 'audio:program', 'audio:none', 'source:cam-1']);
   });
-  it('slot 0: follow is available, every other feed is disabled as fixed by configuration', () => {
+  it('slot 0: follow and sources are available but silence remains fixed', () => {
     const slot = { slot: 0, source: 'program' };
-    expect(audioCell(rows[0]!, slot)).toEqual({ state: 'available' });
-    expect(audioCell(rows[1]!, slot)).toEqual({ state: 'on-air' });
-    expect(audioCell(rows[3]!, slot)).toEqual({ state: 'disabled', disabledReason: 'audio-fixed' });
+    expect(audioCell(rows[0]!, slot, 'audio:program')).toEqual({ state: 'available' });
+    expect(audioCell(rows[1]!, slot, 'audio:program')).toEqual({ state: 'on-air' });
+    expect(audioCell(rows[1]!, slot)).toEqual({ state: 'configured' });
+    expect(audioCell(rows[3]!, slot, 'audio:program')).toEqual({ state: 'available' });
+    expect(audioCell(rows[2]!, slot)).toEqual({ state: 'disabled', disabledReason: 'audio-fixed' });
   });
   it('a track slot (> 0) is never patchable, even to follow', () => {
     expect(audioCell(rows[0]!, { slot: 1, track: 'fr', source: { track: 'fr' } }))
       .toEqual({ state: 'disabled', disabledReason: 'audio-fixed' });
   });
-  it('an on-air follow shows on air', () => {
-    expect(audioCell(rows[0]!, { slot: 0, source: 'follow' })).toEqual({ state: 'on-air' });
+  it('patches Program mix independently on slot zero but never on a fixed slot', () => {
+    const column = { kind: 'output', output: 'hls-1', slot: 0, label: 'hls-1' } as const;
+    const selection = { column, rowId: 'audio:program', plane: 'audio' } as const;
+    expect(audioCell(rows[1]!, { slot: 0, source: 'follow' }, 'source:cam-1')).toEqual({ state: 'available' });
+    expect(crosspointOf(selection)).toEqual({ plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: { bus: 'program' } });
+    expect(crosspointOf({ ...selection, column: { ...column, slot: 1 } })).toBeUndefined();
   });
-  it('emits only output audio slot 0 `follow`; never a plane-video crosspoint for audio', () => {
+  it('follow is a configured policy, not proof of a live signal', () => {
+    expect(audioCell(rows[0]!, { slot: 0, source: 'follow' })).toEqual({ state: 'configured' });
+    expect(audioCell(rows[3]!, { slot: 0, source: 'follow' })).toEqual({ state: 'unknown' });
+  });
+  it('emits slot 0 follow or a source; never a plane-video crosspoint for audio', () => {
     const col = { kind: 'output', output: 'hls-1', slot: 0, label: 'hls-1' } as const;
     expect(crosspointOf({ column: col, rowId: 'audio:follow', plane: 'audio' }))
       .toEqual({ plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: 'follow' });
-    expect(crosspointOf({ column: col, rowId: 'source:cam-1', plane: 'audio' })).toBeUndefined();
+    expect(crosspointOf({ column: col, rowId: 'source:cam-1', plane: 'audio' }))
+      .toEqual({ plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: { source: 'cam-1' } });
+    expect(crosspointOf({ column: col, rowId: 'audio:none', plane: 'audio' })).toBeUndefined();
     expect(crosspointOf({ column: { ...col, slot: 1 }, rowId: 'audio:follow', plane: 'audio' })).toBeUndefined();
   });
   it('a subtitle selection never emits a crosspoint (no plane video)', () => {
     const col = { kind: 'output', output: 'hls-1', slot: 0, label: 'English' } as const;
     expect(crosspointOf({ column: col, rowId: 'source:cam-1', plane: 'subtitle' })).toBeUndefined();
   });
-  it('audio follow without its output video take is a selection problem', () => {
-    const col = { kind: 'output', output: 'hls-1', slot: 0, label: 'hls-1' } as const;
-    expect(selectionProblem([{ column: col, rowId: 'audio:follow', plane: 'audio' }])).toBe('audio-needs-video');
-    expect(selectionProblem([
-      { column: col, rowId: 'audio:follow', plane: 'audio' },
-      { column: col, rowId: 'source:cam-1', plane: 'video' },
-    ])).toBeUndefined();
+  it('settles audio-only follow on its own output', () => {
+    expect(takePathOf([{ plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: 'follow' }])).toBe('output');
   });
 });
 

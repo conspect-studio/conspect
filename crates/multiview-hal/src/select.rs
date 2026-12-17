@@ -205,7 +205,7 @@ pub struct PipelineDemand {
     peak_resolution: Resolution,
     format: PixelFormat,
     predicted_pool_bytes: u64,
-    opens_encode_session: bool,
+    nvenc_sessions: usize,
     /// The scanout-locality constraint (ADR-0044 §3): when non-empty, the
     /// pipeline feeds a GPU-resident display sink and its composite **must** be
     /// placed on one of these connector-owning GPUs. Empty = no display sink, no
@@ -214,6 +214,14 @@ pub struct PipelineDemand {
 }
 
 impl PipelineDemand {
+    /// Override the constructor's zero/one session estimate with the number
+    /// of new hardware keys, excluding existing sessions in the load sample.
+    #[must_use]
+    pub const fn with_nvenc_sessions(mut self, count: usize) -> Self {
+        self.nvenc_sessions = count;
+        self
+    }
+
     /// Construct a pipeline demand.
     ///
     /// `loads` are the per-stage tile/rendition loads (the same the planner
@@ -236,9 +244,16 @@ impl PipelineDemand {
             peak_resolution,
             format,
             predicted_pool_bytes,
-            opens_encode_session,
+            nvenc_sessions: usize::from(opens_encode_session),
             sink_localities: Vec::new(),
         }
+    }
+
+    /// Additional payload estimated by the caller for the free-VRAM gate.
+    /// Not a reservation or a measurement of driver allocations.
+    #[must_use]
+    pub const fn predicted_pool_bytes(&self) -> u64 {
+        self.predicted_pool_bytes
     }
 
     /// Constrain this demand to a **scanout locality**: the set of
@@ -673,14 +688,14 @@ fn passes_hard_gates(
     //    has discovered the per-system ceiling. Multiview tracks its own count
     //    (the snapshot); the ceiling is discovered at runtime, never hard-coded.
     //    With no discovered ceiling the gate stays inert (ADR-0017 §5.6).
-    if demand.opens_encode_session {
-        if let (Some(used), Some(ceiling)) = (
-            load.and_then(|l| l.nvenc_session_count),
-            nvenc_system_ceiling,
-        ) {
-            if used.saturating_add(1) > ceiling {
-                return false;
-            }
+    if let (Some(used), Some(ceiling)) = (
+        load.and_then(|l| l.nvenc_session_count),
+        nvenc_system_ceiling,
+    ) {
+        if demand.nvenc_sessions
+            > usize::try_from(ceiling.saturating_sub(used)).unwrap_or(usize::MAX)
+        {
+            return false;
         }
     }
 
@@ -1113,6 +1128,33 @@ mod tests {
         )
         .expect("GPU-roomy has room");
         assert_eq!(outcome.device, nv("GPU-roomy", 1));
+    }
+
+    #[test]
+    fn nvenc_ceiling_prices_the_entire_requested_batch() {
+        let candidates = [candidate("GPU-batch", 0)];
+        let mut load = load_vram(
+            "GPU-batch",
+            0,
+            1_000_000_000,
+            12_000_000_000,
+            Some(0.1),
+            Some(0.1),
+        );
+        load.nvenc_session_count = Some(3);
+        let fits = |count| {
+            select_device(
+                &candidates,
+                &demand_1080p(1_000_000).with_nvenc_sessions(count),
+                std::slice::from_ref(&load),
+                &Pins::none(),
+                PlacementPolicy::default().with_nvenc_ceiling(5),
+            )
+            .is_ok()
+        };
+        assert!(fits(2));
+        assert!(!fits(3));
+        assert!(!fits(usize::MAX));
     }
 
     #[test]

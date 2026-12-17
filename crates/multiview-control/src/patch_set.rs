@@ -64,6 +64,7 @@ pub enum SetReservation {
 #[derive(Debug)]
 struct Record {
     operation_id: OperationId,
+    cell_owners: Vec<String>,
     digest: String,
     principal: String,
     seq: u64,
@@ -146,6 +147,8 @@ pub struct PatchSets {
 /// What a set admission registers for its outcome.
 #[derive(Debug, Clone)]
 pub struct SetMembers {
+    /// Inputs behind named cells at admission, retained across rebinding.
+    pub cell_owners: Vec<String>,
     /// The output API ids of the output members.
     pub outputs: Vec<String>,
     /// Whether the set has a mixer half.
@@ -168,6 +171,16 @@ impl PatchSets {
                 Err(())
             }
         })
+    }
+
+    /// A replay must still cover the original cell owners even after an edit.
+    /// Never authorize a recycled key against the wrong operation.
+    pub(crate) fn cell_owners(&self, key: &str, op: &OperationId) -> Option<Vec<String>> {
+        self.lock()
+            .records
+            .get(key)
+            .filter(|r| r.operation_id == *op)
+            .map(|r| r.cell_owners.clone())
     }
 
     /// Reserve `key` for the body `digest`, charged to `principal`, and
@@ -216,6 +229,7 @@ impl PatchSets {
             key.to_owned(),
             Record {
                 operation_id: op.clone(),
+                cell_owners: members.cell_owners.clone(),
                 digest: digest.to_owned(),
                 principal: principal.to_owned(),
                 seq,
@@ -529,9 +543,33 @@ mod tests {
 
     fn members(outputs: &[&str], with_mixer: bool) -> SetMembers {
         SetMembers {
+            cell_owners: Vec::new(),
             outputs: outputs.iter().map(|s| (*s).to_owned()).collect(),
             mixer: with_mixer,
         }
+    }
+
+    #[test]
+    fn cell_replay_keeps_the_first_owner_and_rejects_recycled_keys() {
+        let sets = PatchSets::default();
+        let mut group = members(&["left", "right"], false);
+        group.cell_owners.push("first".into());
+        let SetReservation::Fresh(op) = sets.reserve("key", "body", "p", &group, Instant::now())
+        else {
+            panic!("fresh")
+        };
+        group.cell_owners.clear();
+        assert!(matches!(
+            sets.reserve("key", "body", "p", &group, Instant::now()),
+            SetReservation::Replay(_)
+        ));
+        assert_eq!(sets.cell_owners("key", &op), Some(vec!["first".to_owned()]));
+        sets.release("key", &op);
+        assert!(matches!(
+            sets.reserve("key", "body", "p", &group, Instant::now()),
+            SetReservation::Fresh(_)
+        ));
+        assert_eq!(sets.cell_owners("key", &op), None);
     }
 
     fn reserve(sets: &PatchSets, key: &str, digest: &str, principal: &str) -> SetReservation {

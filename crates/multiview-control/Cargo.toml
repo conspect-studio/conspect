@@ -380,7 +380,7 @@ moq-transport = ["dep:multiview-moq", "dep:url"]
 # run by the `h3-browser-webtransport` CI job.
 moq-browser-integration = ["moq-transport"]
 "default" = ["openapi"]
-"openapi" = ["dep:utoipa", "dep:utoipa-axum", "dep:utoipa-scalar"]
+"openapi" = ["dep:utoipa", "dep:utoipa-axum", "dep:utoipa-scalar", "multiview-core/openapi"]
 "embed-web" = ["dep:rust-embed", "dep:mime_guess"]
 # Off-by-default SQLite-backed repository. NOT part of the CI-green default
 # build (SQLite license is outside the deny.toml allowlist).

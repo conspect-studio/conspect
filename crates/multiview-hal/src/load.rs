@@ -731,8 +731,8 @@ pub trait LoadSource {
     /// signal (the [`NullLoadPoller`], a vendor that exposes none) cannot pin a
     /// device, so the consumer keeps its default adapter path. The NVIDIA NVML
     /// source overrides this to return the device's PCI bus id, `(vendor,
-    /// device)` pair, name, and CUDA ordinal. Off-hot-path / non-blocking, exactly
-    /// like [`poll`](Self::poll).
+    /// device)` pair, name, and CUDA ordinal. Only call off clock: resolving
+    /// a CUDA ordinal can initialize the driver and block.
     fn device_target(&self, device: &DeviceId) -> Option<GpuTargetInfo> {
         let _ = device;
         None
@@ -981,9 +981,8 @@ mod nvml {
         /// Returns `None` only when the device handle is unavailable or its
         /// identity changed under us (a handle reordering); otherwise a
         /// `GpuTargetInfo` whose individual fields are `None` exactly where NVML
-        /// did not expose that handle — never a fabricated value. The CUDA ordinal
-        /// is the device's NVML enumeration index (the same ordinal libav's `cuda`
-        /// hwdevice addresses), as a string.
+        /// did not expose that handle. Resolve CUDA separately: device order and
+        /// visibility can differ from NVML even on an otherwise idle host.
         #[must_use]
         pub fn device_target(&self, device: &DeviceId) -> Option<GpuTargetInfo> {
             let handle = self.nvml.device_by_index(device.index()).ok()?;
@@ -1007,7 +1006,7 @@ mod nvml {
                     .ok()
                     .map(|info| (info.pci_device_id >> 16) & 0xFFFF),
                 name,
-                cuda_ordinal: Some(device.index().to_string()),
+                cuda_ordinal: multiview_cuda_id::ordinal(device.stable_id()).map(|i| i.to_string()),
             })
         }
 

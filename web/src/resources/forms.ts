@@ -367,14 +367,15 @@ export function captionModesForValue(value: CaptionsMode): readonly CaptionsMode
 
 /** The wall-clock verb (schema `WallClockUse`), plus 'default' = omit. */
 /** When a source starts. */
-export type SourceActivationChoice = 'always_on' | 'on_demand';
+export type SourceActivationChoice = 'default' | 'always_on' | 'automatic' | 'always_active' | 'warm' | 'on_demand';
 
 /** A stored body's activation, reading the legacy `demand.always_on` alias. */
 function activationOf(body: Record<string, unknown>): SourceActivationChoice {
+  if (body.activation === 'warm' || body.activation === 'automatic' || body.activation === 'always_active') return body.activation;
   if (body.activation === 'on_demand') return 'on_demand';
   if (body.activation === 'always_on') return 'always_on';
   const legacy = asRecord(body.demand);
-  return legacy?.always_on === false ? 'on_demand' : 'always_on';
+  return legacy?.always_on === false ? 'on_demand' : legacy?.always_on === true ? 'always_on' : 'default';
 }
 
 export type WallClockChoice = 'default' | 'use' | 'discard';
@@ -455,8 +456,7 @@ export interface SourceFormState {
   /** Wall-clock verb ('default' = no `wallclock` block). */
   readonly wallclock: WallClockChoice;
   /**
-   * When the source starts: 'always_on' (the default; started at boot) or
-   * 'on_demand' (idle until something uses it).
+   * Lifecycle override; default leaves legacy bodies without an activation key.
    */
   readonly activation: SourceActivationChoice;
   /** `auth.secret_ref` ('' = no `auth` block; never a plaintext secret). */
@@ -617,7 +617,7 @@ export function emptySourceForm(): SourceFormState {
     gpuPinVendor: 'nvidia',
     gpuPinStableId: '',
     wallclock: 'default',
-    activation: 'always_on',
+    activation: 'default',
     authSecretRef: '',
     webrtcToken: '',
     webrtcAudio: true,
@@ -881,8 +881,8 @@ export function sourceFormToBody(form: SourceFormState): Record<string, unknown>
   if (form.wallclock !== 'default') {
     body.wallclock = { use: form.wallclock };
   }
-  if (form.activation === 'on_demand') {
-    body.activation = 'on_demand';
+  if (form.activation !== 'default') {
+    body.activation = form.activation;
   }
   const epg = epgBody(form);
   if (epg !== undefined) {

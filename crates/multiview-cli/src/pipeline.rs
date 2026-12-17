@@ -278,10 +278,11 @@ struct StreamPlan {
 }
 
 /// ADR-0108 slice 1, step 1 start-up refusal; the rule itself lives in
-/// Every configured output whose persisted video feed is not Program, as
+/// Direct, library-independent non-Program video feeds, as
 /// `(config id, picture bus)` (#329). A stored-layout feed (slice 3) is
 /// skipped: its body lives in the layouts library, which start-up does not
 /// resolve, so that output starts and stays on Program until a live take.
+/// Cell feeds are resolved separately in [`Pipeline::build_with_library`].
 fn boot_output_feeds(config: &MultiviewConfig) -> Vec<(String, crate::routing_aux::PictureBus)> {
     config
         .output_feeds()
@@ -866,7 +867,7 @@ fn gpu_target_from_info(info: &multiview_hal::GpuTargetInfo) -> multiview_compos
 }
 
 /// The load-aware admission pick for **one** GPU island: the single chosen
-/// device's wgpu compositor target and its CUDA decode/encode ordinal, both
+/// device's wgpu compositor target and its CUDA decode ordinal, both
 /// resolved from the SAME [`Selection`](multiview_hal::Selection).
 ///
 /// This is the affinity-carrying value (ADR-0035 Tier-1 / the GPU-placement
@@ -874,25 +875,60 @@ fn gpu_target_from_info(info: &multiview_hal::GpuTargetInfo) -> multiview_compos
 /// `wgpu_target` (PCI bus id / `(vendor, device)` / name — what the compositor
 /// adapter pick matches on) and `cuda_ordinal` (the selector NVDEC `*_cuvid` /
 /// NVENC `*_nvenc` address a GPU by) both come off the one chosen device's
-/// [`GpuTargetInfo`](multiview_hal::GpuTargetInfo), decode, composite, and encode
-/// physically cannot land on different GPUs — there is exactly one device per
-/// island. When admission names no device, BOTH fields are absent in lockstep, so
-/// every stage keeps its default (the compositor's `HighPerformance` adapter,
-/// NVDEC's default CUDA device).
+/// [`GpuTargetInfo`](multiview_hal::GpuTargetInfo), the admission decision can
+/// target decode and composite together. Encoder allocation is separate.
 #[cfg(feature = "gpu")]
 #[derive(Debug, Clone, Default)]
 struct AdmissionPick {
-    /// The wgpu compositor target pinning the chosen device, or `None` when
-    /// admission named no device (keep the default adapter).
+    /// Only an empty inventory permits legacy unpinned hardware discovery.
+    /// A known rejection or unresolvable device defaults to software.
+    unobserved: bool,
+    /// The wgpu compositor target pinning the chosen device, if resolved.
     wgpu_target: Option<multiview_compositor::GpuTarget>,
     /// The chosen device's CUDA enumeration ordinal (e.g. `Some("1")`) for the
-    /// NVDEC decode + NVENC encode pin, or `None` in lockstep with `wgpu_target`.
+    /// NVDEC decode pin, or `None` when CUDA affinity is unavailable.
     cuda_ordinal: Option<String>,
     /// The chosen device's stable identity — the **island device** every later
     /// runtime decode placement is pinned to (ADR-W018 §7 / ADR-0018: a
     /// runtime add never fragments or migrates the island). `None` in lockstep
     /// with `wgpu_target`.
     device: Option<multiview_hal::DeviceId>,
+}
+
+#[cfg(feature = "gpu")]
+impl AdmissionPick {
+    fn place_renditions(&self, configs: &mut [EncodeConfig]) -> Result<(), PipelineError> {
+        for cfg in configs
+            .iter_mut()
+            .filter(|cfg| cfg.codec_name.ends_with("_nvenc"))
+        {
+            if !self.unobserved && self.cuda_ordinal.is_none() {
+                return Err(PipelineError::Output {
+                    kind: "encode",
+                    reason: format!(
+                        "{} needs a CUDA device but no usable GPU was admitted",
+                        cfg.codec_name
+                    ),
+                });
+            }
+            cfg.cuda_ordinal.clone_from(&self.cuda_ordinal);
+        }
+        Ok(())
+    }
+
+    fn startup_paths(&self) -> (DecodePlacement, Option<multiview_compositor::GpuTarget>) {
+        if self.unobserved {
+            return (
+                DecodePlacement::Default,
+                Some(multiview_compositor::GpuTarget::none()),
+            );
+        }
+        let placement = self
+            .cuda_ordinal
+            .clone()
+            .map_or(DecodePlacement::SoftwareOnly, DecodePlacement::Pinned);
+        (placement, self.wgpu_target.clone())
+    }
 }
 
 /// The running pipeline's pinned **island** (ADR-W018 §7): the device the
@@ -909,12 +945,49 @@ struct LiveIsland {
     device: multiview_hal::DeviceId,
     /// The island device's CUDA enumeration ordinal (stamped onto an admitted
     /// runtime decode so NVDEC co-locates with the compositor). `None` when
-    /// the device resolved no ordinal — then an admit keeps the default CUDA
-    /// device, in lockstep with the startup plans.
+    /// the device resolved no ordinal — then decode is software-only.
     cuda_ordinal: Option<String>,
-    /// The startup island's tile count (the layout's cells) — the base demand
-    /// a runtime add extends by one decode.
-    tile_count: usize,
+    /// Pinned producer plans including reconnects and retiring workers.
+    decoders: Arc<AtomicUsize>,
+    nvenc_renditions: Vec<multiview_hal::TileLoad>,
+}
+
+/// Owned by the ingest plan, never the caller's join handle. A failed spawn,
+/// unwind or normal worker exit releases the booking, but stopping a worker
+/// does not release it while the decoder can still be in use.
+#[cfg(feature = "gpu")]
+struct DecoderSlot(Arc<AtomicUsize>);
+
+#[cfg(feature = "gpu")]
+impl Drop for DecoderSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl LiveIsland {
+    fn decoder_count(&self) -> usize {
+        self.decoders.load(Ordering::Acquire)
+    }
+    fn book_decoder(&self) -> DecoderSlot {
+        self.decoders.fetch_add(1, Ordering::AcqRel);
+        DecoderSlot(Arc::clone(&self.decoders))
+    }
+
+    // Startup books before publication. The single live hub serializes
+    // subsequent admits; concurrent worker exits can only lower the estimate.
+    fn admit_decode(
+        &self,
+        loads: &dyn multiview_hal::LoadSource,
+        width: u32,
+        height: u32,
+        cadence: Rational,
+    ) -> (DecodePlacement, Option<DecoderSlot>) {
+        let placement = select_live_decode_placement(loads, self, width, height, cadence);
+        let slot = matches!(placement, DecodePlacement::Pinned(_)).then(|| self.book_decoder());
+        (placement, slot)
+    }
 }
 
 /// The shared slot `drive_streaming` publishes the pinned [`LiveIsland`] into
@@ -937,28 +1010,13 @@ type LiveIslandSlot = Arc<multiview_framestore::SwapCell<Option<Arc<LiveIsland>>
 /// whole `decode → composite → encode` island. It **never blocks or `.await`s**
 /// on the data plane (inv #1).
 ///
-/// Returns an [`AdmissionPick`] carrying the chosen device's wgpu compositor
-/// target AND its CUDA decode/encode ordinal — both off the SAME selection, so
-/// decode + composite + encode follow one GPU (affinity). When the pick succeeds
-/// AND the chosen device's hardware handles resolve, both fields are populated;
-/// when there is no NVML / no `cuda` feature / no visible GPU / the scorer
-/// rejected every candidate / the chosen device's handles could not be resolved,
-/// **both fields are `None` in lockstep** (the default value) — every failure
-/// mode degrades gracefully to today's behaviour, logged once, never a panic and
-/// never a stalled clock (inv #1/#2). The wgpu target and the CUDA ordinal are
-/// never split: either one chosen device pins both stages, or neither.
+/// Only a lack of inventory permits default hardware discovery. Once a device
+/// is visible, exhausting the addressable candidates selects CPU composition
+/// and software decode. A resolved target without a CUDA ordinal may still
+/// composite when no NVENC key is required but cannot pin hardware decode.
 ///
-/// # NVDEC pinned here; NVENC device-bind is the remaining Tier-2 item
-///
-/// The chosen device's `cuda_ordinal` is plumbed into the NVDEC (`*_cuvid`)
-/// decode open ([`StreamVideoDecoder::new_preferring_hw`] →
-/// `HwDeviceContext::create(Cuda, Some(ordinal))`), so decode co-locates with the
-/// compositor. NVENC (`*_nvenc`) encode currently opens via libav's encoder
-/// context without an explicit `hw_device_ctx` bind, so it uses the default CUDA
-/// device (ordinal 0); binding the encoder context to this same ordinal is the
-/// remaining Tier-2 item (it needs an encoder-side `hw_device_ctx` seam in
-/// `multiview-ffmpeg`'s `VideoEncoder`). Decode + composite — the bulk of the
-/// pipeline — ARE co-located on the one chosen GPU.
+/// Program and independent-rate NVENC keys require a usable ordinal when inventory is
+/// available. Their base and live opens share the same admitted configs.
 #[cfg(feature = "gpu")]
 fn select_admission_pick(
     load_source: &dyn multiview_hal::LoadSource,
@@ -966,14 +1024,9 @@ fn select_admission_pick(
     canvas_h: u32,
     cadence: Rational,
     tile_count: usize,
-    opens_encode_session: bool,
+    nvenc_renditions: &[multiview_hal::TileLoad],
 ) -> AdmissionPick {
-    use multiview_core::pixel::PixelFormat;
-    use multiview_core::traits::BackendKind;
-    use multiview_hal::{
-        select_device, Capability, CostBudget, GpuCandidate, Pins, PipelineDemand, PlacementPolicy,
-        Resolution, Stage, StageCaps, TileLoad,
-    };
+    use multiview_hal::{Resolution, Stage};
 
     let loads = load_source.poll();
     if loads.is_empty() {
@@ -981,112 +1034,79 @@ fn select_admission_pick(
         // keep today's default-adapter behaviour. Not even logged at info — this
         // is the overwhelmingly common, entirely-expected path. Both the wgpu
         // target and the CUDA ordinal stay `None` in lockstep.
-        return AdmissionPick::default();
+        return AdmissionPick {
+            unobserved: true,
+            ..AdmissionPick::default()
+        };
     }
 
     let canvas_res = Resolution::new(canvas_w.max(1), canvas_h.max(1));
-    // A conservative per-engine budget large enough not to gate a typical
-    // multiview on a real GPU; the LIVE 4060-vs-P2000 routing on the contended
-    // box rests on the VRAM headroom gate (the 95%-full 4060 exceeds the 0.85
-    // ceiling) + VRAM-dominant scoring, which need no perf-class table. ADR-0018
-    // makes the hard gates (headroom + capability + NVENC-session) "the real
-    // safety", so this permissive Mpix/s budget is effectively inert and the
-    // headroom/score do the work. A real per-GPU perf-class `CostBudget` table
-    // is future work (not yet built).
-    let budget = CostBudget::new(100_000.0, 100_000.0, 100_000.0);
-
-    // One candidate per visible GPU. We treat each as capable of the whole island
-    // at the canvas resolution in NV12 (the compositor canvas + NVENC are NV12,
-    // inv #5); the headroom + VRAM gates are what actually steer the pick. A
-    // candidate carries its STABLE id from the load snapshot so `select_device`
-    // matches loads to candidates and a pin (future) binds correctly.
-    let cap = |stage: Stage| {
-        Capability::new(
-            BackendKind::Cuda,
-            stage,
-            canvas_res,
-            vec![PixelFormat::Nv12],
-        )
-    };
-    let candidates: Vec<GpuCandidate> = loads
-        .iter()
-        .map(|load| GpuCandidate {
-            device_id: load.device_id.clone(),
-            stage_caps: StageCaps::new(
-                cap(Stage::Decode),
-                cap(Stage::Composite),
-                cap(Stage::Encode),
-            ),
-            budget,
-        })
-        .collect();
-
-    // Demand: the canvas at the output cadence, NV12, a small per-tile decode +
-    // the composite + the single encode rendition. `predicted_pool_bytes = 0`
-    // leaves the VRAM gate to the headroom ceiling (we do not yet model the exact
-    // pool footprint here — a conservative-but-safe choice that never over-rejects
-    // a roomy GPU; the headroom ceiling still rejects a near-full one).
-    let mut tile_loads: Vec<TileLoad> = Vec::with_capacity(tile_count + 2);
-    for _ in 0..tile_count.max(1) {
-        tile_loads.push(TileLoad::new(Stage::Decode, canvas_res));
-    }
-    tile_loads.push(TileLoad::new(Stage::Composite, canvas_res));
-    tile_loads.push(TileLoad::new(Stage::Encode, canvas_res));
-    let demand = PipelineDemand::new(
-        cadence,
-        tile_loads,
-        canvas_res,
-        PixelFormat::Nv12,
-        0,
-        opens_encode_session,
+    let candidates = crate::placement::build_candidates(&loads, canvas_res);
+    let demand = crate::placement::build_demand(cadence, canvas_res, tile_count, nvenc_renditions);
+    tracing::info!(
+        tile_count,
+        nvenc_sessions = nvenc_renditions.len(),
+        nvenc_mpps = demand.stage_load_mpps(Stage::Encode),
+        estimated_nv12_bytes = demand.predicted_pool_bytes(),
+        "startup GPU admission: canvas-based payload estimate"
     );
 
-    // Ask the scorer for the single least-contended GPU that can host the whole
-    // island. A reject (no fit / all over the headroom ceiling) → fall back to
-    // the default adapter / CPU, logged, never a stall (inv #1).
-    let selection = match select_device(
-        &candidates,
-        &demand,
+    choose_addressable_island(
+        load_source,
+        candidates,
         &loads,
-        &Pins::none(),
-        PlacementPolicy::default(),
-    ) {
-        Ok(selection) => selection,
-        Err(reason) => {
-            tracing::warn!(
-                ?reason,
-                "load-aware admission found no single GPU to host the pipeline; \
-                 falling back to the default adapter / CPU (inv #1: never stalls)"
-            );
+        &demand,
+        !nvenc_renditions.is_empty(),
+    )
+}
+
+/// Startup only: no device has been pinned or opened yet. Resolve handles
+/// lazily for score winners, never for a rejected GPU. A masked UUID is not
+/// an empty inventory. Remove it and reapply every gate to the same snapshot;
+/// never borrow a different card's ordinal or move an already running island.
+#[cfg(feature = "gpu")]
+fn choose_addressable_island(
+    load_source: &dyn multiview_hal::LoadSource,
+    mut candidates: Vec<multiview_hal::GpuCandidate>,
+    loads: &[multiview_hal::DeviceLoad],
+    demand: &multiview_hal::PipelineDemand,
+    needs_cuda: bool,
+) -> AdmissionPick {
+    use multiview_hal::{select_device, Pins, PlacementPolicy};
+    let (selection, info, target) = loop {
+        let selection = match select_device(
+            &candidates,
+            demand,
+            loads,
+            &Pins::none(),
+            PlacementPolicy::default(),
+        ) {
+            Ok(selection) => selection,
+            Err(reason) => {
+                tracing::warn!(
+                    ?reason,
+                    needs_cuda,
+                    "no addressable GPU fits the pipeline; refusing hardware placement"
+                );
+                return AdmissionPick::default();
+            }
+        };
+        if let Some(info) = load_source.device_target(&selection.device) {
+            let target = gpu_target_from_info(&info);
+            if target.is_some() && (!needs_cuda || info.cuda_ordinal.is_some()) {
+                break (selection, info, target);
+            }
+        }
+        tracing::warn!(
+            stable_id = selection.device.stable_id(),
+            needs_cuda,
+            "excluding unaddressable startup GPU from island placement"
+        );
+        candidates.retain(|candidate| candidate.device_id != selection.device);
+        if candidates.is_empty() {
             return AdmissionPick::default();
         }
     };
-
-    // Resolve the chosen device's hardware-addressing handles so wgpu can pin it
-    // AND NVDEC/NVENC can share its CUDA ordinal — both off the SAME selection
-    // (affinity). If they cannot be resolved, fall back to the default adapter +
-    // default CUDA device rather than pin blindly (both `None`, in lockstep).
-    let Some(info) = load_source.device_target(&selection.device) else {
-        tracing::warn!(
-            device_index = selection.device.index(),
-            "load-aware admission chose a GPU but could not resolve its hardware \
-             handles; falling back to the default adapter + default CUDA device"
-        );
-        return AdmissionPick::default();
-    };
-    let target = gpu_target_from_info(&info);
-    if !target.is_some() {
-        tracing::warn!(
-            device_index = selection.device.index(),
-            "load-aware admission chose a GPU but its hardware handles were empty; \
-             falling back to the default adapter + default CUDA device"
-        );
-        return AdmissionPick::default();
-    }
-    // The ONE chosen device feeds both stages: its PCI handles pin the wgpu
-    // compositor, its CUDA ordinal pins NVDEC decode (and is the NVENC pin once
-    // the encoder device-bind seam lands). Decode + composite + encode therefore
-    // resolve to one physical GPU — they cannot diverge.
     tracing::info!(
         device_index = selection.device.index(),
         stable_id = selection.device.stable_id(),
@@ -1094,11 +1114,10 @@ fn select_admission_pick(
         cuda_ordinal = ?info.cuda_ordinal,
         name = ?info.name,
         score = selection.score,
-        "load-aware admission: pinning the whole pipeline (decode + composite + \
-         encode) to the least-contended GPU (ADR-0035 Tier-1; NVENC device-bind \
-         is the remaining Tier-2 item)"
+        "load-aware admission: selected compositor target; hardware decode requires a CUDA ordinal"
     );
     AdmissionPick {
+        unobserved: false,
         wgpu_target: Some(target),
         cuda_ordinal: info.cuda_ordinal,
         device: Some(selection.device),
@@ -1116,7 +1135,7 @@ fn select_admission_pick(
 ///   — operator-pins-always-win — which would defeat the §7 reject →
 ///   software-decode ladder, so the implementation restricts the candidate set
 ///   instead: identical never-fragment guarantee, headroom still gates.)
-/// * the demand is the island's current tile set **plus** the new decode
+/// * the demand is the pinned producer population **plus** the new decode
 ///   (`TileLoad::new(Decode, …)`), re-polling NVML at decision time. The
 ///   demand opens **no** new encode session (the island's NVENC session is
 ///   already open and counted in the *measured* snapshot — modelling it again
@@ -1132,8 +1151,8 @@ fn select_admission_pick(
 /// which here is fragmentation/overcommit — the compositor island is *already*
 /// pinned at runtime, so an un-pinnable (no-ordinal) admit cannot co-locate
 /// NVDEC with it and must fall to software, not the default GPU. (`Default` is
-/// correct only at startup, where nothing is pinned yet.) The island is never
-/// overcommitted or fragmented and the output never falters (inv #1).
+/// correct only at startup, where nothing is pinned yet.) This sampled gate
+/// does not guarantee decoder throughput or reserve driver allocations.
 ///
 /// Runs on the hub worker thread only (it polls NVML) — never on the clock.
 #[cfg(feature = "gpu")]
@@ -1144,17 +1163,8 @@ fn select_live_decode_placement(
     canvas_h: u32,
     cadence: Rational,
 ) -> DecodePlacement {
-    use multiview_core::pixel::PixelFormat;
-    use multiview_core::traits::BackendKind;
-    use multiview_hal::{
-        select_device, Capability, CostBudget, GpuCandidate, Pins, PipelineDemand, PlacementPolicy,
-        Resolution, Stage, StageCaps, TileLoad,
-    };
+    use multiview_hal::Resolution;
 
-    // Fresh measured load at decision time (the ADR-W018 §7 re-poll): a
-    // removed source's NVDEC/VRAM consumption has already vanished from these
-    // counters when its decoder closed — the measured-load model needs no
-    // booking ledger to return budget.
     let loads = load_source.poll();
     let Some(island_load) = loads.iter().find(|l| l.device_id == island.device) else {
         tracing::warn!(
@@ -1167,92 +1177,42 @@ fn select_live_decode_placement(
     };
 
     let canvas_res = Resolution::new(canvas_w.max(1), canvas_h.max(1));
-    // The same conservative per-engine budget the startup admission uses. The
-    // per-engine Mpix/s budget is intentionally permissive: ADR-0018 makes the
-    // VRAM-headroom hard gate + VRAM-dominant score the real safety net ("hard
-    // gates are the real safety"), so this Mpix/s budget does not gate a typical
-    // multiview on a real GPU — a real per-GPU perf-class budget table is future
-    // work, not yet built. KNOWN RESIDUAL (disclosed): a VRAM-roomy but
-    // decode-engine-saturated GPU passes both this budget and the headroom gate,
-    // so a live add CAN be admitted onto a GPU that cannot sustain another
-    // decode. That is acceptable for this ship: the never-off-air contract holds
-    // (an over-subscribed decode degrades the NEW tile, never the program — the
-    // output clock samples last-good, inv #1/#2) and invariant #9's closed-loop
-    // degradation sheds the cheapest tile if the saturation bites.
-    let budget = CostBudget::new(100_000.0, 100_000.0, 100_000.0);
-    let cap = |stage: Stage| {
-        Capability::new(
-            BackendKind::Cuda,
-            stage,
-            canvas_res,
-            vec![PixelFormat::Nv12],
-        )
-    };
-    // ONE candidate: the island device. select_device physically cannot name
-    // another GPU — the affinity hard constraint by construction.
-    let candidates = vec![GpuCandidate {
-        device_id: island_load.device_id.clone(),
-        stage_caps: StageCaps::new(
-            cap(Stage::Decode),
-            cap(Stage::Composite),
-            cap(Stage::Encode),
-        ),
-        budget,
-    }];
+    // All still-booked producers plus this new decode. No additional encoder session.
+    let existing = island.decoder_count();
+    let demand = crate::placement::live_decode_demand(
+        cadence,
+        canvas_res,
+        existing,
+        &island.nvenc_renditions,
+    );
+    tracing::info!(
+        island = island.device.stable_id(),
+        booked_decoders = existing,
+        estimated_nv12_bytes = demand.predicted_pool_bytes(),
+        "live GPU admission: incremental canvas-based payload estimate"
+    );
 
-    // Demand: the island's current tile set PLUS the new decode. The +2 covers
-    // the island's composite + encode loads, exactly as the startup demand
-    // models them. `opens_encode_session = false`: no NEW session is opened by
-    // a decode-only add (the running session is in the measured snapshot).
-    let mut tile_loads: Vec<TileLoad> = Vec::with_capacity(island.tile_count.saturating_add(3));
-    for _ in 0..island.tile_count.max(1) {
-        tile_loads.push(TileLoad::new(Stage::Decode, canvas_res));
+    if !crate::placement::live_add_fits(island_load, canvas_res, &demand) {
+        tracing::warn!(
+            island = island.device.stable_id(),
+            "live decode: insufficient measured headroom; using software"
+        );
+        return DecodePlacement::SoftwareOnly;
     }
-    tile_loads.push(TileLoad::new(Stage::Decode, canvas_res)); // the new source
-    tile_loads.push(TileLoad::new(Stage::Composite, canvas_res));
-    tile_loads.push(TileLoad::new(Stage::Encode, canvas_res));
-    let demand = PipelineDemand::new(cadence, tile_loads, canvas_res, PixelFormat::Nv12, 0, false);
-
-    match select_device(
-        &candidates,
-        &demand,
-        &loads,
-        &Pins::none(),
-        PlacementPolicy::default(),
-    ) {
-        Ok(selection) => {
-            if let Some(ordinal) = island.cuda_ordinal.clone() {
-                tracing::info!(
-                    island = island.device.stable_id(),
-                    cuda_ordinal = %ordinal,
-                    score = selection.score,
-                    "live decode placement: admitted onto the running island device \
-                     (NVDEC co-located, ADR-W018 §7)"
-                );
-                DecodePlacement::Pinned(ordinal)
-            } else {
-                // Admitted by budget/headroom, but the island device resolved
-                // no CUDA ordinal — on the LIVE path the compositor island is
-                // already pinned, so an un-pinnable decode cannot co-locate and
-                // `Default` (libav's default device) would fragment/overcommit.
-                // Fail closed to software for this one source (ADR-W018 §7).
-                tracing::warn!(
-                    island = island.device.stable_id(),
-                    score = selection.score,
-                    "live decode placement: admitted but the island resolved no \
-                     CUDA ordinal; FORCING software decode for this source (the \
-                     default device would fragment/overcommit the pinned island)"
-                );
-                DecodePlacement::SoftwareOnly
-            }
+    // NVML identity alone does not prove which process-local CUDA ordinal
+    // currently names this UUID. Never silently follow a changed mapping.
+    let current = load_source
+        .device_target(&island_load.device_id)
+        .and_then(|info| info.cuda_ordinal);
+    match current {
+        Some(ordinal) if island.cuda_ordinal.as_ref() == Some(&ordinal) => {
+            tracing::info!(island=island.device.stable_id(),cuda_ordinal=%ordinal,"live decode: admitted onto the running island");
+            DecodePlacement::Pinned(ordinal)
         }
-        Err(reason) => {
+        _ => {
             tracing::warn!(
                 island = island.device.stable_id(),
-                ?reason,
-                "live decode placement REJECTED for this source: its decoder \
-                 open is FORCED to software (the island is never overcommitted \
-                 and never fragmented; the output never falters — ADR-W018 §7)"
+                "live decode: CUDA ordinal absent or changed; using software"
             );
             DecodePlacement::SoftwareOnly
         }
@@ -1317,6 +1277,11 @@ mod admission_target_tests {
         }
     }
 
+    const HD_ENCODER: multiview_hal::TileLoad = multiview_hal::TileLoad::new(
+        multiview_hal::Stage::Encode,
+        multiview_hal::Resolution::HD1080,
+    );
+
     #[test]
     fn no_visible_gpu_falls_back_to_none_in_lockstep() {
         // The NullLoadPoller (the GPU-free / no-NVML host — the dev container, CI)
@@ -1332,7 +1297,7 @@ mod admission_target_tests {
             1080,
             Rational::new(30, 1),
             4,
-            true, // opens an NVENC session
+            &[HD_ENCODER], // opens an NVENC session
         );
         assert!(
             pick.wgpu_target.is_none(),
@@ -1341,6 +1306,152 @@ mod admission_target_tests {
         assert!(
             pick.cuda_ordinal.is_none(),
             "no visible GPU → NVDEC keeps its default CUDA device (None)"
+        );
+    }
+
+    #[test]
+    fn startup_rejection_cannot_reopen_a_denied_gpu_via_defaults() {
+        struct Visible(bool);
+        impl LoadSource for Visible {
+            fn poll(&self) -> Vec<DeviceLoad> {
+                // Either the overloaded device alone, or an admissible device
+                // whose hardware handles cannot be resolved by this poller.
+                let mut loads = FakeTwoGpu.poll();
+                loads.truncate(if self.0 { 1 } else { 2 });
+                loads
+            }
+        }
+        let paths = |source: &dyn LoadSource| {
+            select_admission_pick(source, 1920, 1080, Rational::new(30, 1), 4, &[HD_ENCODER])
+                .startup_paths()
+        };
+        let (blind, adapter) = paths(&NullLoadPoller::new());
+        assert_eq!(blind, super::DecodePlacement::Default);
+        assert!(!adapter.unwrap().is_some());
+        for source in [Visible(true), Visible(false)] {
+            let (decode, adapter) = paths(&source);
+            assert!(
+                adapter.is_none(),
+                "must not select HighPerformance after rejection"
+            );
+            assert_eq!(decode, super::DecodePlacement::SoftwareOnly);
+            assert_eq!(super::decoder_open_args(&decode, None), (false, None));
+        }
+        let (decode, adapter) = paths(&FakeTwoGpu);
+        assert_eq!(decode, super::DecodePlacement::Pinned("1".into()));
+        assert_eq!(
+            adapter.unwrap().pci_bus_id.as_deref(),
+            Some(FakeTwoGpu::GPU1_BUS)
+        );
+    }
+
+    #[test]
+    fn masked_leader_yields_to_a_fitting_visible_nvenc_island_only_at_startup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Masked {
+            polls: AtomicUsize,
+            saturated: bool,
+        }
+        impl LoadSource for Masked {
+            fn poll(&self) -> Vec<DeviceLoad> {
+                assert_eq!(
+                    self.polls.fetch_add(1, Ordering::Relaxed),
+                    0,
+                    "one snapshot per decision"
+                );
+                let mut loads = FakeTwoGpu.poll();
+                loads[0].vram_used_bytes = Some(0);
+                if self.saturated {
+                    loads[1].vram_used_bytes = loads[1].vram_total_bytes;
+                }
+                loads
+            }
+            fn device_target(&self, device: &DeviceId) -> Option<GpuTargetInfo> {
+                let mut target = FakeTwoGpu.device_target(device)?;
+                // The only CUDA-visible card is NVML index 1, renumbered to 0.
+                target.cuda_ordinal =
+                    (device.stable_id() == FakeTwoGpu::GPU1_UUID).then(|| "0".into());
+                Some(target)
+            }
+        }
+        let choose = |saturated, keys: &[multiview_hal::TileLoad]| {
+            select_admission_pick(
+                &Masked {
+                    polls: AtomicUsize::new(0),
+                    saturated,
+                },
+                1920,
+                1080,
+                Rational::new(30, 1),
+                4,
+                keys,
+            )
+        };
+        let pick = choose(false, &[HD_ENCODER]);
+        assert_eq!(
+            pick.device.as_ref().map(DeviceId::stable_id),
+            Some(FakeTwoGpu::GPU1_UUID)
+        );
+        assert_eq!(pick.cuda_ordinal.as_deref(), Some("0"));
+        assert_eq!(
+            pick.wgpu_target.unwrap().pci_bus_id.as_deref(),
+            Some(FakeTwoGpu::GPU1_BUS)
+        );
+        let rejected = choose(true, &[HD_ENCODER]);
+        assert!(!rejected.unobserved && rejected.device.is_none());
+        let composite = choose(false, &[]);
+        assert_eq!(composite.device.unwrap().stable_id(), FakeTwoGpu::GPU0_UUID);
+        assert!(composite.cuda_ordinal.is_none());
+    }
+
+    #[test]
+    fn startup_pins_nvenc_even_when_primary_codec_is_software() {
+        let mut configs = vec![super::EncodeConfig::mpeg2(320, 240); 3];
+        configs[1].codec_name = "hevc_nvenc".into();
+        configs[2].codec_name = "h264_nvenc".into();
+        let pick = select_admission_pick(
+            &FakeTwoGpu,
+            1920,
+            1080,
+            Rational::new(30, 1),
+            4,
+            &[HD_ENCODER],
+        );
+        pick.place_renditions(&mut configs).unwrap();
+        assert_eq!(configs[0].cuda_ordinal, None);
+        for cfg in &configs[1..] {
+            assert_eq!(cfg.cuda_ordinal.as_deref(), Some("1"));
+        }
+    }
+
+    #[test]
+    fn startup_refuses_unplaced_nvenc_but_keeps_unobserved_and_software_paths() {
+        let mut configs = [super::EncodeConfig::mpeg2(320, 240)];
+        let denied = super::AdmissionPick::default();
+        denied.place_renditions(&mut configs).unwrap();
+        configs[0].codec_name = "hevc_nvenc".into();
+        let blind = select_admission_pick(
+            &NullLoadPoller::new(),
+            1920,
+            1080,
+            Rational::new(30, 1),
+            4,
+            &[HD_ENCODER],
+        );
+        blind.place_renditions(&mut configs).unwrap();
+        assert!(configs[0].cuda_ordinal.is_none());
+        assert!(denied.place_renditions(&mut configs).is_err());
+    }
+
+    #[test]
+    fn startup_compositor_target_without_cuda_ordinal_never_opens_default_nvdec() {
+        let mut pick = select_admission_pick(&FakeTwoGpu, 1920, 1080, Rational::new(30, 1), 4, &[]);
+        pick.cuda_ordinal = None;
+        let (decode, target) = pick.startup_paths();
+        assert_eq!(decode, super::DecodePlacement::SoftwareOnly);
+        assert_eq!(
+            target.unwrap().pci_bus_id.as_deref(),
+            Some(FakeTwoGpu::GPU1_BUS)
         );
     }
 
@@ -1361,7 +1472,7 @@ mod admission_target_tests {
             1080,
             Rational::new(30, 1),
             4,
-            true, // opens an NVENC session
+            &[HD_ENCODER], // opens an NVENC session
         );
 
         let target = pick
@@ -1435,7 +1546,8 @@ mod admission_target_tests {
         LiveIsland {
             device: DeviceId::new(Vendor::Nvidia, uuid, index),
             cuda_ordinal: Some(ordinal.to_owned()),
-            tile_count: 4,
+            decoders: std::sync::Arc::new(super::AtomicUsize::new(4)),
+            nvenc_renditions: vec![HD_ENCODER],
         }
     }
 
@@ -1446,8 +1558,27 @@ mod admission_target_tests {
         LiveIsland {
             device: DeviceId::new(Vendor::Nvidia, uuid, index),
             cuda_ordinal: None,
-            tile_count: 4,
+            decoders: std::sync::Arc::new(super::AtomicUsize::new(4)),
+            nvenc_renditions: vec![HD_ENCODER],
         }
+    }
+
+    #[test]
+    fn dynamic_nvenc_requires_the_same_device_and_fresh_headroom() {
+        let mut cfg = super::EncodeConfig::mpeg2(1920, 1080);
+        cfg.codec_name = "h264_nvenc".into();
+        cfg.cuda_ordinal = Some("1".into());
+        let idle = island(FakeTwoGpu::GPU1_UUID, 1, "1");
+        let hot = island(FakeTwoGpu::GPU0_UUID, 0, "0");
+        assert!(super::check_live_encoder(&cfg, &idle, &FakeTwoGpu).is_ok());
+        assert!(super::check_live_encoder(&cfg, &idle, &NullLoadPoller::new()).is_err());
+        cfg.cuda_ordinal = Some("0".into());
+        assert!(super::check_live_encoder(&cfg, &idle, &FakeTwoGpu).is_err());
+        assert!(super::check_live_encoder(&cfg, &hot, &FakeTwoGpu).is_err());
+        cfg.cuda_ordinal = None;
+        assert!(super::check_live_encoder(&cfg, &idle, &FakeTwoGpu).is_err());
+        cfg.codec_name = "mpeg2video".into();
+        assert!(super::check_live_encoder(&cfg, &hot, &NullLoadPoller::new()).is_ok());
     }
 
     #[test]
@@ -1475,6 +1606,94 @@ mod admission_target_tests {
             (false, None),
             "the un-pinnable admit's decoder open must not WANT hardware at all"
         );
+    }
+
+    #[test]
+    fn live_decode_placement_prices_only_the_incremental_surface() {
+        struct Limited(u64);
+        impl LoadSource for Limited {
+            fn device_target(&self, device: &DeviceId) -> Option<GpuTargetInfo> {
+                FakeTwoGpu.device_target(device)
+            }
+            fn poll(&self) -> Vec<DeviceLoad> {
+                let mut loads = FakeTwoGpu.poll();
+                for gpu in &mut loads {
+                    gpu.vram_total_bytes = Some(self.0);
+                    gpu.vram_used_bytes = Some(0);
+                }
+                loads
+            }
+        }
+        let place = |free| {
+            super::select_live_decode_placement(
+                &Limited(free),
+                &island(FakeTwoGpu::GPU1_UUID, 1, "1"),
+                1920,
+                1080,
+                Rational::new(25, 1),
+            )
+        };
+        // One incremental HD NV12 surface must leave 15% headroom. A
+        // second surface or the startup population would exceed this budget.
+        assert_eq!(place(3_660_000), super::DecodePlacement::Pinned("1".into()));
+        assert_eq!(place(3_659_000), super::DecodePlacement::SoftwareOnly);
+        assert_eq!(place(3_110_400), super::DecodePlacement::SoftwareOnly);
+        assert_eq!(place(3_110_399), super::DecodePlacement::SoftwareOnly);
+    }
+
+    #[test]
+    fn live_decode_population_tracks_overlapping_workers_not_spawn_history() {
+        let gpu = island(FakeTwoGpu::GPU1_UUID, 1, "1");
+        let admit = || gpu.admit_decode(&FakeTwoGpu, 1920, 1080, Rational::new(25, 1));
+        let (first, a) = admit();
+        let (_, b) = admit();
+        assert_eq!(first, super::DecodePlacement::Pinned("1".into()));
+        assert_eq!(gpu.decoder_count(), 6);
+        let (fallback, none) = gpu.admit_decode(&NullLoadPoller, 1920, 1080, Rational::new(25, 1));
+        assert_eq!(fallback, super::DecodePlacement::SoftwareOnly);
+        assert!(none.is_none());
+        assert_eq!(gpu.decoder_count(), 6);
+        let worker = std::thread::spawn(move || drop(a));
+        worker.join().expect("producer exit");
+        assert_eq!(gpu.decoder_count(), 5);
+        drop(b);
+        assert_eq!(gpu.decoder_count(), 4);
+    }
+
+    #[test]
+    fn live_decode_rechecks_cuda_identity_and_memory_before_pinning() {
+        struct Changed {
+            ordinal: Option<&'static str>,
+            memory: bool,
+        }
+        impl LoadSource for Changed {
+            fn poll(&self) -> Vec<DeviceLoad> {
+                let mut loads = FakeTwoGpu.poll();
+                if !self.memory {
+                    loads[1].vram_used_bytes = None;
+                }
+                loads
+            }
+            fn device_target(&self, device: &DeviceId) -> Option<GpuTargetInfo> {
+                let mut target = FakeTwoGpu.device_target(device)?;
+                target.cuda_ordinal = self.ordinal.map(str::to_owned);
+                Some(target)
+            }
+        }
+        for (ordinal, memory) in [(Some("0"), true), (None, true), (Some("1"), false)] {
+            let placement = super::select_live_decode_placement(
+                &Changed { ordinal, memory },
+                &island(FakeTwoGpu::GPU1_UUID, 1, "1"),
+                1920,
+                1080,
+                Rational::new(25, 1),
+            );
+            assert_eq!(
+                placement,
+                super::DecodePlacement::SoftwareOnly,
+                "{ordinal:?}, measured={memory}"
+            );
+        }
     }
 
     #[test]
@@ -1635,7 +1854,8 @@ segment_ms = 1000
             }),
         };
 
-        let placement = spawner.decode_placement_for("live1");
+        let (placement, slot) = spawner.decode_placement_for("live1");
+        assert!(slot.is_none());
         assert_eq!(
             placement,
             super::DecodePlacement::SoftwareOnly,
@@ -2077,6 +2297,19 @@ path = "/tmp/output-feed-guard/index.m3u8"
 codec = "mpeg2video"
 segment_ms = 1000
 "##;
+
+    #[test]
+    fn boot_refuses_an_unresolved_cell_instead_of_showing_program() {
+        let config = MultiviewConfig::load_from_toml(&format!(
+            "{DOC}\n[[routing.output]]\noutput = \"o\"\nvideo = {{ cell = {{ layout = \"wall\", cell = \"c\" }} }}\n"
+        )).expect("parses");
+        config.validate().expect("valid logical address");
+        let error = super::Pipeline::build(&config)
+            .err()
+            .expect("no accepted library")
+            .to_string();
+        assert!(error.contains("requires live layout resolution"), "{error}");
+    }
 
     /// #329: behaviour intentionally changed. A source feed is now accepted at
     /// start-up (the engine starts on Program and takes it live as a boot
@@ -3017,6 +3250,8 @@ struct IngestPlan {
     /// different GPU). Consumed by [`open_and_stream`] → [`decoder_open_args`]
     /// → [`StreamVideoDecoder::new_preferring_hw`].
     decode_placement: DecodePlacement,
+    #[cfg(feature = "gpu")]
+    decoder_slot: Option<DecoderSlot>,
     /// The shared WHIP publisher rendezvous (ADR-T014), present only for a
     /// `webrtc` source under `webrtc-native`: [`drive_webrtc`] samples this
     /// registry for the source's connected publisher (the negotiated RTP ring).
@@ -3256,6 +3491,21 @@ impl Pipeline {
         config: &MultiviewConfig,
         player_state: Option<&Path>,
     ) -> Result<Self, PipelineError> {
+        Self::build_with_library(config, player_state, &[])
+    }
+
+    /// Build with the selected boot candidate's immutable library snapshot.
+    ///
+    /// # Errors
+    /// As [`Self::build_with_player_state`], including refusal of any cell
+    /// route that cannot be resolved before reserving engine resources.
+    pub fn build_with_library(
+        config: &MultiviewConfig,
+        player_state: Option<&Path>,
+        library: &[multiview_control::repository::Layout],
+    ) -> Result<Self, PipelineError> {
+        let owners = multiview_control::boot_model::output_cell_owners(config, library)
+            .map_err(|e| PipelineError::Engine(e.to_string()))?;
         // #317: a failed build may already have reserved live lifecycle
         // epochs/anchor slots/fetch registrations for its sources
         // (process-wide registries). Release ONLY the ids this build created
@@ -3275,7 +3525,23 @@ impl Pipeline {
                 }
             }
         }
-        built
+        built.map(|mut pipeline| {
+            if !owners.is_empty() {
+                // A single snapshot fence for every consumer of this revision.
+                let revision = multiview_control::output_routing::next_layout_revision();
+                for (id, address, input) in owners {
+                    let binding = multiview_control::output_routing::CellBinding {
+                        address: Arc::new(address),
+                        input,
+                        revision,
+                    };
+                    pipeline
+                        .boot_output_feeds
+                        .push((id, crate::routing_aux::PictureBus::Cell(binding)));
+                }
+            }
+            pipeline
+        })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3402,12 +3668,14 @@ impl Pipeline {
         // consumer needs at boot are built below. Every other configured source
         // gets a catalogue entry (one empty store) and costs nothing until a
         // consumer leases it: no probe, no plan, no thread, no connection.
-        let boot_demand = crate::source_demand::startup_demand(
+        let demand_config = crate::source_demand::demand_config(config);
+        let boot_demand = crate::source_demand::startup_demand_with_policy(
             config,
             layout
                 .cells
                 .iter()
                 .filter_map(|cell| cell.source.as_deref()),
+            demand_config.automatic,
         );
         let wants = |id: &str| boot_demand.get(id).map_or(Rails::NONE, |d| d.rails);
 
@@ -3722,9 +3990,7 @@ impl Pipeline {
             // drive_streaming (subsequent slice); `None` keeps the muxer
             // single-stream so the existing run output is unchanged.
             audio: None,
-            // NVENC device-affinity pin (Tier-2 P1a): `None` until the admission
-            // pick threads the chosen ordinal in (separate integration); behaviour
-            // is unchanged from before the seam existed.
+            // The GPU startup decision stamps distinct rendition keys later.
             cuda_ordinal: None,
             color: Some(multiview_core::color::ColorInfo {
                 primaries: multiview_core::color::ColorPrimaries::Bt709,
@@ -4068,14 +4334,13 @@ impl Pipeline {
                 );
             }
         }
-        let demand_config = crate::source_demand::demand_config(config);
         let boot_pins: Vec<(String, Vec<crate::source_demand::StandingPin>)> = config
             .sources
             .iter()
             .map(|source| {
                 (
                     source.id.clone(),
-                    crate::source_demand::standing_pins(source),
+                    crate::source_demand::standing_pins(source, demand_config.automatic),
                 )
             })
             .filter(|(_, pins)| !pins.is_empty())
@@ -4338,11 +4603,16 @@ impl Pipeline {
         &self.boot_rails
     }
 
-    /// The number of layout tiles (cells) the canvas composites — the decode-stage
-    /// demand magnitude the placement controller admits against (GPU-5c).
+    /// The number of layout tiles (cells) the canvas composites.
     #[must_use]
     pub fn tile_count(&self) -> usize {
         self.layout.cells.len()
+    }
+
+    /// Number of planned picture producers at startup, before ingest launches.
+    #[must_use]
+    pub fn boot_picture_count(&self) -> usize {
+        self.ingest_plans.len()
     }
 
     /// The output canvas resolution (the placement controller's per-stage demand
@@ -4355,11 +4625,29 @@ impl Pipeline {
         )
     }
 
-    /// Whether this run's encode opens an NVENC session (the session-ceiling gate
-    /// applies in placement admission, GPU-5c).
+    #[cfg(feature = "gpu")]
+    fn place_boot_encoders(&mut self, pick: &AdmissionPick) -> Result<(), PipelineError> {
+        pick.place_renditions(&mut self.rendition_configs)?;
+        for lane in &mut self.rate_outputs {
+            pick.place_renditions(std::slice::from_mut(&mut lane.encode))?;
+        }
+        Ok(())
+    }
+
+    /// Base encoder keys are already deduplicated across output bindings.
+    /// Equal geometry with different codecs, bitrates or fits still costs two.
     #[must_use]
-    pub fn opens_encode_session(&self) -> bool {
-        self.encoder.name.ends_with("_nvenc")
+    pub fn nvenc_renditions(&self) -> Vec<multiview_hal::TileLoad> {
+        self.rendition_configs
+            .iter()
+            // Rate lanes each open an independent session even at equal sizes.
+            .chain(self.rate_outputs.iter().map(|lane| &lane.encode))
+            .filter(|cfg| cfg.codec_name.ends_with("_nvenc"))
+            .map(|cfg| {
+                let size = multiview_hal::Resolution::new(cfg.width, cfg.height);
+                multiview_hal::TileLoad::encode_at(size, cfg.cadence)
+            })
+            .collect()
     }
 
     /// The per-media-player transport mailboxes (ADR-0057 / ADR-0097), keyed by
@@ -4472,8 +4760,8 @@ impl Pipeline {
 
     /// The run's subtitle-slot sampler (slice F #345). The resolver reads, per
     /// slot source and tick, the source's caption store at the picture the
-    /// compositor latches for that tick (`peek_at_with_source_time`: the
-    /// same selection, without moving the store's prune watermark) and the
+    /// compositor latched for that tick (slot-only sources peek without
+    /// moving the store's prune watermark) and the
     /// cue store's text cue for that picture's generation, projected to
     /// bounded text without cloning the cue. Lock-free reads only; it runs on the bake consumer, never the output clock. A source
     /// with no caption store (or a build without captions) yields no cues.
@@ -4501,27 +4789,31 @@ impl Pipeline {
             })
             .collect();
         #[cfg(feature = "overlay")]
-        let resolve: crate::subtitle_slots::CueResolver = {
+        let resolve: crate::subtitle_slots::SampleResolver = {
             let captions = Arc::clone(&self.live_caption_stores);
             let cursors = Arc::clone(&self.caption_display_times);
-            Box::new(move |id: &str, now: MediaTime| {
+            Box::new(move |id: &str, now: MediaTime, selected| {
                 let store = captions.load().get(id).cloned()?;
-                let picture = stores(id)?.peek_at_with_source_time(now)?;
-                // #526: a slot-only source (no cell) gets its rendition
-                // reader's cursor from here, off the output clock. One
-                // lock-free load, and a store only when the picture changed.
-                publish_cursor(&cursors, id, picture);
+                let picture = if let Some(time) = selected {
+                    // The clock already published this cursor. A delayed baker
+                    // must not rewind it to an older picture.
+                    time
+                } else {
+                    let time = stores(id)?.peek_at_with_source_time(now)?;
+                    publish_cursor(&cursors, id, time);
+                    time
+                };
                 // Borrow-and-project (ABU-1/INV-1): bounded text only, a
                 // bitmap cue is skipped without copying its pixels.
-                crate::subtitle_slots::text_cue_lines(&store, picture.pts, picture.generation)
+                crate::subtitle_slots::text_cue_sample(&store, picture.pts, picture.generation)
             })
         };
         #[cfg(not(feature = "overlay"))]
-        let resolve: crate::subtitle_slots::CueResolver = {
+        let resolve: crate::subtitle_slots::SampleResolver = {
             drop(stores);
-            Box::new(|_: &str, _: MediaTime| None)
+            Box::new(|_: &str, _: MediaTime, _| None)
         };
-        crate::subtitle_slots::SubtitleRun::new(outputs, resolve, self.cadence)
+        crate::subtitle_slots::SubtitleRun::with_samples(outputs, resolve, self.cadence)
     }
 
     /// Build one run's output routing (ADR-0108 slice 1): the clock's aux tick
@@ -4579,6 +4871,7 @@ impl Pipeline {
         #[cfg(feature = "overlay")]
         let (aux_overlays, aux_signals) = self.aux_overlay_inputs(aux_tx.active_flag());
         let aux = crate::routing_aux::spawn_routing_aux(crate::routing_aux::AuxInputs {
+            cadence: self.encode_cfg.cadence,
             rx: aux_rx,
             feeds: Arc::clone(&feeds),
             stores: Arc::clone(&stores),
@@ -4597,17 +4890,29 @@ impl Pipeline {
             .iter()
             .map(|_| crate::output_routing::force_cell())
             .collect();
+        let gate = LiveEncoderGate {
+            #[cfg(feature = "gpu")]
+            island: self.live_island.load(),
+            ..LiveEncoderGate::default()
+        };
+        let physical_encoders = Arc::clone(&gate.occupied);
         let open = live_opener(
             self.rendition_configs.clone(),
             self.rendition_formats.clone(),
+            Arc::clone(&stores),
+            gate.clone(),
         );
-        let reformat_open =
-            reformat_opener(self.encode_cfg.clone(), self.rendition_configs.clone());
+        let reformat_open = reformat_opener(
+            self.encode_cfg.clone(),
+            self.rendition_configs.clone(),
+            gate.clone(),
+        );
         let pass_hooks = crate::output_routing::PassHooks {
             open: passthrough_opener(
                 self.rendition_configs.clone(),
                 self.encode_cfg.cadence,
                 Arc::clone(&self.epoch_anchor),
+                gate,
             ),
             traits: Arc::new(|id: &str| {
                 crate::passthrough_tap::lookup(id)
@@ -4669,6 +4974,9 @@ impl Pipeline {
             Some(pass_hooks),
         )
         .map_err(spawn_err)?;
+        if let Some(manager) = &self.demand {
+            router.attach_route_demand(manager);
+        }
         // Atomic sets (#308) pick their adoption tick after the clock's last
         // composed tick: a wait-free atomic load, never a lock on the clock.
         if let Some(control) = self.switcher_control.as_ref() {
@@ -4688,6 +4996,7 @@ impl Pipeline {
             .collect();
         let handle = Arc::new(
             handle
+                .with_physical_encoders(physical_encoders)
                 .with_outputs(run_outputs)
                 .with_pictures(crate::output_routing::PlanPictures {
                     stores: plan_stores,
@@ -4883,7 +5192,7 @@ impl Pipeline {
         let manager = multiview_engine::DemandManager::new(
             Arc::clone(&self.source_registry),
             Arc::new(rails),
-            self.demand_config,
+            self.demand_config.clone(),
         );
         // Boot consumers first, then adopt what boot already started, so
         // nothing is started twice and nothing unneeded keeps running.
@@ -6124,7 +6433,7 @@ impl Pipeline {
         // Under the opt-in `gpu` feature the run PREFERS the wgpu GPU
         // compositor. The device is chosen LOAD-AWARE at admission (ADR-0035
         // Tier-1, decide-once): poll NVML ONCE, score every visible GPU, and pin
-        // the WHOLE pipeline — decode + composite + encode — to the least-contended
+        // decode and composite to the least-contended
         // one that can host the island (the GPU-placement principle — affinity is
         // the hard constraint). This is synchronous and runs BEFORE the output
         // clock starts; it never blocks or `.await`s on the data plane (inv #1).
@@ -6132,10 +6441,8 @@ impl Pipeline {
         // The single chosen device feeds BOTH stages from one `AdmissionPick`: its
         // PCI handles pin the wgpu compositor adapter, and its CUDA ordinal is
         // stamped onto every ingest plan so NVDEC `*_cuvid` decode opens on the
-        // SAME GPU (no cross-GPU split). On a GPU-free host / no NVML / a scorer
-        // rejection, both the wgpu target and the ordinal are `None` IN LOCKSTEP:
-        // we fall back to the default `HighPerformance` adapter AND NVDEC's default
-        // CUDA device, exactly as before. `RunBackend::select` then uses the GPU
+        // SAME GPU (no cross-GPU split). Only an empty inventory permits the
+        // default adapter and default CUDA device. `RunBackend::select` uses the GPU
         // only if that adapter initializes and otherwise transparently falls back
         // to the CPU reference (inv #1: a missing/failed GPU never stalls or
         // crashes the run). Without the feature the drive keeps its default CPU
@@ -6143,26 +6450,23 @@ impl Pipeline {
         // byte-for-byte unchanged.
         #[cfg(feature = "gpu")]
         let drive = {
-            use multiview_compositor::backend::{GpuTarget, RunBackend};
+            use multiview_compositor::backend::RunBackend;
             let load_source = crate::system_metrics::default_load_source();
-            let opens_encode_session = self.encoder.name.ends_with("_nvenc");
+            let nvenc_renditions = self.nvenc_renditions();
             let pick = select_admission_pick(
                 load_source.as_ref(),
                 self.layout.canvas.width,
                 self.layout.canvas.height,
                 self.cadence,
-                self.layout.cells.len(),
-                opens_encode_session,
+                self.boot_picture_count(),
+                &nvenc_renditions,
             );
-            // Stamp the chosen device's CUDA ordinal onto every ingest plan BEFORE
-            // the threads spawn, so decode co-locates with the compositor on the
-            // one chosen GPU (affinity). No ordinal leaves the plans on
-            // `DecodePlacement::Default` (libav's default CUDA device) — in
-            // lockstep with `wgpu_target` being `None`, so neither stage pins a GPU.
-            if let Some(ordinal) = pick.cuda_ordinal.as_deref() {
-                for plan in &mut self.ingest_plans {
-                    plan.decode_placement = DecodePlacement::Pinned(ordinal.to_owned());
-                }
+            // Stamp before cloning into live and reformat openers, and before
+            // spawning ingest. Never partially start a known unplaceable run.
+            self.place_boot_encoders(&pick)?;
+            let (decode, target) = pick.startup_paths();
+            for plan in &mut self.ingest_plans {
+                plan.decode_placement.clone_from(&decode);
             }
             // Publish the pinned island (ADR-W018 §7) so every RUNTIME-added
             // decode consults the same admission scorer pinned to THIS device —
@@ -6170,17 +6474,20 @@ impl Pipeline {
             // when admission named no device (the live spawner then skips the
             // consult, in lockstep with the startup plans' `None`).
             if let Some(device) = pick.device.clone() {
-                self.live_island.store(Some(Arc::new(LiveIsland {
+                let island = Arc::new(LiveIsland {
                     device,
                     cuda_ordinal: pick.cuda_ordinal.clone(),
-                    tile_count: self.layout.cells.len(),
-                })));
+                    decoders: Arc::new(AtomicUsize::new(0)),
+                    nvenc_renditions,
+                });
+                if matches!(decode, DecodePlacement::Pinned(_)) {
+                    for plan in &mut self.ingest_plans {
+                        plan.decoder_slot = Some(island.book_decoder());
+                    }
+                }
+                self.live_island.store(Some(island));
             }
-            // The pinned chosen device, or `GpuTarget::none()` (prefer the GPU at
-            // the default adapter) when admission did not name a specific GPU — so
-            // the run still prefers the GPU on a single-GPU / no-NVML host.
-            let target = pick.wgpu_target.unwrap_or_else(GpuTarget::none);
-            drive.with_backend(RunBackend::select(Some(target)))
+            drive.with_backend(RunBackend::select(target))
         };
 
         let ts: Arc<dyn TimeSource> = time;
@@ -6814,6 +7121,8 @@ impl Pipeline {
         // `try_send` + drop-and-count live (the engine never blocks — inv #1/#10).
         let switcher_audio_enabled = self.switcher_me.is_some();
         let source_event_reader = self.source_events.reader();
+        #[cfg(feature = "overlay")]
+        let sample_subtitle_slots = !self.subtitle_outputs.is_empty();
         let state_of = move |frame: &CompositedFrame| -> EngineStateSnapshot {
             // RT-10b: sample the per-layer subtitle router (drains any pending
             // re-point at this sample boundary, then `active_at(pts)` per layer) —
@@ -6872,18 +7181,12 @@ impl Pipeline {
                     tick_index: frame.tick.index,
                 });
             }
-            let selected_event_times = frame
-                .source_times
-                .iter()
-                .filter(|(id, _)| {
-                    frame
-                        .source_states
-                        .get(*id)
-                        .is_some_and(|state| state.is_live())
-                })
-                .map(|(id, time)| (id.clone(), *time))
-                .collect();
-            let events = source_event_reader.sample(&selected_event_times);
+            let events = source_event_reader.sample_matching(&frame.source_times, |id| {
+                frame
+                    .source_states
+                    .get(id)
+                    .is_some_and(|state| state.is_live())
+            });
             #[cfg(not(feature = "overlay"))]
             let _ = events;
             let item = StreamItem {
@@ -6902,6 +7205,12 @@ impl Pipeline {
                 tick_index: frame.tick.index,
                 #[cfg(feature = "overlay")]
                 source_states: frame.source_states.clone(),
+                #[cfg(feature = "overlay")]
+                source_times: if sample_subtitle_slots {
+                    frame.source_times.clone()
+                } else {
+                    std::collections::HashMap::new()
+                },
                 #[cfg(feature = "overlay")]
                 tile_specs: tile_spec_apply.load(),
                 #[cfg(feature = "overlay")]
@@ -7190,6 +7499,15 @@ impl Pipeline {
         let egress_out = egress_result?;
 
         let dropped_count = dropped.load(Ordering::Acquire);
+        if cuda_resident_enabled() {
+            let crossings = multiview_ffmpeg::hwframe::cuda_transfer_snapshot();
+            tracing::info!(
+                cuda_explicit_d2h_bytes = crossings.device_to_host_bytes,
+                cuda_explicit_h2d_bytes = crossings.host_to_device_bytes,
+                cuda_resident_submissions = crossings.resident_submissions,
+                "CUDA frame transfers (process cumulative; excludes implicit copies)"
+            );
+        }
         let report = PipelineReport {
             frames: outcome.ticks,
             cadence: self.cadence,
@@ -7326,9 +7644,9 @@ impl Pipeline {
     /// The `Send` bake context with the `overlay` feature off: only the data the
     /// identity bake needs to pass the canvas through and stamp its media time.
     #[cfg(not(feature = "overlay"))]
-    #[allow(clippy::unused_self)]
     fn bake_context(&self) -> BakeContext {
         BakeContext {
+            canvas_color: self.canvas_color,
             #[cfg(test)]
             consumer_stall: None,
         }
@@ -7360,8 +7678,7 @@ struct BakeContext {
     /// The analog clock face placements (one per analog-face entry).
     #[cfg(feature = "overlay")]
     analog_clocks: Vec<crate::overlays::AnalogClockSpec>,
-    /// The fixed canvas color (for the overlay blend + output tag).
-    #[cfg(feature = "overlay")]
+    /// Canvas color for the converter's startup slate and optional overlay blend.
     canvas_color: CanvasColor,
     /// The fixed output cadence (for the per-frame media time).
     #[cfg(feature = "overlay")]
@@ -7759,6 +8076,9 @@ struct StreamItem {
     /// source absent here is treated as `NO_SIGNAL` by the baker.
     #[cfg(feature = "overlay")]
     source_states: std::collections::HashMap<String, multiview_core::traits::SourceState>,
+    /// Actual picture timestamps and connection generations, including holds.
+    #[cfg(feature = "overlay")]
+    source_times: std::collections::HashMap<String, multiview_framestore::tile::SourceFrameTime>,
     /// Exact active placement snapshot from this frame's compositor boundary.
     #[cfg(feature = "overlay")]
     tile_specs: Arc<Vec<crate::overlays::TileSpec>>,
@@ -8197,12 +8517,14 @@ impl StreamEgress {
                 .cloned();
             request
         });
-        let (delivery, factory) = crate::output_window_registry::OutputWindowTap::new(
+        let (delivery, mut factory) = crate::output_window_registry::OutputWindowTap::new(
             delivery,
             opened_bindings,
             window_generation,
         );
-        let delivery = delivery.with_physical_bindings(physical);
+        let delivery = delivery
+            .with_physical_bindings(physical)
+            .observe_physical(&mut factory, &binding_ids);
         // Check reservations against ALL opened production encoders, including
         // outputs that cannot enter the subscriber catalog (for example FFV1).
         let optional_preview = optional_preview.filter(|request| {
@@ -9064,6 +9386,7 @@ const ROUTING_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 fn reformat_opener(
     base: EncodeConfig,
     configs: Vec<EncodeConfig>,
+    gate: LiveEncoderGate,
 ) -> crate::output_routing::ReformatOpenFn {
     Box::new(move |settings, bus| {
         // The encoder's input format follows the codec name; reuse the
@@ -9078,9 +9401,14 @@ fn reformat_opener(
         cfg.height = settings.height;
         cfg.bit_rate = settings.bit_rate;
         cfg.audio = None;
+        let slot = gate.reserve(&cfg)?;
         let encoder = VideoRenditionEncoder::new(&cfg).map_err(|e| e.to_string())?;
-        let live: Box<dyn crate::output_routing::LiveEncoder> =
-            Box::new(PipelineVideoWorker(encoder));
+        let live: Box<dyn crate::output_routing::LiveEncoder> = Box::new(PipelineVideoWorker {
+            encoder,
+            pictures: None,
+            meter: Arc::default(),
+            _slot: Some(slot),
+        });
         // Program, Clean and a routed layout are canvas-sized pictures (#368);
         // a non-canvas base format converts on the new key's own worker.
         let canvas_bus = matches!(
@@ -9220,8 +9548,10 @@ fn passthrough_opener(
     configs: Vec<EncodeConfig>,
     cadence: Rational,
     origin: crate::timing_status::EpochAnchorSlot,
+    gate: LiveEncoderGate,
 ) -> crate::output_routing::PassOpenFn {
     use multiview_ffmpeg::idr::CodecKind;
+    let mut slates = crate::passthrough_live::SlateCache::default();
     Box::new(move |req| {
         let cfg = configs
             .get(req.settings)
@@ -9233,16 +9563,20 @@ fn passthrough_opener(
             multiview_output::passthrough::match_rules::PassCodec::Hevc => CodecKind::Hevc,
             _ => return Err("slot codec has no passthrough".to_owned()),
         };
-        let black = Nv12Image::solid(
-            cfg.width,
-            cfg.height,
-            16,
-            128,
-            128,
-            multiview_core::color::ColorInfo::default(),
-        )
-        .map_err(|e| e.to_string())?;
-        let slate = crate::passthrough_live::bake_slate(cfg, &black, codec)?;
+        let slate = slates.get_or_bake(req.settings, codec, || {
+            // Only a cold bake needs a slot. Release after the encoder closes.
+            let _slot = gate.reserve(cfg)?;
+            let black = Nv12Image::solid(
+                cfg.width,
+                cfg.height,
+                16,
+                128,
+                128,
+                multiview_core::color::ColorInfo::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            crate::passthrough_live::bake_slate(cfg, &black, codec)
+        })?;
         let reader = tap
             .tap()
             .subscribe()
@@ -9277,6 +9611,213 @@ fn passthrough_opener(
     })
 }
 
+// Opt-in routed-source experiment: only the exact immutable image selected by
+// the existing aux feed is eligible. Host canvas, composites and every derived
+// image retain their existing path. No lookups or CUDA work run on the clock.
+const CUDA_RESIDENT_ENV: &str = "CONSPECT_CUDA_RESIDENT";
+const CUDA_SOURCE_LEASES: usize = 4;
+type CudaSurface = multiview_ffmpeg::hwframe::CudaDecodedSurface;
+type CudaPicture<T> = (std::sync::Weak<Nv12Image>, T);
+
+struct CudaSourcePictures<T = CudaSurface> {
+    ordinal: Option<String>,
+    pictures: std::collections::VecDeque<CudaPicture<T>>,
+}
+
+type CudaPictureSlot = std::sync::Mutex<CudaSourcePictures>;
+type CudaPictureRegistry =
+    std::sync::Mutex<std::collections::HashMap<usize, std::sync::Weak<CudaPictureSlot>>>;
+type CudaTileStore = multiview_framestore::TileStore<Nv12Image>;
+static CUDA_PICTURES: std::sync::OnceLock<CudaPictureRegistry> = std::sync::OnceLock::new();
+
+fn cuda_resident_enabled() -> bool {
+    cfg!(feature = "cuda") && std::env::var(CUDA_RESIDENT_ENV).as_deref() == Ok("1")
+}
+
+fn cuda_source_registration(
+    store: &Arc<CudaTileStore>,
+    ordinal: Option<&str>,
+) -> Arc<CudaPictureSlot> {
+    let slot = Arc::new(CudaPictureSlot::new(CudaSourcePictures {
+        ordinal: ordinal.map(str::to_owned),
+        pictures: std::collections::VecDeque::default(),
+    }));
+    let registry = CUDA_PICTURES.get_or_init(Default::default);
+    let mut entries = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.retain(|_, entry| entry.strong_count() > 0);
+    entries.insert(Arc::as_ptr(store).addr(), Arc::downgrade(&slot));
+    slot
+}
+
+fn cuda_source_pictures(store: &Arc<CudaTileStore>) -> Option<Arc<CudaPictureSlot>> {
+    CUDA_PICTURES
+        .get()?
+        .try_lock()
+        .ok()?
+        .get(&Arc::as_ptr(store).addr())?
+        .upgrade()
+}
+
+impl<T> CudaSourcePictures<T> {
+    fn offer(&mut self, image: &Arc<Nv12Image>, surface: T) {
+        if self.pictures.len() == CUDA_SOURCE_LEASES {
+            self.pictures.pop_front();
+        }
+        self.pictures.push_back((Arc::downgrade(image), surface));
+    }
+
+    fn get(&self, image: &Arc<Nv12Image>) -> Option<&T> {
+        self.pictures.iter().rev().find_map(|(identity, surface)| {
+            std::ptr::eq(identity.as_ptr(), Arc::as_ptr(image)).then_some(surface)
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cuda_resident_lease_matches_one_picture_and_evicts_without_pinning_host() {
+    let picture = || {
+        Arc::new(
+            Nv12Image::solid(16, 16, 16, 128, 128, CanvasColor::default().output_tag()).unwrap(),
+        )
+    };
+    let mut leases = CudaSourcePictures {
+        ordinal: None,
+        pictures: std::collections::VecDeque::default(),
+    };
+    let original = picture();
+    leases.offer(&original, 0);
+    assert_eq!(leases.get(&Arc::clone(&original)), Some(&0));
+    assert!(leases.get(&picture()).is_none());
+    assert_eq!(Arc::strong_count(&original), 1);
+    for i in 1..=CUDA_SOURCE_LEASES {
+        let image = picture();
+        leases.offer(&image, i);
+        assert_eq!(leases.get(&image), Some(&i));
+    }
+    assert!(leases.get(&original).is_none());
+    assert_eq!(leases.pictures.len(), CUDA_SOURCE_LEASES);
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn retiring_encoders_hold_physical_slots_across_openers() {
+    use crate::output_routing::{ReformatSettings, DEFAULT_MAX_ENCODERS};
+    use crate::routing_aux::PictureBus;
+    let cfg = EncodeConfig::mpeg2(160, 120);
+    let gate = LiveEncoderGate::default();
+    let mut open = live_opener(
+        vec![cfg.clone()],
+        vec![None],
+        Arc::new(|_| None),
+        gate.clone(),
+    );
+    let mut reset = reformat_opener(cfg.clone(), vec![cfg.clone()], gate);
+    let settings = ReformatSettings {
+        codec_name: cfg.codec_name,
+        width: cfg.width,
+        height: cfg.height,
+        bit_rate: cfg.bit_rate,
+        base_format: None,
+    };
+    let bus = PictureBus::Program;
+    // The router may have forgotten every key while a reaper or a driver is
+    // still holding these workers. A format replacement overlaps them too.
+    let mut retiring: Vec<_> = (0..DEFAULT_MAX_ENCODERS)
+        .map(|_| open(0, &bus).unwrap())
+        .collect();
+    assert!(reset(&settings, &bus).is_err());
+    drop(retiring.pop());
+    let invalid = ReformatSettings {
+        codec_name: "no_such_encoder".into(),
+        ..settings.clone()
+    };
+    assert!(reset(&invalid, &bus).is_err());
+    let replacement = reset(&settings, &bus).unwrap();
+    assert!(open(0, &bus).is_err());
+    drop(replacement);
+    let _next = open(0, &bus).unwrap();
+}
+
+/// Shared only by the serial routing-open thread. Neither the output clock
+/// nor an encoder worker performs driver discovery or samples GPU load.
+#[derive(Clone, Default)]
+struct LiveEncoderGate {
+    occupied: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(feature = "gpu")]
+    island: Option<Arc<LiveIsland>>,
+    #[cfg(feature = "gpu")]
+    source: Arc<std::sync::OnceLock<Box<dyn multiview_hal::LoadSource + Send + Sync>>>,
+}
+
+/// Never cloned. Logical key retirement and physical codec teardown are
+/// independent: a detached or hung worker must keep its physical charge.
+struct EncoderSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for EncoderSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl LiveEncoderGate {
+    fn reserve(&self, config: &EncodeConfig) -> Result<EncoderSlot, String> {
+        use std::sync::atomic::Ordering;
+        let previous = self.occupied.fetch_add(1, Ordering::AcqRel);
+        let slot = EncoderSlot(Arc::clone(&self.occupied));
+        if previous >= crate::output_routing::DEFAULT_MAX_ENCODERS {
+            return Err("dynamic encoder capacity still occupied".to_owned());
+        }
+        #[cfg(feature = "gpu")]
+        if config.codec_name.ends_with("_nvenc") {
+            let island = self
+                .island
+                .as_ref()
+                .ok_or_else(|| "NVENC: no admitted island for a live open".to_owned())?;
+            let source = self
+                .source
+                .get_or_init(crate::system_metrics::default_load_source);
+            check_live_encoder(config, island, source.as_ref())?;
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = config;
+        Ok(slot)
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn check_live_encoder(
+    cfg: &EncodeConfig,
+    island: &LiveIsland,
+    source: &dyn multiview_hal::LoadSource,
+) -> Result<(), String> {
+    if !cfg.codec_name.ends_with("_nvenc") {
+        return Ok(());
+    }
+    let load = source
+        .poll()
+        .into_iter()
+        .find(|load| load.device_id == island.device)
+        .ok_or_else(|| "NVENC: admitted device unavailable".to_owned())?;
+    let ordinal = source
+        .device_target(&load.device_id)
+        .and_then(|info| info.cuda_ordinal);
+    if ordinal.is_none() || ordinal != island.cuda_ordinal || ordinal != cfg.cuda_ordinal {
+        return Err("NVENC: admitted device identity changed".into());
+    }
+    if !crate::placement::live_encode_fits(
+        &load,
+        multiview_hal::Resolution::new(cfg.width, cfg.height),
+        cfg.cadence,
+    ) {
+        return Err("NVENC: not enough verified GPU headroom for a live encoder".into());
+    }
+    Ok(())
+}
+
 /// The routing opener (ADR-0108, #342): opens a live encoder for a rendition
 /// settings index. A Program/Clean key at a non-canvas format converts on its
 /// own worker (never erroring: it repeats or blacks). A routed source/PVW
@@ -9284,14 +9825,57 @@ fn passthrough_opener(
 fn live_opener(
     configs: Vec<EncodeConfig>,
     formats: Vec<Option<crate::routing_aux::AuxFormat>>,
+    stores: crate::routing_aux::StoreLookup,
+    gate: LiveEncoderGate,
 ) -> crate::output_routing::BusOpenFn {
     Box::new(move |settings, bus| {
         let cfg = configs
             .get(settings)
             .ok_or_else(|| "unknown rendition settings".to_owned())?;
-        let encoder = VideoRenditionEncoder::new(cfg).map_err(|e| e.to_string())?;
-        let live: Box<dyn crate::output_routing::LiveEncoder> =
-            Box::new(PipelineVideoWorker(encoder));
+        let slot = gate.reserve(cfg)?;
+        let resident = match bus {
+            crate::routing_aux::PictureBus::Source(id)
+                if cuda_resident_enabled() && cfg.format == Pixel::NV12 && cfg.codec_name.ends_with("_nvenc") =>
+            {
+                stores(id).and_then(|store| cuda_source_pictures(&store)).and_then(|slot| {
+                    let device = {
+                        let pictures = slot.try_lock().ok()?;
+                        if cfg.cuda_ordinal != pictures.ordinal {
+                            return None;
+                        }
+                        let (host, surface) = pictures.pictures.back()?;
+                        if surface.dimensions() != (cfg.width, cfg.height)
+                            || cfg.color != Some(host.upgrade()?.color())
+                        {
+                            return None;
+                        }
+                        surface.device().ok()?
+                    };
+                    match VideoRenditionEncoder::new_on_cuda(cfg, &device) {
+                        Ok(encoder) => Some((encoder, slot)),
+                        Err(error) => {
+                            tracing::warn!(source = %id, %error, "resident NVENC open failed; using host input");
+                            None
+                        }
+                    }
+                })
+            }
+            _ => None,
+        };
+        let (encoder, pictures) = match resident {
+            Some((encoder, pictures)) => (encoder, Some(Arc::downgrade(&pictures))),
+            None => (
+                VideoRenditionEncoder::new(cfg).map_err(|e| e.to_string())?,
+                None,
+            ),
+        };
+        let worker = PipelineVideoWorker {
+            encoder,
+            pictures,
+            meter: Arc::default(),
+            _slot: Some(slot),
+        };
+        let live: Box<dyn crate::output_routing::LiveEncoder> = Box::new(worker);
         // Program, Clean and a routed layout are canvas-sized pictures; a
         // non-canvas output format converts on the key's own worker.
         let canvas_bus = matches!(
@@ -9310,13 +9894,72 @@ fn live_opener(
 }
 
 /// The concrete encoder owned exclusively by one bounded rendition worker.
-struct PipelineVideoWorker(VideoRenditionEncoder);
+struct PipelineVideoWorker {
+    encoder: VideoRenditionEncoder,
+    pictures: Option<std::sync::Weak<CudaPictureSlot>>,
+    meter: Arc<crate::output_routing::FormattedMeter>,
+    // Rust drops fields in declaration order. Release only AFTER the encoder
+    // has closed. Base sessions belong to startup admission, not this pool.
+    _slot: Option<EncoderSlot>,
+}
+
+impl PipelineVideoWorker {
+    fn base(
+        encoder: VideoRenditionEncoder,
+        meter: Arc<crate::output_routing::FormattedMeter>,
+    ) -> Self {
+        Self {
+            encoder,
+            pictures: None,
+            meter,
+            _slot: None,
+        }
+    }
+}
 
 impl VideoEncodeWorker for PipelineVideoWorker {
     fn encode(&mut self, item: BakedTick) -> Result<Vec<EncodedPacket>, PipelineError> {
+        let start = std::time::Instant::now();
+        let tb = self.encoder.time_base();
+        let observe = |meter: &crate::output_routing::FormattedMeter| {
+            meter.record(&item);
+            let now = std::time::Instant::now();
+            meter.headroom.finish(
+                item.tick,
+                tb.num,
+                tb.den,
+                now.saturating_duration_since(start),
+                now,
+            );
+        };
+        if let Some(slot) = self.pictures.as_ref().and_then(std::sync::Weak::upgrade) {
+            // Never hold the slot mutex across a GPU call. The ref pins only
+            // this selected surface while this worker submits it to libav.
+            let surface = slot.try_lock().ok().and_then(|pictures| {
+                pictures
+                    .get(&item.canvas)
+                    .and_then(|surface| surface.try_reference().ok())
+            });
+            if let Some(surface) = surface {
+                match self.encoder.try_encode_cuda_at(&surface, item.tick) {
+                    Ok(Some(packets)) => {
+                        observe(&self.meter);
+                        return Ok(packets);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        return Err(PipelineError::Output {
+                            kind: "resident-encode",
+                            reason: error.to_string(),
+                        })
+                    }
+                }
+            }
+        }
         let frame = nv12_to_decoded(&item.canvas)?;
-        self.0
+        self.encoder
             .encode_frame_at(frame, item.tick)
+            .inspect(|_| observe(&self.meter))
             .map_err(|e| PipelineError::Output {
                 kind: "encode",
                 reason: e.to_string(),
@@ -9324,7 +9967,7 @@ impl VideoEncodeWorker for PipelineVideoWorker {
     }
 
     fn reorder_bound(&self) -> ReorderBound {
-        if self.0.no_reorder_proven() {
+        if self.encoder.no_reorder_proven() {
             ReorderBound::NoReorder
         } else {
             ReorderBound::Unknown
@@ -9332,40 +9975,48 @@ impl VideoEncodeWorker for PipelineVideoWorker {
     }
 
     fn finish(&mut self) -> Result<Vec<EncodedPacket>, PipelineError> {
-        self.0.finish().map_err(|e| PipelineError::Output {
+        self.encoder.finish().map_err(|e| PipelineError::Output {
             kind: "encode",
             reason: e.to_string(),
         })
     }
 
     fn force_keyframe(&mut self) {
-        self.0.force_next_keyframe();
+        self.encoder.force_next_keyframe();
     }
 }
 
 impl crate::output_routing::LiveEncoder for PipelineVideoWorker {
+    fn formatted_tap(&self) -> crate::output_routing::FormattedTap {
+        crate::output_routing::FormattedTap::new(&self.meter)
+    }
+
     fn start_at(&mut self, t0: u64) {
-        self.0.start_at(t0);
+        self.encoder.start_at(t0);
     }
 
     fn time_base(&self) -> Rational {
-        self.0.time_base()
+        self.encoder.time_base()
     }
 
     fn move_gate(&self) -> crate::rendition_dispatch::MoveGate {
-        let params = self.0.codec_params().clone();
+        let params = self.encoder.codec_params().clone();
         Box::new(move |packet| params.is_self_contained_rap(packet))
     }
 
     fn parameter_sets(&self) -> Option<crate::rendition_dispatch::ParameterSets> {
-        let params = self.0.codec_params().clone();
+        let params = self.encoder.codec_params().clone();
         Some(Box::new(move |packet| params.rap_parameter_sets(packet)))
     }
 
     fn stream_params(&self) -> Option<multiview_ffmpeg::StreamCodecParameters> {
-        Some(self.0.codec_params().clone())
+        Some(self.encoder.codec_params().clone())
     }
 }
+
+#[cfg(test)]
+#[path = "formatted_measure.rs"]
+mod formatted_measure;
 
 /// The per-item frame-substitution limit: the maximum number of consecutive
 /// output ticks a single received item may fill by substitution (the hot
@@ -9502,6 +10153,8 @@ mod switcher_shed_audio_tests {
             tick_index,
             #[cfg(feature = "overlay")]
             source_states: HashMap::new(),
+            #[cfg(feature = "overlay")]
+            source_times: HashMap::new(),
             #[cfg(feature = "overlay")]
             tile_specs: Arc::new(Vec::new()),
             #[cfg(feature = "overlay")]
@@ -9933,6 +10586,7 @@ fn consumer_main<D: WindowDelivery>(
         let stall = ctx.consumer_stall.take();
         (ctx, stall)
     };
+    let conversion_color = ctx.canvas_color.output_tag();
     let mut baker = StreamBaker::new(ctx)?;
     let (event_tx, event_rx) = std::sync::mpsc::sync_channel::<DispatchEvent>(256);
     if video_encoders.is_empty() {
@@ -9979,22 +10633,17 @@ fn consumer_main<D: WindowDelivery>(
             .get(key)
             .cloned()
             .unwrap_or_else(crate::output_routing::force_cell);
-        // A base key at a non-canvas format encodes its format's convert
-        // thread's newest picture (never converting, never failing on a
-        // convert); the canvas format keeps the zero-copy path untouched.
-        let encode: Box<dyn VideoEncodeWorker> = match base_formats.get(key).copied().flatten() {
-            Some(format) => {
-                let slot = convert_stages
-                    .slot_for(format, convert_hook.as_ref())
-                    .map_err(|e| PipelineError::thread_spawn("format-convert", e))?;
-                Box::new(crate::format_convert::ConvertedWorker::new(
-                    slot,
-                    format,
-                    Box::new(PipelineVideoWorker(encoder)),
-                ))
-            }
-            None => Box::new(PipelineVideoWorker(encoder)),
-        };
+        // Bind once. Select the shared formatted picture before worker queues
+        // can diverge, never by sampling the latest slot at encode time.
+        let binding = base_formats
+            .get(key)
+            .copied()
+            .flatten()
+            .map(|format| convert_stages.bind(format, conversion_color, convert_hook.as_ref()))
+            .transpose()?;
+        let meter = Arc::default();
+        router.add_base_tap(crate::output_routing::FormattedTap::new(&meter));
+        let encode = Box::new(PipelineVideoWorker::base(encoder, meter));
         let worker = RenditionWorker::spawn(
             key,
             cadence,
@@ -10007,7 +10656,7 @@ fn consumer_main<D: WindowDelivery>(
                 })
             },
         )?;
-        workers.push(worker);
+        workers.push((worker, binding));
     }
     let audio_specs = audio_encoder
         .as_ref()
@@ -10238,8 +10887,13 @@ fn consumer_main<D: WindowDelivery>(
         }
         // Output routing (ADR-0108): takes, live opens, moves and feeding of
         // live-opened encoders. Never waits; a no-take run does nothing here.
-        let tick_pts =
-            MediaTime::from_tick(i64::try_from(item.tick_index).unwrap_or(i64::MAX), cadence);
+        let window =
+            multiview_core::presentation::PresentationWindow::new(item.tick_index, cadence, 0)
+                .ok_or_else(|| PipelineError::Output {
+                    kind: "presentation-clock",
+                    reason: "invalid output cadence".to_owned(),
+                })?;
+        let tick_pts = window.start;
         // The ticks this consumer missed (a transient stall shed them from
         // the hot queue), computed ONCE before the router tick and reused
         // below for the base-worker substitution loop: the existing error
@@ -10323,9 +10977,14 @@ fn consumer_main<D: WindowDelivery>(
         };
         let overlaid = baker.bake(&item)?;
         router.publish_program(item.tick_index, &overlaid);
-        // Slice F (#345, #418): sample every HLS/cast subtitle slot at this tick, off the
-        // clock (one empty check when no output declares a subtitle slot).
-        subtitles.tick(item.tick_index);
+        // Use the shared absolute presentation window for subtitle intervals.
+        // This stays on the bake consumer, never the output-clock thread.
+        #[cfg(feature = "overlay")]
+        subtitles.tick_presented(window, &item.source_times, |id| {
+            item.source_states.contains_key(id)
+        });
+        #[cfg(not(feature = "overlay"))]
+        subtitles.tick_window(window);
         // NO-FALTER: fill any ticks this consumer missed (a transient stall
         // shed them from the hot queue) with frame substitution — the last
         // good baked canvas restamped at each missing tick's index. The
@@ -10342,12 +11001,13 @@ fn consumer_main<D: WindowDelivery>(
                 canvas,
             );
             convert_stages.offer(missing_tick, canvas);
-            for worker in &workers {
+            convert_stages.latch(missing_tick);
+            for (worker, binding) in &workers {
                 worker
                     .offer_within(
                         BakedTick {
                             tick: missing_tick,
-                            canvas: Arc::clone(canvas),
+                            canvas: convert_stages.canvas_for(*binding, canvas),
                         },
                         offer_horizon,
                     )
@@ -10368,12 +11028,13 @@ fn consumer_main<D: WindowDelivery>(
         convert_stages.offer(item.tick_index, &overlaid);
         // #343: one wait-free latch publish for the rate lanes (no-op without).
         lane_taps.publish(item.tick_index, tick_pts, &overlaid);
-        for worker in &workers {
+        convert_stages.latch(item.tick_index);
+        for (worker, binding) in &workers {
             worker
                 .offer_within(
                     BakedTick {
                         tick: item.tick_index,
-                        canvas: Arc::clone(&overlaid),
+                        canvas: convert_stages.canvas_for(*binding, &overlaid),
                     },
                     offer_horizon,
                 )
@@ -10603,9 +11264,15 @@ fn consumer_main<D: WindowDelivery>(
     // sending its tail into a full channel would deadlock a plain `join` here,
     // so the joins run on a helper thread while this thread keeps draining.
     // Video workers join before the audio worker (terminal ordering preserved).
-    // Live-opened encoders are retired first and handed to the routing reaper
-    // (bounded wait; they never gate the base windows).
-    (*router).shutdown(&mut dispatcher, ROUTING_SHUTDOWN_GRACE);
+    // Stage the live video tails before the final base windows close. Keep
+    // the bindings through that drain, under a single routing grace period.
+    let routing_eof = Instant::now();
+    router
+        .flush_live_video(&mut dispatcher, &mut delivery, ROUTING_SHUTDOWN_GRACE)
+        .map_err(|e| PipelineError::Output {
+            kind: "dispatch",
+            reason: format!("{e:?}"),
+        })?;
     // The base formats' convert threads: input closed, joined within the
     // same grace (a wedged one is left to end on its own, never awaited).
     let _joined = convert_stages.shutdown(ROUTING_SHUTDOWN_GRACE);
@@ -10613,7 +11280,7 @@ fn consumer_main<D: WindowDelivery>(
     let joiner = std::thread::Builder::new()
         .name("multiview-worker-join".to_owned())
         .spawn(move || -> Result<(), PipelineError> {
-            for worker in workers {
+            for (worker, _) in workers {
                 worker.join()?;
             }
             if let Some(worker) = audio_worker {
@@ -10639,6 +11306,10 @@ fn consumer_main<D: WindowDelivery>(
         kind: "worker-join",
         reason: "worker join thread panicked".to_owned(),
     })??;
+    (*router).shutdown(
+        &mut dispatcher,
+        ROUTING_SHUTDOWN_GRACE.saturating_sub(routing_eof.elapsed()),
+    );
     if !dispatcher.is_finished() {
         return Err(PipelineError::Output {
             kind: "dispatch",
@@ -12776,10 +13447,7 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
             return false;
         };
         crate::source_rails::catalogue_upsert_with(catalogue, &spawn.source, &spawn.store);
-        manager.set_pins(
-            &spawn.source.id,
-            crate::source_demand::standing_pins(&spawn.source),
-        );
+        crate::source_demand::apply_policy(manager, &spawn.source);
         manager.restart(&spawn.source.id);
         true
     }
@@ -12794,7 +13462,7 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
             return false;
         };
         crate::source_rails::catalogue_alias(catalogue, source, store, unavailable.as_deref());
-        manager.set_pins(&source.id, crate::source_demand::standing_pins(source));
+        crate::source_demand::apply_policy(manager, source);
         // A repoint re-baselines readiness on the new player's store.
         manager.restart(&source.id);
         true
@@ -12873,10 +13541,7 @@ impl crate::live_sources::IngestSpawner for LiveIngestSpawner {
         }
         // Keep the catalogued store: the running producer publishes into it.
         let _ = crate::source_rails::catalogue_upsert(catalogue, &spawn.source);
-        manager.set_pins(
-            &spawn.source.id,
-            crate::source_demand::standing_pins(&spawn.source),
-        );
+        crate::source_demand::apply_policy(manager, &spawn.source);
         true
     }
 
@@ -13155,7 +13820,7 @@ impl LiveIngestSpawner {
         // Hardware re-assessment on every change (ADR-W018 §7), under `gpu`.
         #[cfg(feature = "gpu")]
         {
-            plan.decode_placement = self.decode_placement_for(&plan.id);
+            (plan.decode_placement, plan.decoder_slot) = self.decode_placement_for(&plan.id);
         }
         // A live-added `YouTube` source resolves with the run's `yt-dlp` and
         // keeps its master fresh exactly like a startup one (issue #420).
@@ -13429,11 +14094,10 @@ impl LiveIngestSpawner {
     /// so a runtime-added decode forces `SoftwareOnly` instead (fail closed).
     /// The GPU-free build carries no `island` field at all and keeps the
     /// constructor `Default` (no NVDEC compiled to mis-place).
-    fn decode_placement_for(&self, source_id: &str) -> DecodePlacement {
+    fn decode_placement_for(&self, source_id: &str) -> (DecodePlacement, Option<DecoderSlot>) {
         if let Some(island) = self.island.load() {
-            select_live_decode_placement(
+            island.admit_decode(
                 self.load_source.as_ref(),
-                &island,
                 self.layout.canvas.width,
                 self.layout.canvas.height,
                 self.cadence,
@@ -13446,7 +14110,7 @@ impl LiveIngestSpawner {
                  runtime-added source (the default device would over-subscribe \
                  or mis-place the decode — ADR-W018 §7)"
             );
-            DecodePlacement::SoftwareOnly
+            (DecodePlacement::SoftwareOnly, None)
         }
     }
 }
@@ -17032,6 +17696,8 @@ fn ingest_plan_for(
         // add's outcome. `Default` is the default-device / GPU-free path, in
         // lockstep with the compositor's default adapter.
         decode_placement: DecodePlacement::Default,
+        #[cfg(feature = "gpu")]
+        decoder_slot: None,
         // The WHIP publisher rendezvous + audio store are stamped after build
         // (the registry/store are owned by the run wiring), like `cuda_ordinal`.
         #[cfg(feature = "webrtc-native")]
@@ -17445,6 +18111,8 @@ fn build_media_player_boot_with_state(
             canvas_color,
             cadence,
             decode_placement: DecodePlacement::Default,
+            #[cfg(feature = "gpu")]
+            decoder_slot: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
@@ -21352,18 +22020,19 @@ fn open_and_stream(
     // (ADR-0058 §3, #391); without it the asset plays opaque, as today.
     let vp9_alpha =
         media_alpha::vp9_alpha_decoder(&plan.id, plan.player.is_some(), &input, stream_index);
+    let resident = cuda_resident_enabled() && want_hw && plan.player.is_none();
+    let open_decoder = if resident {
+        StreamVideoDecoder::new_preferring_resident_at
+    } else {
+        StreamVideoDecoder::new_preferring_hw_at
+    };
+    let cuda_pictures = resident.then(|| cuda_source_registration(&plan.store, cuda_ordinal));
     let (decoder, used_hw) = match vp9_alpha
         .and_then(|name| media_alpha::open_named(&plan.id, params.clone(), time_base, name))
     {
         Some(decoder) => (decoder, false),
-        None => StreamVideoDecoder::new_preferring_hw_at(
-            params,
-            time_base,
-            want_hw,
-            cuda_ordinal,
-            display_resize,
-        )
-        .map_err(|e| e.to_string())?,
+        None => open_decoder(params, time_base, want_hw, cuda_ordinal, display_resize)
+            .map_err(|e| e.to_string())?,
     };
     // Feed the declared cadence so the decoder's genpts fallback advances at the
     // source's true rate (PAL 25, film 24, …) rather than an NTSC-shaped guess;
@@ -21640,9 +22309,11 @@ fn open_and_stream(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        while let Some(decoded) = match carried.pop_front() {
-            Some(frame) => Some(frame),
-            None => decoder.receive_frame().map_err(|e| e.to_string())?,
+        while let Some((decoded, surface)) = match carried.pop_front() {
+            Some(frame) => Some((frame, None)),
+            None => decoder
+                .receive_frame_with_cuda(|surface| surface)
+                .map_err(|e| e.to_string())?,
         } {
             if skip.drops(decoded.raw_pts) {
                 continue;
@@ -21655,7 +22326,20 @@ fn open_and_stream(
             // captions are intermittent and must never stall ingest (#1/#2/#10).
             #[cfg(feature = "overlay")]
             pump_embedded_cc(plan, embedded_cc.as_mut(), &decoded);
-            let image = to_tile.convert(&decoded.frame, tag)?;
+            let image = Arc::new(to_tile.convert(&decoded.frame, tag)?);
+            // Match the unchanged identity TileScaler branch. No retag of
+            // different primaries/range, interlacing or host resize can enter.
+            if let (Some(slot), Some(surface)) = (&cuda_pictures, surface) {
+                if decoded.meta.color == tag
+                    && !decoded.frame.is_interlaced()
+                    && surface.software_format() == Pixel::NV12
+                    && surface.dimensions() == (image.width(), image.height())
+                {
+                    if let Ok(mut pictures) = slot.try_lock() {
+                        pictures.offer(&image, surface);
+                    }
+                }
+            }
             // Normalize the RAW source-tick PTS onto the unified monotonic
             // nanosecond timeline (invariant #3) before pacing/publish; a frame
             // with no usable PTS or a degenerate timebase falls back to the
@@ -21745,7 +22429,7 @@ fn open_and_stream(
                 pacer.publish_time(pts)
             };
             plan.store.publish_arc_with_source_time(
-                Arc::new(image),
+                image,
                 at,
                 Some(multiview_framestore::tile::SourceFrameTime {
                     event_clock,
@@ -23361,7 +24045,7 @@ fn publish_live_frame_for(
     lifecycle: u64,
     store: &multiview_framestore::TileStore<Nv12Image>,
     slot: &LiveAnchorSlot,
-    image: Nv12Image,
+    image: impl Into<Arc<Nv12Image>>,
     at: MediaTime,
     source_pts: MediaTime,
     anchor: Option<(MediaTime, Option<i64>)>,
@@ -23374,7 +24058,7 @@ fn publish_live_frame_for(
         return false;
     }
     store.publish_arc_with_source_time(
-        Arc::new(image),
+        image.into(),
         at,
         Some(multiview_framestore::tile::SourceFrameTime {
             event_clock,
@@ -27053,6 +27737,8 @@ mod live_overlay_bake_tests {
             canvas: Arc::new(Nv12Image::solid(320, 180, 16, 128, 128, tag).expect("solid")),
             tick_index,
             source_states: HashMap::new(),
+            #[cfg(feature = "overlay")]
+            source_times: HashMap::new(),
             tile_specs: Arc::new(Vec::new()),
             captions: HashMap::new(),
             caption_bitmaps: HashMap::new(),
@@ -27780,6 +28466,8 @@ mod media_player_loop_tests {
             canvas_color: super::CanvasColor::default(),
             cadence,
             decode_placement: super::DecodePlacement::Default,
+            #[cfg(feature = "gpu")]
+            decoder_slot: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
@@ -27953,6 +28641,8 @@ mod media_player_loop_tests {
             canvas_color: super::CanvasColor::default(),
             cadence,
             decode_placement: super::DecodePlacement::Default,
+            #[cfg(feature = "gpu")]
+            decoder_slot: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
@@ -28070,6 +28760,8 @@ mod media_player_loop_tests {
             canvas_color: super::CanvasColor::default(),
             cadence,
             decode_placement: super::DecodePlacement::Default,
+            #[cfg(feature = "gpu")]
+            decoder_slot: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]
@@ -29407,6 +30099,23 @@ segment_ms = 1000
         assert!(store.sequence() > 0, "B publishes");
         crate::live_sources::stop_rail(&pipeline.stop_registry(), "race1", true, false, b_handles);
         super::remove_live_lifecycle("race1");
+    }
+
+    #[test]
+    fn placement_counts_picture_producers_not_display_cells() {
+        let mut config = two_cells_one_source_config();
+        let count = |cfg: &multiview_config::MultiviewConfig| {
+            Pipeline::build(cfg).expect("build").boot_picture_count()
+        };
+        assert_eq!(count(&config), 1, "two bindings share one picture");
+        let mut spare = config.sources.first().expect("cam1").clone();
+        spare.id = "spare".into();
+        spare.activation = Some(multiview_config::SourceActivation::OnDemand);
+        config.sources.push(spare);
+        assert_eq!(count(&config), 1, "idle catalogue entry is not work");
+        config.sources.last_mut().expect("spare").activation =
+            Some(multiview_config::SourceActivation::AlwaysActive);
+        assert_eq!(count(&config), 2, "unbound pinned picture still costs work");
     }
 
     #[test]
@@ -31470,10 +32179,20 @@ segment_ms = 1000
                 .load()
                 .expect("the run publishes its factory before any sink thread starts");
             let subs = observed_subscriptions(&factory, &subscriber_observed);
+            let mut metered_all = false;
             let mut revoked: Option<String> = None;
             let mut frames = 0usize;
             while let Ok(_packet) = rx.recv() {
                 frames += 1;
+                if !metered_all {
+                    let meters = factory.encoded_video();
+                    metered_all = meters.len() == 3
+                        && subs.iter().all(|(id, _)| {
+                            meters.get(id).is_some_and(|v| {
+                                v.windows > 0 && v.bytes > 0 && v.packets >= v.windows
+                            })
+                        });
+                }
                 let mut observed = subscriber_observed.lock().expect("observed");
                 for (id, sub) in &subs {
                     loop {
@@ -31542,6 +32261,10 @@ segment_ms = 1000
             drop(observed);
             // Keep the subscriptions alive until the physical fan-out ends.
             drop(subs);
+            assert!(
+                metered_all,
+                "three named physical outputs offered actual video payloads"
+            );
             TestSinkOutcome { frames }
         });
         subscriber

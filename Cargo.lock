@@ -4127,6 +4127,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "utoipa",
 ]
 
 [[package]]
@@ -4140,6 +4141,13 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "multiview-cuda-id"
+version = "0.1.4"
+dependencies = [
+ "libloading 0.9.1",
 ]
 
 [[package]]
@@ -4278,6 +4286,7 @@ name = "multiview-hal"
 version = "0.1.4"
 dependencies = [
  "multiview-core",
+ "multiview-cuda-id",
  "multiview-i915pmu",
  "nvml-wrapper",
  "proptest",
