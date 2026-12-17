@@ -29,7 +29,7 @@ import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-/** Only ci_iso_phone.py's disposable AVD. The shell supplies foreground lifecycle, not a Record UI. */
+/** Only ci_iso_phone.py's disposable AVD. Backend and full UI run in separate instrumentation invocations. */
 @RunWith(AndroidJUnit4::class)
 class IsoCameraInstrumentedTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -43,7 +43,8 @@ class IsoCameraInstrumentedTest {
             "virtual-mic" -> true
             else -> error("explicit isoAudio required")
         }
-        check(Build.VERSION.SDK_INT == 36 && Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64")
+        if (Build.VERSION.SDK_INT != 36) error("requires API 36")
+        check(Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64")
         check(shell("getprop ro.boot.qemu") == "1")
         check(shell("settings get global conspect_iso_test") == "synthetic-ci-avd")
         check(context.checkSelfPermission(CAMERA) == PERMISSION_GRANTED)
@@ -51,6 +52,12 @@ class IsoCameraInstrumentedTest {
         val manager = checkNotNull(context.getSystemService(CameraManager::class.java))
         val camera = manager.cameraIdList.single { id ->
             manager.getCameraCharacteristics(id)[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_BACK
+        }
+        if (args.containsKey("isoUi")) {
+            check(!audio && args.getString("isoUi") == "record-play-delete" && manager.cameraIdList.size == 1)
+            val decoded = IsoUiJourney().run { decode(it, false) }
+            report("UI_DELETED", false, decoded)
+            return
         }
         take(camera, audio, IsoReason.STOPPED)
         // Reopen the same camera after shutdown; pause the actual Activity during the second take.
@@ -101,26 +108,32 @@ class IsoCameraInstrumentedTest {
                     recorder?.let { if (result.get() == null) { it.cancel(); finished.await(30, SECONDS) } }
                 }
             }
-            val info = checkNotNull(IsoClipProbe.inspect(file, audio)) { "invalid private MP4" }
-            check(info.width == 1280 && info.height == 720 && info.hasAudio == audio && info.durationUs >= 1_000_000)
-            check(IsoClipProbe.inspect(file, !audio) == null)
-            val decoder = MediaMetadataRetriever()
-            try {
-                file.inputStream().use { decoder.setDataSource(it.fd) }
-                val frame = checkNotNull(decoder.getFrameAtTime(info.durationUs / 2, MediaMetadataRetriever.OPTION_CLOSEST))
-                try {
-                    check(setOf(frame.width, frame.height) == setOf(720, 1280))
-                    instrumentation.sendStatus(2, Bundle().apply {
-                        putString("iso_result", "$expected,$audio,${info.durationUs},${frame.width}x${frame.height}")
-                    })
-                } finally {
-                    frame.recycle()
-                }
-            } finally {
-                decoder.release()
-            }
+            report(expected.name, audio, decode(file, audio))
         } finally {
             check(file.delete())
+        }
+    }
+
+    private fun report(reason: String, audio: Boolean, decoded: String) {
+        instrumentation.sendStatus(2, Bundle().apply { putString("iso_result", "$reason,$audio,$decoded") })
+    }
+
+    private fun decode(file: File, audio: Boolean): String {
+        val info = checkNotNull(IsoClipProbe.inspect(file, audio)) { "invalid private MP4" }
+        check(info.width == 1280 && info.height == 720 && info.hasAudio == audio && info.durationUs >= 1_000_000)
+        check(IsoClipProbe.inspect(file, !audio) == null)
+        val decoder = MediaMetadataRetriever()
+        try {
+            file.inputStream().use { decoder.setDataSource(it.fd) }
+            val frame = checkNotNull(decoder.getFrameAtTime(info.durationUs / 2, MediaMetadataRetriever.OPTION_CLOSEST))
+            try {
+                check(setOf(frame.width, frame.height) == setOf(720, 1280))
+                return "${info.durationUs},${frame.width}x${frame.height}"
+            } finally {
+                frame.recycle()
+            }
+        } finally {
+            decoder.release()
         }
     }
 }

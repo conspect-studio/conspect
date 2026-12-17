@@ -8,6 +8,35 @@ import emulator_smoke as es
 
 
 class IsoPhoneTests(unittest.TestCase):
+    def test_ui_is_a_separate_silent_invocation_with_all_guards(self):
+        device = Mock()
+        with patch.object(iso, 'parse_ui_results'):
+            iso.instrument_ui(device)
+        args = device.shell.call_args.args
+        for key, value in [('isoCamera', 'synthetic-ci-avd'), ('isoAudio', 'off'), ('isoUi', 'record-play-delete')]:
+            self.assertEqual(args[args.index(key) + 1], value)
+        self.assertNotIn('android.permission.RECORD_AUDIO', args)
+
+    def test_requires_silent_ui_decode_and_delete_and_reports_only_safe_stage(self):
+        start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
+        def event(field, value):
+            return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
+        stages = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'play', 'pause', 'delete', 'empty']
+        body = ''.join(event('iso_stage', stage) for stage in stages)
+        result = event('iso_result', 'UI_DELETED,false,3456000,720x1280')
+        end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
+        good = start + body + result + end
+        self.assertEqual(iso.parse_ui_results(good)['stages'], stages)
+        for bad in (good.replace('false', 'true'), good.replace('720x1280', ''), good.replace('empty', 'play'),
+                    good.replace('CODE: 0', 'CODE: -2'), start + body + end, start + result + end):
+            with self.assertRaises(es.Fail):
+                iso.parse_ui_results(bad)
+        with self.assertRaises(es.Fail) as failure:
+            iso.parse_ui_results(start + event('iso_stage', 'shell') + event('iso_stage', 'setup') +
+                                 event('iso_stage', 'sensitive') + 'sensitive' * 500)
+        self.assertIn('setup', str(failure.exception))
+        self.assertNotIn('sensitive', str(failure.exception))
+
     def test_fresh_emulator_has_no_host_sensors_and_is_stopped_on_failed_verification(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(iso.os.environ, ANDROID_HOME=tmp), \
                 patch.object(iso.cs, 'port_free', return_value=False) as free, \

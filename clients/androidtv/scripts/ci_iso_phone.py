@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manual hosted-only #860 backend test. No screenshots, logcat, file pull, host audio or webcam.
+"""Manual hosted-only #860 backend test plus silent UI journey. No screenshots, logcat, file pull, host audio or webcam.
 
 ci_iso_phone.py iso-phone|iso-phone-mic <out-dir>   (same checkout and SDK prerequisites as ci_capture_shell)
 """
@@ -42,10 +42,14 @@ def verify_device(device: cs.OwnedDevice) -> None:
 
 
 def parse_results(output: str, audio: bool) -> list[dict]:
-    lines = [line.strip() for line in output.splitlines() if line.strip()]
     reasons = ['STOPPED'] if audio else ['STOPPED', 'FOREGROUND_LOST']
+    return parse_takes(output, audio, reasons)
+
+
+def parse_takes(output: str, audio: bool, reasons: list[str], extra_statuses: int = 0) -> list[dict]:
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
     codes = [line.partition(': ')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS_CODE:')]
-    if (lines[-1:] != ['INSTRUMENTATION_CODE: -1'] or codes != ['1'] + ['2'] * len(reasons) + ['0']
+    if (lines[-1:] != ['INSTRUMENTATION_CODE: -1'] or codes != ['1'] + ['2'] * (len(reasons) + extra_statuses) + ['0']
             or [line for line in lines if line.startswith('OK (')] != ['OK (1 test)']
             or any(line.startswith(('FAILURES!!!', 'INSTRUMENTATION_FAILED', 'INSTRUMENTATION_ABORTED')) for line in lines)):
         raise cc.fail('expected one successful camera test and all take status records')
@@ -60,6 +64,30 @@ def parse_results(output: str, audio: bool) -> list[dict]:
             raise cc.fail(f'missing valid decoded {reason} take')
         results.append(dict(reason=reason, aac=audio, duration_us=int(match[1]), decoded_frame=match[2]))
     return results
+
+
+UI_STAGES = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'play', 'pause', 'delete', 'empty']
+
+
+def parse_ui_results(output: str) -> dict:
+    prefix = 'INSTRUMENTATION_STATUS: iso_stage='
+    stages = [line[len(prefix):] for line in output.splitlines() if line.startswith(prefix)]
+    try:
+        if stages != UI_STAGES:
+            raise cc.fail('missing or out-of-order UI steps')
+        take, = parse_takes(output, False, ['UI_DELETED'], len(stages))
+    except es.Fail as exc:
+        # Never echo a stack trace, screen content, private filename or arbitrary status text.
+        last = next((stage for stage in reversed(stages) if stage in UI_STAGES), 'preflight')
+        raise cc.fail(f'ISO UI failed at {last}: {exc}') from None
+    return dict(stages=stages, take=take)
+
+
+def instrument_ui(device: cs.OwnedDevice) -> dict:
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'record-play-delete',
+                          f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=360)
+    return parse_ui_results(output)
 
 
 def instrument(device: cs.OwnedDevice, audio: bool) -> list[dict]:
@@ -100,10 +128,14 @@ def collect(work: Path, audio: bool) -> dict:
             raise cc.fail('instrumentation install failed')
         if server.poll() is not None or emulator.poll() is not None:
             raise cc.fail('lost owned adb server or emulator')
-        return dict(takes=instrument(device, audio), debug_sha256=debug_sha, test_sha256=test_sha,
-                    profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
-                    limits='Debug backend only; synthetic emulator camera, host audio disabled. Not physical sensors, '
-                           'audible sound, UI consent, live sharing or full clip decode.')
+        result = dict(takes=instrument(device, audio), debug_sha256=debug_sha, test_sha256=test_sha,
+                      profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
+                      limits='Debug app, synthetic emulator camera, host audio disabled. Silent UI uses button listeners '
+                             'and pre-granted camera permission; mic mode is backend only. Not touch delivery, physical '
+                             'sensors, audible sound, permission prompts, live sharing or full clip decode.')
+        if not audio:
+            result['ui'] = instrument_ui(device)
+        return result
     finally:
         cs.stop_owned(emulator, server)
 

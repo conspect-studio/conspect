@@ -11,7 +11,7 @@ on:
     # and skips the TV idle capture. The default `none` keeps dispatch behaviour exactly as before.
     inputs:
       shell_form:
-        description: 'Shell form, none for TV idle, or ISO backend only (synthetic phone; -mic opts into virtual audio)'
+        description: 'Shell form, none for TV idle, or synthetic ISO phone (silent backend + UI; -mic virtual audio backend only)'
         required: false
         default: none
         type: choice
