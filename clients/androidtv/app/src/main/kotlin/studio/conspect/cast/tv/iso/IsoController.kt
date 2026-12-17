@@ -52,9 +52,6 @@ internal class IsoController(
     private val record: (IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop,
 ) {
     companion object {
-        private const val RESERVE = 64L * 1024 * 1024
-        // At 5 Mbps AVC + 128 kbps AAC this leaves several seconds to stop and flush.
-        private const val HEADROOM = 8L * 1024 * 1024
         private var instance: IsoController? = null
 
         @Synchronized fun get(context: Context): IsoController = instance ?: create(context.applicationContext)
@@ -64,7 +61,7 @@ internal class IsoController(
             val handler = Handler(Looper.getMainLooper())
             return IsoController(
                 openStore = {
-                    IsoClipStore(app.noBackupFilesDir, reserveBytes = RESERVE) { file, mic ->
+                    IsoClipStore(app.noBackupFilesDir, reserveBytes = IsoCapacity.RESERVE) { file, mic ->
                         IsoClipProbe.inspect(file, mic) != null
                     }
                 },
@@ -147,7 +144,7 @@ internal class IsoController(
         val current = Session(take)
         session = current
         state = IsoState(busy = true, active = true, microphone = microphone, message = "Starting…")
-        io({ it.reserve(microphone, HEADROOM * 2) }) { result ->
+        io({ it.reserve(microphone, IsoCapacity.HEADROOM * 2) }) { result ->
             val reservation = result.getOrNull()
             if (reservation == null) {
                 complete(current, failure("Cannot start: check free space and local storage"))
@@ -194,7 +191,7 @@ internal class IsoController(
             if (!current.take.enabled()) return@execute
             io({ usableBytes() }) { result ->
                 if (!current.take.enabled()) return@io
-                if (result.getOrDefault(0) <= RESERVE + HEADROOM) {
+                if (result.getOrDefault(0) <= IsoCapacity.STOP_AT) {
                     current.lowSpace = true
                     stop()
                 } else watch(current)

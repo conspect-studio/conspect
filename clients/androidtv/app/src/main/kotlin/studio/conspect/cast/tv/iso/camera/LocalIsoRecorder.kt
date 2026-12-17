@@ -1,6 +1,7 @@
 package studio.conspect.cast.tv.iso.camera
 
 import android.Manifest.permission.CAMERA
+import studio.conspect.cast.tv.iso.IsoCapacity
 import android.Manifest.permission.RECORD_AUDIO
 import android.annotation.SuppressLint
 import android.app.KeyguardManager
@@ -277,12 +278,12 @@ private class CameraRun(
             media.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
             media.setVideoSize(size.width, size.height)
             media.setVideoFrameRate(fps.upper)
-            media.setVideoEncodingBitRate(5_000_000)
+            media.setVideoEncodingBitRate(IsoCapacity.VIDEO_BITS)
             media.setOrientationHint(orientation)
             if (microphone) {
                 media.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 media.setAudioSamplingRate(48_000)
-                media.setAudioEncodingBitRate(128_000)
+                media.setAudioEncodingBitRate(IsoCapacity.AUDIO_BITS)
             }
             // No create/truncate flags: a lost reservation must not silently become a new file.
             ParcelFileDescriptor.open(output, ParcelFileDescriptor.MODE_READ_WRITE).use {
