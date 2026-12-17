@@ -112,6 +112,8 @@ pub mod state;
 pub mod support_bundle;
 pub mod support_store;
 pub mod switcher_events;
+/// Dedicated durable completed/pending PGM/PVW restart state for switcher #747.
+pub mod switcher_restart_store;
 pub mod system;
 pub mod tally_ingest;
 pub mod tally_state;

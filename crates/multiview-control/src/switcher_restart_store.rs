@@ -1,0 +1,546 @@
+//! Durable completed/pending PGM/PVW switcher state for warm restart (#747).
+//!
+//! This module is a dedicated store adapter. It performs no engine or route
+//! operations. Callers must serialize admissions and run all I/O off the output
+//! clock. Pending state is never sufficient to restore a bus: boot restores only
+//! `completed` and records a validated pending operation as interrupted.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+const STORE_VERSION: u32 = 1;
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
+const STORE_FILE: &str = "switcher-restart.json";
+
+/// Stable pair of Program and Preview source references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusPair {
+    /// Source selected on Program.
+    pub program: String,
+    /// Source selected on Preview.
+    pub preview: String,
+}
+
+/// A command admitted to the engine but not yet durably completed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOperation {
+    /// Store generation assigned to this operation.
+    pub generation: u64,
+    /// Stable operation identifier returned to the caller.
+    pub operation_id: String,
+    /// Canonical request hash for durable idempotency.
+    pub request_hash: String,
+    /// Scoped idempotency key.
+    pub idempotency_key: String,
+    /// Requested terminal bus pair.
+    pub target: BusPair,
+    /// Operation kind, such as `select_program`, `cut`, or `auto`.
+    pub kind: String,
+}
+
+/// Durable status for the one accepted operation tracked by the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationStatus {
+    /// Command was durably recorded and admitted to the engine mailbox.
+    Pending,
+    /// Engine applied the command and the completed pair was durably recorded.
+    Completed,
+    /// Engine refused the command; the completed pair did not change.
+    Refused,
+    /// Restart or post-commit enqueue failure interrupted the operation.
+    Interrupted,
+}
+
+/// Complete versioned store state. `store_generation` advances for each record;
+/// `completed_generation` advances only when the engine reports applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitcherRestartRecord {
+    /// Disk schema version.
+    pub store_version: u32,
+    /// Identity of the switcher M/E covered by this record.
+    pub me_id: String,
+    /// Strictly monotonic generation for durable record transitions.
+    pub store_generation: u64,
+    /// Generation of the last durably applied pair.
+    pub completed_generation: u64,
+    /// Last durably applied Program/Preview pair.
+    pub completed: BusPair,
+    /// At most one operation awaiting a durable terminal result.
+    pub pending: Option<PendingOperation>,
+    /// Last terminal/admission status.
+    pub status: OperationStatus,
+}
+
+impl SwitcherRestartRecord {
+    /// Construct the first-boot record from validated configured defaults.
+    pub fn first_boot(me_id: impl Into<String>, completed: BusPair) -> Self {
+        Self {
+            store_version: STORE_VERSION,
+            me_id: me_id.into(),
+            store_generation: 0,
+            completed_generation: 0,
+            completed,
+            pending: None,
+            status: OperationStatus::Completed,
+        }
+    }
+
+    /// Validate schema, identity, generation ordering and field bounds.
+    pub fn validate(&self, expected_me_id: &str) -> Result<(), StoreError> {
+        if self.store_version != STORE_VERSION
+            || self.me_id != expected_me_id
+            || self.me_id.is_empty()
+            || self.store_generation < self.completed_generation
+            || self.completed_generation > self.store_generation
+            || self.completed.program.is_empty()
+            || self.completed.preview.is_empty()
+        {
+            return Err(StoreError::InvalidRecord);
+        }
+        if let Some(pending) = &self.pending {
+            if pending.generation <= self.completed_generation
+                || pending.generation > self.store_generation
+                || pending.operation_id.is_empty()
+                || pending.request_hash.is_empty()
+                || pending.idempotency_key.is_empty()
+                || pending.kind.is_empty()
+                || pending.target.program.is_empty()
+                || pending.target.preview.is_empty()
+                || self.status != OperationStatus::Pending
+            {
+                return Err(StoreError::InvalidRecord);
+            }
+        } else if self.status == OperationStatus::Pending {
+            return Err(StoreError::InvalidRecord);
+        }
+        Ok(())
+    }
+
+    /// Create terminal state after engine apply. The caller must persist this
+    /// result before it releases the one-in-flight admission fence.
+    pub fn applied(&self, resulting_pair: BusPair) -> Result<Self, StoreError> {
+        let pending = self.pending.as_ref().ok_or(StoreError::NoPending)?;
+        let mut next = self.clone();
+        next.store_generation = next
+            .store_generation
+            .checked_add(1)
+            .ok_or(StoreError::GenerationOverflow)?;
+        next.completed_generation = pending.generation;
+        next.completed = resulting_pair;
+        next.pending = None;
+        next.status = OperationStatus::Completed;
+        Ok(next)
+    }
+
+    /// Create terminal refusal state without changing the completed pair.
+    pub fn refused(&self) -> Result<Self, StoreError> {
+        self.terminal_without_apply(OperationStatus::Refused)
+    }
+
+    /// Mark an operation interrupted, preserving completed generation and pair.
+    pub fn interrupted(&self) -> Result<Self, StoreError> {
+        self.terminal_without_apply(OperationStatus::Interrupted)
+    }
+
+    fn terminal_without_apply(&self, status: OperationStatus) -> Result<Self, StoreError> {
+        if self.pending.is_none() {
+            return Err(StoreError::NoPending);
+        }
+        let mut next = self.clone();
+        next.store_generation = next
+            .store_generation
+            .checked_add(1)
+            .ok_or(StoreError::GenerationOverflow)?;
+        next.pending = None;
+        next.status = status;
+        Ok(next)
+    }
+
+    /// Construct the next pending record; completed state remains unchanged.
+    pub fn with_pending(&self, pending: PendingOperation) -> Result<Self, StoreError> {
+        if self.pending.is_some() || pending.generation <= self.store_generation {
+            return Err(StoreError::BusyOrStaleGeneration);
+        }
+        let mut next = self.clone();
+        next.store_generation = pending.generation;
+        next.pending = Some(pending);
+        next.status = OperationStatus::Pending;
+        Ok(next)
+    }
+}
+
+/// Classification of a complete atomic replacement attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitState {
+    /// Rename did not replace the target; no state can be published.
+    NotReplaced,
+    /// Rename made the new envelope visible, but directory durability is unknown.
+    VisibleUnconfirmed,
+    /// File data and replacement directory entry were synced.
+    Durable,
+}
+
+/// Result of a validated boot read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootState {
+    /// No record or establishment marker exists; explicit policy may initialize.
+    FirstBoot,
+    /// Store was established but its record is missing; startup must fail closed.
+    MissingEstablished,
+    /// Valid existing record, with pending operation marked for interruption.
+    Existing {
+        /// Validated stored envelope.
+        record: SwitcherRestartRecord,
+        /// Whether caller must durably classify pending as interrupted.
+        had_pending: bool,
+    },
+}
+
+/// Errors from the dedicated switcher restart store.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// Filesystem or serialization I/O failed.
+    #[error("switcher restart store I/O: {0}")]
+    Io(#[from] io::Error),
+    /// Stored JSON is malformed, unsupported, or violates invariants.
+    #[error("switcher restart record is invalid")]
+    InvalidRecord,
+    /// No operation is pending for a terminal transition.
+    #[error("no pending switcher operation")]
+    NoPending,
+    /// Attempt would overwrite a pending op or use a stale generation.
+    #[error("switcher restart record is busy or generation is stale")]
+    BusyOrStaleGeneration,
+    /// Monotonic generation cannot advance.
+    #[error("switcher restart generation overflow")]
+    GenerationOverflow,
+    /// The target does not match the exact envelope expected by the caller.
+    #[error("visible switcher restart record does not match expected envelope")]
+    VisibleMismatch,
+}
+
+/// Dedicated filesystem store for one switcher M/E.
+#[derive(Debug, Clone)]
+pub struct SwitcherRestartStore {
+    path: PathBuf,
+}
+
+impl SwitcherRestartStore {
+    /// Store state in `<state_dir>/switcher-restart.json`.
+    #[must_use]
+    pub fn new(state_dir: impl AsRef<Path>) -> Self {
+        Self {
+            path: state_dir.as_ref().join(STORE_FILE),
+        }
+    }
+
+    /// Return the exact storage path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Read, parse and validate the record, distinguishing absent storage.
+    pub fn load(&self, expected_me_id: &str) -> Result<BootState, StoreError> {
+        let bytes = match read_bounded(&self.path)? {
+            Some(bytes) => bytes,
+            None => {
+                return if self.established_marker().exists() {
+                    Ok(BootState::MissingEstablished)
+                } else {
+                    Ok(BootState::FirstBoot)
+                };
+            }
+        };
+        let record: SwitcherRestartRecord =
+            serde_json::from_slice(&bytes).map_err(|_| StoreError::InvalidRecord)?;
+        record.validate(expected_me_id)?;
+        let had_pending = record.pending.is_some();
+        Ok(BootState::Existing {
+            record,
+            had_pending,
+        })
+    }
+
+    fn established_marker(&self) -> PathBuf {
+        self.path.with_extension("established")
+    }
+
+    /// Write a complete envelope with file sync, atomic rename and directory
+    /// sync. If directory sync fails after rename, report `VisibleUnconfirmed`.
+    pub fn commit(&self, record: &SwitcherRestartRecord) -> Result<CommitState, StoreError> {
+        record.validate(&record.me_id)?;
+        let parent = self.path.parent().ok_or(StoreError::InvalidRecord)?;
+        fs::create_dir_all(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        let bytes = serde_json::to_vec(record).map_err(|_| StoreError::InvalidRecord)?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(StoreError::InvalidRecord);
+        }
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        match tmp.persist(&self.path) {
+            Ok(file) => {
+                file.sync_all()?;
+                match File::open(parent).and_then(|dir| dir.sync_all()) {
+                    Ok(()) => {
+                        self.write_established_marker(parent)?;
+                        Ok(CommitState::Durable)
+                    }
+                    Err(_) => Ok(CommitState::VisibleUnconfirmed),
+                }
+            }
+            Err(error) => {
+                if self.path.exists() {
+                    Ok(CommitState::VisibleUnconfirmed)
+                } else {
+                    Err(StoreError::Io(error.error))
+                }
+            }
+        }
+    }
+
+    fn write_established_marker(&self, parent: &Path) -> Result<(), StoreError> {
+        let marker = self.established_marker();
+        if marker.exists() {
+            return Ok(());
+        }
+        let mut marker_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)?;
+        marker_file.write_all(b"switcher-restart-established-v1\n")?;
+        marker_file.sync_all()?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Re-read the currently visible file on the caller's blocking worker and
+    /// require exact envelope equality before any reconciliation action.
+    pub fn validate_visible_exact(
+        &self,
+        expected: &SwitcherRestartRecord,
+    ) -> Result<SwitcherRestartRecord, StoreError> {
+        let record: SwitcherRestartRecord =
+            serde_json::from_slice(&read_bounded(&self.path)?.ok_or(StoreError::VisibleMismatch)?)
+                .map_err(|_| StoreError::InvalidRecord)?;
+        record.validate(&expected.me_id)?;
+        if &record != expected {
+            return Err(StoreError::VisibleMismatch);
+        }
+        Ok(record)
+    }
+
+    /// Persist the validated pending operation as interrupted. Caller must first
+    /// call `validate_visible_exact` against the intended envelope.
+    pub fn interrupt_exact(
+        &self,
+        expected_visible: &SwitcherRestartRecord,
+    ) -> Result<(SwitcherRestartRecord, CommitState), StoreError> {
+        let actual = self.validate_visible_exact(expected_visible)?;
+        let interrupted = actual.interrupted()?;
+        let result = self.commit(&interrupted)?;
+        Ok((interrupted, result))
+    }
+}
+
+fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
+    let mut file = match OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StoreError::Io(error)),
+    };
+    let size = file.metadata()?.len();
+    if size > MAX_RECORD_BYTES {
+        return Err(StoreError::InvalidRecord);
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        sync::{Arc, Mutex},
+    };
+    use tempfile::TempDir;
+
+    fn pair(program: &str, preview: &str) -> BusPair {
+        BusPair {
+            program: program.into(),
+            preview: preview.into(),
+        }
+    }
+
+    fn first() -> SwitcherRestartRecord {
+        SwitcherRestartRecord::first_boot("me1", pair("source-a", "source-b"))
+    }
+
+    fn pending(base: &SwitcherRestartRecord) -> SwitcherRestartRecord {
+        base.with_pending(PendingOperation {
+            generation: base.store_generation + 1,
+            operation_id: "op-1".into(),
+            request_hash: "sha256:request".into(),
+            idempotency_key: "switcher:key-1".into(),
+            target: pair("source-c", "source-b"),
+            kind: "select_program".into(),
+        })
+        .unwrap()
+    }
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        BeforeRename,
+        AfterRenameDirectorySync,
+    }
+
+    struct FaultStore {
+        inner: SwitcherRestartStore,
+        fault: Arc<Mutex<Fault>>,
+    }
+
+    impl FaultStore {
+        fn commit(&self, record: &SwitcherRestartRecord) -> Result<CommitState, StoreError> {
+            match *self.fault.lock().unwrap() {
+                Fault::BeforeRename => {
+                    Err(StoreError::Io(io::Error::other("injected before rename")))
+                }
+                Fault::AfterRenameDirectorySync => {
+                    self.inner.commit(record)?;
+                    Ok(CommitState::VisibleUnconfirmed)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_boot_and_missing_store_are_distinguishable_by_boot_marker() {
+        let dir = TempDir::new().unwrap();
+        let store = SwitcherRestartStore::new(dir.path());
+        assert_eq!(store.load("me1").unwrap(), BootState::FirstBoot);
+        store.commit(&first()).unwrap();
+        assert!(matches!(
+            store.load("me1").unwrap(),
+            BootState::Existing { .. }
+        ));
+        fs::remove_file(store.path()).unwrap();
+        assert_eq!(store.load("me1").unwrap(), BootState::MissingEstablished);
+    }
+
+    #[test]
+    fn valid_pending_boot_restores_only_completed_and_interrupts_exact_record() {
+        let dir = TempDir::new().unwrap();
+        let store = SwitcherRestartStore::new(dir.path());
+        let expected = pending(&first());
+        assert_eq!(store.commit(&expected).unwrap(), CommitState::Durable);
+        let BootState::Existing {
+            record,
+            had_pending,
+        } = store.load("me1").unwrap()
+        else {
+            panic!("expected existing record");
+        };
+        assert!(had_pending);
+        assert_eq!(record.completed, pair("source-a", "source-b"));
+        let (interrupted, state) = store.interrupt_exact(&expected).unwrap();
+        assert_eq!(state, CommitState::Durable);
+        assert_eq!(interrupted.status, OperationStatus::Interrupted);
+        assert!(interrupted.pending.is_none());
+        assert_eq!(interrupted.completed_generation, 0);
+        assert_eq!(interrupted.completed, pair("source-a", "source-b"));
+        assert_eq!(interrupted.store_generation, 2);
+    }
+
+    #[test]
+    fn post_rename_reconciliation_requires_exact_visible_envelope() {
+        let dir = TempDir::new().unwrap();
+        let store = SwitcherRestartStore::new(dir.path());
+        let prior = first();
+        store.commit(&prior).unwrap();
+        let intended = pending(&prior);
+        let injected = FaultStore {
+            inner: store.clone(),
+            fault: Arc::new(Mutex::new(Fault::AfterRenameDirectorySync)),
+        };
+        assert_eq!(
+            injected.commit(&intended).unwrap(),
+            CommitState::VisibleUnconfirmed
+        );
+        assert_eq!(store.validate_visible_exact(&intended).unwrap(), intended);
+        let mismatch = SwitcherRestartRecord::first_boot("me1", pair("different", "pair"));
+        assert_eq!(
+            store
+                .validate_visible_exact(&mismatch)
+                .unwrap_err()
+                .to_string(),
+            StoreError::VisibleMismatch.to_string()
+        );
+    }
+
+    #[test]
+    fn pre_rename_failure_leaves_previous_generation_visible() {
+        let dir = TempDir::new().unwrap();
+        let store = SwitcherRestartStore::new(dir.path());
+        let prior = first();
+        store.commit(&prior).unwrap();
+        let intended = pending(&prior);
+        let injected = FaultStore {
+            inner: store.clone(),
+            fault: Arc::new(Mutex::new(Fault::BeforeRename)),
+        };
+        assert!(injected.commit(&intended).is_err());
+        assert_eq!(
+            store.load("me1").unwrap(),
+            BootState::Existing {
+                record: prior,
+                had_pending: false,
+            }
+        );
+    }
+
+    #[test]
+    fn applied_advances_completed_but_refused_does_not() {
+        let pending = pending(&first());
+        let applied = pending.applied(pair("source-c", "source-b")).unwrap();
+        assert_eq!(applied.completed_generation, 1);
+        assert_eq!(applied.completed, pair("source-c", "source-b"));
+        assert_eq!(applied.store_generation, 2);
+        let refused = pending.refused().unwrap();
+        assert_eq!(refused.completed_generation, 0);
+        assert_eq!(refused.completed, pair("source-a", "source-b"));
+        assert_eq!(refused.store_generation, 2);
+    }
+
+    #[test]
+    fn rejects_wrong_me_version_and_malformed_generation() {
+        let mut record = first();
+        assert_eq!(
+            record.validate("me2").unwrap_err().to_string(),
+            StoreError::InvalidRecord.to_string()
+        );
+        record.store_version += 1;
+        assert!(record.validate("me1").is_err());
+        let mut record = first();
+        record.completed_generation = 1;
+        assert!(record.validate("me1").is_err());
+    }
+
+    #[test]
+    fn missing_established_record_is_not_first_boot() {
+        let dir = TempDir::new().unwrap();
+        let store = SwitcherRestartStore::new(dir.path());
+        assert_eq!(store.load("me1").unwrap(), BootState::FirstBoot);
+        store.commit(&first()).unwrap();
+        fs::remove_file(store.path()).unwrap();
+        assert_eq!(store.load("me1").unwrap(), BootState::MissingEstablished);
+    }
+}
