@@ -21,6 +21,7 @@ impl Run {
 }
 
 struct Offer {
+    landing: [u64; 3],
     run: Run,
     snapshot: Arc<RoutingSnapshot>,
     request: ReturnRequest,
@@ -48,6 +49,9 @@ impl ReturnControl for Lease {
 }
 
 impl ReturnOffer for Offer {
+    fn landing(&self) -> [u64; 3] {
+        self.landing
+    }
     fn submission_enabled(&self) -> bool {
         // Experimental: no claim of spare encoder time from geometry alone.
         let now = std::time::Instant::now();
@@ -162,6 +166,7 @@ pub(super) fn plan(
     }
     let end = sample.tick.checked_add(u64::from(request.duration))?;
     Some(Box::new(Offer {
+        landing: [h.run_id, src.since_tick, dst.since_tick],
         run: Run {
             slot: slot.clone(),
             handle: Arc::downgrade(&h),

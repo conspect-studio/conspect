@@ -153,6 +153,7 @@ fn keys() -> ApiKeyStore {
 #[derive(Default)]
 struct FakeState {
     return_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    landing: [u64; 3],
     takes: Vec<OutputTakeRequest>,
     reformats: Vec<multiview_control::output_routing::OutputReformatRequest>,
     /// When set, the fake engine's reset mailbox is full (review X2).
@@ -208,7 +209,11 @@ impl Fake {
 use multiview_control::output_routing::{
     FormattedVideo, LayoutBody, ReturnControl, ReturnOffer, ReturnRequest,
 };
-struct TestOffer(LayoutBody, Option<Arc<std::sync::atomic::AtomicUsize>>);
+struct TestOffer(
+    LayoutBody,
+    Option<Arc<std::sync::atomic::AtomicUsize>>,
+    [u64; 3],
+);
 struct TestLease;
 impl ReturnControl for TestLease {
     fn applied_tick(&self) -> Option<u64> {
@@ -219,6 +224,9 @@ impl ReturnControl for TestLease {
     }
 }
 impl ReturnOffer for TestOffer {
+    fn landing(&self) -> [u64; 3] {
+        self.2
+    }
     fn submission_enabled(&self) -> bool {
         self.1.is_some()
     }
@@ -255,10 +263,12 @@ impl OutputRouting for Fake {
             (r.upstream.as_str(), r.destination.as_str()),
             (OUT_A, OUT_B)
         );
-        let body = self.state.lock().unwrap().takes.last()?.layout.clone()?;
+        let state = self.state.lock().unwrap();
+        let body = state.takes.last()?.layout.clone()?;
         Some(Box::new(TestOffer(
             body,
-            self.state.lock().unwrap().return_count.clone(),
+            state.return_count.clone(),
+            state.landing,
         )))
     }
     fn history_take_fits(&self, writers: &[(&str, usize)]) -> bool {
@@ -1905,6 +1915,18 @@ async fn temporary_return_requires_review_global_operator_and_replays_once() {
         StatusCode::PRECONDITION_FAILED
     );
     assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+    for landing in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+        rig.fake.state.lock().unwrap().landing = landing;
+        assert_eq!(
+            send(&rig.router, apply(OPERATOR_TOKEN, review))
+                .await
+                .status(),
+            StatusCode::PRECONDITION_FAILED,
+            "review must not cross a run or a retake: {landing:?}"
+        );
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+    rig.fake.state.lock().unwrap().landing = [0; 3];
     let reply = send(&rig.router, apply(OPERATOR_TOKEN, review)).await;
     let status = reply.status();
     let body = body_json(reply).await;

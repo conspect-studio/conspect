@@ -76,6 +76,7 @@ fn review(
     let bytes = serde_json::to_vec(&(
         r,
         ids,
+        offer.landing(),
         stored,
         wall.revision,
         indices,

@@ -274,6 +274,10 @@ struct InboxState {
 
 type LayoutInbox = Arc<Mutex<InboxState>>;
 
+// The review HMAC salt rotates at process start, so run IDs only need to
+// distinguish successive router instances within this process.
+static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+
 use multiview_compositor::pipeline::history::PictureBudget;
 
 fn history_within_budget(costs: impl Iterator<Item = usize>, formatted: &PictureBudget) -> bool {
@@ -792,6 +796,7 @@ pub struct RoutingSnapshot {
 /// calling [`Self::try_take`]. Both strings are length-bounded here.
 #[derive(Clone)]
 pub struct OutputRoutingHandle {
+    pub(crate) run_id: u64,
     /// Run-local physical slots held through codec destruction. Absent for
     /// embedders supplying their own encoder factory without a slot meter.
     physical_encoders: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -2206,6 +2211,7 @@ impl OutputRouter {
         #[cfg(test)]
         let worker_lag = Arc::new(AtomicU64::new(0));
         let handle = OutputRoutingHandle {
+            run_id: NEXT_RUN.fetch_add(1, Ordering::Relaxed),
             physical_encoders: None,
             #[cfg(test)]
             ticked: Arc::clone(&ticked),
