@@ -62,6 +62,29 @@ class IsoTimingTest {
         assertEquals(2, clips.list().size)
     }
 
+    @Test fun synthetic90kHzVectorsUseRelativePtsNotSensorAssociation() {
+        // Convert each synthetic tick independently to extractor-like integer microseconds.
+        fun segment(vararg ticks: Long): MediaClock {
+            val timeline = MediaTimeline()
+            ticks.forEach { timeline.sample((it * 1_000_000L + 45_000L) / 90_000L) }
+            val media = timeline.snapshot()
+            assertEquals(ticks.size.toLong(), media.frames)
+            val timing = IsoTiming("synthetic", "local", 30, sensor.summary(), media)
+            assertEquals("DEVICE_UNSYNCHRONISED", timing.quality)
+            return media
+        }
+        assertTrue(segment(0, 3000, 6000).breaks.isEmpty())
+        assertEquals(listOf(PtsBreak(2, 66_667)), segment(0, 3000, 9000).breaks)
+        assertEquals(listOf(PtsBreak(2, 0)), segment(0, 3000, 3000, 6000).breaks)
+        // Without decode-order evidence these are signed deltas, not diagnoses.
+        assertEquals(listOf(PtsBreak(1, 66_667), PtsBreak(2, -33_334), PtsBreak(3, 66_667)),
+            segment(0, 6000, 3000, 9000).breaks)
+        assertEquals(listOf(PtsBreak(2, -33_333)), segment(0, 3000, 0).breaks)
+        // Android never resumes the same file after reopening the camera.
+        assertEquals(33_333L, segment(0, 3000).lastUs)
+        assertTrue(segment(0).breaks.isEmpty())
+    }
+
     @Test fun flagsTimestampDiscontinuitiesWithoutTreatingSensorTimeAsMediaTime() {
         val timeline = MediaTimeline()
         listOf(500L, 50_500, 100_501, 80_000, 80_000, 113_333).forEach(timeline::sample)
