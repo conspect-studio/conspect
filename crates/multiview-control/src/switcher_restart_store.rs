@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 
 const STORE_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
+const MAX_HISTORY: usize = 256;
+const MAX_FIELD_BYTES: usize = 1024;
 const STORE_FILE: &str = "switcher-restart.json";
 
 /// Stable pair of Program and Preview source references.
@@ -57,6 +59,21 @@ pub enum OperationStatus {
     Interrupted,
 }
 
+/// Durable idempotency history entry for accepted switcher operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationHistory {
+    /// Scoped idempotency key.
+    pub idempotency_key: String,
+    /// Canonical request hash bound to the key.
+    pub request_hash: String,
+    /// Stable operation identifier returned to callers.
+    pub operation_id: String,
+    /// Latest durable operation status.
+    pub status: OperationStatus,
+    /// Pending operation generation.
+    pub generation: u64,
+}
+
 /// Complete versioned store state. `store_generation` advances for each record;
 /// `completed_generation` advances only when the engine reports applied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +90,10 @@ pub struct SwitcherRestartRecord {
     pub completed: BusPair,
     /// At most one operation awaiting a durable terminal result.
     pub pending: Option<PendingOperation>,
+    /// Durable idempotency history for the most recent 256 accepted operations.
+    /// Older keys are no longer replayable after eviction.
+    #[serde(default)]
+    pub history: Vec<OperationHistory>,
     /// Last terminal/admission status.
     pub status: OperationStatus,
 }
@@ -87,6 +108,7 @@ impl SwitcherRestartRecord {
             completed_generation: 0,
             completed,
             pending: None,
+            history: Vec::new(),
             status: OperationStatus::Completed,
         }
     }
@@ -103,9 +125,29 @@ impl SwitcherRestartRecord {
         {
             return Err(StoreError::InvalidRecord);
         }
+        if self.history.len() > MAX_HISTORY {
+            return Err(StoreError::InvalidRecord);
+        }
+        for (index, entry) in self.history.iter().enumerate() {
+            if entry.idempotency_key.is_empty()
+                || entry.request_hash.is_empty()
+                || entry.operation_id.is_empty()
+                || entry.idempotency_key.len() > MAX_FIELD_BYTES
+                || entry.request_hash.len() > MAX_FIELD_BYTES
+                || entry.operation_id.len() > MAX_FIELD_BYTES
+                || entry.generation == 0
+                || entry.generation > self.store_generation
+                || self.history[..index].iter().any(|old| {
+                    old.idempotency_key == entry.idempotency_key
+                        || old.operation_id == entry.operation_id
+                })
+            {
+                return Err(StoreError::InvalidRecord);
+            }
+        }
         if let Some(pending) = &self.pending {
-            if pending.generation <= self.completed_generation
-                || pending.generation > self.store_generation
+            if pending.generation != self.store_generation
+                || pending.generation <= self.completed_generation
                 || pending.operation_id.is_empty()
                 || pending.request_hash.is_empty()
                 || pending.idempotency_key.is_empty()
@@ -113,6 +155,13 @@ impl SwitcherRestartRecord {
                 || pending.target.program.is_empty()
                 || pending.target.preview.is_empty()
                 || self.status != OperationStatus::Pending
+                || !self.history.iter().any(|entry| {
+                    entry.idempotency_key == pending.idempotency_key
+                        && entry.request_hash == pending.request_hash
+                        && entry.operation_id == pending.operation_id
+                        && entry.status == OperationStatus::Pending
+                        && entry.generation == pending.generation
+                })
             {
                 return Err(StoreError::InvalidRecord);
             }
@@ -120,6 +169,53 @@ impl SwitcherRestartRecord {
             return Err(StoreError::InvalidRecord);
         }
         Ok(())
+    }
+
+    /// Find a durable operation by key, for retry/replay handling.
+    #[must_use]
+    pub fn operation_for_key(&self, key: &str) -> Option<&OperationHistory> {
+        self.history
+            .iter()
+            .rev()
+            .find(|entry| entry.idempotency_key == key)
+    }
+
+    /// Build the bounded history entry for one accepted request.
+    pub fn with_pending(&self, pending: PendingOperation) -> Result<Self, StoreError> {
+        if self.pending.is_some()
+            || pending.generation <= self.store_generation
+            || pending.idempotency_key.len() > MAX_FIELD_BYTES
+            || pending.request_hash.len() > MAX_FIELD_BYTES
+            || pending.operation_id.len() > MAX_FIELD_BYTES
+            || self.history.iter().any(|old| {
+                old.idempotency_key == pending.idempotency_key
+                    || old.operation_id == pending.operation_id
+            })
+        {
+            return Err(StoreError::BusyOrStaleGeneration);
+        }
+        let mut next = self.clone();
+        if next.history.len() == MAX_HISTORY {
+            next.history.remove(0);
+        }
+        next.store_generation = pending.generation;
+        next.pending = Some(pending);
+        next.status = OperationStatus::Pending;
+        let pending = next.pending.as_ref().ok_or(StoreError::NoPending)?;
+        next.history.push(OperationHistory {
+            idempotency_key: pending.idempotency_key.clone(),
+            request_hash: pending.request_hash.clone(),
+            operation_id: pending.operation_id.clone(),
+            status: OperationStatus::Pending,
+            generation: pending.generation,
+        });
+        Ok(next)
+    }
+
+    /// Replace the pending envelope after a queue admission failure. The
+    /// operation is retained as interrupted and never replayed on restart.
+    pub fn interrupt_enqueue_failure(&self) -> Result<Self, StoreError> {
+        self.terminal_without_apply(OperationStatus::Interrupted)
     }
 
     /// Create terminal state after engine apply. The caller must persist this
@@ -135,6 +231,7 @@ impl SwitcherRestartRecord {
         next.completed = resulting_pair;
         next.pending = None;
         next.status = OperationStatus::Completed;
+        next.update_history(OperationStatus::Completed)?;
         Ok(next)
     }
 
@@ -159,19 +256,28 @@ impl SwitcherRestartRecord {
             .ok_or(StoreError::GenerationOverflow)?;
         next.pending = None;
         next.status = status;
+        next.update_history(status)?;
         Ok(next)
     }
 
-    /// Construct the next pending record; completed state remains unchanged.
-    pub fn with_pending(&self, pending: PendingOperation) -> Result<Self, StoreError> {
-        if self.pending.is_some() || pending.generation <= self.store_generation {
-            return Err(StoreError::BusyOrStaleGeneration);
-        }
-        let mut next = self.clone();
-        next.store_generation = pending.generation;
-        next.pending = Some(pending);
-        next.status = OperationStatus::Pending;
-        Ok(next)
+    fn update_history(&mut self, status: OperationStatus) -> Result<(), StoreError> {
+        let pending_generation = self
+            .history
+            .iter()
+            .rev()
+            .find(|entry| entry.status == OperationStatus::Pending)
+            .map(|entry| entry.generation)
+            .ok_or(StoreError::InvalidRecord)?;
+        let entry = self
+            .history
+            .iter_mut()
+            .rev()
+            .find(|entry| {
+                entry.generation == pending_generation && entry.status == OperationStatus::Pending
+            })
+            .ok_or(StoreError::InvalidRecord)?;
+        entry.status = status;
+        Ok(())
     }
 }
 
@@ -229,6 +335,15 @@ pub enum StoreError {
 #[derive(Debug, Clone)]
 pub struct SwitcherRestartStore {
     path: PathBuf,
+    #[cfg(test)]
+    failpoint: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum StoreFailpoint {
+    BeforeRename = 1,
+    DirectorySync = 2,
 }
 
 impl SwitcherRestartStore {
@@ -237,6 +352,8 @@ impl SwitcherRestartStore {
     pub fn new(state_dir: impl AsRef<Path>) -> Self {
         Self {
             path: state_dir.as_ref().join(STORE_FILE),
+            #[cfg(test)]
+            failpoint: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
         }
     }
 
@@ -244,6 +361,12 @@ impl SwitcherRestartStore {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[cfg(test)]
+    fn set_test_failpoint(&self, point: StoreFailpoint) {
+        self.failpoint
+            .store(point as u8, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Read, parse and validate the record, distinguishing absent storage.
@@ -285,24 +408,46 @@ impl SwitcherRestartStore {
         }
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
+        #[cfg(test)]
+        if self
+            .failpoint
+            .compare_exchange(
+                1,
+                0,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            return Err(StoreError::Io(io::Error::other("injected before rename")));
+        }
         match tmp.persist(&self.path) {
             Ok(file) => {
-                file.sync_all()?;
-                match File::open(parent).and_then(|dir| dir.sync_all()) {
-                    Ok(()) => {
-                        self.write_established_marker(parent)?;
-                        Ok(CommitState::Durable)
-                    }
-                    Err(_) => Ok(CommitState::VisibleUnconfirmed),
+                #[cfg(test)]
+                if self
+                    .failpoint
+                    .compare_exchange(
+                        2,
+                        0,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    return Ok(CommitState::VisibleUnconfirmed);
                 }
-            }
-            Err(error) => {
-                if self.path.exists() {
-                    Ok(CommitState::VisibleUnconfirmed)
-                } else {
-                    Err(StoreError::Io(error.error))
+                if file.sync_all().is_err() {
+                    return Ok(CommitState::VisibleUnconfirmed);
                 }
+                if File::open(parent).and_then(|dir| dir.sync_all()).is_err() {
+                    return Ok(CommitState::VisibleUnconfirmed);
+                }
+                if self.write_established_marker(parent).is_err() {
+                    return Ok(CommitState::VisibleUnconfirmed);
+                }
+                Ok(CommitState::Durable)
             }
+            Err(error) => Err(StoreError::Io(error.error)),
         }
     }
 
@@ -368,10 +513,7 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        sync::{Arc, Mutex},
-    };
+    use std::fs;
     use tempfile::TempDir;
 
     fn pair(program: &str, preview: &str) -> BusPair {
@@ -395,31 +537,6 @@ mod tests {
             kind: "select_program".into(),
         })
         .unwrap()
-    }
-
-    #[derive(Clone, Copy)]
-    enum Fault {
-        BeforeRename,
-        AfterRenameDirectorySync,
-    }
-
-    struct FaultStore {
-        inner: SwitcherRestartStore,
-        fault: Arc<Mutex<Fault>>,
-    }
-
-    impl FaultStore {
-        fn commit(&self, record: &SwitcherRestartRecord) -> Result<CommitState, StoreError> {
-            match *self.fault.lock().unwrap() {
-                Fault::BeforeRename => {
-                    Err(StoreError::Io(io::Error::other("injected before rename")))
-                }
-                Fault::AfterRenameDirectorySync => {
-                    self.inner.commit(record)?;
-                    Ok(CommitState::VisibleUnconfirmed)
-                }
-            }
-        }
     }
 
     #[test]
@@ -467,12 +584,9 @@ mod tests {
         let prior = first();
         store.commit(&prior).unwrap();
         let intended = pending(&prior);
-        let injected = FaultStore {
-            inner: store.clone(),
-            fault: Arc::new(Mutex::new(Fault::AfterRenameDirectorySync)),
-        };
+        store.set_test_failpoint(StoreFailpoint::DirectorySync);
         assert_eq!(
-            injected.commit(&intended).unwrap(),
+            store.commit(&intended).unwrap(),
             CommitState::VisibleUnconfirmed
         );
         assert_eq!(store.validate_visible_exact(&intended).unwrap(), intended);
@@ -493,11 +607,8 @@ mod tests {
         let prior = first();
         store.commit(&prior).unwrap();
         let intended = pending(&prior);
-        let injected = FaultStore {
-            inner: store.clone(),
-            fault: Arc::new(Mutex::new(Fault::BeforeRename)),
-        };
-        assert!(injected.commit(&intended).is_err());
+        store.set_test_failpoint(StoreFailpoint::BeforeRename);
+        assert!(store.commit(&intended).is_err());
         assert_eq!(
             store.load("me1").unwrap(),
             BootState::Existing {

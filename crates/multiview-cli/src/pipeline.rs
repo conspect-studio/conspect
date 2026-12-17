@@ -62,9 +62,9 @@
 //!   `gpl-codecs`. No FFI lives here — the crate stays `unsafe_code = forbid`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -73,11 +73,11 @@ use ffmpeg_next::format::Pixel;
 use ffmpeg_next::util::frame::Video;
 
 use crate::binding_delivery::{
-    tick_span, BindingDelivery, BindingPolicy, DeliveryLimits, LeasedPacket, WindowDelivery,
+    BindingDelivery, BindingPolicy, DeliveryLimits, LeasedPacket, WindowDelivery, tick_span,
 };
 use crate::display_size::{
-    cell_pixel_size, display_size, DecoderState, DisplayDriver, DisplayFollow, DisplayLayoutSlot,
-    DisplayStep, HandoverDecoder, SkipThrough,
+    DecoderState, DisplayDriver, DisplayFollow, DisplayLayoutSlot, DisplayStep, HandoverDecoder,
+    SkipThrough, cell_pixel_size, display_size,
 };
 use crate::rendition_dispatch::{BindingConfig, DispatchConfig, DtsTimeBase, RenditionDispatcher};
 use crate::rendition_workers::{
@@ -85,9 +85,9 @@ use crate::rendition_workers::{
 };
 use multiview_compositor::blend::LinearRgba;
 use multiview_compositor::pipeline::{CanvasColor, Nv12Image};
-#[cfg(feature = "rist")]
-use multiview_config::{lower_rist_url, RistOptions};
 use multiview_config::{MultiviewConfig, Output, Source, SourceKind, SrtBackend, SrtOptions};
+#[cfg(feature = "rist")]
+use multiview_config::{RistOptions, lower_rist_url};
 use multiview_control::EngineStateSnapshot;
 use multiview_core::frame::FrameMeta;
 use multiview_core::layout::Layout;
@@ -113,7 +113,7 @@ use multiview_output::sink::{
     AudioRenditionEncoder, EncodeConfig, PacketMuxOutcome, PacketMuxSink, PacketSource,
     PushProtocol, VideoRenditionEncoder,
 };
-use multiview_output::{display_matrix, DisplayMatrix};
+use multiview_output::{DisplayMatrix, display_matrix};
 
 /// Rate lanes: outputs at a frame rate other than Program's (#343).
 #[path = "output_lanes.rs"]
@@ -633,7 +633,7 @@ fn resolve_encoder(codec_token: &str) -> Result<ResolvedEncoder, PipelineError> 
 #[cfg(test)]
 mod codec_alternative_tests {
     #![allow(clippy::indexing_slicing)]
-    use super::{codec_alternatives, CodecAlternative, EncodeConfig};
+    use super::{CodecAlternative, EncodeConfig, codec_alternatives};
     use crate::routing_aux::AuxFormat;
 
     fn config(codec: &str, width: u32, height: u32, kbps: usize) -> EncodeConfig {
@@ -1072,7 +1072,7 @@ fn choose_addressable_island(
     demand: &multiview_hal::PipelineDemand,
     needs_cuda: bool,
 ) -> AdmissionPick {
-    use multiview_hal::{select_device, Pins, PlacementPolicy};
+    use multiview_hal::{Pins, PlacementPolicy, select_device};
     let (selection, info, target) = loop {
         let selection = match select_device(
             &candidates,
@@ -2011,7 +2011,7 @@ segment_ms = 1000
 #[cfg(test)]
 mod failed_build_release_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::{retained_lifecycle_ids, Pipeline};
+    use super::{Pipeline, retained_lifecycle_ids};
     use multiview_config::MultiviewConfig;
 
     /// #317 review (lens 3): a build that fails AFTER reserving live lifecycle
@@ -2717,6 +2717,7 @@ pub struct Pipeline {
     /// Live control handle published only when the paired bus provider starts.
     switcher_control: Option<multiview_engine::switcher_control::SwitcherControl>,
     switcher_driver: Option<multiview_engine::switcher_control::SwitcherTickDriver>,
+    switcher_state_dir: Option<PathBuf>,
     /// Stored layouts registered as M/E sources (#307): one registry per
     /// pipeline, shared by every run (the frame hook adopts its engine set,
     /// the routing-aux thread composes its compose set).
@@ -4371,6 +4372,7 @@ impl Pipeline {
             switcher_cell_id,
             switcher_control: None,
             switcher_driver: None,
+            switcher_state_dir: None,
             me_layouts,
             switcher_preview: None,
             stores,
@@ -5799,6 +5801,13 @@ impl Pipeline {
         self.switcher_control.clone()
     }
 
+    /// The state directory used by switcher restart persistence, when the run
+    /// path installed one before attaching the switcher.
+    #[must_use]
+    pub fn switcher_state_dir(&self) -> Option<&Path> {
+        self.switcher_state_dir.as_deref()
+    }
+
     /// Install a real first-slice M/E command handle and separate PVW tap. An
     /// absent `[switcher]` block remains the unchanged legacy one-canvas path.
     /// The caller must attach this pair BEFORE running or serving control.
@@ -6051,6 +6060,7 @@ impl Pipeline {
     /// configured `dir` writes to `<state dir>/cast/<id>`. Call before the
     /// run starts (nothing is created here).
     pub fn set_state_dir(&mut self, state_dir: &Path) {
+        self.switcher_state_dir = Some(state_dir.to_path_buf());
         for output in &mut self.outputs {
             if let RunnableOutput::Cast {
                 id,
@@ -8993,10 +9003,10 @@ fn spawn_failed_sink(reason: String) -> JoinHandle<Result<SinkRunOutcome, Pipeli
 /// hanging `stop` forever.
 #[cfg(test)]
 mod egress_fatal_tests {
-    use super::{stop_on_egress_failure, PipelineError, StreamEgress, SINK_WEDGE_GRACE};
+    use super::{PipelineError, SINK_WEDGE_GRACE, StreamEgress, stop_on_egress_failure};
     use multiview_engine::StopSignal;
-    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     /// Build an egress around a given consumer thread handle (unit-level: no
@@ -9446,8 +9456,8 @@ fn passthrough_eligibility(
     settings: usize,
 ) -> crate::output_routing::PassEligibility {
     use multiview_config::CodecFamily;
-    use multiview_output::passthrough::match_rules::{PassCodec, Scan};
     use multiview_output::passthrough::SlotSpec;
+    use multiview_output::passthrough::match_rules::{PassCodec, Scan};
     let not = crate::output_routing::PassEligibility::NotSupported;
     let Some(Output::Hls { segment_ms, .. }) = declared else {
         return not;
@@ -9705,7 +9715,7 @@ fn cuda_resident_lease_matches_one_picture_and_evicts_without_pinning_host() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn retiring_encoders_hold_physical_slots_across_openers() {
-    use crate::output_routing::{ReformatSettings, DEFAULT_MAX_ENCODERS};
+    use crate::output_routing::{DEFAULT_MAX_ENCODERS, ReformatSettings};
     use crate::routing_aux::PictureBus;
     let cfg = EncodeConfig::mpeg2(160, 120);
     let gate = LiveEncoderGate::default();
@@ -9951,7 +9961,7 @@ impl VideoEncodeWorker for PipelineVideoWorker {
                         return Err(PipelineError::Output {
                             kind: "resident-encode",
                             reason: error.to_string(),
-                        })
+                        });
                     }
                 }
             }
@@ -10134,7 +10144,7 @@ fn drive_selected_audio_for_item(
 mod switcher_shed_audio_tests {
     use super::*;
     use multiview_audio::{
-        format::AudioFormat, program::ProgramBus, store::AudioStore, ChannelLayout,
+        ChannelLayout, format::AudioFormat, program::ProgramBus, store::AudioStore,
     };
     #[cfg(feature = "overlay")]
     use std::collections::HashMap;
@@ -11241,7 +11251,7 @@ fn consumer_main<D: WindowDelivery>(
                     return Err(PipelineError::Output {
                         kind: "audio-worker",
                         reason: format!("{e:?}"),
-                    })
+                    });
                 }
             }
         } else if let Some(bus) = display_audio.dedicated_bus.as_mut() {
@@ -11814,7 +11824,7 @@ mod webrtc_rtp_wrap_tests {
     use crate::binding_delivery::{BindingDelivery, BindingPolicy, DeliveryLimits};
     use multiview_core::time::Rational;
     use multiview_ffmpeg::{EncodedPacket, StreamKind};
-    use multiview_webrtc::egress::{egress_feed, EgressMedia};
+    use multiview_webrtc::egress::{EgressMedia, egress_feed};
     use std::time::{Duration, Instant};
 
     fn packet(kind: StreamKind, pts: i64, key: bool) -> EncodedPacket {
@@ -12312,7 +12322,7 @@ fn sample_caption_bitmaps(
 /// Per-source declared probe overrides (shared with routed layouts' fault
 /// detection; see [`crate::fault_probes`]).
 #[cfg(feature = "overlay")]
-use crate::fault_probes::{resolve_source_probes, SourceProbeOverride};
+use crate::fault_probes::{SourceProbeOverride, resolve_source_probes};
 
 /// The dBFS floor at/below which the per-input meter is treated as **silent**
 /// for the audio-loss fault. Just above the meter's true floor so a genuinely
@@ -14119,7 +14129,7 @@ impl LiveIngestSpawner {
 #[allow(clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod live_edit_audio_regression_tests {
     use super::*;
-    use crate::live_sources::{shared_stores, LiveSourceHub, SourceSpawn};
+    use crate::live_sources::{LiveSourceHub, SourceSpawn, shared_stores};
     use multiview_audio::{AudioFormat, ChannelLayout, ProgramBus};
     use multiview_framestore::{NoSignalPolicy, TileThresholds};
     use std::io::{Read, Write};
@@ -15011,9 +15021,11 @@ mod live_audio_spawn_tests {
         let store =
             spawn_live_audio(&source, &stop, &registry, 0, 0).expect("network source has audio");
         assert!(store.is_timeline(), "live audio is locked to vision");
-        assert!(registry
-            .lock()
-            .is_ok_and(|map| map.contains_key("live-audio-1/audio")));
+        assert!(
+            registry
+                .lock()
+                .is_ok_and(|map| map.contains_key("live-audio-1/audio"))
+        );
     }
 
     /// A runtime bars edit gets a synchronous tone, not a decode worker.
@@ -18267,7 +18279,7 @@ fn tone_ingest_plan_for(
 
 #[cfg(test)]
 mod source_events_enabled_tests {
-    use super::{source_events_enabled, Source};
+    use super::{Source, source_events_enabled};
 
     /// Build a `Source` via serde (the type is `#[non_exhaustive]`, so a struct
     /// literal is not available cross-module — config is produced by
@@ -18460,8 +18472,8 @@ fn resolve_incontainer_sub_route(
     selector: &multiview_config::schema::CaptionSelector,
     location: &SourceLocation,
 ) -> Option<(InContainerSubRoute, Arc<crate::captions::CueStore>)> {
-    use multiview_ffmpeg::convert::MediaKind;
     use multiview_ffmpeg::Demuxer;
+    use multiview_ffmpeg::convert::MediaKind;
 
     // Only a local-path container can be opened by `Demuxer` here; a `Ts` URL
     // source is decoded by the URL ingest path and is out of this MVP's scope.
@@ -18469,7 +18481,7 @@ fn resolve_incontainer_sub_route(
         SourceLocation::Path(p) => p.as_path(),
         // A capture device has no in-container subtitles.
         SourceLocation::Url(_) | SourceLocation::Synthetic(_) | SourceLocation::Device { .. } => {
-            return None
+            return None;
         }
         #[cfg(feature = "youtube")]
         SourceLocation::Youtube { .. } => return None,
@@ -20875,8 +20887,8 @@ fn connect_ndi_receiver(
 mod ndi_license_gate_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
-    use multiview_input::ndi::license::LicenseAcceptance;
     use multiview_input::ndi::NdiLoadStatus;
+    use multiview_input::ndi::license::LicenseAcceptance;
 
     fn complete_audit() -> LicenseAcceptance {
         LicenseAcceptance {
@@ -20930,7 +20942,7 @@ mod ndi_egress_tests {
     use multiview_output::ndi::license::LicenseAcceptance;
     use multiview_output::ndi::{FakeNdiApi, NdiLicense, NdiOutput};
 
-    use super::{ndi_timecode_100ns, run_ndi_output, NdiCanvasFrame};
+    use super::{NdiCanvasFrame, ndi_timecode_100ns, run_ndi_output};
 
     fn accepted() -> NdiLicense {
         NdiLicense::accept(LicenseAcceptance {
@@ -21355,8 +21367,8 @@ const AES67_RX_BRIDGE_CAP: usize = 512;
 /// dedicated runtime worker.
 #[cfg(feature = "aes67")]
 fn drive_aes67_rx(plan: &Aes67RxPlan, stop: &AtomicBool) {
-    use multiview_input::st2110::transport::{MulticastInterface, RtpReceiver};
     use multiview_input::st2110::Aes67AudioProducer;
+    use multiview_input::st2110::transport::{MulticastInterface, RtpReceiver};
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -21692,7 +21704,7 @@ fn youtube_reresolve_thread(
     stop: &AtomicBool,
 ) {
     use multiview_input::youtube::reresolve::{
-        run_reresolve_loop_resolved, ProcessResolver, ReresolveConfig, SystemUnixClock,
+        ProcessResolver, ReresolveConfig, SystemUnixClock, run_reresolve_loop_resolved,
     };
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -22524,7 +22536,7 @@ fn open_and_stream(
 #[path = "pipeline_alpha.rs"]
 mod media_alpha;
 pub(crate) use media_alpha::{
-    open_named as open_named_decoder, tile_image_with_alpha, vp9_alpha_decoder, MediaAlpha,
+    MediaAlpha, open_named as open_named_decoder, tile_image_with_alpha, vp9_alpha_decoder,
 };
 
 /// Convert a source frame index to a libav `AV_TIME_BASE` (microsecond) seek
@@ -25546,7 +25558,7 @@ mod prime_wait_tests {
     use multiview_engine::ManualTimeSource;
     use multiview_framestore::{NoSignalPolicy, TileStore, TileThresholds};
 
-    use super::{wait_for_prime, PRIME_WAIT_POLL};
+    use super::{PRIME_WAIT_POLL, wait_for_prime};
 
     /// A tiny NV12 frame to publish so a store reads primed.
     fn frame() -> Nv12Image {
@@ -25666,9 +25678,9 @@ mod reconnect_tests {
     use std::time::Duration;
 
     use super::{
-        ingest_open_options, is_hls_location, next_reconnect_attempt, reconnect_backoff, JitterRng,
-        SourceLocation, INGEST_RECONNECT_BASE, INGEST_RECONNECT_CAP, INGEST_RECONNECT_HEALTHY,
-        INGEST_RECONNECT_MAX_ATTEMPT, INGEST_RW_TIMEOUT,
+        INGEST_RECONNECT_BASE, INGEST_RECONNECT_CAP, INGEST_RECONNECT_HEALTHY,
+        INGEST_RECONNECT_MAX_ATTEMPT, INGEST_RW_TIMEOUT, JitterRng, SourceLocation,
+        ingest_open_options, is_hls_location, next_reconnect_attempt, reconnect_backoff,
     };
 
     #[test]
@@ -26038,7 +26050,7 @@ mod youtube_tests {
     use multiview_core::time::Rational;
     use multiview_framestore::{NoSignalPolicy, TileStore, TileThresholds};
 
-    use super::{ingest_open_options, ingest_plan_for, youtube_open_url, SourceLocation};
+    use super::{SourceLocation, ingest_open_options, ingest_plan_for, youtube_open_url};
 
     /// Build a `youtube` `Source` via serde (the type is `#[non_exhaustive]`, so a
     /// struct literal is not available cross-crate — config is produced by
@@ -26238,7 +26250,7 @@ mod youtube_tests {
         }
     }
 
-    use multiview_input::youtube::reresolve::{run_reresolve_loop, ManualClock, ReresolveConfig};
+    use multiview_input::youtube::reresolve::{ManualClock, ReresolveConfig, run_reresolve_loop};
     use multiview_input::youtube::{LiveStatus, ResolvedHls, YoutubeError};
 
     fn resolved(tag: &str, expire_unix: i64) -> ResolvedHls {
@@ -26317,8 +26329,8 @@ mod youtube_tests {
     /// closure, ends holding the IPv4 master pinned to IPv4.
     #[tokio::test(start_paused = true)]
     async fn reresolve_family_switch_moves_the_pin_with_the_url() {
-        use multiview_input::youtube::reresolve::run_reresolve_loop_resolved;
         use multiview_input::youtube::ResolveFamily;
+        use multiview_input::youtube::reresolve::run_reresolve_loop_resolved;
         let v6 = ResolvedHls::new(
             "https://m.googlevideo.com/api/manifest/hls_variant/expire/0/ip/2404%3A79c0%3A%3A1/index.m3u8",
             LiveStatus::Live,
@@ -26443,7 +26455,7 @@ mod ndi_tests {
     use multiview_core::time::Rational;
     use multiview_framestore::{NoSignalPolicy, TileStore, TileThresholds};
 
-    use super::{ingest_plan_for, SourceLocation};
+    use super::{SourceLocation, ingest_plan_for};
 
     /// Build an `ndi` `Source` via serde (the kind is `#[non_exhaustive]`, so a
     /// struct literal is not available cross-crate; config is deserialized anyway).
@@ -26509,7 +26521,7 @@ mod rist_tests {
     use multiview_framestore::{NoSignalPolicy, TileStore, TileThresholds};
 
     use super::{
-        build_outputs, ingest_plan_for, rist_resolved_url, RunnableOutput, SourceLocation,
+        RunnableOutput, SourceLocation, build_outputs, ingest_plan_for, rist_resolved_url,
     };
 
     fn rist_source(json: serde_json::Value) -> Source {
@@ -26655,8 +26667,8 @@ mod srt_wiring_tests {
     #[cfg(feature = "srt-libsrt")]
     use super::audio_ingest_plan_for;
     use super::{
-        build_outputs, ingest_plan_for, srt_resolved_url, PipelineError, RunnableOutput,
-        SourceLocation,
+        PipelineError, RunnableOutput, SourceLocation, build_outputs, ingest_plan_for,
+        srt_resolved_url,
     };
     use multiview_compositor::pipeline::CanvasColor;
     use multiview_config::{Output, Source};
@@ -26686,8 +26698,10 @@ mod srt_wiring_tests {
             SrtError::ListenerRequiresNativeLeaf
         ));
         #[cfg(feature = "srt-libsrt")]
-        assert_eq!(srt_resolved_url(base, Some(&opts), false).unwrap(),
-            "srt://[::1]:9000?mode=listener&latency=200000&streamid=%23%21%3A%3Ar%3Dlive&oheadbw=25&maxbw=0&connect_timeout=3000&transtype=live");
+        assert_eq!(
+            srt_resolved_url(base, Some(&opts), false).unwrap(),
+            "srt://[::1]:9000?mode=listener&latency=200000&streamid=%23%21%3A%3Ar%3Dlive&oheadbw=25&maxbw=0&connect_timeout=3000&transtype=live"
+        );
     }
 
     /// Listener resolution — including the dual-stack normalisation and the
@@ -27120,12 +27134,12 @@ mod live_source_registry_tests {
     //! exactly one startup source's producers (including its caption reader).
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::sync::atomic::Ordering;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     use multiview_config::MultiviewConfig;
 
-    use super::{ingest_plan_for, IngestSupervisor};
+    use super::{IngestSupervisor, ingest_plan_for};
     use crate::live_sources::stop_registry;
 
     /// A minimal config carrying one never-connecting RTSP source.
@@ -27235,9 +27249,11 @@ segment_ms = 1000
         );
         assert_eq!(super::live_lifecycle("net1"), before.saturating_add(1));
         assert!(pipeline.live_caption_stores.load().get("net1").is_none());
-        assert!(store
-            .active_at_generation(MediaTime::from_nanos(1), original)
-            .is_none());
+        assert!(
+            store
+                .active_at_generation(MediaTime::from_nanos(1), original)
+                .is_none()
+        );
         // The same id reappears with captions. Its token must not reset,
         // or a held old picture could render its new cue.
         let token = pipeline
@@ -27259,9 +27275,11 @@ segment_ms = 1000
         )
         .expect("cue");
         store.publish_for_generation(token, fresh.start(), fresh.end(), fresh);
-        assert!(store
-            .active_at_generation(old_picture.pts, old_picture.generation)
-            .is_none());
+        assert!(
+            store
+                .active_at_generation(old_picture.pts, old_picture.generation)
+                .is_none()
+        );
         assert!(store.active_at_generation(old_picture.pts, token).is_some());
     }
 
@@ -27427,7 +27445,7 @@ mod shed_emission_tests {
     //! wired in `drive_streaming`.
     use multiview_events::{Event, ShedReason, ShedScope};
 
-    use super::{shed_load_event, SHED_EVENT_EVERY_TICKS};
+    use super::{SHED_EVENT_EVERY_TICKS, shed_load_event};
 
     #[test]
     fn no_drop_emits_nothing() {
@@ -28167,7 +28185,7 @@ mod outmeta_wiring_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::output_mux_meta;
-    use multiview_output::{display_matrix_degrees, MetadataScope};
+    use multiview_output::{MetadataScope, display_matrix_degrees};
 
     fn output_from(json: serde_json::Value) -> multiview_config::Output {
         serde_json::from_value(json).expect("output deserializes")
@@ -28957,10 +28975,10 @@ loop_default = true
         use crate::player::{ClipSpec, LoadThen, TransportVerb};
         use multiview_core::time::MediaTime;
         use multiview_engine::{ManualTimeSource, TimeSource};
-        use multiview_ffmpeg::test_fixtures::{generate_player_clip, PlayerClipSpec};
+        use multiview_ffmpeg::test_fixtures::{PlayerClipSpec, generate_player_clip};
         use multiview_framestore::tile::TileRead;
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
         let _budget = crate::player::budget_test_guard();
 
@@ -29145,10 +29163,10 @@ loop_default = true
         use crate::player::{ClipSpec, LoadThen};
         use multiview_core::time::MediaTime;
         use multiview_engine::{ManualTimeSource, TimeSource};
-        use multiview_ffmpeg::test_fixtures::{generate_player_clip, PlayerClipSpec};
+        use multiview_ffmpeg::test_fixtures::{PlayerClipSpec, generate_player_clip};
         use multiview_framestore::tile::TileRead;
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
         let _budget = crate::player::budget_test_guard();
 
@@ -29267,9 +29285,9 @@ loop_default = true
     fn audio_bearing_load_with_closed_audio_rail_fails_closed_not_pending() {
         use crate::player::{ClipSpec, LoadThen, PlayerFault};
         use multiview_engine::{ManualTimeSource, TimeSource};
-        use multiview_ffmpeg::test_fixtures::{generate_player_clip, PlayerClipSpec};
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use multiview_ffmpeg::test_fixtures::{PlayerClipSpec, generate_player_clip};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
         let _budget = crate::player::budget_test_guard();
         let mut config = config_with_player();
         config.media_players[0].default = None;
@@ -29603,10 +29621,12 @@ segment_ms = 1000
         );
         // Opens nothing: the only ingest plan under either id is the player's.
         assert!(pipeline.ingest_plans.iter().all(|plan| plan.id != "vt-a"));
-        assert!(pipeline
-            .ingest_plans
-            .iter()
-            .any(|plan| plan.id == "vt-1" && plan.player.is_some()));
+        assert!(
+            pipeline
+                .ingest_plans
+                .iter()
+                .any(|plan| plan.id == "vt-1" && plan.player.is_some())
+        );
         // Catalogued as an alias of the player's store (ship-1111): demand
         // reports and leases it, but never starts or stops a producer.
         let entry = pipeline.catalogue.load().get("vt-a").cloned();
@@ -30083,9 +30103,11 @@ segment_ms = 1000
         assert_eq!(store.sequence(), 0, "no old frame reached the reused store");
         // The same race against a removal: nothing republishes either.
         guarded.source_removed("race1");
-        assert!(starter
-            .start_video(captured.source(), captured.store(), None, false)
-            .is_err());
+        assert!(
+            starter
+                .start_video(captured.source(), captured.store(), None, false)
+                .is_err()
+        );
         assert_eq!(store.sequence(), 0);
         // The current definition still starts.
         crate::source_rails::catalogue_upsert_with(&pipeline.catalogue(), &b, &store);
@@ -31013,7 +31035,7 @@ mod live_stamper_tests {
     use multiview_core::time::MediaTime;
     use multiview_engine::{ManualTimeSource, TimeSource};
 
-    use super::{LiveStamper, LIVE_JITTER_HOLD};
+    use super::{LIVE_JITTER_HOLD, LiveStamper};
 
     const SECOND: i64 = 1_000_000_000;
 
@@ -31184,11 +31206,11 @@ mod program_bus_gain_tests {
 
 #[cfg(test)]
 mod packet_reader_tests {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use super::{prebuffer, spawn_packet_reader, ReadItem};
+    use super::{ReadItem, prebuffer, spawn_packet_reader};
 
     fn wait_until(deadline: Duration, mut cond: impl FnMut() -> bool) -> bool {
         let end = Instant::now() + deadline;
@@ -31779,27 +31801,29 @@ segment_ms = 1000
         std::fs::create_dir_all(&dir).unwrap();
         let cert = dir.join("cert.pem");
         let key = dir.join("key.pem");
-        assert!(std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "1",
-                "-subj",
-                "/CN=localhost",
-                "-keyout"
-            ])
-            .arg(&key)
-            .arg("-out")
-            .arg(&cert)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap()
-            .success());
+        assert!(
+            std::process::Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=localhost",
+                    "-keyout"
+                ])
+                .arg(&key)
+                .arg("-out")
+                .arg(&cert)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
         let transport = multiview_moq::provider::Runtime::listen_files(
             "[::1]:0".parse().unwrap(),
             "https://localhost".into(),
@@ -32420,8 +32444,8 @@ segment_ms = 1000
 #[cfg(test)]
 mod http_headers_tests {
     use super::{
-        audio_ingest_plan_for, ffmpeg, http_headers_for, resolve_hls_audio_url_with_headers,
-        SourceKind,
+        SourceKind, audio_ingest_plan_for, ffmpeg, http_headers_for,
+        resolve_hls_audio_url_with_headers,
     };
     use multiview_config::Source;
 
@@ -32442,10 +32466,12 @@ mod http_headers_tests {
             "id": "t", "kind": "ts", "url": "udp://[::1]:1234",
         }))
         .expect("ts");
-        assert!(audio_ingest_plan_for(&ts)
-            .expect("ts plan")
-            .http_headers
-            .is_empty());
+        assert!(
+            audio_ingest_plan_for(&ts)
+                .expect("ts plan")
+                .http_headers
+                .is_empty()
+        );
         if let SourceKind::Hls {
             user_agent,
             referrer,
@@ -32455,10 +32481,12 @@ mod http_headers_tests {
             *user_agent = Some("bad\r\nX: 1".to_owned());
             *referrer = None;
         }
-        assert!(audio_ingest_plan_for(&hls)
-            .expect("plan")
-            .http_headers
-            .is_empty());
+        assert!(
+            audio_ingest_plan_for(&hls)
+                .expect("plan")
+                .http_headers
+                .is_empty()
+        );
     }
 
     #[test]
@@ -33030,11 +33058,10 @@ mod artifact_adoption_tests {
     use multiview_compositor::pipeline::CanvasColor;
     use multiview_config::MultiviewConfig;
     use multiview_control::{
-        command_bus,
+        ApiKeyStore, AppState, EngineStateSnapshot, InMemoryMediaPlayerStore, InMemoryRepository,
+        Principal, ResourceInput, ResourceRepository, Role, command_bus,
         web_capture::Provider,
         web_capture_store::{DurableTerms, Ledger},
-        ApiKeyStore, AppState, EngineStateSnapshot, InMemoryMediaPlayerStore, InMemoryRepository,
-        Principal, ResourceInput, ResourceRepository, Role,
     };
     use multiview_core::time::MediaTime;
     use multiview_engine::{EnginePublisher, ManualTimeSource, TimeSource};
@@ -33047,8 +33074,8 @@ mod artifact_adoption_tests {
     };
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -33065,7 +33092,10 @@ mod artifact_adoption_tests {
         key: &str,
     ) -> (u16, serde_json::Value, String) {
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let text = format!("{method} {path} HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let text = format!(
+            "{method} {path} HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
         s.write_all(text.as_bytes()).await.unwrap();
         let mut out = Vec::new();
         s.read_to_end(&mut out).await.unwrap();
@@ -33117,7 +33147,7 @@ loop_default = true
     #[test]
     fn actual_capture_artifact_loads_into_native_player_over_http() {
         use multiview_ffmpeg::test_fixtures::{
-            generate_player_clip, write_corrupt_clip, PlayerClipSpec,
+            PlayerClipSpec, generate_player_clip, write_corrupt_clip,
         };
         let _budget = crate::player::budget_test_guard();
         let cfg = config();
@@ -33372,7 +33402,7 @@ mod player_adoption_chaos_tests {
     use multiview_compositor::pipeline::CanvasColor;
     use multiview_config::MultiviewConfig;
     use multiview_engine::{ManualTimeSource, OutputClock, TimeSource};
-    use multiview_ffmpeg::test_fixtures::{generate_player_clip, PlayerClipSpec};
+    use multiview_ffmpeg::test_fixtures::{PlayerClipSpec, generate_player_clip};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
@@ -35037,9 +35067,11 @@ source = "cc"
         assert!(wedge_stats.feed_dropped() > 0, "the wedge drops and counts");
         let queued = wedged_rx.drain();
         assert!(queued.len() <= WEDGE_CAPACITY, "{}", queued.len());
-        assert!(queued
-            .iter()
-            .all(|c| c.lines.len() <= 4 && c.lines.iter().map(String::len).sum::<usize>() <= 512));
+        assert!(
+            queued.iter().all(
+                |c| c.lines.len() <= 4 && c.lines.iter().map(String::len).sum::<usize>() <= 512
+            )
+        );
         // Video kept flowing with tick-derived stamps: consecutive packets of
         // each written segment are exactly one tick apart (90 kHz / 25).
         let segments: Vec<_> = std::fs::read_dir(dir.path())
@@ -35096,8 +35128,8 @@ mod youtube_audio_plan_tests {
 /// the hub's stop of the source ends it within the teardown grace.
 #[cfg(all(test, feature = "youtube"))]
 mod youtube_live_reresolve_tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -35117,10 +35149,12 @@ mod youtube_live_reresolve_tests {
             &stop,
             &registry,
         );
-        assert!(registry
-            .lock()
-            .expect("registry")
-            .contains_key("ytlive/youtube-reresolve"));
+        assert!(
+            registry
+                .lock()
+                .expect("registry")
+                .contains_key("ytlive/youtube-reresolve")
+        );
         let started = Instant::now();
         crate::live_sources::stop_rail(&registry, "ytlive", true, false, Vec::new());
         assert!(
@@ -35156,7 +35190,7 @@ mod media_url_for_log_tests {
 #[cfg(test)]
 mod audio_slot_name_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::{cast_audio_selection, output_audio_selection, DeclaredTrack, Output};
+    use super::{DeclaredTrack, Output, cast_audio_selection, output_audio_selection};
 
     fn tracks() -> Vec<DeclaredTrack> {
         vec![DeclaredTrack {
@@ -35394,7 +35428,7 @@ segment_ms = 1000
 
 #[cfg(test)]
 mod follower_state_tests {
-    use super::{FollowerState, FOLLOWER_GRACE_TICKS};
+    use super::{FOLLOWER_GRACE_TICKS, FollowerState};
 
     /// Design F4: an unaligned follower is reported once when it becomes
     /// unaligned, its subscribers are ended exactly once after the grace,
