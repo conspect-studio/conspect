@@ -1,0 +1,73 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import ci_iso_phone as iso
+import emulator_smoke as es
+
+
+class IsoPhoneTests(unittest.TestCase):
+    def test_fresh_emulator_has_no_host_sensors_and_is_stopped_on_failed_verification(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(iso.os.environ, ANDROID_HOME=tmp), \
+                patch.object(iso.cs, 'port_free', return_value=False) as free, \
+                patch.object(iso.subprocess, 'run'), patch.object(iso.subprocess, 'Popen') as launch, \
+                patch.object(iso.cs, 'start_adb_server') as start, patch.object(iso.cs, 'stop_owned') as stop, \
+                patch.object(iso.cc, 'wait_for_boot'), patch.object(iso.cs, 'OwnedDevice') as device:
+            with self.assertRaises(es.Fail):
+                iso.collect(Path(tmp), False)
+            launch.assert_not_called()
+            start.assert_not_called()
+            free.return_value = True
+            with self.assertRaises(es.Fail):
+                iso.collect(Path(tmp), False)
+            options = launch.call_args.args[0]
+            self.assertEqual(options[options.index('-camera-back') + 1], 'emulated')
+            self.assertEqual(options[options.index('-camera-front') + 1], 'none')
+            self.assertIn('-no-audio', options)
+            self.assertIn('-no-snapshot', options)
+            device.return_value.checked.assert_not_called()
+            stop.assert_called_once_with(launch.return_value, start.return_value)
+
+    def test_requires_hosted_manual_dispatch_and_exact_mode(self):
+        hosted = dict(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='workflow_dispatch', RUNNER_ENVIRONMENT='github-hosted',
+                      HEAD_SHA='a' * 40, GITHUB_SHA='a' * 40)
+        with patch.dict(iso.os.environ, hosted, clear=True), patch.object(iso.subprocess, 'check_output', return_value='a' * 40):
+            for key in hosted:
+                with patch.dict(iso.os.environ, {key: ''}), self.assertRaises(es.Fail):
+                    iso.require_host('iso-phone')
+            with self.assertRaises(es.Fail):
+                iso.require_host('phone')
+            self.assertEqual(iso.require_host('iso-phone-mic'), 'a' * 40)
+
+    def test_deny_before_grants(self):
+        device = Mock()
+        device.shell.return_value = '0'
+        with self.assertRaises(es.Fail):
+            iso.verify_device(device)
+        self.assertFalse(any('grant' in call.args for call in device.shell.call_args_list))
+
+    def test_no_mic_grant_without_separate_mode(self):
+        for audio in (False, True):
+            device = Mock()
+            with patch.object(iso, 'parse_results'):
+                iso.instrument(device, audio)
+            calls = [c.args for c in device.shell.call_args_list]
+            self.assertIn(('pm', 'grant', es.APP_ID, 'android.permission.CAMERA'), calls)
+            self.assertEqual(('pm', 'grant', es.APP_ID, 'android.permission.RECORD_AUDIO') in calls, audio)
+            self.assertIn('virtual-mic' if audio else 'off', calls[-1])
+
+    def test_rejects_missing_decode_wrong_mode_or_unclean_instrumentation(self):
+        def case(reason, audio):
+            return f'INSTRUMENTATION_STATUS: iso_result={reason},{audio},3456000,720x1280\nINSTRUMENTATION_STATUS_CODE: 2\n'
+        start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
+        end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
+        silent = start + case('STOPPED', 'false') + case('FOREGROUND_LOST', 'false') + end
+        mic = start + case('STOPPED', 'true') + end
+        self.assertEqual(len(iso.parse_results(silent, False)), 2)
+        self.assertEqual(len(iso.parse_results(mic, True)), 1)
+        for bad in (mic, start + end, silent.replace('720x1280', ''), silent.replace('3456000', '0'),
+                    silent.replace('FOREGROUND_LOST', 'STOPPED'), silent.replace('OK (1 test)', 'OK (0 tests)'),
+                    silent.replace('CODE: 0', 'CODE: -3'), silent + '\nFAILURES!!!', silent + '\n' + silent):
+            with self.assertRaises(es.Fail):
+                iso.parse_results(bad, False)

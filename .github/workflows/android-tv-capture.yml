@@ -11,11 +11,11 @@ on:
     # and skips the TV idle capture. The default `none` keeps dispatch behaviour exactly as before.
     inputs:
       shell_form:
-        description: 'Android shell capture device class (none = the existing TV idle capture)'
+        description: 'Shell form, none for TV idle, or ISO backend only (synthetic phone; -mic opts into virtual audio)'
         required: false
         default: none
         type: choice
-        options: [none, phone, tablet, tv]
+        options: [none, phone, tablet, tv, iso-phone, iso-phone-mic]
       sha:
         description: 'Exact 40-hex commit for the shell capture (required unless shell_form is none)'
         required: false
@@ -101,7 +101,7 @@ jobs:
   # Verification only (#850): manual dispatch of one shell form factor. Fixtures are NOT live sharing or end-to-end proof.
   # No secrets, no APK artifact, no SDK licence acceptance; independent of the TV idle capture job above.
   shell:
-    name: ${{ inputs.shell_form }} shell emulator capture
+    name: ${{ inputs.shell_form }} emulator capture
     if: github.event_name == 'workflow_dispatch' && inputs.shell_form != 'none' && inputs.shell_form != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 75
@@ -132,7 +132,9 @@ jobs:
             clients/androidtv/**/*.gradle*
             clients/androidtv/gradle/wrapper/gradle-wrapper.properties
       - name: script tests
-        run: python3 -m unittest discover -s scripts -p 'test_ci_capture_shell.py' -v  # stdlib only; no PyYAML needed
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_ci_capture_shell.py' -v
+          python3 -m unittest discover -s scripts -p 'test_ci_iso_phone.py' -v
       - name: enable KVM on this ephemeral runner
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -142,7 +144,7 @@ jobs:
       - name: install official SDK packages under the runner's existing licence acceptance
         run: |
           case "$FORM_FACTOR" in
-            phone) IMAGE="system-images;android-36;google_apis;x86_64" ;;
+            phone|iso-phone|iso-phone-mic) IMAGE="system-images;android-36;google_apis;x86_64" ;;
             tablet) IMAGE="system-images;android-36;google_apis_tablet;x86_64" ;;
             tv) IMAGE="system-images;android-36;android-tv;x86_64" ;;
             *) echo "::error::unknown form factor"; exit 1 ;;
@@ -158,14 +160,21 @@ jobs:
         run: |
           # TV also builds the debug instrumentation APK for the guarded-Accept input test.
           tasks=(assembleDebug assembleRelease)
-          if [ "$FORM_FACTOR" = tv ]; then tasks+=(assembleDebugAndroidTest); fi
+          case "$FORM_FACTOR" in
+            tv) tasks+=(assembleDebugAndroidTest) ;;
+            iso-phone|iso-phone-mic) tasks=(assembleDebug assembleDebugAndroidTest) ;;
+          esac
           ./gradlew --no-daemon "${tasks[@]}"
       - name: boot and capture
         timeout-minutes: 45
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: python3 scripts/ci_capture_shell.py "$FORM_FACTOR" "$RUNNER_TEMP/android-shell-capture"
-      - name: upload screenshots and provenance (full success only)
+        run: |
+          case "$FORM_FACTOR" in
+            iso-phone|iso-phone-mic) python3 scripts/ci_iso_phone.py "$FORM_FACTOR" "$RUNNER_TEMP/android-shell-capture" ;;
+            *) python3 scripts/ci_capture_shell.py "$FORM_FACTOR" "$RUNNER_TEMP/android-shell-capture" ;;
+          esac
+      - name: upload evidence (ISO modes produce metadata only)
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

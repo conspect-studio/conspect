@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Manual hosted-only #860 backend test. No screenshots, logcat, file pull, host audio or webcam.
+
+ci_iso_phone.py iso-phone|iso-phone-mic <out-dir>   (same checkout and SDK prerequisites as ci_capture_shell)
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+import ci_capture as cc
+import ci_capture_shell as cs
+import emulator_smoke as es
+
+PROFILE = cs.PROFILES['phone']
+TEST_CLASS = es.APP_ID + '.iso.IsoCameraInstrumentedTest'
+AVD = 'conspect-iso-phone-ci'
+
+
+def require_host(mode: str) -> str:
+    head = os.environ.get('HEAD_SHA', '')
+    if (mode not in ('iso-phone', 'iso-phone-mic') or os.environ.get('GITHUB_ACTIONS') != 'true'
+            or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
+            or os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+            or not re.fullmatch('[0-9a-f]{40}', head) or head != os.environ.get('GITHUB_SHA')
+            or head != subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=es.ROOT, text=True).strip()):
+        raise cc.fail('requires explicit ISO mode, GitHub-hosted manual dispatch and exact checkout')
+    return head
+
+
+def verify_device(device: cs.OwnedDevice) -> None:
+    for key, value in {'ro.boot.qemu': '1', 'ro.hardware': 'ranchu', 'ro.build.version.sdk': '36',
+                       'ro.product.cpu.abi': 'x86_64'}.items():
+        if device.shell('getprop', key) != value:
+            raise cc.fail(f'wrong emulator property: {key}')
+    if not cs.form_matches('phone', cs.parse_ui_mode(device.shell('am', 'get-config'))):
+        raise cc.fail('not a phone')
+
+
+def parse_results(output: str, audio: bool) -> list[dict]:
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    reasons = ['STOPPED'] if audio else ['STOPPED', 'FOREGROUND_LOST']
+    codes = [line.partition(': ')[2] for line in lines if line.startswith('INSTRUMENTATION_STATUS_CODE:')]
+    if (lines[-1:] != ['INSTRUMENTATION_CODE: -1'] or codes != ['1'] + ['2'] * len(reasons) + ['0']
+            or [line for line in lines if line.startswith('OK (')] != ['OK (1 test)']
+            or any(line.startswith(('FAILURES!!!', 'INSTRUMENTATION_FAILED', 'INSTRUMENTATION_ABORTED')) for line in lines)):
+        raise cc.fail('expected one successful camera test and all take status records')
+    prefix = 'INSTRUMENTATION_STATUS: iso_result='
+    records = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+    if len(records) != len(reasons):
+        raise cc.fail('wrong number of camera results')
+    results = []
+    for reason, record in zip(reasons, records):
+        match = re.fullmatch(rf'{reason},{str(audio).lower()},([0-9]{{7,12}}),(720x1280|1280x720)', record)
+        if not match or int(match[1]) < 1_000_000:
+            raise cc.fail(f'missing valid decoded {reason} take')
+        results.append(dict(reason=reason, aac=audio, duration_us=int(match[1]), decoded_frame=match[2]))
+    return results
+
+
+def instrument(device: cs.OwnedDevice, audio: bool) -> list[dict]:
+    device.shell('settings', 'put', 'global', 'conspect_iso_test', 'synthetic-ci-avd')
+    device.shell('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
+    if audio:
+        device.shell('pm', 'grant', es.APP_ID, 'android.permission.RECORD_AUDIO')
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic' if audio else 'off',
+                          f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=240)
+    return parse_results(output, audio)
+
+
+def collect(work: Path, audio: bool) -> dict:
+    sdk = Path(os.environ['ANDROID_HOME'])
+    if not all(cs.port_free(port) for port in (5037, cs.ADB_PORT, *cs.CONSOLE_PORTS)):
+        raise cc.fail('refusing to use an existing adb server or emulator')
+    os.environ['ANDROID_AVD_HOME'] = str(work / 'avd')
+    (work / 'avd').mkdir()
+    subprocess.run([str(sdk / 'cmdline-tools/latest/bin/avdmanager'), 'create', 'avd', '-n', AVD,
+                    '-k', PROFILE['image'], '-d', PROFILE['device']], input='no\n', text=True, timeout=120, check=True)
+    device = cs.OwnedDevice(sdk)
+    server = emulator = None
+    try:
+        server = cs.start_adb_server(device.adb, work / 'adb-server.log')
+        emulator = subprocess.Popen(
+            [str(sdk / 'emulator/emulator'), '-avd', AVD, '-port', str(cc.PORT), '-accel', 'on',
+             '-no-window', '-no-audio', '-no-boot-anim', '-no-snapshot', '-no-metrics', '-gpu', 'swiftshader_indirect',
+             '-camera-back', 'emulated', '-camera-front', 'none'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, start_new_session=True, env=cs.owned_env())
+        cc.wait_for_boot(device, emulator)
+        verify_device(device)
+        cs.prepare_screen(device)
+        debug_sha = hashlib.sha256(cs.DEBUG_APK.read_bytes()).hexdigest()
+        test_sha = hashlib.sha256(cs.TEST_APK.read_bytes()).hexdigest()
+        cs.install(device, cs.DEBUG_APK, debug_sha)
+        if b'Success' not in device.checked('install', '-t', str(cs.TEST_APK), timeout=es.INSTALL_TIMEOUT):
+            raise cc.fail('instrumentation install failed')
+        if server.poll() is not None or emulator.poll() is not None:
+            raise cc.fail('lost owned adb server or emulator')
+        return dict(takes=instrument(device, audio), debug_sha256=debug_sha, test_sha256=test_sha,
+                    profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
+                    limits='Debug backend only; synthetic emulator camera, host audio disabled. Not physical sensors, '
+                           'audible sound, UI consent, live sharing or full clip decode.')
+    finally:
+        cs.stop_owned(emulator, server)
+
+
+def run(mode: str, out: Path) -> None:
+    head = require_host(mode)
+    with tempfile.TemporaryDirectory(prefix='conspect-iso-') as work:
+        result = collect(Path(work), mode == 'iso-phone-mic')
+    evidence = out / 'evidence'
+    evidence.mkdir(parents=True)
+    record = dict(head_sha=head, mode=mode, **result)
+    (evidence / 'provenance.json').write_text(json.dumps(record, indent=2) + '\n')
+    print(json.dumps(record))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3:
+        sys.exit('usage: ci_iso_phone.py iso-phone|iso-phone-mic <out-dir>')
+    run(sys.argv[1], Path(sys.argv[2]))
