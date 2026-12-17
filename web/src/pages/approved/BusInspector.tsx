@@ -1,5 +1,5 @@
 import { useId, useMemo, useState, type JSX } from 'react';
-import { Trans } from '@lingui/react/macro';
+import { Trans, useLingui } from '@lingui/react/macro';
 import { busAddressKey, type BusAddress, type BusEntry } from '../../api/buses';
 import { Input } from '../../components/ui/input';
 import { Button } from '../../components/ui/button';
@@ -18,19 +18,21 @@ function traceBuses(entries: readonly BusEntry[], selected: string) {
   const index = new Map(entries.map((row) => [busAddressKey(row.address), row]));
   const current = index.get(selected);
   const inputs = entries.filter((row) => row.consumers.some((addr) => busAddressKey(addr) === selected));
-  const downstream: BusEntry[] = [];
+  const direct: BusEntry[] = [];
+  const further: BusEntry[] = [];
   const seen = new Set([selected]);
   const queue = [...(current?.consumers ?? [])];
-  for (const address of queue) {
+  const firstHop = queue.length;
+  for (const [i, address] of queue.entries()) {
     const key = busAddressKey(address);
     if (seen.has(key)) continue;
     seen.add(key);
     const next = index.get(key);
     if (next === undefined) continue;
-    downstream.push(next);
+    (i < firstHop ? direct : further).push(next);
     for (const consumer of next.consumers) queue.push(consumer);
   }
-  return { current, inputs, downstream };
+  return { current, inputs, direct, further };
 }
 
 function FeedWork({ work }: { work: NonNullable<BusEntry['work']> }): JSX.Element {
@@ -94,9 +96,9 @@ function BusList({ rows, select }: { rows: readonly BusEntry[]; select: (key: st
   return <div className="max-h-64 overflow-auto">
     {rows.slice(0, limit).map(({ address, label }) => {
       const key = busAddressKey(address);
-      return <button type="button" key={key} className="block w-full rounded px-2 py-2 text-left break-all hover:bg-muted focus-visible:outline-offset-[-2px]" onClick={() => { select(key); }}>
+      return <button type="button" key={key} className="mb-1 block min-h-12 w-full rounded-md border border-slate-700 bg-slate-900 px-3 py-2 text-start break-words text-white hover:border-sky-400 focus-visible:outline-offset-[-2px]" onClick={() => { select(key); }}>
         <span className="font-medium">{label}</span>
-        <code className="block text-xs text-muted-foreground">{path(address)}</code>
+        <code className="block text-xs break-all text-slate-300" dir="ltr">{path(address)}</code>
       </button>;
     })}
     {rows.length > limit && <Button type="button" variant="outline" onClick={() => { setLimit(limit + PAGE); }}><Trans>Show more buses</Trans></Button>}
@@ -104,10 +106,11 @@ function BusList({ rows, select }: { rows: readonly BusEntry[]; select: (key: st
 }
 
 function Browser({ entries, confirmed }: { entries: readonly BusEntry[]; confirmed: boolean }): JSX.Element {
+  const { t } = useLingui();
   const [query, setQuery] = useState('');
   const searchId = useId();
   const [selected, select] = useState('');
-  const { current, inputs, downstream } = useMemo(() => traceBuses(entries, selected), [entries, selected]);
+  const { current, inputs, direct, further } = useMemo(() => traceBuses(entries, selected), [entries, selected]);
   if (!confirmed) return <p role="status"><Trans>Waiting for current routing readback. Connections and counters are hidden.</Trans></p>;
   if (!current) {
     const words = query.trim().toLowerCase().split(/\s+/);
@@ -123,15 +126,30 @@ function Browser({ entries, confirmed }: { entries: readonly BusEntry[]; confirm
       <BusList key={query} rows={matches} select={select} />
     </div>;
   }
-  const count = downstream.length;
+  const count = direct.length + further.length;
+  const arrow = <span aria-hidden="true" className="self-center justify-self-center text-2xl text-sky-400 md:rtl:rotate-180"><span className="hidden md:inline">→</span><span className="md:hidden">↓</span></span>;
+  const neighbours = (title: string, rows: BusEntry[]): JSX.Element => <section aria-label={title} className="min-w-0 space-y-2">
+    <h4 className="text-xs font-semibold tracking-wide text-slate-300 uppercase">{title}</h4>
+    {rows.length ? <BusList rows={rows} select={select} /> : <p className="rounded border border-dashed border-slate-600 p-3 text-slate-300"><Trans>None visible</Trans></p>}
+  </section>;
   return <div className="space-y-3 pt-2" key={selected}>
-    <Button type="button" variant="outline" onClick={() => { select(''); }}><Trans>Back to bus search</Trans></Button>
-    <h3 className="font-semibold break-all">{current.label}<code className="block text-xs">{path(current.address)}</code></h3>
-    <p className="text-xs text-muted-foreground"><Trans>Only visible connections are listed. Saved layout bindings are included even when the layout is off air. Selecting a bus here does not change routing.</Trans></p>
-    <div className="grid gap-2 md:grid-cols-2">
-      <div><h4><Trans>Direct inputs</Trans></h4>{inputs.length === 0 ? <Trans>None visible</Trans> : <BusList rows={inputs} select={select} />}</div>
-      <div><h4><Trans>Downstream buses ({count})</Trans></h4><BusList rows={downstream} select={select} /></div>
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <Button type="button" variant="outline" onClick={() => { select(''); }}><Trans>Back to bus search</Trans></Button>
+      <p className="font-semibold"><Trans>Downstream buses ({count})</Trans></p>
     </div>
+    <div className="grid items-start gap-2 rounded-lg bg-slate-950 p-4 text-white md:grid-cols-[1fr_auto_1fr_auto_1fr]">
+      {neighbours(t`Direct inputs`, inputs)}
+      {inputs.length ? arrow : <span />}
+      <div className="min-w-0 self-center rounded-md border border-sky-400 bg-sky-950 p-4">
+        <p className="text-xs font-semibold tracking-wide text-sky-300 uppercase"><Trans>Selected bus</Trans></p>
+        <h3 className="my-1 text-lg font-bold break-words">{current.label}</h3>
+        <code className="block text-xs break-all text-slate-200" dir="ltr">{path(current.address)}</code>
+      </div>
+      {direct.length ? arrow : <span />}
+      {neighbours(t`Direct destinations`, direct)}
+    </div>
+    {further.length > 0 && neighbours(t`Further downstream`, further)}
+    <p className="text-xs text-muted-foreground"><Trans>Only visible connections are listed. Saved layout bindings are included even when the layout is off air. Selecting a bus here does not change routing.</Trans></p>
     {current.work && <FeedWork work={current.work} />}
     {current.formatted && <FormattedVideo sample={current.formatted} />}
     {current.encoded && <EncodedVideo sample={current.encoded} />}

@@ -220,7 +220,12 @@ describe('PatchMatrix readback', () => {
     await user.type(screen.getByLabelText('Find a bus or track'), 'camera-7');
     await user.click(screen.getByRole('button', { name: /Camera seven/ }));
     expect(screen.getByText('Downstream buses (3)')).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Direct destinations' })).toHaveTextContent('Hero tile');
+    expect(screen.getByRole('region', { name: 'Direct destinations' })).not.toHaveTextContent('Wall screen');
+    expect(screen.getByRole('region', { name: 'Further downstream' })).toHaveTextContent('Studio mosaic');
+    expect(screen.getByRole('region', { name: 'Further downstream' })).toHaveTextContent('Wall screen');
     await user.click(screen.getByRole('button', { name: /Wall screen/ }));
+    expect(screen.getByRole('region', { name: 'Direct inputs' })).toHaveTextContent('Studio mosaic');
     expect(screen.getByText('Shared feed work')).toBeInTheDocument();
     expect(screen.getByText('1920 × 1080')).toBeInTheDocument();
     expect(screen.getByText('Shared cells').nextElementSibling).toHaveTextContent('390');

@@ -4976,6 +4976,10 @@ msgid "Dip colour"
 msgstr ""
 
 #: src/pages/approved/BusInspector.tsx
+msgid "Direct destinations"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
 msgid "Direct inputs"
 msgstr ""
 
@@ -6373,6 +6377,10 @@ msgstr ""
 
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Fully deterministic"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Further downstream"
 msgstr ""
 
 #: src/components/switcher/KeyerPanel.tsx
@@ -13003,6 +13011,10 @@ msgstr ""
 
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Selected"
+msgstr ""
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Selected bus"
 msgstr ""
 
 #: src/pages/graphics/PlayoutView.tsx
