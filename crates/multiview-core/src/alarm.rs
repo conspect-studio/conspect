@@ -103,6 +103,42 @@ pub enum AlarmKind {
     FormatMismatch,
     /// No usable signal on the input (loss of signal).
     SignalLoss,
+    /// The disciplined timing reference is lost (AES67-9): it has fallen out
+    /// of holdover and the engine has degraded to free-run (ADR-T012 §2). A
+    /// reference that was never selected (bare `Freerun`) raises nothing, and
+    /// the program is never muted or frozen (invariant #1).
+    ReferenceLoss,
+}
+
+impl AlarmKind {
+    /// The X.733 perceived severity this kind is raised at when the raiser
+    /// supplies no explicit override.
+    ///
+    /// Probe-backed kinds (`Black` … `SignalLoss`) take their severity from
+    /// per-probe configuration, which the engine carries verbatim, and whose
+    /// X.733 default is the "no alarm" [`PerceivedSeverity::Cleared`]. A fault
+    /// that no probe declares carries an intrinsic severity instead:
+    /// [`AlarmKind::ReferenceLoss`] is [`PerceivedSeverity::Major`], a
+    /// service-affecting timing fault that requires urgent attention, but never
+    /// `Critical`, because the program keeps running on the free-run clock
+    /// (invariant #1).
+    #[must_use]
+    pub const fn default_severity(self) -> PerceivedSeverity {
+        match self {
+            Self::ReferenceLoss => PerceivedSeverity::Major,
+            // Listed rather than `_` so that a new kind must choose explicitly.
+            Self::Black
+            | Self::Freeze
+            | Self::Silence
+            | Self::OverLevel
+            | Self::Clip
+            | Self::PhaseInvert
+            | Self::LoudnessViolation
+            | Self::CaptionLoss
+            | Self::FormatMismatch
+            | Self::SignalLoss => PerceivedSeverity::Cleared,
+        }
+    }
 }
 
 /// A stable identifier for an alarm instance.

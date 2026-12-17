@@ -103,6 +103,41 @@ fn trap_roundtrips_through_serde() {
     assert_eq!(back.bindings.len(), 1);
 }
 
+/// A `ReferenceLoss` alarm (timing reference lost, program still on air) must
+/// reach the NMS under its own kind label rather than the `unknown` placeholder
+/// reserved for genuinely unrecognised future classes.
+#[test]
+fn trap_from_reference_loss_alarm_labels_the_kind() {
+    use multiview_core::alarm::{AlarmId, AlarmKind, AlarmRecord, AlarmScope};
+    use multiview_core::time::MediaTime;
+
+    let record = AlarmRecord::new(
+        AlarmId::new("ref-1"),
+        AlarmKind::ReferenceLoss,
+        AlarmKind::ReferenceLoss.default_severity(),
+        AlarmScope::System,
+        MediaTime::from_nanos(7),
+    );
+    let trap = Trap::from_alarm(&record, 4242);
+
+    assert!(
+        trap.bindings.iter().any(|b| b.value
+            == VarBindValue::OctetString {
+                value: "reference_loss".to_owned(),
+            }),
+        "kind varbind must carry the reference_loss label, got {:?}",
+        trap.bindings,
+    );
+    assert!(
+        trap.bindings.iter().any(|b| b.value
+            == VarBindValue::Integer {
+                value: severity_index(PerceivedSeverity::Major),
+            }),
+        "a reference loss is service-affecting (X.733 Major), got {:?}",
+        trap.bindings,
+    );
+}
+
 /// IPv6-first transport: a `TrapSender` pointed at an **IPv6** loopback NMS must
 /// bind an IPv6 ephemeral socket and deliver the trap datagram. A hard-coded
 /// `0.0.0.0:0` (IPv4) local bind could not reach an `[::1]` collector, so this

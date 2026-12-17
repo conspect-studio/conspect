@@ -17,6 +17,31 @@ fn ms(n: i64) -> MediaTime {
     MediaTime::from_nanos(n.saturating_mul(1_000_000))
 }
 
+#[test]
+fn reference_loss_raises_major_then_clears_on_the_same_machine() {
+    // AES67-9a: the lifecycle a reference-loss producer drives, with the
+    // severity taken from the kind's contract rather than a probe.
+    let mut m = AlarmStateMachine::new(
+        AlarmId::new("ref-1"),
+        AlarmKind::ReferenceLoss,
+        AlarmScope::System,
+        AlarmKind::ReferenceLoss.default_severity(),
+        AlarmHysteresis::default(),
+    );
+
+    assert_eq!(m.observe(true, ms(5)), AlarmTransition::Raised);
+    let raised = m.record(ms(5));
+    assert_eq!(raised.kind, AlarmKind::ReferenceLoss);
+    assert_eq!(raised.severity, PerceivedSeverity::Major);
+    assert!(raised.is_active());
+
+    assert_eq!(m.observe(false, ms(6)), AlarmTransition::Cleared);
+    let cleared = m.record(ms(6));
+    assert_eq!(cleared.id, raised.id);
+    assert_eq!(cleared.severity, PerceivedSeverity::Cleared);
+    assert!(!cleared.is_active());
+}
+
 fn machine(hys: AlarmHysteresis) -> AlarmStateMachine {
     AlarmStateMachine::new(
         AlarmId::new("probe-black-tile-0"),
