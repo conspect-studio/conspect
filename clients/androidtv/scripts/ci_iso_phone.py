@@ -26,7 +26,8 @@ REVIEW_STATES = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-s
 
 def require_host(mode: str) -> str:
     head = os.environ.get('HEAD_SHA', '')
-    if (mode not in ('iso-phone', 'iso-phone-mic', 'iso-phone-dual', *REVIEW) or os.environ.get('GITHUB_ACTIONS') != 'true'
+    if (mode not in ('iso-phone', 'iso-phone-mic', 'iso-phone-dual', 'iso-phone-reverse', *REVIEW)
+            or os.environ.get('GITHUB_ACTIONS') != 'true'
             or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
             or os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
             or not re.fullmatch('[0-9a-f]{40}', head) or head != os.environ.get('GITHUB_SHA')
@@ -118,6 +119,37 @@ def parse_dual_results(output: str) -> dict:
                 detach_bound_us=detach_us, decoded_after_detach=decoded, last_decoded_us=late_us)
 
 
+REVERSE_STAGES = ['reverse-open', 'reverse-both', 'reverse-finalize', 'reverse-decode', 'reverse-live',
+                  'reverse-stop', 'reverse-closed']
+
+
+def parse_reverse_results(output: str) -> dict:
+    stages = re.findall(r'^INSTRUMENTATION_STATUS: iso_stage=([^\r\n]*)', output, re.M)
+    try:
+        if stages != REVERSE_STAGES:
+            raise cc.fail('missing or out-of-order reverse steps')
+        take, = parse_takes(output, False, ['ISO_FIRST'], len(stages) + 1)
+        records = re.findall(r'^INSTRUMENTATION_STATUS: iso_reverse=([^\r\n]*)', output, re.M)
+        if len(records) != 1 or not re.fullmatch(r'(?:[0-9]{1,10},){4}stable,closed', records[0]):
+            raise cc.fail('missing reverse counters or shutdown checks')
+        both, live, sensor_us, elapsed_us = map(int, records[0].split(',')[:4])
+        if both < 10 or live < 20 or min(sensor_us, elapsed_us) < 3_000_000:
+            raise cc.fail('insufficient sustained live-only frames')
+    except es.Fail as exc:
+        last = next((stage for stage in reversed(stages) if stage in REVERSE_STAGES), 'preflight')
+        raise cc.fail(f'ISO reverse failed at {last}: {exc}') from None
+    return dict(stages=stages, take=take, both_frames=both, live_only_frames=live, sensor_span_us=sensor_us,
+                elapsed_span_us=elapsed_us, unchanged_bytes=True, acceptance_closed=True)
+
+
+def instrument_reverse(device: cs.OwnedDevice) -> dict:
+    grant_camera(device)
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoReverse', 'stop-iso-first',
+                          f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=240)
+    return parse_reverse_results(output)
+
+
 def grant_camera(device: cs.OwnedDevice) -> None:
     device.shell('settings', 'put', 'global', 'conspect_iso_test', 'synthetic-ci-avd')
     device.shell('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
@@ -176,7 +208,9 @@ def instrument_review(device: cs.OwnedDevice, staged: Path, form: str) -> list[d
     return shots
 
 
-def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None = None) -> dict:
+def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None = None, reverse: bool = False) -> dict:
+    if reverse and (audio or dual or review is not None):
+        raise cc.fail('reverse is a separate silent mode')
     if review is not None and (review not in REVIEW.values() or audio or dual):
         raise cc.fail('review requires a supported sensor-free AVD')
     profile = cs.PROFILES[review] if review else PROFILE
@@ -217,8 +251,9 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
                         fixture_sha256='66da9f3cc77b779a0f17e1f1eefaf737c73dcd36e760ad27ae2178468673daca',
                         limits='Debug library UI, private synthetic silent blue clips and a truncated fixture. '
                                'Status fixtures, not actual low storage, crash or recording. Export cancelled; no picker or copy.')
-        if dual:
-            return dict(dual=instrument_dual(device), debug_sha256=debug_sha, test_sha256=test_sha,
+        if dual or reverse:
+            proof = {'dual': instrument_dual(device)} if dual else {'reverse': instrument_reverse(device)}
+            return dict(**proof, debug_sha256=debug_sha, test_sha256=test_sha,
                         profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                         limits='Synthetic phone camera to silent private MP4 and a drained local YUV sink only. '
                                'No network, receiver, microphone, preview, physical device or live sharing proof.')
@@ -237,7 +272,8 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
 def run(mode: str, out: Path) -> None:
     head = require_host(mode)
     with tempfile.TemporaryDirectory(prefix='conspect-iso-') as work:
-        result = collect(Path(work), mode == 'iso-phone-mic', dual=mode == 'iso-phone-dual', review=REVIEW.get(mode))
+        result = collect(Path(work), mode == 'iso-phone-mic', dual=mode == 'iso-phone-dual', review=REVIEW.get(mode),
+                         reverse=mode == 'iso-phone-reverse')
         evidence = out / 'evidence'
         evidence.mkdir(parents=True)
         record = dict(head_sha=head, mode=mode, **result)
@@ -252,5 +288,5 @@ def run(mode: str, out: Path) -> None:
 
 if __name__ == '__main__':
     if len(sys.argv) != 3:
-        sys.exit('usage: ci_iso_phone.py iso-phone|iso-phone-mic|iso-phone-dual|iso-review-phone|iso-review-tablet <out-dir>')
+        sys.exit('usage: ci_iso_phone.py iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet <out-dir>')
     run(sys.argv[1], Path(sys.argv[2]))
