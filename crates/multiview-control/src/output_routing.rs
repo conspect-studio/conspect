@@ -723,6 +723,10 @@ pub struct ReturnRequest {
 /// Snapshot-bound offer. Inspect and authorize the actual layout closure
 /// before enqueueing. Dropping an offer does not reserve any history.
 pub trait ReturnOffer: Send {
+    /// Whether this engine explicitly enables HTTP submission, not just planning.
+    fn submission_enabled(&self) -> bool {
+        false
+    }
     /// Frozen wall body, not its successor in the library.
     fn wall(&self) -> &LayoutBody;
     /// Observed worker input, including dimensions and tick.

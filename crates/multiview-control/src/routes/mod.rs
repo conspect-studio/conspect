@@ -1290,6 +1290,8 @@ fn resource_router() -> Router<AppState> {
         .route("/layouts", get(list_layouts))
         .route("/buses", get(fabric::inventory))
         .route("/buses/returns/plan", post(returns::plan))
+        .route("/buses/returns", post(returns::apply))
+        .route("/buses/returns/{id}", get(returns::status).delete(returns::cancel))
         .route("/layouts/{id}/instances/{instance}", post(fabric::instantiate))
         .route("/layouts/{id}/bindings", axum::routing::patch(fabric::rebind))
         .route(

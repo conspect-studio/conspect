@@ -48,6 +48,13 @@ impl ReturnControl for Lease {
 }
 
 impl ReturnOffer for Offer {
+    fn submission_enabled(&self) -> bool {
+        // Experimental: no claim of spare encoder time from geometry alone.
+        std::env::var_os("CONSPECT_EXPERIMENTAL_RETURNS").is_some_and(|v| v == "1")
+            && self.sample.width <= 1920
+            && self.sample.height <= 1080
+            && self.request.duration <= 9000
+    }
     fn wall(&self) -> &LayoutBody {
         &self.wall
     }

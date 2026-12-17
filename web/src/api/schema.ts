@@ -171,6 +171,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/buses/returns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Submit a reviewed hot return. An acceptance is queued, not delivery. */
+        post: operations["apply"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/buses/returns/plan": {
         parameters: {
             query?: never;
@@ -183,6 +200,24 @@ export interface paths {
         /** Inspect a delayed video-only return into an empty routed wall cell. No take or reservation. */
         post: operations["plan"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buses/returns/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a temporary return submitted by this key. */
+        get: operations["status"];
+        put?: never;
+        post?: never;
+        /** Release the lease. Previous encoded pictures and in-flight packets are not flushed. */
+        delete: operations["cancel"];
         options?: never;
         head?: never;
         patch?: never;
@@ -9385,6 +9420,20 @@ export interface components {
             review: string;
             /** @description Observed encoder input, not a downstream delivery confirmation. */
             sample: components["schemas"]["FormattedVideo"];
+            /** @description Whether this caller and engine support submission of this plan. */
+            submission_enabled: boolean;
+        };
+        /** @description Status reflects boundary acceptance, never downstream delivery. */
+        ReturnStatus: {
+            /**
+             * Format: int64
+             * @description First observed routing boundary, absent on rejection or while pending.
+             */
+            applied_tick?: number | null;
+            /** @description Control released (not a guarantee that queued pictures are flushed). */
+            finished: boolean;
+            /** @description Random, process-local handle. */
+            operation_id: components["schemas"]["OperationId"];
         };
         /** @description The `POST /api/v1/config/revert-to-start` response (ADR-W024 §5). */
         RevertToStartBody: {
@@ -12107,6 +12156,98 @@ export interface operations {
             };
         };
     };
+    apply: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Quoted review from the plan */
+                "If-Match": string;
+                /** @description Unique submission key; retries retained five minutes after release */
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReturnPatch"];
+            };
+        };
+        responses: {
+            /** @description Queued or replayed operation */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnStatus"];
+                };
+            };
+            /** @description Requires unrestricted operator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflicting retry */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Plan changed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unavailable selection, disabled or missing key */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Missing review */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Output take rate limit */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Lease or engine capacity */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     plan: {
         parameters: {
             query?: never;
@@ -12140,6 +12281,86 @@ export interface operations {
             };
             /** @description Unavailable return or incompatible wall */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current operation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnStatus"];
+                };
+            };
+            /** @description Requires unrestricted operator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such operation for this key */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Released operation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnStatus"];
+                };
+            };
+            /** @description Requires unrestricted operator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such operation for this key */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

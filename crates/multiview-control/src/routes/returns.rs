@@ -5,9 +5,16 @@ use super::output_routing::{
     read_layout, source_exists,
 };
 use crate::auth::{authorize_object, Action, Principal};
+use crate::concurrency::IdempotencyKey;
 use crate::error::{ControlError, ControlResult};
+use crate::output_routing::return_leases::{Reservation, ReturnStatus};
 use crate::output_routing::{FormattedVideo, ReturnOffer, ReturnRequest};
 use crate::state::AppState;
+use axum::{
+    extract::Path,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
 use axum::{extract::State, Json};
 use multiview_config::{LayoutAudio, LayoutDocument};
 
@@ -32,6 +39,8 @@ pub(crate) struct ReturnPatch {
 #[derive(serde::Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub(crate) struct ReturnPlan {
+    /// Whether this caller and engine support submission of this plan.
+    submission_enabled: bool,
     /// Class 1: hot wall update, not a controlled engine reset.
     change_class: u8,
     /// Opaque review of the requested selection, resolved wall and cost.
@@ -168,10 +177,147 @@ pub(crate) async fn plan(
 ) -> ControlResult<Json<ReturnPlan>> {
     let (offer, review) = prepare(&state, &p, &r).await?;
     Ok(Json(ReturnPlan {
+        submission_enabled: p.is_global() && offer.submission_enabled(),
         change_class: 1,
         review,
         sample: offer.sample(),
         history_bytes: offer.bytes(),
         end_tick: offer.end(),
     }))
+}
+
+fn operator(p: &Principal) -> ControlResult<()> {
+    p.role.require(Action::Write)?;
+    p.role.require(Action::Read)?;
+    if !p.is_global() {
+        return Err(ControlError::Forbidden(
+            "temporary returns require an unrestricted operator".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Submit a reviewed hot return. An acceptance is queued, not delivery.
+#[cfg_attr(feature="openapi",utoipa::path(post,path="/api/v1/buses/returns",tag="patch",request_body=ReturnPatch,
+    params(("If-Match"=String,Header,description="Quoted review from the plan"),("Idempotency-Key"=String,Header,description="Unique submission key; retries retained five minutes after release")),responses(
+    (status=202,description="Queued or replayed operation",body=ReturnStatus),
+    (status=403,description="Requires unrestricted operator",body=crate::problem::Problem),
+    (status=409,description="Conflicting retry",body=crate::problem::Problem),
+    (status=412,description="Plan changed",body=crate::problem::Problem),
+    (status=422,description="Unavailable selection, disabled or missing key",body=crate::problem::Problem),
+    (status=428,description="Missing review",body=crate::problem::Problem),
+    (status=429,description="Output take rate limit",body=crate::problem::Problem),
+    (status=503,description="Lease or engine capacity",body=crate::problem::Problem)
+)))]
+pub(crate) async fn apply(
+    State(state): State<AppState>,
+    p: Principal,
+    IdempotencyKey(key): IdempotencyKey,
+    headers: HeaderMap,
+    Json(r): Json<ReturnPatch>,
+) -> ControlResult<Response> {
+    use sha2::{Digest, Sha256};
+    operator(&p)?;
+    let epoch = state
+        .api_keys
+        .epoch_for(&p)
+        .ok_or(ControlError::Unauthenticated)?;
+    let key = key.ok_or_else(|| ControlError::Validation("Idempotency-Key required".into()))?;
+    let mut tags = headers.get_all("if-match").iter();
+    let tag = tags
+        .next()
+        .ok_or(ControlError::PreconditionRequired { kind: "return" })?;
+    let expected = tag
+        .to_str()
+        .ok()
+        .and_then(|s| s.strip_prefix('"')?.strip_suffix('"'))
+        .filter(|s| {
+            tags.next().is_none() && s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .ok_or_else(|| ControlError::Validation("expected one quoted return review".into()))?;
+    let control = state.output_routing.as_ref().ok_or_else(unavailable)?;
+    let request = serde_json::to_vec(&(&r, expected)).map_err(|_| unavailable())?;
+    let permit = match control.returns.reserve(
+        &p.key_id,
+        Sha256::digest(key).into(),
+        Sha256::digest(request).into(),
+        epoch.clone(),
+    )? {
+        Reservation::Replay(s) => return Ok((StatusCode::ACCEPTED, Json(s)).into_response()),
+        Reservation::New(permit) => permit,
+    };
+    let (offer, proof) = prepare(&state, &p, &r).await?;
+    if proof != expected {
+        return Err(ControlError::VersionConflict {
+            kind: "return",
+            id: r.destination,
+            expected: "reviewed selection".into(),
+            actual: "selection changed; plan again".into(),
+        });
+    }
+    if !offer.submission_enabled() {
+        return Err(unavailable());
+    }
+    if let Err(retry) = control
+        .limiter
+        .admit(&r.destination, &p.key_id, std::time::Instant::now())
+    {
+        return Ok(super::output_routing::too_many(retry));
+    }
+    // Transfer the permit as well as the offer: losing the HTTP connection
+    // during allocation must not orphan a queued take or enable a duplicate.
+    let result = tokio::task::spawn_blocking(move || {
+        let lease = offer.enqueue(epoch).ok_or(ControlError::EngineBusy)?;
+        permit.commit(lease)
+    })
+    .await
+    .map_err(|_| ControlError::EngineBusy)??;
+    Ok((StatusCode::ACCEPTED, Json(result)).into_response())
+}
+
+fn operation(
+    state: &AppState,
+    p: &Principal,
+    id: String,
+    release: bool,
+) -> ControlResult<Json<ReturnStatus>> {
+    operator(p)?;
+    state
+        .api_keys
+        .epoch_for(p)
+        .ok_or(ControlError::Unauthenticated)?;
+    state
+        .output_routing
+        .as_ref()
+        .and_then(|c| c.returns.status(&p.key_id, &id, release))
+        .map(Json)
+        .ok_or(ControlError::NotFound { kind: "return", id })
+}
+
+/// Read a temporary return submitted by this key.
+#[cfg_attr(feature="openapi",utoipa::path(get,path="/api/v1/buses/returns/{id}",tag="patch",params(("id"=String,Path)),responses(
+    (status=200,description="Current operation",body=ReturnStatus),
+    (status=403,description="Requires unrestricted operator",body=crate::problem::Problem),
+    (status=404,description="No such operation for this key",body=crate::problem::Problem)
+)))]
+pub(crate) async fn status(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ControlResult<Json<ReturnStatus>> {
+    operation(&state, &p, id, false)
+}
+
+/// Release the lease. Previous encoded pictures and in-flight packets are not flushed.
+#[cfg_attr(feature="openapi",utoipa::path(delete,path="/api/v1/buses/returns/{id}",tag="patch",params(("id"=String,Path)),responses(
+    (status=200,description="Released operation",body=ReturnStatus),
+    (status=403,description="Requires unrestricted operator",body=crate::problem::Problem),
+    (status=404,description="No such operation for this key",body=crate::problem::Problem)
+)))]
+pub(crate) async fn cancel(
+    State(state): State<AppState>,
+    p: Principal,
+    Path(id): Path<String>,
+) -> ControlResult<Json<ReturnStatus>> {
+    operation(&state, &p, id, true)
 }

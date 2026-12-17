@@ -152,6 +152,7 @@ fn keys() -> ApiKeyStore {
 
 #[derive(Default)]
 struct FakeState {
+    return_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
     takes: Vec<OutputTakeRequest>,
     reformats: Vec<multiview_control::output_routing::OutputReformatRequest>,
     /// When set, the fake engine's reset mailbox is full (review X2).
@@ -207,8 +208,20 @@ impl Fake {
 use multiview_control::output_routing::{
     FormattedVideo, LayoutBody, ReturnControl, ReturnOffer, ReturnRequest,
 };
-struct TestOffer(LayoutBody);
+struct TestOffer(LayoutBody, Option<Arc<std::sync::atomic::AtomicUsize>>);
+struct TestLease;
+impl ReturnControl for TestLease {
+    fn applied_tick(&self) -> Option<u64> {
+        Some(21)
+    }
+    fn finished(&self) -> bool {
+        false
+    }
+}
 impl ReturnOffer for TestOffer {
+    fn submission_enabled(&self) -> bool {
+        self.1.is_some()
+    }
     fn wall(&self) -> &LayoutBody {
         &self.0
     }
@@ -230,7 +243,10 @@ impl ReturnOffer for TestOffer {
         self: Box<Self>,
         _: multiview_control::auth::KeyEpoch,
     ) -> Option<Box<dyn ReturnControl>> {
-        panic!("planning must not enqueue a return")
+        self.1
+            .expect("planning must not enqueue a return")
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(TestLease))
     }
 }
 impl OutputRouting for Fake {
@@ -240,7 +256,10 @@ impl OutputRouting for Fake {
             (OUT_A, OUT_B)
         );
         let body = self.state.lock().unwrap().takes.last()?.layout.clone()?;
-        Some(Box::new(TestOffer(body)))
+        Some(Box::new(TestOffer(
+            body,
+            self.state.lock().unwrap().return_count.clone(),
+        )))
     }
     fn history_take_fits(&self, writers: &[(&str, usize)]) -> bool {
         writers.iter().map(|(_, bytes)| bytes).sum::<usize>() <= 256 * 1024 * 1024
@@ -1829,6 +1848,90 @@ fn store_layout(rig: &Rig, id: &str, right: &str) {
             },
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn temporary_return_requires_review_global_operator_and_replays_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    rig.fake.state.lock().unwrap().return_count = Some(count.clone());
+    let url = "/api/v1/buses/returns";
+    let req = json!({"upstream":"output-0","destination":"output-1","source":"bars","layout":"NewsOne","cell":"r","delay":2,"duration":100});
+    rig.state.repository.create_layout("NewsOne",multiview_control::repository::LayoutInput{name:"NewsOne".into(),body:json!({"canvas":{"width":640,"height":360,"fps":"30000/1001"},"layout":{"kind":"grid","columns":["1fr","1fr"],"rows":["1fr"],"areas":["a b"]},"cells":[{"id":"l","area":"a","source":{"input_id":"a"}},{"id":"r","area":"b","source":{}}]})}).unwrap();
+    let (status, _) = take(
+        &rig,
+        OPERATOR_TOKEN,
+        "live-wall",
+        patch(vec![video("output-1", json!({"layout":"NewsOne"}))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let plan = body_json(
+        send(
+            &rig.router,
+            post(&format!("{url}/plan"), OPERATOR_TOKEN, None, &req),
+        )
+        .await,
+    )
+    .await;
+    let review = plan["review"].as_str().unwrap();
+    let apply = |token: &str, proof: &str| {
+        let mut request = post(url, token, Some("return1"), &req);
+        request
+            .headers_mut()
+            .insert(header::IF_MATCH, format!("\"{proof}\"").parse().unwrap());
+        request
+    };
+    assert_eq!(
+        send(&rig.router, apply("returns.returns-secret", review))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(
+            &rig.router,
+            post(url, OPERATOR_TOKEN, Some("return1"), &req)
+        )
+        .await
+        .status(),
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    assert_eq!(
+        send(&rig.router, apply(OPERATOR_TOKEN, &"0".repeat(64)))
+            .await
+            .status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let reply = send(&rig.router, apply(OPERATOR_TOKEN, review)).await;
+    let status = reply.status();
+    let body = body_json(reply).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["operation_id"].as_str().unwrap();
+    let query = |method: &str, token: &str| {
+        Request::builder()
+            .method(method)
+            .uri(format!("{url}/{id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        send(&rig.router, query("DELETE", "returns.returns-secret"))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let current = body_json(send(&rig.router, query("GET", OPERATOR_TOKEN)).await).await;
+    assert_eq!(current["finished"], false);
+    assert_eq!(current["applied_tick"], 21);
+    let cancelled = body_json(send(&rig.router, query("DELETE", OPERATOR_TOKEN)).await).await;
+    assert_eq!(cancelled["finished"], true);
+    let retry = body_json(send(&rig.router, apply(OPERATOR_TOKEN, review)).await).await;
+    assert_eq!(retry, cancelled);
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

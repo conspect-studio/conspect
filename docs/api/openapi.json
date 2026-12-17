@@ -603,6 +603,127 @@
         }
       }
     },
+    "/api/v1/buses/returns": {
+      "post": {
+        "tags": [
+          "patch"
+        ],
+        "summary": "Submit a reviewed hot return. An acceptance is queued, not delivery.",
+        "operationId": "apply",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "Quoted review from the plan",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Unique submission key; retries retained five minutes after release",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReturnPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued or replayed operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReturnStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires unrestricted operator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicting retry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Plan changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unavailable selection, disabled or missing key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing review",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Output take rate limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Lease or engine capacity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/buses/returns/plan": {
       "post": {
         "tags": [
@@ -643,6 +764,106 @@
           },
           "422": {
             "description": "Unavailable return or incompatible wall",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/buses/returns/{id}": {
+      "get": {
+        "tags": [
+          "patch"
+        ],
+        "summary": "Read a temporary return submitted by this key.",
+        "operationId": "status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReturnStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires unrestricted operator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such operation for this key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "patch"
+        ],
+        "summary": "Release the lease. Previous encoded pictures and in-flight packets are not flushed.",
+        "operationId": "cancel",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Released operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReturnStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires unrestricted operator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such operation for this key",
             "content": {
               "application/json": {
                 "schema": {
@@ -26424,6 +26645,7 @@
       "ReturnPlan": {
         "type": "object",
         "required": [
+          "submission_enabled",
           "change_class",
           "review",
           "sample",
@@ -26455,6 +26677,37 @@
           "sample": {
             "$ref": "#/components/schemas/FormattedVideo",
             "description": "Observed encoder input, not a downstream delivery confirmation."
+          },
+          "submission_enabled": {
+            "type": "boolean",
+            "description": "Whether this caller and engine support submission of this plan."
+          }
+        }
+      },
+      "ReturnStatus": {
+        "type": "object",
+        "description": "Status reflects boundary acceptance, never downstream delivery.",
+        "required": [
+          "operation_id",
+          "finished"
+        ],
+        "properties": {
+          "applied_tick": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "First observed routing boundary, absent on rejection or while pending.",
+            "minimum": 0
+          },
+          "finished": {
+            "type": "boolean",
+            "description": "Control released (not a guarantee that queued pictures are flushed)."
+          },
+          "operation_id": {
+            "$ref": "#/components/schemas/OperationId",
+            "description": "Random, process-local handle."
           }
         }
       },
