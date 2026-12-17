@@ -169,6 +169,27 @@ impl Provider {
         self.submit(p, key, body)
     }
 
+    /// Preserve the Unix provider's access checks even without artifact storage.
+    /// # Errors
+    /// Denies unauthorized or invalid requests, otherwise reports no service.
+    pub fn cleanup_disposable(
+        &self,
+        p: &Principal,
+        fill: &str,
+        limit: usize,
+        dry_run: bool,
+    ) -> ControlResult<super::CleanupView> {
+        p.role
+            .require(if dry_run { Action::Read } else { Action::Write })?;
+        authorize_object(p, fill)?;
+        if !(1..=32).contains(&limit) {
+            return Err(ControlError::Validation(
+                "cleanup limit must be from 1 through 32".into(),
+            ));
+        }
+        Err(ControlError::EngineBusy)
+    }
+
     pub(crate) fn preview(&self, p: &Principal, _id: u64) -> ControlResult<super::CapturePreview> {
         p.role.require(Action::Read)?;
         Err(ControlError::EngineBusy)
