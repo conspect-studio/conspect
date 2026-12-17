@@ -7168,6 +7168,49 @@ fn return_authority() -> (
 }
 
 #[test]
+fn formatted_headroom_requires_fresh_contiguous_fast_work_on_this_landing() {
+    use std::time::{Duration, Instant};
+    let meter = Arc::new(FormattedMeter::default());
+    let tap = FormattedTap::new(&meter);
+    let start = Instant::now();
+    let frame = Duration::from_nanos(33_366_666);
+    let half = Duration::from_nanos(16_683_333);
+    let stamp = |tick: u32| start + frame * tick;
+    let record = |tick: u32, elapsed| {
+        meter
+            .headroom
+            .finish(u64::from(tick), 1001, 30000, elapsed, stamp(tick));
+    };
+    assert!(!tap.has_headroom(0, start));
+    for t in 0..119 {
+        record(t, half);
+    }
+    assert!(!tap.has_headroom(0, stamp(118)));
+    record(119, half);
+    assert!(tap.has_headroom(0, stamp(121)));
+    assert!(
+        !tap.has_headroom(1, stamp(121)),
+        "previous landing does not count"
+    );
+    assert!(!tap.has_headroom(0, stamp(123)), "stalled worker");
+    record(120, half + Duration::from_nanos(1));
+    assert!(!tap.has_headroom(0, stamp(120)));
+    for t in 121..241 {
+        record(t, half);
+    }
+    assert!(tap.has_headroom(121, stamp(240)));
+    record(242, half);
+    assert!(!tap.has_headroom(0, stamp(242)), "missing tick");
+    for t in 243..363 {
+        record(t, half);
+    }
+    meter.headroom.finish(363, 1, 0, Duration::ZERO, stamp(363));
+    assert!(!tap.has_headroom(0, stamp(363)));
+    drop(meter);
+    assert!(!tap.has_headroom(0, stamp(362)));
+}
+
+#[test]
 fn formatted_control_offer_is_bound_to_the_reviewed_run_wall_and_history_cost() {
     use multiview_control::output_routing::{OutputRouting, ReturnRequest};
     let mut x = harness(2, 6, None);

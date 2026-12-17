@@ -267,6 +267,10 @@ pub(crate) async fn apply(
     // Transfer the permit as well as the offer: losing the HTTP connection
     // during allocation must not orphan a queued take or enable a duplicate.
     let result = tokio::task::spawn_blocking(move || {
+        // A saturated blocking pool may outlive the service-time evidence.
+        if !offer.submission_enabled() {
+            return Err(unavailable());
+        }
         let lease = offer.enqueue(epoch).ok_or(ControlError::EngineBusy)?;
         permit.commit(lease)
     })

@@ -50,10 +50,17 @@ impl ReturnControl for Lease {
 impl ReturnOffer for Offer {
     fn submission_enabled(&self) -> bool {
         // Experimental: no claim of spare encoder time from geometry alone.
+        let now = std::time::Instant::now();
         std::env::var_os("CONSPECT_EXPERIMENTAL_RETURNS").is_some_and(|v| v == "1")
             && self.sample.width <= 1920
             && self.sample.height <= 1080
             && self.request.duration <= 9000
+            && [self.upstream, self.destination].iter().all(|&i| {
+                self.snapshot
+                    .outputs
+                    .get(i)
+                    .is_some_and(|view| view.formatted.has_headroom(view.since_tick, now))
+            })
     }
     fn wall(&self) -> &LayoutBody {
         &self.wall

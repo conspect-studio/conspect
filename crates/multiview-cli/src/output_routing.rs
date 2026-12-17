@@ -468,12 +468,79 @@ pub use formatted_return::{FormattedReturn, ReturnLease};
 
 #[derive(Debug, Default)]
 pub(crate) struct FormattedMeter {
+    pub(crate) headroom: EncodeHeadroom,
     sequence: AtomicU64,
     tick: AtomicU64,
     dimensions: AtomicU64,
     requested: AtomicBool,
     delay: formatted_delay::Publisher,
     reader: std::sync::Mutex<std::sync::Weak<std::sync::OnceLock<BakedTick>>>,
+}
+
+/// Single writer. A measured service-time screen, not a prediction of
+/// downstream latency or a reservation of future hardware throughput.
+#[derive(Debug, Default)]
+pub(crate) struct EncodeHeadroom {
+    origin: std::sync::OnceLock<std::time::Instant>,
+    sequence: AtomicU64,
+    tick: AtomicU64,
+    period: AtomicU64,
+    streak: AtomicU64,
+    stamp: AtomicU64,
+}
+
+impl EncodeHeadroom {
+    const REQUIRED: u64 = 120;
+
+    pub(crate) fn finish(
+        &self,
+        tick: u64,
+        num: i64,
+        den: i64,
+        elapsed: std::time::Duration,
+        now: std::time::Instant,
+    ) {
+        let period = if num > 0 && den > 0 {
+            u64::try_from(i128::from(num) * 1_000_000_000 / i128::from(den)).unwrap_or(0)
+        } else {
+            0
+        };
+        let origin = self.origin.get_or_init(|| now);
+        let stamp =
+            u64::try_from(now.saturating_duration_since(*origin).as_nanos()).unwrap_or(u64::MAX);
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+        let contiguous = self.tick.load(Ordering::SeqCst).checked_add(1) == Some(tick)
+            && self.period.load(Ordering::SeqCst) == period
+            && stamp.saturating_sub(self.stamp.load(Ordering::SeqCst)) <= period.saturating_mul(3);
+        let streak = if period == 0 || elapsed.as_nanos() > u128::from(period / 2) {
+            0
+        } else if contiguous {
+            self.streak.load(Ordering::SeqCst).saturating_add(1)
+        } else {
+            1
+        };
+        self.tick.store(tick, Ordering::SeqCst);
+        self.stamp.store(stamp, Ordering::SeqCst);
+        self.period.store(period, Ordering::SeqCst);
+        self.streak.store(streak, Ordering::SeqCst);
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn ready(&self, since: u64, now: std::time::Instant) -> bool {
+        let Some(origin) = self.origin.get() else {
+            return false;
+        };
+        let seq = self.sequence.load(Ordering::SeqCst);
+        let stamp = self.stamp.load(Ordering::SeqCst);
+        let period = self.period.load(Ordering::SeqCst);
+        let elapsed = now.saturating_duration_since(*origin).as_nanos();
+        seq % 2 == 0
+            && self.streak.load(Ordering::SeqCst) >= Self::REQUIRED
+            && self.tick.load(Ordering::SeqCst).saturating_sub(since) >= Self::REQUIRED - 1
+            && elapsed >= u128::from(stamp)
+            && elapsed - u128::from(stamp) <= 3 * u128::from(period)
+            && self.sequence.load(Ordering::SeqCst) == seq
+    }
 }
 
 impl FormattedMeter {
@@ -539,6 +606,12 @@ impl PartialEq for FormattedTap {
 impl Eq for FormattedTap {}
 
 impl FormattedTap {
+    pub(crate) fn has_headroom(&self, since: u64, now: std::time::Instant) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|m| m.headroom.ready(since, now))
+    }
+
     /// Request the next available submitted picture off clock. At most one
     /// outstanding sample per worker, including across identical outputs.
     /// A busy or retired tap refuses instead of queueing. The caller must

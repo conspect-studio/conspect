@@ -9919,6 +9919,19 @@ impl PipelineVideoWorker {
 
 impl VideoEncodeWorker for PipelineVideoWorker {
     fn encode(&mut self, item: BakedTick) -> Result<Vec<EncodedPacket>, PipelineError> {
+        let start = std::time::Instant::now();
+        let tb = self.encoder.time_base();
+        let observe = |meter: &crate::output_routing::FormattedMeter| {
+            meter.record(&item);
+            let now = std::time::Instant::now();
+            meter.headroom.finish(
+                item.tick,
+                tb.num,
+                tb.den,
+                now.saturating_duration_since(start),
+                now,
+            );
+        };
         if let Some(slot) = self.pictures.as_ref().and_then(std::sync::Weak::upgrade) {
             // Never hold the slot mutex across a GPU call. The ref pins only
             // this selected surface while this worker submits it to libav.
@@ -9930,7 +9943,7 @@ impl VideoEncodeWorker for PipelineVideoWorker {
             if let Some(surface) = surface {
                 match self.encoder.try_encode_cuda_at(&surface, item.tick) {
                     Ok(Some(packets)) => {
-                        self.meter.record(&item);
+                        observe(&self.meter);
                         return Ok(packets);
                     }
                     Ok(None) => {}
@@ -9946,7 +9959,7 @@ impl VideoEncodeWorker for PipelineVideoWorker {
         let frame = nv12_to_decoded(&item.canvas)?;
         self.encoder
             .encode_frame_at(frame, item.tick)
-            .inspect(|_| self.meter.record(&item))
+            .inspect(|_| observe(&self.meter))
             .map_err(|e| PipelineError::Output {
                 kind: "encode",
                 reason: e.to_string(),
