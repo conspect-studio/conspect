@@ -1216,7 +1216,10 @@ impl CompositorDrive<Nv12Image> {
         // errors; an off-clock worker can still finish with its own handles.
         held.clear();
         let reusable = !backend.is_offclock() && self.mix_overlay.is_none();
-        if let Some(canvas) = scratch.previous.lookup(&job, self.scene_epoch, reusable) {
+        if let Some(canvas) = scratch
+            .previous
+            .lookup(&job, self.scene_epoch, tick.index, reusable)
+        {
             return Ok(CompositedFrame {
                 tick,
                 canvas,
@@ -1880,18 +1883,29 @@ struct ComposeScratch {
 #[derive(Default)]
 struct PreviousComposite {
     signature: Option<(u64, u32, u32)>,
+    next_tick: Option<u64>,
     tiles: Vec<(std::num::NonZeroU64, [u32; 5])>,
     image: std::sync::Weak<Nv12Image>,
 }
 
 impl PreviousComposite {
-    fn lookup(&mut self, job: &FrameJob, epoch: u64, eligible: bool) -> Option<Arc<Nv12Image>> {
+    fn lookup(
+        &mut self,
+        job: &FrameJob,
+        epoch: u64,
+        tick: u64,
+        eligible: bool,
+    ) -> Option<Arc<Nv12Image>> {
         // Invalidate first: a failed dispatch or unsupported tile cannot leave
         // an older image associated with a partially rewritten key.
         let prior = std::mem::take(&mut self.image);
         let signature = (epoch, job.canvas_w, job.canvas_h);
-        let mut same =
-            self.signature.take() == Some(signature) && self.tiles.len() == job.tiles.len();
+        // Cadence repeats bypass composition. The first fresh tick after a
+        // repeat or a seek must start a new canvas, even for a held source.
+        let mut same = self.signature.take() == Some(signature)
+            && self.next_tick == Some(tick)
+            && self.tiles.len() == job.tiles.len();
+        self.next_tick = tick.checked_add(1);
         if !eligible {
             return None;
         }
