@@ -105,6 +105,9 @@ pub(crate) struct Doc {
     /// Independent of diagnostic job history; retired before any unlink.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) settled_scheduled: std::collections::BTreeSet<ArtifactId>,
+    /// Affirmative settlement evidence for explicitly disposable manual previews.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(crate) settled_disposable_previews: std::collections::BTreeSet<ArtifactId>,
 }
 impl Doc {
     pub(crate) fn new() -> Self {
@@ -115,6 +118,7 @@ impl Doc {
             jobs: Vec::new(),
             good: Vec::new(),
             settled_scheduled: std::collections::BTreeSet::new(),
+            settled_disposable_previews: std::collections::BTreeSet::new(),
         }
     }
     /// Drop the oldest resolved jobs beyond `history`. Counters are untouched,

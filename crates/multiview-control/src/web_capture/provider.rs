@@ -411,6 +411,7 @@ impl Provider {
             capture,
             maximum_bytes: 64 * 1024 * 1024,
             timeout: Duration::from_secs(120),
+            disposable_preview: body.disposable_preview && op == "submit",
         };
         let submitted = if op == "scheduled-submit" {
             service.submit_scheduled_correlated(request, token)
@@ -628,6 +629,37 @@ impl Provider {
             .try_acquire_owned()
             .map_err(|_| ControlError::EngineBusy)?;
         pin()
+    }
+
+    /// Report or explicitly clean disposable preview artifacts for an authorized fill.
+    pub fn cleanup_disposable(
+        &self,
+        p: &Principal,
+        fill: &str,
+        limit: usize,
+        dry_run: bool,
+    ) -> ControlResult<multiview_webengine::service::CleanupReport> {
+        p.role
+            .require(if dry_run { Action::Read } else { Action::Write })?;
+        authorize_object(p, fill)?;
+        if limit == 0 || limit > 32 {
+            return Err(ControlError::Validation(
+                "cleanup limit must be from 1 through 32".into(),
+            ));
+        }
+        self.service
+            .as_ref()
+            .ok_or(ControlError::EngineBusy)?
+            .cleanup_disposable(&p.key_id, fill, limit, dry_run)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidInput => {
+                    ControlError::Validation("invalid cleanup limit".into())
+                }
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::Other => {
+                    ControlError::CaptureOutcomeUncertain
+                }
+                _ => ControlError::EngineBusy,
+            })
     }
 
     /// Cancel an actor-owned, authorized job under an idempotency key. Blocking.
@@ -870,6 +902,26 @@ mod cadence_tests {
     }
 
     #[test]
+    fn cleanup_requires_exact_fill_scope_and_write_for_execution() {
+        let mut scoped = operator();
+        scoped.scoped_object_ids = Some(vec!["other-fill".into()]);
+        let provider = super::Provider::default();
+        assert!(provider
+            .cleanup_disposable(&scoped, "radar", 8, true)
+            .is_err());
+        let viewer = Principal {
+            role: Role::Viewer,
+            ..operator()
+        };
+        assert!(provider
+            .cleanup_disposable(&viewer, "radar", 8, false)
+            .is_err());
+        assert!(provider
+            .cleanup_disposable(&operator(), "radar", 33, true)
+            .is_err());
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)] // One ordered fixture proves reboot and quota pressure.
     fn recovered_pending_receipt_protects_its_succeeded_scheduled_artifact() {
         use super::{correlation_token, digest_hex, Ledger, Reserve, Service};
@@ -948,6 +1000,7 @@ mod cadence_tests {
             },
             maximum_bytes: 100,
             timeout: Duration::from_secs(10),
+            disposable_preview: false,
         };
         let op = "scheduled-submit";
         let path = d.path().join("receipts");

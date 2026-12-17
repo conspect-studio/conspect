@@ -78,6 +78,43 @@ pub(crate) async fn recording(
         id,
     })
 }
+
+/// Report quota and explicitly clean only opted-in disposable previews.
+#[cfg_attr(feature = "openapi", utoipa::path(
+    post, path = "/api/v1/media/fills/{id}/disposable-previews/cleanup", operation_id = "cleanup_disposable_previews", tag = "media-captures",
+    params(("id" = String, Path, description = "Authorized fill object.")),
+    request_body = crate::web_capture::CleanupRequest,
+    security(("bearer_auth" = [])),
+    responses((status = 200, description = "Quota report or bounded cleanup result."),
+        (status = 403, description = "Fill not authorized."),
+        (status = 401, description = "Missing or invalid credentials."))
+))]
+pub(crate) async fn cleanup_disposable(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(fill): Path<String>,
+    Json(body): Json<crate::web_capture::CleanupRequest>,
+) -> ControlResult<Json<multiview_webengine::service::CleanupReport>> {
+    if body.limit == 0 || body.limit > 32 {
+        return Err(ControlError::Validation(
+            "cleanup limit must be from 1 through 32".into(),
+        ));
+    }
+    principal.role.require(if body.dry_run {
+        Action::Read
+    } else {
+        Action::Write
+    })?;
+    authorize_object(&principal, &fill)?;
+    tokio::task::spawn_blocking(move || {
+        state
+            .web_capture
+            .cleanup_disposable(&principal, &fill, body.limit, body.dry_run)
+    })
+    .await
+    .map_err(|_| ControlError::Repository("cleanup worker failed".into()))?
+    .map(Json)
+}
 fn required_key(key: IdempotencyKey) -> ControlResult<String> {
     match key.0 {
         Some(k) if !k.is_empty() && k.len() <= 128 && k.is_ascii() => Ok(k),

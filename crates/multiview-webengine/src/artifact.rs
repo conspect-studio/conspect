@@ -26,7 +26,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex, PoisonError,
     },
 };
 
@@ -98,6 +98,9 @@ pub struct Artifact {
     /// and captures from the ordinary submission path are never reclaimable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) scheduled: bool,
+    /// Explicit disposable-preview intent. Defaults false for rollback safety.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) disposable_preview: bool,
     /// Validated, bounded Windy capture facts. Absent on older manifests and non-Windy captures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windy: Option<Box<WindyFacts>>,
@@ -198,6 +201,7 @@ pub enum Boundary {
 pub struct ArtifactStore {
     root: File,
     lock: File,
+    pin_gate: Arc<Mutex<()>>,
     limits: Limits,
     used: u64,
     count: usize,
@@ -262,6 +266,7 @@ impl ArtifactStore {
         let mut store = Self {
             root,
             lock,
+            pin_gate: Arc::new(Mutex::new(())),
             limits,
             used: 0,
             count: 0,
@@ -315,6 +320,11 @@ impl ArtifactStore {
     }
     /// Install deterministic failure hooks on a management test instance.
     pub fn set_boundary_hook(&mut self, hook: fn(Boundary) -> Result<()>) {
+        self.hook = hook;
+    }
+    /// Replace the artifact-store fault hook before transferring the store.
+    #[doc(hidden)]
+    pub fn set_test_boundary_hook(&mut self, hook: fn(Boundary) -> Result<()>) {
         self.hook = hook;
     }
     /// Authorize owner before any storage mutation. Reservations cover content
@@ -374,6 +384,7 @@ impl ArtifactStore {
             reserved,
             published: false,
             scheduled: false,
+            disposable_preview: false,
             windy: None,
         })
     }
@@ -385,6 +396,11 @@ impl ArtifactStore {
             .filter(|(_, e)| e.pins.load(Ordering::SeqCst) != 0)
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Current physical store use and configured ceilings, including reservations.
+    pub fn quota(&self) -> (u64, usize, Limits) {
+        (self.used, self.count, self.limits)
     }
 
     fn can_reserve(&self, maximum: u64, used: u64, count: usize) -> bool {
@@ -444,6 +460,7 @@ impl ArtifactStore {
         owner: &str,
         allow: impl FnOnce(&ArtifactId) -> bool,
     ) -> Result<Lease> {
+        let _gate = self.pin_gate.lock().unwrap_or_else(PoisonError::into_inner);
         if !allow(id) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -499,6 +516,7 @@ impl ArtifactStore {
         owner: &str,
         allow: impl FnOnce(&ArtifactId) -> bool,
     ) -> Result<()> {
+        let _gate = self.pin_gate.lock().unwrap_or_else(PoisonError::into_inner);
         if !allow(id) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -548,6 +566,7 @@ pub struct Pending<'a> {
     reserved: u64,
     published: bool,
     scheduled: bool,
+    disposable_preview: bool,
     windy: Option<Box<WindyFacts>>,
 }
 impl Write for Pending<'_> {
@@ -572,6 +591,10 @@ impl Pending<'_> {
     /// Brand the output of an internally scheduled job before publication.
     pub(crate) fn mark_scheduled(&mut self) {
         self.scheduled = true;
+    }
+    /// Mark an explicitly opted-in manual artifact before durable publication.
+    pub(crate) fn mark_disposable_preview(&mut self) {
+        self.disposable_preview = true;
     }
     /// Attach validated metadata before publishing the manifest.
     pub(crate) fn set_windy(&mut self, facts: WindyFacts) {
@@ -606,6 +629,7 @@ impl Pending<'_> {
             bytes: self.written,
             sha256: hex_lower(&hash.finalize()),
             scheduled: self.scheduled,
+            disposable_preview: self.disposable_preview,
             windy: self.windy.take(),
         };
         let json = serde_json::to_vec(&record).map_err(|_| invalid())?;
@@ -692,6 +716,9 @@ impl Read for Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
+        // Atomic decrement is deliberately lock-free: callers may drop leases
+        // on latency-sensitive output paths. A racing remover either observes
+        // the old nonzero count and refuses or observes the completed release.
         self.pins.fetch_sub(1, Ordering::SeqCst);
     }
 }

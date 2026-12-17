@@ -1135,6 +1135,7 @@ pub fn spec_from_config(fill: &multiview_config::MediaFill) -> Result<FillSpec, 
             accepted: true,
             version: WINDY_TERMS_VERSION.to_owned(),
         },
+        disposable_preview: false,
     };
     Ok(FillSpec {
         fill_id: fill.id.clone(),

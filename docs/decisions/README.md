@@ -218,6 +218,7 @@ The **production-switcher layer** — M/E (mix/effects) stages with program/prev
 - [ADR-W032](ADR-W032.md) — Start from the last state that started when the accepted state cannot boot (#317): `.multiview/last-good.json` is written only after the first emitted tick; an accepted state that fails start-up admission or the pipeline build falls back to it, keeps a copy of the rejected state under `.multiview/rejected/` (bounded, deduplicated) and raises the `accepted-state-rejected` health warning; no last-good copy fails as before. Amended by #324: `desired.json` is never replaced, environment-class build errors (by OS error kind) are retried and never roll back, and the warning is persisted in `.multiview/boot-fallback.json` — raised on every start that still cannot use the saved configuration, cleared by a start that can, silenced for now by `POST /api/v1/health/accepted-state-rejected/ack` or `multiview acknowledge-fallback`
 - [ADR-W033](ADR-W033.md) — Operator-armed visual routing from fresh input stills (#804).
 - [ADR-W034](ADR-W034.md) — Local visual metadata, embedding search and ISO time mapping (#816).
+- [ADR-W035](ADR-W035.md) — Explicit disposable Windy preview retention (#817).
 
 ## Dev Container
 
@@ -306,6 +307,7 @@ Decisions from the 2026-06-13 operator feature-request intake (all **Proposed**)
 - [ADR-0120](ADR-0120-gpu-demand-reservations.md) — GPU stage reservations require measured host evidence (#791)
 - [ADR-0100](ADR-0100.md) — VT clip jobs (web capture and URL fetch fill media assets; slot storage on Disk or Memory)
 - [ADR-0101](ADR-0101.md) — Web site templates (declarative site definitions, Windy first, operator acceptance of site terms)
+- [ADR-0102](ADR-0102.md) — Explicit disposable Windy preview retention (opt-in, durable evidence, bounded cleanup)
 - [ADR-0084](ADR-0084.md) — SIP/SIPS + SRTP stack & seam (inbound call = source, outbound = output/return)
 - [ADR-0085](ADR-0085.md) — SIP media ↔ engine bridge (reuse the WebRTC RTP/SRTP engine; audio into mix-minus)
 - [ADR-0086](ADR-0086.md) — Control-surface model + MIDI mapping (generic surface; RM-LP350G profile)

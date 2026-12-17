@@ -717,6 +717,7 @@ pub fn run_capture_observed(
         reserved,
         observer,
         false,
+        false,
     )
     .map(|(artifact, _)| artifact)
 }
@@ -783,6 +784,7 @@ pub(crate) fn run_capture_with_origin(
     mut reserved: impl FnMut(&ArtifactId) -> io::Result<()>,
     observer: &mut dyn FnMut(ResourceSample),
     scheduled: bool,
+    disposable_preview: bool,
 ) -> io::Result<(Artifact, Option<std::sync::Arc<crate::preview::Preview>>)> {
     capture.validate()?;
     tools.validate()?;
@@ -790,6 +792,9 @@ pub(crate) fn run_capture_with_origin(
     let mut pending = store.begin(provenance, maximum_bytes, allow)?;
     if scheduled {
         pending.mark_scheduled();
+    }
+    if disposable_preview && !scheduled {
+        pending.mark_disposable_preview();
     }
     reserved(pending.id())?;
     let started_at_ms = epoch_ms();

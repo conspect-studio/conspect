@@ -6709,6 +6709,52 @@
         }
       }
     },
+    "/api/v1/media/fills/{id}/disposable-previews/cleanup": {
+      "post": {
+        "tags": [
+          "media-captures"
+        ],
+        "summary": "Report quota and explicitly clean only opted-in disposable previews.",
+        "operationId": "cleanup_disposable_previews",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Authorized fill object.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CleanupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Quota report or bounded cleanup result."
+          },
+          "401": {
+            "description": "Missing or invalid credentials."
+          },
+          "403": {
+            "description": "Fill not authorized."
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/api/v1/media/fills/{id}/recording": {
       "get": {
         "tags": [
@@ -16814,6 +16860,10 @@
           "terms"
         ],
         "properties": {
+          "disposable_preview": {
+            "type": "boolean",
+            "description": "Explicitly allow bounded retention cleanup of this manual artifact. Defaults protected."
+          },
           "fill_id": {
             "type": "string",
             "description": "Fill authorization object."
@@ -17369,6 +17419,26 @@
             "description": "Transition preset."
           }
         }
+      },
+      "CleanupRequest": {
+        "type": "object",
+        "description": "Explicit bounded cleanup request for one authorized fill.",
+        "required": [
+          "limit",
+          "dry_run"
+        ],
+        "properties": {
+          "dry_run": {
+            "type": "boolean",
+            "description": "Report only when true; false executes cleanup."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of candidates, from 1 through 32.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "ClearOverrideRequestDoc": {
         "type": "object",
