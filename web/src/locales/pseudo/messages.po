@@ -1824,6 +1824,11 @@ msgstr ""
 msgid "Asset name"
 msgstr ""
 
+#. placeholder {0}: bus.label
+#: src/layout/WallPatch.tsx
+msgid "Assign {0} to {name}"
+msgstr ""
+
 #: src/layout/components/AreaMatrixEditor.tsx
 msgid "Assign to selection"
 msgstr ""
@@ -2418,6 +2423,7 @@ msgstr ""
 msgid "Bus setup (sample rate not set)"
 msgstr ""
 
+#: src/layout/WallPatch.tsx
 #: src/pages/LayoutsPage.tsx
 msgid "Bus unavailable"
 msgstr ""
@@ -2825,6 +2831,10 @@ msgstr ""
 msgid "Cell identifiers must be unique within a layout."
 msgstr ""
 
+#: src/layout/WallPatch.tsx
+msgid "Cell map"
+msgstr ""
+
 #: src/layout/components/CellsForm.tsx
 msgid "Cell name"
 msgstr ""
@@ -3219,6 +3229,10 @@ msgstr ""
 
 #: src/pages/graphics/PlayoutView.tsx
 msgid "CLEAR"
+msgstr ""
+
+#: src/layout/WallPatch.tsx
+msgid "Clear cell"
 msgstr ""
 
 #: src/devices/FromDevice.tsx
@@ -4706,6 +4720,10 @@ msgstr ""
 
 #: src/pages/LayoutsPage.tsx
 msgid "Delayed clean feedback"
+msgstr ""
+
+#: src/layout/WallPatch.tsx
+msgid "Delayed return"
 msgstr ""
 
 #: src/pages/approved/SourcesSurface.tsx
@@ -7115,6 +7133,7 @@ msgstr ""
 msgid "Inject test break start (30s)"
 msgstr ""
 
+#: src/layout/WallPatch.tsx
 #: src/pages/LayoutsPage.tsx
 msgid "Inline source"
 msgstr ""
@@ -12896,6 +12915,10 @@ msgstr ""
 msgid "Select {name} for bulk add"
 msgstr ""
 
+#: src/layout/WallPatch.tsx
+msgid "Select a cell, then choose its source. The map shows assignments, not live pictures."
+msgstr ""
+
 #: src/pages/MediaPlayersPage.tsx
 msgid "Select a configured player to prepare a Windy recording."
 msgstr ""
@@ -12939,6 +12962,10 @@ msgstr ""
 
 #: src/layout/components/CellsForm.tsx
 msgid "Select cell"
+msgstr ""
+
+#: src/layout/WallPatch.tsx
+msgid "Select cell {label}: {value}"
 msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
@@ -13378,6 +13405,10 @@ msgstr ""
 
 #: src/events/SourceEventsButton.tsx
 msgid "Source events could not be read."
+msgstr ""
+
+#: src/layout/WallPatch.tsx
+msgid "Source for <0>{name}</0>"
 msgstr ""
 
 #: src/pages/AudioPage.tsx
@@ -15840,6 +15871,7 @@ msgstr ""
 msgid "Unavailable: there is no cue list, so cue actions cannot run."
 msgstr ""
 
+#: src/layout/WallPatch.tsx
 #: src/pages/LayoutsPage.tsx
 msgid "Unbound"
 msgstr ""
@@ -15862,6 +15894,10 @@ msgstr ""
 
 #: src/components/broadcast/OperationFeedback.tsx
 msgid "Undo {operationLabel}"
+msgstr ""
+
+#: src/layout/WallPatch.tsx
+msgid "Undo change to {name}"
 msgstr ""
 
 #: src/pages/AudioPage.tsx

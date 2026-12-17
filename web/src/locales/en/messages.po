@@ -1824,6 +1824,11 @@ msgstr "Asset metadata"
 msgid "Asset name"
 msgstr "Asset name"
 
+#. placeholder {0}: bus.label
+#: src/layout/WallPatch.tsx
+msgid "Assign {0} to {name}"
+msgstr "Assign {0} to {name}"
+
 #: src/layout/components/AreaMatrixEditor.tsx
 msgid "Assign to selection"
 msgstr "Assign to selection"
@@ -2418,6 +2423,7 @@ msgstr "Bus setup ({0} Hz)"
 msgid "Bus setup (sample rate not set)"
 msgstr "Bus setup (sample rate not set)"
 
+#: src/layout/WallPatch.tsx
 #: src/pages/LayoutsPage.tsx
 msgid "Bus unavailable"
 msgstr "Bus unavailable"
@@ -2825,6 +2831,10 @@ msgstr "Cell id:"
 msgid "Cell identifiers must be unique within a layout."
 msgstr "Cell identifiers must be unique within a layout."
 
+#: src/layout/WallPatch.tsx
+msgid "Cell map"
+msgstr "Cell map"
+
 #: src/layout/components/CellsForm.tsx
 msgid "Cell name"
 msgstr "Cell name"
@@ -3220,6 +3230,10 @@ msgstr "Clear"
 #: src/pages/graphics/PlayoutView.tsx
 msgid "CLEAR"
 msgstr "CLEAR"
+
+#: src/layout/WallPatch.tsx
+msgid "Clear cell"
+msgstr "Clear cell"
 
 #: src/devices/FromDevice.tsx
 msgid "Clear device binding"
@@ -4707,6 +4721,10 @@ msgstr "Delay in ticks: {id}"
 #: src/pages/LayoutsPage.tsx
 msgid "Delayed clean feedback"
 msgstr "Delayed clean feedback"
+
+#: src/layout/WallPatch.tsx
+msgid "Delayed return"
+msgstr "Delayed return"
 
 #: src/pages/approved/SourcesSurface.tsx
 #: src/pages/LayoutsPage.tsx
@@ -7115,6 +7133,7 @@ msgstr "Inject test break end"
 msgid "Inject test break start (30s)"
 msgstr "Inject test break start (30s)"
 
+#: src/layout/WallPatch.tsx
 #: src/pages/LayoutsPage.tsx
 msgid "Inline source"
 msgstr "Inline source"
@@ -12896,6 +12915,10 @@ msgstr "Select {0} to {1}; selected; current route unknown"
 msgid "Select {name} for bulk add"
 msgstr "Select {name} for bulk add"
 
+#: src/layout/WallPatch.tsx
+msgid "Select a cell, then choose its source. The map shows assignments, not live pictures."
+msgstr "Select a cell, then choose its source. The map shows assignments, not live pictures."
+
 #: src/pages/MediaPlayersPage.tsx
 msgid "Select a configured player to prepare a Windy recording."
 msgstr "Select a configured player to prepare a Windy recording."
@@ -12940,6 +12963,10 @@ msgstr "Select Capture new preview before sending to VT."
 #: src/layout/components/CellsForm.tsx
 msgid "Select cell"
 msgstr "Select cell"
+
+#: src/layout/WallPatch.tsx
+msgid "Select cell {label}: {value}"
+msgstr "Select cell {label}: {value}"
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Select crosspoints first"
@@ -13379,6 +13406,10 @@ msgstr "Source events"
 #: src/events/SourceEventsButton.tsx
 msgid "Source events could not be read."
 msgstr "Source events could not be read."
+
+#: src/layout/WallPatch.tsx
+msgid "Source for <0>{name}</0>"
+msgstr "Source for <0>{name}</0>"
 
 #: src/pages/AudioPage.tsx
 msgid "source id"
@@ -15840,6 +15871,7 @@ msgstr "unavailable: no monitor path"
 msgid "Unavailable: there is no cue list, so cue actions cannot run."
 msgstr "Unavailable: there is no cue list, so cue actions cannot run."
 
+#: src/layout/WallPatch.tsx
 #: src/pages/LayoutsPage.tsx
 msgid "Unbound"
 msgstr "Unbound"
@@ -15863,6 +15895,10 @@ msgstr "Under ceiling"
 #: src/components/broadcast/OperationFeedback.tsx
 msgid "Undo {operationLabel}"
 msgstr "Undo {operationLabel}"
+
+#: src/layout/WallPatch.tsx
+msgid "Undo change to {name}"
+msgstr "Undo change to {name}"
 
 #: src/pages/AudioPage.tsx
 msgid "Undo draft edits"

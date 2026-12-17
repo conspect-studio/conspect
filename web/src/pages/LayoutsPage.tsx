@@ -31,6 +31,7 @@ import {
 import { isRecord } from '../layout/cellProps';
 import { planFeedback, readFeedback } from '../layout/feedback';
 import { fromLayoutBody } from '../layout/model';
+import { WallPatch } from '../layout/WallPatch';
 import {
   DEFAULT_LAYOUT_OVERLAYS,
   overlaysFromBody,
@@ -843,7 +844,7 @@ export function LayoutsPage(): JSX.Element {
       </p>
 
       <Dialog open={instanceTemplate !== null} onOpenChange={(open): void => { if (!open && !instanceBusy) setInstanceTemplate(null); }}>
-        <DialogContent className="max-h-[90dvh] overflow-y-auto">
+        <DialogContent className="dark max-h-[94dvh] max-w-6xl overflow-y-auto bg-background text-foreground [color-scheme:dark]">
           <DialogHeader>
             <DialogTitle>{patching ? <Trans>Patch cells: {instanceTemplate?.name}</Trans> : <Trans>Create independent layout instance</Trans>}</DialogTitle>
             <DialogDescription>{patching ? <Trans>Live edit. Routed outputs and switcher sources may change immediately. Audio following a replaced source moves with it or becomes silent when cleared.</Trans> : <Trans>Clone template geometry and assign every cell. This creates an editable snapshot; it does not change any live output.</Trans>}</DialogDescription>
@@ -910,6 +911,11 @@ export function LayoutsPage(): JSX.Element {
               } finally { setInstanceBusy(false); }
             };
             return <div className="space-y-4">
+              <div className="grid min-w-0 gap-6 md:grid-cols-[minmax(0,1fr)_minmax(16rem,32%)]">
+              {model && <WallPatch model={model} delays={delays} choices={choices} filtered={filtered}
+                original={initialBindings} bindings={instanceBindings} busy={instanceBusy}
+                assign={(id, key) => { setInstanceBindings(current => ({ ...current, [id]: key })); }} />}
+              <div className="min-w-0 space-y-4">
               {patching ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-sm">
                 <p className="font-medium"><Trans>Visible downstream consumers</Trans></p>
                 {wall?.consumers.length ? <ul>{wall.consumers.map((address) => {
@@ -943,6 +949,8 @@ export function LayoutsPage(): JSX.Element {
                     {patching && original !== selected ? <span className="text-xs text-muted-foreground"><Trans>Replacing</Trans>: {original ? choices.get(original)?.label ?? cell.sourceId ?? t`Inline source` : t`Unbound`}</span> : null}
                   </div>;
                 })}
+              </div>
+              </div>
               </div>
               {missing ? <p role="alert"><Trans>A selected bus is no longer available.</Trans></p> : null}
               {!patching && impact.length > 0 ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-xs"><p className="font-medium"><Trans>Already using these buses</Trans></p><ul>{impact.map((line) => <li key={line}>{line}</li>)}</ul><p className="mt-2 text-muted-foreground"><Trans>Creating an instance does not reroute these consumers.</Trans></p></section> : null}

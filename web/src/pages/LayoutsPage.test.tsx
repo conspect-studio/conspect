@@ -173,6 +173,23 @@ describe('LayoutsPage Apply with the switcher on (#307)', () => {
 });
 
 describe('LayoutsPage independent instances', () => {
+  it('cues a source by position without touching the neighbouring cell or taking it live', async () => {
+    const user = userEvent.setup();
+    page();
+    await user.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+    const right = await screen.findByRole('button', { name: 'Select cell b: Camera Two' });
+    expect(right).toHaveStyle({ left: '50%', width: '50%' });
+    await user.click(right);
+    await user.click(screen.getByRole('button', { name: 'Assign Camera One to b' }));
+    expect(screen.getByLabelText('a')).toHaveDisplayValue('Camera One');
+    expect(screen.getByLabelText('b')).toHaveDisplayValue('Camera One');
+    expect(right).toHaveTextContent(/Camera Two.*Camera One/);
+    expect(screen.getByRole('button', { name: 'Apply cell changes' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Undo change to b' }));
+    expect(screen.getByLabelText('b')).toHaveDisplayValue('Camera Two');
+    expect(screen.getByRole('button', { name: 'Apply cell changes' })).toBeDisabled();
+  });
+
   it('reviews affected outputs, sends only changed cells and pins the opening revision', async () => {
     const user = userEvent.setup();
     const edits: unknown[] = [];
