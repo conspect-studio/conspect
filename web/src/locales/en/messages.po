@@ -3125,6 +3125,10 @@ msgstr "Class"
 msgid "class {0} · +{1} encoder{2} · {3}"
 msgstr "class {0} · +{1} encoder{2} · {3}"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Class 1 · Temporary video only"
+msgstr "Class 1 · Temporary video only"
+
 #: src/components/switcher/KeyerPanel.tsx
 msgid "Class 1 (seamless, one tick)"
 msgstr "Class 1 (seamless, one tick)"
@@ -4684,6 +4688,10 @@ msgstr "degraded (holding last picture)"
 msgid "Degraded event evidence: information may be incomplete."
 msgstr "Degraded event evidence: information may be incomplete."
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Delay (ticks)"
+msgstr "Delay (ticks)"
+
 #: src/pages/LayoutsPage.tsx
 msgid "Delay in ticks: {id}"
 msgstr "Delay in ticks: {id}"
@@ -4829,6 +4837,10 @@ msgstr "Desk"
 #: src/vision/VisualRouting.tsx
 msgid "Destination"
 msgstr "Destination"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Destination cell"
+msgstr "Destination cell"
 
 #: src/pages/RoutingPage.tsx
 msgid "destination id"
@@ -5253,6 +5265,10 @@ msgstr "Duration"
 msgid "Duration (frames)"
 msgstr "Duration (frames)"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Duration (ticks)"
+msgstr "Duration (ticks)"
+
 #: src/pages/SwitcherPage.tsx
 msgid "Duration in seconds cannot be verified until the engine reports its frame rate."
 msgstr "Duration in seconds cannot be verified until the engine reports its frame rate."
@@ -5538,6 +5554,7 @@ msgid "Encoder"
 msgstr "Encoder"
 
 #: src/pages/approved/BusInspector.tsx
+#: src/pages/approved/ReturnPanel.tsx
 msgid "Encoder input"
 msgstr "Encoder input"
 
@@ -5713,6 +5730,10 @@ msgstr "Errors"
 #: src/pages/WindyFillDialog.tsx
 msgid "Estimate at"
 msgstr "Estimate at"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Estimated end tick"
+msgstr "Estimated end tick"
 
 #: src/components/SourceDemandBadge.tsx
 msgid "event automation"
@@ -6729,6 +6750,10 @@ msgstr "History + nowcast"
 #: src/pages/WindyFillDialog.tsx
 msgid "History beyond 1 hour needs Windy Premium. Enable Premium or choose 1 hour or less."
 msgstr "History beyond 1 hour needs Windy Premium. Enable Premium or choose 1 hour or less."
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "History bytes before sharing"
+msgstr "History bytes before sharing"
 
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "HLS (HTTP Live Streaming) delivers video as a playlist of small media segments over plain HTTP. That makes it the most firewall-friendly and scalable transport — any web server or CDN can fan it out to thousands of viewers — at the cost of latency: a player typically starts several segments behind the live edge, so 6–30 seconds of delay is normal. Low-Latency HLS (LL-HLS) publishes partial segments and lets players request the next part before it is complete, bringing latency down to roughly 2–5 seconds while keeping HTTP delivery."
@@ -10726,6 +10751,10 @@ msgstr "Planned cue in"
 msgid "planned, needs on-air confirmation"
 msgstr "planned, needs on-air confirmation"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Planning only. Submission requires an unrestricted operator and an enabled engine."
+msgstr "Planning only. Submission requires an unrestricted operator and an enabled engine."
+
 #: src/pages/OutputAudioRow.tsx
 #: src/pages/OutputFeedRow.tsx
 msgid "Planning…"
@@ -12094,6 +12123,10 @@ msgstr "Retry search"
 msgid "Retry status"
 msgstr "Retry status"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Return unavailable. Check that the wall is exclusive, the cell is empty and both outputs are settled."
+msgstr "Return unavailable. Check that the wall is exclusive, the cell is empty and both outputs are settled."
+
 #: src/resources/FormControls.tsx
 msgid "Reveal {label}"
 msgstr "Reveal {label}"
@@ -12121,6 +12154,14 @@ msgstr "Review changes: {sourceName}"
 #: src/pages/WindyFillDialog.tsx
 msgid "Review loop"
 msgstr "Review loop"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate."
+msgstr "Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate."
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Review return"
+msgstr "Review return"
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Review selected routes"
@@ -12214,6 +12255,10 @@ msgstr "Route {row}"
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Route / patch"
 msgstr "Route / patch"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Route a direct source to an encoder and a layout with an empty named cell to another output."
+msgstr "Route a direct source to an encoder and a layout with an empty named cell to another output."
 
 #: src/pages/AudioPage.tsx
 msgid "Route each input's audio: program-mix membership and discrete tracks."
@@ -12410,6 +12455,10 @@ msgstr "Sample rate"
 #: src/pages/AudioPage.tsx
 msgid "Sample rate (Hz)"
 msgstr "Sample rate (Hz)"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Sample tick"
+msgstr "Sample tick"
 
 #: src/vision/VisualRouting.tsx
 msgid "Samples too slow. Watch fewer inputs."
@@ -12910,6 +12959,10 @@ msgstr "Self key (fill alpha)"
 #: src/vision/SearchMetadata.tsx
 msgid "Semantic + text"
 msgstr "Semantic + text"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Send a delayed copy of the formatted picture before encoding. This changes a live output, not the saved layout."
+msgstr "Send a delayed copy of the formatted picture before encoding. This changes a live output, not the saved layout."
 
 #: src/layout/components/CellsForm.tsx
 msgid "Send backward"
@@ -13821,6 +13874,7 @@ msgid "Subject"
 msgstr "Subject"
 
 #: src/pages/approved/BusInspector.tsx
+#: src/pages/approved/ReturnPanel.tsx
 msgid "Submitted size"
 msgstr "Submitted size"
 
@@ -14253,6 +14307,10 @@ msgstr "Templates"
 #: src/pages/approved/MediaSurface.tsx
 msgid "Temporary state: the media-library listing, save and unload APIs are not shipped yet. Load by asset id from the VT transport tab still works."
 msgstr "Temporary state: the media-library listing, save and unload APIs are not shipped yet. Load by asset id from the VT transport tab still works."
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Temporary video return"
+msgstr "Temporary video return"
 
 #: src/events/AutomationPanel.tsx
 #: src/events/SourceEventsButton.tsx
@@ -15987,6 +16045,10 @@ msgstr "Usage"
 msgid "Usage — slots currently referencing this asset."
 msgstr "Usage — slots currently referencing this asset."
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Use a positive whole delay and allow at least two more ticks for duration, up to 9000."
+msgstr "Use a positive whole delay and allow at least two more ticks for duration, up to 9000."
+
 #: src/pages/LayoutsPage.tsx
 msgid "Use a whole number from 1 to 65535, or clear the field."
 msgstr "Use a whole number from 1 to 65535, or clear the field."
@@ -16292,6 +16354,10 @@ msgstr "Waiting for the engine to describe this stream…"
 #: src/pages/SystemPage.tsx
 msgid "Waiting for the first metrics sample…"
 msgstr "Waiting for the first metrics sample…"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Waiting for write access and current routing readback."
+msgstr "Waiting for write access and current routing readback."
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Wall tiles are live video from one shared MoQ stream; a tile without a live cell shows its still."
