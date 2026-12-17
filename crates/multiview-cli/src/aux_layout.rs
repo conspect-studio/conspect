@@ -74,6 +74,8 @@ impl LayoutCanvasSpec {
 /// One cell's precomputed placement.
 #[derive(Debug, Clone)]
 struct CellPlan {
+    /// Original solved index before stable z ordering.
+    index: usize,
     source: Option<Arc<str>>,
     slate: FailoverSlate,
     x: u32,
@@ -82,11 +84,30 @@ struct CellPlan {
     h: u32,
 }
 
+impl CellPlan {
+    fn box_resize(&self, frame: &Nv12Image, spec: LayoutCanvasSpec) -> bool {
+        (self.w, self.h) != (frame.width(), frame.height())
+            && (self.x | self.y | self.w | self.h) & 1 == 0
+            && self.w >= 2
+            && self.h >= 2
+            && self.x.saturating_add(self.w) <= spec.width
+            && self.y.saturating_add(self.h) <= spec.height
+    }
+}
+
 /// Counters a layout canvas keeps (read by tests and diagnostics).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LayoutCounters {
-    /// Frames composed.
+    /// Frames composed by this canvas.
     pub composed: u64,
+    /// Full-frame identity placements forwarded without a canvas allocation or copy.
+    pub forwarded: u64,
+    /// Aligned resized cells supplied by an existing pre-encode fit.
+    pub shared_fits: u64,
+    /// Aligned resized cells drawn directly with the box filter.
+    pub box_blits: u64,
+    /// Compatible immutable render used from another canvas this tick.
+    pub reused: u64,
     /// Ticks held because every buffer was still in use downstream.
     pub held_no_buffer: u64,
     /// Cells drawn as their slate because the tile had alpha or another tag.
@@ -193,6 +214,7 @@ impl LayoutCanvas {
                 let cell = layout.layout.cells.get(i)?;
                 let (x, y, w, h) = cell_rect(cell, spec.width, spec.height);
                 Some(CellPlan {
+                    index: i,
                     source: cell.source.as_deref().map(Arc::from),
                     slate: layout.slates.get(i).copied().unwrap_or_default(),
                     x,
@@ -256,6 +278,12 @@ impl LayoutCanvas {
         &self.frames
     }
 
+    /// Release decoder references after the bake without disabling next tick's probes.
+    #[cfg(feature = "overlay")]
+    pub(crate) fn release_probe_frames(&mut self) {
+        self.frames.clear();
+    }
+
     fn slate(&mut self, policy: FailoverSlate) -> Option<Arc<Nv12Image>> {
         if let Some(image) = self.slates.get(&policy) {
             return Some(Arc::clone(image));
@@ -293,10 +321,58 @@ impl LayoutCanvas {
         None
     }
 
+    /// Restore tick metadata after a compatible immutable shared render.
+    pub fn use_shared_render(
+        &mut self,
+        states: &[(Arc<str>, SourceState)],
+        frames: &[Option<Arc<Nv12Image>>],
+    ) {
+        self.states.clear();
+        self.states.extend_from_slice(states);
+        self.frames.clear();
+        if self.keep_frames {
+            self.frames.extend_from_slice(frames);
+        }
+    }
+
+    /// Count one compatible render supplied by another layout canvas.
+    pub fn note_shared_render(&mut self) {
+        self.counters.reused += 1;
+    }
+
     /// Compose the layout at `pts` from `stores`. `None` holds the bus (every
     /// buffer is still in use downstream). Never blocks: one `read_at` per
     /// bound cell and integer copies into a reused buffer.
     pub fn compose(&mut self, stores: &StoreLookup, pts: MediaTime) -> Option<Arc<Nv12Image>> {
+        self.compose_with_fits(
+            |id| {
+                stores(id).map_or(multiview_framestore::TileRead::NoSignal, |store| {
+                    store.read_at(pts)
+                })
+            },
+            |_, _, _| None,
+        )
+    }
+
+    /// Exact box-filter surfaces are optional. The cache miss and hit paths
+    /// must be byte-identical, including when an output is removed mid-show.
+    pub(crate) fn compose_with_fits(
+        &mut self,
+        observe: impl FnMut(&Arc<str>) -> multiview_framestore::TileRead<Nv12Image>,
+        fitted: impl FnMut(&Nv12Image, u32, u32) -> Option<Arc<Nv12Image>>,
+    ) -> Option<Arc<Nv12Image>> {
+        self.compose_with_history(observe, fitted, |_| None)
+    }
+
+    /// Prior bus pictures are indexed in solved order. They are neither
+    /// source observations nor new audio/tally contributors.
+    pub(crate) fn compose_with_history(
+        &mut self,
+        mut observe: impl FnMut(&Arc<str>) -> multiview_framestore::TileRead<Nv12Image>,
+        mut fitted: impl FnMut(&Nv12Image, u32, u32) -> Option<Arc<Nv12Image>>,
+        history: impl Fn(usize) -> Option<Arc<Nv12Image>>,
+    ) -> Option<Arc<Nv12Image>> {
+        let use_box = self.layout.sampling == multiview_config::layout_doc::RoutedSampling::Box;
         // Resolve every cell's picture first (store reads are wait-free).
         let tag = self.spec.tag();
         let mut pictures = std::mem::take(&mut self.pictures);
@@ -308,18 +384,17 @@ impl LayoutCanvas {
                 break;
             };
             let policy = cell.slate;
-            let read = cell
-                .source
-                .as_deref()
-                .and_then(|id| stores(id))
-                .map(|store| store.read_at(pts));
+            let read = cell.source.as_ref().map(&mut observe);
             if let Some(source) = cell.source.as_ref() {
                 let state = read
                     .as_ref()
                     .map_or(SourceState::NoSignal, multiview_framestore::TileRead::state);
                 self.states.push((Arc::clone(source), state));
             }
-            let tile = read.and_then(|read| read.frame().cloned());
+            let tile = match read {
+                Some(read) => read.frame().cloned(),
+                None => history(cell.index),
+            };
             if self.keep_frames && cell.source.is_some() {
                 self.frames.push(tile.clone());
             }
@@ -344,17 +419,51 @@ impl LayoutCanvas {
                 }
             };
             let Some(picture) = picture else {
+                pictures.clear();
+                self.frames.clear();
                 self.pictures = pictures;
                 return None;
             };
+            let cell = self.cells.get(i)?;
+            if use_box && cell.box_resize(&picture, self.spec) {
+                if let Some(shared) = fitted(&picture, cell.w, cell.h) {
+                    self.counters.shared_fits += 1;
+                    pictures.push(shared);
+                    continue;
+                }
+            }
             pictures.push(picture);
+        }
+        // Keep the selected picture and all probe metadata from the same read.
+        // The validated opaque full-screen case needs neither a background fill
+        // nor an intermediate canvas. An overlay bake still owns its output.
+        if let ([cell], [frame]) = (self.cells.as_slice(), pictures.as_slice()) {
+            let size = (self.spec.width, self.spec.height);
+            if (cell.x, cell.y) == (0, 0)
+                && (cell.w, cell.h) == size
+                && (frame.width(), frame.height()) == size
+            {
+                let result = pictures.pop();
+                self.pictures = pictures;
+                self.counters.forwarded += 1;
+                return result;
+            }
         }
         let Some(index) = self.free_buffer() else {
             self.counters.held_no_buffer += 1;
             pictures.clear();
+            self.frames.clear();
             self.pictures = pictures;
             return None;
         };
+        self.paint(index, &pictures, use_box);
+        // Release the tiles now (last-good retention stays within the tick).
+        pictures.clear();
+        self.pictures = pictures;
+        self.counters.composed += 1;
+        self.ring.get(index).map(Arc::clone)
+    }
+    fn paint(&mut self, index: usize, pictures: &[Arc<Nv12Image>], use_box: bool) {
         let (canvas, background) = ((self.spec.width, self.spec.height), self.spec.background);
         let mut columns = std::mem::take(&mut self.columns);
         if let Some(image) = self.ring.get_mut(index).and_then(Arc::get_mut) {
@@ -364,16 +473,24 @@ impl LayoutCanvas {
             for pair in uv_plane.chunks_exact_mut(2) {
                 pair.copy_from_slice(&chroma);
             }
-            for (cell, picture) in self.cells.iter().zip(&pictures) {
-                draw_cell(picture, cell, canvas, y_plane, uv_plane, &mut columns);
+            for (cell, picture) in self.cells.iter().zip(pictures) {
+                if use_box && cell.box_resize(picture, self.spec) {
+                    use crate::output_fit::Rect;
+                    crate::nv12_blit::blit_region(
+                        picture,
+                        Rect::full(picture.width(), picture.height()),
+                        canvas.0,
+                        y_plane,
+                        uv_plane,
+                        Rect::new(cell.x, cell.y, cell.w, cell.h),
+                    );
+                    self.counters.box_blits += 1;
+                } else {
+                    draw_cell(picture, cell, canvas, y_plane, uv_plane, &mut columns);
+                }
             }
         }
         self.columns = columns;
-        // Release the tiles now (last-good retention stays within the tick).
-        pictures.clear();
-        self.pictures = pictures;
-        self.counters.composed += 1;
-        self.ring.get(index).map(Arc::clone)
     }
 }
 
@@ -416,6 +533,22 @@ fn draw_cell(
     }
     let (sy, suv) = (src.y_plane(), src.uv_plane());
     let sw_u = to(sw);
+    // An aligned 1:1 placement is a pair of row copies, not a resample.
+    // Odd offsets need the reference bottom-right chroma rule below.
+    if (sw, sh) == (dst_w, dst_h) && (x0 | y0 | vis_w | vis_h) & 1 == 0 {
+        for (src_plane, dst_plane, top, rows) in
+            [(sy, y_plane, y0, vis_h), (suv, uv_plane, y0 / 2, vis_h / 2)]
+        {
+            let from = src_plane.chunks_exact(sw_u).take(rows);
+            let into = dst_plane.chunks_exact_mut(cw).skip(top);
+            for (row, out) in from.zip(into) {
+                if let (Some(s), Some(d)) = (row.get(..vis_w), out.get_mut(x0..x0 + vis_w)) {
+                    d.copy_from_slice(s);
+                }
+            }
+        }
+        return;
+    }
     columns.clear();
     columns.extend((0..dst_w).take(vis_w).map(|dx| map_axis(dx, sw, dst_w)));
     // Luma: every visible pixel of the rect.

@@ -48,17 +48,36 @@ use std::thread::JoinHandle;
 
 use multiview_compositor::pipeline::Nv12Image;
 use multiview_config::{OutputBus, OutputFit, VideoFeed};
+#[cfg(test)]
 use multiview_control::preview::WallCell;
 use multiview_core::color::ColorInfo;
+use multiview_core::fabric::{Bus, CompileError, Execution, Graph, Plane, Producer, Tap};
+use multiview_core::presentation::PresentationWindow;
+use multiview_core::time::Rational;
 use multiview_engine::AuxTick;
 use multiview_framestore::{SwapCell, TileStore};
 
-use crate::nv12_blit::{blit_cell, blit_region};
+#[cfg(test)]
+use crate::nv12_blit::blit_cell;
+use crate::nv12_blit::blit_region;
 use crate::output_fit::{fit_rects, Rect};
 
 /// Reusable letterbox buffers per feed (§2.4). A buffer still held by an
 /// encoder is not reused; with none free the bus holds for that tick.
 pub const AUX_RING_BUFFERS: usize = 4;
+
+use multiview_config::layout_doc::FeedbackPlan;
+/// Maximum detached NV12 history payload per routing-aux worker, including
+/// writer spares. Does not include ordinary compositor or encoder surfaces.
+pub use multiview_config::layout_doc::MAX_HISTORY_BYTES;
+
+/// Physical backstop shared by all local runs, including overlapping workers
+/// during restart. Logical per-run impact and plan checks remain separate.
+pub(crate) static HISTORY_PAYLOAD: std::sync::LazyLock<
+    multiview_compositor::pipeline::history::PictureBudget,
+> = std::sync::LazyLock::new(|| {
+    multiview_compositor::pipeline::history::PictureBudget::new(MAX_HISTORY_BYTES)
+});
 
 /// A routed layout on a picture bus: its id and the body resolved by the
 /// control plane at take time. Two refs are the same bus when their ids are
@@ -69,16 +88,212 @@ pub struct LayoutRef {
     pub id: String,
     /// The resolved body.
     pub body: Arc<crate::aux_layout::RoutedLayout>,
+    feedback: Option<Arc<FeedbackPlan>>,
+    #[cfg(feature = "ffmpeg")]
+    formatted: Option<(usize, std::sync::Weak<FormattedCell>)>,
+}
+
+/// Runtime-only lease. The owner is responsible for checking the full route
+/// and revoking it on a permission change. The layout cannot keep it alive.
+#[cfg(feature = "ffmpeg")]
+pub struct FormattedCell {
+    reader: crate::output_routing::FormattedDelay,
+    first_tick: AtomicU64,
 }
 
 impl LayoutRef {
+    /// Detached storage required by the instance, independent of fan-out.
+    #[must_use]
+    pub fn history_bytes(&self) -> usize {
+        self.feedback.as_ref().map_or(0, |plan| plan.bytes)
+    }
+
     /// A ref to `body`.
     #[must_use]
     pub fn new(body: Arc<crate::aux_layout::RoutedLayout>) -> Self {
         Self {
             id: body.id.clone(),
+            feedback: body.feedback.clone(),
+            #[cfg(feature = "ffmpeg")]
+            formatted: None,
             body,
         }
+    }
+
+    fn has_private_history(&self) -> bool {
+        #[cfg(feature = "ffmpeg")]
+        if self.formatted.is_some() {
+            return true;
+        }
+        self.feedback.is_some()
+    }
+
+    pub(crate) fn delayed_picture(
+        &self,
+        index: usize,
+        tick: u64,
+        history: &[Option<Arc<Nv12Image>>],
+    ) -> Option<Arc<Nv12Image>> {
+        #[cfg(feature = "ffmpeg")]
+        if let Some((_, lease)) = self
+            .formatted
+            .as_ref()
+            .filter(|(target, _)| index == *target)
+        {
+            let binding = lease.upgrade()?;
+            return binding
+                .reader
+                .at_since(tick, binding.first_tick.load(Ordering::Acquire));
+        }
+        #[cfg(not(feature = "ffmpeg"))]
+        let _ = tick;
+        self.feedback.as_ref()?;
+        history.get(index).cloned().flatten()
+    }
+
+    /// Bind one empty cell to a positive-delay encoder input. The first tick
+    /// is a lower bound on the sampled submission, not the display tick.
+    #[must_use]
+    #[cfg(feature = "ffmpeg")]
+    pub fn with_formatted_cell(
+        mut self,
+        cell: &str,
+        reader: crate::output_routing::FormattedDelay,
+        first_tick: u64,
+    ) -> Option<(Self, Arc<FormattedCell>)> {
+        let index = *self.body.cell_indices.get(cell)?;
+        if self.formatted.is_some()
+            || self.feedback.is_some()
+            || cell.is_empty()
+            || self.body.layout.cells.get(index)?.source.is_some()
+        {
+            return None;
+        }
+        let lease = Arc::new(FormattedCell {
+            reader,
+            first_tick: AtomicU64::new(first_tick),
+        });
+        self.formatted = Some((index, Arc::downgrade(&lease)));
+        Some((self, lease))
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn formatted_cell(&self) -> Option<&std::sync::Weak<FormattedCell>> {
+        self.formatted.as_ref().map(|(_, lease)| lease)
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn activate_return(&self, first: u64) -> Option<()> {
+        self.formatted_cell()?
+            .upgrade()?
+            .first_tick
+            .fetch_max(first, Ordering::Release);
+        Some(())
+    }
+
+    /// Route prior clean canvases into otherwise unbound cells. The caller
+    /// reserves the aggregate budget across active and priming instances.
+    /// The picture is delayed in output ticks, never source timestamp units.
+    #[must_use]
+    pub fn with_clean_feedback<'a>(
+        mut self,
+        cells: impl IntoIterator<Item = (&'a str, u16)>,
+        budget: usize,
+    ) -> Option<Self> {
+        #[cfg(feature = "ffmpeg")]
+        if self.formatted.is_some() {
+            return None;
+        }
+        let canvas = &self.body.layout.canvas;
+        let plan = FeedbackPlan::compile(
+            cells,
+            |id| {
+                let index = *self.body.cell_indices.get(id)?;
+                self.body
+                    .layout
+                    .cells
+                    .get(index)?
+                    .source
+                    .is_none()
+                    .then_some(index)
+            },
+            canvas.width,
+            canvas.height,
+            budget,
+        )?;
+        self.feedback = Some(Arc::new(plan));
+        Some(self)
+    }
+}
+
+struct Feedback {
+    writer: Bus,
+    missing_reads: u64,
+    run: multiview_compositor::pipeline::history::PictureHistory,
+    indices: Vec<usize>,
+    frames: Vec<Option<Arc<Nv12Image>>>,
+}
+
+impl Feedback {
+    fn compile(plan: &FeedbackPlan, layout: &LayoutRef, inputs: &AuxInputs) -> Option<Self> {
+        use multiview_compositor::pipeline::history::{PictureFormat, PictureHistory};
+        let spec = inputs.layout_canvas;
+        let format = PictureFormat {
+            width: spec.width,
+            height: spec.height,
+            color: spec.tag(),
+            alpha: false,
+        };
+        let mut graph = Graph::default();
+        let clean = FeedbackPlan::writer(&layout.id);
+        let mut order = std::collections::BTreeMap::new();
+        for (&index, (cell, ticks)) in &plan.targets {
+            if layout.body.cell_indices.get(cell) != Some(&index)
+                || layout.body.layout.cells.get(index)?.source.is_some()
+            {
+                return None;
+            }
+            let tap = FeedbackPlan::reader(&layout.id, cell, *ticks);
+            graph.connect(&tap, &clean).ok()?;
+            graph.connect(&clean, &tap).ok()?;
+            order.insert(tap, index);
+        }
+        Some(Self {
+            writer: clean,
+            missing_reads: 0,
+            run: PictureHistory::compile_in(
+                &graph,
+                inputs.cadence,
+                plan.bytes,
+                |_| Some(format),
+                &HISTORY_PAYLOAD,
+            )
+            .ok()?,
+            indices: order.into_values().collect(),
+            frames: vec![None; layout.body.layout.cells.len()],
+        })
+    }
+
+    fn render(
+        &mut self,
+        window: PresentationWindow,
+        mut draw: impl FnMut(&[Option<Arc<Nv12Image>>]) -> Option<Arc<Nv12Image>>,
+    ) -> Option<Arc<Nv12Image>> {
+        let mut result = None;
+        self.run.tick(window, |_, reads| {
+            // Delay nodes are read-only steps. The sole render is the clean
+            // canvas. Inputs iterate in the canonical order captured above.
+            for (&index, (_, frame)) in self.indices.iter().zip(reads.iter()) {
+                if frame.is_none() {
+                    self.missing_reads = self.missing_reads.saturating_add(1);
+                }
+                *self.frames.get_mut(index)? = frame.cloned();
+            }
+            result = draw(&self.frames);
+            self.frames.fill(None);
+            result.clone()
+        });
+        result
     }
 }
 
@@ -108,6 +323,8 @@ pub enum PictureBus {
     Clean,
     /// One source as a one-cell canvas.
     Source(String),
+    /// An instance's input before placement, including its resolved owner.
+    Cell(multiview_control::output_routing::CellBinding),
     /// A stored layout as an N-cell aux canvas (slice 3).
     Layout(LayoutRef),
 }
@@ -122,6 +339,7 @@ impl PictureBus {
             Self::Preview => Cow::Borrowed("preview"),
             Self::Clean => Cow::Borrowed("clean"),
             Self::Source(id) => Cow::Owned(format!("src:{id}")),
+            Self::Cell(binding) => Cow::Owned(binding.address.picture_bus()),
             Self::Layout(layout) => Cow::Owned(format!("aux:{}", layout.id)),
         }
     }
@@ -157,9 +375,67 @@ pub struct AuxFrame {
     pub frame: Arc<Nv12Image>,
 }
 
+/// One aux writer, diagnostics readers. A racing sample is omitted rather
+/// than mixing two writer generations. No retry or allocation on either end.
+#[derive(Debug, Default)]
+struct HistoryMeter {
+    sequence: AtomicU64,
+    generation: AtomicU64,
+    reserved: AtomicU64,
+    copied: AtomicU64,
+    reused: AtomicU64,
+    missing: AtomicU64,
+    exhausted: AtomicU64,
+    incompatible: AtomicU64,
+}
+
+impl HistoryMeter {
+    fn publish(&self, feedback: &Feedback, generation: u64) {
+        let Some(work) = feedback.run.work(&feedback.writer) else {
+            return;
+        };
+        self.sequence.fetch_add(1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.generation.store(generation, Ordering::Relaxed);
+        self.reserved.store(
+            u64::try_from(work.reserved_bytes).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.copied.store(work.copied_bytes, Ordering::Relaxed);
+        self.reused.store(work.reused, Ordering::Relaxed);
+        self.missing
+            .store(feedback.missing_reads, Ordering::Relaxed);
+        self.exhausted.store(work.exhausted, Ordering::Relaxed);
+        self.incompatible
+            .store(work.incompatible, Ordering::Relaxed);
+        self.sequence.fetch_add(1, Ordering::Release);
+    }
+
+    fn read(&self, generation: u64) -> Option<multiview_control::output_routing::FrameStoreWork> {
+        let seq = self.sequence.load(Ordering::Acquire);
+        if seq == 0 || seq & 1 != 0 || generation != self.generation.load(Ordering::Relaxed) {
+            return None;
+        }
+        let work = multiview_control::output_routing::FrameStoreWork {
+            reserved_bytes: self.reserved.load(Ordering::Relaxed),
+            copied_bytes: self.copied.load(Ordering::Relaxed),
+            reused: self.reused.load(Ordering::Relaxed),
+            missing_reads: self.missing.load(Ordering::Relaxed),
+            exhausted: self.exhausted.load(Ordering::Relaxed),
+            incompatible: self.incompatible.load(Ordering::Relaxed),
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        (seq == self.sequence.load(Ordering::Relaxed)).then_some(work)
+    }
+}
+
 /// A picture bus's wait-free slot: the newest composed frame.
 #[derive(Debug, Default)]
 pub struct PictureBusSlot {
+    // Assigned only by off-clock return planning. The clock never reads or
+    // initializes this cell, even when it rotates the publication slot.
+    #[cfg(feature = "ffmpeg")]
+    review_generation: std::sync::OnceLock<u64>,
     /// The newest frame (read by the bake consumer without waiting).
     pub latest: SwapCell<Option<Arc<AuxFrame>>>,
     /// Frames published into this slot.
@@ -167,6 +443,59 @@ pub struct PictureBusSlot {
     /// Of those, frames that carry a successful overlay bake (a routed
     /// layout with overlays; diagnostics and tests).
     pub baked: AtomicU64,
+    /// Frames that reused an immutable layout render or a previously fitted picture.
+    pub reused: AtomicU64,
+    /// Actual source/preview box-filter operations, excluding identity and cache hits.
+    pub fitted: AtomicU64,
+    shared_cells: AtomicU64,
+    box_blits: AtomicU64,
+    forwarded: AtomicU64,
+    history: HistoryMeter,
+}
+
+impl PictureBusSlot {
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn review_generation(&self) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self
+            .review_generation
+            .get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Sample only on request; never republish routing state on every tick.
+    #[must_use]
+    pub fn work(&self) -> Option<multiview_control::output_routing::PictureWork> {
+        let latest = self.latest.load()?;
+        Some(multiview_control::output_routing::PictureWork {
+            tick: latest.tick,
+            width: latest.frame.width(),
+            height: latest.frame.height(),
+            published: self.composed.load(Ordering::Relaxed),
+            fitted: self.fitted.load(Ordering::Relaxed),
+            reused: self.reused.load(Ordering::Relaxed),
+            shared_cells: self.shared_cells.load(Ordering::Relaxed),
+            box_blits: self.box_blits.load(Ordering::Relaxed),
+            forwarded: self.forwarded.load(Ordering::Relaxed),
+            baked: self.baked.load(Ordering::Relaxed),
+            history: self.history.read(latest.generation),
+        })
+    }
+
+    fn record_layout(
+        &self,
+        before: crate::aux_layout::LayoutCounters,
+        after: crate::aux_layout::LayoutCounters,
+    ) {
+        for (counter, delta) in [
+            (&self.shared_cells, after.shared_fits - before.shared_fits),
+            (&self.box_blits, after.box_blits - before.box_blits),
+            (&self.forwarded, after.forwarded - before.forwarded),
+        ] {
+            if delta != 0 {
+                counter.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// An output picture format a routed feed is composed at (#342): size and fit.
@@ -247,18 +576,21 @@ impl AuxFeed {
 }
 
 /// The stable name of a (bus, format) feed: the bus name for the canvas
-/// format (exactly as before #342), else `bus@WxH/mode/anchor`.
+/// format, otherwise a distinct namespace with the variable-length bus
+/// name last. Never parse user IDs as a format suffix. `transform:` sorts
+/// after the native cell/preview/source keys, preserving the graph's native
+/// fit ownership when an explicit format requests identical pixels.
 #[must_use]
 pub fn feed_name(bus: &PictureBus, format: Option<AuxFormat>) -> String {
+    let name = match bus {
+        PictureBus::Cell(binding) => Cow::Owned(binding.content_name()),
+        _ => bus.as_str(),
+    };
     match format {
-        None => bus.as_str().into_owned(),
+        None => name.into_owned(),
         Some(f) => format!(
-            "{}@{}x{}/{:?}/{:?}",
-            bus.as_str(),
-            f.width,
-            f.height,
-            f.fit.mode,
-            f.fit.anchor
+            "transform:{}x{}/{:?}/{:?}:{}",
+            f.width, f.height, f.fit.mode, f.fit.anchor, name
         ),
     }
 }
@@ -334,6 +666,8 @@ pub struct RoutingAuxHandle {
 
 /// Everything the aux thread reads.
 pub struct AuxInputs {
+    /// Exact program cadence. The rounded back-off threshold is not a clock.
+    pub cadence: Rational,
     /// Ticks from the clock.
     pub rx: Receiver<AuxTick>,
     /// The active feeds.
@@ -550,11 +884,21 @@ fn run(inputs: &AuxInputs, failed: &AtomicBool, halved: &AtomicBool) {
 
 #[derive(Default)]
 struct AuxState {
+    source_plan: Option<SourcePlan>,
+    last_window: Option<u64>,
+    /// Exactly one observation per source in this aux tick, including absence.
+    /// Distinct from post-bake M/E stores, which publish later in this tick.
+    samples: TickSamples,
+    /// Last tick's physical fits. No source reference (even a Weak would
+    /// deny exclusive mutation of reusable decoder slots). The weak output
+    /// targets the publication wrapper, not a mutable ring image.
+    fitted: HashMap<(std::num::NonZeroU64, BoxFit), FittedPicture>,
     feeds_seen: Option<Arc<Vec<AuxFeed>>>,
     per_feed: HashMap<Arc<str>, FeedState>,
     me_seen: Option<Arc<Vec<MeLayoutCompose>>>,
     /// Per M/E layout key: its compose state (rebuilt when the body changes).
     per_me_layout: HashMap<Arc<str>, MeLayoutState>,
+    layout_plan: LayoutRenderPlan,
     /// Set when the feed set or a layout body changed: `wanted` is
     /// recomputed at the end of that tick only (never per tick).
     #[cfg(feature = "overlay")]
@@ -569,6 +913,187 @@ struct AuxState {
     /// set), never per tick.
     #[cfg(feature = "overlay")]
     me_bound: MeBound,
+}
+
+#[derive(Default)]
+struct TickSamples(HashMap<Arc<str>, multiview_framestore::TileRead<Nv12Image>>);
+
+impl TickSamples {
+    fn observe(
+        &mut self,
+        id: &Arc<str>,
+        inputs: &AuxInputs,
+        tick: AuxTick,
+    ) -> multiview_framestore::TileRead<Nv12Image> {
+        self.0
+            .entry(Arc::clone(id))
+            .or_insert_with(|| {
+                (inputs.stores)(id).map_or(multiview_framestore::TileRead::NoSignal, |store| {
+                    store.read_at(tick.pts)
+                })
+            })
+            .clone()
+    }
+}
+
+struct SharedLayoutRender {
+    body: Arc<crate::aux_layout::RoutedLayout>,
+    picture: Arc<Nv12Image>,
+    states: Vec<(Arc<str>, multiview_core::traits::SourceState)>,
+    frames: Vec<Option<Arc<Nv12Image>>>,
+}
+
+/// A slot owns its metadata storage across ticks, but no image survives the
+/// compose pass here. Each bake retains just its own required probe frames.
+#[derive(Default)]
+struct LayoutRenderSlot {
+    active: Option<SharedLayoutRender>,
+    states: Vec<(Arc<str>, multiview_core::traits::SourceState)>,
+    frames: Vec<Option<Arc<Nv12Image>>>,
+}
+
+impl LayoutRenderSlot {
+    fn release(&mut self) {
+        if let Some(mut render) = self.active.take() {
+            render.states.clear();
+            render.frames.clear();
+            self.states = render.states;
+            self.frames = render.frames;
+        }
+    }
+
+    fn publish(&mut self, canvas: &crate::aux_layout::LayoutCanvas, picture: &Arc<Nv12Image>) {
+        self.release();
+        self.states.extend_from_slice(canvas.cell_states());
+        self.frames.extend_from_slice(canvas.cell_frames());
+        self.active = Some(SharedLayoutRender {
+            body: Arc::clone(canvas.layout()),
+            picture: Arc::clone(picture),
+            states: std::mem::take(&mut self.states),
+            frames: std::mem::take(&mut self.frames),
+        });
+    }
+
+    fn reuse(&mut self, samples: &TickSamples, needs_frames: bool) -> Option<&SharedLayoutRender> {
+        let render = self.active.as_mut()?;
+        if needs_frames && render.frames.is_empty() {
+            // A clean producer kept no probes. Recover the exact observations
+            // that drew its cells, including repeated sources and NoSignal.
+            // Never re-read a store, substitute a slate, or guess a missing row.
+            for (id, _) in &render.states {
+                let Some(read) = samples.0.get(id) else {
+                    render.frames.clear();
+                    return None;
+                };
+                render.frames.push(read.frame().cloned());
+            }
+        }
+        shared_render_metadata_ok(render, needs_frames).then_some(render)
+    }
+}
+
+struct FittedPicture {
+    output: std::sync::Weak<AuxFrame>,
+    tick: u64,
+}
+
+/// Only a full crop filling the entire destination can represent a scaled
+/// cell. Letterbox bars and cropped covers are never interchangeable here.
+fn cell_fit(
+    fitted: &HashMap<(std::num::NonZeroU64, BoxFit), FittedPicture>,
+    tile: &Nv12Image,
+    width: u32,
+    height: u32,
+) -> Option<Arc<Nv12Image>> {
+    let fit = BoxFit {
+        width,
+        height,
+        crop: Rect::full(tile.width(), tile.height()),
+        dst: Rect::full(width, height),
+    };
+    let publication = fitted
+        .get(&(tile.publication_id()?, fit))?
+        .output
+        .upgrade()?;
+    Some(Arc::clone(&publication.frame))
+}
+
+fn same_layout_render(
+    a: &crate::aux_layout::RoutedLayout,
+    b: &crate::aux_layout::RoutedLayout,
+) -> bool {
+    // Overlay and audio settings do not change the clean pixel render. Each
+    // consumer still owns its own bake and current tally snapshot.
+    a.layout == b.layout && a.slates == b.slates && a.sampling == b.sampling
+}
+
+/// Group equivalent immutable bodies once per registry change. Instance names
+/// and revisions affect routing, not pixels. Indices are valid only for the
+/// captured feed and M/E arrays; singleton renders need no metadata snapshot.
+#[derive(Default)]
+struct LayoutRenderPlan {
+    feeds: Vec<Option<usize>>,
+    mixer: Vec<Option<usize>>,
+    renders: Vec<LayoutRenderSlot>,
+}
+
+impl LayoutRenderPlan {
+    fn compile(feeds: &[AuxFeed], mixer: &[MeLayoutCompose]) -> Self {
+        let mut classes: Vec<(&crate::aux_layout::RoutedLayout, usize)> = Vec::new();
+        let routed = feeds.iter().map(|feed| match &feed.bus {
+            // A prior picture belongs to this instance and revision alone.
+            PictureBus::Layout(layout) if !layout.has_private_history() => {
+                Some(layout.body.as_ref())
+            }
+            _ => None,
+        });
+        let mut indices = Vec::with_capacity(feeds.len() + mixer.len());
+        for body in routed.chain(mixer.iter().map(|entry| Some(entry.body.as_ref()))) {
+            indices.push(body.map(|body| {
+                if let Some((index, (_, count))) = classes
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, (other, _))| same_layout_render(body, other))
+                {
+                    *count += 1;
+                    index
+                } else {
+                    classes.push((body, 1));
+                    classes.len() - 1
+                }
+            }));
+        }
+        let mut renders = Vec::new();
+        let slots: Vec<_> = classes
+            .into_iter()
+            .map(|(_, count)| {
+                (count > 1).then(|| {
+                    renders.push(LayoutRenderSlot::default());
+                    renders.len() - 1
+                })
+            })
+            .collect();
+        for index in &mut indices {
+            *index = index.and_then(|i| slots.get(i).copied().flatten());
+        }
+        Self {
+            mixer: indices.split_off(feeds.len()),
+            feeds: indices,
+            renders,
+        }
+    }
+}
+
+fn shared_render_metadata_ok(render: &SharedLayoutRender, needs_frames: bool) -> bool {
+    !needs_frames
+        || render.frames.len()
+            == render
+                .body
+                .layout
+                .cells
+                .iter()
+                .filter(|cell| cell.source.is_some())
+                .count()
 }
 
 /// Per M/E layout key, the source ids its body binds.
@@ -628,6 +1153,9 @@ where
 /// overlay builds, its overlay bake (both rebuilt when the body changes).
 #[derive(Default)]
 struct MeLayoutState {
+    /// Successful final render only, cleared before returning from the tick.
+    /// A store read would also accept last-good pixels after a missed render.
+    rendered: Option<Arc<Nv12Image>>,
     /// `None`: a body for another canvas size (never composed).
     canvas: Option<crate::aux_layout::LayoutCanvas>,
     /// The layout's overlay bake (`None`: every layer off, no overlay
@@ -675,7 +1203,11 @@ pub const BAKE_THREAD_NAME: &str = "routing-aux-bake";
 
 #[derive(Default)]
 struct FeedState {
+    feedback_plan: Option<Arc<FeedbackPlan>>,
+    feedback: Option<Box<Feedback>>,
     source: Option<Arc<str>>,
+    /// Registration identity survives a registry republish, not a body swap.
+    registration: Option<std::sync::Weak<TileStore<Nv12Image>>>,
     generation: u64,
     ring: BlitRing,
     warned_color: bool,
@@ -687,71 +1219,367 @@ struct FeedState {
     bake: Option<crate::aux_overlays::LayoutOverlayBake>,
 }
 
+/// The first graph partition: source or dynamic preview selection -> requested
+/// video representations. A missing picture still carries source identity for
+/// the generation fence. Layout-backed selections are finished after bake.
+struct SourcePlan {
+    run: Execution<(Arc<str>, Option<Arc<Nv12Image>>)>,
+    names: HashMap<String, Arc<str>>,
+    destinations: HashMap<Arc<str>, usize>,
+}
+
+impl SourcePlan {
+    fn compile(feeds: &[AuxFeed], cadence: Rational) -> Result<Self, CompileError> {
+        let mut graph = Graph::default();
+        let mut names = HashMap::new();
+        let mut destinations = HashMap::new();
+        for (index, feed) in feeds.iter().enumerate() {
+            let root = match &feed.bus {
+                PictureBus::Source(id)
+                | PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                    input: id,
+                    ..
+                }) => {
+                    names
+                        .entry(id.clone())
+                        .or_insert_with(|| Arc::from(id.as_str()));
+                    let source = Bus::local(Producer::Source { id: id.clone() }, Plane::Video);
+                    if let PictureBus::Cell(binding) = &feed.bus {
+                        // A rebind may prime the successor while the outgoing
+                        // owner is still on air. Never join those two inputs.
+                        let mut cell = (*binding.address).clone().into_video_bus();
+                        cell.tap = Tap::Derived {
+                            key: format!("input:{id}"),
+                        };
+                        graph.connect(&cell, &source)?;
+                        cell
+                    } else {
+                        source
+                    }
+                }
+                PictureBus::Preview => Bus::local(
+                    Producer::Mixer {
+                        id: "preview".into(),
+                    },
+                    Plane::Video,
+                ),
+                _ => continue,
+            };
+            let mut fit = root.clone();
+            fit.tap = Tap::Derived {
+                key: feed.key.to_string(),
+            };
+            graph.connect(&fit, &root)?;
+            destinations.insert(Arc::clone(&feed.key), index);
+        }
+        Ok(Self {
+            run: graph.compile(cadence, 0)?,
+            names,
+            destinations,
+        })
+    }
+}
+
 impl AuxState {
-    fn tick(&mut self, inputs: &AuxInputs, tick: AuxTick) {
-        let feeds = inputs.feeds.load();
+    /// Defensive admission for direct registry publishers, in addition to
+    /// the router's take/set preflight. Existing writers take precedence.
+    /// A coalesced publication may shrink one writer and grow another:
+    /// release replaced pools before allocating in arbitrary feed order.
+    fn reconcile_history(&mut self, feeds: &[AuxFeed], inputs: &AuxInputs, mut available: usize) {
+        for feed in feeds {
+            let Some(state) = self.per_feed.get_mut(&feed.key) else {
+                continue;
+            };
+            if state.feedback.is_none() {
+                continue;
+            }
+            if let PictureBus::Layout(layout) = &feed.bus {
+                let same_slot = self
+                    .feeds_seen
+                    .as_ref()
+                    .is_some_and(|old| old.iter().any(|f| Arc::ptr_eq(&f.slot, &feed.slot)));
+                if same_slot
+                    && state.feedback_plan == layout.feedback
+                    && state
+                        .layout
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c.layout(), &layout.body))
+                {
+                    available = available.saturating_sub(layout.history_bytes());
+                    continue;
+                }
+            }
+            state.feedback = None;
+        }
+        for feed in feeds {
+            let PictureBus::Layout(layout) = &feed.bus else {
+                continue;
+            };
+            let Some(plan) = &layout.feedback else {
+                continue;
+            };
+            let state = self.per_feed.entry(Arc::clone(&feed.key)).or_default();
+            if state.feedback.is_some() {
+                continue;
+            }
+            let spec = inputs.layout_canvas;
+            let canvas = &layout.body.layout.canvas;
+            if available >= plan.bytes && (spec.width, spec.height) == (canvas.width, canvas.height)
+            {
+                state.feedback = Feedback::compile(plan, layout, inputs).map(Box::new);
+            }
+            if state.feedback.is_some() {
+                available -= plan.bytes;
+            } else {
+                tracing::warn!(layout=%layout.id,available,requested=plan.bytes,"holding routed layout: frame store unavailable");
+            }
+        }
+    }
+
+    fn update_demand(
+        &mut self,
+        feeds: &Arc<Vec<AuxFeed>>,
+        me: Option<&Arc<Vec<MeLayoutCompose>>>,
+        inputs: &AuxInputs,
+    ) -> Result<(), CompileError> {
         let changed = self
             .feeds_seen
             .as_ref()
-            .is_none_or(|seen| !Arc::ptr_eq(seen, &feeds));
+            .is_none_or(|seen| !Arc::ptr_eq(seen, feeds));
         if changed {
+            // Compile only on revision changes, on routing-aux, never on the
+            // program clock. Never execute an old plan against new slots.
+            self.source_plan = Some(SourcePlan::compile(feeds, inputs.cadence)?);
             // Rare (a take or a close): forget state of feeds no longer active.
             self.per_feed
                 .retain(|key, _| feeds.iter().any(|f| f.key == *key));
-            self.feeds_seen = Some(Arc::clone(&feeds));
+            self.reconcile_history(feeds, inputs, MAX_HISTORY_BYTES);
+            self.feeds_seen = Some(Arc::clone(feeds));
             #[cfg(feature = "overlay")]
             {
                 self.bakes_changed = true;
             }
         }
-        for feed in feeds.iter() {
-            let source: Arc<str> = match &feed.bus {
-                // Program and Clean come from the bake consumer, never here.
-                PictureBus::Program | PictureBus::Clean => continue,
-                PictureBus::Layout(layout) => {
-                    self.compose_layout(inputs, feed, layout, tick);
-                    continue;
-                }
-                PictureBus::Source(id) => match self.per_feed.get(&feed.key) {
-                    Some(FeedState {
-                        source: Some(s), ..
-                    }) => Arc::clone(s),
-                    _ => Arc::from(id.as_str()),
-                },
-                PictureBus::Preview => {
-                    match inputs.preview_selection.as_ref().and_then(|s| s.load()) {
-                        Some(id) => id,
-                        None => continue,
-                    }
-                }
-            };
-            let entry = self.per_feed.entry(Arc::clone(&feed.key)).or_default();
-            if entry.source.as_deref() != Some(&*source) {
-                entry.generation = entry.generation.wrapping_add(1);
-                entry.source = Some(Arc::clone(&source));
-            }
-            let Some(store) = (inputs.stores)(&source) else {
-                continue;
-            };
-            let read = store.read_at(tick.pts);
-            let Some(tile) = read.frame() else {
-                continue; // never live: publish nothing (hold)
-            };
-            let Some(picture) = entry.compose_at(tile, inputs.canvas, feed.format) else {
-                continue;
-            };
-            feed.slot.latest.store(Some(Arc::new(AuxFrame {
-                tick: tick.index,
-                generation: entry.generation,
-                frame: picture,
-            })));
-            feed.slot.composed.fetch_add(1, Ordering::Relaxed);
+        let me_changed = match (&self.me_seen, me) {
+            (Some(old), Some(current)) => !Arc::ptr_eq(old, current),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed || me_changed {
+            self.layout_plan =
+                LayoutRenderPlan::compile(feeds, me.map_or(&[], |set| set.as_slice()));
         }
-        self.compose_me_layouts(inputs, tick);
+        if me_changed {
+            if let Some(set) = me {
+                self.per_me_layout
+                    .retain(|key, _| set.iter().any(|entry| entry.key == *key));
+                self.me_seen = Some(Arc::clone(set));
+                // The tally's per-key bound sources (and the keys in `wanted`);
+                // a set change (a key added or dropped, with or without a
+                // bake) recomputes `wanted` once.
+                #[cfg(feature = "overlay")]
+                {
+                    self.me_bound = set
+                        .iter()
+                        .map(|entry| {
+                            let bound = entry
+                                .body
+                                .layout
+                                .cells
+                                .iter()
+                                .filter_map(|c| c.source.clone())
+                                .collect();
+                            (Arc::clone(&entry.key), bound)
+                        })
+                        .collect();
+                    self.bakes_changed = true;
+                }
+            } else {
+                self.per_me_layout.clear();
+                self.me_seen = None;
+                #[cfg(feature = "overlay")]
+                {
+                    self.me_bound.clear();
+                    self.bakes_changed = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop cache references to decoder and canvas surfaces before any bake.
+    /// Reuse the allocations, bounded by the active render groups and sources.
+    fn finish_compose(&mut self) {
+        for slot in &mut self.layout_plan.renders {
+            slot.release();
+        }
+        self.samples.0.clear();
+    }
+
+    fn select_input(&mut self, feed: &AuxFeed, source: &Arc<str>) {
+        // Switching through a missing input still fences the generation.
+        let entry = self.per_feed.entry(Arc::clone(&feed.key)).or_default();
+        if entry.source.as_ref() != Some(source) {
+            entry.generation = entry.generation.wrapping_add(1);
+            entry.source = Some(Arc::clone(source));
+            entry.registration = None;
+        }
+    }
+
+    fn tick(&mut self, inputs: &AuxInputs, tick: AuxTick) {
+        if self.last_window.is_some_and(|last| last >= tick.index) {
+            return;
+        }
+        let Some(window) = PresentationWindow::new(tick.index, inputs.cadence, 0) else {
+            return;
+        };
+        let feeds = inputs.feeds.load();
+        let me = inputs.me_layouts.as_ref().map(|set| set.load());
+        if let Err(error) = self.update_demand(&feeds, me.as_ref(), inputs) {
+            tracing::error!(%error, "invalid aux video graph");
+            return;
+        }
+        // Latch preview once across all output formats. A layout bus is an
+        // edge from this tick's M/E render, not a one-tick frame store.
+        let preview = inputs.preview_selection.as_ref().and_then(|s| s.load());
+        let mut delayed_reads = false;
+        let Some(mut plan) = self.source_plan.take() else {
+            return;
+        };
+        let accepted = plan.run.tick(window, |bus, dependencies| {
+            let Tap::Derived { key } = &bus.tap else {
+                let source = match &bus.producer {
+                    Producer::Source { id } => plan.names.get(id)?,
+                    Producer::Mixer { .. } => preview.as_ref()?,
+                    _ => return None,
+                };
+                let frame = if source.starts_with("layout:") && me.is_some() {
+                    delayed_reads = true;
+                    None
+                } else {
+                    self.samples.observe(source, inputs, tick).frame().cloned()
+                };
+                return Some((Arc::clone(source), frame));
+            };
+            if matches!(bus.producer, Producer::Cell { .. }) && key.starts_with("input:") {
+                return dependencies.iter().next()?.1.cloned();
+            }
+            let feed = feeds.get(*plan.destinations.get(key.as_str())?)?;
+            let (source, frame) = dependencies.iter().next()?.1?;
+            self.select_input(feed, source);
+            if let Some(tile) = frame {
+                self.publish_input(inputs, tick, feed, tile);
+            }
+            None
+        });
+        self.source_plan = Some(plan);
+        if !accepted {
+            return;
+        }
+        self.last_window = Some(tick.index);
+        self.fitted.retain(|_, frame| frame.tick == tick.index);
+        // Resolve source fits first regardless of route insertion order. Only
+        // this tick's successful fits may participate in a layout render.
+        for (index, feed) in feeds.iter().enumerate() {
+            if let PictureBus::Layout(layout) = &feed.bus {
+                let slot = self.layout_plan.feeds.get(index).copied().flatten();
+                self.compose_layout(inputs, feed, layout, tick, slot, window);
+            }
+        }
+        if let Some(set) = &me {
+            self.compose_me_layouts(inputs, tick, set);
+        }
+        self.finish_compose();
         #[cfg(feature = "overlay")]
-        self.bake_layouts(inputs, tick);
+        self.bake_layouts(inputs, tick, preview.as_deref());
+        if let Some(set) = me.filter(|_| delayed_reads) {
+            // Use only this tick's successful final render, from the captured
+            // registry. Neither an old held frame nor a concurrent replacement
+            // may appear as fresh content. All formats share the same pixels.
+            for feed in feeds.iter() {
+                let id = match &feed.bus {
+                    PictureBus::Preview => preview.as_deref(),
+                    PictureBus::Source(id) => Some(id.as_str()),
+                    PictureBus::Cell(binding) => Some(binding.input.as_str()),
+                    _ => None,
+                };
+                let Some(id) = id.filter(|id| id.starts_with("layout:")) else {
+                    continue;
+                };
+                let Some(tile) = self.per_me_layout.get(id).and_then(|s| s.rendered.clone()) else {
+                    continue;
+                };
+                let Some(layout) = set.iter().find(|l| l.key.as_ref() == id) else {
+                    continue;
+                };
+                if let Some(entry) = self.per_feed.get_mut(&feed.key) {
+                    let registration = Arc::downgrade(&layout.store);
+                    if entry
+                        .registration
+                        .as_ref()
+                        .is_some_and(|old| !old.ptr_eq(&registration))
+                    {
+                        entry.generation = entry.generation.wrapping_add(1);
+                    }
+                    entry.registration = Some(registration);
+                }
+                self.publish_input(inputs, tick, feed, &tile);
+            }
+        }
+        for state in self.per_me_layout.values_mut() {
+            state.rendered = None;
+        }
         #[cfg(feature = "overlay")]
         self.refresh_wanted(inputs);
+    }
+
+    fn publish_input(
+        &mut self,
+        inputs: &AuxInputs,
+        tick: AuxTick,
+        feed: &AuxFeed,
+        tile: &Arc<Nv12Image>,
+    ) {
+        let Some(entry) = self.per_feed.get_mut(&feed.key) else {
+            return;
+        };
+        let (picture, key) = if passes_through(tile, inputs.canvas, feed.format) {
+            (Arc::clone(tile), None)
+        } else {
+            let Some(fit) = BoxFit::resolve(tile, inputs.canvas, feed.format) else {
+                return;
+            };
+            let key = tile.publication_id().map(|id| (id, fit));
+            let cached = key
+                .and_then(|key| self.fitted.get(&key))
+                .and_then(|f| f.output.upgrade());
+            let picture = if let Some(previous) = cached {
+                feed.slot.reused.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(&previous.frame)
+            } else if let Some(frame) = entry.fit(tile, inputs.canvas, fit) {
+                feed.slot.fitted.fetch_add(1, Ordering::Relaxed);
+                frame
+            } else {
+                return;
+            };
+            (picture, key)
+        };
+        let publication = Arc::new(AuxFrame {
+            tick: tick.index,
+            generation: entry.generation,
+            frame: picture,
+        });
+        if let Some(key) = key {
+            self.fitted.insert(
+                key,
+                FittedPicture {
+                    output: Arc::downgrade(&publication),
+                    tick: tick.index,
+                },
+            );
+        }
+        feed.slot.latest.store(Some(publication));
+        feed.slot.composed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Bake every composed layout of this tick and publish it. One bake runs
@@ -762,7 +1590,7 @@ impl AuxState {
     /// propagates out of the scope, so `run`'s `catch_unwind` raises
     /// `failed` (§4.4).
     #[cfg(feature = "overlay")]
-    fn bake_layouts(&mut self, inputs: &AuxInputs, tick: AuxTick) {
+    fn bake_layouts(&mut self, inputs: &AuxInputs, tick: AuxTick, preview: Option<&str>) {
         if self.pending.is_empty() {
             return;
         }
@@ -771,8 +1599,6 @@ impl AuxState {
             .as_ref()
             .map(|o| o.signals.load())
             .unwrap_or_default();
-        let preview = inputs.preview_selection.as_ref().and_then(|s| s.load());
-        let preview = preview.as_deref();
         let signals = signals.as_ref();
         let tally = MeTally {
             signals,
@@ -789,6 +1615,7 @@ impl AuxState {
                 signals,
                 tally,
             ));
+            item.canvas.release_probe_frames();
         };
         if let Some((first, rest)) = self.pending.split_first_mut() {
             if rest.is_empty() {
@@ -828,10 +1655,11 @@ impl AuxState {
                     }
                 }
                 BakeTarget::MeStore { store } => {
-                    store.publish_arc(frame, tick.pts);
+                    store.publish_arc(Arc::clone(&frame), tick.pts);
                     // Latch our own frame (see `compose_me_layouts`).
                     let _ = store.state_at(tick.pts);
                     if let Some(entry) = self.per_me_layout.get_mut(&item.key) {
+                        entry.rendered = Some(frame);
                         entry.canvas = Some(item.canvas);
                         entry.bake = Some(item.bake);
                     }
@@ -894,41 +1722,9 @@ impl AuxState {
     /// and (overlay builds) its overlay bake. A layout with overlays is
     /// published after its bake this tick (`bake_layouts`), exactly like a
     /// routed layout; one without is published now.
-    fn compose_me_layouts(&mut self, inputs: &AuxInputs, tick: AuxTick) {
-        let Some(set) = inputs.me_layouts.as_ref() else {
-            return;
-        };
-        let set = set.load();
-        let changed = self
-            .me_seen
-            .as_ref()
-            .is_none_or(|seen| !Arc::ptr_eq(seen, &set));
-        if changed {
-            self.per_me_layout
-                .retain(|key, _| set.iter().any(|entry| entry.key == *key));
-            self.me_seen = Some(Arc::clone(&set));
-            // The tally's per-key bound sources (and the keys in `wanted`);
-            // a set change (a key added or dropped, with or without a
-            // bake) recomputes `wanted` once.
-            #[cfg(feature = "overlay")]
-            {
-                self.me_bound = set
-                    .iter()
-                    .map(|entry| {
-                        let bound = entry
-                            .body
-                            .layout
-                            .cells
-                            .iter()
-                            .filter_map(|c| c.source.clone())
-                            .collect();
-                        (Arc::clone(&entry.key), bound)
-                    })
-                    .collect();
-                self.bakes_changed = true;
-            }
-        }
-        for entry in set.iter() {
+    fn compose_me_layouts(&mut self, inputs: &AuxInputs, tick: AuxTick, set: &[MeLayoutCompose]) {
+        for (index, entry) in set.iter().enumerate() {
+            let slot = self.layout_plan.mixer.get(index).copied().flatten();
             let layout_state = self
                 .per_me_layout
                 .entry(Arc::clone(&entry.key))
@@ -960,8 +1756,37 @@ impl AuxState {
             let Some(canvas) = layout_state.canvas.as_mut() else {
                 continue; // another canvas size: never composed (the store ages)
             };
-            let Some(picture) = canvas.compose(&inputs.stores, tick.pts) else {
-                continue; // every buffer in use downstream: the store holds
+            let needs_frames = {
+                #[cfg(feature = "overlay")]
+                {
+                    layout_state
+                        .bake
+                        .as_ref()
+                        .is_some_and(crate::aux_overlays::LayoutOverlayBake::wants_frames)
+                }
+                #[cfg(not(feature = "overlay"))]
+                {
+                    false
+                }
+            };
+            let cached = slot
+                .and_then(|i| self.layout_plan.renders.get_mut(i))
+                .and_then(|target| target.reuse(&self.samples, needs_frames));
+            let picture = if let Some(render) = cached {
+                canvas.use_shared_render(&render.states, &render.frames);
+                canvas.note_shared_render();
+                Arc::clone(&render.picture)
+            } else {
+                let Some(picture) = canvas.compose_with_fits(
+                    |id| self.samples.observe(id, inputs, tick),
+                    |tile, w, h| cell_fit(&self.fitted, tile, w, h),
+                ) else {
+                    continue; // every buffer in use downstream: the store holds
+                };
+                if let Some(target) = slot.and_then(|i| self.layout_plan.renders.get_mut(i)) {
+                    target.publish(canvas, &picture);
+                }
+                picture
             };
             #[cfg(feature = "overlay")]
             if layout_state.bake.is_some() {
@@ -981,6 +1806,7 @@ impl AuxState {
                 }
                 continue;
             }
+            layout_state.rendered = Some(Arc::clone(&picture));
             entry.store.publish_arc(picture, tick.pts);
             // Latch our own frame: a registered layout that no bus reads yet
             // (patched to an input only) still lets the store prune its ring,
@@ -997,13 +1823,17 @@ impl AuxState {
         feed: &AuxFeed,
         layout: &LayoutRef,
         tick: AuxTick,
+        slot: Option<usize>,
+        window: PresentationWindow,
     ) {
         let entry = self.per_feed.entry(Arc::clone(&feed.key)).or_default();
         let stale = entry
             .layout
             .as_ref()
-            .is_none_or(|c| !Arc::ptr_eq(c.layout(), &layout.body));
+            .is_none_or(|c| !Arc::ptr_eq(c.layout(), &layout.body))
+            || entry.feedback_plan != layout.feedback;
         if stale {
+            entry.feedback_plan.clone_from(&layout.feedback);
             entry.layout = crate::aux_layout::LayoutCanvas::new(
                 Arc::clone(&layout.body),
                 inputs.layout_canvas,
@@ -1023,8 +1853,49 @@ impl AuxState {
         let Some(canvas) = entry.layout.as_mut() else {
             return; // a layout for another canvas size: never composed (hold)
         };
-        let Some(picture) = canvas.compose(&inputs.stores, tick.pts) else {
-            return;
+        let cached = slot
+            .and_then(|i| self.layout_plan.renders.get_mut(i))
+            .and_then(|target| {
+                #[cfg(feature = "overlay")]
+                let needs_frames = entry
+                    .bake
+                    .as_ref()
+                    .is_some_and(crate::aux_overlays::LayoutOverlayBake::wants_frames);
+                #[cfg(not(feature = "overlay"))]
+                let needs_frames = false;
+                target.reuse(&self.samples, needs_frames)
+            });
+        let picture = if let Some(render) = cached {
+            canvas.use_shared_render(&render.states, &render.frames);
+            canvas.note_shared_render();
+            feed.slot.reused.fetch_add(1, Ordering::Relaxed);
+            Arc::clone(&render.picture)
+        } else {
+            let before = canvas.counters();
+            let mut draw = |history: &[Option<Arc<Nv12Image>>]| {
+                canvas.compose_with_history(
+                    |id| self.samples.observe(id, inputs, tick),
+                    |tile, w, h| cell_fit(&self.fitted, tile, w, h),
+                    |index| layout.delayed_picture(index, tick.index, history),
+                )
+            };
+            let picture = match &mut entry.feedback {
+                Some(feedback) => {
+                    let result = feedback.render(window, draw);
+                    feed.slot.history.publish(feedback, entry.generation);
+                    result
+                }
+                None if layout.feedback.is_none() => draw(&[]),
+                None => return, // never retry a failed allocation every tick or bypass the delay
+            };
+            let Some(picture) = picture else {
+                return;
+            };
+            feed.slot.record_layout(before, canvas.counters());
+            if let Some(target) = slot.and_then(|i| self.layout_plan.renders.get_mut(i)) {
+                target.publish(canvas, &picture);
+            }
+            picture
         };
         // A layout with overlays is published after its bake (this tick,
         // see `bake_layouts`); one without is published now.
@@ -1085,6 +1956,7 @@ impl FeedState {
         self.compose_at(tile, canvas, None)
     }
 
+    #[cfg(test)]
     /// Compose `tile` at `format` (`None` = the canvas, as before #342).
     fn compose_at(
         &mut self,
@@ -1092,6 +1964,13 @@ impl FeedState {
         canvas: AuxCanvas,
         format: Option<AuxFormat>,
     ) -> Option<Arc<Nv12Image>> {
+        if passes_through(tile, canvas, format) {
+            return Some(Arc::clone(tile));
+        }
+        self.fit(tile, canvas, BoxFit::resolve(tile, canvas, format)?)
+    }
+
+    fn fit(&mut self, tile: &Nv12Image, canvas: AuxCanvas, fit: BoxFit) -> Option<Arc<Nv12Image>> {
         if tile.color() != canvas.color {
             if !self.warned_color {
                 tracing::warn!(
@@ -1102,13 +1981,43 @@ impl FeedState {
             }
             return None;
         }
-        if passes_through(tile, canvas, format) {
-            return Some(Arc::clone(tile));
+        self.ring.fit(tile, canvas, fit)
+    }
+}
+
+/// Physical box-filter operation, not the logical name of a requested fit.
+/// The canvas colour is fixed for the worker lifetime and must match input.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BoxFit {
+    width: u32,
+    height: u32,
+    crop: Rect,
+    dst: Rect,
+}
+
+impl BoxFit {
+    fn resolve(tile: &Nv12Image, canvas: AuxCanvas, format: Option<AuxFormat>) -> Option<Self> {
+        let (sw, sh) = (tile.width(), tile.height());
+        if sw < 2 || sh < 2 {
+            return None;
         }
-        match format {
-            None => self.ring.letterbox(tile, canvas),
-            Some(format) => self.ring.fit(tile, canvas, format),
+        if let Some(f) = format {
+            let (crop, dst) = fit_rects(sw, sh, f.width, f.height, f.fit.mode, f.fit.anchor)?;
+            return Some(Self {
+                width: f.width,
+                height: f.height,
+                crop,
+                dst,
+            });
         }
+        let (width, height) = (canvas.width, canvas.height);
+        let (x, y, w, h) = contain_rect(sw, sh, width, height)?;
+        Some(Self {
+            width,
+            height,
+            crop: Rect::full(sw, sh),
+            dst: Rect::new(x, y, w, h),
+        })
     }
 }
 
@@ -1187,68 +2096,15 @@ impl BlitRing {
         }
     }
 
-    /// `tile` at `format` with its fit (#342): one crop/scale into a reusable
-    /// buffer of the format's size, tagged like the canvas.
-    fn fit(
-        &mut self,
-        tile: &Nv12Image,
-        canvas: AuxCanvas,
-        format: AuxFormat,
-    ) -> Option<Arc<Nv12Image>> {
-        let (crop, dst) = fit_rects(
-            tile.width(),
-            tile.height(),
-            format.width,
-            format.height,
-            format.fit.mode,
-            format.fit.anchor,
-        )?;
-        let index = self.free(format.width, format.height, canvas.color)?;
+    fn fit(&mut self, tile: &Nv12Image, canvas: AuxCanvas, fit: BoxFit) -> Option<Arc<Nv12Image>> {
+        let index = self.free(fit.width, fit.height, canvas.color)?;
         let buffer = self.buffers.get_mut(index)?;
-        let image = Arc::get_mut(buffer)?;
-        let (y_plane, uv_plane) = image.planes_mut();
-        if dst != Rect::full(format.width, format.height) {
+        let (y_plane, uv_plane) = Arc::get_mut(buffer)?.planes_mut();
+        if fit.dst != Rect::full(fit.width, fit.height) {
             y_plane.fill(16);
             uv_plane.fill(128);
         }
-        blit_region(tile, crop, format.width, y_plane, uv_plane, dst);
-        Some(Arc::clone(buffer))
-    }
-
-    fn letterbox(&mut self, tile: &Nv12Image, canvas: AuxCanvas) -> Option<Arc<Nv12Image>> {
-        if tile.width() < 2 || tile.height() < 2 {
-            return None;
-        }
-        let (x, y, w, h) = contain_rect(tile.width(), tile.height(), canvas.width, canvas.height)?;
-        let cell = WallCell {
-            source: String::new(),
-            x,
-            y,
-            w,
-            h,
-            live: true,
-        };
-        let index = match self
-            .buffers
-            .iter_mut()
-            .position(|b| Arc::get_mut(b).is_some())
-        {
-            Some(index) => index,
-            None if self.buffers.len() < AUX_RING_BUFFERS => {
-                let image =
-                    Nv12Image::solid(canvas.width, canvas.height, 16, 128, 128, canvas.color)
-                        .ok()?;
-                self.buffers.push(Arc::new(image));
-                self.buffers.len() - 1
-            }
-            None => return None, // every buffer still held downstream: hold
-        };
-        let buffer = self.buffers.get_mut(index)?;
-        let image = Arc::get_mut(buffer)?;
-        let (y_plane, uv_plane) = image.planes_mut();
-        y_plane.fill(16);
-        uv_plane.fill(128);
-        blit_cell(tile, canvas.width, y_plane, uv_plane, &cell);
+        blit_region(tile, fit.crop, fit.width, y_plane, uv_plane, fit.dst);
         Some(Arc::clone(buffer))
     }
 }
@@ -1427,6 +2283,7 @@ mod tests {
                 background: [16, 128, 128],
             },
             program_lateness: None,
+            cadence: Rational::new(30_000, 1001),
             tick_ns: 0,
             me_layouts: None,
             #[cfg(feature = "overlay")]
@@ -1447,6 +2304,9 @@ mod tests {
             Arc::new(move |id: &str| (id == "cam").then(|| Arc::clone(&lookup_store)));
         let body = |revision: u64| {
             Arc::new(crate::aux_layout::RoutedLayout {
+                cell_indices: std::collections::HashMap::new(),
+                feedback: None,
+                sampling: multiview_config::layout_doc::RoutedSampling::Reference,
                 id: "wall".to_owned(),
                 layout: multiview_core::layout::Layout {
                     name: "wall".into(),
@@ -1493,6 +2353,7 @@ mod tests {
                 background: [16, 128, 128],
             },
             program_lateness: None,
+            cadence: Rational::new(30_000, 1001),
             tick_ns: 0,
             me_layouts: Some(Arc::clone(&set)),
             #[cfg(feature = "overlay")]
@@ -1533,6 +2394,9 @@ mod tests {
         cells: Vec<multiview_core::layout::Cell>,
     ) -> Arc<crate::aux_layout::RoutedLayout> {
         Arc::new(crate::aux_layout::RoutedLayout {
+            cell_indices: std::collections::HashMap::new(),
+            feedback: None,
+            sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "wall".to_owned(),
             layout: multiview_core::layout::Layout {
                 name: "wall".into(),
@@ -1582,11 +2446,751 @@ mod tests {
                 background: [16, 128, 128],
             },
             program_lateness: None,
+            cadence: Rational::new(30_000, 1001),
             tick_ns: 0,
             me_layouts: Some(Arc::clone(set)),
             #[cfg(feature = "overlay")]
             overlays: None,
         }
+    }
+
+    #[test]
+    #[cfg(feature = "ffmpeg")]
+    fn formatted_cell_reads_exact_authorized_ticks_without_polluting_an_equal_wall() {
+        use crate::output_routing::{FormattedMeter, FormattedTap};
+        use multiview_compositor::pipeline::history::PictureFormat;
+        let meter = Arc::new(FormattedMeter::default());
+        let format = PictureFormat {
+            width: 8,
+            height: 8,
+            color: canvas().color,
+            alpha: false,
+        };
+        let reader = FormattedTap::new(&meter)
+            .subscribe_delay(format, 2, 384)
+            .unwrap();
+        let mut empty = cell(0., 0., 1., 1., "unused");
+        empty.source = None;
+        let mut body = (*wall_body(1, vec![empty])).clone();
+        body.layout.canvas.width = 8;
+        body.layout.canvas.height = 8;
+        body.cell_indices.insert("return".into(), 0);
+        let mut sibling = body.clone();
+        sibling.id = "other".into();
+        let sibling = AuxFeed::new(PictureBus::Layout(LayoutRef::new(Arc::new(sibling))));
+        let base = LayoutRef::new(Arc::new(body));
+        assert!(base
+            .clone()
+            .with_formatted_cell("unknown", reader.clone(), 3)
+            .is_none());
+        let (patched, lease) = base.with_formatted_cell("return", reader, 3).unwrap();
+        let mut lease = Some(lease);
+        let patched = AuxFeed::new(PictureBus::Layout(patched));
+        let (_, rx) = aux_tick_channel();
+        let mut inputs = me_inputs(
+            rx,
+            vec![patched.clone(), sibling.clone()],
+            Arc::new(|_| None),
+            None,
+            &Arc::new(SwapCell::from_pointee(vec![])),
+        );
+        inputs.layout_canvas.width = 8;
+        inputs.layout_canvas.height = 8;
+        let mut state = AuxState::default();
+        for t in 0..12_u64 {
+            if t == 9 {
+                drop(lease.take());
+            }
+            if t != 5 {
+                meter.record(&crate::rendition_workers::BakedTick {
+                    tick: t,
+                    canvas: Arc::new(
+                        Nv12Image::solid(8, 8, 80 + t.to_le_bytes()[0], 128, 128, canvas().color)
+                            .unwrap(),
+                    ),
+                });
+            }
+            state.tick(&inputs, tick(t));
+            let expected = if matches!(t, 5 | 6 | 8) {
+                78 + t.to_le_bytes()[0]
+            } else {
+                16
+            };
+            assert_eq!(
+                patched.slot.latest.load().unwrap().frame.y_plane()[0],
+                expected,
+                "tick {t}"
+            );
+            assert_eq!(sibling.slot.latest.load().unwrap().frame.y_plane()[0], 16);
+        }
+    }
+
+    #[test]
+    fn routed_clean_feedback_observes_exact_prior_ticks_and_resets_on_edit() {
+        let mut echo = cell(0.5, 0., 0.5, 1., "unused");
+        echo.source = None;
+        echo.z = -1;
+        let mut body = (*wall_body(1, vec![cell(0., 0., 0.5, 1., "cam"), echo])).clone();
+        body.layout.canvas.width = 16;
+        body.layout.canvas.height = 8;
+        body.cell_indices.insert("echo".into(), 1);
+        body.cell_indices.insert("live".into(), 0);
+        body.slates.push(multiview_config::FailoverSlate::Black);
+        let make = |revision| {
+            let mut next = body.clone();
+            next.revision = revision;
+            LayoutRef::new(Arc::new(next))
+        };
+        assert!(make(1).with_clean_feedback([("live", 1)], 384).is_none());
+        assert!(make(1).with_clean_feedback([("echo", 0)], 384).is_none());
+        assert!(make(1).with_clean_feedback([("echo", 1)], 383).is_none());
+        let feed = |revision| {
+            AuxFeed::new(PictureBus::Layout(
+                make(revision)
+                    .with_clean_feedback([("echo", 1)], 384)
+                    .unwrap(),
+            ))
+        };
+        let mut live = feed(1);
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let read = Arc::clone(&cam);
+        let stores: StoreLookup = Arc::new(move |id| {
+            assert_eq!(id, "cam");
+            Some(read.clone())
+        });
+        let (_, rx) = aux_tick_channel();
+        let mut inputs = me_inputs(
+            rx,
+            vec![live.clone()],
+            stores,
+            None,
+            &Arc::new(SwapCell::from_pointee(vec![])),
+        );
+        inputs.layout_canvas.width = 16;
+        inputs.layout_canvas.height = 8;
+        let mut state = AuxState::default();
+        // Tick, copies, missing cell reads. Tick 3 is skipped; tick 6 reopens.
+        for (index, copies, missing) in [
+            (0_u64, 1, 1),
+            (1, 2, 1),
+            (2, 3, 1),
+            (4, 4, 2),
+            (5, 5, 2),
+            (6, 1, 1),
+            (7, 2, 1),
+        ] {
+            if index == 2 {
+                inputs.feeds.store(Arc::new(vec![
+                    live.clone(),
+                    AuxFeed::new(PictureBus::Preview),
+                ]));
+            }
+            if index == 6 {
+                live = feed(2);
+                inputs.feeds.store(Arc::new(vec![live.clone()]));
+            }
+            let y = 80 + index.to_le_bytes()[0];
+            cam.publish(
+                Nv12Image::solid(8, 8, y, 128, 128, canvas().color).unwrap(),
+                tick(index).pts,
+            );
+            state.tick(&inputs, tick(index));
+            let current = live.slot.latest.load().unwrap();
+            assert_eq!(current.tick, index);
+            assert_eq!(current.frame.y_plane()[0], y);
+            let expected = if matches!(index, 0 | 4 | 6) {
+                16
+            } else {
+                y - 1
+            };
+            assert_eq!(current.frame.y_plane()[8], expected, "tick {index}");
+            let work = live.slot.work().unwrap().history.unwrap();
+            assert_eq!(work.reserved_bytes, 384);
+            assert_eq!(work.copied_bytes, 192 * copies);
+            assert_eq!(work.missing_reads, missing);
+            assert_eq!((work.reused, work.exhausted, work.incompatible), (0, 0, 0));
+        }
+        let mut newcomer = make(3);
+        newcomer.id = "other".into();
+        Arc::make_mut(&mut newcomer.body)
+            .id
+            .clone_from(&newcomer.id);
+        let other = AuxFeed::new(PictureBus::Layout(
+            newcomer.with_clean_feedback([("echo", 1)], 384).unwrap(),
+        ));
+        state.reconcile_history(&[other.clone(), live.clone()], &inputs, 384);
+        assert!(state.per_feed[&other.key].feedback.is_none());
+        assert!(state.per_feed[&live.key].feedback.is_some());
+        // A remove/re-add coalesced between ticks can have identical body
+        // and address but a different slot; never replay its predecessor.
+        let replacement = AuxFeed::new(live.bus.clone());
+        inputs.feeds.store(Arc::new(vec![replacement.clone()]));
+        state.tick(&inputs, tick(8));
+        assert_eq!(
+            replacement.slot.latest.load().unwrap().frame.y_plane()[8],
+            16
+        );
+    }
+
+    #[test]
+    fn one_source_observation_per_tick_including_misses_across_preview_layouts_and_routes() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = Arc::clone(&count);
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let frame = Arc::new(gradient(1920, 1080, canvas().color));
+        cam.publish_arc(Arc::clone(&frame), tick(0).pts);
+        let stores: StoreLookup = Arc::new(move |id| {
+            assert_eq!(id, "cam");
+            (reads.fetch_add(1, Ordering::Relaxed) == 1).then(|| Arc::clone(&cam))
+        });
+        let me = Arc::new(TileStore::<Nv12Image>::with_defaults("layout:other"));
+        let mut other = (*wall_body(
+            1,
+            vec![cell(0., 0., 0.5, 1., "cam"), cell(0.5, 0., 0.5, 1., "cam")],
+        ))
+        .clone();
+        other.id = "other".into();
+        let set = Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
+            key: Arc::from("layout:other"),
+            body: Arc::new(other),
+            store: Arc::clone(&me),
+        }]));
+        let preview = Arc::new(SwapCell::new(Some(Arc::from("cam"))));
+        let pvw = AuxFeed::new(PictureBus::Preview);
+        let source = AuxFeed::new(PictureBus::Source("cam".into()));
+        let wall = AuxFeed::new(PictureBus::Layout(LayoutRef::new(wall_body(
+            1,
+            vec![cell(0., 0., 1., 1., "cam")],
+        ))));
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(
+            rx,
+            vec![source.clone(), pvw.clone(), wall.clone()],
+            stores,
+            Some(preview),
+            &set,
+        );
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(0));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(source.slot.latest.load().is_none() && pvw.slot.latest.load().is_none());
+        state.tick(&inputs, tick(1));
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        for feed in [&source, &pvw, &wall] {
+            let current = feed.slot.latest.load().unwrap();
+            assert_eq!(current.tick, 1);
+            assert!(Arc::ptr_eq(&frame, &current.frame));
+        }
+        let current = me.read_at(tick(1).pts);
+        let y = current.frame().unwrap().y_plane();
+        assert_eq!(y.get(..960), y.get(960..1920));
+        assert!(y.iter().any(|&sample| sample != 16));
+        state.tick(&inputs, tick(2));
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert_eq!(source.slot.latest.load().unwrap().tick, 1);
+    }
+
+    #[test]
+    fn overlapping_cell_bindings_share_only_the_matching_source_fit() {
+        let a = Arc::new(TileStore::<Nv12Image>::with_defaults("a"));
+        let b = Arc::new(TileStore::<Nv12Image>::with_defaults("b"));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        for (store, y) in [(&a, 64), (&b, 170)] {
+            store.publish(
+                Nv12Image::solid(640, 360, y, 128, 128, canvas().color).unwrap(),
+                tick(0).pts,
+            );
+        }
+        let stores: StoreLookup = Arc::new(move |id| {
+            count.fetch_add(1, Ordering::Relaxed);
+            match id {
+                "a" => Some(a.clone()),
+                "b" => Some(b.clone()),
+                _ => None,
+            }
+        });
+        let format = Some(AuxFormat::new(320, 180, OutputFit::default()));
+        let revision = std::cell::Cell::new(0_u64);
+        let cell = |id: &str| {
+            revision.set(revision.get() + 1);
+            AuxFeed::with_format(
+                PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                    revision: revision.get(),
+                    address: Arc::new(multiview_config::CellFeed {
+                        layout: "show".into(),
+                        cell: "left".into(),
+                    }),
+                    input: id.into(),
+                }),
+                format,
+            )
+        };
+        let old = cell("a");
+        let new = cell("b");
+        let live = std::collections::HashSet::from([old.bus.clone()]);
+        assert!(
+            live.contains(&cell("a").bus),
+            "a later read shares the same owner"
+        );
+        assert!(!live.contains(&new.bus));
+        assert_eq!(old.bus.as_str(), new.bus.as_str());
+        assert_ne!(old.key, new.key);
+        let direct = AuxFeed::with_format(PictureBus::Source("a".into()), format);
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(
+            rx,
+            vec![new.clone(), direct.clone(), old.clone()],
+            stores,
+            None,
+            &set,
+        );
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(0));
+        let one = old.slot.latest.load().unwrap();
+        let two = new.slot.latest.load().unwrap();
+        assert!(Arc::ptr_eq(
+            &one.frame,
+            &direct.slot.latest.load().unwrap().frame
+        ));
+        assert_eq!(one.frame.sample(8, 8).unwrap().0, 64);
+        assert_eq!(two.frame.sample(8, 8).unwrap().0, 170);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        inputs.feeds.store(Arc::new(vec![new.clone()]));
+        state.tick(&inputs, tick(1));
+        assert_eq!(new.slot.latest.load().unwrap().tick, 1);
+        assert_eq!(old.slot.latest.load().unwrap().tick, 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn aux_revision_swap_cannot_replay_a_completed_window_or_regress_a_live_slot() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        cam.publish(gradient(1920, 1080, canvas().color), tick(0).pts);
+        let stores: StoreLookup = Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Some(Arc::clone(&cam))
+        });
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let source = AuxFeed::new(PictureBus::Source("cam".into()));
+        let small = AuxFeed::with_format(
+            PictureBus::Source("cam".into()),
+            Some(AuxFormat::new(320, 180, OutputFit::default())),
+        );
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(rx, vec![source.clone()], stores, None, &set);
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(4));
+        state.tick(&inputs, tick(4));
+        inputs
+            .feeds
+            .store(Arc::new(vec![source.clone(), small.clone()]));
+        state.tick(&inputs, tick(3));
+        state.tick(&inputs, tick(4));
+        assert_eq!(source.slot.work().unwrap().published, 1);
+        assert!(small.slot.latest.load().is_none());
+        state.tick(&inputs, tick(8));
+        assert_eq!(source.slot.work().unwrap().published, 2);
+        assert_eq!(small.slot.work().unwrap().tick, 8);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn layout_preview_never_marks_a_held_render_fresh() {
+        let (inputs, feed, _) = layout_preview_fixture();
+        let mut state = AuxState::default();
+        let depth = u64::try_from(crate::aux_layout::LAYOUT_RING_BUFFERS).unwrap();
+        let pinned: Vec<_> = (0..depth)
+            .map(|i| {
+                state.tick(&inputs, tick(i));
+                let published = feed.slot.latest.load().unwrap();
+                assert_eq!(published.tick, i);
+                published
+            })
+            .collect();
+        state.tick(&inputs, tick(depth));
+        assert_eq!(
+            state.per_me_layout["layout:wall"]
+                .canvas
+                .as_ref()
+                .unwrap()
+                .counters()
+                .held_no_buffer,
+            1
+        );
+        assert!(Arc::ptr_eq(
+            &feed.slot.latest.load().unwrap(),
+            pinned.last().unwrap()
+        ));
+        assert_eq!(feed.slot.work().unwrap().published, depth);
+        drop(pinned);
+        state.tick(&inputs, tick(depth + 1));
+        assert_eq!(feed.slot.latest.load().unwrap().tick, depth + 1);
+    }
+
+    fn layout_preview_fixture() -> (AuxInputs, AuxFeed, MeLayoutComposeSet) {
+        let stores: StoreLookup = Arc::new(|_| None);
+        let set = Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
+            key: Arc::from("layout:wall"),
+            body: wall_body(1, vec![cell(0., 0., 0.5, 0.5, "cam")]),
+            store: Arc::new(TileStore::with_defaults("layout:wall")),
+        }]));
+        let preview = Arc::new(SwapCell::new(Some(Arc::from("layout:wall"))));
+        let feed = AuxFeed::new(PictureBus::Preview);
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(rx, vec![feed.clone()], stores, Some(preview), &set);
+        (inputs, feed, set)
+    }
+
+    #[test]
+    fn layout_preview_fences_same_name_registration_but_not_registry_republication() {
+        let (inputs, feed, set) = layout_preview_fixture();
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(0));
+        let first = feed.slot.latest.load().unwrap();
+        let mut items = set.load().as_ref().clone();
+        set.store(Arc::new(items.clone()));
+        state.tick(&inputs, tick(1));
+        assert_eq!(
+            feed.slot.latest.load().unwrap().generation,
+            first.generation
+        );
+        let old = Arc::downgrade(&items[0].store);
+        items[0].store = Arc::new(TileStore::with_defaults("layout:wall"));
+        set.store(Arc::new(items));
+        state.tick(&inputs, tick(2));
+        let next = feed.slot.latest.load().unwrap();
+        // SwapCell intentionally retains one prior publication.
+        set.store(set.load());
+        assert!(old.upgrade().is_none());
+        assert_eq!(next.generation, first.generation + 1);
+        assert_eq!(next.tick, 2);
+    }
+
+    #[test]
+    fn routed_layout_preview_uses_this_ticks_pixels_even_on_first_publication() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let reader = Arc::clone(&cam);
+        let stores: StoreLookup = Arc::new(move |id| (id == "cam").then(|| Arc::clone(&reader)));
+        let wall = Arc::new(TileStore::<Nv12Image>::with_defaults("layout:wall"));
+        let set = Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
+            key: Arc::from("layout:wall"),
+            body: wall_body(1, vec![cell(0., 0., 1., 1., "cam")]),
+            store: Arc::clone(&wall),
+        }]));
+        let preview = Arc::new(SwapCell::new(Some(Arc::from("layout:wall"))));
+        let feed = AuxFeed::new(PictureBus::Preview);
+        let direct = AuxFeed::new(PictureBus::Source("layout:wall".into()));
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(
+            rx,
+            vec![feed.clone(), direct.clone()],
+            stores,
+            Some(preview),
+            &set,
+        );
+        let mut state = AuxState::default();
+        for i in [0, 1, 4, 5] {
+            let marker = 40 + u8::try_from(i).unwrap();
+            let frame = Nv12Image::new(
+                1920,
+                1080,
+                vec![marker; 1920 * 1080],
+                vec![128; 1920 * 540],
+                canvas().color,
+            )
+            .unwrap();
+            cam.publish(frame, tick(i).pts);
+            state.tick(&inputs, tick(i));
+            let current = wall.read_at(tick(i).pts);
+            for route in [&feed, &direct] {
+                let published = route.slot.latest.load().expect("no one-tick warmup");
+                assert_eq!(published.tick, i);
+                assert_eq!(published.frame.y_plane()[0], marker);
+                assert!(Arc::ptr_eq(current.frame().unwrap(), &published.frame));
+            }
+        }
+    }
+
+    #[test]
+    fn box_layout_reuses_uhd_fit_regardless_of_order_and_matches_standalone() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        cam.publish(gradient(3840, 2160, canvas().color), tick(0).pts);
+        let stores: StoreLookup = Arc::new(move |_| Some(Arc::clone(&cam)));
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let legacy = wall_body(1, vec![cell(0., 0., 1., 1., "cam")]);
+        let mut body = legacy.as_ref().clone();
+        body.sampling = multiview_config::layout_doc::RoutedSampling::Box;
+        let layout = AuxFeed::new(PictureBus::Layout(LayoutRef::new(Arc::new(body.clone()))));
+        let source = AuxFeed::new(PictureBus::Source("cam".into()));
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(rx, vec![layout.clone(), source.clone()], stores, None, &set);
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(0));
+        let hd = source.slot.latest.load().unwrap();
+        let wall = layout.slot.latest.load().unwrap();
+        assert!(Arc::ptr_eq(&hd.frame, &wall.frame));
+        assert!(!same_layout_render(&legacy, &body));
+        let counts = |state: &AuxState| {
+            state.per_feed[&layout.key]
+                .layout
+                .as_ref()
+                .unwrap()
+                .counters()
+        };
+        assert_eq!(source.slot.fitted.load(Ordering::Relaxed), 1);
+        assert_eq!(counts(&state).shared_fits, 1);
+        assert_eq!(counts(&state).box_blits, 0);
+        let work = layout.slot.work().unwrap();
+        assert_eq!((work.tick, work.width, work.height), (0, 1920, 1080));
+        assert_eq!(
+            (work.shared_cells, work.box_blits, work.forwarded),
+            (1, 0, 1)
+        );
+        assert_eq!((work.published, work.fitted, work.reused), (1, 0, 0));
+        assert_eq!(source.slot.work().unwrap().fitted, 1);
+        inputs.feeds.store(Arc::new(vec![layout.clone()]));
+        state.tick(&inputs, tick(1));
+        let standalone = layout.slot.latest.load().unwrap();
+        assert_eq!(standalone.tick, 1);
+        assert_eq!(counts(&state).box_blits, 1);
+        let work = layout.slot.work().unwrap();
+        assert_eq!((work.tick, work.published), (1, 2));
+        assert_eq!(
+            (work.shared_cells, work.box_blits, work.forwarded),
+            (1, 1, 1)
+        );
+        assert!(!Arc::ptr_eq(&hd.frame, &standalone.frame));
+        assert!(
+            hd.frame == standalone.frame,
+            "demand must not change pixels"
+        );
+    }
+
+    #[test]
+    fn measure_paired_uhd_to_hd_layout_fit() {
+        // Same publications and consumers, isolated aux states vs one graph.
+        // The control pays for a second tick dispatch too. Do not infer codec
+        // performance or enforce a wall-time threshold on shared CI hosts.
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let store = Arc::clone(&cam);
+        let stores: StoreLookup = Arc::new(move |_| Some(Arc::clone(&store)));
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let inputs =
+            |feeds| me_inputs(aux_tick_channel().1, feeds, Arc::clone(&stores), None, &set);
+        let mut body = (*wall_body(1, vec![cell(0., 0., 1., 1., "cam")])).clone();
+        body.sampling = multiview_config::layout_doc::RoutedSampling::Box;
+        let layout = LayoutRef::new(Arc::new(body));
+        let source = || AuxFeed::new(PictureBus::Source("cam".into()));
+        let wall = || AuxFeed::new(PictureBus::Layout(layout.clone()));
+        let (single, solo, pair_source, pair_wall) = (source(), wall(), source(), wall());
+        let direct = inputs(vec![single.clone()]);
+        let standalone = inputs(vec![solo.clone()]);
+        let combined = inputs(vec![pair_wall.clone(), pair_source.clone()]);
+        let mut isolated_source = AuxState::default();
+        let mut isolated_wall = AuxState::default();
+        let mut shared = AuxState::default();
+        let mut times = [Vec::new(), Vec::new()];
+        let samples = if std::env::var_os("CONSPECT_MEASURE_UHD").is_some() {
+            60u64
+        } else {
+            4
+        };
+        let pattern = gradient(3840, 2160, canvas().color);
+        for i in 0..=samples {
+            let t = AuxTick {
+                index: i,
+                pts: MediaTime::from_nanos(i64::try_from(i).unwrap() * 1_001_000_000_000 / 30_000),
+            };
+            let marker = 20 + u8::try_from(i).unwrap();
+            let mut y = pattern.y_plane().to_vec();
+            for line in y.chunks_exact_mut(3840).take(16) {
+                line[..16].fill(marker);
+            }
+            cam.publish(
+                Nv12Image::new(3840, 2160, y, pattern.uv_plane().to_vec(), canvas().color).unwrap(),
+                t.pts,
+            );
+            for mode in if i % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = Instant::now();
+                if mode == 0 {
+                    isolated_source.tick(&direct, t);
+                    isolated_wall.tick(&standalone, t);
+                } else {
+                    shared.tick(&combined, t);
+                }
+                let elapsed = start.elapsed();
+                if i > 0 {
+                    times[mode].push(elapsed);
+                }
+            }
+            let [out, clean, fit, forward] =
+                [&single, &solo, &pair_source, &pair_wall].map(|f| f.slot.latest.load().unwrap());
+            for frame in [&out, &clean, &fit, &forward] {
+                assert_eq!(frame.tick, i);
+                assert_eq!(frame.frame.y_plane()[0], marker);
+                assert!(
+                    out.frame == frame.frame,
+                    "pixels or metadata differ at tick {i}"
+                );
+            }
+            assert!(!Arc::ptr_eq(&out.frame, &clean.frame));
+            assert!(Arc::ptr_eq(&fit.frame, &forward.frame));
+        }
+        let ticks = samples + 1;
+        assert_eq!(single.slot.work().unwrap().fitted, ticks);
+        assert_eq!(solo.slot.work().unwrap().box_blits, ticks);
+        assert_eq!(pair_source.slot.work().unwrap().fitted, ticks);
+        let work = pair_wall.slot.work().unwrap();
+        assert_eq!(
+            (work.shared_cells, work.forwarded, work.box_blits),
+            (ticks, ticks, 0)
+        );
+        for (name, mut durations) in ["isolated", "shared"].into_iter().zip(times) {
+            durations.sort_unstable();
+            let n = durations.len();
+            println!(
+                "UHD→HD {name} ticks={n} median_us={} p95_us={} max_us={}",
+                durations[n / 2].as_micros(),
+                durations[(95 * n).div_ceil(100) - 1].as_micros(),
+                durations[n - 1].as_micros()
+            );
+        }
+    }
+
+    #[test]
+    fn equivalent_uhd_fits_share_one_hd_surface_without_pinning_decoder_slots() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let store = Arc::clone(&cam);
+        let stores: StoreLookup = Arc::new(move |_| Some(Arc::clone(&store)));
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let implicit = AuxFeed::with_format(PictureBus::Source("cam".into()), None);
+        let explicit = AuxFeed::with_format(
+            PictureBus::Source("cam".into()),
+            Some(AuxFormat::new(1920, 1080, OutputFit::default())),
+        );
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(
+            rx,
+            vec![implicit.clone(), explicit.clone()],
+            stores,
+            None,
+            &set,
+        );
+        let mut state = AuxState::default();
+        cam.publish(
+            Nv12Image::solid(3840, 2160, 75, 90, 120, canvas().color).unwrap(),
+            tick(0).pts,
+        );
+        let original = cam.read_at(tick(0).pts).frame().cloned().unwrap();
+        let before = Arc::weak_count(&original);
+        state.tick(&inputs, tick(0));
+        let hd = implicit.slot.latest.load().unwrap();
+        assert_eq!((hd.frame.width(), hd.frame.height()), (1920, 1080));
+        assert!(Arc::ptr_eq(
+            &hd.frame,
+            &explicit.slot.latest.load().unwrap().frame
+        ));
+        assert_eq!(
+            Arc::weak_count(&original),
+            before,
+            "no Weak blocking Arc::get_mut"
+        );
+        assert_eq!(explicit.slot.reused.load(Ordering::Relaxed), 1);
+        assert_eq!(state.fitted.len(), 1);
+        cam.publish(original.as_ref().clone(), tick(1).pts);
+        state.tick(&inputs, tick(1));
+        assert!(Arc::ptr_eq(
+            &hd.frame,
+            &implicit.slot.latest.load().unwrap().frame
+        ));
+        assert_eq!(implicit.slot.latest.load().unwrap().tick, 1);
+        assert_eq!(implicit.slot.fitted.load(Ordering::Relaxed), 1);
+        assert_eq!(explicit.slot.fitted.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn same_dimensions_with_distinct_crop_origins_do_not_share_pixels() {
+        use multiview_config::{Anchor, OutputFitMode};
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        cam.publish(gradient(640, 480, canvas().color), tick(0).pts);
+        let stores: StoreLookup = Arc::new(move |_| Some(Arc::clone(&cam)));
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let feed = |anchor| {
+            AuxFeed::with_format(
+                PictureBus::Source("cam".into()),
+                Some(AuxFormat::new(
+                    320,
+                    180,
+                    OutputFit::new(OutputFitMode::Cover, anchor),
+                )),
+            )
+        };
+        let (top, center) = (feed(Anchor::Top), feed(Anchor::Center));
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(rx, vec![top.clone(), center.clone()], stores, None, &set);
+        let mut state = AuxState::default();
+        state.tick(&inputs, tick(0));
+        assert_eq!(state.fitted.len(), 2);
+        assert_eq!(center.slot.fitted.load(Ordering::Relaxed), 1);
+        assert_ne!(
+            top.slot.latest.load().unwrap().frame.y_plane(),
+            center.slot.latest.load().unwrap().frame.y_plane()
+        );
+    }
+
+    #[test]
+    fn preview_and_source_share_one_resize_until_publication_changes() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let store = Arc::clone(&cam);
+        let stores: StoreLookup = Arc::new(move |_| Some(Arc::clone(&store)));
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let preview = Arc::new(SwapCell::new(Some(Arc::from("cam"))));
+        let size = Some(AuxFormat::new(320, 180, OutputFit::default()));
+        let source = AuxFeed::with_format(PictureBus::Source("cam".into()), size);
+        let pvw = AuxFeed::with_format(PictureBus::Preview, size);
+        let other = AuxFeed::with_format(
+            PictureBus::Source("cam".into()),
+            Some(AuxFormat::new(160, 90, OutputFit::default())),
+        );
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(
+            rx,
+            vec![source.clone(), pvw.clone(), other.clone()],
+            stores,
+            Some(preview),
+            &set,
+        );
+        let mut state = AuxState::default();
+        cam.publish(gradient(640, 360, canvas().color), tick(0).pts);
+        state.tick(&inputs, tick(0));
+        let first = source.slot.latest.load().unwrap();
+        assert!(Arc::ptr_eq(
+            &first.frame,
+            &pvw.slot.latest.load().unwrap().frame
+        ));
+        assert_eq!(other.slot.latest.load().unwrap().frame.width(), 160);
+        state.tick(&inputs, tick(1));
+        let held = source.slot.latest.load().unwrap();
+        assert_eq!(held.tick, 1);
+        assert!(Arc::ptr_eq(&first.frame, &held.frame));
+        cam.publish(
+            Nv12Image::solid(640, 360, 92, 128, 128, canvas().color).unwrap(),
+            tick(2).pts,
+        );
+        state.tick(&inputs, tick(2));
+        let next = source.slot.latest.load().unwrap();
+        assert!(!Arc::ptr_eq(&first.frame, &next.frame));
+        assert!(Arc::ptr_eq(
+            &next.frame,
+            &pvw.slot.latest.load().unwrap().frame
+        ));
+        assert_eq!(next.frame.y_plane().first(), Some(&92));
+        assert_eq!(source.slot.reused.load(Ordering::Relaxed), 1);
+        assert_eq!(pvw.slot.reused.load(Ordering::Relaxed), 3);
     }
 
     /// #307 review M2: a routed Preview feed whose M/E selection goes cam ->
@@ -1652,6 +3256,193 @@ mod tests {
         let back = published(2);
         assert_eq!(back.frame.y_plane(), cam_luma.as_slice(), "cam again");
         assert!(back.generation > layout.generation);
+    }
+
+    #[test]
+    fn independent_instances_share_clean_render_until_a_binding_diverges() {
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        cam.publish(gradient(1920, 1080, canvas().color), tick(0).pts);
+        let stores: StoreLookup = Arc::new(move |id| (id == "cam").then(|| Arc::clone(&cam)));
+        let instance = |id: &str, input: &str| {
+            let mut body = wall_body(1, vec![cell(0., 0., 0.5, 0.5, input)]);
+            Arc::make_mut(&mut body).id = id.into();
+            AuxFeed::new(PictureBus::Layout(LayoutRef::new(body)))
+        };
+        let a = instance("studio", "cam");
+        let b = instance("truck", "cam");
+        let set = Arc::new(SwapCell::from_pointee(Vec::new()));
+        let (_, rx) = aux_tick_channel();
+        let inputs = me_inputs(rx, vec![a.clone(), b.clone()], stores, None, &set);
+        let mut state = AuxState::default();
+        let picture = |feed: &AuxFeed| Arc::clone(&feed.slot.latest.load().unwrap().frame);
+        state.tick(&inputs, tick(0));
+        assert!(Arc::ptr_eq(&picture(&a), &picture(&b)));
+        assert_eq!(b.slot.work().unwrap().reused, 1);
+        let changed = instance("truck", "missing");
+        inputs
+            .feeds
+            .store(Arc::new(vec![changed.clone(), a.clone()]));
+        state.tick(&inputs, tick(1));
+        assert_ne!(picture(&a).y_plane(), picture(&changed).y_plane());
+        assert_eq!(changed.slot.work().unwrap().reused, 0);
+        inputs.feeds.store(Arc::new(vec![b.clone(), a.clone()]));
+        state.tick(&inputs, tick(2));
+        assert!(Arc::ptr_eq(&picture(&a), &picture(&b)));
+        assert_eq!(a.slot.work().unwrap().reused, 1);
+        assert_eq!(a.slot.work().unwrap().published, 3);
+    }
+
+    #[test]
+    fn equal_render_body_shares_across_independent_revisions_and_arcs() {
+        let body = wall_body(7, vec![cell(0., 0., 0.5, 0.5, "cam")]);
+        let mut body2_value = (*body).clone();
+        body2_value.revision = 42;
+        let body2 = Arc::new(body2_value);
+        assert!(!Arc::ptr_eq(&body, &body2));
+        assert_ne!(body.revision, body2.revision);
+        let cam = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
+        let lookup_store = Arc::clone(&cam);
+        let stores: StoreLookup =
+            Arc::new(move |id: &str| (id == "cam").then(|| Arc::clone(&lookup_store)));
+        let layout_store = Arc::new(TileStore::<Nv12Image>::with_defaults("layout:wall"));
+        let set: MeLayoutComposeSet = Arc::new(SwapCell::from_pointee(vec![MeLayoutCompose {
+            key: Arc::from("layout:wall"),
+            body: body2,
+            store: Arc::clone(&layout_store),
+        }]));
+        let first = AuxFeed::new(PictureBus::Layout(LayoutRef::new(Arc::clone(&body))));
+        let first_slot = Arc::clone(&first.slot);
+        let (tx, rx) = aux_tick_channel();
+        tx.active_flag().store(true, Ordering::Release);
+        tx.me_layout_flag().store(true, Ordering::Release);
+        let handle = spawn_routing_aux(me_inputs(rx, vec![first], stores, None, &set)).unwrap();
+        let source = gradient(1920, 1080, canvas().color);
+        cam.publish(source, tick(0).pts);
+        tx.offer(tick(0));
+        assert!(wait_for(
+            || first_slot.latest.load().is_some() && layout_store.sequence() > 0
+        ));
+        let output = first_slot.latest.load().unwrap();
+        let me_read = layout_store.read_at(tick(0).pts);
+        let me = me_read.frame().unwrap();
+        assert!(
+            Arc::ptr_eq(&output.frame, me),
+            "M/E and output independently resolved bodies share the immutable image"
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn render_equivalence_ignores_revision_and_overlay_but_keeps_pixels_and_slates() {
+        let base = wall_body(10, vec![cell(0., 0., 0.5, 0.5, "cam")]);
+        let geometry = wall_body(11, vec![cell(0., 0., 0.75, 0.75, "cam")]);
+        assert!(!same_layout_render(&base, &geometry));
+        let mut overlay = (*base).clone();
+        overlay.revision += 1;
+        overlay.overlays.tally = !base.overlays.tally;
+        assert!(same_layout_render(&base, &overlay));
+        let changed_slate = crate::aux_layout::RoutedLayout {
+            slates: vec![multiview_config::FailoverSlate::Bars],
+            ..(*base).clone()
+        };
+        assert!(!same_layout_render(&base, &changed_slate));
+        let another_revision = wall_body(99, base.layout.cells.clone());
+        assert!(same_layout_render(&base, &another_revision));
+    }
+
+    #[test]
+    fn probe_recovery_preserves_cell_order_and_releases_images_not_storage() {
+        use multiview_core::traits::SourceState;
+        let body = wall_body(
+            1,
+            vec![
+                cell(0., 0., 0.5, 0.5, "cam"),
+                cell(0.5, 0., 0.5, 0.5, "missing"),
+                cell(0., 0.5, 0.5, 0.5, "cam"),
+            ],
+        );
+        let probe = Arc::new(gradient(64, 64, canvas().color));
+        let store = TileStore::with_defaults("cam");
+        store.publish_arc(Arc::clone(&probe), tick(0).pts);
+        let mut samples = TickSamples::default();
+        samples
+            .0
+            .insert(Arc::from("cam"), store.read_at(tick(0).pts));
+        let refs = Arc::strong_count(&probe);
+        let mut slot = LayoutRenderSlot {
+            active: Some(SharedLayoutRender {
+                body,
+                picture: Arc::new(gradient(64, 64, canvas().color)),
+                states: vec![
+                    (Arc::from("cam"), SourceState::Live),
+                    (Arc::from("missing"), SourceState::NoSignal),
+                    (Arc::from("cam"), SourceState::Live),
+                ],
+                frames: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        assert!(slot.reuse(&samples, true).is_none());
+        assert_eq!(Arc::strong_count(&probe), refs);
+        samples.0.insert(
+            Arc::from("missing"),
+            multiview_framestore::TileRead::NoSignal,
+        );
+        let render = slot.reuse(&samples, true).unwrap();
+        let [Some(first), None, Some(last)] = render.frames.as_slice() else {
+            panic!("incorrect probe order")
+        };
+        assert!(Arc::ptr_eq(first, &probe) && Arc::ptr_eq(last, &probe));
+        let storage = render.frames.as_ptr();
+        slot.release();
+        assert_eq!(Arc::strong_count(&probe), refs);
+        assert_eq!(slot.frames.as_ptr(), storage);
+        assert!(slot.reuse(&samples, true).is_none());
+    }
+
+    #[test]
+    fn clean_first_render_cannot_supply_missing_frames_to_flags_bake() {
+        let body = wall_body(1, vec![cell(0., 0., 0.5, 0.5, "cam")]);
+        let clean = SharedLayoutRender {
+            body: Arc::clone(&body),
+            picture: Arc::new(gradient(1920, 1080, canvas().color)),
+            states: vec![(Arc::from("cam"), multiview_core::traits::SourceState::Live)],
+            frames: Vec::new(),
+        };
+        assert!(!shared_render_metadata_ok(&clean, true));
+        assert!(shared_render_metadata_ok(&clean, false));
+
+        // A flags consumer requires one frame slot for the one bound cell.
+        // Do not synthesize it from an unrelated cache entry: fail closed and
+        // let that canvas perform its own compose/read.
+        let mut body_two_cells = (*body).clone();
+        body_two_cells
+            .layout
+            .cells
+            .push(cell(0.5, 0., 0.5, 0.5, "other"));
+        let unrelated = SharedLayoutRender {
+            body: Arc::new(body_two_cells),
+            picture: Arc::clone(&clean.picture),
+            states: vec![
+                (Arc::from("cam"), multiview_core::traits::SourceState::Live),
+                (
+                    Arc::from("other"),
+                    multiview_core::traits::SourceState::NoSignal,
+                ),
+            ],
+            frames: vec![None, Some(Arc::clone(&clean.picture))],
+        };
+        assert!(!same_layout_render(
+            clean.body.as_ref(),
+            unrelated.body.as_ref()
+        ));
+        let partial = SharedLayoutRender {
+            body: Arc::clone(&body),
+            picture: Arc::clone(&clean.picture),
+            states: clean.states.clone(),
+            frames: vec![Some(Arc::clone(&clean.picture)), None],
+        };
+        assert!(!shared_render_metadata_ok(&partial, true));
     }
 
     /// #307 review M4: an edited body that changes geometry produces
@@ -1817,6 +3608,18 @@ mod tests {
         let other = ColorInfo::default().resolve_defaults(640, 480);
         let odd = Arc::new(gradient(640, 480, other));
         assert!(state.compose_at(&odd, c, Some(vertical())).is_none());
+    }
+
+    #[test]
+    fn a_formatted_feed_cannot_alias_a_literal_source_name() {
+        let f = vertical();
+        let literal = format!(
+            "cam@{}x{}/{:?}/{:?}",
+            f.width, f.height, f.fit.mode, f.fit.anchor
+        );
+        let named = AuxFeed::new(PictureBus::Source(literal));
+        let resized = AuxFeed::with_format(PictureBus::Source("cam".into()), Some(f));
+        assert_ne!(named.key, resized.key);
     }
 
     #[test]
@@ -2103,6 +3906,9 @@ codec = "h264"
             ..Cell::default()
         };
         let body = Arc::new(crate::aux_layout::RoutedLayout {
+            cell_indices: std::collections::HashMap::new(),
+            feedback: None,
+            sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "news".to_owned(),
             layout: Layout {
                 name: "news".to_owned(),
@@ -2149,6 +3955,7 @@ codec = "h264"
                 background: [16, 128, 128],
             },
             program_lateness: None,
+            cadence: Rational::new(30_000, 1001),
             tick_ns: 0,
             me_layouts: None,
             overlays: Some(crate::aux_overlays::AuxOverlayInputs {
@@ -2239,6 +4046,7 @@ codec = "h264"
             canvas: canvas(),
             layout_canvas: fx::spec(1920, 1080),
             program_lateness: None,
+            cadence: Rational::new(30_000, 1001),
             tick_ns: 0,
             me_layouts: None,
             overlays: Some(crate::aux_overlays::AuxOverlayInputs {
@@ -2270,6 +4078,48 @@ codec = "h264"
                 AuxFeed::new(PictureBus::Layout(LayoutRef::new(Arc::new(body))))
             })
             .collect()
+    }
+
+    #[cfg(feature = "overlay")]
+    #[test]
+    fn clean_first_sibling_supplies_one_render_to_a_flags_bake() {
+        use crate::aux_overlays::tests as fx;
+        let (stores, _keep) = fx::stores(&[], 1920, 1080);
+        let feed = |id: &str, layers| {
+            let mut body = fx::newsone(layers, 1920, 1080);
+            Arc::make_mut(&mut body).id = id.into();
+            AuxFeed::new(PictureBus::Layout(LayoutRef::new(body)))
+        };
+        let clean = feed("clean", multiview_config::LayoutOverlays::none());
+        let flagged = feed(
+            "flags",
+            multiview_config::LayoutOverlays {
+                flags: true,
+                tally: true,
+                ..multiview_config::LayoutOverlays::none()
+            },
+        );
+        let (tx, handle) = spawn_baking(
+            vec![clean.clone(), flagged.clone()],
+            stores,
+            crate::wallclock::WallClockSource::system(),
+        );
+        for i in 0..3 {
+            tx.offer(tick(i));
+            assert!(wait_for(|| flagged
+                .slot
+                .latest
+                .load()
+                .is_some_and(|f| f.tick == i)));
+            let work = flagged.slot.work().unwrap();
+            assert_eq!(work.reused, i + 1);
+            assert_eq!(work.baked, i + 1);
+            assert_ne!(
+                clean.slot.latest.load().unwrap().frame.y_plane(),
+                flagged.slot.latest.load().unwrap().frame.y_plane()
+            );
+        }
+        assert!(!handle.failed.load(Ordering::Acquire));
     }
 
     /// Parallel bakes (overlay builds): two routed layouts with overlays,

@@ -59,6 +59,7 @@ fn routed_feed(bus: &PictureBus) -> RoutedFeed {
         PictureBus::Preview => RoutedFeed::Preview,
         PictureBus::Clean => RoutedFeed::Clean,
         PictureBus::Source(id) => RoutedFeed::Source(id.clone()),
+        PictureBus::Cell(binding) => RoutedFeed::Cell(binding.clone()),
         PictureBus::Layout(layout) => RoutedFeed::Layout(layout.id.clone()),
     }
 }
@@ -74,6 +75,7 @@ fn picture_bus(
         RoutedFeed::Preview => PictureBus::Preview,
         RoutedFeed::Clean => PictureBus::Clean,
         RoutedFeed::Source(id) => PictureBus::Source(id.clone()),
+        RoutedFeed::Cell(binding) => PictureBus::Cell(binding.clone()),
         RoutedFeed::Layout(id) => {
             let body = layout.filter(|b| b.0.id == *id)?;
             PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::clone(&body.0)))
@@ -115,6 +117,7 @@ fn is_identity(
             run_output.base_format.is_none()
         }
         RoutedFeed::Source(id) => tile_passes(id),
+        RoutedFeed::Cell(binding) => tile_passes(&binding.input),
         RoutedFeed::Preview => handle
             .pictures()
             .and_then(|p| p.preview_selection.as_ref())
@@ -184,11 +187,14 @@ fn take_audio(audio: Option<&RoutedAudio>, program_audio: bool) -> Option<AudioC
 /// and the readback's P1 (#342 review M5).
 /// The live-key feed name of `feed` on `run_output`: #342, a routed
 /// source/PVW is encoded at the output's feed format, so its key is
-/// `bus@format`; Program/Clean/a layout stay the bus name.
+/// owner-specific for a cell; Program/Clean/a layout stay the bus name.
 fn feed_key_name(feed: &RoutedFeed, run_output: &crate::output_routing::RunOutput) -> String {
-    let routed = matches!(feed, RoutedFeed::Source(_) | RoutedFeed::Preview);
+    let routed = matches!(
+        feed,
+        RoutedFeed::Source(_) | RoutedFeed::Cell(_) | RoutedFeed::Preview
+    );
     match picture_bus(feed, None).filter(|_| routed) {
-        // Only a source/PVW feed is routed here; it never needs a body.
+        // These single-input feeds never need an aux layout render.
         Some(b) => crate::routing_aux::feed_name(&b, run_output.feed_format),
         None => feed.bus_name(),
     }
@@ -202,14 +208,18 @@ fn carried_by_live_key(
 ) -> bool {
     let bus = feed.bus_name();
     let wanted = feed_key_name(feed, run_output);
-    handle.outputs().iter().enumerate().any(|(i, o)| {
-        o.settings == run_output.settings
-            && feed_key_name(feed, o) == wanted
-            && snapshot.outputs.get(i).is_some_and(|v| v.bus == bus)
-    }) || snapshot
-        .live_keys
-        .iter()
-        .any(|(b, settings)| *b == wanted && *settings == run_output.settings)
+    // A cell's public bus name is unchanged across edits, so only a
+    // matching owner-specific live key proves that this work is reusable.
+    (!matches!(feed, RoutedFeed::Cell(_))
+        && handle.outputs().iter().enumerate().any(|(i, o)| {
+            o.settings == run_output.settings
+                && feed_key_name(feed, o) == wanted
+                && snapshot.outputs.get(i).is_some_and(|v| v.bus == bus)
+        }))
+        || snapshot
+            .live_keys
+            .iter()
+            .any(|(b, settings)| *b == wanted && *settings == run_output.settings)
 }
 
 /// The one passthrough predicate of the plan (#344 D2b), the engine's own:
@@ -252,6 +262,7 @@ const RELAY_CAPACITY: usize = 64;
 /// The [`OutputRouting`] implementation over a run's routing slot.
 pub struct OutputRoutingAdapter {
     slot: OutputRoutingSlot,
+    windows: Option<crate::output_window_registry::WindowSubscriptionSlot>,
     max_encoders: usize,
     outcome_tx: SyncSender<OutputOutcome>,
     outcome_rx: Mutex<Option<Receiver<OutputOutcome>>>,
@@ -273,11 +284,20 @@ impl OutputRoutingAdapter {
         let (outcome_tx, outcome_rx) = std::sync::mpsc::sync_channel(RELAY_CAPACITY);
         Self {
             slot,
+            windows: None,
             max_encoders: DEFAULT_MAX_ENCODERS,
             outcome_tx,
             outcome_rx: Mutex::new(Some(outcome_rx)),
             pumped: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_windows(
+        mut self,
+        windows: Option<crate::output_window_registry::WindowSubscriptionSlot>,
+    ) -> Self {
+        self.windows = windows;
+        self
     }
 
     fn handle(&self) -> Option<Arc<OutputRoutingHandle>> {
@@ -381,7 +401,28 @@ fn engine_take(
     })
 }
 
+#[path = "formatted_return_control.rs"]
+mod returns;
+
 impl OutputRouting for OutputRoutingAdapter {
+    fn plan_return(
+        &self,
+        request: multiview_control::output_routing::ReturnRequest,
+    ) -> Option<Box<dyn multiview_control::output_routing::ReturnOffer>> {
+        returns::plan(&self.slot, request)
+    }
+
+    fn encoded_video(
+        &self,
+    ) -> std::collections::HashMap<String, multiview_control::output_routing::EncodedVideoWork>
+    {
+        self.windows
+            .as_ref()
+            .and_then(|slot| slot.load())
+            .map(|factory| factory.encoded_video())
+            .unwrap_or_default()
+    }
+
     fn plan(&self, output: &str, feed: &RoutedFeed) -> Result<PlanCost, PlanRefusal> {
         let Some(handle) = self.handle() else {
             return Err(PlanRefusal::OutputKindUnroutable);
@@ -435,9 +476,7 @@ impl OutputRouting for OutputRoutingAdapter {
             || carried_by_live_key(&handle, &snapshot, run_output, feed);
         Ok(PlanCost {
             needs_encoder: !shared,
-            sessions_in_use: snapshot
-                .dynamic_encoders_live
-                .saturating_add(snapshot.opens_in_flight),
+            sessions_in_use: handle.sessions_in_use(&snapshot),
             sessions_max: self.max_encoders,
             needs_aux_canvas,
         })
@@ -496,7 +535,10 @@ impl OutputRouting for OutputRoutingAdapter {
                 passthrough,
             });
         }
-        let feed_live = matches!(feed, RoutedFeed::Source(_) | RoutedFeed::Preview) && {
+        let feed_live = matches!(
+            feed,
+            RoutedFeed::Source(_) | RoutedFeed::Cell(_) | RoutedFeed::Preview
+        ) && {
             picture_bus(feed, None).is_some_and(|b| {
                 let name = crate::routing_aux::feed_name(&b, run_output.feed_format);
                 handle.snapshot().live_keys.iter().any(|(n, _)| *n == name)
@@ -519,7 +561,7 @@ impl OutputRouting for OutputRoutingAdapter {
         if view.path.as_deref() == Some("P0") {
             return Some(PlanPath::P0);
         }
-        let feed = RoutedFeed::from_bus_name(&view.bus)?;
+        let feed = RoutedFeed::from_snapshot(&view.bus, view.cells.current.as_ref())?;
         // P1 exactly when the plan would say +0 for this feed (#342 review
         // M5): Program (its base key) or a live key of its own (feed name,
         // settings) carries the output's current bus.
@@ -670,16 +712,73 @@ impl OutputRouting for OutputRoutingAdapter {
         )
     }
 
+    fn history_take_fits(&self, writers: &[(&str, usize)]) -> bool {
+        self.handle()
+            .is_some_and(|handle| handle.history_take_fits(writers))
+    }
+
+    fn history_edit_fits(&self, id: &str, bytes: usize) -> bool {
+        self.handle()
+            .is_none_or(|handle| handle.history_edit_fits(id, bytes))
+    }
+
     fn layout_changed(&self, id: &str, body: Option<LayoutBody>) -> bool {
+        self.layout_changed_with_cells(id, body, Vec::new())
+    }
+
+    fn layout_changed_with_cells(
+        &self,
+        id: &str,
+        body: Option<LayoutBody>,
+        cells: Vec<(String, multiview_control::output_routing::CellBinding)>,
+    ) -> bool {
         // No run: nothing composes the layout, nothing to tell.
         let Some(handle) = self.handle() else {
             return true;
         };
         let change = match body {
-            Some(body) if body.0.id == id => crate::output_routing::LayoutChange::Edited(
-                crate::routing_aux::LayoutRef::new(Arc::clone(&body.0)),
-            ),
+            Some(body) if body.0.id == id => {
+                let layout = crate::routing_aux::LayoutRef::new(Arc::clone(&body.0));
+                let targets: Vec<_> = cells
+                    .into_iter()
+                    .filter_map(|(output, binding)| {
+                        let resolved = body.0.cell_binding(&binding.address)?;
+                        if resolved != binding || resolved.revision != binding.revision {
+                            return None;
+                        }
+                        Some((handle.index_of(&output)?, resolved))
+                    })
+                    .collect();
+                if targets.is_empty() {
+                    crate::output_routing::LayoutChange::Edited(layout)
+                } else {
+                    crate::output_routing::LayoutChange::WithCells(layout, targets.into())
+                }
+            }
             Some(_) => return false,
+            None if !cells.is_empty() => {
+                let revision = cells.first().map_or(0, |(_, b)| b.revision);
+                if revision == 0
+                    || cells.iter().any(|(_, b)| {
+                        b.address.layout != id
+                            || b.revision != revision
+                            || b.input.is_empty()
+                            || b.input.starts_with("layout:")
+                            || b.input.starts_with("bus:")
+                    })
+                {
+                    return false;
+                }
+                let targets: Vec<_> = cells
+                    .into_iter()
+                    .filter_map(|(output, binding)| Some((handle.index_of(&output)?, binding)))
+                    .collect();
+                crate::output_routing::LayoutChange::CellsOnly {
+                    id: id.to_owned(),
+                    revision,
+                    targets: targets.into(),
+                }
+            }
             None => crate::output_routing::LayoutChange::Removed {
                 id: id.to_owned(),
                 revision: crate::output_routing::next_layout_revision(),
@@ -717,10 +816,6 @@ impl OutputRouting for OutputRoutingAdapter {
         let handle = self.handle().ok_or(TakeSubmitError::Busy)?;
         let mut members = Vec::with_capacity(set.members.len());
         for member in set.members {
-            // A set member always moves video (audio rides the video move).
-            if member.video.is_none() {
-                return Err(TakeSubmitError::Unroutable);
-            }
             members.push(engine_take(&handle, member)?);
         }
         handle
@@ -764,49 +859,24 @@ impl OutputRouting for OutputRoutingAdapter {
     }
 
     fn snapshot(&self) -> Option<RoutingLive> {
-        let handle = self.handle()?;
-        let snapshot = handle.snapshot();
-        let mut outputs = HashMap::new();
-        for (run_output, view) in handle.outputs().iter().zip(&snapshot.outputs) {
-            if let Some(id) = &run_output.id {
-                outputs.insert(
-                    id.clone(),
-                    OutputLive {
-                        bus: view.bus.clone(),
-                        since_tick: view.since_tick,
-                        pending: view.pending.as_ref().map(|p| (p.bus.clone(), p.held_ticks)),
-                        degraded: view.degraded,
-                        audio: run_output.program_audio.then(|| view.audio.clone()),
-                        pending_audio: view.pending.as_ref().and_then(|p| p.audio.clone()),
-                        private_audio: view.private_audio,
-                    },
-                );
-            }
-        }
-        Some(RoutingLive {
-            outputs,
-            encoders: snapshot.video_keys,
-            sessions_in_use: snapshot
-                .dynamic_encoders_live
-                .saturating_add(snapshot.opens_in_flight),
-            sessions_max: self.max_encoders,
-            dropped_ticks: snapshot.dropped_aux_ticks,
-            passthrough: {
-                let p = snapshot.passthrough;
-                multiview_control::output_routing::PassthroughTotals {
-                    keys: p.keys_live,
-                    aus: p.aus,
-                    repeats: p.repeats,
-                    drift_drops: p.drift_drops,
-                    stalls: p.stalls,
-                    slate_ticks: p.slate_ticks,
-                    bridges: p.bridges,
-                    bridges_refused: p.bridges_refused,
-                }
-            },
-        })
+        self.snapshot_with_work(None)
     }
 
+    fn snapshot_with_work(
+        &self,
+        work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
+    ) -> Option<RoutingLive> {
+        self.read_snapshot(work, None, None, false)
+    }
+
+    fn snapshot_for_fabric(
+        &self,
+        work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
+        track_inputs: Option<&mut HashMap<String, String>>,
+        formatted: Option<&mut HashMap<String, multiview_control::output_routing::FormattedVideo>>,
+    ) -> Option<RoutingLive> {
+        self.read_snapshot(work, track_inputs, formatted, true)
+    }
     /// Slice F part F2: re-point the output's subtitle route table (RCU,
     /// wait-free for the off-clock sampler, no channel), under the run's
     /// subtitle gate: a run that ended, is tearing down, whose consumer
@@ -833,6 +903,86 @@ impl OutputRouting for OutputRoutingAdapter {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+}
+
+impl OutputRoutingAdapter {
+    fn read_snapshot(
+        &self,
+        mut work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
+        mut track_inputs: Option<&mut HashMap<String, String>>,
+        mut formatted: Option<
+            &mut HashMap<String, multiview_control::output_routing::FormattedVideo>,
+        >,
+        fabric: bool,
+    ) -> Option<RoutingLive> {
+        let handle = self.handle()?;
+        let snapshot = handle.snapshot();
+        let mut outputs = HashMap::new();
+        for (run_output, view) in handle.outputs().iter().zip(&snapshot.outputs) {
+            if let Some(id) = &run_output.id {
+                if let (Some(inputs), Some(input)) =
+                    (track_inputs.as_deref_mut(), &view.settled_track_input)
+                {
+                    if run_output.program_audio {
+                        inputs.insert(id.clone(), input.clone());
+                    }
+                }
+                if let Some(samples) = formatted.as_deref_mut() {
+                    if let Some(sample) = view
+                        .formatted
+                        .sample()
+                        .filter(|v| v.tick >= view.since_tick)
+                    {
+                        samples.insert(id.clone(), sample);
+                    }
+                }
+                if let Some(samples) = work.as_deref_mut() {
+                    if let Some(sample) = view.work_slot.sample() {
+                        samples.insert(id.clone(), sample);
+                    }
+                }
+                outputs.insert(
+                    id.clone(),
+                    OutputLive {
+                        cells: view.cells.clone(),
+                        bus: view.bus.clone(),
+                        since_tick: view.since_tick,
+                        pending: view.pending.as_ref().map(|p| (p.bus.clone(), p.held_ticks)),
+                        degraded: view.degraded,
+                        audio: run_output.program_audio.then(|| {
+                            if fabric {
+                                view.fabric_audio().to_owned()
+                            } else {
+                                view.audio.clone()
+                            }
+                        }),
+                        pending_audio: view.pending.as_ref().and_then(|p| p.audio.clone()),
+                        private_audio: view.private_audio,
+                    },
+                );
+            }
+        }
+        Some(RoutingLive {
+            outputs,
+            encoders: snapshot.video_keys,
+            sessions_in_use: handle.sessions_in_use(&snapshot),
+            sessions_max: self.max_encoders,
+            dropped_ticks: snapshot.dropped_aux_ticks,
+            passthrough: {
+                let p = snapshot.passthrough;
+                multiview_control::output_routing::PassthroughTotals {
+                    keys: p.keys_live,
+                    aus: p.aus,
+                    repeats: p.repeats,
+                    drift_drops: p.drift_drops,
+                    stalls: p.stalls,
+                    slate_ticks: p.slate_ticks,
+                    bridges: p.bridges,
+                    bridges_refused: p.bridges_refused,
+                }
+            },
+        })
     }
 }
 
@@ -880,6 +1030,15 @@ fn audio_cost_following(
     let bus = video.map_or_else(|| view.bus.clone(), RoutedFeed::bus_name);
     let carried = match follow_label {
         Some(label) if choice == "follow" => label.to_owned(),
+        // With no replacement layout attribute, preserve the known current
+        // resolved label rather than guessing that all aux feeds carry Program.
+        None if choice == "follow"
+            && view.audio_choice == "follow"
+            && bus == view.bus
+            && bus.starts_with("aux:") =>
+        {
+            view.audio.clone()
+        }
         _ => carried_label(&choice, &bus),
     };
     let changes = carried != view.audio;
@@ -989,6 +1148,11 @@ mod tests {
         private: bool,
     ) -> crate::output_routing::OutputRouteView {
         crate::output_routing::OutputRouteView {
+            cells: multiview_control::output_routing::CellOwners::default(),
+            formatted: crate::output_routing::FormattedTap::default(),
+            work_slot: crate::output_routing::WorkSlot::default(),
+            audio_settled: true,
+            settled_track_input: None,
             bus: bus.to_owned(),
             key: String::new(),
             since_tick: 0,

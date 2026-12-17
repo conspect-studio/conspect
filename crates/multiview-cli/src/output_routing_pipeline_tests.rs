@@ -16,6 +16,155 @@ use super::{OutputRoutingSlot, OutputTake, RoutingSnapshot, TakeOutcome, TakeRes
 use crate::pipeline::{Pipeline, SendPolicy, StreamTestParams, TestSinkOutcome, TestSinkRunner};
 use crate::routing_aux::PictureBus;
 
+#[test]
+fn independent_output_audio_wakes_only_audio_and_releases_after_the_fade() {
+    let run = cold_audio_take("route_pcm", false);
+    assert_eq!(run.outputs[0], run.outputs[1]);
+}
+
+#[test]
+fn linked_cell_take_wakes_both_rails_until_audio_breaks_away() {
+    let run = cold_audio_take("route_av", true);
+    assert_eq!(pts_of(&run.outputs[0]), pts_of(&run.outputs[1]));
+}
+
+fn cold_audio_take(prefix: &'static str, linked: bool) -> Run {
+    use multiview_engine::Rails;
+    let template = format!("{AUDIO_CONFIG}\n[[sources]]\nid = \"@_idle\"\nkind = \"bars\"\nactivation = \"on_demand\"\n");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = drive_prepared(
+        &template,
+        true,
+        false,
+        prefix,
+        210,
+        move |pipeline| {
+            pipeline.enable_program_audio();
+            tx.send(pipeline.demand()).unwrap();
+        },
+        move |slot| {
+            let manager = rx.recv().unwrap();
+            let handle = wait_for("routing", Duration::from_secs(10), || slot.load());
+            let outcomes = handle.outcomes().unwrap();
+            let id = format!("{prefix}_idle");
+            let id = id.as_str();
+            let take_audio = |op: &str, bus, choice| {
+                handle
+                    .try_take(OutputTake {
+                        operation_id: op.into(),
+                        output_index: 1,
+                        bus,
+                        audio: Some(choice),
+                        principal: "operator".into(),
+                    })
+                    .unwrap();
+                let outcome = wait_for(op, Duration::from_secs(6), || outcomes.try_recv().ok());
+                assert_eq!(outcome.outcome, TakeResult::Applied);
+            };
+            wait_ticks(&handle, 10);
+            assert_eq!(manager.status(id).consumers, Vec::new());
+            if linked {
+                let bus = PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                    revision: super::next_layout_revision(),
+                    address: Arc::new(multiview_config::CellFeed {
+                        layout: "aux".into(),
+                        cell: "left".into(),
+                    }),
+                    input: id.into(),
+                });
+                take_audio("linked", Some(bus), super::AudioChoice::Follow);
+            } else {
+                take_audio("audio-only", None, super::AudioChoice::Source(id.into()));
+            }
+            wait_ticks(&handle, 50);
+            assert_eq!(
+                manager.status(id).wanted,
+                if linked { Rails::ALL } else { Rails::AUDIO }
+            );
+            assert_eq!(
+                manager.status(id).consumers.len(),
+                if linked { 2 } else { 1 }
+            );
+            take_audio("back", None, super::AudioChoice::Program);
+            wait_for("released", Duration::from_secs(3), || {
+                (!manager.status(id).wanted.audio).then_some(())
+            });
+            assert_eq!(manager.status(id).wanted.video, linked);
+            assert_eq!(manager.status(id).consumers.len(), usize::from(linked));
+        },
+    );
+    assert_eq!(pts_of(&run.outputs[0]), (0..210).collect::<Vec<_>>());
+    let peak = |output: usize| {
+        decode_audio(&run.audio[output])
+            .iter()
+            .map(|(_, samples)| rms(samples))
+            .fold(0.0_f32, f32::max)
+    };
+    assert!(peak(0) < 0.001, "the new strip must not leak into Program");
+    assert!(
+        peak(1) > 0.02,
+        "the selected output carries real tone, not just a lease"
+    );
+    for packets in &run.audio {
+        assert!(packets.len() > 300);
+        assert!(decode_audio(&packets[packets.len() - 10..])
+            .iter()
+            .skip(2)
+            .all(|(_, samples)| rms(samples) < 0.001));
+        assert!(packets
+            .windows(2)
+            .all(|pair| pair[1].pts().unwrap() - pair[0].pts().unwrap() == 1024));
+    }
+    run
+}
+
+#[test]
+fn a_cell_take_wakes_an_idle_owner_without_a_program_placement() {
+    const TICKS: u64 = 250;
+    let template = format!(
+        "{CONFIG}\n[[sources]]\nid = \"@_idle\"\nkind = \"test\"\nactivation = \"on_demand\"\n"
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = drive_prepared(
+        &template,
+        false,
+        false,
+        "route_wake",
+        TICKS,
+        move |pipeline| {
+            tx.send(pipeline.demand()).unwrap();
+        },
+        move |slot| {
+            let manager = rx.recv().unwrap();
+            let handle = wait_for("routing", Duration::from_secs(10), || slot.load());
+            let outcomes = handle.outcomes().unwrap();
+            let id = "route_wake_idle";
+            assert_eq!(manager.status(id).consumers, Vec::new());
+            let bus = PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                revision: super::next_layout_revision(),
+                address: Arc::new(multiview_config::CellFeed {
+                    layout: "aux".into(),
+                    cell: "left".into(),
+                }),
+                input: id.into(),
+            });
+            handle.try_take(take("wake", 1, bus)).unwrap();
+            let result = wait_for("take", Duration::from_secs(8), || outcomes.try_recv().ok());
+            assert_eq!(result.outcome, TakeResult::Applied);
+            let status = manager.status(id);
+            assert!(status
+                .consumers
+                .iter()
+                .any(|h| h.class.as_str() == "video_route"));
+            assert_eq!(status.wanted, multiview_engine::Rails::VIDEO);
+        },
+    );
+    let expected = (0..i64::try_from(TICKS).unwrap()).collect::<Vec<_>>();
+    for packets in &run.outputs {
+        assert_eq!(pts_of(packets), expected);
+    }
+}
+
 /// Two sources (both bound so both run), two HLS outputs with identical
 /// settings: ONE Program encoder key serves both. `@` is replaced by a
 /// per-test prefix: synthetic-source lifecycles are fenced per source id
@@ -296,6 +445,24 @@ where
             .unwrap()
             .expect("the document declares an M/E");
     }
+    drive_built(
+        pipeline,
+        ticks,
+        outputs,
+        (policy, shed_at),
+        keep_video || template.contains("# keep-video"),
+        control,
+    )
+}
+
+fn drive_built(
+    mut pipeline: Pipeline,
+    ticks: u64,
+    outputs: usize,
+    (policy, shed_at): (SendPolicy, Option<u64>),
+    keep_video: bool,
+    control: impl FnOnce(OutputRoutingSlot) + Send + 'static,
+) -> Run {
     let rendition_configs = pipeline.rendition_config_count();
     let slot = pipeline.output_routing();
     let seen: Vec<Seen> = (0..outputs)
@@ -312,7 +479,7 @@ where
         .zip(&seen_audio)
         .zip(&seen_video)
         .map(|((s, a), v)| {
-            if keep_video || template.contains("# keep-video") {
+            if keep_video {
                 recorder_with_video(Arc::clone(s), Arc::clone(a), Some(Arc::clone(v)))
             } else {
                 recorder(Arc::clone(s), Arc::clone(a))
@@ -1221,6 +1388,92 @@ fn decode_size(packets: &[multiview_ffmpeg::EncodedPacket]) -> Option<(u32, u32)
         .then(|| (frame.width(), frame.height()))
 }
 
+fn assert_reset_tap(handle: &super::OutputRoutingHandle, shared: &super::FormattedTap) {
+    let changed = wait_for("landed reset input", Duration::from_secs(5), || {
+        let snapshot = handle.snapshot();
+        let tap = &snapshot.outputs[1].formatted;
+        (tap != shared).then(|| tap.sample()).flatten()
+    });
+    assert_eq!((changed.width, changed.height), (32, 64));
+    assert_eq!(&handle.snapshot().outputs[0].formatted, shared);
+}
+
+#[test]
+fn preencode_request_returns_real_converted_worker_picture() {
+    let run = drive_full(
+        MIXED_FORMAT_CONFIG,
+        false,
+        false,
+        "route_preencode_picture",
+        35,
+        |slot| {
+            let handle = wait_for("routing", Duration::from_secs(10), || slot.load());
+            let tap = wait_for("formatted worker", Duration::from_secs(5), || {
+                let routes = handle.snapshot();
+                let tap = &routes.outputs[1].formatted;
+                tap.sample().map(|_| tap.clone())
+            });
+            let request = tap.request_picture().expect("idle worker");
+            let (tick, picture) = wait_for("converted submission", Duration::from_secs(5), || {
+                request.picture()
+            });
+            assert_eq!((picture.width(), picture.height()), (32, 64));
+            assert_eq!(handle.snapshot().outputs[1].formatted, tap);
+            let latest = wait_for("stable submission meter", Duration::from_secs(5), || {
+                tap.sample()
+            });
+            assert!(latest.tick >= tick);
+        },
+    );
+    assert_eq!(run.frames, 35);
+}
+
+#[test]
+fn formatted_taps_follow_real_encoder_input_and_retire_with_workers() {
+    use multiview_control::output_routing::OutputRouting;
+    let run = drive_full(
+        MIXED_FORMAT_CONFIG,
+        false,
+        false,
+        "route_preencode",
+        35,
+        |slot| {
+            let handle = wait_for("routing", Duration::from_secs(10), || slot.load());
+            let (a, b) = wait_for("both pre-encode surfaces", Duration::from_secs(5), || {
+                let routes = handle.snapshot();
+                Some((
+                    routes.outputs[0].formatted.sample()?,
+                    routes.outputs[1].formatted.sample()?,
+                ))
+            });
+            assert_eq!((a.width, a.height), (64, 64));
+            assert_eq!((b.width, b.height), (32, 64));
+            assert_eq!(a.submitted, a.tick + 1);
+            assert_eq!(b.submitted, b.tick + 1);
+            let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
+            let widths = wait_for(
+                "formatted readback by output id",
+                Duration::from_secs(5),
+                || {
+                    let mut samples = std::collections::HashMap::new();
+                    adapter.snapshot_for_fabric(None, None, Some(&mut samples))?;
+                    Some((
+                        samples.get("test-sink-0")?.width,
+                        samples.get("test-sink-1")?.width,
+                    ))
+                },
+            );
+            assert_eq!(widths, (64, 32));
+        },
+    );
+    assert_eq!(run.frames, 35);
+    assert!(run
+        .final_snapshot
+        .outputs
+        .iter()
+        .all(|v| v.formatted.sample().is_none()));
+}
+
 #[test]
 fn outputs_at_one_format_share_a_base_encoder_at_that_size() {
     const TICKS: u64 = 30;
@@ -1419,6 +1672,55 @@ fn boot_config(feed_source: &str) -> String {
     format!(
         "{CONFIG}\n[[sources]]\nid = \"@_never\"\nkind = \"file\"\npath = \"/nonexistent/multiview-routing-e2e/@/never.ts\"\n[[routing.output]]\noutput = \"out1\"\nvideo = {{ source = \"{feed_source}\" }}\n"
     )
+}
+
+#[test]
+fn boot_cell_uses_accepted_instance_and_keeps_program_and_routed_pts_contiguous() {
+    const TICKS: u64 = 180;
+    let text = format!("{CONFIG}\n[[routing.output]]\noutput = \"out1\"\nvideo = {{ cell = {{ layout = \"wall\", cell = \"spot\" }} }}\n");
+    let config =
+        multiview_config::MultiviewConfig::load_from_toml(&text.replace('@', "cellboot")).unwrap();
+    let layout = |input: &str| multiview_control::repository::Layout {
+        id: "wall".into(),
+        name: "Saved instance".into(),
+        body: serde_json::json!({"canvas":{"width":640,"height":360,"fps":"30000/1001"},"layout":{"kind":"grid", "columns":["1fr"], "rows":["1fr"], "areas":["first"]},
+            "cells":[{"id":"spot","area":"first", "source":{"input_id":input}}]}),
+    };
+    assert!(Pipeline::build_with_library(&config, None, &[layout("gone")]).is_err());
+    let mut pipeline =
+        Pipeline::build_with_library(&config, None, &[layout("cellboot_b")]).unwrap();
+    pipeline.address_boot_feeds_to_test_sinks(&config);
+    let run = drive_built(
+        pipeline,
+        TICKS,
+        2,
+        (SendPolicy::BlockForExact, None),
+        false,
+        |slot| {
+            let handle = wait_for("boot route", Duration::from_secs(10), || slot.load());
+            let outcomes = handle.outcomes().unwrap();
+            let outcome = outcomes
+                .recv_timeout(Duration::from_secs(10))
+                .expect("boot take issued");
+            assert_eq!(outcome.outcome, TakeResult::Applied, "{outcome:?}");
+            assert_eq!(outcome.output_index, 1);
+            // Inspect while on air: shutdown retires the dynamic key.
+            let snapshot = wait_for("boot cell on air", Duration::from_secs(2), || {
+                let s = handle.snapshot();
+                s.outputs[1].cells.current.is_some().then_some(s)
+            });
+            assert_eq!(snapshot.outputs[0].bus, "program");
+            let owner = snapshot.outputs[1].cells.current.as_ref().unwrap();
+            assert_eq!(owner.input, "cellboot_b");
+            assert_eq!(owner.address.cell, "spot");
+            assert!(owner.revision > 0);
+        },
+    );
+    assert_eq!(run.final_snapshot.boot_takes_given_up, 0);
+    let expected: Vec<_> = (0..i64::try_from(TICKS).unwrap()).collect();
+    for output in &run.outputs {
+        assert_eq!(pts_of(output), expected);
+    }
 }
 
 /// #329 F1(b): a run whose config persists `out1 = { source = X }` comes up
@@ -1925,6 +2227,9 @@ fn two_cell_layout(prefix: &str, order: [&str; 2]) -> PictureBus {
     };
     PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::new(
         crate::aux_layout::RoutedLayout {
+            cell_indices: std::collections::HashMap::new(),
+            feedback: None,
+            sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: "swapped".to_owned(),
             slates: vec![multiview_config::FailoverSlate::Black; 2],
             audio: multiview_config::LayoutAudio::default(),
@@ -2339,6 +2644,8 @@ fn a_live_reformat_resets_one_output_and_leaves_the_other_untouched() {
                 (handle.snapshot().video_keys > 0).then_some(())
             });
             wait_ticks(&handle, 600 / 40);
+            let initial = handle.snapshot();
+            assert_eq!(initial.outputs[0].formatted, initial.outputs[1].formatted);
             let cover = crate::routing_aux::AuxFormat::new(
                 32,
                 64,
@@ -2367,6 +2674,7 @@ fn a_live_reformat_resets_one_output_and_leaves_the_other_untouched() {
             });
             assert_eq!(o.operation_id, "rf");
             assert_eq!(o.outcome, TakeResult::ResetApplied, "{o:?}");
+            assert_reset_tap(&handle, &initial.outputs[0].formatted);
             *record.lock().unwrap() = Some(o.tick);
         },
     );
@@ -2572,6 +2880,9 @@ fn overlay_layout(prefix: &str, id: &str) -> PictureBus {
     };
     PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::new(
         crate::aux_layout::RoutedLayout {
+            cell_indices: std::collections::HashMap::new(),
+            feedback: None,
+            sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: id.to_owned(),
             slates: vec![multiview_config::FailoverSlate::Black; 2],
             audio: multiview_config::LayoutAudio::default(),

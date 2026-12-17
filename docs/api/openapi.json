@@ -562,6 +562,319 @@
         }
       }
     },
+    "/api/v1/buses": {
+      "get": {
+        "tags": [
+          "patch"
+        ],
+        "summary": "Discover authorized addresses. `selectable` is specifically for layout video bindings.",
+        "operationId": "inventory",
+        "responses": {
+          "200": {
+            "description": "Bus addresses, labels, visible consumers and cell compatibility",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BusInventory"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Read access required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/buses/returns": {
+      "post": {
+        "tags": [
+          "patch"
+        ],
+        "summary": "Submit a reviewed hot return. An acceptance is queued, not delivery.",
+        "operationId": "apply_formatted_return",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "Quoted review from the plan",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Unique submission key; retries retained five minutes after release",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReturnPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued or replayed operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReturnStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires unrestricted operator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicting retry",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Plan changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unavailable selection, disabled or missing key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing review",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Output take rate limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Lease or engine capacity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/buses/returns/plan": {
+      "post": {
+        "tags": [
+          "patch"
+        ],
+        "summary": "Inspect a delayed video-only return into an empty routed wall cell. No take or reservation.",
+        "operationId": "plan_formatted_return",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReturnPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Observed pre-encode input and detached history cost",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReturnPlan"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Missing output or transitive source grant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unavailable return or incompatible wall",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/buses/returns/{id}": {
+      "get": {
+        "tags": [
+          "patch"
+        ],
+        "summary": "Read a temporary return submitted by this key.",
+        "operationId": "formatted_return_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReturnStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires unrestricted operator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such operation for this key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "patch"
+        ],
+        "summary": "Release the lease. Previous encoded pictures and in-flight packets are not flushed.",
+        "operationId": "cancel_formatted_return",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Released operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReturnStatus"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Requires unrestricted operator",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such operation for this key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/cast/config": {
       "get": {
         "tags": [
@@ -5851,6 +6164,16 @@
               }
             }
           },
+          "409": {
+            "description": "Cannot admit the shared frame store for the routed layout. No edit was committed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "412": {
             "description": "If-Match precondition failed.",
             "content": {
@@ -5998,6 +6321,237 @@
             "description": "If-Match precondition failed.",
             "content": {
               "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/layouts/{id}/bindings": {
+      "patch": {
+        "tags": [
+          "layouts"
+        ],
+        "summary": "Class 1: change cell inputs together without resubmitting geometry. Routed\ninstances follow the committed edit live; this does not take an idle layout.",
+        "operationId": "rebind",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Layout instance",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "Current layout ETag",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindingPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Updated layout revision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Layout"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient layout, binding or on-air access",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Layout not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Live frame store unavailable; no changes committed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Layout changed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid cell bindings",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/layouts/{id}/instances/{instance}": {
+      "post": {
+        "tags": [
+          "layouts"
+        ],
+        "summary": "Snapshot the template and replace all bindings in one desired-state transaction. Never takes to air.",
+        "operationId": "instantiate",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Template",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "instance",
+            "in": "path",
+            "description": "New layout",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "Template ETag",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Instance"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Independent layout instance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Layout"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient layout or binding access",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Template not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Instance already exists",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Template changed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid cell bindings",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
@@ -9093,6 +9647,14 @@
         "responses": {
           "200": {
             "description": "The plan: a `PatchPlan`, or for an atomic set of two or more destinations a `SetPlan` that adds `set: {new_encoders, fits}` (#308).",
+            "headers": {
+              "X-Cell-Plan": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Present for resolved cell crosspoints. Echo this opaque value on take to check the reviewed selection and bindings. It neither grants access nor reserves capacity."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -9170,6 +9732,18 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "X-Cell-Plan",
+            "in": "header",
+            "description": "Echo once from POST /patch/plan to require the same crosspoints and cell owners. Omit for an unconditional binding read.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -9217,6 +9791,16 @@
             "description": "`conflict` (the Idempotency-Key was first used for another body: an output take's other output or feed, a set's other crosspoints; nothing enqueued), `on-air-protected` (the input on Program under `protect`, or the Program/Preview input during an AUTO), `switcher-unavailable`, `routing-unavailable`, `switcher-required`, `output-kind-unroutable`, `capacity` (a set's new encoders exceed the caller's per-principal cap or the global sessions; also: a mixer input's `{layout}` would be the fifth stored layout registered as an M/E source, or a source it shows cannot be leased; the key is released), `layout-changed` (a mixer input's `{layout}` was edited or deleted while this request was in flight; the key is released, retry), `aux-capacity` (no free layout canvas), or no source lease.",
             "content": {
               "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "cell-plan-changed: the supplied review value is duplicated or no longer matches. Plan and review again before taking.",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
@@ -11533,6 +12117,14 @@
         "responses": {
           "200": {
             "description": "The patch plan of the salvo's crosspoints (as `POST /patch/plan`): a `PatchPlan`, or a `SetPlan` with `set: {new_encoders, fits}` for two or more destinations.",
+            "headers": {
+              "X-Cell-Plan": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Present for resolved cell crosspoints. Echo this opaque value on salvo take to check the saved salvo and bindings. It neither grants access nor reserves capacity."
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -11632,6 +12224,18 @@
                 "null"
               ]
             }
+          },
+          {
+            "name": "X-Cell-Plan",
+            "in": "header",
+            "description": "Echo once from this salvo's plan to check the saved salvo and resolved cell bindings. Omit for an unconditional binding read.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {
@@ -11679,6 +12283,16 @@
             "description": "A patch salvo: as `POST /patch/take` (`conflict`, `capacity`, `on-air-protected`, ...).",
             "content": {
               "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "cell-plan-changed: the supplied review value is duplicated or no longer matches. Plan and review the salvo again.",
+            "content": {
+              "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 }
@@ -16271,6 +16885,28 @@
           }
         }
       },
+      "BindingPatch": {
+        "type": "object",
+        "required": [
+          "bindings"
+        ],
+        "properties": {
+          "bindings": {
+            "type": "object",
+            "additionalProperties": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/Bus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "BitColorDoc": {
         "type": "object",
         "description": "`OpenAPI` mirror of [`multiview_config::BitColor`].",
@@ -16641,6 +17277,116 @@
           "24h",
           "7d"
         ]
+      },
+      "Bus": {
+        "type": "object",
+        "description": "Wire address. Physical placement and transient frame generations never affect this key.",
+        "required": [
+          "node",
+          "producer",
+          "plane"
+        ],
+        "properties": {
+          "node": {
+            "type": "string",
+            "description": "Origin namespace; `local` is relative to this engine."
+          },
+          "plane": {
+            "$ref": "#/components/schemas/Plane",
+            "description": "Stream family."
+          },
+          "producer": {
+            "$ref": "#/components/schemas/Producer",
+            "description": "Signal owner."
+          },
+          "tap": {
+            "$ref": "#/components/schemas/Tap",
+            "description": "Stage of this track."
+          },
+          "track": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "None selects the default track of this family."
+          }
+        },
+        "additionalProperties": false
+      },
+      "BusEntry": {
+        "type": "object",
+        "required": [
+          "address",
+          "label",
+          "consumers",
+          "selectable"
+        ],
+        "properties": {
+          "address": {
+            "$ref": "#/components/schemas/Bus"
+          },
+          "consumers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Bus"
+            },
+            "uniqueItems": true
+          },
+          "encoded": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EncodedVideoWork",
+                "description": "Run totals at the physical video offer boundary, not sink delivery."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "formatted": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FormattedVideo",
+                "description": "Actual shared worker input, after output sizing and before compression."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "selectable": {
+            "type": "boolean",
+            "description": "True if this address may be used for a layout video binding."
+          },
+          "work": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PictureWork",
+                "description": "Shared auxiliary feed totals, not additive across outputs."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "BusInventory": {
+        "type": "object",
+        "required": [
+          "buses"
+        ],
+        "properties": {
+          "buses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BusEntry"
+            }
+          }
+        }
       },
       "BusSourceDoc": {
         "oneOf": [
@@ -18633,6 +19379,42 @@
           "GPL"
         ]
       },
+      "EncodedVideoWork": {
+        "type": "object",
+        "description": "Actual video offered at the physical output's complete-window boundary.\nRun totals span route changes, not a sink acknowledgement or additive cost.",
+        "required": [
+          "windows",
+          "packets",
+          "bytes",
+          "keyframes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Encoded video payload bytes, excluding container overhead.",
+            "minimum": 0
+          },
+          "keyframes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Video packets marked as keyframes.",
+            "minimum": 0
+          },
+          "packets": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Non-empty video packets.",
+            "minimum": 0
+          },
+          "windows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Windows with at least one non-empty video payload.",
+            "minimum": 0
+          }
+        }
+      },
       "EnforcementLevelDoc": {
         "type": "string",
         "description": "`OpenAPI` mirror of [`multiview_licence::EnforcementLevel`].\n\nSerde-equivalent: a unit enum rendered `kebab-case`. Every level keeps a\nrunning program **on air** (ADR-0050 §6.3, invariant #1) — enforcement is\ndata the surface renders, never a control-flow decision.",
@@ -18996,6 +19778,42 @@
           }
         }
       },
+      "FormattedVideo": {
+        "type": "object",
+        "description": "Last successful NV12 input to a rendition, after fit and gap fill. Totals\nbelong to the worker, not the output or the current selection.",
+        "required": [
+          "tick",
+          "width",
+          "height",
+          "submitted"
+        ],
+        "properties": {
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Surface height in pixels.",
+            "minimum": 0
+          },
+          "submitted": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Successful submissions, including holds and encoder delay.",
+            "minimum": 0
+          },
+          "tick": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Output clock index submitted to the encoder.",
+            "minimum": 0
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Surface width in pixels.",
+            "minimum": 0
+          }
+        }
+      },
       "FrameCounter": {
         "type": "string",
         "description": "Which presented-frame counter the receiver's stall watchdog uses.",
@@ -19003,6 +19821,75 @@
           "rvfc",
           "quality"
         ]
+      },
+      "FrameStoreCost": {
+        "type": "object",
+        "description": "Requested clean history, not incremental memory or a reservation. Counts\neach requested layout once regardless of the number of outputs or taps.",
+        "required": [
+          "bytes",
+          "fits"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "description": "Requested payload including writer spares. Excludes unrequested layouts.",
+            "minimum": 0
+          },
+          "fits": {
+            "type": "boolean",
+            "description": "Peak overlap with live work fits the worker at plan time."
+          }
+        }
+      },
+      "FrameStoreWork": {
+        "type": "object",
+        "description": "Measured payload and activity of one shared clean writer since its last\nreset, before overlays. A tick may have many reads but at most one copy.",
+        "required": [
+          "reserved_bytes",
+          "copied_bytes",
+          "reused",
+          "missing_reads",
+          "exhausted",
+          "incompatible"
+        ],
+        "properties": {
+          "copied_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Actual bytes copied into the detached pool.",
+            "minimum": 0
+          },
+          "exhausted": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Commits lost because all writer buffers were in use.",
+            "minimum": 0
+          },
+          "incompatible": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Commits rejected because the source format differed.",
+            "minimum": 0
+          },
+          "missing_reads": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Per-cell reads without a picture, including startup and skipped ticks.",
+            "minimum": 0
+          },
+          "reserved_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Allocated NV12 payload including the writer spare.",
+            "minimum": 0
+          },
+          "reused": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unchanged publications committed without copying.",
+            "minimum": 0
+          }
+        }
       },
       "FreshnessDoc": {
         "type": "object",
@@ -19425,6 +20312,32 @@
             "minimum": 0
           }
         }
+      },
+      "Instance": {
+        "type": "object",
+        "required": [
+          "name",
+          "bindings"
+        ],
+        "properties": {
+          "bindings": {
+            "type": "object",
+            "additionalProperties": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/Bus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "IptvConfigDoc": {
         "type": "object",
@@ -22990,7 +23903,7 @@
           },
           "fits": {
             "type": "boolean",
-            "description": "Whether the take fits the encoder budget now."
+            "description": "Whether the take fits the encoder and frame-store budgets now."
           },
           "follow_audio": {
             "type": [
@@ -22998,6 +23911,17 @@
               "null"
             ],
             "description": "The audio the output carries on this video feed when its audio\nfollows: `program` (the mix), `source` (the source's own), `preview`\n(the PVW source's) or `none` (silence). A layout carries its `audio`\nattribute: the mix by default, `none`, or one cell's `source`."
+          },
+          "history": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FrameStoreCost",
+                "description": "Shared frame store required by a delayed layout."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "new_aux_canvases": {
             "type": "integer",
@@ -23027,7 +23951,7 @@
           },
           "type": {
             "type": "string",
-            "description": "`capacity` | `unknown-feed` | `switcher-required` |\n`output-kind-unroutable` | `audio-unsupported` | `layout-not-admissible`\n| `aux-capacity`."
+            "description": "`capacity` | `unknown-feed` | `switcher-required` |\n`output-kind-unroutable` | `audio-unsupported` | `layout-not-admissible`\n| `aux-capacity` | `frame-store-capacity`."
           }
         }
       },
@@ -23483,7 +24407,7 @@
           },
           "source": {
             "type": "object",
-            "description": "A mixer input: `{\"source\": id}`, `{\"layout\": id}` (a stored layout as\nan M/E source, #307: Read on it AND on every source its cells bind;\nit must solve on the running canvas with opaque cells and bind no other\nlayout or bus) or `\"none\"`; `{\"bus\": ..}` is refused. An output video slot 0:\n`{\"source\": id}`, `{\"layout\": id}` (a stored layout; Read on it AND on\nevery source its cells bind) or `{\"bus\": ..}`; audio slot 0: `\"follow\"`;\nan output subtitle slot: `{\"source\": id}` or `\"none\"`."
+            "description": "A local default-track bus address from `GET /buses`, or a legacy feed.\nA mixer input: `{\"source\": id}`, `{\"layout\": id}` (a stored layout as\nan M/E source, #307: Read on it AND on every source its cells bind;\nit must solve on the running canvas with opaque cells and bind no other\nlayout or bus) or `\"none\"`; `{\"bus\": ..}` is refused. An output video slot 0:\n`{\"source\": id}`, `{\"layout\": id}` (a stored layout; Read on it AND on\nevery source its cells bind) or `{\"bus\": ..}`; audio slot 0: `\"follow\"` or `{\"source\": id}`;\nan output subtitle slot: `{\"source\": id}` or `\"none\"`."
           }
         },
         "additionalProperties": false
@@ -23781,6 +24705,95 @@
           }
         }
       },
+      "PictureWork": {
+        "type": "object",
+        "description": "Diagnostic sample of a shared auxiliary picture feed, before any encoder\nworker conversion. Counts are approximate slot-lifetime totals, not per\nconsumer charges. Neither frames sent nor encoded packets are inferred.",
+        "required": [
+          "tick",
+          "width",
+          "height",
+          "published",
+          "fitted",
+          "reused",
+          "shared_cells",
+          "box_blits",
+          "forwarded",
+          "baked"
+        ],
+        "properties": {
+          "baked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Successful layout overlay bakes.",
+            "minimum": 0
+          },
+          "box_blits": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Layout cell box-filter operations actually performed.",
+            "minimum": 0
+          },
+          "fitted": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Source or preview fits actually performed.",
+            "minimum": 0
+          },
+          "forwarded": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Layout compositions forwarding a whole surface before overlays.",
+            "minimum": 0
+          },
+          "height": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Feed height.",
+            "minimum": 0
+          },
+          "history": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FrameStoreWork",
+                "description": "Only when this feed's current clean writer owns a frame store."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "published": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Frames published, including shared frames.",
+            "minimum": 0
+          },
+          "reused": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Whole-picture cache hits, excluding individual cell hits.",
+            "minimum": 0
+          },
+          "shared_cells": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Layout cells using an existing fitted surface.",
+            "minimum": 0
+          },
+          "tick": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Most recent published output tick.",
+            "minimum": 0
+          },
+          "width": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Feed width, not necessarily the encoded width.",
+            "minimum": 0
+          }
+        }
+      },
       "PinVendorDoc": {
         "type": "string",
         "description": "`OpenAPI` mirror of `multiview_config::placement::PinVendor`.",
@@ -23800,6 +24813,18 @@
           "encode"
         ]
       },
+      "Plane": {
+        "type": "string",
+        "description": "Broad routing class. The track carries the stable stream identifier, not its demux index.",
+        "enum": [
+          "video",
+          "audio",
+          "subtitle",
+          "event",
+          "metadata",
+          "timecode"
+        ]
+      },
       "PlannedCrosspoint": {
         "type": "object",
         "description": "One planned crosspoint.",
@@ -23809,6 +24834,13 @@
           "on_air"
         ],
         "properties": {
+          "cell_owner": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Authorized source id resolved from a video cell in this plan. Compare\nwith the reviewed selection before echoing X-Cell-Plan on take."
+          },
           "cost": {
             "oneOf": [
               {
@@ -23844,7 +24876,7 @@
           },
           "path": {
             "type": "string",
-            "description": "The path this crosspoint takes: `mixer-input`, `P0`, `P1`, `P2`, `P3`\n(§12.4), `follow` (an audio slot riding the video take) or\n`subtitle` (a subtitle slot's route-table re-point)."
+            "description": "The path this crosspoint takes: `mixer-input`, `P0`, `P1`, `P2`, `P3`\n(§12.4), `follow`, `audio` (independent source), or\n`subtitle` (a subtitle slot's route-table re-point)."
           },
           "refusal": {
             "oneOf": [
@@ -24333,6 +25365,143 @@
             "description": "A URI reference identifying the problem type (here a `/problems/<slug>`)."
           }
         }
+      },
+      "Producer": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Live input, generator or VT channel.",
+            "required": [
+              "id",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Source registry key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "source"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Output service.",
+            "required": [
+              "id",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Output registry key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Rendered layout instance.",
+            "required": [
+              "id",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Instance key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "layout"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Input to an individual cell before placement.",
+            "required": [
+              "layout",
+              "cell",
+              "kind"
+            ],
+            "properties": {
+              "cell": {
+                "type": "string",
+                "description": "Cell key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "cell"
+                ]
+              },
+              "layout": {
+                "type": "string",
+                "description": "Instance key."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Program, Preview or Clean.",
+            "required": [
+              "id",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Mixer bus key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "mixer"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A registered history producer. Only trusted graph construction may introduce this node.",
+            "required": [
+              "id",
+              "ticks",
+              "kind"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "description": "Frame-store key."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "delay"
+                ]
+              },
+              "ticks": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Committed ticks of history.",
+                "minimum": 1
+              }
+            }
+          }
+        ],
+        "description": "Producer identity. A cell is scoped by its instance, never its template."
       },
       "ProgramFidelity": {
         "type": "string",
@@ -25498,6 +26667,120 @@
           "receiver"
         ]
       },
+      "ReturnPatch": {
+        "type": "object",
+        "required": [
+          "upstream",
+          "source",
+          "destination",
+          "layout",
+          "cell",
+          "delay",
+          "duration"
+        ],
+        "properties": {
+          "cell": {
+            "type": "string"
+          },
+          "delay": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Positive delay in output ticks.",
+            "minimum": 0
+          },
+          "destination": {
+            "type": "string",
+            "description": "Output API ID exclusively carrying the wall."
+          },
+          "duration": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Requested lifetime in output ticks, including priming.",
+            "minimum": 0
+          },
+          "layout": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string",
+            "description": "Direct source ID, not a mixer or layout alias."
+          },
+          "upstream": {
+            "type": "string",
+            "description": "Output API ID carrying the direct input."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReturnPlan": {
+        "type": "object",
+        "required": [
+          "submission_enabled",
+          "change_class",
+          "review",
+          "sample",
+          "history_bytes",
+          "end_tick"
+        ],
+        "properties": {
+          "change_class": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Class 1: hot wall update, not a controlled engine reset.",
+            "minimum": 0
+          },
+          "end_tick": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Exclusive upper bound for this observation.",
+            "minimum": 0
+          },
+          "history_bytes": {
+            "type": "integer",
+            "description": "Full NV12 payload before sharing. No capacity is reserved.",
+            "minimum": 0
+          },
+          "review": {
+            "type": "string",
+            "description": "Opaque review of the requested selection, resolved wall and cost.\nThis neither reserves history nor grants authority to take."
+          },
+          "sample": {
+            "$ref": "#/components/schemas/FormattedVideo",
+            "description": "Observed encoder input, not a downstream delivery confirmation."
+          },
+          "submission_enabled": {
+            "type": "boolean",
+            "description": "Whether this caller and engine support submission of this plan."
+          }
+        }
+      },
+      "ReturnStatus": {
+        "type": "object",
+        "description": "Status reflects boundary acceptance, never downstream delivery.",
+        "required": [
+          "operation_id",
+          "finished"
+        ],
+        "properties": {
+          "applied_tick": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "First observed routing boundary, absent on rejection or while pending.",
+            "minimum": 0
+          },
+          "finished": {
+            "type": "boolean",
+            "description": "Control released (not a guarantee that queued pictures are flushed)."
+          },
+          "operation_id": {
+            "$ref": "#/components/schemas/OperationId",
+            "description": "Random, process-local handle."
+          }
+        }
+      },
       "RevertToStartBody": {
         "type": "object",
         "description": "The `POST /api/v1/config/revert-to-start` response (ADR-W024 §5).",
@@ -26222,7 +27505,18 @@
         "properties": {
           "fits": {
             "type": "boolean",
-            "description": "Whether that delta fits the caller's cap and the global sessions now."
+            "description": "Whether that delta and the requested shared frame stores fit now."
+          },
+          "history": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FrameStoreCost",
+                "description": "Deduplicated frame-store requirements across all requested walls."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "new_encoders": {
             "type": "integer",
@@ -26399,7 +27693,18 @@
           },
           "fits": {
             "type": "boolean",
-            "description": "Whether the take fits the encoder budget now."
+            "description": "Whether the take fits the encoder and frame-store budgets now."
+          },
+          "history": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FrameStoreCost",
+                "description": "Required payload of the requested layout, not an incremental charge."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "new_encoders": {
             "type": "integer",
@@ -26449,7 +27754,10 @@
         "type": "string",
         "description": "When a source starts (`sources[].activation`).",
         "enum": [
+          "automatic",
+          "warm",
           "always_on",
+          "always_active",
           "on_demand"
         ]
       },
@@ -28813,6 +30121,91 @@
             "description": "Sources contributing to Program."
           }
         }
+      },
+      "Tap": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Resolve to the cheapest equivalent that meets the consumer's contract.",
+            "required": [
+              "stage"
+            ],
+            "properties": {
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "auto"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Original incoming packets.",
+            "required": [
+              "stage"
+            ],
+            "properties": {
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "original"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Formatted signal before encoding.",
+            "required": [
+              "stage"
+            ],
+            "properties": {
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "formatted"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Actual compressed bitstream.",
+            "required": [
+              "stage"
+            ],
+            "properties": {
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "encoded"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Explicit representation selected from the producer inventory.",
+            "required": [
+              "key",
+              "stage"
+            ],
+            "properties": {
+              "key": {
+                "type": "string",
+                "description": "Stable representation key, scoped to this producer and track."
+              },
+              "stage": {
+                "type": "string",
+                "enum": [
+                  "derived"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "The requested signal, independent of its physical device or representation owner."
       },
       "TcSourceKindDoc": {
         "type": "string",

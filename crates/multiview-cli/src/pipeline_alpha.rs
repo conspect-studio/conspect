@@ -721,6 +721,8 @@ mod player_tests {
             canvas_color: super::super::CanvasColor::default(),
             cadence,
             decode_placement: super::super::DecodePlacement::Default,
+            #[cfg(feature = "gpu")]
+            decoder_slot: None,
             #[cfg(feature = "webrtc-native")]
             webrtc_registry: None,
             #[cfg(feature = "webrtc-native")]

@@ -733,6 +733,9 @@ async fn deleting_a_layout_on_the_me_is_refused() {
 
 fn routed(id: &str) -> LayoutBody {
     LayoutBody(Arc::new(multiview_control::output_routing::RoutedLayout {
+        cell_indices: std::collections::HashMap::new(),
+        feedback: None,
+        sampling: multiview_config::layout_doc::RoutedSampling::Reference,
         id: id.to_owned(),
         layout: (*scene("a")).clone(),
         slates: vec![multiview_config::FailoverSlate::Black],

@@ -43,8 +43,14 @@ pub enum SourceStartingPhase {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SourceActivationView {
-    /// Started at boot, whether or not anything consumes it (the default).
+    /// Follow the process-wide automatic lifecycle policy.
+    Automatic,
+    /// Retain warmed resources after consumers leave.
+    Warm,
+    /// Started at boot and kept running.
     AlwaysOn,
+    /// Explicit always-active lifecycle.
+    AlwaysActive,
     /// Idle until something consumes it.
     OnDemand,
 }
@@ -52,8 +58,11 @@ pub enum SourceActivationView {
 impl From<multiview_config::SourceActivation> for SourceActivationView {
     fn from(value: multiview_config::SourceActivation) -> Self {
         match value {
-            multiview_config::SourceActivation::OnDemand => Self::OnDemand,
+            multiview_config::SourceActivation::Automatic => Self::Automatic,
+            multiview_config::SourceActivation::Warm => Self::Warm,
+            multiview_config::SourceActivation::AlwaysActive => Self::AlwaysActive,
             multiview_config::SourceActivation::AlwaysOn => Self::AlwaysOn,
+            multiview_config::SourceActivation::OnDemand => Self::OnDemand,
         }
     }
 }
@@ -473,6 +482,11 @@ impl SwitcherPreviewLeases {
 
 /// The demand surface the binary provides.
 pub trait SourceDemandProvider: Send + Sync {
+    /// Whether this run idles unconfigured sources. Older managers pin them.
+    fn automatic(&self) -> bool {
+        false
+    }
+
     /// The demand state of `id`. An unknown or unconsumed source is idle.
     fn status(&self, id: &str) -> SourceDemandView;
 
@@ -482,6 +496,11 @@ pub trait SourceDemandProvider: Send + Sync {
     /// Take a lease on `id`'s video for a preview session labelled `label`.
     /// `None` when `id` is not a configured source.
     fn preview_lease(&self, id: &str, label: &str) -> Option<Box<dyn SourceDemandLease>>;
+
+    /// Video-only keyer fill/key demand is production work, not monitoring.
+    fn keyer_lease(&self, id: &str, label: &str) -> Option<Box<dyn SourceDemandLease>> {
+        self.preview_lease(id, label)
+    }
 
     /// Take a lease on `id`'s video and audio for the M/E Preview bus
     /// (ADR-0104 §4), so an on-demand source has audio before it reaches

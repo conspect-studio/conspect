@@ -835,6 +835,10 @@ msgstr "A salvo is a named, atomically-applied recall. One salvo can switch the 
 msgid "A scoped token is optional. Creation requires a complete inventory below 50 tokens and explicit consent. Permissions apply only to the selected account."
 msgstr "A scoped token is optional. Creation requires a complete inventory below 50 tokens and explicit consent. Permissions apply only to the selected account."
 
+#: src/pages/LayoutsPage.tsx
+msgid "A selected bus is no longer available."
+msgstr "A selected bus is no longer available."
+
 #: src/pages/MeshPage.tsx
 msgid "A signed summary only — salted digests and a signed entitlement summary, never raw identity. The exhaustive list:"
 msgstr "A signed summary only — salted digests and a signed entitlement summary, never raw identity. The exhaustive list:"
@@ -1126,6 +1130,10 @@ msgstr "Active system alarms only"
 #: src/pages/SystemActionsPage.tsx
 msgid "Actor"
 msgstr "Actor"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Actual frames submitted after sizing, including repeated frames. Outputs sharing this encoder share its count."
+msgstr "Actual frames submitted after sizing, including repeated frames. Outputs sharing this encoder share its count."
 
 #: src/events/AutomationPanel.tsx
 msgid "Ad-break automation"
@@ -1441,9 +1449,18 @@ msgstr "Allow on-air change"
 msgid "Already added"
 msgstr "Already added"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Already using these buses"
+msgstr "Already using these buses"
+
 #: src/iptv/IptvOrgPage.tsx
 msgid "Also known as"
 msgstr "Also known as"
+
+#: src/pages/approved/SourcesSurface.tsx
+#: src/pages/SourcesPage.tsx
+msgid "Always active"
+msgstr "Always active"
 
 #: src/pages/approved/SourcesSurface.tsx
 #: src/pages/DataPage.tsx
@@ -1471,6 +1488,10 @@ msgstr "Amber"
 #: src/pages/SystemPage.tsx
 msgid "AMD"
 msgstr "AMD"
+
+#: src/pages/approved/PatchMatrix.tsx
+msgid "An armed bus is unavailable. Clear the selection or wait for it to return."
+msgstr "An armed bus is unavailable. Clear the selection or wait for it to return."
 
 #: src/components/switcher/ArmStrip.tsx
 msgid "An armed key's sources are hidden from you, so the arm set cannot be changed here"
@@ -1653,6 +1674,10 @@ msgstr "Apple"
 msgid "Applied as {0}. Operation {1}."
 msgstr "Applied as {0}. Operation {1}."
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Applied at tick {tick}. Downstream delivery is not confirmed."
+msgstr "Applied at tick {tick}. Downstream delivery is not confirmed."
+
 #: src/pages/OutputFormatFields.tsx
 msgid "Applies on the next restart."
 msgstr "Applies on the next restart."
@@ -1662,6 +1687,10 @@ msgstr "Applies on the next restart."
 #: src/pages/LayoutsPage.tsx
 msgid "Apply"
 msgstr "Apply"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Apply cell changes"
+msgstr "Apply cell changes"
 
 #: src/pages/AuditPage.tsx
 msgid "Apply filter"
@@ -1679,6 +1708,10 @@ msgstr "Apply mode"
 msgid "Apply requested configuration"
 msgstr "Apply requested configuration"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Apply return"
+msgstr "Apply return"
+
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Apply to {kindLabel}"
 msgstr "Apply to {kindLabel}"
@@ -1686,6 +1719,10 @@ msgstr "Apply to {kindLabel}"
 #: src/pages/OutputFormatFields.tsx
 msgid "Applying resets this output (about 1 s); Program and other outputs are not affected."
 msgstr "Applying resets this output (about 1 s); Program and other outputs are not affected."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Approximate totals since this feed opened, before encoder conversion. Outputs can share a feed. Do not add their counts."
+msgstr "Approximate totals since this feed opened, before encoder conversion. Outputs can share a feed. Do not add their counts."
 
 #: src/layout/components/GridLayoutEditor.tsx
 msgid "Area cell"
@@ -1787,6 +1824,11 @@ msgstr "Asset metadata"
 msgid "Asset name"
 msgstr "Asset name"
 
+#. placeholder {0}: bus.label
+#: src/layout/WallPatch.tsx
+msgid "Assign {0} to {name}"
+msgstr "Assign {0} to {name}"
+
 #: src/layout/components/AreaMatrixEditor.tsx
 msgid "Assign to selection"
 msgstr "Assign to selection"
@@ -1844,10 +1886,6 @@ msgstr "Audio feed for {outputName}"
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Audio feeds"
 msgstr "Audio feeds"
-
-#: src/pages/approved/PatchMatrix.tsx
-msgid "Audio Follow rides its output's video take: also arm that output's video"
-msgstr "Audio Follow rides its output's video take: also arm that output's video"
 
 #: src/pages/OutputFeedRow.tsx
 msgid "Audio follows: one cell's source audio (set by the layout)"
@@ -1979,6 +2017,7 @@ msgstr "Auto frames"
 msgid "AUTO frames"
 msgstr "AUTO frames"
 
+#: src/pages/approved/SourcesSurface.tsx
 #: src/pages/RelayManagementPage.tsx
 msgid "Automatic"
 msgstr "Automatic"
@@ -1990,6 +2029,10 @@ msgstr "Automatic (default)"
 #: src/pages/OutputsPage.tsx
 msgid "Automatic (EDID preferred mode)"
 msgstr "Automatic (EDID preferred mode)"
+
+#: src/pages/SourcesPage.tsx
+msgid "Automatic (follow engine policy)"
+msgstr "Automatic (follow engine policy)"
 
 #: src/pages/SourcesPage.tsx
 msgid "Automatic (resolve the guide automatically)"
@@ -2037,6 +2080,10 @@ msgstr "Available for local TS/file sources with a teletext stream; page 100–8
 #: src/cast/StatsForNerds.tsx
 msgid "Avoiding for now:"
 msgstr "Avoiding for now:"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Back to bus search"
+msgstr "Back to bus search"
 
 #: src/pages/NotFoundPage.tsx
 msgid "Back to dashboard"
@@ -2144,6 +2191,10 @@ msgstr "Bindable streams"
 msgid "Binding device streams"
 msgstr "Binding device streams"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Binding impact"
+msgstr "Binding impact"
+
 #: src/pages/TallyPage.tsx
 msgid "Bit→colour rules"
 msgstr "Bit→colour rules"
@@ -2240,6 +2291,18 @@ msgstr "Bounded skew"
 msgid "Bounded skew: the decoder runs its own clock, so its presentation drifts within roughly ±100–500 ms between re-aligns. An optional scheduled re-align tightens it but blanks that device for one to three seconds — never silently, never mid-show without the policy enabled."
 msgstr "Bounded skew: the decoder runs its own clock, so its presentation drifts within roughly ±100–500 ms between re-aligns. An optional scheduled re-align tightens it but blanks that device for one to three seconds — never silently, never mid-show without the policy enabled."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Box blits"
+msgstr "Box blits"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Box filter (share matching output resizes)"
+msgstr "Box filter (share matching output resizes)"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Box filtering can soften the picture. Aligned cells can reuse a matching source output before encoding. This changes routed layouts, not the Program compositor."
+msgstr "Box filtering can soften the picture. Aligned cells can reuse a matching source output before encoding. This changes routed layouts, not the Program compositor."
+
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Box wipe"
 msgstr "Box wipe"
@@ -2318,6 +2381,10 @@ msgstr "Browser-direct; TURN for hard NATs"
 msgid "Buffer (video / audio)"
 msgstr "Buffer (video / audio)"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Buffer size (bytes, unshared)"
+msgstr "Buffer size (bytes, unshared)"
+
 #: src/pages/LogsPage.tsx
 msgid "Buffered log records, oldest first."
 msgstr "Buffered log records, oldest first."
@@ -2360,12 +2427,21 @@ msgstr "Bus setup ({0} Hz)"
 msgid "Bus setup (sample rate not set)"
 msgstr "Bus setup (sample rate not set)"
 
+#: src/layout/WallPatch.tsx
+#: src/pages/LayoutsPage.tsx
+msgid "Bus unavailable"
+msgstr "Bus unavailable"
+
 #: src/cast/CastFeedPicker.tsx
 #: src/pages/approved/PatchMatrix.test.tsx
 #: src/pages/approved/PatchMatrix.tsx
 #: src/pages/OutputFeedRow.tsx
 msgid "Buses"
 msgstr "Buses"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Bytes copied"
+msgstr "Bytes copied"
 
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Cadence"
@@ -2467,10 +2543,18 @@ msgstr "Cannot convert this preset to a grid"
 msgid "Cannot convert: fix the grid errors first so every area solves to a rectangle."
 msgstr "Cannot convert: fix the grid errors first so every area solves to a rectangle."
 
+#: src/pages/LayoutsPage.tsx
+msgid "Cannot patch cells without a layout revision. Reopen to try again."
+msgstr "Cannot patch cells without a layout revision. Reopen to try again."
+
 #. placeholder {0}: result.areas.join(', ')
 #: src/layout/components/GridLayoutEditor.tsx
 msgid "Cannot rename: area(s) {0} would no longer be a rectangle."
 msgstr "Cannot rename: area(s) {0} would no longer be a rectangle."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Cannot resolve the saved clean feedback. Check cell names and source bindings before editing layers."
+msgstr "Cannot resolve the saved clean feedback. Check cell names and source bindings before editing layers."
 
 #. placeholder {0}: refusal.detail
 #: src/pages/approved/PatchMatrix.tsx
@@ -2739,6 +2823,10 @@ msgstr "Cell (starts at 1)"
 msgid "Cell {0}"
 msgstr "Cell {0}"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Cell bindings saved"
+msgstr "Cell bindings saved"
+
 #: src/layout/components/GridLayoutEditor.tsx
 msgid "Cell id:"
 msgstr "Cell id:"
@@ -2746,6 +2834,10 @@ msgstr "Cell id:"
 #: src/layout/components/validationMessages.tsx
 msgid "Cell identifiers must be unique within a layout."
 msgstr "Cell identifiers must be unique within a layout."
+
+#: src/layout/WallPatch.tsx
+msgid "Cell map"
+msgstr "Cell map"
 
 #: src/layout/components/CellsForm.tsx
 msgid "Cell name"
@@ -2921,6 +3013,10 @@ msgstr "Choose a salvo…"
 msgid "Choose a source"
 msgstr "Choose a source"
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Choose a source on audio slot 0 to change sound without changing the picture. Choose Follow to use the picture’s audio. Arm both tabs for one synchronized take."
+msgstr "Choose a source on audio slot 0 to change sound without changing the picture. Choose Follow to use the picture’s audio. Arm both tabs for one synchronized take."
+
 #. placeholder {0}: limit / 60
 #: src/pages/WindyWeather.tsx
 msgid "Choose a supported weather interval up to {0} hours."
@@ -3051,6 +3147,10 @@ msgstr "Class"
 msgid "class {0} · +{1} encoder{2} · {3}"
 msgstr "class {0} · +{1} encoder{2} · {3}"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Class 1 · Temporary video only"
+msgstr "Class 1 · Temporary video only"
+
 #: src/components/switcher/KeyerPanel.tsx
 msgid "Class 1 (seamless, one tick)"
 msgstr "Class 1 (seamless, one tick)"
@@ -3114,6 +3214,18 @@ msgstr "Clean (no overlays)"
 msgid "Clean (Program without labels and tally)"
 msgstr "Clean (Program without labels and tally)"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Clean feedback requires a routed output. Edit delays in Layers."
+msgstr "Clean feedback requires a routed output. Edit delays in Layers."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Clean feedback: {delay} ticks. Clear the delay in Layers to patch a source."
+msgstr "Clean feedback: {delay} ticks. Clear the delay in Layers to patch a source."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Clean frame store"
+msgstr "Clean frame store"
+
 #: src/devices/FromDevice.tsx
 #: src/pages/SettingsPage.tsx
 msgid "Clear"
@@ -3122,6 +3234,10 @@ msgstr "Clear"
 #: src/pages/graphics/PlayoutView.tsx
 msgid "CLEAR"
 msgstr "CLEAR"
+
+#: src/layout/WallPatch.tsx
+msgid "Clear cell"
+msgstr "Clear cell"
 
 #: src/devices/FromDevice.tsx
 msgid "Clear device binding"
@@ -3197,6 +3313,10 @@ msgstr "Clock source: PDT"
 #: src/events/eventTime.tsx
 msgid "Clock source: receive time"
 msgstr "Clock source: receive time"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Clone template geometry and assign every cell. This creates an editable snapshot; it does not change any live output."
+msgstr "Clone template geometry and assign every cell. This creates an editable snapshot; it does not change any live output."
 
 #: src/iptv/BulkAddDialog.tsx
 #: src/iptv/SourceLinks.tsx
@@ -3401,6 +3521,10 @@ msgstr "Configure a media player to use a stinger"
 msgid "Configure output servers and renditions."
 msgstr "Configure output servers and renditions."
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Configured"
+msgstr "Configured"
+
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Configured ≠ on-air:"
 msgstr "Configured ≠ on-air:"
@@ -3541,6 +3665,10 @@ msgstr "Connection timed out after ICE connected. The cause is unknown."
 msgid "Connection timed out. The network cause is unknown."
 msgstr "Connection timed out. The network cause is unknown."
 
+#: src/pages/LayoutsPage.tsx
+msgid "Connections changed. Review the affected consumers before applying again."
+msgstr "Connections changed. Review the affected consumers before applying again."
+
 #: src/pages/OutputsPage.tsx
 msgid "Connector"
 msgstr "Connector"
@@ -3678,6 +3806,10 @@ msgstr "Copied as text"
 #: src/iptv/NetworkDialog.tsx
 msgid "Copied curl commands"
 msgstr "Copied curl commands"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Copies avoided"
+msgstr "Copies avoided"
 
 #. placeholder {0}: row.label
 #: src/pages/IptvPage.tsx
@@ -4176,6 +4308,14 @@ msgstr "Create 7-day source"
 msgid "Create account-only scoped token"
 msgstr "Create account-only scoped token"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Create independent layout instance"
+msgstr "Create independent layout instance"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Create instance"
+msgstr "Create instance"
+
 #: src/pages/graphics/LibraryView.tsx
 msgid "Create item"
 msgstr "Create item"
@@ -4225,6 +4365,14 @@ msgstr "Creates an ordinary managed output bound to this device via device_ref; 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Creates an ordinary managed source bound to this device via device_ref."
 msgstr "Creates an ordinary managed source bound to this device via device_ref."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Creating an instance does not reroute these consumers."
+msgstr "Creating an instance does not reroute these consumers."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Creating…"
+msgstr "Creating…"
 
 #: src/pages/RelayManagementPage.tsx
 msgid "Credential onboarding"
@@ -4566,6 +4714,22 @@ msgstr "degraded (holding last picture)"
 msgid "Degraded event evidence: information may be incomplete."
 msgstr "Degraded event evidence: information may be incomplete."
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Delay (ticks)"
+msgstr "Delay (ticks)"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Delay in ticks: {id}"
+msgstr "Delay in ticks: {id}"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Delayed clean feedback"
+msgstr "Delayed clean feedback"
+
+#: src/layout/WallPatch.tsx
+msgid "Delayed return"
+msgstr "Delayed return"
+
 #: src/pages/approved/SourcesSurface.tsx
 #: src/pages/LayoutsPage.tsx
 #: src/pages/OutputsPage.tsx
@@ -4704,6 +4868,10 @@ msgstr "Desk"
 msgid "Destination"
 msgstr "Destination"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Destination cell"
+msgstr "Destination cell"
+
 #: src/pages/RoutingPage.tsx
 msgid "destination id"
 msgstr "destination id"
@@ -4811,6 +4979,14 @@ msgstr "Digital (HH:MM:SS readout)"
 msgid "Dip colour"
 msgstr "Dip colour"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Direct destinations"
+msgstr "Direct destinations"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Direct inputs"
+msgstr "Direct inputs"
+
 #: src/pages/OutputFeedRow.tsx
 msgid "direct: {id}"
 msgstr "direct: {id}"
@@ -4911,6 +5087,10 @@ msgstr "Discrete-track channel count (optional)"
 msgid "Dismiss"
 msgstr "Dismiss"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Dismiss operation"
+msgstr "Dismiss operation"
+
 #: src/pages/SourcesPage.tsx
 msgid "Display format"
 msgstr "Display format"
@@ -4982,6 +5162,10 @@ msgstr "Download the current stores (sources, outputs, overlays, layouts, canvas
 #: src/pages/LicencePage.tsx
 msgid "Downloads a salted challenge as a CBOR file. It carries no raw identifiers — only salted digests the licence server can verify."
 msgstr "Downloads a salted challenge as a CBOR file. It carries no raw identifiers — only salted digests the licence server can verify."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Downstream buses ({count})"
+msgstr "Downstream buses ({count})"
 
 #: src/pages/AudioPage.tsx
 msgid "draft"
@@ -5118,6 +5302,10 @@ msgstr "Duration"
 #: src/pages/graphics/PlayoutView.tsx
 msgid "Duration (frames)"
 msgstr "Duration (frames)"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Duration (ticks)"
+msgstr "Duration (ticks)"
 
 #: src/pages/SwitcherPage.tsx
 msgid "Duration in seconds cannot be verified until the engine reports its frame rate."
@@ -5395,9 +5583,18 @@ msgstr "Enable requested upstreams"
 msgid "Encode once, fan out many"
 msgstr "Encode once, fan out many"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Encoded video offered to this output"
+msgstr "Encoded video offered to this output"
+
 #: src/pages/SystemPage.tsx
 msgid "Encoder"
 msgstr "Encoder"
+
+#: src/pages/approved/BusInspector.tsx
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Encoder input"
+msgstr "Encoder input"
 
 #: src/pages/DevicesPage.tsx
 msgid "encoder or decoder"
@@ -5572,6 +5769,10 @@ msgstr "Errors"
 msgid "Estimate at"
 msgstr "Estimate at"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Estimated stop tick"
+msgstr "Estimated stop tick"
+
 #: src/components/SourceDemandBadge.tsx
 msgid "event automation"
 msgstr "event automation"
@@ -5742,6 +5943,10 @@ msgstr "External evidence (test injection or authenticated hook)"
 msgid "Extract headline and people count"
 msgstr "Extract headline and people count"
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Fabric bus inventory is unavailable. Legacy Program, Preview and Clean rows remain available."
+msgstr "Fabric bus inventory is unavailable. Legacy Program, Preview and Clean rows remain available."
+
 #: src/pages/OverlaysPage.tsx
 #: src/pages/SourcesPage.tsx
 msgid "Face"
@@ -5787,6 +5992,10 @@ msgstr "Feature guide"
 #: src/pages/OutputFeedRow.tsx
 msgid "Feed change on {outputName}"
 msgstr "Feed change on {outputName}"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Feed size"
+msgstr "Feed size"
 
 #: src/pages/M3uImportDialog.tsx
 msgid "Fetch an extended-M3U channel list by URL or paste its text, then pick the channels to add as HLS sources. A guide URL in the playlist header (url-tvg) is attached as each source's upstream EPG."
@@ -5842,9 +6051,17 @@ msgstr "Fill (stretch)"
 msgid "Fill colour"
 msgstr "Fill colour"
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Filter bus rows"
+msgstr "Filter bus rows"
+
 #: src/pages/SystemActionsPage.tsx
 msgid "Filter by kind"
 msgstr "Filter by kind"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Filter by label or address"
+msgstr "Filter by label or address"
 
 #: src/pages/AuditPage.tsx
 msgid "Filter by object id"
@@ -5858,6 +6075,10 @@ msgstr "Filter sources"
 msgid "Filters"
 msgstr "Filters"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Find a bus or track"
+msgstr "Find a bus or track"
+
 #: src/iptv/IptvOrgPage.tsx
 msgid "Find a public live channel by name, topic or place, check that it plays from this server, and add it as a linked source."
 msgstr "Find a public live channel by name, topic or place, check that it plays from this server, and add it as a linked source."
@@ -5865,6 +6086,10 @@ msgstr "Find a public live channel by name, topic or place, check that it plays 
 #: src/pages/docs/DevicesAdoptHelpPage.tsx
 msgid "Find devices with a network scan, then adopt them with an explicit confirmation — discovery alone never changes anything."
 msgstr "Find devices with a network scan, then adopt them with an explicit confirmation — discovery alone never changes anything."
+
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Find the destination across the top. Select a source in its column to cue a change. Review before taking."
+msgstr "Find the destination across the top. Select a source in its column to cue a change. Review before taking."
 
 #: src/pages/CastPage.tsx
 msgid "first declared rendition"
@@ -5899,8 +6124,8 @@ msgid "Fix these problems before saving:"
 msgstr "Fix these problems before saving:"
 
 #: src/pages/approved/PatchMatrix.tsx
-msgid "fixed by the output's configuration; only audio slot 0 Follow is patchable in this release"
-msgstr "fixed by the output's configuration; only audio slot 0 Follow is patchable in this release"
+msgid "fixed by the output's configuration; choose Follow, Program mix or a source on audio slot 0"
+msgstr "fixed by the output's configuration; choose Follow, Program mix or a source on audio slot 0"
 
 #: src/iptv/IptvOrgPage.tsx
 msgid "Flags"
@@ -6092,6 +6317,14 @@ msgstr "Frames"
 msgid "Frames (decoded / dropped / stalls)"
 msgstr "Frames (decoded / dropped / stalls)"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Frames published"
+msgstr "Frames published"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Frames submitted"
+msgstr "Frames submitted"
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Framing or capture settings changed since this preview. Capture again before loading."
 msgstr "Framing or capture settings changed since this preview. Capture again before loading."
@@ -6149,6 +6382,10 @@ msgstr "Full content interpreted as limited: shadows <0>crush to solid black</0>
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Fully deterministic"
 msgstr "Fully deterministic"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Further downstream"
+msgstr "Further downstream"
 
 #: src/components/switcher/KeyerPanel.tsx
 msgid "Gain"
@@ -6851,10 +7088,6 @@ msgstr "In sync"
 msgid "In the layout, place a media player (looping clip) cell and the weather cell over the same area, with the weather cell on a higher z. Set the weather cell’s opacity (for example 0.9) to taste. Transparent graphics composite on the CPU path; opaque ones also run on the GPU."
 msgstr "In the layout, place a media player (looping clip) cell and the weather cell over the same area, with the weather cell on a higher z. Set the weather cell’s opacity (for example 0.9) to taste. Transparent graphics composite on the CPU path; opaque ones also run on the GPU."
 
-#: src/pages/approved/PatchMatrix.tsx
-msgid "In this release only an output's audio slot 0 can be patched, and only to Follow, which rides that output's video take: arm both. Other audio feeds are fixed by the output's configuration."
-msgstr "In this release only an output's audio slot 0 can be patched, and only to Follow, which rides that output's video take: arm both. Other audio feeds are fixed by the output's configuration."
-
 #: src/pages/docs/ApiPage.tsx
 msgid "In this UI, set your token under Settings, then API access. For a container, supply it as the <0>MULTIVIEW_CONTROL_TOKEN</0> environment variable — the presented token is <1>admin.<secret></1>. When that variable is unset, the server generates a token and logs it once at startup. The unauthenticated surface is just <2>/</2>, <3>/docs</3>, and <4>/api/v1/openapi.json</4>; every <5>/api/v1</5> data route requires the token."
 msgstr "In this UI, set your token under Settings, then API access. For a container, supply it as the <0>MULTIVIEW_CONTROL_TOKEN</0> environment variable — the presented token is <1>admin.<secret></1>. When that variable is unset, the server generates a token and logs it once at startup. The unauthenticated surface is just <2>/</2>, <3>/docs</3>, and <4>/api/v1/openapi.json</4>; every <5>/api/v1</5> data route requires the token."
@@ -6875,6 +7108,10 @@ msgstr "Inbound video stopped progressing."
 #: src/pages/SupportPage.tsx
 msgid "Include"
 msgstr "Include"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Incompatible frames"
+msgstr "Incompatible frames"
 
 #: src/pages/ProbesPage.tsx
 msgid "Indeterminate"
@@ -6903,6 +7140,11 @@ msgstr "Inject test break end"
 #: src/events/SourceEventsButton.tsx
 msgid "Inject test break start (30s)"
 msgstr "Inject test break start (30s)"
+
+#: src/layout/WallPatch.tsx
+#: src/pages/LayoutsPage.tsx
+msgid "Inline source"
+msgstr "Inline source"
 
 #: src/pages/AudioPage.tsx
 msgid "Input (route {row})"
@@ -6934,6 +7176,10 @@ msgstr "Input meters are pre-fader presence; they do not move with the staged ga
 msgid "Input receiving"
 msgstr "Input receiving"
 
+#: src/layout/WallPatch.tsx
+msgid "Input still · not output"
+msgstr "Input still · not output"
+
 #: src/pages/MonitoringPage.tsx
 msgid "Inputs — still thumbnails (~1 fps)"
 msgstr "Inputs — still thumbnails (~1 fps)"
@@ -6946,6 +7192,10 @@ msgstr "inputs on the mix: {included} of {0} · muted: {muted}"
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Inside a production network that already speaks it: NDI."
 msgstr "Inside a production network that already speaks it: NDI."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Inspect bus connections"
+msgstr "Inspect bus connections"
 
 #: src/vision/Inspector.tsx
 msgid "Inspect frame"
@@ -6978,6 +7228,14 @@ msgstr "Install methods"
 #: src/pages/LicencePage.tsx
 msgid "Installed lease"
 msgstr "Installed lease"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Instance"
+msgstr "Instance"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Instance name"
+msgstr "Instance name"
 
 #: src/pages/LoudnessMeter.tsx
 msgid "Integrated"
@@ -7097,9 +7355,18 @@ msgstr "Jitter buffer"
 msgid "Journal"
 msgstr "Journal"
 
+#. placeholder {0}: cell.sourceId
+#: src/pages/LayoutsPage.tsx
+msgid "Keep current source: {0}"
+msgstr "Keep current source: {0}"
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Keep existing schedule"
 msgstr "Keep existing schedule"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Keep inline source"
+msgstr "Keep inline source"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Keep without schedule"
@@ -7142,6 +7409,10 @@ msgstr "Keyer {0} strip"
 #: src/pages/SwitcherPage.tsx
 msgid "Keyers"
 msgstr "Keyers"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Keyframes"
+msgstr "Keyframes"
 
 #: src/cast/ActiveCastCard.tsx
 msgid "Keys: <0>A</0> next audio · <1>S</1> next subtitle (through Off) · <2>M</2> mute · <3>I</3> stats"
@@ -7230,6 +7501,10 @@ msgstr "Last contact"
 msgid "Last fetched"
 msgstr "Last fetched"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Last published tick"
+msgstr "Last published tick"
+
 #: src/vision/VisualRouting.tsx
 msgid "Last qualifying source: {last}. No change sent."
 msgstr "Last qualifying source: {last}. No change sent."
@@ -7268,6 +7543,10 @@ msgstr "Last seen"
 #: src/pages/OutputsPage.tsx
 msgid "Last session ended: {0}"
 msgstr "Last session ended: {0}"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Last submitted tick"
+msgstr "Last submitted tick"
 
 #: src/pages/FillRefreshStatus.tsx
 #: src/pages/WindyFillDialog.tsx
@@ -7433,6 +7712,10 @@ msgstr "layout: {id}"
 msgid "Layouts"
 msgstr "Layouts"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Layouts forwarded"
+msgstr "Layouts forwarded"
+
 #: src/docs/registry.ts
 msgid "Layouts, sources, outputs, overlays, tally, salvos, media players, and alarms — what each one is."
 msgstr "Layouts, sources, outputs, overlays, tally, salvos, media players, and alarms — what each one is."
@@ -7448,6 +7731,10 @@ msgstr "Lease file"
 #: src/pages/LicencePage.tsx
 msgid "Lease installed"
 msgstr "Lease installed"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Lease released. Applied at tick {tick}. Previously encoded pictures may still be in flight."
+msgstr "Lease released. Applied at tick {tick}. Previously encoded pictures may still be in flight."
 
 #: src/pages/LicencePage.tsx
 msgid "Lease serial"
@@ -7480,6 +7767,10 @@ msgstr "Leave empty for all resources"
 #: src/layout/components/CellsForm.tsx
 msgid "Left (%)"
 msgstr "Left (%)"
+
+#: src/pages/SourcesPage.tsx
+msgid "Legacy default (started at boot)"
+msgstr "Legacy default (started at boot)"
 
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Letting many viewers watch the composed wall: HLS, or LL-HLS when delay matters."
@@ -7613,6 +7904,10 @@ msgstr "LIVE / STALE / NO SIGNAL and BLACK / FROZEN / NO AUDIO badges."
 #: src/pages/docs/ApiPage.tsx
 msgid "Live API playground"
 msgstr "Live API playground"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Live edit. Routed outputs and switcher sources may change immediately. Audio following a replaced source moves with it or becomes silent when cleared."
+msgstr "Live edit. Routed outputs and switcher sources may change immediately. Audio following a replaced source moves with it or becomes silent when cleared."
 
 #: src/pages/DashboardPage.tsx
 msgid "Live engine status at a glance."
@@ -7771,6 +8066,10 @@ msgstr "Loading audit log…"
 #: src/events/AutomationPanel.tsx
 msgid "Loading automation…"
 msgstr "Loading automation…"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Loading buses…"
+msgstr "Loading buses…"
 
 #: src/layout/components/LayoutEditor.tsx
 msgid "Loading canvas…"
@@ -8426,6 +8725,10 @@ msgstr "Minor"
 msgid "missing area: {0}"
 msgstr "missing area: {0}"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Missing cell reads"
+msgstr "Missing cell reads"
+
 #: src/layout/components/LayoutEditor.tsx
 msgid "Missing source"
 msgstr "Missing source"
@@ -8823,6 +9126,7 @@ msgstr "New source"
 msgid "New sync group"
 msgstr "New sync group"
 
+#: src/pages/approved/PatchMatrix.tsx
 #: src/pages/FillRefreshStatus.tsx
 msgid "Next"
 msgstr "Next"
@@ -8959,6 +9263,10 @@ msgstr "No confirmed frame"
 #: src/pages/approved/RoutingSurface.tsx
 msgid "No crosspoint grid: it needs both configured sources and known destinations (layout cells, audio discrete tracks). Use the typed selectors below."
 msgstr "No crosspoint grid: it needs both configured sources and known destinations (layout cells, audio discrete tracks). Use the typed selectors below."
+
+#: src/layout/WallPatch.tsx
+msgid "No current still"
+msgstr "No current still"
 
 #: src/pages/approved/RoutingSurface.tsx
 msgid "No destinations known (no layout cells or discrete audio tracks). Use the typed selectors."
@@ -9111,6 +9419,10 @@ msgstr "No match"
 #: src/vision/SearchMetadata.tsx
 msgid "No matches."
 msgstr "No matches."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "No matching buses."
+msgstr "No matching buses."
 
 #: src/iptv/Controls.tsx
 msgid "No matching place."
@@ -9303,6 +9615,10 @@ msgstr "No sources match this filter."
 msgid "No sources yet. Add a source to start the wall."
 msgstr "No sources yet. Add a source to start the wall."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "No spare buffer"
+msgstr "No spare buffer"
+
 #: src/cast/StatsForNerds.tsx
 msgid "No step-downs: the TV has stayed on its first rung."
 msgstr "No step-downs: the TV has stayed on its first rung."
@@ -9379,6 +9695,10 @@ msgstr "No transcript available for this asset."
 msgid "No transport detected — pick the Kind manually below."
 msgstr "No transport detected — pick the Kind manually below."
 
+#: src/pages/LayoutsPage.tsx
+msgid "No visible connections. Other consumers may still be affected."
+msgstr "No visible connections. Other consumers may still be affected."
+
 #: src/pages/LicencePage.tsx
 msgid "No watermark"
 msgstr "No watermark"
@@ -9423,6 +9743,10 @@ msgstr "none configured"
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "None needed"
 msgstr "None needed"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "None visible"
+msgstr "None visible"
 
 #. placeholder {0}: current.gain_db.toFixed(1)
 #: src/pages/LoudnessMeter.tsx
@@ -9605,6 +9929,7 @@ msgstr "Notifications"
 msgid "Notify — tell me about upstream changes"
 msgstr "Notify — tell me about upstream changes"
 
+#: src/pages/approved/PatchMatrix.tsx
 #: src/pages/WindyWeather.tsx
 msgid "Now"
 msgstr "Now"
@@ -9694,6 +10019,7 @@ msgstr "Observing: HLS cue/DATERANGE, SCTE-35 and timed ID3 are watched for this
 #: src/cast/TrackPickers.tsx
 #: src/components/TallyLampBadge.tsx
 #: src/pages/DataPage.tsx
+#: src/pages/LayoutsPage.tsx
 #: src/pages/MeshPage.tsx
 #: src/pages/WindyWeather.tsx
 msgid "Off"
@@ -9819,6 +10145,10 @@ msgstr "One accumulated total, not an evolving forecast."
 msgid "One accumulated total. This recording holds the same weather interval."
 msgstr "One accumulated total. This recording holds the same weather interval."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "One writer for all delayed cells. Counts restart when the writer changes. Missing reads include startup and skipped ticks."
+msgstr "One writer for all delayed cells. Counts restart when the writer changes. Missing reads include startup and skipped ticks."
+
 #: src/devices/DeviceStateBadge.tsx
 msgid "Online"
 msgstr "Online"
@@ -9834,6 +10164,10 @@ msgstr "Only an administrator can view or change the Windy account."
 #: src/pages/SourcesPage.tsx
 msgid "Only CEA-608 fields cc1, cc2, cc3 and cc4 decode. CEA-708 services are not supported."
 msgstr "Only CEA-608 fields cc1, cc2, cc3 and cc4 decode. CEA-708 services are not supported."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Only visible connections are listed. Saved layout bindings are included even when the layout is off air. Selecting a bus here does not change routing."
+msgstr "Only visible connections are listed. Saved layout bindings are included even when the layout is off air. Selecting a bus here does not change routing."
 
 #: src/pages/MediaPlayersPage.tsx
 msgid "Only while the player is vamping."
@@ -9960,6 +10294,10 @@ msgstr "Operation in flight or outcome pending"
 #: src/pages/RelayManagementPage.tsx
 msgid "Operation in progress"
 msgstr "Operation in progress"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Operation status unavailable. Do not assume the return has stopped."
+msgstr "Operation status unavailable. Do not assume the return has stopped."
 
 #: src/pages/docs/ApiPage.tsx
 msgid "Optimistic concurrency"
@@ -10107,6 +10445,10 @@ msgstr "Over ceiling"
 msgid "Over the layout drop zone."
 msgstr "Over the layout drop zone."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Overlay bakes"
+msgstr "Overlay bakes"
+
 #: src/app/navigation.tsx
 #: src/docs/registry.ts
 #: src/layout/components/SourcePalette.tsx
@@ -10200,6 +10542,15 @@ msgstr "Patch {0} to {1} slot {2}"
 msgid "Patch a source to a destination. Plan classifies the take without applying it; Take applies it."
 msgstr "Patch a source to a destination. Plan classifies the take without applying it; Take applies it."
 
+#: src/pages/LayoutsPage.tsx
+msgid "Patch cells"
+msgstr "Patch cells"
+
+#. placeholder {0}: instanceTemplate?.name
+#: src/pages/LayoutsPage.tsx
+msgid "Patch cells: {0}"
+msgstr "Patch cells: {0}"
+
 #. placeholder {0}: input.number
 #: src/components/switcher/MixerInputBank.tsx
 msgid "Patch source for input {0}"
@@ -10243,6 +10594,10 @@ msgstr "Pause to jog or seek"
 msgid "Paused"
 msgstr "Paused"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Payload bytes"
+msgstr "Payload bytes"
+
 #: src/pages/MeshPage.tsx
 msgid "Peer"
 msgstr "Peer"
@@ -10261,6 +10616,7 @@ msgid "pending"
 msgstr "pending"
 
 #: src/components/switcher/KeyerStrip.tsx
+#: src/pages/approved/PatchMatrix.tsx
 msgid "Pending"
 msgstr "Pending"
 
@@ -10289,6 +10645,10 @@ msgstr "Per-cell audio level meters."
 #: src/iptv/NetworkDialog.tsx
 msgid "Per-family result for {0}"
 msgstr "Per-family result for {0}"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Permission denied. Check your access."
+msgstr "Permission denied. Check your access."
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Permission unavailable (retrying)"
@@ -10456,6 +10816,10 @@ msgstr "Planned cue in"
 #: src/pages/approved/PatchMatrix.tsx
 msgid "planned, needs on-air confirmation"
 msgstr "planned, needs on-air confirmation"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Planning only. Submission requires an unrestricted operator and an enabled engine."
+msgstr "Planning only. Submission requires an unrestricted operator and an enabled engine."
 
 #: src/pages/OutputAudioRow.tsx
 #: src/pages/OutputFeedRow.tsx
@@ -10672,6 +11036,10 @@ msgstr "Preview diagnostics"
 #: src/pages/WindyFillDialog.tsx
 msgid "Preview frame"
 msgstr "Preview frame"
+
+#: src/layout/WallPatch.tsx
+msgid "Preview limit"
+msgstr "Preview limit"
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Preview monitor"
@@ -11030,6 +11398,10 @@ msgstr "Question"
 msgid "Queued remote actions you can cancel locally, and the immutable account audit trail."
 msgstr "Queued remote actions you can cancel locally, and the immutable account audit trail."
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Queued. Waiting for the routing boundary."
+msgstr "Queued. Waiting for the routing boundary."
+
 #: src/pages/WindyRecording.tsx
 msgid "Radar"
 msgstr "Radar"
@@ -11304,6 +11676,14 @@ msgstr "Redactions in this pack"
 msgid "Redistributable"
 msgstr "Redistributable"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Reduce the longest delay to fit the frame store."
+msgstr "Reduce the longest delay to fit the frame store."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Reference (nearest neighbour)"
+msgstr "Reference (nearest neighbour)"
+
 #: src/iptv/SourceLinks.tsx
 msgid "Referer"
 msgstr "Referer"
@@ -11420,6 +11800,14 @@ msgstr "Relay token ID to revoke (not the secret)"
 #: src/pages/MeshPage.tsx
 msgid "Relaying for us"
 msgstr "Relaying for us"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Release not confirmed. Retry release or check the output."
+msgstr "Release not confirmed. Retry release or check the output."
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Release return"
+msgstr "Release return"
 
 #: src/pages/AccountPage.tsx
 msgid "Release this machine from its owner and return its lease. Program output is never interrupted by deactivation."
@@ -11542,6 +11930,10 @@ msgstr "renews at"
 msgid "Renews on"
 msgstr "Renews on"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Reopen to review the latest revision before applying changes."
+msgstr "Reopen to review the latest revision before applying changes."
+
 #: src/layout/components/LayoutEditor.tsx
 msgid "Replace cells"
 msgstr "Replace cells"
@@ -11590,6 +11982,10 @@ msgstr "replaces the current browser cast"
 #: src/cast/CastButton.tsx
 msgid "Replaces the current browser cast"
 msgstr "Replaces the current browser cast"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Replacing"
+msgstr "Replacing"
 
 #: src/pages/SupportPage.tsx
 msgid "Reply"
@@ -11650,6 +12046,10 @@ msgstr "Requires an active output; saved settings do not confirm playback."
 #: src/pages/docs/ContainerPage.tsx
 msgid "Requires the NVIDIA driver and the NVIDIA Container Toolkit on the host. The modern path requests devices through CDI; NVENC and NVDEC also need the <0>video</0> driver capability."
 msgstr "Requires the NVIDIA driver and the NVIDIA Container Toolkit on the host. The modern path requests devices through CDI; NVENC and NVDEC also need the <0>video</0> driver capability."
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Reserved bytes"
+msgstr "Reserved bytes"
 
 #: src/pages/LayoutsPage.tsx
 msgid "Reset to defaults"
@@ -11793,6 +12193,10 @@ msgstr "Retry reading the switcher state"
 msgid "Retry same request"
 msgstr "Retry same request"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Retry same return"
+msgstr "Retry same return"
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Retry schedule"
 msgstr "Retry schedule"
@@ -11804,6 +12208,22 @@ msgstr "Retry search"
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Retry status"
 msgstr "Retry status"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Retry window expired. Verify the output before planning another return."
+msgstr "Retry window expired. Verify the output before planning another return."
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Return not applied. The router rejected it or the lease ended before acceptance."
+msgstr "Return not applied. The router rejected it or the lease ended before acceptance."
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Return refused. Review the current wall again."
+msgstr "Return refused. Review the current wall again."
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Return unavailable. Check that the wall is exclusive, the cell is empty and both outputs are settled."
+msgstr "Return unavailable. Check that the wall is exclusive, the cell is empty and both outputs are settled."
 
 #: src/resources/FormControls.tsx
 msgid "Reveal {label}"
@@ -11832,6 +12252,10 @@ msgstr "Review changes: {sourceName}"
 #: src/pages/WindyFillDialog.tsx
 msgid "Review loop"
 msgstr "Review loop"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Review return"
+msgstr "Review return"
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Review selected routes"
@@ -11926,6 +12350,10 @@ msgstr "Route {row}"
 msgid "Route / patch"
 msgstr "Route / patch"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Route a direct source to an encoder and a layout with an empty named cell to another output."
+msgstr "Route a direct source to an encoder and a layout with an empty named cell to another output."
+
 #: src/pages/AudioPage.tsx
 msgid "Route each input's audio: program-mix membership and discrete tracks."
 msgstr "Route each input's audio: program-mix membership and discrete tracks."
@@ -11933,6 +12361,10 @@ msgstr "Route each input's audio: program-mix membership and discrete tracks."
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Route permission check failed. No valid plan was obtained."
 msgstr "Route permission check failed. No valid plan was obtained."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Routed cell scaling"
+msgstr "Routed cell scaling"
 
 #: src/pages/SupportPage.tsx
 msgid "Routes to"
@@ -12118,6 +12550,10 @@ msgstr "Sample rate"
 msgid "Sample rate (Hz)"
 msgstr "Sample rate (Hz)"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Sample tick"
+msgstr "Sample tick"
+
 #: src/vision/VisualRouting.tsx
 msgid "Samples too slow. Watch fewer inputs."
 msgstr "Samples too slow. Watch fewer inputs."
@@ -12277,6 +12713,10 @@ msgstr "Saving audio routing. Draft controls are locked until the save completes
 msgid "Saving metadata…"
 msgstr "Saving metadata…"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Saving resets history on live outputs. Delayed cells start on slate. If capacity is unavailable, the routed layout can fall back to Program."
+msgstr "Saving resets history on live outputs. Delayed cells start on slate. If capacity is unavailable, the routed layout can fall back to Program."
+
 #: src/layout/components/GridLayoutEditor.tsx
 #: src/layout/components/LayoutEditor.tsx
 msgid "Saving…"
@@ -12350,6 +12790,11 @@ msgstr "SDP (Session Description Protocol)"
 #: src/vision/SearchMetadata.tsx
 msgid "Search"
 msgstr "Search"
+
+#: src/pages/approved/PatchMatrix.tsx
+#: src/pages/LayoutsPage.tsx
+msgid "Search buses"
+msgstr "Search buses"
 
 #: src/iptv/IptvOrgPage.tsx
 msgid "Search channels"
@@ -12494,6 +12939,10 @@ msgstr "Select {0} to {1}; selected; current route unknown"
 msgid "Select {name} for bulk add"
 msgstr "Select {name} for bulk add"
 
+#: src/layout/WallPatch.tsx
+msgid "Select a cell, then choose its source. The map shows assignments, not live pictures."
+msgstr "Select a cell, then choose its source. The map shows assignments, not live pictures."
+
 #: src/pages/MediaPlayersPage.tsx
 msgid "Select a configured player to prepare a Windy recording."
 msgstr "Select a configured player to prepare a Windy recording."
@@ -12505,10 +12954,6 @@ msgstr "Select a DIP for the next AUTO"
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Select a MIX for the next AUTO"
 msgstr "Select a MIX for the next AUTO"
-
-#: src/pages/approved/PatchMatrix.tsx
-msgid "Select a source → select an output → review the route → send to output. A crosspoint is one source-to-output connection. A salvo is a saved group of routes."
-msgstr "Select a source → select an output → review the route → send to output. A crosspoint is one source-to-output connection. A salvo is a saved group of routes."
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Select a source to Preview"
@@ -12543,6 +12988,10 @@ msgstr "Select Capture new preview before sending to VT."
 msgid "Select cell"
 msgstr "Select cell"
 
+#: src/layout/WallPatch.tsx
+msgid "Select cell {label}: {value}"
+msgstr "Select cell {label}: {value}"
+
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Select crosspoints first"
 msgstr "Select crosspoints first"
@@ -12571,6 +13020,10 @@ msgstr "Selectable tracks ({0})"
 #: src/pages/approved/RoutingSurface.tsx
 msgid "Selected"
 msgstr "Selected"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Selected bus"
+msgstr "Selected bus"
 
 #: src/pages/graphics/PlayoutView.tsx
 msgid "Selected item"
@@ -12608,6 +13061,10 @@ msgstr "Self key (fill alpha)"
 #: src/vision/SearchMetadata.tsx
 msgid "Semantic + text"
 msgstr "Semantic + text"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Send a delayed copy of the formatted picture before encoding. This changes a live output, not the saved layout."
+msgstr "Send a delayed copy of the formatted picture before encoding. This changes a live output, not the saved layout."
 
 #: src/layout/components/CellsForm.tsx
 msgid "Send backward"
@@ -12715,6 +13172,32 @@ msgstr "Severity"
 msgid "Severity (X.733)"
 msgstr "Severity (X.733)"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Shared cells"
+msgstr "Shared cells"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Shared feed work"
+msgstr "Shared feed work"
+
+#. placeholder {0}: (history.bytes / 1048576).toFixed(2)
+#: src/pages/LayoutsPage.tsx
+msgid "Shared frame store: {0} MiB including one spare. All active and priming layouts share 256 MiB."
+msgstr "Shared frame store: {0} MiB including one spare. All active and priming layouts share 256 MiB."
+
+#. placeholder {0}: (cost.history.bytes / 1048576).toFixed(2)
+#: src/pages/OutputFeedRow.tsx
+msgid "Shared frame store: {0} MiB required, including any space already allocated."
+msgstr "Shared frame store: {0} MiB required, including any space already allocated."
+
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Shared frame store: {size} MiB required."
+msgstr "Shared frame store: {size} MiB required."
+
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Shared frame store: {size} MiB required. Not enough capacity."
+msgstr "Shared frame store: {size} MiB required. Not enough capacity."
+
 #: src/pages/DataPage.tsx
 msgid "shares anonymised usage counts that help us prioritise the features and hardware you actually use."
 msgstr "shares anonymised usage counts that help us prioritise the features and hardware you actually use."
@@ -12761,6 +13244,14 @@ msgstr "Show details"
 msgid "Show fewer"
 msgstr "Show fewer"
 
+#: src/layout/WallPatch.tsx
+msgid "Show input stills"
+msgstr "Show input stills"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Show more buses"
+msgstr "Show more buses"
+
 #: src/pages/CastPage.tsx
 msgid "Show Program, Preview, a layout or a source on a Chromecast or Google Cast TV: from this browser, or from the engine when it shares the TV's network."
 msgstr "Show Program, Preview, a layout or a source on a Chromecast or Google Cast TV: from this browser, or from the engine when it shares the TV's network."
@@ -12792,6 +13283,10 @@ msgstr "Show the reference-lock badge (PTP/NTP/SYS)"
 #: src/pages/SourcesPage.tsx
 msgid "Show the UTC offset badge"
 msgstr "Show the UTC offset badge"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Show this layout before overlays in an empty cell. Enter whole output ticks, or leave blank for no feedback. Missing frames show the cell slate. Feedback works on routed outputs only, not Program or M/E."
+msgstr "Show this layout before overlays in an empty cell. Enter whole output ticks, or leave blank for no feedback. Missing frames show the cell slate. Feedback works on routed outputs only, not Program or M/E."
 
 #: src/pages/SourcesPage.tsx
 msgid "Shown past the target. Blank uses the default “+”."
@@ -12944,6 +13439,10 @@ msgstr "Source events"
 msgid "Source events could not be read."
 msgstr "Source events could not be read."
 
+#: src/layout/WallPatch.tsx
+msgid "Source for <0>{name}</0>"
+msgstr "Source for <0>{name}</0>"
+
 #: src/pages/AudioPage.tsx
 msgid "source id"
 msgstr "source id"
@@ -12963,6 +13462,10 @@ msgstr "Source live preview"
 #: src/pages/LayoutsPage.tsx
 msgid "Source names"
 msgstr "Source names"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Source or preview fits"
+msgstr "Source or preview fits"
 
 #: src/pages/VtMonitor.tsx
 #: src/preview/SourcePreviewButton.tsx
@@ -13261,6 +13764,10 @@ msgstr "Still preview (~1 fps) — live video is unavailable for this preview"
 msgid "Still preview (~1 fps) — live video is unavailable for this preview."
 msgstr "Still preview (~1 fps) — live video is unavailable for this preview."
 
+#: src/layout/WallPatch.tsx
+msgid "Stills refresh every 2 seconds for the first four distinct inputs. This can start idle sources. Pictures may be held and do not confirm output."
+msgstr "Stills refresh every 2 seconds for the first four distinct inputs. This can start idle sources. Pictures may be held and do not confirm output."
+
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Stinger"
 msgstr "Stinger"
@@ -13479,6 +13986,19 @@ msgstr "Styling: <0>z</0> stacking order, <1>opacity</1>, <2>corner_radius</2>, 
 #: src/pages/SupportPage.tsx
 msgid "Subject"
 msgstr "Subject"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Submission unconfirmed. Check the output. Retry only with the same key within four minutes."
+msgstr "Submission unconfirmed. Check the output. Retry only with the same key within four minutes."
+
+#: src/pages/approved/BusInspector.tsx
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Submitted size"
+msgstr "Submitted size"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Submitting reviewed return…"
+msgstr "Submitting reviewed return…"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Submitting the load…"
@@ -13743,6 +14263,10 @@ msgstr "Takes are locked and this salvo changes a crosspoint that currently carr
 msgid "Takes are locked and this set changes a crosspoint that currently carries Program. Confirm to apply it."
 msgstr "Takes are locked and this set changes a crosspoint that currently carries Program. Confirm to apply it."
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Takes are locked. Unlock and review again to change the live wall."
+msgstr "Takes are locked. Unlock and review again to change the live wall."
+
 #: src/pages/SwitcherPage.tsx
 msgid "Takes are locked. Use the Takes locked control in the header to unlock. A confirmed engine state is also required."
 msgstr "Takes are locked. Use the Takes locked control in the header to unlock. A confirmed engine state is also required."
@@ -13897,6 +14421,10 @@ msgstr "Temperature"
 msgid "Template"
 msgstr "Template"
 
+#: src/pages/LayoutsPage.tsx
+msgid "Template changed. Reopen the instance dialog to review its new cells."
+msgstr "Template changed. Reopen the instance dialog to review its new cells."
+
 #: src/pages/approved/MediaSurface.tsx
 #: src/pages/GraphicsPage.tsx
 msgid "Templates"
@@ -13905,6 +14433,15 @@ msgstr "Templates"
 #: src/pages/approved/MediaSurface.tsx
 msgid "Temporary state: the media-library listing, save and unload APIs are not shipped yet. Load by asset id from the VT transport tab still works."
 msgstr "Temporary state: the media-library listing, save and unload APIs are not shipped yet. Load by asset id from the VT transport tab still works."
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Temporary video return"
+msgstr "Temporary video return"
+
+#. placeholder {0}: attempt.body.destination
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Temporary video return · {0}"
+msgstr "Temporary video return · {0}"
 
 #: src/events/AutomationPanel.tsx
 #: src/events/SourceEventsButton.tsx
@@ -14177,6 +14714,10 @@ msgstr "The driver probes on its own cadence; the latest status shows here as it
 msgid "The effective build-profile licence of this artifact (its codec-linking licence), distinct from the project’s source-available licence."
 msgstr "The effective build-profile licence of this artifact (its codec-linking licence), distinct from the project’s source-available licence."
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "The end tick is recalculated at submission. Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate."
+msgstr "The end tick is recalculated at submission. Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate."
+
 #: src/pages/CastPage.tsx
 msgid "The engine dials the TV itself, so this only works when the engine and the TV share a network. A session can be saved as a permanent device. The session list refreshes on its own."
 msgstr "The engine dials the TV itself, so this only works when the engine and the TV share a network. A session can be saved as a permanent device. The session list refreshes on its own."
@@ -14357,6 +14898,10 @@ msgstr "The map could not start on this device. Use the place search and the lis
 #: src/vision/VisualRouting.tsx
 msgid "The matching source must be available on a mixer input. A Program selection can go straight to air."
 msgstr "The matching source must be available on a mixer input. A Program selection can go straight to air."
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "The matrix shows the base route. Check the output for the actual picture."
+msgstr "The matrix shows the base route. Check the output for the actual picture."
 
 #: src/pages/DataPage.tsx
 msgid "The minimum monthly contact that keeps your entitlement live. This is the licensing keep-alive — not analytics — so it carries only what licensing needs."
@@ -14544,6 +15089,10 @@ msgstr "The same 8-bit pixel can use two different scales. <0>Limited (\"TV\") r
 msgid "The schedule will be replaced after load."
 msgstr "The schedule will be replaced after load."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "The selected bus is no longer visible."
+msgstr "The selected bus is no longer visible."
+
 #: src/pages/WindyWeather.tsx
 msgid "The selected model does not cover this location."
 msgstr "The selected model does not cover this location."
@@ -14599,6 +15148,10 @@ msgstr "The switcher is on: Program is the M/E bus. Take this layout to an outpu
 #: src/pages/SwitcherPage.tsx
 msgid "The switcher state could not be refreshed after the last operation; keyer and arm controls stay disabled until it is"
 msgstr "The switcher state could not be refreshed after the last operation; keyer and arm controls stay disabled until it is"
+
+#: src/pages/LayoutsPage.tsx
+msgid "The template has no ETag; refresh and try again."
+msgstr "The template has no ETag; refresh and try again."
 
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "The text label strip under (or on) each tile showing the source name — named for the physical display modules mounted under monitors in traditional galleries. UMD text can be static or driven dynamically by a router or automation system."
@@ -14836,6 +15389,10 @@ msgstr "This key's sources are hidden from you, so you cannot arm it"
 #: src/pages/LayoutsPage.tsx
 msgid "This layout changed elsewhere since it was opened here. Reopen Layers to edit the current version — nothing was overwritten."
 msgstr "This layout changed elsewhere since it was opened here. Reopen Layers to edit the current version — nothing was overwritten."
+
+#: src/pages/LayoutsPage.tsx
+msgid "This layout has no editable cells."
+msgstr "This layout has no editable cells."
 
 #: src/pages/LayoutEditorPage.tsx
 msgid "This layout uses the factory preset \"{preset}\". To edit it, convert it to an editable form first — nothing changes until you save."
@@ -15105,6 +15662,10 @@ msgstr "Too many cast requests. Wait a moment and try again."
 msgid "Too many layouts are on air at once. Cast something else or free a layout output."
 msgstr "Too many layouts are on air at once. Cast something else or free a layout output."
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Too many requests. Wait before a new review."
+msgstr "Too many requests. Wait before a new review."
+
 #: src/components/broadcast/useOperationFeedback.ts
 msgid "Too many unresolved commands. Wait for an outcome or resolve an unknown command before retrying."
 msgstr "Too many unresolved commands. Wait for an outcome or resolve an unknown command before retrying."
@@ -15112,6 +15673,10 @@ msgstr "Too many unresolved commands. Wait for an outcome or resolve an unknown 
 #: src/layout/components/CellsForm.tsx
 msgid "Top (%)"
 msgstr "Top (%)"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Totals since the output started, including earlier routes. These count packets offered to the transport, not confirmed delivery or separate encoder work."
+msgstr "Totals since the output started, including earlier routes. These count packets offered to the transport, not confirmed delivery or separate encoder work."
 
 #: src/components/switcher/KeyerPanel.tsx
 msgid "TR"
@@ -15355,6 +15920,11 @@ msgstr "unavailable: no monitor path"
 msgid "Unavailable: there is no cue list, so cue actions cannot run."
 msgstr "Unavailable: there is no cue list, so cue actions cannot run."
 
+#: src/layout/WallPatch.tsx
+#: src/pages/LayoutsPage.tsx
+msgid "Unbound"
+msgstr "Unbound"
+
 #: src/events/SourceEventsButton.tsx
 msgid "Uncertain"
 msgstr "Uncertain"
@@ -15374,6 +15944,10 @@ msgstr "Under ceiling"
 #: src/components/broadcast/OperationFeedback.tsx
 msgid "Undo {operationLabel}"
 msgstr "Undo {operationLabel}"
+
+#: src/layout/WallPatch.tsx
+msgid "Undo change to {name}"
+msgstr "Undo change to {name}"
 
 #: src/pages/AudioPage.tsx
 msgid "Undo draft edits"
@@ -15619,6 +16193,14 @@ msgstr "Usage"
 msgid "Usage — slots currently referencing this asset."
 msgstr "Usage — slots currently referencing this asset."
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Use a positive whole delay and allow at least two more ticks for duration, up to 9000."
+msgstr "Use a positive whole delay and allow at least two more ticks for duration, up to 9000."
+
+#: src/pages/LayoutsPage.tsx
+msgid "Use a whole number from 1 to 65535, or clear the field."
+msgstr "Use a whole number from 1 to 65535, or clear the field."
+
 #: src/devices/FromDevice.tsx
 msgid "Use decode target"
 msgstr "Use decode target"
@@ -15739,6 +16321,10 @@ msgstr "Video feed for {outputName}"
 msgid "Video layouts"
 msgstr "Video layouts"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Video packets"
+msgstr "Video packets"
+
 #: src/preview/PreviewDiagnostics.tsx
 msgid "Video progress could not be determined from browser statistics."
 msgstr "Video progress could not be determined from browser statistics."
@@ -15756,6 +16342,10 @@ msgstr "Video slot 0: codec {0}"
 msgid "Video using a brightness curve (PQ or HLG) and usually the BT.2020 gamut that represents far brighter highlights and deeper shadows than standard dynamic range (SDR). HDR tiles must be tone-mapped onto an SDR canvas or they look dim and grey."
 msgstr "Video using a brightness curve (PQ or HLG) and usually the BT.2020 gamut that represents far brighter highlights and deeper shadows than standard dynamic range (SDR). HDR tiles must be tone-mapped onto an SDR canvas or they look dim and grey."
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Video windows"
+msgstr "Video windows"
+
 #: src/pages/LayoutsPage.tsx
 msgid "View current engine program"
 msgstr "View current engine program"
@@ -15768,6 +16358,10 @@ msgstr "View frame {0}"
 #: src/pages/WelcomePage.tsx
 msgid "View licence details"
 msgstr "View licence details"
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "View return status and controls"
+msgstr "View return status and controls"
 
 #: src/pages/DataPage.tsx
 msgid "View the full telemetry schema"
@@ -15788,6 +16382,10 @@ msgstr "Visibility"
 #: src/layout/components/CellPropertiesPanel.tsx
 msgid "Visible"
 msgstr "Visible"
+
+#: src/pages/LayoutsPage.tsx
+msgid "Visible downstream consumers"
+msgstr "Visible downstream consumers"
 
 #: src/vision/VisionPanel.tsx
 msgid "Vision · Inspect and search"
@@ -15877,6 +16475,10 @@ msgstr "waiting for a start slot"
 msgid "Waiting for captured frames…"
 msgstr "Waiting for captured frames…"
 
+#: src/pages/approved/BusInspector.tsx
+msgid "Waiting for current routing readback. Connections and counters are hidden."
+msgstr "Waiting for current routing readback. Connections and counters are hidden."
+
 #: src/pages/graphics/DataView.tsx
 msgid "Waiting for first fetch"
 msgstr "Waiting for first fetch"
@@ -15905,6 +16507,14 @@ msgstr "Waiting for the engine to describe this stream…"
 msgid "Waiting for the first metrics sample…"
 msgstr "Waiting for the first metrics sample…"
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Waiting for write access and current routing readback."
+msgstr "Waiting for write access and current routing readback."
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Wall changed. Dismiss and review the current wall again."
+msgstr "Wall changed. Dismiss and review the current wall again."
+
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Wall tiles are live video from one shared MoQ stream; a tile without a live cell shows its still."
 msgstr "Wall tiles are live video from one shared MoQ stream; a tile without a live cell shows its still."
@@ -15929,6 +16539,14 @@ msgstr "Wall-clock time"
 #: src/pages/docs/concepts/TimingSyncPage.tsx
 msgid "Wall-clock time is ordinary time-of-day (UTC), kept by the host's system clock and disciplined by NTP or PTP. Conspect uses it for <0>labels only</0>: on-screen clock overlays, log timestamps, and the date-time stamps in HLS playlists. It never paces frames, because a system clock can step backwards or jump when corrected — exactly what an output clock must never do."
 msgstr "Wall-clock time is ordinary time-of-day (UTC), kept by the host's system clock and disciplined by NTP or PTP. Conspect uses it for <0>labels only</0>: on-screen clock overlays, log timestamps, and the date-time stamps in HLS playlists. It never paces frames, because a system clock can step backwards or jump when corrected — exactly what an output clock must never do."
+
+#: src/pages/approved/SourcesSurface.tsx
+msgid "Warm"
+msgstr "Warm"
+
+#: src/pages/SourcesPage.tsx
+msgid "Warm (keep used streams ready)"
+msgstr "Warm (keep used streams ready)"
 
 #: src/components/HealthBanner.tsx
 #: src/pages/DevicesPage.tsx
@@ -16215,6 +16833,10 @@ msgstr "Whole mix"
 #: src/pages/AudioPage.tsx
 msgid "Whole mix overview"
 msgstr "Whole mix overview"
+
+#: src/pages/approved/BusInspector.tsx
+msgid "Whole pictures reused"
+msgstr "Whole pictures reused"
 
 #: src/preview/PreviewSurface.tsx
 msgid "Why live preview failed"

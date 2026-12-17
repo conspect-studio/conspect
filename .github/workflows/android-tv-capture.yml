@@ -15,7 +15,7 @@ on:
         required: false
         default: none
         type: choice
-        options: [none, phone, tablet, tv, iso-phone, iso-phone-mic, iso-phone-dual, iso-review-phone, iso-review-tablet]
+        options: [none, phone, tablet, tv, iso-phone, iso-phone-mic, iso-phone-dual, iso-phone-reverse, iso-review-phone, iso-review-tablet]
       sha:
         description: 'Exact 40-hex commit for the shell capture (required unless shell_form is none)'
         required: false
@@ -49,7 +49,7 @@ jobs:
         with:
           ref: ${{ env.HEAD_SHA }}
           persist-credentials: false
-      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -122,7 +122,7 @@ jobs:
         with:
           ref: ${{ inputs.sha }}
           persist-credentials: false
-      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
@@ -145,7 +145,7 @@ jobs:
       - name: install official SDK packages under the runner's existing licence acceptance
         run: |
           case "$FORM_FACTOR" in
-            phone|iso-phone|iso-phone-mic|iso-phone-dual|iso-review-phone) IMAGE="system-images;android-36;google_apis;x86_64" ;;
+            phone|iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone) IMAGE="system-images;android-36;google_apis;x86_64" ;;
             tablet|iso-review-tablet) IMAGE="system-images;android-36;google_apis_tablet;x86_64" ;;
             tv) IMAGE="system-images;android-36;android-tv;x86_64" ;;
             *) echo "::error::unknown form factor"; exit 1 ;;
@@ -163,7 +163,7 @@ jobs:
           tasks=(assembleDebug assembleRelease)
           case "$FORM_FACTOR" in
             tv) tasks+=(assembleDebugAndroidTest) ;;
-            iso-phone|iso-phone-mic|iso-phone-dual|iso-review-phone|iso-review-tablet) tasks=(assembleDebug assembleDebugAndroidTest) ;;
+            iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet) tasks=(assembleDebug assembleDebugAndroidTest) ;;
           esac
           ./gradlew --no-daemon "${tasks[@]}"
       - name: boot and capture
@@ -172,7 +172,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           case "$FORM_FACTOR" in
-            iso-phone|iso-phone-mic|iso-phone-dual|iso-review-phone|iso-review-tablet) python3 scripts/ci_iso_phone.py "$FORM_FACTOR" "$RUNNER_TEMP/android-shell-capture" ;;
+            iso-phone|iso-phone-mic|iso-phone-dual|iso-phone-reverse|iso-review-phone|iso-review-tablet) python3 scripts/ci_iso_phone.py "$FORM_FACTOR" "$RUNNER_TEMP/android-shell-capture" ;;
             *) python3 scripts/ci_capture_shell.py "$FORM_FACTOR" "$RUNNER_TEMP/android-shell-capture" ;;
           esac
       - name: upload evidence (ISO camera tests metadata only; library review adds synthetic screenshots)

@@ -18,6 +18,44 @@ fn color() -> CanvasColor {
     CanvasColor::default()
 }
 
+#[test]
+fn matching_surface_copies_exact_rows_and_skips_resampling() {
+    let image = gradient(8, 4, 7);
+    let mut y = vec![9; 12 * 8];
+    let mut uv = vec![10; 12 * 4];
+    let mut columns = Vec::new();
+    let cell = CellPlan {
+        index: 0,
+        source: None,
+        slate: FailoverSlate::Bars,
+        x: 2,
+        y: 2,
+        w: 8,
+        h: 4,
+    };
+    draw_cell(&image, &cell, (12, 8), &mut y, &mut uv, &mut columns);
+    assert!(
+        columns.is_empty(),
+        "identity placement must not build a scaler table"
+    );
+    for (plane, src, start) in [(&y, image.y_plane(), 2), (&uv, image.uv_plane(), 1)] {
+        for (row, expected) in src.chunks_exact(8).enumerate() {
+            let i = (start + row) * 12 + 2;
+            assert_eq!(plane.get(i..i + 8), Some(expected));
+        }
+    }
+    for (plane, border, start, end) in [(&y, 9, 2, 6), (&uv, 10, 1, 3)] {
+        for (row, pixels) in plane.chunks_exact(12).enumerate() {
+            for (column, &pixel) in pixels.iter().enumerate() {
+                assert_eq!(
+                    pixel != border,
+                    (start..end).contains(&row) && (2..10).contains(&column)
+                );
+            }
+        }
+    }
+}
+
 fn background() -> LinearRgba {
     LinearRgba::opaque(0.02, 0.02, 0.05)
 }
@@ -113,6 +151,9 @@ impl Stores {
 fn routed(layout: Layout) -> Arc<RoutedLayout> {
     let slates = vec![FailoverSlate::Black; layout.cells.len()];
     Arc::new(RoutedLayout {
+        cell_indices: std::collections::HashMap::new(),
+        feedback: None,
+        sampling: multiview_config::layout_doc::RoutedSampling::Reference,
         id: layout.name.clone(),
         layout,
         slates,
@@ -149,6 +190,34 @@ fn max_diff(a: &[u8], b: &[u8]) -> u8 {
         .map(|(x, y)| x.abs_diff(*y))
         .max()
         .unwrap_or(0)
+}
+
+#[test]
+fn full_frame_identity_layout_forwards_immutable_surface_and_keeps_metadata() {
+    let pts = MediaTime::from_nanos(1_000_000_000);
+    let stores = Stores::new(pts);
+    let mut layout = newsone(W, H);
+    layout.cells = vec![cell(0., 0., 1., 1., 0, Some("a"))];
+    let mut canvas = LayoutCanvas::new(routed(layout), spec(W, H)).unwrap();
+    canvas.keep_frames(true);
+    let lookup = stores.lookup();
+    let store = lookup("a").unwrap();
+    let mut held = Vec::new();
+    for seed in 1..=LAYOUT_RING_BUFFERS * 3 {
+        let image = Arc::new(gradient(W, H, seed));
+        store.publish_arc(Arc::clone(&image), pts);
+        let frame = canvas.compose(&lookup, pts).unwrap();
+        assert!(Arc::ptr_eq(&image, &frame));
+        assert!(Arc::ptr_eq(
+            canvas.cell_frames().first().unwrap().as_ref().unwrap(),
+            &image
+        ));
+        assert_eq!(canvas.cell_states().len(), 1);
+        held.push(frame);
+    }
+    assert_eq!(canvas.ring.len(), 0);
+    assert_eq!(canvas.counters().held_no_buffer, 0);
+    assert_eq!(held.first().unwrap().y_plane(), gradient(W, H, 1).y_plane());
 }
 
 #[test]
@@ -235,6 +304,9 @@ fn a_dead_or_undrawable_cell_shows_its_slate_and_never_blocks() {
     let mut slates = vec![FailoverSlate::Black; 2];
     slates[1] = FailoverSlate::Bars;
     let body = Arc::new(RoutedLayout {
+        cell_indices: std::collections::HashMap::new(),
+        feedback: None,
+        sampling: multiview_config::layout_doc::RoutedSampling::Reference,
         id: "x".to_owned(),
         layout: layout.clone(),
         slates: slates.clone(),
@@ -270,6 +342,29 @@ fn the_ring_holds_when_every_buffer_is_in_use_and_reuses_a_freed_one() {
     assert_eq!(canvas.counters().held_no_buffer, 1);
     let first = Arc::as_ptr(&held.remove(0));
     assert_eq!(Arc::as_ptr(&canvas.compose(&lookup, pts).unwrap()), first);
+}
+
+#[test]
+fn shared_render_metadata_restores_fresh_cell_states_without_recomposing() {
+    let pts = MediaTime::from_nanos(0);
+    let stores = Stores::new(pts);
+    let body = routed(newsone(W, H));
+    let mut source = LayoutCanvas::new(Arc::clone(&body), spec(W, H)).unwrap();
+    let image = source.compose(&stores.lookup(), pts).unwrap();
+    let states = source.cell_states().to_vec();
+    let frames = source.cell_frames().to_vec();
+    let mut target = LayoutCanvas::new(body, spec(W, H)).unwrap();
+    target.use_shared_render(&states, &frames);
+    assert_eq!(target.counters().composed, 0);
+    assert_eq!(target.cell_states(), states.as_slice());
+    assert_eq!(
+        target.counters().reused,
+        0,
+        "metadata restore is not a render-cache hit"
+    );
+    target.note_shared_render();
+    assert_eq!(target.counters().reused, 1);
+    assert!(Arc::strong_count(&image) > 0);
 }
 
 #[test]

@@ -34,6 +34,7 @@ pub mod cloudflare;
 pub mod config;
 pub mod devices;
 pub mod discovery;
+pub mod fabric;
 pub(crate) mod fill_refresh;
 pub mod graphics;
 pub mod health;
@@ -54,6 +55,7 @@ pub mod patch_set;
 pub(crate) mod patch_subtitle;
 pub mod preview;
 pub mod probes;
+pub(crate) mod returns;
 pub mod routing;
 pub mod salvos;
 pub mod source_events;
@@ -320,6 +322,30 @@ async fn create_layout(
     principal.role.require(Action::Write)?;
     crate::auth::authorize_object(&principal, &id)?;
     let _mutation = state.lock_config_mutation().await;
+    create_layout_locked(&state, &principal, id, input).await
+}
+
+fn validate_feedback(id: &str, body: &serde_json::Value) -> ControlResult<usize> {
+    if body.get("routed_feedback").is_some() {
+        let doc = multiview_config::LayoutDocument::from_body(body)
+            .map_err(|e| ControlError::Validation(e.to_string()))?;
+        doc.solve_named(id)
+            .map_err(|e| ControlError::Validation(e.to_string()))?;
+        return doc
+            .feedback_plan()
+            .map(|plan| plan.map_or(0, |plan| plan.bytes))
+            .map_err(|e| ControlError::Validation(e.to_string()));
+    }
+    Ok(0)
+}
+
+async fn create_layout_locked(
+    state: &AppState,
+    principal: &Principal,
+    id: String,
+    input: LayoutInput,
+) -> ControlResult<Response> {
+    validate_feedback(&id, &input.body)?;
     if state.boot_model.is_none() {
         let versioned = state.repository.create_layout(&id, input)?;
         state.audit(
@@ -331,7 +357,7 @@ async fn create_layout(
         );
         return Ok(layout_response(StatusCode::CREATED, &versioned));
     }
-    let mut layouts = crate::boot_model::layout_library(&state)?;
+    let mut layouts = crate::boot_model::layout_library(state)?;
     if layouts.iter().any(|layout| layout.id == id) {
         return Err(ControlError::Validation(format!(
             "layout {id:?} already exists"
@@ -343,10 +369,10 @@ async fn create_layout(
         body: input.body,
     });
     let config: multiview_config::MultiviewConfig =
-        serde_json::from_value(crate::boot_model::current_desired_config(&state)?)
+        serde_json::from_value(crate::boot_model::current_desired_config(state)?)
             .map_err(|e| ControlError::Validation(format!("desired configuration: {e}")))?;
-    crate::boot_model::commit_desired(&state, config, layouts).await?;
-    let desired = authoritative_layouts(&state)?
+    crate::boot_model::commit_desired(state, config, layouts).await?;
+    let desired = authoritative_layouts(state)?
         .ok_or_else(|| ControlError::Repository("desired envelope was not published".into()))?;
     let versioned = authoritative_layout(&desired, &id)?;
     // Audit only after the mutation succeeded (who/what/when).
@@ -413,6 +439,7 @@ fn authorize_me_layout_edit(
             (status = 401, description = "Missing or invalid credentials.", body = Problem),
             (status = 403, description = "Not authorized to write; or `routed-layout`: the layout is on air on an output, or registered as an M/E source and the caller lacks the Program scope, the M/E or Read on every source the new body shows.", body = Problem),
             (status = 404, description = "No layout with that id.", body = Problem),
+            (status = 409, description = "Cannot admit the shared frame store for the routed layout. No edit was committed.", body = Problem, content_type = "application/problem+json"),
             (status = 412, description = "If-Match precondition failed.", body = Problem),
             (status = 422, description = "`layout-not-admissible`: the layout is registered as an M/E source and the new body would no longer be one (another canvas, a translucent cell, or a nested layout/bus cell); nothing was committed.", body = Problem),
         ),
@@ -437,9 +464,23 @@ async fn update_layout(
         state.repository.get_layout(&id)?
     };
     if_match.require(LAYOUT_KIND, &id, current.version)?;
+    update_layout_locked(&state, &principal, id, input).await
+}
+
+/// Both whole documents and typed cell patches pass the same live-output
+/// authorization, M/E fence, persistence and revision notification path.
+/// Caller holds the config mutation lock and checked the current `ETag`.
+async fn update_layout_locked(
+    state: &AppState,
+    principal: &Principal,
+    id: String,
+    input: LayoutInput,
+) -> ControlResult<Response> {
     // §6.3: an edit of a layout on air on an output needs Write on those
     // outputs and Read on every source the new body shows.
-    output_routing::authorize_routed_layout_edit(&state, &principal, &id, Some(&input.body))?;
+    let authorized =
+        output_routing::authorize_routed_layout_edit(state, principal, &id, Some(&input.body))?;
+    let history_bytes = validate_feedback(&id, &input.body)?;
     // #307 review A3/M3: fence the layout BEFORE the registration check and
     // the commit. Until the guard drops (after the commit, or on any early
     // return) no body of it is registered; afterwards only a body read after
@@ -453,16 +494,24 @@ async fn update_layout(
     // source the NEW body binds (one generic 403), and the new body must
     // stay admissible (422, checked before the commit).
     let me_registered = authorize_me_layout_edit(
-        &state,
-        &principal,
+        state,
+        principal,
         &id,
         &input.body,
         fence
             .as_ref()
             .is_some_and(crate::me_layouts::LayoutFence::registered),
     )?;
+    if history_bytes > 0
+        && state
+            .output_routing
+            .as_ref()
+            .is_some_and(|control| !control.routing.history_edit_fits(&id, history_bytes))
+    {
+        return Err(ControlError::Conflict("Cannot admit the shared frame store for this live layout. Reduce the delay or retry after pending routes settle.".into()));
+    }
     let versioned = if state.boot_model.is_some() {
-        let mut layouts = crate::boot_model::layout_library(&state)?;
+        let mut layouts = crate::boot_model::layout_library(state)?;
         let layout = layouts
             .iter_mut()
             .find(|layout| layout.id == id)
@@ -473,22 +522,21 @@ async fn update_layout(
         layout.name = input.name;
         layout.body = input.body;
         let config: multiview_config::MultiviewConfig =
-            serde_json::from_value(crate::boot_model::current_desired_config(&state)?)
+            serde_json::from_value(crate::boot_model::current_desired_config(state)?)
                 .map_err(|e| ControlError::Validation(format!("desired configuration: {e}")))?;
-        crate::boot_model::commit_desired(&state, config, layouts).await?;
-        let desired = authoritative_layouts(&state)?
+        crate::boot_model::commit_desired(state, config, layouts).await?;
+        let desired = authoritative_layouts(state)?
             .ok_or_else(|| ControlError::Repository("desired envelope was not published".into()))?;
         authoritative_layout(&desired, &id)?
     } else {
         state.repository.update_layout(&id, input)?
     };
     // Outputs routed to this layout follow the committed edit live.
-    output_routing::notify_layout_change(&state, &id, Some(&versioned.layout.body));
+    output_routing::notify_layout_change(state, &id, Some(&versioned.layout.body), &authorized);
     // The M/E layout source swaps its body at the next tick (its revision is
     // taken after the commit, like `notify_layout_change`).
     if let (Some(registry), true) = (state.me_layouts.as_ref(), me_registered) {
-        if let Ok(body) =
-            output_routing::resolve_me_layout_body(&state, &id, &versioned.layout.body)
+        if let Ok(body) = output_routing::resolve_me_layout_body(state, &id, &versioned.layout.body)
         {
             registry.update_body(body, state.source_demand.as_ref());
         }
@@ -541,7 +589,7 @@ async fn delete_layout(
     if_match.require(LAYOUT_KIND, &id, current.version)?;
     // §6.3: deleting a layout on air moves its outputs to Program, so it
     // needs Write on every output it feeds (403 `routed-layout`).
-    output_routing::authorize_routed_layout_edit(&state, &principal, &id, None)?;
+    let authorized = output_routing::authorize_routed_layout_edit(&state, &principal, &id, None)?;
     // #307 (review A3): a layout registered as an M/E source at all
     // (referenced or still lingering) cannot be deleted: 409
     // `layout-on-air`, nothing changes. Otherwise the layout is fenced
@@ -578,7 +626,7 @@ async fn delete_layout(
         state.repository.delete_layout(&id)?;
     }
     // Outputs routed to the deleted layout fall back to Program.
-    output_routing::notify_layout_change(&state, &id, None);
+    output_routing::notify_layout_change(&state, &id, None, &authorized);
     drop(fence);
     state.audit(
         &principal.key_id,
@@ -1240,6 +1288,12 @@ fn header_value(headers: &HeaderMap, name: header::HeaderName) -> Option<String>
 fn resource_router() -> Router<AppState> {
     Router::new()
         .route("/layouts", get(list_layouts))
+        .route("/buses", get(fabric::inventory))
+        .route("/buses/returns/plan", post(returns::plan))
+        .route("/buses/returns", post(returns::apply))
+        .route("/buses/returns/{id}", get(returns::status).delete(returns::cancel))
+        .route("/layouts/{id}/instances/{instance}", post(fabric::instantiate))
+        .route("/layouts/{id}/bindings", axum::routing::patch(fabric::rebind))
         .route(
             "/layouts/{id}",
             get(get_layout)

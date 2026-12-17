@@ -633,7 +633,7 @@ pub(crate) fn api_id_of(state: &AppState, config_id: &str) -> Option<String> {
 /// readback for this output) says what is on air: `video`, `tally` and
 /// `effective_audio` come from the LIVE bus, `configured_video` from the
 /// configured feed — each redacted by its own per-object rule (#329). A live
-/// bus the control plane cannot name keeps the configured view.
+/// bus without an ownership proof must not borrow the configured view.
 fn on_air_route_state(
     principal: &Principal,
     layouts: &LayoutSources,
@@ -641,27 +641,32 @@ fn on_air_route_state(
     live: Option<&crate::output_routing::OutputLive>,
     output: String,
 ) -> OutputRouteState {
-    let Some(on_air) = live
-        .and_then(|l| crate::output_routing::RoutedFeed::from_bus_name(&l.bus))
-        .map(|bus| bus.video_feed())
-    else {
+    let Some(live) = live else {
         return output_route_state(principal, layouts, feed, output);
     };
-    // `video`, `tally` and `effective_audio`: the LIVE bus, by
-    // `may_read_feed(live)` alone.
+    let mut row = output_route_state(principal, layouts, feed, output);
+    let Some(on_air) = live
+        .current_feed()
+        .filter(|f| may_read_live(principal, layouts, f, live.cells.layout.as_ref()))
+    else {
+        row.video = serde_json::json!({"redacted":true});
+        row.effective_audio = row.video.clone();
+        row.tally = OutputTally::Redacted;
+        return row;
+    };
     let mut live_xp = feed.clone();
-    live_xp.video = Some(on_air);
-    let mut row = output_route_state(principal, layouts, &live_xp, output);
+    live_xp.video = Some(on_air.video_feed());
+    let configured = row.configured_video;
+    row = output_route_state(principal, layouts, &live_xp, row.output);
+    if let crate::output_routing::RoutedFeed::Cell(binding) = on_air {
+        if feed.audio.is_follow() {
+            row.effective_audio = serde_json::json!({"source": binding.input});
+        }
+    }
     // `configured_video`: the persisted feed, by `may_read_feed(configured)`
     // alone — never derived from the live row, so neither field's
     // readability can hide or disclose the other.
-    let configured = feed.effective_video();
-    row.configured_video = if may_read_feed(principal, layouts, &configured) {
-        serde_json::to_value(&configured)
-            .unwrap_or_else(|_| serde_json::json!({ "redacted": true }))
-    } else {
-        serde_json::json!({ "redacted": true })
-    };
+    row.configured_video = configured;
     row
 }
 
@@ -691,10 +696,13 @@ fn apply_live(
         state.clone_into(&mut row.state);
         row.since_tick = Some(live.since_tick);
     }
-    row.pending = live.pending.as_ref().map(|(bus, held)| {
-        let video = crate::output_routing::RoutedFeed::from_bus_name(bus)
+    row.pending = live.pending.as_ref().map(|(_, held)| {
+        let video = live
+            .pending_feed()
+            .filter(|feed| {
+                may_read_live(principal, layouts, feed, live.cells.pending_layout.as_ref())
+            })
             .map(|feed| feed.video_feed())
-            .filter(|feed| may_read_feed(principal, layouts, feed))
             .and_then(|feed| serde_json::to_value(feed).ok())
             .unwrap_or_else(|| redacted.clone());
         PendingRoute {
@@ -860,16 +868,41 @@ pub(crate) type LayoutSources = std::collections::HashMap<String, LayoutReadback
 /// One stored layout as the readback needs it.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LayoutReadback {
+    cells: std::collections::HashMap<String, String>,
     /// Every source its cells bind.
     pub(crate) sources: Vec<String>,
     /// Its `audio` attribute (what `follow` resolves to on it, §5.1).
     pub(crate) audio: multiview_config::LayoutAudio,
 }
 
+impl LayoutReadback {
+    /// A single closure rule for full-library and scoped live readbacks.
+    pub(super) fn from_body(body: &serde_json::Value) -> Option<Self> {
+        let doc = multiview_config::LayoutDocument::from_body(body).ok()?;
+        let cells: std::collections::HashMap<_, _> = doc
+            .binding_index()
+            .ok()?
+            .into_iter()
+            .filter_map(|(cell, input)| Some((cell.to_owned(), input?.to_owned())))
+            .collect();
+        Some(Self {
+            sources: cells.values().cloned().collect(),
+            cells,
+            audio: doc.audio,
+        })
+    }
+
+    fn readable(&self, readable: impl Fn(&str) -> bool) -> bool {
+        self.sources.iter().all(|s| readable(s))
+            && !matches!(&self.audio, multiview_config::LayoutAudio::Source(id) if !self.sources.contains(id))
+    }
+}
+
 impl From<Vec<String>> for LayoutReadback {
     fn from(sources: Vec<String>) -> Self {
         Self {
             sources,
+            cells: std::collections::HashMap::new(),
             audio: multiview_config::LayoutAudio::default(),
         }
     }
@@ -890,22 +923,44 @@ pub(crate) fn layout_sources(state: &AppState) -> ControlResult<LayoutSources> {
     };
     Ok(layouts
         .into_iter()
-        .filter_map(|(id, body)| {
-            let doc = multiview_config::LayoutDocument::from_body(&body).ok()?;
-            let sources = doc
-                .cells
-                .iter()
-                .filter_map(|c| c.source.input_id.clone())
-                .collect();
-            Some((
-                id,
-                LayoutReadback {
-                    sources,
-                    audio: doc.audio,
-                },
-            ))
-        })
+        .filter_map(|(id, body)| Some((id, LayoutReadback::from_body(&body)?)))
         .collect())
+}
+
+pub(super) fn may_read_live(
+    principal: &Principal,
+    layouts: &LayoutSources,
+    feed: &crate::output_routing::RoutedFeed,
+    landed: Option<&crate::output_routing::LayoutBody>,
+) -> bool {
+    if let crate::output_routing::RoutedFeed::Layout(id) = feed {
+        // The library can advance before the encoder switches. Its closure
+        // is necessary but not sufficient for object-scoped callers.
+        if let Some(body) = landed {
+            let readable = |id: &str| crate::auth::authorize_object(principal, id).is_ok();
+            if body.0.id != *id
+                || body.0.revision == 0
+                || !body
+                    .0
+                    .layout
+                    .cells
+                    .iter()
+                    .filter_map(|cell| cell.source.as_deref())
+                    .all(readable)
+                || matches!(&body.0.audio,multiview_config::LayoutAudio::Source(source) if !readable(source))
+            {
+                return false;
+            }
+        } else if principal.scoped_object_ids.is_some() {
+            return false;
+        }
+    }
+    if let crate::output_routing::RoutedFeed::Cell(binding) = feed {
+        if crate::auth::authorize_object(principal, &binding.input).is_err() {
+            return false;
+        }
+    }
+    may_read_feed(principal, layouts, &feed.video_feed())
 }
 
 pub(crate) fn may_read_feed(
@@ -918,11 +973,17 @@ pub(crate) fn may_read_feed(
     match feed {
         VideoFeed::Bus(_) => program_scope(principal),
         VideoFeed::Source(id) => readable(id),
+        VideoFeed::Cell(address) => {
+            readable(&address.layout)
+                && layouts.get(&address.layout).is_some_and(|layout| {
+                    layout.cells.contains_key(&address.cell) && layout.readable(readable)
+                })
+        }
         VideoFeed::Layout(id) => {
             readable(id)
                 && layouts
                     .get(id)
-                    .is_some_and(|layout| layout.sources.iter().all(|s| readable(s)))
+                    .is_some_and(|layout| layout.readable(readable))
         }
         _ => false,
     }
@@ -971,6 +1032,13 @@ fn output_route_state(
     let effective_audio = if feed.audio.is_follow() {
         match FollowAudio::of(&video) {
             FollowAudio::Source(id) => serde_json::json!({ "source": id }),
+            FollowAudio::Cell(address) => layouts
+                .get(&address.layout)
+                .and_then(|l| l.cells.get(&address.cell))
+                .map_or_else(
+                    || redacted.clone(),
+                    |input| serde_json::json!({"source":input}),
+                ),
             FollowAudio::PreviewSource => serde_json::json!("preview_source"),
             // A layout's `audio` attribute; its source is a bound cell's,
             // which `may_read_feed` already required Read on.
@@ -1033,6 +1101,7 @@ mod redaction_tests {
 
     fn live(bus: &str) -> crate::output_routing::OutputLive {
         crate::output_routing::OutputLive {
+            cells: crate::output_routing::CellOwners::default(),
             bus: bus.to_owned(),
             since_tick: 1,
             pending: None,
@@ -1041,6 +1110,74 @@ mod redaction_tests {
             pending_audio: None,
             private_audio: false,
         }
+    }
+
+    #[test]
+    fn same_address_different_owners_are_authorized_separately() {
+        use crate::output_routing::{CellBinding, CellOwners};
+        let address = std::sync::Arc::new(multiview_config::CellFeed {
+            layout: "wall".into(),
+            cell: "left".into(),
+        });
+        let owner = |id: &str| CellBinding {
+            address: address.clone(),
+            input: id.into(),
+            revision: 5,
+        };
+        let mut current = live(&address.picture_bus());
+        current.pending = Some((address.picture_bus(), 2));
+        current.cells = CellOwners {
+            pending_layout: None,
+            layout: None,
+            current: Some(owner("private")),
+            pending: Some(owner("bars")),
+        };
+        let mut feed = OutputCrosspoint::program("o", "main");
+        feed.video = Some(VideoFeed::Cell((*address).clone()));
+        let layouts = LayoutSources::from([(
+            "wall".into(),
+            super::LayoutReadback {
+                cells: std::collections::HashMap::from([("left".into(), "bars".into())]),
+                sources: vec!["bars".into()],
+                audio: multiview_config::LayoutAudio::None,
+            },
+        )]);
+        let read = |ids: &[&str]| {
+            let p = scoped(ids);
+            let mut row = on_air_route_state(&p, &layouts, &feed, Some(&current), "o".into());
+            super::apply_live(&p, &layouts, &mut row, Some(&current));
+            row
+        };
+        let hidden = read(&["o", "wall", "bars"]);
+        assert_eq!(hidden.tally, OutputTally::Redacted);
+        assert_eq!(
+            hidden.pending.unwrap().video,
+            serde_json::json!({"cell":address.as_ref()})
+        );
+        let all = read(&["o", "wall", "bars", "private"]);
+        assert_eq!(all.effective_audio, serde_json::json!({"source":"private"}));
+        assert_eq!(all.video, all.configured_video);
+        let partial = read(&["o", "wall", "private"]);
+        assert_eq!(partial.tally, OutputTally::Redacted);
+        assert_eq!(
+            partial.pending.unwrap().video,
+            serde_json::json!({"redacted":true})
+        );
+    }
+
+    #[test]
+    fn unresolved_live_cell_never_borrows_the_configured_tally_or_audio() {
+        let mut feed = OutputCrosspoint::program("o", "main");
+        feed.video = Some(VideoFeed::Source("bars".into()));
+        let current = live("cell:4:wallleft");
+        let p = scoped(&["o", "bars", "wall"]);
+        let layouts = LayoutSources::new();
+        let mut row = on_air_route_state(&p, &layouts, &feed, Some(&current), "o".into());
+        super::apply_live(&p, &layouts, &mut row, Some(&current));
+        assert_eq!(row.tally, OutputTally::Redacted);
+        assert_eq!(row.effective_audio, serde_json::json!({"redacted":true}));
+        assert_eq!(row.since_tick, None);
+        assert_eq!(row.configured_video, serde_json::json!({"source":"bars"}));
     }
 
     /// PR #352 review (HIGH, abuse): `video` (the live bus) and
@@ -1155,6 +1292,24 @@ mod redaction_tests {
         assert_eq!(row.tally, OutputTally::Redacted);
     }
 
+    #[test]
+    fn a_stale_layout_audio_binding_is_not_an_authorized_cell_tap() {
+        let mut feed = OutputCrosspoint::program("o", "main");
+        feed.video = Some(VideoFeed::Layout("L".into()));
+        let mut layouts = LayoutSources::new();
+        layouts.insert(
+            "L".into(),
+            super::LayoutReadback {
+                cells: std::collections::HashMap::new(),
+                sources: vec!["bars".into()],
+                audio: multiview_config::LayoutAudio::Source("private".into()),
+            },
+        );
+        let row = output_route_state(&scoped(&["o", "L", "bars"]), &layouts, &feed, "o".into());
+        assert_eq!(row.effective_audio, serde_json::json!({"redacted": true}));
+        assert_eq!(row.tally, OutputTally::Redacted);
+    }
+
     /// PR 2 (#306): `follow` on a layout feed resolves to the layout's
     /// `audio` attribute in the configured readback.
     #[test]
@@ -1180,6 +1335,7 @@ mod redaction_tests {
             layouts.insert(
                 "L".into(),
                 super::LayoutReadback {
+                    cells: std::collections::HashMap::new(),
                     sources: vec!["bars".into()],
                     audio,
                 },

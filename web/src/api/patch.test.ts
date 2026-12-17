@@ -15,6 +15,13 @@ describe('isPatchPlanResponse', () => {
   it('rejects crosspoints: [null]', () => {
     expect(isPatchPlanResponse({ ...good, crosspoints: [null] })).toBe(false);
   });
+  it('does not arm malformed or contradictory frame-store plans', () => {
+    for (const history of [{ bytes: -1, fits: true }, { bytes: 4 }, { bytes: 4, fits: false }]) {
+      const cost = { new_encoders: 1, fits: true, history };
+      expect(isPatchPlanResponse({ ...good, set: cost })).toBe(false);
+      expect(isPatchPlanResponse({ ...good, crosspoints: [{ ...good.crosspoints[0], cost }] })).toBe(false);
+    }
+  });
   it('rejects a member without destination/path/on_air or with a malformed refusal', () => {
     expect(isPatchPlanResponse({ ...good, crosspoints: [{ path: 'P1', on_air: false }] })).toBe(false);
     expect(isPatchPlanResponse({ ...good, crosspoints: [{ destination: {}, path: 'P1', on_air: false }] })).toBe(false);

@@ -168,7 +168,7 @@ rumqttc = { version = "0.25.1", default-features = false, optional = true }
 # awaits concurrently across every browse channel, so no service type can
 # starve another and the daemon's bounded blocking send never wedges on an
 # undrained channel.
-mdns-sd = { version = "0.22.0", default-features = false, features = [
+mdns-sd = { version = "0.23.0", default-features = false, features = [
     "async",
 ], optional = true }
 serde_path_to_error = "0.1"
@@ -380,7 +380,7 @@ moq-transport = ["dep:multiview-moq", "dep:url"]
 # run by the `h3-browser-webtransport` CI job.
 moq-browser-integration = ["moq-transport"]
 "default" = ["openapi"]
-"openapi" = ["dep:utoipa", "dep:utoipa-axum", "dep:utoipa-scalar"]
+"openapi" = ["dep:utoipa", "dep:utoipa-axum", "dep:utoipa-scalar", "multiview-core/openapi"]
 "embed-web" = ["dep:rust-embed", "dep:mime_guess"]
 # Off-by-default SQLite-backed repository. NOT part of the CI-green default
 # build (SQLite license is outside the deny.toml allowlist).

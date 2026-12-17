@@ -23,7 +23,7 @@
 //!
 //! The resolve step needs three small scratch buffers each tick — the `held`
 //! Arc vector keeping each sampled frame alive, the `placements` vector, and the
-//! z-order index vector. These come from a **pool reused across ticks**
+//! store observation table. These come from a **pool reused across ticks**
 //! (`ComposeScratch`, held behind a [`RefCell`]) that is cleared-and-refilled,
 //! never reallocated, so the protected output clock does no per-tick scratch
 //! allocation in steady state (CLAUDE.md safety rule §5: "frame buffers come from
@@ -330,6 +330,8 @@ pub struct CompositorDrive<T> {
     layout_generation: u64,
     /// The active layout (hot-swappable via [`CompositorDrive::set_layout`]).
     layout: Arc<Layout>,
+    /// Stable draw order changes with geometry, not source rebinds.
+    draw_order: Vec<usize>,
     /// Cell-id → layout cell index, populated via
     /// [`CompositorDrive::with_cell_ids`] / [`CompositorDrive::set_cell_ids`].
     ///
@@ -374,7 +376,7 @@ pub struct CompositorDrive<T> {
     /// CPU reference, never stalling the output clock — invariant #1).
     backend: RunBackend,
     /// Pooled per-tick resolve scratch (the `held` Arc vector, `placements`, and
-    /// the z-order index vector), reused tick-over-tick instead of reallocated
+    /// the store observation table), reused tick-over-tick instead of reallocated
     /// every tick on the output clock (CLAUDE.md safety rule §5). Behind a
     /// [`RefCell`] so [`CompositorDrive::compose`] keeps its `&self` signature
     /// (it is called on immutable drives in tests and by-reference from the
@@ -450,6 +452,7 @@ impl<T> CompositorDrive<T> {
         Ok(Self {
             stores,
             layout_generation: 0,
+            draw_order: draw_order(&layout),
             layout,
             cell_index: HashMap::new(),
             canvas_color,
@@ -704,6 +707,13 @@ impl<T> CompositorDrive<T> {
         self.scratch.borrow().reservations
     }
 
+    /// Cell store reads (including empty reads) for the most recent compose
+    /// attempt. Excludes keyers, transitions and any adopted earlier job.
+    #[must_use]
+    pub fn cell_store_reads(&self) -> usize {
+        self.scratch.borrow().observations.len()
+    }
+
     /// Attach the cell ids (in `layout.cells` order) so cells can be addressed by
     /// id for a live re-point ([`CompositorDrive::rebind_cell`]).
     ///
@@ -843,6 +853,7 @@ impl<T> CompositorDrive<T> {
             .map_err(|e| Error::InvalidLayout(e.to_string()))?;
         self.backend
             .set_frame_period(frame_period(layout.canvas.cadence()));
+        self.draw_order = draw_order(&layout);
         self.layout = layout;
         self.layout_generation = self.layout_generation.wrapping_add(1);
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
@@ -1117,7 +1128,7 @@ impl CompositorDrive<Nv12Image> {
         let ComposeScratch {
             held,
             placements,
-            order,
+            observations,
             ..
         } = &mut *scratch;
 
@@ -1126,26 +1137,23 @@ impl CompositorDrive<Nv12Image> {
         let mut source_states: HashMap<String, SourceState> = HashMap::new();
         let mut source_times = HashMap::new();
 
-        // Draw order: ascending z (lower z first / bottom). Sort cell indices.
-        order.extend(0..cell_count);
-        order.sort_by_key(|&i| self.layout.cells.get(i).map_or(i32::MIN, |c| c.z));
-
         let (scenes, cell_member) = self.scene_groups(now);
-        for &i in order.iter() {
+        for &i in &self.draw_order {
             let Some(cell) = self.layout.cells.get(i) else {
                 continue;
             };
-            let (image, state, source_time) = self.sample_cell(i, cell, now);
+            let sample = self.sample_cell(cell, now, observations, held);
             if let Some(source) = &cell.source {
-                source_states.insert(source.clone(), state);
-                if let Some(source_time) = source_time {
-                    source_times.insert(source.clone(), source_time);
-                }
+                sample.record(source, &mut source_states, &mut source_times);
             }
             let (dst_x, dst_y, dst_w, dst_h) = cell_dst_rect(cell, canvas.width, canvas.height);
-            held.push(image);
+            let image_index = sample.image_index.unwrap_or_else(|| {
+                let index = held.len();
+                held.push(self.slate_for_cell(i));
+                index
+            });
             placements.push(Placement {
-                image_index: held.len().saturating_sub(1),
+                image_index,
                 dst_x,
                 dst_y,
                 dst_w,
@@ -1204,6 +1212,25 @@ impl CompositorDrive<Nv12Image> {
             }),
         });
 
+        // The job now owns the images. Release pooled refs even on deadline
+        // errors; an off-clock worker can still finish with its own handles.
+        held.clear();
+        let reusable = !backend.is_offclock() && self.mix_overlay.is_none();
+        if let Some(canvas) = scratch
+            .previous
+            .lookup(&job, self.scene_epoch, tick.index, reusable)
+        {
+            return Ok(CompositedFrame {
+                tick,
+                canvas,
+                source_states,
+                source_times,
+                repeat: false,
+                mix: None,
+            });
+        }
+        drop(scratch);
+
         // Dispatch the composite through the selected backend (CPU reference by
         // default, inline; GPU off the clock thread with a CPU fallback). The
         // call never blocks on an input or a client, and every GPU wait is
@@ -1214,6 +1241,28 @@ impl CompositorDrive<Nv12Image> {
             multiview_compositor::Error::GpuDeadline(why) => Error::ComposeDeadline(why),
             other => Error::Canvas(other.to_string()),
         })?;
+        let mix = self.resolve_mix(&output, &mut source_states, &mut source_times)?;
+        let canvas = Arc::new(output.image);
+        if reusable {
+            self.scratch.borrow_mut().previous.remember(&canvas);
+        }
+
+        Ok(CompositedFrame {
+            tick,
+            canvas,
+            source_states,
+            source_times,
+            repeat: false,
+            mix,
+        })
+    }
+
+    fn resolve_mix(
+        &self,
+        output: &multiview_compositor::offclock::JobOutput,
+        source_states: &mut HashMap<String, SourceState>,
+        source_times: &mut HashMap<String, multiview_framestore::tile::SourceFrameTime>,
+    ) -> Result<Option<MixOverlay>> {
         // An adopted late result is the picture of an EARLIER job of the same
         // scene: report that job's source states, times and transition step
         // with it (issue #415 review MC-R2-1), never this tick's.
@@ -1223,7 +1272,7 @@ impl CompositorDrive<Nv12Image> {
             .mix_overlay
             .clone()
             .filter(|_| self.transition_background);
-        if let Some(adopted) = output.adopted {
+        if let Some(adopted) = &output.adopted {
             let meta = adopted
                 .as_ref()
                 .and_then(|m| m.0.downcast_ref::<FrameMeta>())
@@ -1234,26 +1283,7 @@ impl CompositorDrive<Nv12Image> {
             source_times.clone_from(&meta.source_times);
             mix.clone_from(&meta.mix);
         }
-        let canvas_image = output.image;
-
-        // Drop the borrowing tiles, then release the held `Arc`s now (rather than
-        // pinning them until the next tick's `begin`), keeping the pooled
-        // capacity. The next `begin` clears whatever remains, so correctness does
-        // not depend on this; it shortens last-good frame retention to within the
-        // tick. The job may still be referenced by a GPU worker that missed
-        // the clock's wait; it owns its own `Arc`s, so this is safe.
-        drop(job);
-        held.clear();
-        drop(scratch);
-
-        Ok(CompositedFrame {
-            tick,
-            canvas: Arc::new(canvas_image),
-            source_states,
-            source_times,
-            repeat: false,
-            mix,
-        })
+        Ok(mix)
     }
 
     /// The transition tiles of this frame: grouped (K3) when a key changes,
@@ -1602,42 +1632,38 @@ impl CompositorDrive<Nv12Image> {
         }
     }
 
-    /// Sample one cell's image and state without blocking: the bound source's
-    /// held/fresh frame, or this cell's **failover slate** when there is nothing
-    /// usable (the slate its `on_loss` policy selects, or the default
-    /// `nosignal_card` when no per-cell policy was supplied).
-    ///
-    /// `index` is the cell's position in `layout.cells`, used to look up the
-    /// per-cell policy in `cell_slates`.
+    /// One nearest-not-after selection per physical store per job. The store
+    /// map is immutably borrowed throughout compose, so addresses are unique
+    /// and stable within this pass. Never dereference or reuse across ticks.
     fn sample_cell(
         &self,
-        index: usize,
         cell: &multiview_core::layout::Cell,
         now: MediaTime,
-    ) -> (
-        Arc<Nv12Image>,
-        SourceState,
-        Option<multiview_framestore::tile::SourceFrameTime>,
-    ) {
-        let Some(source) = &cell.source else {
-            // An unbound cell always shows the slate.
-            return (self.slate_for_cell(index), SourceState::NoSignal, None);
+        observations: &mut HashMap<usize, CellObservation>,
+        held: &mut Vec<Arc<Nv12Image>>,
+    ) -> CellObservation {
+        let Some(store) = cell.source.as_ref().and_then(|id| self.stores.get(id)) else {
+            return CellObservation {
+                image_index: None,
+                state: SourceState::NoSignal,
+                time: None,
+            };
         };
-        let Some(store) = self.stores.get(source) else {
-            return (self.slate_for_cell(index), SourceState::NoSignal, None);
-        };
-        // Latch-on-tick: sample by the OUTPUT media instant `now`, selecting the
-        // source frame nearest-but-not-after it (streaming-gotchas §1). This is
-        // what makes a tile advance 1:1 with output time even when the output
-        // loop momentarily runs slower than real-time and the producer decoded
-        // ahead — a plain latest-wins read would race the tile to the newest
-        // decoded frame.
-        let (read, source_time) = store.read_at_with_source_time(now);
-        let state = read.state();
-        match read.frame() {
-            Some(frame) => (Arc::clone(frame), state, source_time),
-            None => (self.slate_for_cell(index), state, None),
-        }
+        *observations
+            .entry(Arc::as_ptr(store).addr())
+            .or_insert_with(|| {
+                let (read, source_time) = store.read_at_with_source_time(now);
+                let image_index = read.frame().map(|image| {
+                    let index = held.len();
+                    held.push(Arc::clone(image));
+                    index
+                });
+                CellObservation {
+                    image_index,
+                    state: read.state(),
+                    time: image_index.and(source_time),
+                }
+            })
     }
 
     /// The slate image a **down** cell at `index` composites.
@@ -1837,15 +1863,115 @@ fn shared_key(placed: PlacedKey, held: &[Arc<Nv12Image>]) -> SharedKey {
 /// surfaces it for the allocation-count gate and telemetry.
 #[derive(Default)]
 struct ComposeScratch {
+    previous: PreviousComposite,
     /// Keeps each sampled frame's `Arc` alive across the composite call.
     held: Vec<Arc<Nv12Image>>,
     /// The resolved tile placements (small `Copy` records).
     placements: Vec<Placement>,
-    /// The cell draw order (indices into `layout.cells`), sorted by ascending z.
-    order: Vec<usize>,
+    /// No owned surfaces; indices into this job's held images only.
+    observations: HashMap<usize, CellObservation>,
     /// Cumulative count of backing-store reservations (pool growths) — the
     /// per-tick-allocation gate's odometer.
     reservations: u64,
+}
+
+/// One exact inline job. Never own an input or pin the prior output pool.
+/// Canvas colour and linear background are immutable within a drive.
+#[derive(Default)]
+struct PreviousComposite {
+    signature: Option<(u64, u32, u32)>,
+    next_tick: Option<u64>,
+    tiles: Vec<(std::num::NonZeroU64, [u32; 5])>,
+    image: std::sync::Weak<Nv12Image>,
+}
+
+impl PreviousComposite {
+    fn remember(&mut self, canvas: &Arc<Nv12Image>) {
+        if self.signature.is_some() {
+            self.image = Arc::downgrade(canvas);
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        job: &FrameJob,
+        epoch: u64,
+        tick: u64,
+        eligible: bool,
+    ) -> Option<Arc<Nv12Image>> {
+        // Invalidate first: a failed dispatch or unsupported tile cannot leave
+        // an older image associated with a partially rewritten key.
+        let prior = std::mem::take(&mut self.image);
+        let signature = (epoch, job.canvas_w, job.canvas_h);
+        // Cadence repeats bypass composition. The first fresh tick after a
+        // repeat or a seek must start a new canvas, even for a held source.
+        let mut same = self.signature.take() == Some(signature)
+            && self.next_tick == Some(tick)
+            && self.tiles.len() == job.tiles.len();
+        self.next_tick = tick.checked_add(1);
+        if !eligible {
+            return None;
+        }
+        for (i, tile) in job.tiles.iter().enumerate() {
+            if tile.key.is_some() || tile.mask.is_some() || !matches!(tile.group, TileGroup::Top) {
+                return None;
+            }
+            let key = (
+                tile.image.publication_id()?,
+                [
+                    tile.dst_x,
+                    tile.dst_y,
+                    tile.dst_w,
+                    tile.dst_h,
+                    tile.opacity.to_bits(),
+                ],
+            );
+            if let Some(old) = self.tiles.get_mut(i) {
+                same &= *old == key;
+                *old = key;
+            } else {
+                self.tiles.push(key);
+            }
+        }
+        self.tiles.truncate(job.tiles.len());
+        self.signature = Some(signature);
+        if !same {
+            return None;
+        }
+        self.image = prior;
+        self.image.upgrade()
+    }
+}
+
+fn draw_order(layout: &Layout) -> Vec<usize> {
+    let mut indices: Vec<_> = (0..layout.cells.len()).collect();
+    indices.sort_by_key(|&i| layout.cells.get(i).map_or(i32::MIN, |c| c.z));
+    indices
+}
+
+#[derive(Clone, Copy)]
+struct CellObservation {
+    image_index: Option<usize>,
+    state: SourceState,
+    time: Option<multiview_framestore::tile::SourceFrameTime>,
+}
+
+impl CellObservation {
+    // Physical reads are shared, but metadata remains keyed by logical source.
+    fn record(
+        self,
+        source: &str,
+        states: &mut HashMap<String, SourceState>,
+        times: &mut HashMap<String, multiview_framestore::tile::SourceFrameTime>,
+    ) {
+        if states.contains_key(source) {
+            return;
+        }
+        states.insert(source.to_owned(), self.state);
+        if let Some(time) = self.time {
+            times.insert(source.to_owned(), time);
+        }
+    }
 }
 
 impl ComposeScratch {
@@ -1854,13 +1980,13 @@ impl ComposeScratch {
     /// capacity does not already fit, bumping `reservations` only when it grows.
     ///
     /// Clearing keeps the allocation; the contents are fully overwritten each tick
-    /// (the resolve loop refills `held`/`placements`, `order` is re-extended), so
+    /// (the resolve loop refills images, placements and observations), so
     /// no stale data leaks — the composed output is byte-identical to a freshly
     /// allocated scratch (proven by the byte-identity gate).
     fn begin(&mut self, cell_count: usize) {
         self.held.clear();
         self.placements.clear();
-        self.order.clear();
+        self.observations.clear();
         // One bounded reservation per new high-water cell count. `capacity()` only
         // grows, so once it covers the layout this is a no-op for every later tick
         // — the steady-state per-tick allocation is zero.
@@ -1870,6 +1996,12 @@ impl ComposeScratch {
         // on a cleared non-empty-capacity vector and re-counted a growth on
         // every tick above the high-water mark.)
         let mut grew = false;
+        if self.previous.tiles.capacity() < cell_count {
+            self.previous
+                .tiles
+                .reserve(cell_count.saturating_sub(self.previous.tiles.len()));
+            grew = true;
+        }
         if self.held.capacity() < cell_count {
             self.held.reserve(cell_count);
             grew = true;
@@ -1878,8 +2010,8 @@ impl ComposeScratch {
             self.placements.reserve(cell_count);
             grew = true;
         }
-        if self.order.capacity() < cell_count {
-            self.order.reserve(cell_count);
+        if self.observations.capacity() < cell_count {
+            self.observations.reserve(cell_count);
             grew = true;
         }
         if grew {

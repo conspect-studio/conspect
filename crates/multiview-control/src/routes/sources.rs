@@ -49,13 +49,13 @@ fn guide_only_change(previous: &serde_json::Value, next: &serde_json::Value) -> 
     }
 }
 
-/// Whether standing policy (automation rule or effective activation) differs:
-/// what keeps a source, or its replacement, running under demand.
+/// Whether the hub must refresh activation, automation pins or start ordering.
 fn policy_changed(previous: &serde_json::Value, next: &serde_json::Value) -> bool {
-    let activation = |body: &serde_json::Value| {
-        parse_stored_source(body).map(|source| source.effective_activation())
+    let policy = |body: &serde_json::Value| {
+        parse_stored_source(body)
+            .map(|source| (source.declared_activation(), source.start_priority))
     };
-    automation_changed(previous, next) || activation(previous) != activation(next)
+    automation_changed(previous, next) || policy(previous) != policy(next)
 }
 
 /// Whether `events.automation` differs between two stored source bodies.
@@ -203,6 +203,29 @@ pub(crate) async fn update_source_automation(
 mod guide_change_tests {
     use super::guide_only_change;
     use serde_json::json;
+
+    #[test]
+    fn priority_only_edits_and_resets_reach_the_hub_without_restarting_media() {
+        let normal = json!({"id":"cam", "kind":"bars"});
+        let ranked = json!({"id":"cam", "kind":"bars", "start_priority":-20});
+        for (old, new) in [(&normal, &ranked), (&ranked, &normal)] {
+            assert!(guide_only_change(old, new));
+            assert!(super::policy_changed(old, new));
+        }
+    }
+
+    #[test]
+    fn explicit_pin_is_a_hot_policy_edit_even_when_legacy_default_was_always_on() {
+        let source = json!({"id":"news", "kind":"hls", "url":"https://example.com/live"});
+        let mut pinned = source.clone();
+        pinned["activation"] = json!("always_on");
+        assert!(guide_only_change(&source, &pinned));
+        assert!(super::policy_changed(&source, &pinned));
+        assert!(super::policy_changed(&pinned, &source));
+        let mut automatic = source.clone();
+        automatic["activation"] = json!("automatic");
+        assert!(!super::policy_changed(&source, &automatic));
+    }
 
     #[test]
     fn guide_changes_do_not_change_media_identity() {
@@ -1003,7 +1026,7 @@ pub(crate) async fn list_source_status(
         accepted_sources(&state)?
             .into_iter()
             .filter(|v| crate::auth::authorize_object(&principal, &v.resource.id).is_ok())
-            .map(|v| (v.resource.id.clone(), activation_of(&v.resource)))
+            .map(|v| (v.resource.id.clone(), activation_of(&state, &v.resource)))
             .collect();
     Ok(Json(source_status_views(&state, &principal, sources)))
 }
@@ -1032,7 +1055,7 @@ pub(crate) async fn get_source_status(
     principal.role.require(Action::Read)?;
     crate::auth::authorize_object(&principal, &id)?;
     let source = accepted_source(&state, &id)?;
-    let activation = activation_of(&source.resource);
+    let activation = activation_of(&state, &source.resource);
     Ok(Json(
         source_status_views(&state, &principal, vec![(id, activation)])
             .pop()
@@ -1043,6 +1066,7 @@ pub(crate) async fn get_source_status(
 /// The activation a stored source document declares. Reads only the two
 /// keys, so a document that fails full parsing still reports its setting.
 fn activation_of(
+    state: &AppState,
     resource: &crate::resource_store::Resource,
 ) -> crate::source_demand::SourceActivationView {
     #[derive(serde::Deserialize)]
@@ -1069,6 +1093,15 @@ fn activation_of(
             }),
             ..
         }) => crate::source_demand::SourceActivationView::OnDemand,
+        Some(Keys {
+            demand: Some(LegacyDemand {
+                always_on: Some(true),
+            }),
+            ..
+        }) => crate::source_demand::SourceActivationView::AlwaysOn,
+        _ if state.source_demand.as_ref().is_some_and(|d| d.automatic()) => {
+            crate::source_demand::SourceActivationView::Automatic
+        }
         _ => crate::source_demand::SourceActivationView::AlwaysOn,
     }
 }
@@ -1136,7 +1169,7 @@ pub(crate) async fn start_source(
         &id,
         Some(serde_json::json!({"command": "start"})),
     );
-    let activation = activation_of(&source.resource);
+    let activation = activation_of(&state, &source.resource);
     let view = source_status_views(&state, &principal, vec![(id, activation)])
         .pop()
         .unwrap_or_else(|| crate::source_demand::SourceDemandView::idle(""));
@@ -1202,7 +1235,7 @@ pub(crate) async fn stop_source(
         &id,
         Some(serde_json::json!({"command": "stop"})),
     );
-    let activation = activation_of(&source.resource);
+    let activation = activation_of(&state, &source.resource);
     let view = source_status_views(&state, &principal, vec![(id, activation)])
         .pop()
         .unwrap_or_else(|| crate::source_demand::SourceDemandView::idle(""));

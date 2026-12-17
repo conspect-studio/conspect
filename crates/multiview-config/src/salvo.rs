@@ -115,8 +115,17 @@ pub enum PatchSourceSpec {
         /// The source's track index, when the plane selects one.
         track: Option<u32>,
     },
+    /// A configured audio route pinned to its owning source, not a stream index.
+    AudioRoute {
+        /// Source id.
+        id: String,
+        /// Configured route name.
+        track: String,
+    },
     /// A stored layout.
     Layout(String),
+    /// A named pre-placement input, resolved anew at recall.
+    Cell(crate::CellFeed),
     /// A switcher bus.
     Bus(OutputBus),
     /// The audio of the slot's video (audio slots).
@@ -132,11 +141,13 @@ impl PatchSourceSpec {
         use serde_json::json;
         match self {
             Self::Source { id, track: None } => json!({ "source": id }),
+            Self::AudioRoute { id, track } => json!({ "source": id, "track": track }),
             Self::Source {
                 id,
                 track: Some(track),
             } => json!({ "source": id, "track": track }),
             Self::Layout(id) => json!({ "layout": id }),
+            Self::Cell(address) => json!({"cell":address}),
             Self::Bus(bus) => json!({ "bus": bus }),
             Self::Follow => json!("follow"),
             Self::None => json!("none"),
@@ -150,12 +161,26 @@ impl PatchSourceSpec {
     pub fn from_json(value: &serde_json::Value) -> Result<Self, String> {
         use serde_json::Value;
         const SHAPES: &str = "a patch source is {\"source\": id}, {\"source\": id, \"track\": i}, \
-                              {\"layout\": id}, {\"bus\": \"program\"|\"preview\"|\"clean\"}, \
+                              {\"layout\": id}, {\"cell\": {\"layout\": id, \"cell\": id}}, {\"bus\": \"program\"|\"preview\"|\"clean\"}, \
                               \"follow\" or \"none\"";
         match value {
             Value::String(s) if s == "follow" => Ok(Self::Follow),
             Value::String(s) if s == "none" => Ok(Self::None),
             Value::Object(map) => {
+                if map.contains_key("producer") {
+                    use multiview_core::fabric::{Bus, Producer};
+                    let bus: Bus = serde_json::from_value(value.clone()).map_err(|_| SHAPES)?;
+                    if let Producer::Cell { layout, cell } = &bus.producer {
+                        let address = crate::CellFeed {
+                            layout: layout.clone(),
+                            cell: cell.clone(),
+                        };
+                        if bus == address.clone().into_video_bus() {
+                            return Ok(Self::Cell(address));
+                        }
+                    }
+                    return Err("expected a local automatic cell video bus".into());
+                }
                 let only = |key: &str, extra: Option<&str>| {
                     map.keys().all(|k| k == key || Some(k.as_str()) == extra)
                 };
@@ -166,6 +191,12 @@ impl PatchSourceSpec {
                     }
                     let track = match map.get("track") {
                         None => None,
+                        Some(Value::String(name)) if !name.is_empty() && !id.is_empty() => {
+                            return Ok(Self::AudioRoute {
+                                id: id.to_owned(),
+                                track: name.clone(),
+                            });
+                        }
                         Some(t) => Some(
                             t.as_u64()
                                 .and_then(|t| u32::try_from(t).ok())
@@ -183,6 +214,11 @@ impl PatchSourceSpec {
                 if let Some(id) = map.get("layout").and_then(Value::as_str) {
                     return Ok(Self::Layout(id.to_owned()));
                 }
+                if let Some(address) = map.get("cell") {
+                    return serde_json::from_value(address.clone())
+                        .map(Self::Cell)
+                        .map_err(|_| SHAPES.to_owned());
+                }
                 if let Some(bus) = map.get("bus") {
                     return serde_json::from_value(bus.clone())
                         .map(Self::Bus)
@@ -193,6 +229,15 @@ impl PatchSourceSpec {
             _ => Err(SHAPES.to_owned()),
         }
     }
+}
+
+#[test]
+fn named_audio_route_round_trips_without_becoming_a_numeric_track() {
+    let wire = serde_json::json!({"source":"cam:1", "track":"03"});
+    let spec: PatchSourceSpec = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&spec).unwrap(), wire);
+    assert_eq!(spec.to_json(), wire);
+    assert!(PatchSourceSpec::from_json(&serde_json::json!({"source":"cam", "track":""})).is_err());
 }
 
 impl Serialize for PatchSourceSpec {
@@ -406,6 +451,18 @@ impl Salvo {
                 return refuse(format!("unknown plane {:?}", xp.plane));
             }
             let empty = match &xp.source {
+                PatchSourceSpec::Cell(address) => {
+                    if !output || d.slot.unwrap_or(0) != 0 || xp.plane != "video" {
+                        return refuse("a cell requires output video slot 0".into());
+                    }
+                    address.layout.trim().is_empty() || address.cell.trim().is_empty()
+                }
+                PatchSourceSpec::AudioRoute { id, track } => {
+                    if !output || d.slot.unwrap_or(0) != 0 || xp.plane != "audio" {
+                        return refuse("a named audio route requires output audio slot 0".into());
+                    }
+                    id.is_empty() || track.is_empty()
+                }
                 PatchSourceSpec::Source { id, .. } | PatchSourceSpec::Layout(id) => id.is_empty(),
                 _ => false,
             };

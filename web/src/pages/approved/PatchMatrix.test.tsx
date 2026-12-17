@@ -95,8 +95,10 @@ let planRequests: unknown[] = [];
 let salvoPut: unknown = null;
 let planResponse: Record<string, unknown> = { can_take: true, class: 'class2', crosspoints: [] };
 
+let availableBuses: readonly unknown[] = [];
 const server = createStrictServer(
   http.get('*/api/v1/patch', () => HttpResponse.json(liveBody(patchBody))),
+  http.get('*/api/v1/buses', () => HttpResponse.json({ buses: availableBuses })),
   http.get('*/api/v1/sources', () =>
     HttpResponse.json([
       { id: 'cnn-usa', name: 'CNN USA', body: { kind: 'srt', url: 'srt://[::1]:1' } },
@@ -119,7 +121,7 @@ const server = createStrictServer(
     // probe and answers 422 (count) for a Write principal, planning nothing.
     if (isEmptyPlan(body)) return HttpResponse.json({ title: 'validation', status: 422 }, { status: 422 });
     planRequests.push(body);
-    return HttpResponse.json(planResponse);
+    return HttpResponse.json(planResponse, JSON.stringify(body).includes('"cell":') ? { headers: { 'X-Cell-Plan': 'a'.repeat(64) } } : {});
   }),
   http.post('*/api/v1/patch/take', async ({ request }) => {
     takeRequests.push(await request.json());
@@ -141,6 +143,7 @@ afterEach(() => {
   takeRequests = [];
   planRequests = [];
   salvoPut = null;
+  availableBuses = [];
   planResponse = { can_take: true, class: 'class2', crosspoints: [] };
   setSalvos([{ id: 'abc-salvo', display_name: 'ABC switch' }]);
 });
@@ -150,6 +153,161 @@ function renderMatrix() {
 }
 
 describe('PatchMatrix readback', () => {
+  it('shows submitted dimensions at the formatted tap and links to encoded video', async () => {
+    const output = { node: 'local', plane: 'video', producer: { kind: 'output', id: 'wall-out' } };
+    const formatted = { ...output, tap: { stage: 'formatted' } };
+    const encoded = { ...output, tap: { stage: 'encoded' } };
+    availableBuses = [
+      { address: output, label: 'Wall selection', consumers: [formatted], selectable: false },
+      { address: formatted, label: 'Wall encoder input', consumers: [encoded], selectable: false,
+        formatted: { tick: 42, width: 720, height: 1280, submitted: 32 } },
+      { address: encoded, label: 'Wall packets', consumers: [], selectable: false },
+    ];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    await user.click(await screen.findByText('Inspect bus connections'));
+    await user.click(await screen.findByRole('button', { name: /Wall encoder input/ }));
+    expect(screen.getByText('720 × 1280')).toBeInTheDocument();
+    expect(screen.getByText('Last submitted tick').nextElementSibling).toHaveTextContent('42');
+    expect(screen.getByText('Frames submitted').nextElementSibling).toHaveTextContent('32');
+    expect(screen.getByRole('button', { name: /Wall selection/ })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Wall packets/ }));
+    expect(screen.queryByText('Frames submitted')).toBeNull();
+  });
+
+  it('traces output selection to actual encoded offers separately from feed work', async () => {
+    const output = { node: 'local', plane: 'video', producer: { kind: 'output', id: 'wall-out' } };
+    const tap = { ...output, tap: { stage: 'encoded' } };
+    availableBuses = [
+      { address: output, label: 'Wall selection', consumers: [tap], selectable: false },
+      { address: tap, label: 'Wall bitstream', consumers: [], selectable: false,
+        encoded: { windows: 17, packets: 18, bytes: 9087, keyframes: 2 } },
+    ];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    await user.click(await screen.findByText('Inspect bus connections'));
+    await user.click(await screen.findByRole('button', { name: /Wall selection/ }));
+    expect(screen.queryByText('Video packets')).toBeNull();
+    await user.click(screen.getByRole('button', { name: /Wall bitstream/ }));
+    expect(screen.getByText('Video packets').nextElementSibling).toHaveTextContent('18');
+    expect(screen.getByText('Payload bytes').nextElementSibling).toHaveTextContent('9087');
+    expect(screen.getByText('Keyframes').nextElementSibling).toHaveTextContent('2');
+    expect(screen.getByText('Video windows').nextElementSibling).toHaveTextContent('17');
+    expect(screen.queryByText('Shared feed work')).toBeNull();
+    emitStatus('closed');
+    await waitFor(() => { expect(screen.queryByText('Video packets')).toBeNull(); });
+  });
+
+  it('traces a discovered track through a cell and layout to shared output work without arming a take', async () => {
+    const address = (producer: object) => ({ node: 'local', producer, plane: 'video' });
+    const input = address({ kind: 'source', id: 'camera-7' });
+    const cell = address({ kind: 'cell', layout: 'studio', cell: 'hero' });
+    const layout = address({ kind: 'layout', id: 'studio' });
+    const output = address({ kind: 'output', id: 'wall-out' });
+    availableBuses = [
+      { address: input, label: 'Camera seven', consumers: [cell], selectable: true },
+      { address: cell, label: 'Hero tile', consumers: [layout], selectable: false },
+      { address: layout, label: 'Studio mosaic', consumers: [output], selectable: false },
+      { address: output, label: 'Wall screen', consumers: [], selectable: false,
+        work: { tick: 412, width: 1920, height: 1080, published: 400, fitted: 0, shared_cells: 390, box_blits: 10, reused: 0, forwarded: 390, baked: 0 } },
+    ];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    await user.click(await screen.findByText('Inspect bus connections'));
+    await user.type(screen.getByLabelText('Find a bus or track'), 'camera-7');
+    await user.click(screen.getByRole('button', { name: /Camera seven/ }));
+    expect(screen.getByText('Downstream buses (3)')).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Direct destinations' })).toHaveTextContent('Hero tile');
+    expect(screen.getByRole('region', { name: 'Direct destinations' })).not.toHaveTextContent('Wall screen');
+    expect(screen.getByRole('region', { name: 'Further downstream' })).toHaveTextContent('Studio mosaic');
+    expect(screen.getByRole('region', { name: 'Further downstream' })).toHaveTextContent('Wall screen');
+    await user.click(screen.getByRole('button', { name: /Wall screen/ }));
+    expect(screen.getByRole('region', { name: 'Direct inputs' })).toHaveTextContent('Studio mosaic');
+    expect(screen.getByText('Shared feed work')).toBeInTheDocument();
+    expect(screen.getByText('1920 × 1080')).toBeInTheDocument();
+    expect(screen.getByText('Shared cells').nextElementSibling).toHaveTextContent('390');
+    expect(screen.getByText('Box blits').nextElementSibling).toHaveTextContent('10');
+    expect(screen.getByRole('button', { name: /Studio mosaic/ })).toBeInTheDocument();
+    expect(planRequests).toHaveLength(0);
+    expect(takeRequests).toHaveLength(0);
+    emitStatus('closed');
+    await waitFor(() => { expect(screen.queryByText('Shared feed work')).not.toBeInTheDocument(); });
+  });
+  it('distinguishes actual history copies from missing delayed cell reads', async () => {
+    availableBuses = [{ address: { node: 'local', plane: 'video', producer: { kind: 'output', id: 'wall' } }, label: 'Echo output', consumers: [], selectable: false,
+      work: { tick: 412, width: 16, height: 8, published: 400, fitted: 0, shared_cells: 0, box_blits: 0, reused: 0, forwarded: 0, baked: 0,
+        history: { reserved_bytes: 384, copied_bytes: 1920, missing_reads: 3, exhausted: 0, incompatible: 0, reused: 6 } } }];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    await user.click(await screen.findByText('Inspect bus connections'));
+    await user.click(await screen.findByRole('button', { name: /Echo output/ }));
+    expect(screen.getByText('Bytes copied').nextElementSibling).toHaveTextContent('1920');
+    expect(screen.getByText('Copies avoided').nextElementSibling).toHaveTextContent('6');
+    expect(screen.getByText('Missing cell reads').nextElementSibling).toHaveTextContent('3');
+  });
+  it('counts each visible bus once through fan-out and delayed feedback, ignoring undiscovered addresses', async () => {
+    const address = (id: string) => ({ node: 'local', plane: 'audio', track: 'eng', producer: { kind: 'output', id } });
+    const delay = { ...address('history'), producer: { kind: 'delay', id: 'history', ticks: 2 } };
+    availableBuses = [
+      { address: address('root'), label: 'Root mix', consumers: [address('a'), address('b'), address('hidden')], selectable: false },
+      { address: address('a'), label: 'Mix A', consumers: [delay], selectable: false },
+      { address: address('b'), label: 'Mix B', consumers: [delay], selectable: false },
+      { address: delay, label: 'History', consumers: [address('root')], selectable: false },
+    ];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    await user.click(await screen.findByText('Inspect bus connections'));
+    await user.type(screen.getByLabelText('Find a bus or track'), 'eng audio root');
+    await user.click(screen.getByRole('button', { name: /Root mix/ }));
+    expect(screen.getByText('Downstream buses (3)')).toBeInTheDocument();
+    expect(screen.queryByText(/hidden/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Back to bus search' }));
+    expect(screen.getByLabelText('Find a bus or track')).toHaveValue('eng audio root');
+  });
+  it('routes a discovered source bus to that source, never the Program rail', async () => {
+    availableBuses = [{ address: { node: 'local', producer: { kind: 'source', id: 'abc-news' }, plane: 'video', tap: { stage: 'auto' } }, label: 'Studio Bus Alpha', consumers: [], selectable: true }];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    const row = (await screen.findByText('Studio Bus Alpha')).closest('tr');
+    const target = row?.querySelector('button[data-testid$="-output:hls-1:0"]');
+    if (!target) throw new Error('Missing bus destination');
+    await user.click(target);
+    await user.click(screen.getByRole('button', { name: 'Review selected routes' }));
+    await waitFor(() => { expect(planRequests).toHaveLength(1); });
+    expect(planRequests[0]).toEqual({ crosspoints: [{ plane: 'video', destination: { output: 'hls-1', slot: 0 }, source: { source: 'abc-news' } }], on_air: 'protect' });
+  });
+  it('shows selectable fabric buses and filters bus rows by search', async () => {
+    availableBuses = [{ address: { node: 'local', producer: { kind: 'source', id: 'cnn-usa' }, plane: 'video', tap: { stage: 'auto' } }, label: 'Studio Bus Alpha', consumers: [], selectable: true }];
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    expect(await screen.findByText('Studio Bus Alpha')).toBeInTheDocument();
+    const input = screen.getByLabelText('Search buses');
+    await user.type(input, 'preview');
+    await waitFor(() => { expect(screen.queryByText('Studio Bus Alpha')).not.toBeInTheDocument(); });
+    expect(screen.getAllByText('CNN USA').length).toBeGreaterThan(0);
+  });
+  it('keeps the routed source separate from the proposed take in each destination head', async () => {
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    const change = await screen.findByTestId('cell-video-source:abc-news-output:srt-1:0');
+    const head = screen.getByRole('columnheader', { name: /srt-1/ });
+    await waitFor(() => { expect(head).toHaveTextContent(/Now\s*CNN USA/); });
+    await user.click(change);
+    expect(head).toHaveTextContent(/Now\s*CNN USA.*Next\s*ABC News/);
+    expect(takeRequests).toHaveLength(0);
+    emitStatus('closed');
+    await waitFor(() => { expect(head).not.toHaveTextContent('CNN USA'); });
+    expect(head).toHaveTextContent('Cannot verify');
+  });
+
   it('renders the on-air glyph and passthrough-path suffix for the current source', async () => {
     renderMatrix();
     emitStatus('open');
@@ -668,20 +826,153 @@ describe('E3-09 planned and disabled glyphs', () => {
   });
 });
 
+describe('named cell patching', () => {
+  it.each(['vt1', undefined])('blocks a reviewed cell with changed or absent owner %s before the next poll', async (owner) => {
+    const address = { node: 'local', plane: 'video', producer: { kind: 'cell', layout: 'studio', cell: 'hero' } };
+    availableBuses = [
+      { address, label: 'Studio / hero', selectable: false, consumers: [] },
+      { address: { ...address, producer: { kind: 'source', id: 'abc-news' } }, label: 'ABC', selectable: true, consumers: [address] },
+    ];
+    planResponse = { can_take: true, class: 'class1', crosspoints: [
+      { destination: { output: 'hls-1', slot: 0 }, path: 'P3', on_air: false, refusal: null, cell_owner: owner },
+    ] };
+    const user = userEvent.setup();
+    renderMatrix();
+    await armAndClassify(user, 'cell-video-bus:cell:["studio","hero","abc-news"]-output:hls-1:0');
+    expect(await screen.findByText('Cannot verify')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Take this crosspoint' })).toBeDisabled();
+  });
+
+  it('returns the review proof on recall and retires a rejected cell plan', async () => {
+    const proof = 'a'.repeat(64);
+    salvoDocs = [{ version: 1, doc: { id: 'studio', display_name: 'Studio cell', on_air: 'protect',
+      patch: [{ plane: 'video', destination: { output: 'hls-1', slot: 0 }, source: { cell: { layout: 'studio', cell: 'hero' } } }] } }];
+    let sent: string | null = null;
+    server.use(
+      http.post('*/api/v1/salvos/:id/plan', () => HttpResponse.json({ can_take: true, class: 'class1', crosspoints: [
+        { destination: { output: 'hls-1', slot: 0 }, path: 'P3', on_air: false, refusal: null, cell_owner: 'vt1' },
+      ] }, { headers: { 'X-Cell-Plan': proof } })),
+      http.post('*/api/v1/salvos/:id/take', ({ request }) => {
+        sent = request.headers.get('X-Cell-Plan');
+        return HttpResponse.json({ status: 412, title: 'Changed', detail: 'Review new cell owner' }, { status: 412 });
+      }),
+    );
+    const user = userEvent.setup();
+    renderMatrix();
+    await screen.findByTestId('cell-video-source:cnn-usa-output:srt-1:0');
+    await user.click(screen.getByRole('combobox', { name: 'Salvo' }));
+    await user.click(await screen.findByRole('option', { name: 'Studio cell' }));
+    await user.click(screen.getByRole('button', { name: 'Classify salvo' }));
+    expect(await screen.findByTestId('matrix-recall-plan-line')).toHaveTextContent('studio / hero ← vt1 → hls-1');
+    const take = screen.getByRole('button', { name: 'Take salvo' });
+    await user.click(take);
+    expect(await screen.findByText(/Review new cell owner/)).toBeInTheDocument();
+    expect(sent).toBe(proof);
+    expect(take).toBeDisabled();
+  });
+
+  it('plans the logical cell and retires the plan on an owner change', async () => {
+    planResponse = { can_take: true, class: 'class1', crosspoints: [
+      { destination: { output: 'hls-1', slot: 0 }, path: 'P3', on_air: false, refusal: null, cell_owner: 'abc-news' },
+    ] };
+    const cell = {layout:'studio',cell:'hero'};
+    const address = {node:'local',plane:'video',producer:{kind:'cell',...cell}};
+    const entries = (id:string) => [
+      {address,label:'Studio / hero',selectable:false,consumers:[]},
+      {address:{...address,producer:{kind:'source',id}},label:id,selectable:true,consumers:[address]},
+    ];
+    availableBuses=entries('abc-news');
+    const user=userEvent.setup();
+    renderMatrix();
+    const button=await screen.findByTestId('cell-video-bus:cell:["studio","hero","abc-news"]-output:hls-1:0');
+    expect(button).toHaveAccessibleName(/Studio \/ hero.*abc-news/);
+    await user.click(button);
+    const review=screen.getByRole('button',{name:'Review selected routes'});
+    await user.click(review);
+    await screen.findByTestId('matrix-plan-line');
+    expect(planRequests).toEqual([{on_air:'protect',crosspoints:[{plane:'video',destination:{output:'hls-1',slot:0},source:{cell}}]}]);
+    availableBuses=entries('vt1');
+    await waitFor(()=>{expect(review).toBeDisabled();},{timeout:3000});
+    expect(screen.queryByTestId('matrix-plan-line')).toBeNull();
+    expect(screen.getByTestId('cell-video-bus:cell:["studio","hero","vt1"]-output:hls-1:0')).toHaveAttribute('aria-pressed','false');
+  });
+});
+
 describe('E3-10 audio and subtitle planes', () => {
-  it('the Audio tab lists audio feeds; only slot-0 Follow is armable, others carry the reason', async () => {
+  it('shows only the exact settled audio bus on air and removes the tally during a fade', async () => {
+    const output = { node: 'local', plane: 'audio', producer: { kind: 'output', id: 'hls-1' } };
+    const address = { node: 'local', plane: 'audio', producer: { kind: 'source', id: 'abc-news' } };
+    const route = { label: 'English clean', selectable: false, consumers: [output], address: {
+      ...address, track: 'eng', tap: { stage: 'derived', key: 'audio-route' },
+    } };
+    const sink = { label: 'Output', selectable: false, consumers: [], address: output };
+    availableBuses = [route, sink];
     const user = userEvent.setup();
     renderMatrix();
     await screen.findByTestId('cell-video-source:abc-news-output:hls-1:0');
     await user.click(screen.getByRole('tab', { name: 'Audio' }));
-    expect(screen.getByTestId('cell-audio-audio:follow-output:hls-1:0')).toHaveTextContent('●');
+    const discrete = await screen.findByTestId('cell-audio-bus:audio:["abc-news","eng"]-output:hls-1:0');
     const source = screen.getByTestId('cell-audio-source:abc-news-output:hls-1:0');
-    expect(source).toBeDisabled();
-    expect(source).toHaveAccessibleName(/only audio slot 0 Follow is patchable/);
+    const follow = screen.getByTestId('cell-audio-audio:follow-output:hls-1:0');
+    expect(discrete).toHaveAccessibleName(/on air/);
+    expect(source).toHaveAttribute('data-state', 'available');
+    expect(follow).toHaveAttribute('data-state', 'configured');
+    availableBuses = [{ ...route, consumers: [] }, sink];
+    await waitFor(() => { expect(discrete).toHaveAttribute('data-state', 'unknown'); }, { timeout: 3000 });
+    expect(follow).not.toHaveTextContent('●');
+    availableBuses = [{ ...route, consumers: [] }, { ...route, address }, sink];
+    await waitFor(() => { expect(source).toHaveAccessibleName(/on air/); }, { timeout: 3000 });
+    expect(discrete).toHaveAttribute('data-state', 'available');
+  });
+
+  it('retires the whole linked plan when its discrete audio route disappears', async () => {
+    const route = { label: 'News English clean', selectable: false, consumers: [], address: {
+      node: 'local', producer: { kind: 'source', id: 'abc-news' }, plane: 'audio', track: 'eng', tap: { stage: 'derived', key: 'audio-route' },
+    } };
+    availableBuses = [route];
+    const user = userEvent.setup();
+    renderMatrix();
+    await user.click(await screen.findByTestId('cell-video-source:abc-news-output:hls-1:0'));
+    await user.click(screen.getByRole('tab', { name: 'Audio' }));
+    const id = 'cell-audio-bus:audio:["abc-news","eng"]-output:hls-1:0';
+    await user.click(await screen.findByTestId(id));
+    const review = screen.getByRole('button', { name: 'Review selected routes' });
+    await user.click(review);
+    await screen.findByTestId('matrix-plan-line');
+    expect(planRequests).toEqual([{ on_air: 'protect', crosspoints: [
+      { plane: 'video', destination: { output: 'hls-1', slot: 0 }, source: { source: 'abc-news' } },
+      { plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: { source: 'abc-news', track: 'eng' } },
+    ] }]);
+    availableBuses = [];
+    await waitFor(() => { expect(review).toBeDisabled(); }, { timeout: 3000 });
+    expect(screen.queryByTestId('matrix-plan-line')).toBeNull();
+    availableBuses = [route];
+    await waitFor(() => { expect(review).toBeEnabled(); }, { timeout: 3000 });
+    expect(screen.queryByTestId('matrix-plan-line')).toBeNull();
+  });
+
+  it('the Audio tab plans a source without video and explains fixed feeds', async () => {
+    const user = userEvent.setup();
+    renderMatrix();
+    await screen.findByTestId('cell-video-source:abc-news-output:hls-1:0');
+    await user.click(screen.getByRole('tab', { name: 'Audio' }));
+    expect(screen.getByTestId('cell-audio-audio:follow-output:hls-1:0')).toHaveAccessibleName(/configured/i);
+    expect(screen.getByTestId('cell-audio-audio:follow-output:hls-1:0')).not.toHaveTextContent('●');
+    const source = screen.getByTestId('cell-audio-source:abc-news-output:hls-1:0');
+    expect(source).toBeEnabled();
+    const silence = screen.getByTestId('cell-audio-audio:none-output:hls-1:0');
+    expect(silence).toBeDisabled();
+    expect(silence).toHaveAccessibleName(/fixed by the output/);
+    await user.click(source);
+    await user.click(screen.getByRole('button', { name: 'Review selected routes' }));
+    await waitFor(() => { expect(planRequests).toEqual([{
+      crosspoints: [{ plane: 'audio', destination: { output: 'hls-1', slot: 0 }, source: { source: 'abc-news' } }],
+      on_air: 'protect',
+    }]); });
     expect(screen.queryByTestId('cell-audio-layout:news-one-output:hls-1:0')).toBeNull();
   });
 
-  it('audio Follow alone cannot be planned; with its output video it is sent as plane audio follow', async () => {
+  it('audio Follow can be planned alone; with its output video it is sent as plane audio follow', async () => {
     const programAudio = {
       mixer: [],
       outputs: [{ ...patchBody.outputs[0]!, audio: [{ slot: 0, source: 'program' }] }, patchBody.outputs[1]!],
@@ -692,8 +983,7 @@ describe('E3-10 audio and subtitle planes', () => {
     await screen.findByTestId('cell-video-source:abc-news-output:hls-1:0');
     await user.click(screen.getByRole('tab', { name: 'Audio' }));
     await user.click(screen.getByTestId('cell-audio-audio:follow-output:hls-1:0'));
-    expect(screen.getByRole('button', { name: 'Review selected routes' })).toBeDisabled();
-    expect(screen.getAllByText(/Audio Follow rides its output's video take/).length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: 'Review selected routes' })).toBeEnabled();
     await user.click(screen.getByRole('tab', { name: 'Video' }));
     await user.click(screen.getByTestId('cell-video-source:abc-news-output:hls-1:0'));
     await user.click(screen.getByRole('button', { name: 'Review selected routes' }));

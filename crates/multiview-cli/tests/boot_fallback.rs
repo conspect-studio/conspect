@@ -280,6 +280,64 @@ async fn non_bootable_saved_state_without_last_good_fails_with_the_clear_error()
 }
 
 #[tokio::test]
+async fn fallback_resolves_persisted_cell_against_each_candidates_own_library() {
+    use multiview_control::boot_model::{load_desired, output_cell_owners};
+    let dir = tempfile::tempdir().unwrap();
+    let (path, boot) = install(dir.path()).await;
+    let mut saved = load_desired(&path).unwrap().unwrap();
+    let route = format!("{BOOT}\n[[routing.output]]\noutput = {:?}\nvideo = {{ cell = {{ layout = {:?}, cell = \"pgm\" }} }}\n", saved.config.outputs[0].id(), saved.selected_layout_id);
+    saved.config = MultiviewConfig::load_from_toml(&route).unwrap();
+    saved.validate().unwrap();
+    let file = desired(&path);
+    std::fs::write(&file, serde_json::to_string(&saved).unwrap()).unwrap();
+    mark_started(&path).await;
+    let selected = saved
+        .layouts
+        .iter_mut()
+        .find(|l| l.id == saved.selected_layout_id)
+        .unwrap();
+    selected.body["cells"][0]["source"]["input_id"] = serde_json::json!("in_b");
+    saved.validate().unwrap();
+    std::fs::write(&file, serde_json::to_string(&saved).unwrap()).unwrap();
+    let start = resolve_start_config(boot, BOOT.to_owned(), &path).unwrap();
+    assert!(
+        build_with_fallback::<()>(start.clone(), &path, &retry(), |_| panic!(
+            "no cell support"
+        ))
+        .is_err_and(|e| e.contains("cell output feeds"))
+    );
+    let attempted = std::cell::RefCell::new(Vec::new());
+    let (chosen, ()) = multiview_cli::boot::build_with_library_fallback(
+        start,
+        &path,
+        &retry(),
+        |config, layouts| {
+            let owners = output_cell_owners(config, layouts).unwrap();
+            attempted.borrow_mut().push(owners[0].2.clone());
+            if owners[0].2 == "in_b" {
+                Err("candidate fails to build".into())
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap();
+    assert!(chosen.pending_fallback.is_some());
+    assert_eq!(attempted.into_inner(), ["in_b", "in_a"]);
+    saved
+        .layouts
+        .iter_mut()
+        .find(|l| l.id == saved.selected_layout_id)
+        .unwrap()
+        .body["cells"][0]["source"]["input_id"] = serde_json::json!("gone");
+    assert!(saved
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("unavailable layout cell"));
+}
+
+#[tokio::test]
 async fn a_build_failure_falls_back_only_when_last_good_differs_and_builds() {
     let dir = tempfile::tempdir().unwrap();
     let (path, boot) = install(dir.path()).await;

@@ -225,6 +225,46 @@ fn nvenc_target_with_cuda_device_does_not_panic_on_a_gpu_free_box() {
 }
 
 #[test]
+fn admitted_nvenc_requires_the_requested_device() {
+    let mut tgt = target("h264_nvenc");
+    tgt.width = 320;
+    tgt.height = 240;
+    tgt.format = Pixel::NV12;
+    let options = multiview_ffmpeg::CodecOptions::from_pairs(&[
+        ("bf", "0"),
+        ("tune", "ull"),
+        ("zerolatency", "1"),
+    ])
+    .unwrap();
+    // A working default device must not mask an invalid ordinal.
+    tgt.cuda_device = Some("99999".into());
+    assert!(VideoEncoder::new_admitted(&tgt, &options).is_err());
+    let Ok(ordinal) = std::env::var("CONSPECT_TEST_CUDA_ORDINAL") else {
+        return;
+    };
+    tgt.cuda_device = Some(ordinal);
+    let mut enc = VideoEncoder::new_admitted(&tgt, &options).unwrap();
+    assert!(enc.is_device_pinned());
+    let mut pts = Vec::new();
+    for tick in 0..10 {
+        let mut frame = Video::new(tgt.format, tgt.width, tgt.height);
+        for p in 0..frame.planes() {
+            frame.data_mut(p).fill(128);
+        }
+        frame.set_pts(Some(tick));
+        enc.send_frame(&frame).unwrap();
+        while let Some(packet) = enc.receive_packet().unwrap() {
+            pts.push(packet.pts());
+        }
+    }
+    enc.send_eof().unwrap();
+    while let Some(packet) = enc.receive_packet().unwrap() {
+        pts.push(packet.pts());
+    }
+    assert_eq!(pts, (0..10).map(Some).collect::<Vec<_>>());
+}
+
+#[test]
 fn audio_encoder_rejects_wrong_plane_count() {
     // A stereo encoder fed a single plane is a wiring bug — a typed error, never
     // a panic from a mismatched plane index.

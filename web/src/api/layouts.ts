@@ -18,7 +18,6 @@
 // openapi-fetch options).
 import type { MultiviewApiClient } from './client';
 import type { components } from './types';
-
 /** A persisted layout resource, exactly as the control plane returns it. */
 export type Layout = components['schemas']['Layout'];
 
@@ -53,6 +52,38 @@ export interface LayoutWriteResult {
   readonly layout: Layout;
   /** The new ETag from the response header, when present. */
   readonly etag: string | undefined;
+}
+
+/** Change just the named cells of the reviewed layout revision. */
+export async function patchLayoutBindings(
+  client: MultiviewApiClient,
+  id: string,
+  input: components['schemas']['BindingPatch'],
+  ifMatch: string,
+): Promise<LayoutWriteResult> {
+  if (!ifMatch.trim()) throw new LayoutApiError('A layout ETag is required to patch cells.');
+  const { data, error, response } = await client.PATCH('/api/v1/layouts/{id}/bindings', {
+    params: { path: { id }, header: { 'If-Match': ifMatch } }, body: input,
+  });
+  if (error !== undefined) throw new LayoutApiError(error.title, response.status, error.detail ?? undefined);
+  return { layout: data, etag: response.headers.get('ETag') ?? undefined };
+}
+
+/** Create an independently editable layout instance from a stored template. */
+export async function createLayoutInstance(
+  client: MultiviewApiClient,
+  templateId: string,
+  instanceId: string,
+  input: components['schemas']['Instance'],
+  ifMatch: string,
+): Promise<LayoutWriteResult> {
+  if (ifMatch.trim() === '') throw new LayoutApiError('A template ETag is required to create an instance.');
+  const { data, error, response } = await client.POST('/api/v1/layouts/{id}/instances/{instance}', {
+    params: { path: { id: templateId, instance: instanceId }, header: { 'If-Match': ifMatch } },
+    body: input,
+  });
+  if (error !== undefined) throw new LayoutApiError(error.title, response.status, error.detail ?? undefined);
+  return { layout: data, etag: response.headers.get('ETag') ?? undefined };
 }
 
 /**

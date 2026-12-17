@@ -21,6 +21,7 @@ tracing = { workspace = true }
 # default pure-Rust build never sees it and `cargo deny check`
 # (`all-features = false`) does not scan it.
 nvml-wrapper = { version = "0.13", optional = true }
+multiview-cuda-id = { workspace = true, optional = true }
 # Intel i915 PMU per-engine busy-ns counter (ADR-0017). The single
 # `perf_event_open(2)` syscall lives in this FFI leaf crate (which is
 # `unsafe_code = "deny"` + `// SAFETY:`), so `multiview-hal` stays
@@ -35,7 +36,7 @@ proptest = "1.11.0"
 
 [features]
 "default" = []
-"cuda" = ["dep:nvml-wrapper"]
+"cuda" = ["dep:nvml-wrapper", "dep:multiview-cuda-id"]
 "vaapi" = []
 "qsv" = []
 "videotoolbox" = []

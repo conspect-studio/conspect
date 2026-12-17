@@ -267,3 +267,246 @@ fn nvdec_resize_request_degrades_to_source_size_software_decode() {
     }
     assert!(frames > 0, "the software fallback decodes frames");
 }
+
+#[test]
+fn cuda_resident_bad_device_keeps_real_software_frames() {
+    multiview_ffmpeg::ensure_initialized().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let clip = generate_mpeg2_clip(dir.path());
+    let (params, time_base, vidx) = video_params(&clip);
+    let (mut decoder, used_hw) = StreamVideoDecoder::new_preferring_resident_at(
+        params,
+        time_base,
+        true,
+        Some("2147483647"),
+        None,
+    )
+    .unwrap();
+    assert!(!used_hw);
+    let mut demux = Demuxer::open(&clip).unwrap();
+    let mut frames = 0;
+    while let Some(pkt) = demux.read_packet_for(vidx).unwrap() {
+        decoder.send_packet(&pkt.packet).unwrap();
+        while let Some((frame, resident)) =
+            decoder.receive_frame_with_cuda(|surface| surface).unwrap()
+        {
+            assert_eq!(frame.frame.format(), Pixel::NV12);
+            assert!(resident.is_none());
+            frames += 1;
+        }
+    }
+    decoder.send_eof().unwrap();
+    while let Some((frame, resident)) = decoder.receive_frame_with_cuda(|surface| surface).unwrap()
+    {
+        assert_eq!(frame.frame.format(), Pixel::NV12);
+        assert!(resident.is_none());
+        frames += 1;
+    }
+    assert_eq!(frames, EXPECTED_FRAMES);
+}
+
+// Explicit hardware witness: set CONSPECT_TEST_CUDA_ORDINAL=0 on a supported
+// host. With the variable set, a silent software fallback fails this test.
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_resident_nvdec_resize_nvenc_hardware_witness() {
+    let Ok(ordinal) = std::env::var("CONSPECT_TEST_CUDA_ORDINAL") else {
+        return;
+    };
+    multiview_ffmpeg::ensure_initialized().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let clip = generate_mpeg2_clip(dir.path());
+    let baseline = encode_trial(&clip, &ordinal, false, false);
+    let candidate = encode_trial(&clip, &ordinal, true, false);
+    assert_eq!(baseline.len(), candidate.len());
+    for (index, (reference, resident)) in baseline.iter().zip(candidate.iter()).enumerate() {
+        assert!(
+            reference == resident,
+            "encoded payload differs at frame {index}"
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn paired_uhd_avc_to_hd_hevc_hardware_witness() {
+    let Ok(ordinal) = std::env::var("CONSPECT_TEST_UHD_CUDA_ORDINAL") else {
+        return;
+    };
+    multiview_ffmpeg::ensure_initialized().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("uhd.ts");
+    assert!(Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-filter_threads",
+            "1",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=3840x2160:rate=25",
+            "-frames:v",
+            "25",
+            "-c:v",
+            "h264_nvenc",
+            "-gpu",
+            &ordinal,
+            "-bf",
+            "0",
+            "-b:v",
+            "20M",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&clip)
+        .status()
+        .unwrap()
+        .success());
+    let (params, _, _) = video_params(&clip);
+    assert_eq!(params.id(), ffmpeg::codec::Id::H264);
+    let context = ffmpeg::codec::context::Context::from_parameters(params).unwrap();
+    let decoder = context.decoder().video().unwrap();
+    assert_eq!((decoder.width(), decoder.height()), (3840, 2160));
+    for order in [[false, true], [true, false]] {
+        let first = encode_trial(&clip, &ordinal, order[0], true);
+        let second = encode_trial(&clip, &ordinal, order[1], true);
+        assert_eq!(first.len(), second.len());
+        for (i, (a, b)) in first.iter().zip(&second).enumerate() {
+            assert!(
+                !a.is_empty() && a == b,
+                "HEVC payload mismatch at frame {i}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn encode_trial(clip: &Path, ordinal: &str, resident: bool, uhd: bool) -> Vec<Vec<u8>> {
+    use multiview_ffmpeg::hwframe::cuda_transfer_snapshot;
+    use multiview_ffmpeg::{CodecOptions, TileSize, VideoEncodeTarget, VideoEncoder};
+    let (params, time_base, vidx) = video_params(clip);
+    let (width, height) = if uhd { (1920, 1080) } else { (160, 120) };
+    let (mut decoder, used_hw) = StreamVideoDecoder::new_preferring_resident_at(
+        params,
+        time_base,
+        true,
+        Some(ordinal),
+        Some(TileSize::new(width, height)),
+    )
+    .unwrap();
+    assert!(used_hw);
+    let mut demux = Demuxer::open(clip).unwrap();
+    let before = cuda_transfer_snapshot();
+    let started = std::time::Instant::now();
+    let mut payloads = Vec::new();
+    let mut encoder: Option<VideoEncoder> = None;
+    let mut frames = 0;
+    let mut packet_pts = Vec::new();
+    let mut accept = |mut frame: multiview_ffmpeg::DecodedVideoFrame, surface: Option<_>| {
+        let surface: multiview_ffmpeg::hwframe::CudaDecodedSurface =
+            surface.expect("actual NVDEC CUDA surface");
+        assert_eq!(surface.dimensions(), (width, height));
+        assert_eq!(surface.software_format(), Pixel::NV12);
+        if encoder.is_none() {
+            let options =
+                CodecOptions::from_pairs(&[("forced-idr", "1"), ("delay", "0"), ("bf", "0")])
+                    .unwrap();
+            encoder = Some(
+                VideoEncoder::new_on_cuda(
+                    &VideoEncodeTarget {
+                        codec_name: if uhd { "hevc_nvenc" } else { "h264_nvenc" }.to_owned(),
+                        width,
+                        height,
+                        format: Pixel::NV12,
+                        time_base: multiview_core::time::Rational::new(1, i64::from(RATE)),
+                        bit_rate: if uhd { 6_000_000 } else { 700_000 },
+                        gop: 25,
+                        cuda_device: Some(ordinal.to_owned()),
+                        color: None,
+                    },
+                    &options,
+                    &surface.device().unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        let enc = encoder.as_mut().unwrap();
+        if frames == 0 {
+            enc.force_next_keyframe();
+        }
+        if !resident || frames == 1 {
+            // Same encoder context and tick sequence after an explicit upload.
+            frame.frame.set_pts(Some(frames));
+            enc.send_frame(&frame.frame).unwrap();
+        } else {
+            assert!(enc.try_send_cuda(&surface, frames).unwrap());
+        }
+        while let Some(packet) = enc.receive_packet().unwrap() {
+            packet_pts.push(packet.pts().unwrap());
+            payloads.push(packet.data().unwrap().to_vec());
+        }
+        frames += 1;
+    };
+    while let Some(pkt) = demux.read_packet_for(vidx).unwrap() {
+        decoder.send_packet(&pkt.packet).unwrap();
+        while let Some((host, surface)) =
+            decoder.receive_frame_with_cuda(|surface| surface).unwrap()
+        {
+            accept(host, surface);
+        }
+    }
+    decoder.send_eof().unwrap();
+    while let Some((host, surface)) = decoder.receive_frame_with_cuda(|surface| surface).unwrap() {
+        accept(host, surface);
+    }
+    let mut enc = encoder.unwrap();
+    enc.send_eof().unwrap();
+    while let Some(packet) = enc.receive_packet().unwrap() {
+        packet_pts.push(packet.pts().unwrap());
+        payloads.push(packet.data().unwrap().to_vec());
+    }
+    assert_eq!(frames, i64::from(EXPECTED_FRAMES));
+    assert_eq!(packet_pts, (0..frames).collect::<Vec<_>>());
+    let after = cuda_transfer_snapshot();
+    #[allow(clippy::print_stderr, reason = "explicit paired hardware witness")]
+    if uhd {
+        eprintln!("UHD AVC to HD HEVC ordinal={ordinal} resident={resident} elapsed={:?} payload_bytes={}",started.elapsed(),payloads.iter().map(Vec::len).sum::<usize>());
+    }
+    check_transfers(resident, width, height, before, after);
+    payloads
+}
+
+#[cfg(feature = "cuda")]
+fn check_transfers(
+    resident: bool,
+    width: u32,
+    height: u32,
+    before: multiview_ffmpeg::hwframe::CudaTransferSnapshot,
+    after: multiview_ffmpeg::hwframe::CudaTransferSnapshot,
+) {
+    let bytes = u64::from(width * height * 3 / 2);
+    let uploads = if resident { 1 } else { EXPECTED_FRAMES };
+    assert_eq!(
+        after.device_to_host_bytes - before.device_to_host_bytes,
+        bytes * u64::from(EXPECTED_FRAMES)
+    );
+    assert_eq!(
+        after.host_to_device_bytes - before.host_to_device_bytes,
+        bytes * u64::from(uploads)
+    );
+    assert_eq!(
+        after.resident_submissions - before.resident_submissions,
+        u64::from(EXPECTED_FRAMES - uploads)
+    );
+    #[allow(
+        clippy::print_stderr,
+        reason = "explicit --nocapture hardware evidence"
+    )]
+    {
+        eprintln!(
+            "resident={resident} resized {width}x{height}: before={before:?} after={after:?}"
+        );
+    }
+}

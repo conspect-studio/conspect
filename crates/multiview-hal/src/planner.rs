@@ -21,8 +21,8 @@ use crate::error::{Error, Result};
 
 /// A proposed pipeline plan: the tile/rendition loads, plus the output cadence.
 ///
-/// The cadence is the single fixed output frame rate (invariant #1/#3); every
-/// load is evaluated at it. Tiles are grouped only by [`Stage`] for budgeting —
+/// The cadence is the fixed Program rate (invariant #1/#3); explicit rate
+/// lanes use their own fixed rate. Loads are grouped by [`Stage`] for budgeting —
 /// the planner sums each stage independently because the engines are physically
 /// distinct (efficiency §4).
 #[derive(Debug, Clone, PartialEq)]

@@ -452,9 +452,203 @@ fn store_layout(rig: &Rig, id: &str, right: &str) {
         .unwrap();
 }
 
+fn typed_cell(id: &str) -> Value {
+    json!({"node":"local","producer":{"kind":"cell","layout":"NewsOne","cell":id},"plane":"video","tap":{"stage":"auto"}})
+}
+
+#[tokio::test]
+async fn reviewed_cell_plans_show_only_the_selected_owner_in_request_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "secret");
+    let direct = set(vec![video(0, typed_cell("l")), follow(0)]);
+    let multi = set(vec![
+        video(1, typed_cell("r")),
+        follow(1),
+        video(0, typed_cell("l")),
+    ]);
+    let salvo = json!({"id":"news","patch":multi["crosspoints"]});
+    assert_eq!(
+        send(&rig.router, put_salvo(OPERATOR_TOKEN, "news", &salvo))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    for (path, body, owners) in [
+        ("/api/v1/patch/plan", direct, vec![Some("bars"), None]),
+        (
+            "/api/v1/patch/plan",
+            multi,
+            vec![Some("secret"), None, Some("bars")],
+        ),
+        (
+            "/api/v1/salvos/news/plan",
+            json!({}),
+            vec![Some("secret"), None, Some("bars")],
+        ),
+    ] {
+        let result = send(&rig.router, post(path, OPERATOR_TOKEN, None, &body)).await;
+        assert!(result.headers().contains_key("x-cell-plan"));
+        let plan = body_json(result).await;
+        let rows = plan["crosspoints"].as_array().unwrap();
+        assert_eq!(rows.len(), owners.len());
+        if owners.len() == 2 {
+            assert!(!plan.to_string().contains("secret"));
+        }
+        for (row, owner) in rows.iter().zip(owners) {
+            assert_eq!(
+                row.get("cell_owner"),
+                owner.map(Value::from).as_ref(),
+                "{plan}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn typed_cell_set_counts_the_bound_encoder_once_and_links_follow() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "secret");
+    let body = set(vec![
+        video(0, typed_cell("l")),
+        follow(0),
+        video(1, typed_cell("l")),
+    ]);
+    let plan = body_json(
+        send(
+            &rig.router,
+            post("/api/v1/patch/plan", OPERATOR_TOKEN, None, &body),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(plan["can_take"], true, "{plan}");
+    assert_eq!(plan["set"]["new_encoders"], 1, "{plan}");
+    let (status, denied) = take(&rig, LIMITED, "linked", &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert!(!denied.to_string().contains("secret"));
+    assert!(rig.fake.sets().is_empty());
+    let (status, accepted) = take(&rig, OPERATOR_TOKEN, "linked", &body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let replay = take(&rig, OPERATOR_TOKEN, "linked", &body).await.1;
+    assert_eq!(accepted["operation_id"], replay["operation_id"]);
+    let sets = rig.fake.sets();
+    assert_eq!(sets.len(), 1);
+    let members = &sets[0].members;
+    assert_eq!(members.len(), 2);
+    let Some(RoutedFeed::Cell(a)) = &members[0].video else {
+        panic!("no cell")
+    };
+    let Some(RoutedFeed::Cell(b)) = &members[1].video else {
+        panic!("no cell")
+    };
+    assert_eq!(a.input, "bars");
+    assert_eq!(a.revision, b.revision);
+    assert!(members.iter().all(|m| m.layout.is_none()));
+    assert_eq!(
+        members[0].audio,
+        Some(multiview_control::output_routing::RoutedAudio::Follow)
+    );
+}
+
+#[tokio::test]
+async fn typed_cell_single_refuses_missing_input_and_keeps_owner_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let body = |id| set(vec![video(0, typed_cell(id))]);
+    let bad = body_json(
+        send(
+            &rig.router,
+            post("/api/v1/patch/plan", LIMITED, None, &body("missing")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(bad["can_take"], false, "{bad}");
+    assert_eq!(
+        bad["crosspoints"][0]["refusal"]["type"], "unknown-source",
+        "{bad}"
+    );
+    let (status, result) = take(&rig, LIMITED, "left", &body("l")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{result}");
+    assert!(
+        matches!(&rig.fake.state.lock().unwrap().takes[0].video,Some(RoutedFeed::Cell(b)) if b.input=="bars")
+    );
+}
+
 /// A mixed set (mixer input + two outputs, one with audio follow) is one
 /// switcher `PatchArmed` and one `try_take_set` with every output member,
 /// sharing one arm; the plan reports every member and the set's cost.
+#[tokio::test]
+async fn audio_only_set_never_synthesizes_a_video_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let mut audio = follow(0);
+    audio["source"] = bars();
+    let body = set(vec![audio, follow(1)]);
+    let response = send(
+        &rig.router,
+        post("/api/v1/patch/plan", OPERATOR_TOKEN, None, &body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let plan = body_json(response).await;
+    assert_eq!(plan["set"]["new_encoders"], 0);
+    assert_eq!(plan["can_take"], true);
+    assert_eq!(
+        take(&rig, OPERATOR_TOKEN, "sound", &body).await.0,
+        StatusCode::ACCEPTED
+    );
+    let sets = rig.fake.sets();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].members.len(), 2);
+    assert!(sets[0]
+        .members
+        .iter()
+        .all(|m| m.video.is_none() && m.audio.is_some()));
+}
+
+#[tokio::test]
+async fn distinct_audio_choices_survive_one_atomic_video_set() {
+    use multiview_control::output_routing::RoutedAudio;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let request = |source: &str| {
+        let mut audio = follow(0);
+        audio["source"] = json!({"node":"local", "plane":"audio", "producer":{"kind":"source","id":source},"tap":{"stage":"auto"}});
+        set(vec![video(0, bars()), audio, video(1, bars()), follow(1)])
+    };
+    let plan = send(
+        &rig.router,
+        post("/api/v1/patch/plan", OPERATOR_TOKEN, None, &request("vt1")),
+    )
+    .await;
+    assert_eq!(plan.status(), StatusCode::OK);
+    let plan = body_json(plan).await;
+    assert_eq!(plan["crosspoints"][1]["path"], "audio");
+    assert_eq!(plan["can_take"], true);
+    assert_eq!(
+        take(&rig, OPERATOR_TOKEN, "pair", &request("missing"))
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(rig.fake.sets().is_empty());
+    assert_eq!(
+        take(&rig, OPERATOR_TOKEN, "pair", &request("vt1")).await.0,
+        StatusCode::ACCEPTED
+    );
+    let sets = rig.fake.sets();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(
+        sets[0].members[0].audio,
+        Some(RoutedAudio::Source("vt1".into()))
+    );
+    assert_eq!(sets[0].members[1].audio, Some(RoutedAudio::Follow));
+}
+
 #[tokio::test]
 async fn a_mixed_set_is_one_armed_patch_and_one_router_set() {
     let dir = tempfile::tempdir().unwrap();
@@ -1256,6 +1450,267 @@ async fn a_patch_salvo_is_authorized_at_store_time_and_taken_as_a_set() {
         resp.status(),
         StatusCode::FORBIDDEN,
         "re-authorized at take"
+    );
+}
+
+#[tokio::test]
+async fn scoped_salvo_list_keeps_complete_sets_only_including_layout_closures() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "secret");
+    for (id, source) in [("news", bars()), ("wide", json!({"layout": "NewsOne"}))] {
+        let body = json!({"id": id, "patch": [video(0, bars()), video(1, source)]});
+        let resp = send(&rig.router, put_salvo(OPERATOR_TOKEN, id, &body)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let list = body_json(send(&rig.router, support::get("/api/v1/salvos", LIMITED)).await).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], "news");
+    assert_eq!(list[0]["patch"].as_array().unwrap().len(), 2);
+    let resp = send(&rig.router, support::get("/api/v1/salvos/wide", LIMITED)).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+fn discrete_doc() -> String {
+    format!("{}\n[audio]\nsample_rate_hz = 48000\n[[audio.routes]]\ninput_id = \"bars\"\nchannels = {{ kind = \"stereo\" }}\ntarget_track = \"eng\"\n", doc())
+}
+
+#[tokio::test]
+async fn cell_salvo_validates_and_reauthorizes_current_binding_on_recall() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let body = |id| json!({"id":"news","patch":[video(0,typed_cell(id)),follow(0)]});
+    assert_eq!(
+        send(
+            &rig.router,
+            put_salvo(OPERATOR_TOKEN, "news", &body("missing"))
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        send(&rig.router, get_salvo("news")).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&rig.router, put_salvo(OPERATOR_TOKEN, "news", &body("r")))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let read =
+        body_json(send(&rig.router, support::get("/api/v1/salvos/news", LIMITED)).await).await;
+    assert_eq!(
+        read["patch"][0]["source"],
+        json!({"cell":{"layout":"NewsOne","cell":"r"}})
+    );
+    let mut wall = rig
+        .state
+        .repository
+        .get_layout("NewsOne")
+        .unwrap()
+        .layout
+        .body;
+    wall["cells"][1]["source"]["input_id"] = "secret".into();
+    let path = "/api/v1/layouts/NewsOne";
+    let etag = support::etag(&send(&rig.router, support::get(path, OPERATOR_TOKEN)).await).unwrap();
+    let update = support::put_json(
+        path,
+        OPERATOR_TOKEN,
+        Some(&etag),
+        &json!({"name":"NewsOne","body":wall}),
+    );
+    let edited = send(&rig.router, update).await;
+    assert_eq!(
+        edited.status(),
+        StatusCode::OK,
+        "{:?}",
+        body_json(edited).await
+    );
+    let plan = |token| post("/api/v1/salvos/news/plan", token, None, &json!({}));
+    let recall = |token| post("/api/v1/salvos/news/take", token, Some("cell"), &json!({}));
+    for req in [
+        support::get("/api/v1/salvos/news", LIMITED),
+        plan(LIMITED),
+        recall(LIMITED),
+    ] {
+        assert_eq!(send(&rig.router, req).await.status(), StatusCode::FORBIDDEN);
+    }
+    assert!(rig.fake.sets().is_empty());
+    let planned = body_json(send(&rig.router, plan(OPERATOR_TOKEN)).await).await;
+    assert_eq!(planned["can_take"], true, "{planned}");
+    assert_eq!(
+        send(&rig.router, recall(OPERATOR_TOKEN)).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let sets = rig.fake.sets();
+    assert!(matches!(&sets[0].members[0].video,Some(RoutedFeed::Cell(b)) if b.input=="secret"));
+}
+
+#[tokio::test]
+async fn reviewed_cell_takes_refuse_an_intervening_edit_without_burning_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let direct = set(vec![video(0, typed_cell("r")), follow(0)]);
+    let salvo = json!({"id":"news","patch":direct["crosspoints"]});
+    assert_eq!(
+        send(&rig.router, put_salvo(OPERATOR_TOKEN, "news", &salvo))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let routes = [
+        ("/api/v1/patch", direct),
+        ("/api/v1/salvos/news", json!({})),
+    ];
+    let mut old = Vec::new();
+    for (path, body) in &routes {
+        let reviewed = send(
+            &rig.router,
+            post(&format!("{path}/plan"), OPERATOR_TOKEN, None, body),
+        )
+        .await;
+        old.push(reviewed.headers()["x-cell-plan"].clone());
+    }
+    let path = "/api/v1/layouts/NewsOne";
+    let tag = support::etag(&send(&rig.router, support::get(path, OPERATOR_TOKEN)).await).unwrap();
+    let mut wall = rig
+        .state
+        .repository
+        .get_layout("NewsOne")
+        .unwrap()
+        .layout
+        .body;
+    wall["cells"][1]["source"]["input_id"] = "vt1".into();
+    let update = support::put_json(
+        path,
+        OPERATOR_TOKEN,
+        Some(&tag),
+        &json!({"name":"NewsOne","body":wall}),
+    );
+    assert_eq!(send(&rig.router, update).await.status(), StatusCode::OK);
+    for ((path, body), stale) in routes.iter().zip(old) {
+        let request = |proof| {
+            let mut req = post(
+                &format!("{path}/take"),
+                OPERATOR_TOKEN,
+                Some("reviewed"),
+                body,
+            );
+            req.headers_mut().insert("x-cell-plan", proof);
+            req
+        };
+        let rejected = send(&rig.router, request(stale)).await;
+        assert_eq!(rejected.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(!body_json(rejected).await.to_string().contains("vt1"));
+        let fresh = send(
+            &rig.router,
+            post(&format!("{path}/plan"), OPERATOR_TOKEN, None, body),
+        )
+        .await;
+        assert_eq!(
+            send(&rig.router, request(fresh.headers()["x-cell-plan"].clone()))
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+    assert_eq!(rig.fake.sets().len(), 1);
+    assert_eq!(rig.fake.state.lock().unwrap().takes.len(), 1);
+}
+
+fn discrete_salvo(input: &str) -> Value {
+    let mut audio = follow(0);
+    audio["source"] = json!({"source": input, "track": "eng"});
+    json!({"id": "news", "patch": [video(0, bars()), audio]})
+}
+
+#[tokio::test]
+async fn discrete_salvo_refuses_a_mismatched_owner_before_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig_with(&dir.path().join("boot.toml"), &discrete_doc());
+    let body = discrete_salvo("vt1");
+    for (token, expected) in [
+        (LIMITED, StatusCode::FORBIDDEN),
+        (OPERATOR_TOKEN, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        assert_eq!(
+            send(&rig.router, put_salvo(token, "news", &body))
+                .await
+                .status(),
+            expected
+        );
+    }
+    assert_eq!(
+        send(&rig.router, get_salvo("news")).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn discrete_salvo_grants_cover_read_plan_and_atomic_recall() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig_with(&dir.path().join("boot.toml"), &discrete_doc());
+    let body = discrete_salvo("bars");
+    assert_eq!(
+        send(&rig.router, put_salvo(OPERATOR_TOKEN, "news", &body))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let read = body_json(send(&rig.router, get_salvo("news")).await).await;
+    assert_eq!(read["patch"], body["patch"]);
+    // LIMITED can read the salvo, output and input ids but not the track.
+    assert_eq!(
+        send(&rig.router, support::get("/api/v1/salvos/news", LIMITED))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let list = body_json(send(&rig.router, support::get("/api/v1/salvos", LIMITED)).await).await;
+    assert_eq!(list, json!([]));
+    for (token, plan, take) in [
+        (LIMITED, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+        (OPERATOR_TOKEN, StatusCode::OK, StatusCode::ACCEPTED),
+    ] {
+        assert_eq!(
+            send(
+                &rig.router,
+                post("/api/v1/salvos/news/plan", token, None, &json!({}))
+            )
+            .await
+            .status(),
+            plan
+        );
+        assert_eq!(
+            send(
+                &rig.router,
+                post(
+                    "/api/v1/salvos/news/take",
+                    token,
+                    Some("discrete"),
+                    &json!({})
+                )
+            )
+            .await
+            .status(),
+            take
+        );
+    }
+    let sets = rig.fake.sets();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].members.len(), 1);
+    let member = &sets[0].members[0];
+    assert!(member.video.is_some());
+    assert_eq!(
+        member.audio,
+        Some(multiview_control::output_routing::RoutedAudio::Track {
+            name: "eng".into(),
+            input: "bars".into()
+        })
     );
 }
 

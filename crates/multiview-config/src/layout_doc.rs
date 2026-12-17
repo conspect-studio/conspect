@@ -93,6 +93,121 @@ pub struct LayoutDocument {
     /// output routes it. Absent = [`LayoutOverlays::default`] (Program's set).
     #[serde(default, skip_serializing_if = "LayoutOverlays::is_default")]
     pub overlays: LayoutOverlays,
+    /// Sampling for even-aligned opaque routed cells only. Program keeps its
+    /// reference compositor. Omission retains legacy nearest-neighbour pixels.
+    #[serde(default, skip_serializing_if = "RoutedSampling::is_reference")]
+    pub routed_sampling: RoutedSampling,
+    /// Prior clean canvases fed into empty cells, only on routed outputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routed_feedback: Vec<CleanTap>,
+}
+
+/// A delayed self-edge in the routed layout graph, before overlays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CleanTap {
+    /// Stable destination cell id in this instance.
+    pub cell: String,
+    /// Positive delay in presentation ticks of the pinned canvas.
+    pub ticks: std::num::NonZeroU16,
+}
+
+/// Detached NV12 history payload per routing worker, including writer spares.
+pub const MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
+
+/// One clean writer shared by all the delayed reads in this instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FeedbackPlan {
+    /// Declaration indices, not draw-order indices.
+    pub targets: std::collections::BTreeMap<usize, (String, std::num::NonZeroU16)>,
+    /// Peak payload with one spare for the writer.
+    pub bytes: usize,
+}
+
+impl FeedbackPlan {
+    /// Shared address for discovery and the renderer's clean writer.
+    #[must_use]
+    pub fn writer(layout: &str) -> multiview_core::fabric::Bus {
+        use multiview_core::fabric::{Bus, Plane, Producer, Tap};
+        let mut bus = Bus::local(
+            Producer::Layout {
+                id: layout.to_owned(),
+            },
+            Plane::Video,
+        );
+        bus.tap = Tap::Derived {
+            key: "clean".into(),
+        };
+        bus
+    }
+
+    /// Length framing keeps punctuation in either stable id unambiguous.
+    #[must_use]
+    pub fn reader(
+        layout: &str,
+        cell: &str,
+        ticks: std::num::NonZeroU16,
+    ) -> multiview_core::fabric::Bus {
+        use multiview_core::fabric::{Bus, Plane, Producer};
+        Bus::local(
+            Producer::Delay {
+                id: format!("{}:{layout}{cell}", layout.len()),
+                ticks,
+            },
+            Plane::Video,
+        )
+    }
+
+    /// Compile only against a validated cell index. `resolve` returns `None`
+    /// for missing or occupied destinations. No picture allocated on admission.
+    #[must_use]
+    pub fn compile<'a>(
+        cells: impl IntoIterator<Item = (&'a str, u16)>,
+        mut resolve: impl FnMut(&str) -> Option<usize>,
+        w: u32,
+        h: u32,
+        budget: usize,
+    ) -> Option<Self> {
+        let mut targets = std::collections::BTreeMap::new();
+        let mut longest = 0;
+        for (id, delay) in cells {
+            let index = resolve(id)?;
+            let depth = std::num::NonZeroU16::new(delay)?;
+            if targets.insert(index, (id.to_owned(), depth)).is_some() {
+                return None;
+            }
+            longest = longest.max(delay);
+        }
+        if longest == 0 || w == 0 || h == 0 || (w | h) & 1 != 0 {
+            return None;
+        }
+        let pixels = usize::try_from(w)
+            .ok()?
+            .checked_mul(usize::try_from(h).ok()?)?;
+        let bytes = pixels
+            .checked_add(pixels / 2)?
+            .checked_mul(usize::from(longest) + 1)?;
+        (bytes <= budget.min(MAX_HISTORY_BYTES)).then_some(Self { targets, bytes })
+    }
+}
+
+/// Integer aux layout sampling policy, independent of demand for other feeds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutedSampling {
+    /// Match the legacy integer reference path.
+    #[default]
+    Reference,
+    /// Same box filter as a fitted source output for aligned, resized cells.
+    Box,
+}
+
+impl RoutedSampling {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if borrows the field
+    fn is_reference(&self) -> bool {
+        *self == Self::Reference
+    }
 }
 
 /// Which multiview overlay layers a layout's aux canvas bakes (stored in the
@@ -183,6 +298,30 @@ impl LayoutAudio {
 }
 
 impl LayoutDocument {
+    /// Resolve explicit feedback edges; empty cells have neither a managed
+    /// nor an inline binding. Duplicate cell ids are checked by `binding_index`.
+    /// # Errors
+    /// Reject ambiguous, occupied, missing or unbudgeted destinations.
+    pub fn feedback_plan(&self) -> Result<Option<FeedbackPlan>, ConfigError> {
+        if self.routed_feedback.is_empty() {
+            return Ok(None);
+        }
+        let mut vacant = std::collections::HashMap::new();
+        for (i, c) in self.cells.iter().enumerate() {
+            let s = &c.source;
+            if s.input_id.is_none()
+                && s.kind.is_none()
+                && s.name.is_none()
+                && s.url.is_none()
+                && s.fallback.is_none()
+            {
+                vacant.insert(c.id.as_str(), i);
+            }
+        }
+        FeedbackPlan::compile(self.routed_feedback.iter().map(|tap|(tap.cell.as_str(),tap.ticks.get())),|id|vacant.get(id).copied(),self.canvas.width,self.canvas.height,MAX_HISTORY_BYTES)
+            .map(Some).ok_or_else(|| ConfigError::Validation("routed_feedback requires distinct empty cells and an even canvas with at most 256 MiB of clean history including one spare".into()))
+    }
+
     /// Parse a stored layout body (the repository's opaque JSON document).
     ///
     /// # Errors
@@ -191,6 +330,38 @@ impl LayoutDocument {
     /// body is not a `{ canvas, layout, cells }` document.
     pub fn from_body(body: &serde_json::Value) -> Result<Self, ConfigError> {
         serde_json::from_value(body.clone()).map_err(|e| ConfigError::JsonParse(e.to_string()))
+    }
+
+    /// Index the cell taps before placement without solving or allocating a
+    /// canvas. An existing cell with no named input (including an inline
+    /// source) is distinct from an unknown cell. Never pick a duplicate by
+    /// iteration order, or let Follow escape the set of named sources.
+    ///
+    /// # Errors
+    /// [`ConfigError::Validation`] for ambiguous IDs or unbound layout audio.
+    pub fn binding_index(
+        &self,
+    ) -> Result<std::collections::HashMap<&str, Option<&str>>, ConfigError> {
+        self.validate_audio()?;
+        let mut index = std::collections::HashMap::with_capacity(self.cells.len());
+        for cell in &self.cells {
+            if cell.id.is_empty() {
+                return Err(ConfigError::Validation(
+                    "a stored-layout cell has an empty id".to_owned(),
+                ));
+            }
+            if index
+                .insert(cell.id.as_str(), cell.source.input_id.as_deref())
+                .is_some()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate cell id {:?} in stored layout",
+                    cell.id
+                )));
+            }
+        }
+        self.feedback_plan()?;
+        Ok(index)
     }
 
     /// Solve this document into a validated [`CoreLayout`] named `name` (the
@@ -209,22 +380,7 @@ impl LayoutDocument {
     /// [`ConfigError::Validation`] for a duplicate/empty cell id, a cell without
     /// a placement, an unknown grid area, or invalid solved geometry.
     pub fn solve_named(&self, name: &str) -> Result<CoreLayout, ConfigError> {
-        self.validate_audio()?;
-        let mut seen: std::collections::HashSet<&str> =
-            std::collections::HashSet::with_capacity(self.cells.len());
-        for cell in &self.cells {
-            if cell.id.is_empty() {
-                return Err(ConfigError::Validation(
-                    "a stored-layout cell has an empty id".to_owned(),
-                ));
-            }
-            if !seen.insert(cell.id.as_str()) {
-                return Err(ConfigError::Validation(format!(
-                    "duplicate cell id {:?} in stored layout",
-                    cell.id
-                )));
-            }
-        }
+        self.binding_index()?;
 
         let grid_rects = match self.layout.as_grid_layout()? {
             Some(grid) => Some(grid::solve(&grid, self.canvas.width, self.canvas.height)?),
@@ -314,6 +470,27 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[test]
+    fn cell_taps_are_stable_across_reorder_and_reject_ambiguous_owners() {
+        let mut doc = LayoutDocument::from_body(&editor_body()).unwrap();
+        let mut other = doc.cells.first().unwrap().clone();
+        other.id = "spare".into();
+        other.source.input_id = None;
+        doc.cells.push(other);
+        for _ in 0..2 {
+            doc.cells.reverse();
+            let index = doc.binding_index().unwrap();
+            assert_eq!(index.get("full"), Some(&Some("in_a")));
+            assert_eq!(index.get("spare"), Some(&None));
+            assert_eq!(index.get("absent"), None);
+        }
+        doc.audio = LayoutAudio::Source("not-on-wall".into());
+        assert!(doc.binding_index().is_err());
+        doc.audio = LayoutAudio::None;
+        doc.cells.last_mut().unwrap().id = "full".into();
+        assert!(doc.binding_index().is_err());
     }
 
     #[test]
@@ -423,6 +600,47 @@ mod tests {
         assert!(err.to_string().contains("not bound"), "{err}");
 
         body["audio"] = serde_json::json!("follow");
+        assert!(LayoutDocument::from_body(&body).is_err());
+    }
+
+    #[test]
+    fn routed_feedback_requires_empty_named_cells_positive_ticks_and_bounded_history() {
+        let mut body = editor_body();
+        let mut spare = body["cells"][0].clone();
+        spare["id"] = serde_json::json!("echo");
+        spare["source"] = serde_json::json!({});
+        body["cells"].as_array_mut().unwrap().push(spare);
+        let valid = |body: &serde_json::Value| {
+            LayoutDocument::from_body(body)
+                .and_then(|d| d.solve_named("wall"))
+                .is_ok()
+        };
+        for bad in [
+            serde_json::json!([{"cell":"echo","ticks":0}]),
+            serde_json::json!([{"cell":"echo","ticks":65535}]),
+            serde_json::json!([{"cell":"full","ticks":1}]),
+            serde_json::json!([{"cell":"unknown","ticks":1}]),
+            serde_json::json!([{"cell":"echo","ticks":1},{"cell":"echo","ticks":2}]),
+        ] {
+            body["routed_feedback"] = bad;
+            assert!(!valid(&body), "{body}");
+        }
+        body["routed_feedback"] = serde_json::json!([{"cell":"echo","ticks":3}]);
+        assert!(valid(&body));
+        body["cells"][1]["source"] = serde_json::json!({"url":"inline"});
+        assert!(!valid(&body));
+    }
+
+    #[test]
+    fn routed_sampling_is_explicit_and_preserves_legacy_documents() {
+        let mut body = editor_body();
+        let roundtrip = |body: &serde_json::Value| {
+            serde_json::to_value(LayoutDocument::from_body(body).unwrap()).unwrap()
+        };
+        assert!(roundtrip(&body).get("routed_sampling").is_none());
+        body["routed_sampling"] = serde_json::json!("box");
+        assert_eq!(roundtrip(&body)["routed_sampling"], "box");
+        body["routed_sampling"] = serde_json::json!("unknown");
         assert!(LayoutDocument::from_body(&body).is_err());
     }
 

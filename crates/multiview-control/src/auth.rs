@@ -357,10 +357,24 @@ pub fn authorize_output(principal: &Principal, output_id: &str) -> Result<(), Co
 
 /// A registered API key: its non-secret id, the HMAC digest of the secret, and
 /// the principal it authenticates as.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct KeyRecord {
+    epoch: std::sync::Arc<()>,
     digest: Vec<u8>,
     principal: Principal,
+}
+
+/// Lock-free liveness of one exact key authorization. Only the key store
+/// owns the generation; readers cannot delay revocation by retaining it.
+#[derive(Clone, Debug)]
+pub struct KeyEpoch(std::sync::Weak<()>);
+
+impl KeyEpoch {
+    /// False permanently after revoke, replacement or store shutdown.
+    #[must_use]
+    pub fn current(&self) -> bool {
+        self.0.strong_count() != 0
+    }
 }
 
 /// A store of registered API keys, verifying presented `Bearer` tokens against
@@ -447,7 +461,14 @@ impl ApiKeyStore {
         self.keys
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key_id, KeyRecord { digest, principal });
+            .insert(
+                key_id,
+                KeyRecord {
+                    digest,
+                    principal,
+                    epoch: std::sync::Arc::new(()),
+                },
+            );
     }
 
     /// Verify a presented `Bearer` token of the form `<key_id>.<secret>`.
@@ -499,6 +520,15 @@ impl ApiKeyStore {
         self.read_keys().get(key_id).map(|r| r.principal.clone())
     }
 
+    /// Capture only if the caller's authenticated principal still matches.
+    /// Take this before asynchronous validation, never on the media clock.
+    #[must_use]
+    pub fn epoch_for(&self, principal: &Principal) -> Option<KeyEpoch> {
+        let keys = self.read_keys();
+        let record = keys.get(&principal.key_id)?;
+        (&record.principal == principal).then(|| KeyEpoch(std::sync::Arc::downgrade(&record.epoch)))
+    }
+
     /// Revoke an API key: it stops authenticating and every live realtime session
     /// bound to it re-resolves to "revoked" and disconnects (ADR-RT010).
     ///
@@ -528,6 +558,7 @@ impl ApiKeyStore {
         let Some(record) = keys.get_mut(key_id) else {
             return false;
         };
+        record.epoch = std::sync::Arc::new(());
         record.principal = principal;
         self.generation.fetch_add(1, Ordering::AcqRel);
         true
@@ -738,6 +769,44 @@ mod tests {
             principal.scoped_discovery_domains.as_deref(),
             Some(&["site-a".to_owned()][..])
         );
+    }
+
+    #[test]
+    fn key_epoch_rejects_stale_principals_and_never_revives() {
+        let mut store = ApiKeyStore::new(b"test");
+        let op = Principal {
+            key_id: "op".into(),
+            role: Role::Operator,
+            scoped_object_ids: None,
+            scoped_output_ids: None,
+            scoped_discovery_domains: None,
+        };
+        store.register("op", "token", op.clone());
+        store.register(
+            "peer",
+            "token",
+            Principal {
+                key_id: "peer".into(),
+                ..op.clone()
+            },
+        );
+        let epoch = store.epoch_for(&op).unwrap();
+        assert!(store.revoke("peer"));
+        assert!(epoch.current());
+        assert!(store.set_principal(
+            "op",
+            Principal {
+                scoped_output_ids: Some(vec![]),
+                ..op.clone()
+            }
+        ));
+        assert!(store.epoch_for(&op).is_none());
+        assert!(!epoch.current());
+        assert!(store.set_principal("op", op.clone()));
+        assert!(!epoch.current());
+        let next = store.epoch_for(&op).unwrap();
+        assert!(store.revoke("op"));
+        assert!(!next.current());
     }
 
     #[test]

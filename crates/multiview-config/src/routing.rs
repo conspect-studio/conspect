@@ -243,9 +243,85 @@ pub struct OutputCrosspoint {
     pub audio: AudioFeed,
 }
 
+/// A named layout input before geometry, scaling, loss slate and overlays.
+/// The source is resolved from a particular layout revision, never supplied
+/// by the caller and never part of the logical address.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CellFeed {
+    /// Stored layout identity, not the template name or display label.
+    pub layout: String,
+    /// Stable cell ID within that instance (not its ordinal).
+    pub cell: String,
+}
+
+impl CellFeed {
+    /// Canonical local pre-placement video address.
+    #[must_use]
+    pub fn into_video_bus(self) -> multiview_core::fabric::Bus {
+        use multiview_core::fabric::{Bus, Plane, Producer};
+        Bus::local(
+            Producer::Cell {
+                layout: self.layout,
+                cell: self.cell,
+            },
+            Plane::Video,
+        )
+    }
+
+    /// Internal bus label. Length-prefix the first UTF-8 string in bytes so
+    /// colons and arbitrary Unicode in either ID are unambiguous.
+    #[must_use]
+    pub fn picture_bus(&self) -> String {
+        format!("cell:{}:{}{}", self.layout.len(), self.layout, self.cell)
+    }
+
+    /// Accept only canonical, nonempty labels. Never cut through a code point.
+    #[must_use]
+    pub fn from_bus_name(name: &str) -> Option<Self> {
+        let (size, pair) = name.strip_prefix("cell:")?.split_once(':')?;
+        if size.starts_with('0') || !size.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let (layout, cell) = pair.split_at_checked(size.parse().ok()?)?;
+        if layout.trim().is_empty() || cell.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            layout: layout.into(),
+            cell: cell.into(),
+        })
+    }
+
+    /// Resolve the pre-placement picture and Follow owner together. This
+    /// deliberately does not use the wall's own audio or require its canvas
+    /// to match the destination. Callers must still authorize the closure and
+    /// check the selected input against the available sources.
+    ///
+    /// # Errors
+    /// Returns a validation error for a different instance, invalid binding
+    /// index, unknown cell, inline source or disconnected input.
+    pub fn resolve<'a>(
+        &self,
+        instance: &str,
+        doc: &'a crate::LayoutDocument,
+    ) -> Result<&'a str, crate::ConfigError> {
+        let unavailable = || crate::ConfigError::Validation("unavailable layout cell input".into());
+        if self.layout != instance || instance.trim().is_empty() || self.cell.trim().is_empty() {
+            return Err(unavailable());
+        }
+        doc.binding_index()?
+            .get(self.cell.as_str())
+            .copied()
+            .flatten()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(unavailable)
+    }
+}
+
 /// The video feed of an output (ADR-0108 §2.1). Externally tagged, never
 /// untagged (ADR-0010): `{ bus = "program" }`, `{ source = "vt1" }`,
-/// `{ layout = "NewsOne" }`.
+/// `{ layout = "NewsOne" }`, `{ cell = { layout = "NewsOne", cell = "left" } }`.
 ///
 /// `Bus(Program)` follows the switcher (cuts and AUTO are seen as pictures);
 /// `Source(id)` is that source directly and ignores the switcher. The two are
@@ -261,6 +337,8 @@ pub enum VideoFeed {
     /// A stored layout (ADR-0108 slice 3): an aux canvas of its cells, taken
     /// live; resolved against the layouts library at take time.
     Layout(String),
+    /// A layout's named input, following edits without rendering the wall.
+    Cell(CellFeed),
 }
 
 impl VideoFeed {
@@ -268,7 +346,7 @@ impl VideoFeed {
     pub const PROGRAM: Self = Self::Bus(OutputBus::Program);
 
     /// The picture-bus name this feed reads: `program`, `preview`, `clean`,
-    /// `src:<id>` or `aux:<layout>`.
+    /// `src:<id>`, `aux:<layout>` or [`CellFeed::picture_bus`].
     #[must_use]
     pub fn picture_bus(&self) -> String {
         match self {
@@ -277,6 +355,7 @@ impl VideoFeed {
             Self::Bus(OutputBus::Clean) => "clean".to_owned(),
             Self::Source(id) => format!("src:{id}"),
             Self::Layout(id) => format!("aux:{id}"),
+            Self::Cell(cell) => cell.picture_bus(),
         }
     }
 }
@@ -327,6 +406,8 @@ pub enum FollowAudio {
     /// ([`crate::LayoutAudio`], the program mix by default; ADR-0108 §5.1),
     /// resolved from the layouts library, which this document does not hold.
     LayoutDefault,
+    /// The cell's selected input, not the layout's default mix.
+    Cell(CellFeed),
 }
 
 impl FollowAudio {
@@ -338,6 +419,7 @@ impl FollowAudio {
             VideoFeed::Bus(OutputBus::Preview) => Self::PreviewSource,
             VideoFeed::Source(id) => Self::Source(id.clone()),
             VideoFeed::Layout(_) => Self::LayoutDefault,
+            VideoFeed::Cell(cell) => Self::Cell(cell.clone()),
         }
     }
 }

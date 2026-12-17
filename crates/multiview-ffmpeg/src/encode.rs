@@ -98,6 +98,7 @@ pub struct VideoEncoder {
     /// path (no pin requested, a non-NVENC codec, or a bind that gracefully fell
     /// back to the default device).
     hw_device: Option<crate::hwframe::HwDeviceContext>,
+    cuda_pool: Option<crate::hwframe::HwFramesContext>,
     /// Opened context proves the ENCODER never reorders: no B frames
     /// CONFIGURED (`max_b_frames == 0`) — the only reorder source. This is
     /// NOT a zero-delay claim: a one-frame emit DELAY (mpeg2video's fixed
@@ -138,6 +139,59 @@ impl VideoEncoder {
     /// * [`FfmpegError::Rational`] — the time-base does not fit an `AVRational`.
     /// * [`FfmpegError::OpenEncoder`] — libav rejected the configuration.
     pub fn new_with_options(target: &VideoEncodeTarget, options: &CodecOptions) -> Result<Self> {
+        Self::open(target, options, None, false)
+    }
+
+    /// Open an admitted host-input rendition. Unlike the legacy best-effort
+    /// constructor, never open a default-device session after a pin failure.
+    ///
+    /// # Errors
+    /// Returns the device bind or encoder open error. An unpinned target
+    /// and non-NVENC codecs retain their normal open semantics.
+    pub fn new_admitted(target: &VideoEncodeTarget, options: &CodecOptions) -> Result<Self> {
+        Self::open(target, options, None, true)
+    }
+
+    /// Open NVENC with CUDA inputs on an existing source device context. Host
+    /// input can still use this same encoder session via an explicit upload.
+    ///
+    /// # Errors
+    /// Returns an error for incompatible format, device or codec, or if the
+    /// pool or encoder cannot open. Callers can then open the legacy encoder.
+    pub fn new_on_cuda(
+        target: &VideoEncodeTarget,
+        options: &CodecOptions,
+        device: &crate::hwframe::HwDeviceContext,
+    ) -> Result<Self> {
+        use crate::hwframe::{HwDeviceKind, HwFramesContext, HwFramesSpec};
+        if !cfg!(feature = "cuda")
+            || device.kind() != HwDeviceKind::Cuda
+            || !target.codec_name.ends_with("_nvenc")
+            || target.format != Pixel::NV12
+        {
+            return Err(FfmpegError::FrameMismatch(
+                "NVENC CUDA input requires NV12 and a CUDA device",
+            ));
+        }
+        let pool = HwFramesContext::create(
+            device,
+            HwFramesSpec {
+                hw_format: Pixel::CUDA,
+                sw_format: target.format,
+                width: target.width,
+                height: target.height,
+                initial_pool_size: 0,
+            },
+        )?;
+        Self::open(target, options, Some(pool), false)
+    }
+
+    fn open(
+        target: &VideoEncodeTarget,
+        options: &CodecOptions,
+        cuda_pool: Option<crate::hwframe::HwFramesContext>,
+        require_pin: bool,
+    ) -> Result<Self> {
         ensure_initialized()?;
         // Leak-safe: `codec_name` is matched against a static set of LGPL codecs
         // for the typed `CodecNotFound` message without allocating per-call.
@@ -177,14 +231,15 @@ impl VideoEncoder {
         // that ordinal onto the not-yet-opened encoder so encode lands on the
         // admission-selected GPU instead of defaulting to ordinal 0. The bind is
         // gated by the `_nvenc` suffix so naming an ordinal on a software codec
-        // is inert. A create/attach failure (no GPU, no such ordinal, OOM) is
-        // logged once and degraded to a default-device open — mirroring the
-        // decode-side HW->default graceful degradation, never a panic
-        // (`hw_device` then stays `None`).
+        // is inert. Only legacy callers permit a default-device retry.
+        if let Some(pool) = &cuda_pool {
+            pool.attach_to_encoder(&mut ctx)?;
+        }
         let hw_device = match target.cuda_device.as_deref() {
-            Some(ordinal) if target.codec_name.ends_with("_nvenc") => {
+            Some(ordinal) if cuda_pool.is_none() && target.codec_name.ends_with("_nvenc") => {
                 match Self::bind_nvenc_device(&mut ctx, ordinal) {
                     Ok(device) => Some(device),
+                    Err(err) if require_pin => return Err(err),
                     Err(err) => {
                         tracing::warn!(
                             codec = %target.codec_name,
@@ -220,6 +275,7 @@ impl VideoEncoder {
             dimensions: (target.width, target.height),
             force_keyframe: false,
             hw_device,
+            cuda_pool,
         })
     }
 
@@ -325,6 +381,10 @@ impl VideoEncoder {
     /// # Errors
     /// Returns [`FfmpegError::Encode`] on a libav send error.
     pub fn send_frame(&mut self, frame: &Video) -> Result<()> {
+        if let Some(pool) = &self.cuda_pool {
+            let prepared = pool.upload(frame)?;
+            return self.send_owned_cuda(prepared);
+        }
         if self.force_keyframe {
             self.force_keyframe = false;
             // `Video::clone` copies the pixel planes AND the frame props (PTS
@@ -335,6 +395,40 @@ impl VideoEncoder {
             return self.encoder.send_frame(&keyed).map_err(FfmpegError::Encode);
         }
         self.encoder.send_frame(frame).map_err(FfmpegError::Encode)
+    }
+
+    /// Try an exact resident handoff. `Ok(false)` does not consume the tick or
+    /// force-IDR state; the caller must use its normal host picture instead.
+    ///
+    /// # Errors
+    /// Returns an error when a matching frame cannot be referenced or sent.
+    pub fn try_send_cuda(
+        &mut self,
+        surface: &crate::hwframe::CudaDecodedSurface,
+        pts: i64,
+    ) -> Result<bool> {
+        if !self
+            .cuda_pool
+            .as_ref()
+            .is_some_and(|pool| pool.accepts(surface))
+        {
+            return Ok(false);
+        }
+        let frame = surface.reference_at(pts)?;
+        self.send_owned_cuda(frame)?;
+        crate::hwframe::count_resident_submission();
+        Ok(true)
+    }
+
+    fn send_owned_cuda(&mut self, mut frame: Video) -> Result<()> {
+        if self.force_keyframe {
+            frame.set_kind(ffmpeg::picture::Type::I);
+        }
+        self.encoder
+            .send_frame(&frame)
+            .map_err(FfmpegError::Encode)?;
+        self.force_keyframe = false;
+        Ok(())
     }
 
     /// Flush the encoder (signal EOF) so buffered packets can be drained.

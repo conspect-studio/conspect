@@ -54,12 +54,20 @@ function isRoutingState(value: unknown): value is RoutingStateBody {
   );
 }
 
+export function validHistoryCost(cost: Record<string, unknown>): boolean {
+  const history = cost.history;
+  return history == null || (isRecord(history) && typeof history.bytes === 'number'
+    && Number.isSafeInteger(history.bytes) && history.bytes > 0 && typeof history.fits === 'boolean'
+    && (history.fits || cost.fits === false));
+}
+
 // Narrows the generated plan response union to its output arm.
 function isOutputPlan(value: unknown): value is OutputPlan {
   return (
     isRecord(value) &&
     typeof value.class === 'string' &&
     isRecord(value.cost) &&
+    validHistoryCost(value.cost) &&
     typeof value.cost.new_encoders === 'number' &&
     typeof value.cost.fits === 'boolean' &&
     Array.isArray(value.refusals) &&

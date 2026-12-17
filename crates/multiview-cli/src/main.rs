@@ -514,12 +514,12 @@ async fn run_pipeline(
     let player_state = multiview_control::boot_model::state_dir_for(
         &std::fs::canonicalize(&args.config).unwrap_or_else(|_| args.config.clone()),
     );
-    let (start, built) = multiview_cli::boot::build_with_fallback(
+    let (start, built) = multiview_cli::boot::build_with_library_fallback(
         start.clone(),
         &args.config,
         &multiview_cli::boot::RetryPolicy::startup(),
-        |config| {
-            Pipeline::build_with_player_state(config, Some(&player_state)).map_err(|e| {
+        |config, library| {
+            Pipeline::build_with_library(config, Some(&player_state), library).map_err(|e| {
                 multiview_cli::boot::BuildFailure::new(
                     e.failure_class(),
                     format!("building the pipeline: {e}"),
@@ -1465,8 +1465,8 @@ async fn run_pipeline_until_ctrl_c(
             load_source: multiview_cli::system_metrics::default_load_source(),
             canvas: pipeline.canvas_resolution(),
             cadence,
-            tile_count: pipeline.tile_count(),
-            opens_encode_session: pipeline.opens_encode_session(),
+            tile_count: pipeline.boot_picture_count(),
+            nvenc_renditions: pipeline.nvenc_renditions(),
         },
         Arc::clone(&publisher),
         &placement_metrics_registry,
