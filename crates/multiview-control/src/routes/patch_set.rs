@@ -771,7 +771,6 @@ pub(crate) fn take_set(
         };
         let command = SwitcherCommand {
             operation_id: op.to_string(),
-            generation: None,
             scene_version: mixer.scene_version,
             verb,
             // A set's mixer half never carries a `{layout}` member (refused

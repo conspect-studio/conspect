@@ -1101,7 +1101,6 @@ pub(crate) async fn submit_switcher(
             };
             let command = SwitcherCommand {
                 operation_id: op.to_string(),
-                generation: None,
                 scene_version,
                 verb,
                 expect: expect.take(),
@@ -1109,15 +1108,20 @@ pub(crate) async fn submit_switcher(
             let owner = state.switcher_preview_lease.clone();
             let control = handle.clone();
             let id = op.to_string();
-            let submit = move |generation: Option<u64>| {
+            let submit = move |admission: Option<(u64, crate::switcher_restart_store::BusPair)>| {
                 let mut terminal = None;
                 let enqueue = || {
-                    if let Some(generation) = generation {
+                    if let Some((generation, expected)) = admission {
                         terminal = Some(
                             control
                                 .try_send_durable_reserved(
                                     permit,
-                                    command.with_generation(generation),
+                                    command,
+                                    generation,
+                                    (
+                                        SourceRef::new(expected.program),
+                                        SourceRef::new(expected.preview),
+                                    ),
                                 )
                                 .map_err(|_| ())?,
                         );
@@ -1142,7 +1146,8 @@ pub(crate) async fn submit_switcher(
                 Ok::<_, ()>(terminal)
             };
             let admitted = if let Some((coordinator, gate, durable_key, hash)) = durable {
-                let mut pair = coordinator.completed();
+                let expected = coordinator.completed();
+                let mut pair = expected.clone();
                 if let Some(selected) = &target {
                     let bus = if program_bus {
                         &mut pair.program
@@ -1162,7 +1167,7 @@ pub(crate) async fn submit_switcher(
                 };
                 coordinator
                     .submit(gate, intent, move |generation| {
-                        submit(Some(generation))?.ok_or(())
+                        submit(Some((generation, expected)))?.ok_or(())
                     })
                     .await
                     .is_ok()

@@ -1587,7 +1587,6 @@ pub fn submit(
     let outcomes = pending.as_ref().map(|_| handle.outcomes());
     let command = multiview_engine::switcher_control::SwitcherCommand {
         operation_id: op.to_string(),
-        generation: None,
         scene_version,
         verb: checked.verb,
         // A keyer verb names configured sources only (never a layout

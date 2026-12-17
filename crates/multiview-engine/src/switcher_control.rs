@@ -348,8 +348,6 @@ struct ArmedSet {
 pub struct SwitcherCommand {
     /// Stable operation identifier returned by the 202 response.
     pub operation_id: String,
-    /// Durable intent generation; `None` preserves volatile legacy commands.
-    pub generation: Option<u64>,
     /// The scene generation validated at API admission. Rechecked at the tick.
     pub scene_version: u64,
     /// The operator action.
@@ -363,7 +361,14 @@ pub struct SwitcherCommand {
 #[derive(Debug)]
 struct SwitcherEnvelope {
     command: SwitcherCommand,
-    terminal: Option<tokio::sync::oneshot::Sender<SwitcherOutcome>>,
+    terminal: Option<DurableAdmission>,
+}
+
+#[derive(Debug)]
+struct DurableAdmission {
+    generation: u64,
+    expected: (SourceRef, SourceRef),
+    reply: tokio::sync::oneshot::Sender<SwitcherOutcome>,
 }
 
 impl SwitcherCommand {
@@ -372,18 +377,10 @@ impl SwitcherCommand {
     pub fn new(operation_id: impl Into<String>, scene_version: u64, verb: SwitcherVerb) -> Self {
         Self {
             operation_id: operation_id.into(),
-            generation: None,
             scene_version,
             verb,
             expect: None,
         }
-    }
-
-    /// Attach the durable generation assigned before mailbox admission.
-    #[must_use]
-    pub fn with_generation(mut self, generation: u64) -> Self {
-        self.generation = Some(generation);
-        self
     }
 }
 
@@ -632,9 +629,8 @@ impl SwitcherControl {
         if occupied.saturating_add(state.reserved.len()) >= SWITCHER_ADMISSION_CAPACITY {
             return Err(command);
         }
-        if command.generation.is_some()
-            || (self.durable_only.load(std::sync::atomic::Ordering::Acquire)
-                && command.verb.mutates_buses())
+        if self.durable_only.load(std::sync::atomic::Ordering::Acquire)
+            && command.verb.mutates_buses()
         {
             return Err(command);
         }
@@ -706,7 +702,6 @@ impl SwitcherControl {
         command: SwitcherCommand,
     ) -> Result<(), SwitcherCommand> {
         if !Arc::ptr_eq(&permit.slots, &self.admission)
-            || command.generation.is_some()
             || (self.durable_only.load(std::sync::atomic::Ordering::Acquire)
                 && command.verb.mutates_buses())
             || permit.operation_id != command.operation_id
@@ -743,16 +738,16 @@ impl SwitcherControl {
         &self,
         permit: SwitcherPermit,
         command: SwitcherCommand,
+        generation: u64,
+        expected: (SourceRef, SourceRef),
     ) -> Result<tokio::sync::oneshot::Receiver<SwitcherOutcome>, SwitcherCommand> {
         if !Arc::ptr_eq(&permit.slots, &self.admission)
-            || command.generation.is_none()
             || !command.verb.mutates_buses()
             || !self.durable_only.load(std::sync::atomic::Ordering::Acquire)
             || permit.operation_id != command.operation_id
         {
             return Err(command);
         }
-        let generation = command.generation.unwrap_or_default();
         let mut state = match self.admission.state.lock() {
             Ok(state) => state,
             Err(_) => return Err(command),
@@ -770,7 +765,11 @@ impl SwitcherControl {
         let (terminal, receiver) = tokio::sync::oneshot::channel();
         match self.tx.try_send(SwitcherEnvelope {
             command,
-            terminal: Some(terminal),
+            terminal: Some(DurableAdmission {
+                generation,
+                expected,
+                reply: terminal,
+            }),
         }) {
             Ok(()) => {
                 self.durable_generation
@@ -1944,29 +1943,28 @@ impl SwitcherTickDriver {
                 break;
             };
             let command = envelope.command;
-            if let Some(sender) = envelope.terminal {
-                if let Some(generation) = command.generation {
-                    if generation <= self.last_generation {
-                        self.terminal_senders
-                            .insert((command.operation_id.clone(), generation), sender);
-                        self.publish_outcome(
-                            command.operation_id.clone(),
-                            tick.index,
-                            false,
-                            Some("stale-generation".into()),
-                        );
-                        continue;
-                    }
+            if let Some(DurableAdmission {
+                generation,
+                expected,
+                reply,
+            }) = envelope.terminal
+            {
+                self.terminal_senders
+                    .insert((command.operation_id.clone(), generation), reply);
+                let refusal = if generation <= self.last_generation {
+                    Some("superseded")
+                } else {
                     self.last_generation = generation;
                     self.generation_seeded = true;
-                    self.terminal_senders
-                        .insert((command.operation_id.clone(), generation), sender);
-                } else {
+                    (self.machine.buses() != (&expected.0, &expected.1))
+                        .then_some("selection-changed")
+                };
+                if let Some(reason) = refusal {
                     self.publish_outcome(
-                        command.operation_id.clone(),
+                        command.operation_id,
                         tick.index,
                         false,
-                        Some("durable-generation-missing".into()),
+                        Some(reason.into()),
                     );
                     continue;
                 }
@@ -2005,7 +2003,6 @@ impl SwitcherTickDriver {
                     self.drain_bound = versions;
                     SwitcherCommand {
                         operation_id: command.operation_id,
-                        generation: command.generation,
                         scene_version: command.scene_version,
                         verb,
                         // The selection guard (#307) rides the outer
@@ -2821,7 +2818,6 @@ mod tests {
             self.handle
                 .try_send(SwitcherCommand {
                     operation_id: op.to_owned(),
-                    generation: None,
                     scene_version: 1,
                     verb,
                     expect,
@@ -2912,13 +2908,21 @@ mod tests {
     fn durable_terminal_is_one_shot_and_reports_machine_buses() {
         let mut rig = Rig::seeded(false, Some(40));
         let permit = rig.handle.reserve("stale").unwrap();
-        let old = SwitcherCommand::new("stale", 1, SwitcherVerb::Cut).with_generation(40);
-        assert!(rig.handle.try_send_durable_reserved(permit, old).is_err());
+        let old = SwitcherCommand::new("stale", 1, SwitcherVerb::Cut);
+        assert!(rig
+            .handle
+            .try_send_durable_reserved(permit, old, 40, (SourceRef::new("a"), SourceRef::new("b")))
+            .is_err());
         let permit = rig.handle.reserve("durable-cut").unwrap();
-        let command = SwitcherCommand::new("durable-cut", 1, SwitcherVerb::Cut).with_generation(41);
+        let command = SwitcherCommand::new("durable-cut", 1, SwitcherVerb::Cut);
         let mut terminal = rig
             .handle
-            .try_send_durable_reserved(permit, command)
+            .try_send_durable_reserved(
+                permit,
+                command,
+                41,
+                (SourceRef::new("a"), SourceRef::new("b")),
+            )
             .unwrap();
         rig.tick();
         let outcome = terminal.try_recv().unwrap();
@@ -2931,6 +2935,72 @@ mod tests {
             Some(("b", "a"))
         );
         assert!(outcome.completed);
+    }
+
+    #[test]
+    fn durable_take_checks_both_buses_at_the_tick() {
+        let mut rig = Rig::seeded(false, Some(9));
+        for (generation, expected) in [(10, ("secret", "b")), (11, ("a", "secret"))] {
+            let id = format!("mismatch-{generation}");
+            let permit = rig.handle.reserve(&id).unwrap();
+            let mut terminal = rig
+                .handle
+                .try_send_durable_reserved(
+                    permit,
+                    SwitcherCommand::new(id, 1, SwitcherVerb::Cut),
+                    generation,
+                    (SourceRef::new(expected.0), SourceRef::new(expected.1)),
+                )
+                .unwrap();
+            rig.tick();
+            let outcome = terminal.try_recv().unwrap();
+            assert!(!outcome.completed);
+            assert_eq!(outcome.error.as_deref(), Some("selection-changed"));
+            assert_eq!(outcome.generation, Some(generation));
+            assert_eq!(
+                outcome.buses,
+                Some((SourceRef::new("a"), SourceRef::new("b")))
+            );
+            assert_eq!(rig.program(), "a");
+        }
+    }
+
+    #[test]
+    fn slow_durable_receiver_cannot_stall_clock_or_lose_auto_terminal() {
+        let mut rig = Rig::seeded(false, Some(1));
+        let permit = rig.handle.reserve("auto").unwrap();
+        let mut terminal = rig
+            .handle
+            .try_send_durable_reserved(
+                permit,
+                SwitcherCommand::new(
+                    "auto",
+                    1,
+                    SwitcherVerb::Auto(FrameCount::try_from(3).unwrap()),
+                ),
+                2,
+                (SourceRef::new("a"), SourceRef::new("b")),
+            )
+            .unwrap();
+        rig.tick();
+        assert_eq!(rig.program(), "a");
+        assert!(matches!(
+            terminal.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let count = rig.handle.composed_count();
+        for _ in 0..512 {
+            rig.tick();
+        }
+        assert_eq!(rig.handle.composed_count(), count + 512);
+        let outcome = terminal.try_recv().unwrap();
+        assert!(outcome.completed);
+        assert_eq!(outcome.generation, Some(2));
+        assert_eq!(
+            outcome.buses,
+            Some((SourceRef::new("b"), SourceRef::new("a")))
+        );
+        assert!(rig.driver.terminal_senders.is_empty());
     }
 
     #[test]
@@ -2957,10 +3027,15 @@ mod tests {
     fn dropped_durable_receiver_does_not_block_tick_or_retain_sender() {
         let mut rig = Rig::seeded(false, Some(7));
         let permit = rig.handle.reserve("dropped").unwrap();
-        let command = SwitcherCommand::new("dropped", 1, SwitcherVerb::Cut).with_generation(8);
+        let command = SwitcherCommand::new("dropped", 1, SwitcherVerb::Cut);
         drop(
             rig.handle
-                .try_send_durable_reserved(permit, command)
+                .try_send_durable_reserved(
+                    permit,
+                    command,
+                    8,
+                    (SourceRef::new("a"), SourceRef::new("b")),
+                )
                 .unwrap(),
         );
         rig.tick();
