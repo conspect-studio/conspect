@@ -9252,6 +9252,10 @@ msgstr "No confirmed frame"
 msgid "No crosspoint grid: it needs both configured sources and known destinations (layout cells, audio discrete tracks). Use the typed selectors below."
 msgstr "No crosspoint grid: it needs both configured sources and known destinations (layout cells, audio discrete tracks). Use the typed selectors below."
 
+#: src/layout/WallPatch.tsx
+msgid "No current still"
+msgstr "No current still"
+
 #: src/pages/approved/RoutingSurface.tsx
 msgid "No destinations known (no layout cells or discrete audio tracks). Use the typed selectors."
 msgstr "No destinations known (no layout cells or discrete audio tracks). Use the typed selectors."
@@ -11016,6 +11020,10 @@ msgstr "Preview diagnostics"
 #: src/pages/WindyFillDialog.tsx
 msgid "Preview frame"
 msgstr "Preview frame"
+
+#: src/layout/WallPatch.tsx
+msgid "Preview limit"
+msgstr "Preview limit"
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Preview monitor"
@@ -13216,6 +13224,10 @@ msgstr "Show details"
 msgid "Show fewer"
 msgstr "Show fewer"
 
+#: src/layout/WallPatch.tsx
+msgid "Show input stills"
+msgstr "Show input stills"
+
 #: src/pages/approved/BusInspector.tsx
 msgid "Show more buses"
 msgstr "Show more buses"
@@ -13731,6 +13743,10 @@ msgstr "Still preview (~1 fps) — live video is unavailable for this preview"
 #: src/preview/PreviewSurface.tsx
 msgid "Still preview (~1 fps) — live video is unavailable for this preview."
 msgstr "Still preview (~1 fps) — live video is unavailable for this preview."
+
+#: src/layout/WallPatch.tsx
+msgid "Stills refresh every 2 seconds for the first four distinct inputs. This can start idle sources. Pictures may be held and do not confirm output."
+msgstr "Stills refresh every 2 seconds for the first four distinct inputs. This can start idle sources. Pictures may be held and do not confirm output."
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Stinger"

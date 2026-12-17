@@ -173,6 +173,33 @@ describe('LayoutsPage Apply with the switcher on (#307)', () => {
 });
 
 describe('LayoutsPage independent instances', () => {
+  it('only starts requested input stills, shares duplicate bindings and clears them on opt-out', async () => {
+    const user = userEvent.setup();
+    const requests: string[] = [];
+    server.use(http.get('*/api/v1/preview/inputs/:file', ({ params }) => {
+      requests.push(String(params.file));
+      return new HttpResponse('sample', { headers: { 'Content-Type': 'image/jpeg' } });
+    }));
+    vi.stubGlobal('URL', class extends URL {
+      static override createObjectURL() { return 'blob:camera-one'; }
+      static override revokeObjectURL() { /* test URL */ }
+    });
+    try {
+      page();
+      await user.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+      await screen.findByRole('button', { name: 'Select cell b: Camera Two' });
+      await user.selectOptions(screen.getByLabelText('b'), 'Camera One');
+      expect(requests).toEqual([]);
+      const toggle = screen.getByRole('checkbox', { name: 'Show input stills' });
+      await user.click(toggle);
+      const dialog = screen.getByRole('dialog');
+      await waitFor(() => { expect(dialog.querySelectorAll('img[src="blob:camera-one"]')).toHaveLength(2); });
+      expect(requests).toEqual(['cam-1.jpg']);
+      await user.click(toggle);
+      expect(dialog.querySelector('img')).toBeNull();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('cues a source by position without touching the neighbouring cell or taking it live', async () => {
     const user = userEvent.setup();
     page();
