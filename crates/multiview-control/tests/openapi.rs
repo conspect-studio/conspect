@@ -13,6 +13,50 @@ mod support;
 use axum::http::{header, StatusCode};
 use support::{body_json, harness, send, ADMIN_TOKEN, VIEWER_TOKEN};
 
+/// The `OpenAPI` `AlarmKindDoc` mirror must stay serde-equivalent to the core
+/// `AlarmKind` vocabulary: every wire form the engine can emit has to be
+/// accepted by the documented API surface. Drift here is exactly how the
+/// timing-reference-loss class came to be missing from the spec.
+#[test]
+fn openapi_alarm_kind_mirror_covers_core_wire_forms() {
+    use multiview_control::openapi::ApiDoc;
+    use multiview_core::alarm::AlarmKind;
+    use utoipa::OpenApi;
+
+    let json = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI serializes");
+    let values: Vec<String> = json["components"]["schemas"]["AlarmKindDoc"]["enum"]
+        .as_array()
+        .expect("AlarmKindDoc declares an enum array")
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .expect("AlarmKindDoc variants are strings")
+                .to_owned()
+        })
+        .collect();
+
+    for kind in [
+        AlarmKind::Black,
+        AlarmKind::Freeze,
+        AlarmKind::Silence,
+        AlarmKind::OverLevel,
+        AlarmKind::Clip,
+        AlarmKind::PhaseInvert,
+        AlarmKind::LoudnessViolation,
+        AlarmKind::CaptionLoss,
+        AlarmKind::FormatMismatch,
+        AlarmKind::SignalLoss,
+        AlarmKind::ReferenceLoss,
+    ] {
+        let wire = serde_json::to_value(kind).expect("kind serializes");
+        let wire = wire.as_str().expect("unit variant is a string tag");
+        assert!(
+            values.iter().any(|v| v == wire),
+            "AlarmKindDoc must document {wire}; got {values:?}"
+        );
+    }
+}
+
 #[test]
 fn generated_client_operation_names_are_unique_across_route_modules() {
     use multiview_control::openapi::ApiDoc;

@@ -68,6 +68,9 @@ pub enum AlarmKindDoc {
     FormatMismatch,
     /// No usable signal on the input.
     SignalLoss,
+    /// The external timing reference (PTP) the receiver disciplines to has
+    /// been lost (AES67-9).
+    ReferenceLoss,
 }
 
 /// `OpenAPI` mirror of [`multiview_core::alarm::AlarmScope`].
