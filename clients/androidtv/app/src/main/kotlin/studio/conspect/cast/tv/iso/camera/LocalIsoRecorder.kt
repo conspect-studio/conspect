@@ -119,6 +119,11 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
     fun foregroundLost() = camera.foregroundLost()
     fun permissionsChanged() = camera.permissionsChanged()
     internal fun latestPeak() = camera.latestPeak()
+
+    /** Only during Both. True accepts one asynchronous stop; callback on main after recorder
+     * release. Keep all caller surfaces until the separate whole-session onFinished callback. */
+    internal fun stopIsoKeepingLive(onIsoFinished: (IsoResult) -> Unit): Boolean =
+        camera.stopIsoKeepingLive(onIsoFinished)
 }
 
 private val cameraGate = CameraGate()
@@ -183,16 +188,35 @@ private class CameraRun(
     private val meter = RecorderPeak(microphone && output != null)
     fun latestPeak() = if (requested.get() == null) meter.latest(android.os.SystemClock.elapsedRealtime()) else null
     private val capture = PlatformCapture()
+    private val isoCallback = AtomicReference<((IsoResult) -> Unit)?>(null)
+    private val barrier = IsoFinishBarrier { reason, finalized ->
+        reportIso(reason, finalized)
+        thread.quitSafely()
+        main.post { onFinished(reason, finalized) }
+    }
+
+    private fun reportIso(reason: IsoReason, finalized: Boolean) {
+        val callback = isoCallback.getAndSet(null) ?: return
+        main.post { callback(IsoResult(checkNotNull(output), reason, finalized)) }
+    }
+
+    @Synchronized fun stopIsoKeepingLive(callback: (IsoResult) -> Unit): Boolean {
+        if (live?.acceptingFrames != true || requested.get() != null || isoRequested) return false
+        isoRequested = true
+        isoCallback.set(callback)
+        return worker.post { capture.stopIsoKeepingLive() }
+    }
+
+    @Volatile private var isoRequested = false
     private val take = IsoTake(
         capture, ::denied,
         started = { main.post { if (requested.get() == null) onStarted() } },
         finished = { reason, finalized ->
             meter.stop()
-            requested.compareAndSet(null, reason)
+            synchronized(this) { requested.compareAndSet(null, reason) }
             capture.finishLive()
             relay.receiver = null
-            thread.quitSafely()
-            main.post { onFinished(reason, finalized) }
+            barrier.closed(reason, finalized)
         },
         schedule = { delay, task -> worker.postDelayed(task, delay) },
         gate = cameraGate,
@@ -233,6 +257,8 @@ private class CameraRun(
         private var session: CameraCaptureSession? = null
         private var repeating = false
         private var liveRoute: LiveRoute<Surface>? = null
+        private var combinedSequence: Int? = null
+        private var handoff: IsoHandoff? = null
         private var detaching = false
         private var deviceClosed = false
         private var recorder: MediaRecorder? = null
@@ -353,9 +379,13 @@ private class CameraRun(
 
         private val liveCallback = object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureSequenceCompleted(s: CameraCaptureSession, id: Int, frameNumber: Long) = ended(s, id)
-            override fun onCaptureSequenceAborted(s: CameraCaptureSession, id: Int) = ended(s, id)
+            override fun onCaptureSequenceAborted(s: CameraCaptureSession, id: Int) {
+                if (session !== s) return
+                handoff?.abort() ?: ended(s, id)
+            }
             private fun ended(s: CameraCaptureSession, id: Int) {
                 if (session !== s || requested.get() != null) return
+                handoff?.let { it.ended(id); return }
                 live?.retire()
                 liveRoute?.sequenceEnded(id)
                 if (!detaching) detachLive()
@@ -376,6 +406,7 @@ private class CameraRun(
             val withLive = live != null && live.surface in outputs
             if (withLive) check(!live.revoked && live.surface.isValid)
             val id = checkNotNull(session).setRepeatingRequest(request, if (withLive) liveCallback else null, worker)
+            if (withLive && surface in outputs) combinedSequence = id
             repeating = true
             return id
         }
@@ -400,12 +431,46 @@ private class CameraRun(
         fun detachLive() {
             val route = liveRoute ?: return
             if (session == null || requested.get() != null) return
+            if (isoRequested) return request(IsoReason.STOPPED)
             if (!detaching) {
                 detaching = true
                 worker.postDelayed({ route.timeout() }, 2_000)
             }
             route.detach()
             if (route.needsRetry) worker.postDelayed({ detachLive() }, 50)
+        }
+
+        fun stopIsoKeepingLive() {
+            if (requested.get() != null || session == null) return
+            val sequence = combinedSequence
+            if (sequence == null || live?.acceptingFrames != true || detaching) return request(IsoReason.ERROR)
+            val transition = IsoHandoff(
+                submit = { repeatTo(listOfNotNull(preview, live.surface)) },
+                drained = { finalizeOffWorker() },
+                fail = { request(IsoReason.ERROR) },
+            )
+            handoff = transition
+            transition.begin(sequence)
+            worker.postDelayed({ transition.timeout() }, 2_000)
+        }
+
+        // Transfer exclusive ownership once. A concurrent stop-all closes the session/device
+        // without touching the recorder again; the terminal callback joins both completions.
+        private fun finalizeOffWorker() {
+            val media = recorder ?: return
+            meter.stop()
+            recorder = null
+            barrier.start()
+            Thread({
+                val stopped = runCatching { media.stop() }.isSuccess
+                val released = runCatching { media.release() }.isSuccess
+                worker.post {
+                    val cause = if (stopped && released) IsoReason.STOPPED else IsoReason.ERROR
+                    if (cause == IsoReason.ERROR) request(cause)
+                    reportIso(requested.get() ?: cause, stopped)
+                    barrier.saved(stopped, released)
+                }
+            }, "iso-finalize").start()
         }
 
         fun finishLive() {
@@ -423,7 +488,7 @@ private class CameraRun(
         }
 
         override fun stop() {
-            recorder?.stop()
+            if (isoRequested) finalizeOffWorker() else recorder?.stop()
         }
 
         override fun release() {
