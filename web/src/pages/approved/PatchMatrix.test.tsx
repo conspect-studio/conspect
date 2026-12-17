@@ -288,6 +288,21 @@ describe('PatchMatrix readback', () => {
     await waitFor(() => { expect(screen.queryByText('Studio Bus Alpha')).not.toBeInTheDocument(); });
     expect(screen.getAllByText('CNN USA').length).toBeGreaterThan(0);
   });
+  it('keeps the routed source separate from the proposed take in each destination head', async () => {
+    const user = userEvent.setup();
+    renderMatrix();
+    emitStatus('open');
+    const change = await screen.findByTestId('cell-video-source:abc-news-output:srt-1:0');
+    const head = screen.getByRole('columnheader', { name: /srt-1/ });
+    await waitFor(() => { expect(head).toHaveTextContent(/Now\s*CNN USA/); });
+    await user.click(change);
+    expect(head).toHaveTextContent(/Now\s*CNN USA.*Next\s*ABC News/);
+    expect(takeRequests).toHaveLength(0);
+    emitStatus('closed');
+    await waitFor(() => { expect(head).not.toHaveTextContent('CNN USA'); });
+    expect(head).toHaveTextContent('Cannot verify');
+  });
+
   it('renders the on-air glyph and passthrough-path suffix for the current source', async () => {
     renderMatrix();
     emitStatus('open');

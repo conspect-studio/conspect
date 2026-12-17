@@ -194,6 +194,7 @@ function MatrixGrid({
   rows,
   columns,
   cellOf,
+  readback,
   isArmed,
   onToggle,
   interactive,
@@ -205,6 +206,7 @@ function MatrixGrid({
   readonly rows: readonly MatrixRow[];
   readonly columns: readonly MatrixColumn[];
   readonly cellOf: (row: MatrixRow, column: MatrixColumn) => MatrixCell;
+  readonly readback: (row: MatrixRow, column: MatrixColumn) => MatrixCell;
   readonly isArmed: (row: MatrixRow, column: MatrixColumn) => boolean;
   readonly onToggle: (row: MatrixRow, column: MatrixColumn) => void;
   readonly interactive: boolean;
@@ -275,6 +277,20 @@ function MatrixGrid({
     );
   }
   const groupHeaders = visibleRows.map((row, index) => index === 0 || row.group !== visibleRows[index - 1]?.group);
+  // Search and local plans must never obscure or replace the routed source.
+  const destinationHead = (col: MatrixColumn): JSX.Element => {
+    const next = rows.find((row) => isArmed(row, col));
+    const active = rows.find((row) => !row.id.startsWith('bus:source:') && readback(row, col).state === 'on-air')
+      ?? rows.find((row) => row.id.startsWith('bus:source:') && readback(row, col).state === 'on-air');
+    const pending = rows.find((row) => readback(row, col).state === 'pending');
+    return <th key={columnKey(col)} scope="col" className="dest-h" title={col.label}>
+      <strong>{col.label}</strong>
+      {active ? <span className="route-now"><Trans>Now</Trans> <bdi>{rowLabel(active)}</bdi></span>
+        : <span className="route-unverified"><Trans>Cannot verify</Trans></span>}
+      {pending && <span className="route-next"><Trans>Pending</Trans> <bdi>{rowLabel(pending)}</bdi></span>}
+      {next && <span className="route-next"><Trans>Next</Trans> <bdi>{rowLabel(next)}</bdi></span>}
+    </th>;
+  };
   return (
     // A scroll container must be keyboard-focusable (WCAG 2.1.1); region provides its name.
     // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
@@ -289,11 +305,7 @@ function MatrixGrid({
             <th className="src-h" scope="col">
               <Trans>Source ↓ / Dest →</Trans>
             </th>
-            {columns.map((col) => (
-              <th key={columnKey(col)} scope="col" className="dest-h" title={col.label}>
-                {col.label}
-              </th>
-            ))}
+            {columns.map(destinationHead)}
           </tr>
         </thead>
         <tbody>
@@ -334,7 +346,7 @@ function MatrixGrid({
                           }}
                         >
                           <span aria-hidden="true">{glyphOf(cell)}{pathGlyph(cell)}</span>
-                          <span>{cell.state === 'unknown' ? t`Cannot verify` : cell.state === 'available' ? t`Not routed` : cell.state === 'on-air' && !row.id.startsWith('bus:source:') ? label : stateLabel(cell)}</span>
+                          <span className={cell.state === 'available' ? 'sr-only' : undefined}>{cell.state === 'unknown' ? t`Cannot verify` : cell.state === 'available' ? t`Not routed` : cell.state === 'on-air' && !row.id.startsWith('bus:source:') ? label : stateLabel(cell)}</span>
                         </button>
                       </td>
                     );
@@ -626,11 +638,11 @@ export function PatchMatrix(): JSX.Element {
   const withPlan = (p: Plane, row: MatrixRow, col: MatrixColumn, base: MatrixCell): MatrixCell => {
     const armed = isArmedIn(p)(row, col);
     // §8 `unknown`: no readback, the tick stopped, or no tick is visible (E3-06).
-    const shown: MatrixCell = unconfirmed && base.state !== 'na' && base.state !== 'disabled' ? { state: 'unknown' } : base;
+    const shown: MatrixCell = !fabricConfirmed && base.state !== 'na' && base.state !== 'disabled' ? { state: 'unknown' } : base;
     return displayCell(shown, armed, armed ? planned.get(selectionKey(p, col)) : undefined);
   };
 
-  const cellOfVideo = (row: MatrixRow, col: MatrixColumn): MatrixCell => {
+  const videoReadback = (row: MatrixRow, col: MatrixColumn): MatrixCell => {
     let base: MatrixCell;
     if (col.kind === 'mixer') {
       const input = mixer?.inputs.find((i) => i.number === col.input);
@@ -640,13 +652,13 @@ export function PatchMatrix(): JSX.Element {
       const slot = output?.video.find((v) => v.slot === col.slot);
       base = slot === undefined ? { state: 'unknown' } : outputSlotCell(row, slot, col.output);
     }
-    return withPlan('video', row, col, base);
+    return !fabricConfirmed && base.state !== 'na' ? { state: 'unknown' } : base;
   };
-  const cellOfAudio = (row: MatrixRow, col: MatrixColumn): MatrixCell => {
+  const audioReadback = (row: MatrixRow, col: MatrixColumn): MatrixCell => {
     if (col.kind === 'mixer') return { state: 'na' };
     const output = outputs.find((o) => o.output === col.output);
     const slot = output?.audio.find((a) => a.slot === col.slot);
-    return withPlan('audio', row, col, slot === undefined ? { state: 'unknown' } : audioCell(row, slot, settledAudio.get(col.output)));
+    return !fabricConfirmed || slot === undefined ? { state: 'unknown' } : audioCell(row, slot, settledAudio.get(col.output));
   };
   const cellOfSubtitle = (row: MatrixRow, col: MatrixColumn): MatrixCell => {
     if (col.kind === 'mixer') return { state: 'na' };
@@ -660,7 +672,7 @@ export function PatchMatrix(): JSX.Element {
     // one, so the two take paths cannot disagree. A `live: false` slot is
     // the accepted config, not on-air evidence.
     if (current !== row.id) return { state: 'disabled', disabledReason: 'subtitle-panel' };
-    return unconfirmed || !slot.live ? { state: 'unknown' } : { state: 'on-air' };
+    return !fabricConfirmed || !slot.live ? { state: 'unknown' } : { state: 'on-air' };
   };
 
   const resetArming = (): void => {
@@ -945,7 +957,7 @@ export function PatchMatrix(): JSX.Element {
 
   return (
     <div className="space-y-4">
-      <p className="text-sm"><Trans>Select a source → select an output → review the route → send to output. A crosspoint is one source-to-output connection. A salvo is a saved group of routes.</Trans></p>
+      <p className="text-sm"><Trans>Find the destination across the top. Select a source in its column to cue a change. Review before taking.</Trans></p>
       <p role="status" data-testid="matrix-page-state" aria-live="polite">
         {pageStateLabel()}
         {selections.length > 0 ? <span data-testid="matrix-arming"> · {t`Salvo arming (${String(selections.length)} selected)`}</span> : null}
@@ -971,8 +983,6 @@ export function PatchMatrix(): JSX.Element {
         <Button type="button" variant="outline" disabled={writeQuery.isFetching} onClick={() => { void writeQuery.refetch(); }}><Trans>Retry status</Trans></Button>
       </div>}
       {busInventory.isError ? <p role="status" className="text-xs text-muted-foreground"><Trans>Fabric bus inventory is unavailable. Legacy Program, Preview and Clean rows remain available.</Trans></p> : null}
-      {busInventory.data && !busInventory.isError && <BusInspector entries={busInventory.data} confirmed={fabricConfirmed} />}
-      <ReturnPanel enabled={canAct && fabricConfirmed && inventory !== undefined && layouts.isSuccess} locked={locked} client={apiClient} entries={inventory ?? []} outputs={outputs} layouts={layouts.data ?? []} />
       <Tabs
         value={plane}
         onValueChange={(value): void => {
@@ -991,7 +1001,8 @@ export function PatchMatrix(): JSX.Element {
             plane="video"
             rows={rows}
             columns={videoCols}
-            cellOf={cellOfVideo}
+            readback={videoReadback}
+            cellOf={(row, col) => withPlan('video', row, col, videoReadback(row, col))}
             isArmed={isArmedIn('video')}
             onToggle={toggleIn('video')}
             interactive={canAct}
@@ -1011,7 +1022,8 @@ export function PatchMatrix(): JSX.Element {
             plane="audio"
             rows={audioRowList}
             columns={audioCols}
-            cellOf={cellOfAudio}
+            readback={audioReadback}
+            cellOf={(row, col) => withPlan('audio', row, col, audioReadback(row, col))}
             isArmed={isArmedIn('audio')}
             onToggle={toggleIn('audio')}
             interactive={canAct}
@@ -1038,6 +1050,7 @@ export function PatchMatrix(): JSX.Element {
                 rows={subtitleRowList}
                 columns={subtitleCols}
                 cellOf={cellOfSubtitle}
+                readback={cellOfSubtitle}
                 isArmed={isArmedIn('subtitle')}
                 onToggle={toggleIn('subtitle')}
                 interactive={canAct}
@@ -1107,6 +1120,8 @@ export function PatchMatrix(): JSX.Element {
         ) : null}
       </div>
 
+      {busInventory.data && !busInventory.isError && <BusInspector entries={busInventory.data} confirmed={fabricConfirmed} />}
+      <ReturnPanel enabled={canAct && fabricConfirmed && inventory !== undefined && layouts.isSuccess} locked={locked} client={apiClient} entries={inventory ?? []} outputs={outputs} layouts={layouts.data ?? []} />
       <div className="plan-panel" data-testid="matrix-recall-panel">
         <h3><Trans>Recall a stored salvo</Trans></h3>
         <div className="matrix-actions flex flex-wrap items-end gap-2">

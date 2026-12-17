@@ -6061,6 +6061,10 @@ msgstr "Find a public live channel by name, topic or place, check that it plays 
 msgid "Find devices with a network scan, then adopt them with an explicit confirmation — discovery alone never changes anything."
 msgstr "Find devices with a network scan, then adopt them with an explicit confirmation — discovery alone never changes anything."
 
+#: src/pages/approved/PatchMatrix.tsx
+msgid "Find the destination across the top. Select a source in its column to cue a change. Review before taking."
+msgstr "Find the destination across the top. Select a source in its column to cue a change. Review before taking."
+
 #: src/pages/CastPage.tsx
 msgid "first declared rendition"
 msgstr "first declared rendition"
@@ -9091,6 +9095,7 @@ msgstr "New source"
 msgid "New sync group"
 msgstr "New sync group"
 
+#: src/pages/approved/PatchMatrix.tsx
 #: src/pages/FillRefreshStatus.tsx
 msgid "Next"
 msgstr "Next"
@@ -9889,6 +9894,7 @@ msgstr "Notifications"
 msgid "Notify — tell me about upstream changes"
 msgstr "Notify — tell me about upstream changes"
 
+#: src/pages/approved/PatchMatrix.tsx
 #: src/pages/WindyWeather.tsx
 msgid "Now"
 msgstr "Now"
@@ -10575,6 +10581,7 @@ msgid "pending"
 msgstr "pending"
 
 #: src/components/switcher/KeyerStrip.tsx
+#: src/pages/approved/PatchMatrix.tsx
 msgid "Pending"
 msgstr "Pending"
 
@@ -12900,10 +12907,6 @@ msgstr "Select a DIP for the next AUTO"
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Select a MIX for the next AUTO"
 msgstr "Select a MIX for the next AUTO"
-
-#: src/pages/approved/PatchMatrix.tsx
-msgid "Select a source → select an output → review the route → send to output. A crosspoint is one source-to-output connection. A salvo is a saved group of routes."
-msgstr "Select a source → select an output → review the route → send to output. A crosspoint is one source-to-output connection. A salvo is a saved group of routes."
 
 #: src/components/broadcast/ProductionDesk.tsx
 msgid "Select a source to Preview"
