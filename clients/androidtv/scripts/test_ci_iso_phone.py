@@ -8,6 +8,39 @@ import emulator_smoke as es
 
 
 class IsoPhoneTests(unittest.TestCase):
+    def test_reverse_silent_only_no_grants_for_invalid_combinations(self):
+        for kwargs in [{'audio': True}, {'audio': False, 'dual': True}, {'audio': False, 'review': 'phone'}]:
+            with self.assertRaises(es.Fail):
+                iso.collect(Path('.'), reverse=True, **kwargs)
+        device = Mock()
+        with patch.object(iso, 'parse_reverse_results'):
+            iso.instrument_reverse(device)
+        calls = [c.args for c in device.shell.call_args_list]
+        self.assertIn(('pm', 'grant', es.APP_ID, 'android.permission.CAMERA'), calls)
+        self.assertFalse(any('android.permission.RECORD_AUDIO' in args for args in calls))
+        for key, value in [('isoCamera', 'synthetic-ci-avd'), ('isoAudio', 'off'), ('isoReverse', 'stop-iso-first')]:
+            self.assertEqual(calls[-1][calls[-1].index(key) + 1], value)
+
+    def test_reverse_needs_advancing_frames_stable_clip_and_closed_gate(self):
+        def event(field, value):
+            return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
+        stages = ['reverse-open', 'reverse-both', 'reverse-finalize', 'reverse-decode', 'reverse-live',
+                  'reverse-stop', 'reverse-closed']
+        prefix = 'INSTRUMENTATION_STATUS_CODE: 1\n' + ''.join(event('iso_stage', stage) for stage in stages)
+        counters = '25,81,3200000,3300000,stable,closed'
+        good = (prefix + event('iso_reverse', counters) + event('iso_result', 'ISO_FIRST,false,4100000,1280x720')
+                + 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        self.assertEqual(iso.parse_reverse_results(good)['live_only_frames'], 81)
+        for old, new in [('25,81', '0,81'), ('25,81', '25,1'), ('3200000', '0'), ('3300000', '999'),
+                         ('stable', 'changed'), ('closed', 'open'), ('ISO_FIRST', 'STOPPED'), ('false', 'true'),
+                         ('reverse-finalize', 'unexpected'), ('CODE: 0', 'CODE: -3'), (counters, 'sensitive')]:
+            with self.assertRaises(es.Fail):
+                iso.parse_reverse_results(good.replace(old, new))
+        with self.assertRaises(es.Fail) as failure:
+            iso.parse_reverse_results(prefix + event('iso_stage', 'sensitive') + 'sensitive' * 500)
+        self.assertIn('reverse-closed', str(failure.exception))
+        self.assertNotIn('sensitive', str(failure.exception))
+
     def test_dual_requires_distinct_silent_invocation_and_no_ui_or_mic(self):
         device = Mock()
         with patch.object(iso, 'parse_dual_results'):
@@ -57,13 +90,17 @@ class IsoPhoneTests(unittest.TestCase):
         def event(field, value):
             return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
         stages = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'detail', 'play', 'render',
-                  'progress', 'pause', 'delete', 'confirm', 'empty']
+                  'progress', 'pause', 'destination', 'export', 'picker', 'cancel', 'retry', 'save-copy', 'verify-copy',
+                  'decode-copy', 'delete', 'confirm', 'empty', 'retained-copy']
         body = ''.join(event('iso_stage', stage) for stage in stages)
         result = event('iso_result', 'UI_DELETED,false,3456000,720x1280')
         end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
         good = start + body + result + end
         self.assertEqual(iso.parse_ui_results(good)['stages'], stages)
-        for name in ('detail', 'play', 'render', 'progress', 'pause', 'delete', 'confirm'):
+        for name in ('detail', 'play', 'render', 'progress', 'pause', 'picker', 'cancel', 'save-copy',
+                     'verify-copy', 'decode-copy', 'delete', 'confirm', 'retained-copy'):
+            with self.assertRaises(es.Fail):
+                iso.parse_ui_results(good.replace(event('iso_stage', name), ''))
             partial = start + ''.join(event('iso_stage', stage) for stage in stages[:stages.index(name) + 1])
             with self.assertRaisesRegex(es.Fail, f'ISO UI failed at {name}:'):
                 iso.parse_ui_results(partial + 'INSTRUMENTATION_STATUS_CODE: -2')
@@ -109,6 +146,7 @@ class IsoPhoneTests(unittest.TestCase):
                 iso.require_host('phone')
             self.assertEqual(iso.require_host('iso-phone-mic'), 'a' * 40)
             self.assertEqual(iso.require_host('iso-phone-dual'), 'a' * 40)
+            self.assertEqual(iso.require_host('iso-phone-reverse'), 'a' * 40)
 
     def test_deny_before_grants(self):
         device = Mock()

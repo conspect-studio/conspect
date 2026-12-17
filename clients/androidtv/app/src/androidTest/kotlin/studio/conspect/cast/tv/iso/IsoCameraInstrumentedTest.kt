@@ -53,6 +53,12 @@ class IsoCameraInstrumentedTest {
         val camera = manager.cameraIdList.single { id ->
             manager.getCameraCharacteristics(id)[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_BACK
         }
+        if (args.containsKey("isoReverse")) {
+            check(!audio && !args.containsKey("isoUi") && !args.containsKey("isoDual"))
+            check(args.getString("isoReverse") == "stop-iso-first" && manager.cameraIdList.size == 1)
+            IsoDualSink(IsoReverseProof()).use { take(camera, false, IsoReason.STOPPED, it) }
+            return
+        }
         if (args.containsKey("isoDual")) {
             check(!audio && !args.containsKey("isoUi") && args.getString("isoDual") == "drained-yuv")
             check(manager.cameraIdList.size == 1)
@@ -109,10 +115,19 @@ class IsoCameraInstrumentedTest {
                         }
                     }
                     check(started.await(30, SECONDS) && result.get() == null) { "start: ${result.get()?.reason}" }
-                    dual?.detach()
+                    dual?.awaitFrames()
+                    if (dual?.reverse == null) dual?.detach()
                     check(!finished.await(4, SECONDS)) { "premature stop: ${result.get()?.reason}" }
-                    dual?.beforeStop()
-                    if (expected == IsoReason.STOPPED) scenario.onActivity { checkNotNull(recorder).stop() }
+                    if (dual?.reverse == null) dual?.beforeStop()
+                    else {
+                        dual.reverse.stopIso(checkNotNull(recorder), file) { decode(it, false) }
+                        check(result.get() == null && resumed.get())
+                    }
+                    if (expected == IsoReason.STOPPED) scenario.onActivity {
+                        if (dual?.reverse != null) dual.assertGate(true)
+                        checkNotNull(recorder).stop()
+                        if (dual?.reverse != null) dual.assertGate(false)
+                    }
                     else scenario.moveToState(Lifecycle.State.CREATED)
                     check(finished.await(30, SECONDS)) { "camera did not close" }
                     val final = result.get()
@@ -124,6 +139,7 @@ class IsoCameraInstrumentedTest {
                 }
             }
             if (dual == null) report(expected.name, audio, decode(file, audio))
+            else if (dual.reverse != null) report("ISO_FIRST", false, dual.verifyReverseClosed(file))
             else report("DUAL_DETACHED", false, dual.verify(file))
         } finally {
             check(file.delete())
