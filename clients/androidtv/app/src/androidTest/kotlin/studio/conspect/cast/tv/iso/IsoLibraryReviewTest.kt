@@ -70,7 +70,11 @@ class IsoLibraryReviewTest {
                     val row = views.singleOrNull { it.tag == item.id() }
                     row != null && row.tree().has(item.title()) && row.tree().has(app.getString(item.label))
                 } }
-                if (case == cases.first()) capture("list", root) { it.visible(app.getString(S.iso_library_title)) }
+                if (case == cases.first()) capture("list", root) { views ->
+                    views.visible(app.getString(S.iso_library_title)) && cases.take(2).all { item ->
+                        views.visible(item.title()) && views.visible(app.getString(item.label))
+                    }
+                }
                 await(root) { views -> views.single { it.tag == case.id() }.click() }
                 val label = app.getString(case.label)
                 val reason = case.reason?.let { app.getString(it) }
@@ -170,7 +174,38 @@ class IsoLibraryReviewTest {
         instrumentation.waitForIdleSync()
         await(root, dialog, expected)
         instrumentation.uiAutomation.waitForIdle(300, 5000)
-        val bitmap = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+        // The view hierarchy can advance before SurfaceFlinger presents the new window.
+        // Require visible status ink within the first rows, not merely a loaded view tree.
+        val bounds = mutableListOf<Rect>()
+        if (name == "list") await(root) { views ->
+            bounds.clear()
+            cases.take(2).all { item ->
+                val label = views.filterIsInstance<TextView>().singleOrNull {
+                    it.text.toString() == app.getString(item.label) && it.fullyVisible()
+                } ?: return@all false
+                val xy = IntArray(2)
+                label.getLocationOnScreen(xy)
+                bounds.add(Rect(xy[0], xy[1], xy[0] + label.width, xy[1] + label.height))
+            }
+        }
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        fun screen(): android.graphics.Bitmap {
+            val raw = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+            if (raw.config != android.graphics.Bitmap.Config.HARDWARE) return raw
+            return try { checkNotNull(raw.copy(android.graphics.Bitmap.Config.ARGB_8888, false)) }
+            finally { raw.recycle() }
+        }
+        var bitmap = screen()
+        while (!bounds.all { box ->
+            (box.top until box.bottom step 2).any { y -> (box.left until box.right step 2).any { x ->
+                android.graphics.Color.green(bitmap.getPixel(x, y)) > 150
+            } }
+        }) {
+            bitmap.recycle()
+            check(SystemClock.elapsedRealtime() < deadline) { "List pixels not presented" }
+            SystemClock.sleep(100)
+            bitmap = screen()
+        }
         try {
             await(root, dialog, expected)
             File(shots, "$name.png").outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
