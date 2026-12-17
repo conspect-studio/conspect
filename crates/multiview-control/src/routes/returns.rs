@@ -259,25 +259,32 @@ pub(crate) async fn apply(
     if !offer.submission_enabled() {
         return Err(unavailable());
     }
-    if let Err(retry) = control
-        .limiter
-        .admit(&r.destination, &p.key_id, std::time::Instant::now())
-    {
-        return Ok(super::output_routing::too_many(retry));
-    }
+    let control = control.clone();
     // Transfer the permit as well as the offer: losing the HTTP connection
     // during allocation must not orphan a queued take or enable a duplicate.
-    let result = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
+        use crate::output_routing::{SetChargeGuard, TakeLimiter};
         // A saturated blocking pool may outlive the service-time evidence.
         if !offer.submission_enabled() {
             return Err(unavailable());
         }
+        // Only the engine enqueue consumes a take. Keep the guard in this
+        // job so a disconnected HTTP handler cannot refund a live command.
+        let charge = match TakeLimiter::admit_across(
+            &[(&control.limiter, &[r.destination])],
+            &p.key_id,
+            std::time::Instant::now(),
+        ) {
+            Ok(charge) => SetChargeGuard::new(charge),
+            Err(retry) => return Ok(super::output_routing::too_many(retry)),
+        };
         let lease = offer.enqueue(epoch).ok_or(ControlError::EngineBusy)?;
-        permit.commit(lease)
+        charge.commit();
+        let result = permit.commit(lease)?;
+        Ok((StatusCode::ACCEPTED, Json(result)).into_response())
     })
     .await
-    .map_err(|_| ControlError::EngineBusy)??;
-    Ok((StatusCode::ACCEPTED, Json(result)).into_response())
+    .map_err(|_| ControlError::EngineBusy)?
 }
 
 fn operation(

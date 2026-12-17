@@ -154,6 +154,7 @@ fn keys() -> ApiKeyStore {
 struct FakeState {
     return_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
     landing: [u64; 4],
+    return_busy: bool,
     takes: Vec<OutputTakeRequest>,
     reformats: Vec<multiview_control::output_routing::OutputReformatRequest>,
     /// When set, the fake engine's reset mailbox is full (review X2).
@@ -213,6 +214,7 @@ struct TestOffer(
     LayoutBody,
     Option<Arc<std::sync::atomic::AtomicUsize>>,
     [u64; 4],
+    bool,
 );
 struct TestLease;
 impl ReturnControl for TestLease {
@@ -251,6 +253,9 @@ impl ReturnOffer for TestOffer {
         self: Box<Self>,
         _: multiview_control::auth::KeyEpoch,
     ) -> Option<Box<dyn ReturnControl>> {
+        if self.3 {
+            return None;
+        }
         self.1
             .expect("planning must not enqueue a return")
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -269,6 +274,7 @@ impl OutputRouting for Fake {
             body,
             state.return_count.clone(),
             state.landing,
+            state.return_busy,
         )))
     }
     fn history_take_fits(&self, writers: &[(&str, usize)]) -> bool {
@@ -1915,19 +1921,27 @@ async fn temporary_return_requires_review_global_operator_and_replays_once() {
         StatusCode::PRECONDITION_FAILED
     );
     assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let submit = || send(&rig.router, apply(OPERATOR_TOKEN, review));
     for landing in [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]] {
         rig.fake.state.lock().unwrap().landing = landing;
         assert_eq!(
-            send(&rig.router, apply(OPERATOR_TOKEN, review))
-                .await
-                .status(),
+            submit().await.status(),
             StatusCode::PRECONDITION_FAILED,
             "review must not cross a run or a retake: {landing:?}"
         );
         assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
     rig.fake.state.lock().unwrap().landing = [0; 4];
-    let reply = send(&rig.router, apply(OPERATOR_TOKEN, review)).await;
+    rig.fake.state.lock().unwrap().return_busy = true;
+    for _ in 0..3 {
+        assert_eq!(
+            submit().await.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a failed enqueue must refund the take and key"
+        );
+    }
+    rig.fake.state.lock().unwrap().return_busy = false;
+    let reply = submit().await;
     let status = reply.status();
     let body = body_json(reply).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -1951,7 +1965,7 @@ async fn temporary_return_requires_review_global_operator_and_replays_once() {
     assert_eq!(current["applied_tick"], 21);
     let cancelled = body_json(send(&rig.router, query("DELETE", OPERATOR_TOKEN)).await).await;
     assert_eq!(cancelled["finished"], true);
-    let retry = body_json(send(&rig.router, apply(OPERATOR_TOKEN, review)).await).await;
+    let retry = body_json(submit().await).await;
     assert_eq!(retry, cancelled);
     assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
