@@ -1,0 +1,144 @@
+package studio.conspect.cast.tv.iso.camera
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class IsoTakeTest {
+    private val events = mutableListOf<String>()
+    private var denial: IsoReason? = null
+    private var failedStep = ""
+    private fun step(name: String) {
+        events += name
+        check(name != failedStep)
+    }
+
+    private val take = IsoTake(
+        object : Capture {
+            override fun open() = step("open")
+            override fun configure() = step("configure")
+            override fun start() = step("start")
+            override fun stop() = step("stop")
+            override fun release() = step("release")
+            override fun closeCamera() = step("close")
+        },
+        denied = { denial },
+        started = { step("started") },
+        finished = { reason, finalized -> step("$reason:$finalized") },
+    )
+
+    @Test fun noSensorAccessWithoutForegroundAndRequiredPermissions() {
+        denial = IsoReason.PERMISSION_LOST
+        take.begin()
+        assertEquals(listOf("PERMISSION_LOST:false"), events)
+        assertEquals(IsoReason.FOREGROUND_LOST, blocked(false, true, false, true))
+        assertEquals(IsoReason.PERMISSION_LOST, blocked(true, false, false, true))
+        assertEquals(IsoReason.PERMISSION_LOST, blocked(true, true, true, false))
+        assertEquals(null, blocked(true, true, false, false))
+    }
+
+    @Test fun cancellationDuringOpenWaitsForLateCameraThenCloseExactlyOnce() {
+        take.begin()
+        take.end(IsoReason.CANCELLED)
+        assertEquals(listOf("open"), events)
+        take.opened()
+        take.end(IsoReason.ERROR)
+        assertEquals(listOf("open", "release", "close"), events)
+        take.closed()
+        take.closed()
+        assertEquals("CANCELLED:false", events.last())
+        assertEquals(4, events.size)
+    }
+
+    @Test fun recheckAtConfigurationAndIgnoreStaleCallbacks() {
+        take.begin()
+        take.opened()
+        denial = IsoReason.FOREGROUND_LOST
+        take.configured()
+        take.configured()
+        take.closed()
+        assertEquals(listOf("open", "configure", "release", "close", "FOREGROUND_LOST:false"), events)
+    }
+
+    @Test fun permissionLossFinalizesInterruptedRecordingBeforeReporting() {
+        record()
+        denial = IsoReason.PERMISSION_LOST
+        take.checkAccess()
+        take.end(IsoReason.STOPPED)
+        assertEquals(listOf("open", "configure", "start", "started", "stop", "release", "close"), events)
+        take.closed()
+        assertEquals("PERMISSION_LOST:true", events.last())
+    }
+
+    @Test fun failedStartDoesNotCallStop() {
+        failedStep = "start"
+        record()
+        take.closed()
+        assertFalse(events.contains("stop"))
+        assertTrue(events.contains("release"))
+        assertEquals("ERROR:false", events.last())
+    }
+
+    @Test fun shortTakeStopFailureStillReleasesAndNeverClaimsSuccess() {
+        record()
+        failedStep = "stop"
+        take.end(IsoReason.STOPPED)
+        take.closed()
+        assertEquals(listOf("release", "close", "ERROR:false"), events.takeLast(3))
+    }
+
+    @Test fun failedOpenDoesNotWaitForCallbackThatCannotArrive() {
+        failedStep = "open"
+        take.begin()
+        assertEquals("ERROR:false", events.last())
+    }
+
+    @Test fun cleanStopReportsOnceAfterClose() {
+        record()
+        take.end(IsoReason.STOPPED)
+        take.closed()
+        take.end(IsoReason.ERROR)
+        assertEquals("STOPPED:true", events.last())
+        assertEquals(1, events.count { it == "stop" })
+    }
+
+    @Test fun cancellationDuringPreflightIsNotReportedAsCameraFailure() {
+        failedStep = "open"
+        val pending = IsoTake(object : Capture {
+            override fun open() {
+                denial = IsoReason.CANCELLED
+                step("open")
+            }
+            override fun configure() = error("unexpected configure")
+            override fun start() = error("unexpected start")
+            override fun stop() = error("unexpected stop")
+            override fun release() = error("unexpected release")
+            override fun closeCamera() = error("unexpected close")
+        }, { denial }, {}, { cause, _ -> step(cause.name) })
+        pending.begin()
+        assertEquals("CANCELLED", events.last())
+    }
+
+    @Test fun disconnectInsteadOfOpenStillWaitsForDeviceClose() {
+        take.begin()
+        take.opened(failed = true)
+        assertEquals(listOf("open", "release", "close"), events)
+        take.closed()
+        assertEquals("ERROR:false", events.last())
+    }
+
+    @Test fun releaseFailureDoesNotSkipCameraClose() {
+        record()
+        failedStep = "release"
+        take.end(IsoReason.STOPPED)
+        take.closed()
+        assertEquals(listOf("release", "close", "ERROR:false"), events.takeLast(3))
+    }
+
+    private fun record() {
+        take.begin()
+        take.opened()
+        take.configured()
+    }
+}
