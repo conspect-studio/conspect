@@ -6,7 +6,8 @@ accepts no licence. Nothing is rendered, edited or mocked: every screenshot is `
 UI automation (uiautomator hierarchy, adb input) reached and asserted the intended state in the foreground activity.
 
 Two real APKs are used, both built from this commit: the RELEASE configuration (throwaway test signature, not the
-Play build) proves the launcher shell is unlinked and carries no fixture; the DEBUG APK carries the non-live
+Play build) proves the launcher shell is unlinked and carries no fixture. Phone and tablet also visit #860 ISO setup
+and the empty library, then return with Back, without granting permissions or starting preview. The DEBUG APK carries the non-live
 `FixtureShellActivity` (src/debug only) that presents labelled fixture states. Fixture captures prove presentation
 and local state handling only. They are NOT camera or microphone sharing, NOT a live link, NOT end-to-end proof.
 
@@ -40,6 +41,10 @@ PROFILES = {
     "tv": {"image": "system-images;android-36;android-tv;x86_64", "device": "tv_1080p", "large_text": False},
 }
 SHELL = es.APP_ID + "/.link.ShellActivity"
+ISO_SETUP = es.APP_ID + "/.iso.ui.IsoActivity"
+ISO_LIBRARY = es.APP_ID + "/.iso.library.IsoLibraryActivity"
+ISO_ENTRY = "Record ISO offline"
+RECORDINGS = "Recordings"
 FIXTURE = es.APP_ID + "/.link.FixtureShellActivity"
 FIXTURE_CLASS = b"FixtureShellActivity"
 DEBUG_APK = es.APKS[es.APP_APK]
@@ -156,6 +161,18 @@ RIGHTS_SHOT = "rights-frame"
 OPTIONAL_SHOT = "approval-intermediate"  # exists only when the body needed scrolling and Accept was still off
 
 
+def release_states(form: str) -> dict[str, tuple[str, str]]:
+    states = {f"{form}-release-unlinked.png": (SHELL, RELEASE_STATE)}
+    if form in ("phone", "tablet"):
+        states.update({
+            f"{form}-release-iso-setup.png": (ISO_SETUP, "release: Record ISO offline opens Camera setup before camera access"),
+            f"{form}-release-iso-empty-library.png": (ISO_LIBRARY, "release: Recordings shows No recordings yet"),
+            f"{form}-release-iso-back-setup.png": (ISO_SETUP, "release: Back from Recordings returns to Camera setup"),
+            f"{form}-release-iso-back-unlinked.png": (SHELL, "release: Back from Camera returns to the unlinked shell"),
+        })
+    return states
+
+
 def expected_shots(form: str, with_optional: bool = False) -> list[str]:
     def approval(tag: str) -> list[str]:
         mid = [f"{tag}-{OPTIONAL_SHOT}"] if with_optional else []
@@ -164,7 +181,7 @@ def expected_shots(form: str, with_optional: bool = False) -> list[str]:
         focus = [f"{tag}-focus-reject", f"{tag}-focus-accept"] if form == "tv" else []
         return [f"{tag}-pending-card", f"{tag}-approval-initial", *mid, f"{tag}-approval-final", *focus, f"{tag}-after-back-pending"]
 
-    names = ["release-unlinked", *approval("100")]
+    names = approval("100")
     if PROFILES[form]["large_text"]:
         names += approval("200")
     if form == "tv":
@@ -178,7 +195,7 @@ def expected_shots(form: str, with_optional: bool = False) -> list[str]:
     names += ["unavailable", "camera-only", "will-share-to", "start-confirm", "start-cancelled",
               "linked-top", "denied", "denied-start-blocked", "clear-block-confirm", "clear-block-cancelled", "clear-block-cleared",
               "forget-confirm", "forget-cancelled", "forget-forgotten", "fixture-sharing-state"]
-    return [f"{form}-{n}.png" for n in names]
+    return list(release_states(form)) + [f"{form}-{n}.png" for n in names]
 
 
 NOT_CLAIMED = [
@@ -756,7 +773,10 @@ class Driver:
         after = self.dump()
         if not ok(after) or lit < MIN_LIT_PIXELS:
             raise cc.fail(f"{name}: state changed during capture or nothing drew ({lit} lit pixels)")
-        boxes = lambda ns: [(label, b["box"], b["enabled"] or ignore_enabled) for label in (TEXT["accept"], TEXT["reject"])
+        controls = (TEXT["accept"], TEXT["reject"])
+        if self.form != "tv" and component in (SHELL, ISO_SETUP):
+            controls += (ISO_ENTRY, RECORDINGS)
+        boxes = lambda ns: [(label, b["box"], b["enabled"] or ignore_enabled) for label in controls
                             if (b := button(ns, label))]
         if boxes(nodes) != boxes(after):
             raise cc.fail(f"{name}: control bounds or enabled state changed across the screenshot")
@@ -1130,6 +1150,43 @@ def pending_ok(nodes: list[dict]) -> bool:
 def unlinked_ok(nodes: list[dict]) -> bool:
     return (has_text(nodes, TEXT["unlinked_title"]) and has_text(nodes, TEXT["unconfigured"])
             and not is_linked(nodes) and not has_text(nodes, "fixture"))
+
+
+def run_release_states(drv: Driver) -> None:
+    """Only navigate. Never tap the permission, preview or recording controls."""
+    form = drv.form
+    if form == "tv":
+        drv.shot(f"{form}-release-unlinked", SHELL, RELEASE_STATE, unlinked_ok)
+        return
+    states = release_states(form)
+    width, height = drv.size()
+
+    def capture(tag, ok):
+        name = f"{form}-release-{tag}"
+        return drv.shot(name, *states[name + ".png"], ok)
+
+    def control(nodes, label):
+        matches = [n for n in nodes if n["text"] == label and n["class"] == "android.widget.Button"]
+        return matches[0] if len(matches) == 1 and matches[0]["enabled"] and on_screen(matches[0], width, height) else None
+
+    def entry(nodes):
+        return unlinked_ok(nodes) and control(nodes, ISO_ENTRY) is not None
+
+    def setup(nodes):
+        return (any(n["text"] == "Camera" for n in nodes) and not has_text(nodes, "fixture")
+                and all(control(nodes, label) for label in ("✓ Record ISO", RECORDINGS, "Allow camera access")))
+
+    def empty_library(nodes):
+        labels = {n["text"] for n in nodes if n["class"] == "android.widget.TextView" and on_screen(n, width, height)}
+        return {RECORDINGS, "No recordings yet"} <= labels and not has_text(nodes, "fixture")
+
+    drv.tap(control(capture("unlinked", entry), ISO_ENTRY))
+    drv.tap(control(capture("iso-setup", setup), RECORDINGS))
+    capture("iso-empty-library", empty_library)
+    drv.back()
+    capture("iso-back-setup", setup)
+    drv.back()
+    capture("iso-back-unlinked", entry)
 
 
 # A uiautomator dump holds only rows in the viewport, and the linked page is long: its "Linked" title is at the top while a
@@ -1602,8 +1659,8 @@ def collect(form: str, head: str, work: pathlib.Path, staged: pathlib.Path, logs
             if not resolved.endswith(wanted):
                 raise cc.fail(f"release launcher resolves to {resolved!r}, expected {wanted}")
             drv.launch(SHELL)
-            drv.shot(f"{form}-release-unlinked", SHELL, RELEASE_STATE, unlinked_ok)
-            release_shots = len(drv.shots)
+            run_release_states(drv)
+            release_shots = sum(shot["state"] == RELEASE_STATE for shot in drv.shots)
             uninstall(device)
 
             # 2. DEBUG: labelled non-live fixtures drive the implemented approval, denial and confirmation states.
@@ -1744,7 +1801,7 @@ RELEASE_KEYS = {"version_code": str, "version_name": str, "variant": str, "debug
 
 def require_builds(record: dict, form: str, shots: dict) -> None:
     """The release claim must be what it says (a fixture-free, non-Play, test-signed release) and the images must match it:
-    only the release shot shows the release shell, every other shot shows the debug-only fixture activity."""
+    only the release path shows real activities; every other shot shows the debug-only fixture activity."""
     release, debug = record["release_build"], record["debug_build"]
     require_typed(release, RELEASE_KEYS, "release_build")
     require_typed(debug, {"variant": str, "apk_sha256": str}, "debug_build")
@@ -1755,12 +1812,12 @@ def require_builds(record: dict, form: str, shots: dict) -> None:
         raise cc.fail("release/debug build evidence contradicts a fixture-free, test-signed, non-Play release")
     if record["launcher"] != launcher_evidence(form):
         raise cc.fail("launcher evidence is not the explicit shell start and this form's resolved launcher")
-    released = [name for name, shot in shots.items() if shot["foreground"] == SHELL or shot["state"] == RELEASE_STATE]
-    wanted = f"{form}-release-unlinked.png"
-    if (released != [wanted] or release["launcher_unlinked_shots"] != 1 or shots[wanted]["foreground"] != SHELL
-            or shots[wanted]["state"] != RELEASE_STATE
-            or any(shot["foreground"] != FIXTURE for name, shot in shots.items() if name != wanted)):
-        raise cc.fail("screenshots do not separate the one release shell shot from the debug fixture shots")
+    wanted = release_states(form)
+    captions = {state for _, state in wanted.values()}
+    released = {name: (shot["foreground"], shot["state"]) for name, shot in shots.items()
+                if shot["foreground"] != FIXTURE or shot["state"] in captions}
+    if released != wanted or release["launcher_unlinked_shots"] != 1:
+        raise cc.fail("screenshots do not separate the release path from the debug fixture shots")
 
 
 def require_accept_observations(shots: dict) -> None:

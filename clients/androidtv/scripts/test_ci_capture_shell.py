@@ -219,10 +219,10 @@ class ReadingTests(unittest.TestCase):
         self.assertEqual(cs.body_texts(nodes), ["A", "B"])
 
     def test_every_form_has_an_exact_shot_set(self):
-        self.assertEqual(len(cs.expected_shots("phone")), 24)
-        self.assertEqual(len(cs.expected_shots("tablet")), 20)
+        self.assertEqual(len(cs.expected_shots("phone")), 28)
+        self.assertEqual(len(cs.expected_shots("tablet")), 24)
         self.assertEqual(len(cs.expected_shots("tv")), 36)
-        self.assertEqual(len(cs.expected_shots("phone", True)), 27)
+        self.assertEqual(len(cs.expected_shots("phone", True)), 31)
         self.assertEqual(len(cs.expected_shots("tv", True)), 40)
         self.assertTrue(all(any(k in n for n in cs.expected_shots("tv")) for k in ("focus-reject", "focus-accept", "will-share-to")))
         self.assertFalse(any("focus-" in n for n in cs.expected_shots("phone")))
@@ -1004,12 +1004,68 @@ class AcceptInputEvidenceTests(unittest.TestCase):
             self.assertIn(f'"{name}"', source)
 
 
+class ReleaseNavigationTests(unittest.TestCase):
+    def setUp(self):
+        self.entry = cs.ui_nodes(dump(("Not linked", T, True, "[0,5][50,20]"),
+                                      (cs.TEXT["unconfigured"], T, True, "[0,90][50,110]"),
+                                      ("Record ISO offline", B, True, "[0,30][100,70]")))
+        self.setup = cs.ui_nodes(dump(("Camera", T, True, "[0,50][100,70]"),
+                                      ("✓ Record ISO", B, True, "[0,80][100,110]"),
+                                      ("Allow camera access", B, True, "[0,900][100,970]"),
+                                      ("Recordings", B, True, "[100,10][200,40]")))
+        self.library = cs.ui_nodes(dump(("Recordings", T, True, "[0,50][100,70]"),
+                                        ("No recordings yet", T, True, "[0,80][100,110]")))
+
+    def drive(self, form):
+        drv = FakeDriver([], form)
+        screens = iter([self.entry, self.setup, self.library, self.setup, self.entry])
+        def shot(name, component, state, ok, **kwargs):
+            nodes = next(screens)
+            if not ok(nodes):
+                raise cs.cc.fail(name)
+            return nodes
+        drv.shot = mock.Mock(side_effect=shot)
+        cs.run_release_states(drv)
+        return drv
+
+    def test_only_entry_recordings_and_back_twice_on_handheld(self):
+        camera, library = APP + '/.iso.ui.IsoActivity', APP + '/.iso.library.IsoLibraryActivity'
+        for form in ('phone', 'tablet', 'tv'):
+            drv = self.drive(form)
+            components = [cs.SHELL] if form == 'tv' else [cs.SHELL, camera, library, camera, cs.SHELL]
+            self.assertEqual([c.args[1] for c in drv.shot.call_args_list], components)
+            self.assertEqual([c.args[0] + '.png' for c in drv.shot.call_args_list], cs.expected_shots(form)[:len(components)])
+            self.assertEqual(drv.device.mock_calls, [] if form == 'tv' else [
+                mock.call.shell('input', 'tap', '50', '50'), mock.call.shell('input', 'tap', '150', '25'),
+                mock.call.shell('input', 'keyevent', 'KEYCODE_BACK'), mock.call.shell('input', 'keyevent', 'KEYCODE_BACK')])
+
+    def test_refuse_wrong_or_unsafe_controls_and_nonempty_library(self):
+        for nodes, i, change in ((self.entry, -1, {'enabled': False}), (self.setup, -1, {'class': T}),
+                                 (self.setup, -1, {'box': (0, 0, 0, 0)}), (self.setup, 2, {'text': 'Preview camera'}),
+                                 (self.library, -1, {'text': 'No recordings yet (sample)'})):
+            with mock.patch.dict(nodes[i], change), self.assertRaises(cs.es.Fail):
+                self.drive('phone')
+
+    def test_a_moving_recordings_target_aborts_before_the_tap(self):
+        drv = FakeDriver([])
+        moved = self.setup[:-1] + [self.setup[-1] | {"box": (200, 10, 300, 40)}]
+        drv.wait = mock.Mock(return_value=self.setup)
+        drv.dump = mock.Mock(return_value=moved)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(cs.cc, "screencap", return_value=b"png"), \
+                mock.patch.object(cs.cc, "png_stats", return_value=(1000, 2000, cs.MIN_LIT_PIXELS)):
+            drv.out = pathlib.Path(tmp)
+            with self.assertRaisesRegex(cs.es.Fail, "control bounds"):
+                cs.Driver.shot(drv, "phone-release-iso-setup", cs.ISO_SETUP, "setup", bool)
+
+
 class FlowOrderTests(unittest.TestCase):
     """The driven flow must produce exactly the attested shot set, and never confirm a Start."""
 
     def test_each_form_drives_its_exact_shot_set_and_cancels_every_start(self):
         for form, large in (("phone", True), ("tablet", False), ("tv", False)):
             names, taps = ["release-unlinked"], []
+            if form != "tv":
+                names += ["release-iso-setup", "release-iso-empty-library", "release-iso-back-setup", "release-iso-back-unlinked"]
             drv = mock.Mock(form=form)
             drv.size.return_value = (1000, 2000)
             drv.shot.side_effect = lambda name, *a, **k: names.append(name.removeprefix(form + "-")) or []
@@ -1183,8 +1239,8 @@ def full_record(form: str, staged: pathlib.Path) -> dict:
     for name in names:
         data = name.encode()
         (staged / name).write_bytes(data)
-        release = name == f"{form}-release-unlinked.png"
-        shot = {"file": name, "state": cs.RELEASE_STATE if release else "s", "foreground": cs.SHELL if release else cs.FIXTURE, "width": 1000, "height": 2000,
+        component, state = cs.release_states(form).get(name, (cs.FIXTURE, "s"))
+        shot = {"file": name, "state": state, "foreground": component, "width": 1000, "height": 2000,
                 "lit_pixels": cs.MIN_LIT_PIXELS, "sha256": cs.hashlib.sha256(data).hexdigest(),
                 "bars": {"first_content_top_px": 0, "last_content_bottom_px": 9, "screen_height_px": 2000, "note": "n"}}
         if "rights-frame" in name:
@@ -1309,6 +1365,14 @@ class AttestationTests(unittest.TestCase):
                 self.refused(form, lambda r, s, d: s[f"{form}-denied.png"].__setitem__("foreground", cs.SHELL))
                 self.refused(form, lambda r, s, d: s[f"{form}-denied.png"].__setitem__("state", cs.RELEASE_STATE))
                 self.refused(form, lambda r, s, d: s[f"{form}-denied.png"].__setitem__("foreground", "other/.Activity"))
+
+    def test_iso_images_need_their_exact_release_activity_state_and_hash(self):
+        for form in ("phone", "tablet"):
+            for name in cs.expected_shots(form)[1:5]:
+                self.refused(form, lambda r, s, d: s[name].update(foreground=cs.FIXTURE))
+                self.refused(form, lambda r, s, d: s[name].update(state=cs.RELEASE_STATE))
+                self.refused(form, lambda r, s, d: (d / name).write_bytes(b"other"))
+                self.refused(form, lambda r, s, d: r["screenshots"].remove(s[name]))
 
     def test_launcher_evidence_is_exact_per_form(self):
         self.assertEqual(cs.launcher_evidence("tv")["resolved_launcher_component"], cs.es.APP_ID + "/.MainActivity")
