@@ -24,12 +24,23 @@ fn fixture_profile_defaults_and_validation() {
         assert_eq!(p.booking_duration_ms(1), 60000);
         assert!(!p.funded_expiry());
     }
-    let p = FixtureProfile::parse(
-        &json!({"name":"funded-expiry","takerAAvailableMicro":"900719925474099300000"}),
-    )
-    .unwrap();
+    let valid = |rate, booking, extra, a: &str, b: &str| json!({"name":"funded-expiry","rateMicroPerMinute":rate,"bookingDurationMs":booking,"extraDurationMs":extra,"takerAAvailableMicro":a,"takerBAvailableMicro":b,"expectedExtensionStatus":409,"expectedExtensionCause":"insufficient_credit"});
+    let p = FixtureProfile::parse(&valid(600000, 10000, 5000, "100000", "600000")).unwrap();
     assert_eq!(p.booking_duration_ms(0), 10000);
     assert_eq!(p.booking_duration_ms(1), 60000);
+    assert!(p.funded_expiry());
+
+    // Web #682 vectors: the added amount is derived from total-window rounding,
+    // not from a separately rounded extension interval.
+    assert!(FixtureProfile::parse(&valid(1, 10000, 5000, "1", "10")).is_err());
+    assert!(FixtureProfile::parse(&valid(7, 5000, 5000, "1", "7")).is_ok());
+    assert!(FixtureProfile::parse(&valid(1, 10000, 5000, "2", "10")).is_err());
+    // Portal creditString accepts leading zeroes and BigInt normalizes them.
+    assert!(FixtureProfile::parse(&valid(7, 5000, 5000, "01", "07")).is_ok());
+    assert!(FixtureProfile::parse(&json!({"name":"funded-expiry","rateMicroPerMinute":1,"bookingDurationMs":10000,"extraDurationMs":5000})).is_err());
+    assert!(FixtureProfile::parse(&json!({"name":"funded-expiry","rateMicroPerMinute":600000,"bookingDurationMs":10000,"extraDurationMs":10000})).is_err());
+    assert!(FixtureProfile::parse(&json!({"name":"funded-expiry","bookingDurationMs":10000,"extraDurationMs":5000,"extensionDueAfterBookingMs":3001,"rateMicroPerMinute":600000})).is_err());
+
     for invalid in [
         json!({"name":"unknown"}),
         json!({"name":"funded-expiry","bookingDurationMs":0}),
@@ -37,9 +48,47 @@ fn fixture_profile_defaults_and_validation() {
         json!({"name":"funded-expiry","expectedExtensionCause":"expired"}),
         json!({"name":"funded-expiry","expectedExtensionStatus":201}),
         json!({"name":"funded-expiry","takerAAvailableMicro":100000}),
+        valid(0, 10000, 5000, "100000", "600000"),
+        valid(1, 4999, 5000, "1", "1"),
+        valid(1, 10000, 4999, "1", "1"),
+        valid(1, 60000, 5000, "1", "1"),
+        valid(1, 50000, 10001, "1", "1"),
+        valid(9007199254740992u64, 5000, 5000, "1", "9007199254740991"),
+        valid(1, 10000, 5000, "1", "9007199254740992"),
+        valid(1, 10000, 5000, "1", "-1"),
+        valid(1, 10000, 5000, "1", "9"),
+        valid(600000, 10000, 5000, "100000", "599999"),
     ] {
         assert!(FixtureProfile::parse(&invalid).is_err(), "{invalid}");
     }
+
+    // The largest supported rate still uses widened product arithmetic.
+    let max_rate = 9_007_199_254_740_991u64;
+    let initial = (u128::from(max_rate) * 5000).div_ceil(60_000);
+    let extended = (u128::from(max_rate) * 10000).div_ceil(60_000);
+    let boundary = valid(
+        max_rate,
+        5000,
+        5000,
+        &initial.to_string(),
+        &max_rate.to_string(),
+    );
+    assert_eq!(initial, 750_599_937_895_083);
+    assert_eq!(extended, 1_501_199_875_790_166);
+    assert_eq!(extended - initial, 750_599_937_895_083);
+    assert!(FixtureProfile::parse(&boundary).is_ok());
+
+    // This field belongs to the Web seed and is deliberately not an engine input.
+    let mut seed_only = valid(7, 5000, 5000, "1", "7");
+    seed_only["expectedExtensionAddedMicro"] = json!("1");
+    assert!(FixtureProfile::parse(&seed_only).is_ok());
+
+    let standard =
+        FixtureProfile::parse(&json!({"name":"standard","expectedExtensionAddedMicro":"invented"}))
+            .unwrap();
+    assert!(!standard.funded_expiry());
+    // The engine's historical mock uses this exact default funded profile.
+    assert!(FixtureProfile::parse(&json!({"name":"funded-expiry"})).is_ok());
 }
 
 #[test]
