@@ -4308,7 +4308,7 @@ export interface components {
          *     Serde-equivalent: a unit enum rendered as its `PascalCase` variant name.
          * @enum {string}
          */
-        AlarmKindDoc: "Black" | "Freeze" | "Silence" | "OverLevel" | "Clip" | "PhaseInvert" | "LoudnessViolation" | "CaptionLoss" | "FormatMismatch" | "SignalLoss";
+        AlarmKindDoc: "Black" | "Freeze" | "Silence" | "OverLevel" | "Clip" | "PhaseInvert" | "LoudnessViolation" | "CaptionLoss" | "FormatMismatch" | "SignalLoss" | "ReferenceLoss";
         /**
          * @description `OpenAPI` mirror of [`multiview_core::alarm::AlarmRecord`].
          *

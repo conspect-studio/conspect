@@ -132,10 +132,11 @@ fn scenario(scenario: &'static str, slow: bool, deny_renew: bool, variant: &'sta
     let _admission = ADMISSION.lock().unwrap_or_else(|p| p.into_inner());
     let negative = matches!(scenario, "raw-mismatch" | "missing-window" | "late-root");
     let late_fragment = variant == "late-fragment";
-    // The late-fragment fixture uses a short paid window and holds the fragment
-    // past it; the others use the long window.
+    // The late-fragment fixture uses the minimum valid five-second paid window
+    // and holds the fragment until it is beyond the 2000ms safety guard; the
+    // others use the thirty-second window.
     let window_ms: u64 = if late_fragment {
-        4000
+        5000
     } else {
         CUTOFF_WINDOW_MS
     };
@@ -304,8 +305,10 @@ fn scenario(scenario: &'static str, slow: bool, deny_renew: bool, variant: &'sta
                         }
                     };
                     if late_fragment {
-                        // Hold the fragment until A's paid window has <2 s left.
-                        let wait = expiry[0].saturating_sub(2000).saturating_sub(now()) + 100;
+                        // At minimum duration, hold the fragment until A has
+                        // expired. The runner then reaches its existing guard
+                        // (expiry + 2s) and fails before it can fabricate media.
+                        let wait = expiry[0].saturating_sub(now()) + 2100;
                         deferred.push(std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_millis(wait));
                             write();
@@ -618,8 +621,16 @@ fn scenario(scenario: &'static str, slow: bool, deny_renew: bool, variant: &'sta
     });
     let mut manifest = json!({"kind":"exchange-connected-proof-harness","baseUrl":origin,"basePath":"/v0","caPublic":ca.pem(),"mg02Verification":{"jwk":{"x":public}},"scenario":{"expectedIdentities":{"shared":{"feed":URL_SAFE_NO_PAD.encode([9;16]),"version":URL_SAFE_NO_PAD.encode([3;16]),"publisherMachine":URL_SAFE_NO_PAD.encode([5;16]),"contributorOrg":URL_SAFE_NO_PAD.encode([10;16]),"publisherInstance":URL_SAFE_NO_PAD.encode([5;16])}},"versionId":"ver_test","storyId":"story_test","publisherLease":{"bootstrapOnly":true,"adoptable":false}},"credentials":{"contributor":{"orgId":"org_pub","machineId":"mac_pub","token":"synthetic-pub"},"takerA":{"orgId":"org_a","machineId":"mac_a","token":"synthetic-a"},"takerB":{"orgId":"org_b","machineId":"mac_b","token":"synthetic-b"}}});
     if scenario == "credit-cutoff" {
-        manifest["scenario"]["fixtureProfile"] =
-            json!({"name":"funded-expiry","bookingDurationMs":window_ms});
+        // The mock's rate is 600000 micro/minute. Seed A with exactly its
+        // window reserve and B with its full 60-second reserve, as the portal
+        // fixture does. Compute with integer ceiling, matching engine validation.
+        let a_credit = (600_000u128 * u128::from(window_ms)).div_ceil(60_000);
+        manifest["scenario"]["fixtureProfile"] = json!({
+            "name":"funded-expiry",
+            "bookingDurationMs":window_ms,
+            "takerAAvailableMicro":a_credit.to_string(),
+            "takerBAvailableMicro":"600000"
+        });
     }
     let manifest_path = dir.path().join("manifest");
     std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();

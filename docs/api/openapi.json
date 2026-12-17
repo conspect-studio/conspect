@@ -16187,7 +16187,8 @@
           "LoudnessViolation",
           "CaptionLoss",
           "FormatMismatch",
-          "SignalLoss"
+          "SignalLoss",
+          "ReferenceLoss"
         ]
       },
       "AlarmRecordDoc": {
