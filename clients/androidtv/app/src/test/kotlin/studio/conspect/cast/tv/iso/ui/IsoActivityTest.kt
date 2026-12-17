@@ -31,6 +31,34 @@ class IsoActivityTest {
     private fun IsoActivity.all() = window.decorView.tree()
     private fun IsoActivity.label(value: String) = all().filterIsInstance<TextView>().first { it.text.toString() == value }
 
+    @Test @Config(qualifiers = "w1280dp-h800dp-land-xhdpi")
+    fun tabletSetupCentersHeaderSwitchAndPinnedAction() = checkSetupColumn(1280, 520)
+
+    @Test fun phoneSetupKeepsOriginalGutters() = checkSetupColumn(390, 350)
+
+    private fun checkSetupColumn(windowDp: Int, controlDp: Int) {
+        val lifecycle = Robolectric.buildActivity(IsoActivity::class.java).setup()
+        val activity = lifecycle.get()
+        val density = activity.resources.displayMetrics.density
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)!!
+        val width = (windowDp * density).toInt()
+        val height = (800 * density).toInt()
+        root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+        root.layout(0, 0, width, height)
+        fun View.leftEdge() = IntArray(2).also { getLocationInWindow(it) }[0] -
+            IntArray(2).also { root.getLocationInWindow(it) }[0]
+        val toggle = activity.all().filterIsInstance<Switch>().single()
+        val action = activity.label("Allow camera access")
+        assertEquals((controlDp * density).toInt(), toggle.width)
+        assertEquals((width - toggle.width) / 2, toggle.leftEdge())
+        assertEquals(toggle.leftEdge(), activity.label("Conspect").leftEdge())
+        assertEquals(toggle.leftEdge() + toggle.width, activity.label("Recordings").let { it.leftEdge() + it.width })
+        assertEquals(toggle.leftEdge(), action.leftEdge())
+        assertEquals(toggle.width, action.width)
+        lifecycle.pause().stop().destroy()
+    }
+
     @Test fun setupStartsPrivateAndPermissionDoesNotActivateCamera() {
         val intent = Intent().putExtra("start", true).putExtra("microphone", true)
         val lifecycle = Robolectric.buildActivity(IsoActivity::class.java, intent).setup()

@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.LinearLayout.LayoutParams
 import android.widget.ScrollView
@@ -67,6 +68,24 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
     }
 
     fun show() = host.setContentView(root)
+
+    /** Keep the scrolling form and fixed action on the same axis, inside the safe window. */
+    fun showSetupColumn() {
+        if (config.screenWidthDp <= 560) return show()
+        root.fitsSystemWindows = false
+        val frame = object : FrameLayout(host) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val available = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                root.layoutParams.width = available.coerceIn(0, dp(560))
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
+            setBackgroundColor(INK)
+            fitsSystemWindows = true
+            addView(root, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER_HORIZONTAL))
+        }
+        host.setContentView(frame)
+    }
     fun top() { scroll.post { scroll.scrollTo(0, 0) } }
 
     private fun shape(fill: Int, stroke: Int = EDGE, radius: Int = 14, width: Int = 1) =

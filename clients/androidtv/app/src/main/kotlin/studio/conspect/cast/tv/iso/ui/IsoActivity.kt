@@ -183,7 +183,7 @@ class IsoActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
             }
             updateAction()
-            show()
+            showSetupColumn()
         }
     }
 
