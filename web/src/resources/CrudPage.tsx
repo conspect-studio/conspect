@@ -19,6 +19,7 @@ import { useDeleteResource, useSaveResource } from './queries';
 import type { ResourceContext, SaveResourceVars } from './queries';
 import type { ResourceKind, ResourceRecord } from './types';
 import type { FieldErrors } from './forms';
+import { SourceDeleteAudio } from './SourceDeleteAudio';
 import { ResourceTable } from './ResourceTable';
 import { PageHeader } from '../components/PageHeader';
 import { Badge } from '../components/ui/badge';
@@ -306,6 +307,17 @@ export function CrudPage<View, Form, Field extends string>(
     setPendingDelete(null);
   };
 
+  const deleteActions = (blocked: boolean, saving = false): JSX.Element => (
+    <DialogFooter>
+      <Button variant="outline" disabled={saving} onClick={() => { setPendingDelete(null); }}>
+        <Trans>Cancel</Trans>
+      </Button>
+      <Button variant="destructive" disabled={remove.isPending || blocked} onClick={confirmDelete}>
+        <Trans>Delete</Trans>
+      </Button>
+    </DialogFooter>
+  );
+
   const hasErrors = Object.values(errors).some((code) => code !== undefined);
 
   return (
@@ -405,36 +417,33 @@ export function CrudPage<View, Form, Field extends string>(
               <Trans>Delete this resource?</Trans>
             </DialogTitle>
             <DialogDescription>
-              <Trans>
-                This permanently removes the stored resource. The running
-                engine is not affected until a new configuration is applied.
-              </Trans>
+              {props.kind === 'sources' ? (
+                <Trans>Deleting this source permanently removes it from the engine.</Trans>
+              ) : (
+                <Trans>
+                  This permanently removes the stored resource. The running
+                  engine is not affected until a new configuration is applied.
+                </Trans>
+              )}
             </DialogDescription>
           </DialogHeader>
           {pendingDelete !== null ? (
-            <p className="text-sm">
-              <span lang="" dir="auto" className="font-medium">
-                {props.rowName(pendingDelete)}
-              </span>
-            </p>
+            <>
+              <p className="text-sm">
+                <span lang="" dir="auto" className="font-medium">
+                  {props.rowName(pendingDelete)}
+                </span>
+              </p>
+              {props.kind === 'sources' ? (
+                <SourceDeleteAudio
+                  key={props.rowId(pendingDelete)}
+                  id={props.rowId(pendingDelete)}
+                  sources={props.list.map((item) => ({ id: props.rowId(item), name: props.rowName(item) }))}
+                  actions={deleteActions}
+                />
+              ) : deleteActions(false)}
+            </>
           ) : null}
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={(): void => {
-                setPendingDelete(null);
-              }}
-            >
-              <Trans>Cancel</Trans>
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={remove.isPending}
-              onClick={confirmDelete}
-            >
-              <Trans>Delete</Trans>
-            </Button>
-          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>
