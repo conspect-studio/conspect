@@ -40,6 +40,9 @@ struct Lease {
 }
 
 impl ReturnControl for Lease {
+    fn close_before_release(&self) -> Option<u64> {
+        self.lease.close_before_release()
+    }
     fn applied_tick(&self) -> Option<u64> {
         self.lease.applied_tick()
     }

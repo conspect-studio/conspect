@@ -44,6 +44,13 @@ pub struct ReturnLease {
 }
 
 impl ReturnLease {
+    pub(crate) fn close_before_release(&self) -> Option<u64> {
+        self.applied
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .err()
+            .and_then(|value| value.checked_sub(2))
+    }
+
     /// Tick at which the router accepted the swap, not a pixel acknowledgment.
     #[must_use]
     pub fn applied_tick(&self) -> Option<u64> {
@@ -144,11 +151,11 @@ impl OutputRouter {
         let Some(status) = cmd.applied.upgrade() else {
             return;
         };
-        let result = self.apply_return(&cmd, tick).unwrap_or(1);
-        if result != 1 {
+        if self.apply_return(&cmd, tick, &status).is_some() {
             self.active_returns.push(cmd);
+        } else {
+            let _ = status.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
         }
-        status.store(result, Ordering::Release);
     }
 
     // At most one entry per output. No allocation or inbox lock on a
@@ -210,7 +217,7 @@ impl OutputRouter {
         Some(())
     }
 
-    fn apply_return(&mut self, cmd: &Command, tick: u64) -> Option<u64> {
+    fn apply_return(&mut self, cmd: &Command, tick: u64, status: &AtomicU64) -> Option<()> {
         let success = tick.checked_add(2)?;
         self.check_return(cmd, &cmd.original)?;
         let feed = self
@@ -223,7 +230,11 @@ impl OutputRouter {
             return None;
         }
         cmd.request.activate_return(tick + 1)?;
-        self.refresh_layout_body(&cmd.request, tick)
-            .then_some(success)
+        self.refresh_layout_if(&cmd.request, tick, || {
+            status
+                .compare_exchange(0, success, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        })
+        .then_some(())
     }
 }

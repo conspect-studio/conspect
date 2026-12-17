@@ -744,6 +744,11 @@ pub trait ReturnOffer: Send {
 
 /// Held by the authorization controller. Drop to revoke.
 pub trait ReturnControl: Send + Sync {
+    /// Fence pending acceptance and report the final boundary tick. The
+    /// default is only for implementations with immutable acceptance.
+    fn close_before_release(&self) -> Option<u64> {
+        self.applied_tick()
+    }
     /// Boundary acceptance, not delivery confirmation.
     fn applied_tick(&self) -> Option<u64>;
     /// Rejected, retired, or no longer on the same run.

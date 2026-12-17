@@ -7257,6 +7257,10 @@ fn formatted_headroom_requires_fresh_contiguous_fast_work_on_this_landing() {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "exercise cancellation and acceptance against the same live wall fixture"
+)]
 fn formatted_control_offer_is_bound_to_the_reviewed_run_wall_and_history_cost() {
     use multiview_control::output_routing::{OutputRouting, ReturnRequest};
     let mut x = harness(2, 6, None);
@@ -7344,12 +7348,25 @@ fn formatted_control_offer_is_bound_to_the_reviewed_run_wall_and_history_cost() 
     let (_keys, epoch) = return_authority();
     assert!(offer.enqueue(epoch.clone()).is_none());
     slot.store(Some(handle));
+    let cancelled = adapter
+        .plan_return(req.clone())
+        .unwrap()
+        .enqueue(epoch.clone())
+        .unwrap();
+    assert_eq!(cancelled.close_before_release(), None);
+    // Simulate a paused registry between sampling final status and dropping
+    // its lease. The clock must not accept the queued command in this gap.
+    x.r.drain_return(t + 1);
+    assert_eq!(cancelled.applied_tick(), None);
+    assert!(cancelled.finished());
+    drop(cancelled);
     let lease = adapter.plan_return(req).unwrap().enqueue(epoch).unwrap();
     x.tick_layouts(t + 1, std::slice::from_ref(&bus));
     assert_eq!(lease.applied_tick(), Some(t + 1));
     assert!(!lease.finished());
     slot.store(None);
     assert!(lease.finished());
+    assert_eq!(lease.close_before_release(), Some(t + 1));
     drop(lease);
     x.tick_layouts(t + 2, std::slice::from_ref(&bus));
     assert!(x.h.snapshot().outputs[1].cells.layout.is_some());

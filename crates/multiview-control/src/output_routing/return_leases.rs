@@ -139,6 +139,7 @@ impl Registry {
         let lease = e.lease.as_ref()?;
         e.status.applied_tick = lease.applied_tick();
         if release || !e.epoch.current() || lease.finished() || e.created.elapsed() >= WATCHDOG {
+            e.status.applied_tick = lease.close_before_release();
             e.status.finished = true;
             e.released = Some(Instant::now());
             let retired = e.lease.take();

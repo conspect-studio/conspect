@@ -5236,6 +5236,15 @@ impl OutputRouter {
     /// random-access point (within the per-key force floor). `true` when the
     /// body changed.
     fn refresh_layout_body(&mut self, layout: &LayoutRef, tick: u64) -> bool {
+        self.refresh_layout_if(layout, tick, || true)
+    }
+
+    fn refresh_layout_if(
+        &mut self,
+        layout: &LayoutRef,
+        tick: u64,
+        commit: impl FnOnce() -> bool,
+    ) -> bool {
         let bus = PictureBus::Layout(layout.clone());
         // A layout is composed at the canvas (like Program; a non-canvas
         // output format converts on the key's worker), so its feed key has
@@ -5249,6 +5258,11 @@ impl OutputRouter {
             {
                 return false;
             }
+        }
+        // All fallible checks precede the acceptance point. Cancellation
+        // races only this decision, never a later status write.
+        if !commit() {
+            return false;
         }
         feed.bus = bus.clone();
         // An in-flight aux tick may still publish to the old feed. Change
