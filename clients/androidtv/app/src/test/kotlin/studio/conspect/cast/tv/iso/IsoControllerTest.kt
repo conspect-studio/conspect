@@ -15,6 +15,7 @@ class IsoControllerTest {
     private val main = ArrayDeque<Runnable>()
     private val timers = ArrayDeque<Runnable>()
     private var free = 200L * 1024 * 1024
+    private var clock = 42L
     private var allowed = true
     private var visible = true
     private var valid = true
@@ -28,17 +29,46 @@ class IsoControllerTest {
         }
     }
     private val controller by lazy {
-        IsoController({ store }, { free }, { allowed }, { 42L }, { disk.add(it) }, { main.add(it) },
+        IsoController({ store }, { free }, { allowed }, { clock }, { disk.add(it) }, { main.add(it) },
             { timers.add(it) }) { options, started, finished ->
             val session = Session(options, started, finished)
             sessions.add(session)
-            IsoStop { session.request = it }
+            object : IsoStop {
+                override fun request(reason: IsoReason) { session.request = reason }
+                override fun latestPeak() = 345
+            }
         }
     }
     private fun drain() {
         while (main.isNotEmpty() || disk.isNotEmpty()) (main.poll() ?: disk.remove()).run()
     }
     private fun start() = controller.start("0", true, { visible })
+
+    @Test fun liveTelemetryIsScopedToTakeAndExpiresWithoutWatchUpdates() {
+        start()
+        drain()
+        assertNull(controller.latestPeak())
+        sessions.single().started()
+        assertEquals(345, controller.latestPeak())
+        assertNull(controller.freshFreeBytes())
+        timers.remove().run()
+        drain()
+        assertEquals(free, controller.freshFreeBytes())
+        clock += 4000
+        assertNull(controller.freshFreeBytes())
+        allowed = false
+        assertNull(controller.latestPeak())
+        allowed = true
+        controller.stop()
+        assertNull(controller.latestPeak())
+        sessions.single().finish()
+        drain()
+        controller.start("0", false, { visible })
+        drain()
+        sessions.last().started()
+        assertNull(controller.latestPeak())
+        assertNull(controller.freshFreeBytes())
+    }
 
     @Test fun startupRecoveryRunsOnceAndLibraryFailureRestoresIdleState() {
         val pending = store.reserve(true, 1)

@@ -38,7 +38,10 @@ internal class IsoStart(
     val preview: Surface?,
 )
 
-internal fun interface IsoStop { fun request(reason: IsoReason) }
+internal fun interface IsoStop {
+    fun request(reason: IsoReason)
+    fun latestPeak(): Int? = null
+}
 
 /** Main-thread API. The process owns the disk queue and recorder, never an Activity. */
 internal class IsoController(
@@ -77,8 +80,9 @@ internal class IsoController(
                     app, options.cameraId, options.output, options.isForeground, options.microphone,
                     onStarted = started, preview = options.preview, onFinished = finished,
                 )
-                IsoStop { reason ->
-                    when (reason) {
+                object : IsoStop {
+                    override fun latestPeak() = recorder.latestPeak()
+                    override fun request(reason: IsoReason) = when (reason) {
                         IsoReason.STOPPED -> recorder.stop()
                         IsoReason.CANCELLED -> recorder.cancel()
                         IsoReason.PERMISSION_LOST -> recorder.permissionsChanged()
@@ -100,6 +104,8 @@ internal class IsoController(
         var recorder: IsoStop? = null
         var requested: IsoReason? = null
         var lowSpace = false
+        var freeBytes: Long? = null
+        var observedAt = 0L
         var disposing = false
     }
     private var session: Session? = null
@@ -109,6 +115,15 @@ internal class IsoController(
             observers.toList().forEach { if (state === value && it in observers) it(value) }
         }
     val busy get() = state.busy
+
+    // Read-only telemetry: no observer churn, camera calls or disk access on the UI thread.
+    fun latestPeak(): Int? = if (state.recording && state.microphone && permitted(true)) {
+        session?.recorder?.latestPeak()
+    } else null
+
+    fun freshFreeBytes(): Long? = session?.takeIf {
+        state.recording && now() - it.observedAt in 0..3000L
+    }?.freeBytes
 
     fun observe(listener: (IsoState) -> Unit): () -> Unit {
         observers.add(listener)
@@ -189,8 +204,11 @@ internal class IsoController(
     private fun watch(current: Session) {
         later.execute {
             if (!current.take.enabled()) return@execute
+            val observedAt = now()
             io({ usableBytes() }) { result ->
                 if (!current.take.enabled()) return@io
+                current.observedAt = observedAt
+                current.freeBytes = result.getOrNull()
                 if (result.getOrDefault(0) <= IsoCapacity.STOP_AT) {
                     current.lowSpace = true
                     stop()

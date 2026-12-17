@@ -118,6 +118,7 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
     fun cancel() = camera.cancel()
     fun foregroundLost() = camera.foregroundLost()
     fun permissionsChanged() = camera.permissionsChanged()
+    internal fun latestPeak() = camera.latestPeak()
 }
 
 private val cameraGate = CameraGate()
@@ -179,11 +180,14 @@ private class CameraRun(
     private val main = Handler(Looper.getMainLooper())
     private val relay = DeviceRelay(worker)
     private val requested = AtomicReference<IsoReason?>(null)
+    private val meter = RecorderPeak(microphone && output != null)
+    fun latestPeak() = if (requested.get() == null) meter.latest(android.os.SystemClock.elapsedRealtime()) else null
     private val capture = PlatformCapture()
     private val take = IsoTake(
         capture, ::denied,
         started = { main.post { if (requested.get() == null) onStarted() } },
         finished = { reason, finalized ->
+            meter.stop()
             requested.compareAndSet(null, reason)
             capture.finishLive()
             relay.receiver = null
@@ -196,6 +200,7 @@ private class CameraRun(
     private val watch = object : Runnable {
         override fun run() {
             take.checkAccess()
+            if (microphone) capture.pollPeak()
             if (live != null && !live.surface.isValid) live.stop()
             if (requested.get() == null) worker.postDelayed(this, 250)
         }
@@ -379,8 +384,17 @@ private class CameraRun(
             val route = liveRoute
             if (route == null) repeatTo(targets) else route.start()
             check(denied() == null)
-            if (output != null) checkNotNull(recorder).start()
+            if (output != null) {
+                checkNotNull(recorder).start()
+                meter.start()
+            }
             live?.activate()
+        }
+
+        fun pollPeak() {
+            meter.poll(android.os.SystemClock.elapsedRealtime(), denied() == null) {
+                checkNotNull(recorder).maxAmplitude
+            }
         }
 
         fun detachLive() {
@@ -403,6 +417,7 @@ private class CameraRun(
         }
 
         override fun stopRepeating() {
+            meter.stop()
             live?.retire()
             if (repeating) session?.stopRepeating()
         }
@@ -412,6 +427,7 @@ private class CameraRun(
         }
 
         override fun release() {
+            meter.stop()
             targets = emptyList()
             val media = recorder
             recorder = null

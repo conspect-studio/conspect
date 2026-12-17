@@ -36,6 +36,35 @@ class IsoActivityTest {
 
     @Test fun phoneSetupKeepsOriginalGutters() = checkSetupColumn(390, 350)
 
+    @Test @Config(qualifiers = "w320dp-h640dp-port")
+    fun narrowDisplayPinsTimerAndStopOutsideScrollingDetails() {
+        val lifecycle = Robolectric.buildActivity(IsoActivity::class.java).setup()
+        val activity = lifecycle.get()
+        val views = IsoViews(activity, split = true)
+        val (label, clock) = views.recordingBanner()
+        (clock.parent as View).visibility = View.VISIBLE
+        clock.text = "00:03:24"
+        repeat(30) { views.text(views.details, "Large text details", size = 32) }
+        views.primary("Start recording") {}
+        views.show()
+        val stop = views.primary("Stop recording", color = RED) {}
+        val root = activity.findViewById<ViewGroup>(android.R.id.content)!!
+        val width = views.dp(320)
+        val height = views.dp(640)
+        root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+        root.layout(0, 0, width, height)
+        val scroll = activity.all().filterIsInstance<android.widget.ScrollView>().single()
+        fun View.y() = IntArray(2).also { getLocationInWindow(it) }[1]
+        val positions = listOf(label.y(), clock.y(), stop.y())
+        assertTrue(clock.y() + clock.height <= scroll.y())
+        assertTrue(scroll.y() + scroll.height <= stop.y())
+        scroll.scrollTo(0, height)
+        assertTrue(scroll.scrollY > 0)
+        assertEquals(positions, listOf(label.y(), clock.y(), stop.y()))
+        lifecycle.pause().stop().destroy()
+    }
+
     private fun checkSetupColumn(windowDp: Int, controlDp: Int) {
         val lifecycle = Robolectric.buildActivity(IsoActivity::class.java).setup()
         val activity = lifecycle.get()
