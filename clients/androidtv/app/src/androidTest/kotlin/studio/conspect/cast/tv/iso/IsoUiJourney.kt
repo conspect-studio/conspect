@@ -106,6 +106,7 @@ internal class IsoUiJourney {
             await(IsoLibraryActivity::class.java) { _, views ->
                 views.filterIsInstance<PlayerView>().singleOrNull()?.player?.isPlaying == false
             }
+            stage("destination")
             val picker = IsoDocumentPicker(clip.id, file)
             val export = context.getString(R.string.iso_library_export)
             stage("export")

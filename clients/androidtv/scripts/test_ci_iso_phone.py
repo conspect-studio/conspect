@@ -90,7 +90,7 @@ class IsoPhoneTests(unittest.TestCase):
         def event(field, value):
             return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
         stages = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'detail', 'play', 'render',
-                  'progress', 'pause', 'export', 'picker', 'cancel', 'retry', 'save-copy', 'verify-copy',
+                  'progress', 'pause', 'destination', 'export', 'picker', 'cancel', 'retry', 'save-copy', 'verify-copy',
                   'decode-copy', 'delete', 'confirm', 'empty', 'retained-copy']
         body = ''.join(event('iso_stage', stage) for stage in stages)
         result = event('iso_result', 'UI_DELETED,false,3456000,720x1280')

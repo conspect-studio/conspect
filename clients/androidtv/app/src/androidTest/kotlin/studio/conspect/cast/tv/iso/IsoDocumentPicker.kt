@@ -78,8 +78,10 @@ internal class IsoDocumentPicker(id: String, source: File) {
     fun requireNoCopy() {
         // UiAutomation executes an argv, not a shell expression. Inspect only the disposable
         // AVD's Download directory. Never log entries or accept a name collision.
-        val entries = shell("ls -1a /sdcard/Download").bufferedReader().use { it.readLines() }
-        check("." in entries && ".." in entries && entries.none { it.equals(name, ignoreCase = true) })
+        val directory = shell("ls -d /sdcard/Download").bufferedReader().use { it.readLine() }
+        check(directory == "/sdcard/Download")
+        val entries = shell("ls -1 /sdcard/Download").bufferedReader().use { it.readLines() }
+        check(entries.none { it.equals(name, ignoreCase = true) })
     }
 
     fun readVerifiedCopy(): File {

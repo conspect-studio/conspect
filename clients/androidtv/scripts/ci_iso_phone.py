@@ -71,7 +71,7 @@ def parse_takes(output: str, audio: bool, reasons: list[str], extra_statuses: in
 
 
 UI_STAGES = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'detail', 'play', 'render',
-             'progress', 'pause', 'export', 'picker', 'cancel', 'retry', 'save-copy', 'verify-copy',
+             'progress', 'pause', 'destination', 'export', 'picker', 'cancel', 'retry', 'save-copy', 'verify-copy',
              'decode-copy', 'delete', 'confirm', 'empty', 'retained-copy']
 
 
