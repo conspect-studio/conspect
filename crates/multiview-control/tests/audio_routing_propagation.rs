@@ -90,6 +90,58 @@ gain_db = 0.0
 mute = false
 "##;
 
+/// The production-shaped source-removal case: `msnow` feeds the `us-fox`
+/// discrete track, the output keeps its `en-x-msnow` slot, and an unrelated
+/// `msnow-us-sd` source is referenced by a layout. A source delete must not
+/// silently substitute/rewrite any of those relationships.
+const MSNOW_BOOT: &str = r##"schema_version = 1
+[canvas]
+width = 64
+height = 64
+fps = "25/1"
+pixel_format = "nv12"
+background = "#101014"
+[canvas.color]
+profile = "sdr-bt709-limited"
+[layout]
+kind = "grid"
+columns = ["1fr"]
+rows = ["1fr"]
+areas = ["a"]
+[[sources]]
+id = "msnow"
+kind = "bars"
+[[sources]]
+id = "msnow-us-sd"
+kind = "bars"
+[[cells]]
+id = "cell_a"
+area = "a"
+[cells.source]
+input_id = "msnow-us-sd"
+[[outputs]]
+kind = "hls"
+path = "/tmp/msnow-remove.m3u8"
+codec = "mpeg2video"
+segment_ms = 1000
+[[outputs.slots.audio]]
+[[outputs.slots.audio]]
+track = "us-fox"
+language = "en-x-msnow"
+name = "MS NOW"
+[audio]
+sample_rate_hz = 48000
+[[audio.routes]]
+input_id = "msnow"
+channels = { kind = "stereo" }
+target_track = "us-fox"
+language = "eng"
+title = "MS Now"
+include_in_program_bus = false
+gain_db = 0.0
+mute = false
+"##;
+
 /// Build a router wired with a real `BootModel` (so the atomic desired-state
 /// commit path runs) and the `BOOT` document seeded as both Loaded and
 /// Running. Returns the router and the boot file path (for reading back
@@ -98,6 +150,92 @@ mute = false
 /// the process exits after the suite).
 fn harness_with_boot() -> (Router, std::path::PathBuf) {
     harness_with_doc(BOOT)
+}
+
+/// Remove a source only after an explicit audio-route re-point. The failed
+/// first DELETE proves cross-reference validation is retained and atomic; the
+/// successful sequence proves the existing audio API is sufficient and that
+/// source deletion preserves output-track topology and unrelated layout usage.
+#[tokio::test]
+async fn source_referenced_by_audio_route_requires_explicit_repoint_before_delete() {
+    let (router, boot_path) = harness_with_doc(MSNOW_BOOT);
+
+    let source = send(&router, get("/api/v1/sources/msnow", ADMIN_TOKEN)).await;
+    assert_eq!(source.status(), StatusCode::OK);
+    let source_etag = etag(&source).unwrap();
+    let audio = send(&router, get("/api/v1/audio-routing", ADMIN_TOKEN)).await;
+    assert_eq!(audio.status(), StatusCode::OK);
+    let audio_etag = etag(&audio).unwrap();
+    let audio_body = body_json(audio).await;
+
+    let blocked = send(
+        &router,
+        support::delete_if_match("/api/v1/sources/msnow", ADMIN_TOKEN, Some(&source_etag)),
+    )
+    .await;
+    assert_eq!(blocked.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        send(&router, get("/api/v1/sources/msnow", ADMIN_TOKEN))
+            .await
+            .status(),
+        StatusCode::OK,
+        "rejected delete must not remove source"
+    );
+    assert!(load_desired(&boot_path).unwrap().is_none());
+
+    let mut routing = audio_body["routing"].clone();
+    let route = routing["routes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|route| route["input_id"] == "msnow")
+        .unwrap();
+    route["input_id"] = json!("msnow-us-sd");
+    let updated = send(
+        &router,
+        put_json(
+            "/api/v1/audio-routing",
+            ADMIN_TOKEN,
+            Some(&audio_etag),
+            &routing,
+        ),
+    )
+    .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+
+    let source = send(&router, get("/api/v1/sources/msnow", ADMIN_TOKEN)).await;
+    let source_etag = etag(&source).unwrap();
+    let deleted = send(
+        &router,
+        support::delete_if_match("/api/v1/sources/msnow", ADMIN_TOKEN, Some(&source_etag)),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+    let desired = load_desired(&boot_path).unwrap().unwrap();
+    assert!(!desired
+        .config
+        .sources
+        .iter()
+        .any(|source| source.id == "msnow"));
+    assert!(desired
+        .config
+        .sources
+        .iter()
+        .any(|source| source.id == "msnow-us-sd"));
+    let audio = desired.config.audio.as_ref().unwrap();
+    assert_eq!(audio.routes[0].input_id, "msnow-us-sd");
+    assert_eq!(audio.routes[0].target_track.as_deref(), Some("us-fox"));
+    let slots = desired.config.outputs[0].slots().unwrap();
+    assert_eq!(slots.audio[1].track.as_deref(), Some("us-fox"));
+    assert_eq!(slots.audio[1].language.as_deref(), Some("en-x-msnow"));
+    assert_eq!(slots.audio[1].name.as_deref(), Some("MS NOW"));
+    assert_eq!(
+        desired.config.cells[0].source.input_id.as_deref(),
+        Some("msnow-us-sd")
+    );
+    let resumed = load_desired(&boot_path).unwrap().unwrap();
+    resumed.config.validate().unwrap();
 }
 
 fn harness_with_doc(doc: &str) -> (Router, std::path::PathBuf) {
