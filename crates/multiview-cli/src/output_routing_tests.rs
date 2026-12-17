@@ -136,6 +136,10 @@ fn history_plan_charges_shared_formatted_pool_once_until_readers_release() {
     };
     let bytes = 64 * 32 * 3 / 2 * 4;
     let room = crate::routing_aux::MAX_HISTORY_BYTES - bytes;
+    assert!(snapshot.outputs[0].formatted.1.is_some());
+    assert!(snapshot.outputs[1].formatted.1.is_some());
+    assert!(Arc::ptr_eq(&x.h.formatted_history, &x.r.formatted_history));
+    assert_eq!(x.h.formatted_history.used(), 0);
     let a = snapshot.outputs[0]
         .formatted
         .subscribe_delay(format, 2, bytes)
@@ -144,6 +148,7 @@ fn history_plan_charges_shared_formatted_pool_once_until_readers_release() {
         .formatted
         .subscribe_delay(format, 2, bytes)
         .unwrap();
+    assert_eq!(x.h.formatted_history.used(), bytes);
     assert!(x.h.history_take_fits(&[("wall", room)]));
     assert!(!x.h.history_take_fits(&[("wall", room + 1)]));
     meter.record(&BakedTick {
@@ -152,8 +157,10 @@ fn history_plan_charges_shared_formatted_pool_once_until_readers_release() {
     });
     let held = b.at(72).unwrap();
     drop((a, b, meter));
+    assert_eq!(x.h.formatted_history.used(), bytes);
     assert!(!x.h.history_take_fits(&[("wall", room + 1)]));
     drop(held);
+    assert_eq!(x.h.formatted_history.used(), 0);
     assert!(x.h.history_take_fits(&[("wall", room + 1)]));
 }
 
