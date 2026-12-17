@@ -1,6 +1,7 @@
 package studio.conspect.cast.tv.iso.camera
 
 import android.Manifest.permission.CAMERA
+import studio.conspect.cast.tv.iso.IsoCapacity
 import android.Manifest.permission.RECORD_AUDIO
 import android.annotation.SuppressLint
 import android.app.KeyguardManager
@@ -12,6 +13,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
@@ -43,7 +46,7 @@ class LocalIsoPreview private constructor(private val camera: CameraRun) {
             onStarted: () -> Unit = {},
             onFinished: (IsoReason) -> Unit,
         ): LocalIsoPreview = LocalIsoPreview(
-            CameraRun(context.applicationContext, cameraId, null, isForeground, false, preview, onStarted) {
+            CameraRun(context.applicationContext, cameraId, null, isForeground, false, preview, null, onStarted) {
                 reason, _ -> onFinished(reason)
             }.apply { begin() },
         )
@@ -85,16 +88,37 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
             preview: Surface? = null,
             onFinished: (IsoResult) -> Unit,
         ): LocalIsoRecorder = LocalIsoRecorder(
-            CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, onStarted) {
+            CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, null, onStarted) {
                 reason, finalized -> onFinished(IsoResult(output, reason, finalized))
             }.apply { begin() },
         )
+
+        /** Separate opt-in for the same local action. Never attach to an existing take. */
+        internal fun startFromLocalAction(
+            context: Context,
+            cameraId: String,
+            output: File,
+            isForeground: () -> Boolean,
+            live: LocalLiveVideo,
+            microphone: Boolean = false,
+            onStarted: () -> Unit = {},
+            preview: Surface? = null,
+            onFinished: (IsoResult) -> Unit,
+        ): LocalIsoRecorder {
+            live.claim()
+            return LocalIsoRecorder(
+                CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, live, onStarted) {
+                    reason, finalized -> onFinished(IsoResult(output, reason, finalized))
+                }.apply { begin() },
+            )
+        }
     }
 
     fun stop() = camera.stop()
     fun cancel() = camera.cancel()
     fun foregroundLost() = camera.foregroundLost()
     fun permissionsChanged() = camera.permissionsChanged()
+    internal fun latestPeak() = camera.latestPeak()
 }
 
 private val cameraGate = CameraGate()
@@ -135,12 +159,14 @@ private class CameraRun(
     private val isForeground: () -> Boolean,
     private val microphone: Boolean,
     private val preview: Surface?,
+    private val live: LocalLiveVideo?,
     onStarted: () -> Unit,
     onFinished: (IsoReason, Boolean) -> Unit,
 ) {
     fun begin() {
         // Do not redeem a background or denied action if access changes before dispatch.
-        val initial = denied()
+        val initial = denied() ?: if (live?.revoked == true) IsoReason.ERROR else null
+        live?.bind { worker.post { capture.detachLive() } }
         worker.post {
             if (initial != null) take.end(initial) else {
                 worker.postDelayed(watch, 250)
@@ -154,11 +180,16 @@ private class CameraRun(
     private val main = Handler(Looper.getMainLooper())
     private val relay = DeviceRelay(worker)
     private val requested = AtomicReference<IsoReason?>(null)
+    private val meter = RecorderPeak(microphone && output != null)
+    fun latestPeak() = if (requested.get() == null) meter.latest(android.os.SystemClock.elapsedRealtime()) else null
+    private val capture = PlatformCapture()
     private val take = IsoTake(
-        PlatformCapture(), ::denied,
+        capture, ::denied,
         started = { main.post { if (requested.get() == null) onStarted() } },
         finished = { reason, finalized ->
+            meter.stop()
             requested.compareAndSet(null, reason)
+            capture.finishLive()
             relay.receiver = null
             thread.quitSafely()
             main.post { onFinished(reason, finalized) }
@@ -169,6 +200,8 @@ private class CameraRun(
     private val watch = object : Runnable {
         override fun run() {
             take.checkAccess()
+            if (microphone) capture.pollPeak()
+            if (live != null && !live.surface.isValid) live.stop()
             if (requested.get() == null) worker.postDelayed(this, 250)
         }
     }
@@ -179,6 +212,7 @@ private class CameraRun(
     fun permissionsChanged() { denied()?.let(::request) }
 
     private fun request(reason: IsoReason) {
+        live?.retire()
         if (requested.compareAndSet(null, reason)) worker.post { take.end(reason) }
     }
 
@@ -198,6 +232,9 @@ private class CameraRun(
         private lateinit var device: CameraDevice
         private var session: CameraCaptureSession? = null
         private var repeating = false
+        private var liveRoute: LiveRoute<Surface>? = null
+        private var detaching = false
+        private var deviceClosed = false
         private var recorder: MediaRecorder? = null
         private var surface: Surface? = null
         private var targets = emptyList<Surface>()
@@ -215,7 +252,10 @@ private class CameraRun(
                 take.opened(failed = true)
             }
             override fun onError(camera: CameraDevice, error: Int) = onDisconnected(camera)
-            override fun onClosed(camera: CameraDevice) = take.closed()
+            override fun onClosed(camera: CameraDevice) {
+                deviceClosed = true
+                take.closed()
+            }
         }
 
         private val sessionCallback = object : CameraCaptureSession.StateCallback() {
@@ -236,6 +276,7 @@ private class CameraRun(
         // The guard checks current runtime grants again immediately before every sensor operation.
         @SuppressLint("MissingPermission")
         override fun open() {
+            if (live != null) require(!live.revoked && live.surface.isValid && live.surface !== preview)
             output?.canonicalFile?.let { path ->
                 require(path.extension == "mp4" && path.isFile && path.length() == 0L)
                 require(listOf(context.noBackupFilesDir, context.filesDir).any {
@@ -257,6 +298,22 @@ private class CameraRun(
         @Suppress("DEPRECATION") // Camera2 list/Handler and MediaRecorder() for API 23.
         override fun configure() {
             targets = captureTargets(preview, output, ::prepareRecorder)
+            if (live != null) {
+                require(!live.revoked && live.surface.isValid)
+                liveRoute = LiveRoute(targets, live.surface, ::repeatTo) { drained ->
+                    live.retire()
+                    main.post { live.onDetached(drained) }
+                }
+                targets = targets + live.surface
+                require(liveCombinationAllowed(targets.size, Build.VERSION.SDK_INT) {
+                    Build.VERSION.SDK_INT >= 29 && device.isSessionConfigurationSupported(
+                        SessionConfiguration(
+                            SessionConfiguration.SESSION_REGULAR, targets.map(::OutputConfiguration),
+                            { task -> worker.post(task) }, sessionCallback,
+                        ),
+                    )
+                })
+            }
             check(denied() == null)
             device.createCaptureSession(targets, sessionCallback, worker)
         }
@@ -277,12 +334,12 @@ private class CameraRun(
             media.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
             media.setVideoSize(size.width, size.height)
             media.setVideoFrameRate(fps.upper)
-            media.setVideoEncodingBitRate(5_000_000)
+            media.setVideoEncodingBitRate(IsoCapacity.VIDEO_BITS)
             media.setOrientationHint(orientation)
             if (microphone) {
                 media.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 media.setAudioSamplingRate(48_000)
-                media.setAudioEncodingBitRate(128_000)
+                media.setAudioEncodingBitRate(IsoCapacity.AUDIO_BITS)
             }
             // No create/truncate flags: a lost reservation must not silently become a new file.
             ParcelFileDescriptor.open(output, ParcelFileDescriptor.MODE_READ_WRITE).use {
@@ -294,20 +351,74 @@ private class CameraRun(
             return media.surface.also { surface = it }
         }
 
-        override fun start() {
+        private val liveCallback = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureSequenceCompleted(s: CameraCaptureSession, id: Int, frameNumber: Long) = ended(s, id)
+            override fun onCaptureSequenceAborted(s: CameraCaptureSession, id: Int) = ended(s, id)
+            private fun ended(s: CameraCaptureSession, id: Int) {
+                if (session !== s || requested.get() != null) return
+                live?.retire()
+                liveRoute?.sequenceEnded(id)
+                if (!detaching) detachLive()
+            }
+
+            override fun onCaptureBufferLost(s: CameraCaptureSession, r: CaptureRequest, target: Surface, frameNumber: Long) {
+                if (session === s && target === live?.surface) live.stop()
+            }
+        }
+
+        private fun repeatTo(outputs: List<Surface>): Int {
             val template = if (output == null) CameraDevice.TEMPLATE_PREVIEW else CameraDevice.TEMPLATE_RECORD
             val request = device.createCaptureRequest(template).apply {
-                targets.forEach { addTarget(it) }
+                outputs.forEach { addTarget(it) }
                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
             }.build()
             check(denied() == null)
-            checkNotNull(session).setRepeatingRequest(request, null, worker)
+            val withLive = live != null && live.surface in outputs
+            if (withLive) check(!live.revoked && live.surface.isValid)
+            val id = checkNotNull(session).setRepeatingRequest(request, if (withLive) liveCallback else null, worker)
             repeating = true
+            return id
+        }
+
+        override fun start() {
+            val route = liveRoute
+            if (route == null) repeatTo(targets) else route.start()
             check(denied() == null)
-            if (output != null) checkNotNull(recorder).start()
+            if (output != null) {
+                checkNotNull(recorder).start()
+                meter.start()
+            }
+            live?.activate()
+        }
+
+        fun pollPeak() {
+            meter.poll(android.os.SystemClock.elapsedRealtime(), denied() == null) {
+                checkNotNull(recorder).maxAmplitude
+            }
+        }
+
+        fun detachLive() {
+            val route = liveRoute ?: return
+            if (session == null || requested.get() != null) return
+            if (!detaching) {
+                detaching = true
+                worker.postDelayed({ route.timeout() }, 2_000)
+            }
+            route.detach()
+            if (route.needsRetry) worker.postDelayed({ detachLive() }, 50)
+        }
+
+        fun finishLive() {
+            val sink = live ?: return
+            sink.retire()
+            val route = liveRoute
+            if (route == null) main.post { sink.onDetached(true) }
+            else if (deviceClosed) route.closed() else route.timeout()
         }
 
         override fun stopRepeating() {
+            meter.stop()
+            live?.retire()
             if (repeating) session?.stopRepeating()
         }
 
@@ -316,6 +427,7 @@ private class CameraRun(
         }
 
         override fun release() {
+            meter.stop()
             targets = emptyList()
             val media = recorder
             recorder = null

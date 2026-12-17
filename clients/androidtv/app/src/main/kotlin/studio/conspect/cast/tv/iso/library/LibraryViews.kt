@@ -18,6 +18,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import studio.conspect.cast.tv.R.string as S
+import studio.conspect.cast.tv.iso.store.IsoClipStore.Status
 import kotlin.math.roundToInt
 
 internal val ink = 0xff0b0d11.toInt()
@@ -28,6 +29,24 @@ internal val blue = 0xff6aa6ff.toInt()
 internal val amber = 0xffffbf51.toInt()
 internal val green = 0xff3dd68c.toInt()
 internal val red = 0xffff7b7b.toInt()
+
+internal enum class Outcome(val label: Int, val reason: Int?, val color: Int) {
+    SAVED(S.iso_library_saved, null, green),
+    LOW_SPACE(S.iso_library_low, S.iso_library_low_reason, amber),
+    INTERRUPTED(S.iso_library_interrupted, S.iso_library_interrupted_reason, amber),
+    RECOVERED(S.iso_library_recovered, S.iso_library_recovered_reason, amber),
+    UNKNOWN(S.iso_library_unknown, S.iso_library_unknown_reason, amber),
+    UNPLAYABLE(S.iso_library_incomplete, S.iso_library_reason, red),
+}
+
+internal val LibraryRow.outcome get() = when (clip?.status) {
+    Status.COMPLETE -> Outcome.SAVED
+    Status.LOW_SPACE -> Outcome.LOW_SPACE
+    Status.INTERRUPTED -> Outcome.INTERRUPTED
+    Status.RECOVERED -> Outcome.RECOVERED
+    Status.UNKNOWN -> Outcome.UNKNOWN
+    null -> Outcome.UNPLAYABLE
+}
 
 internal class LibraryViews(private val host: Activity) {
     fun dp(value: Int) = (value * host.resources.displayMetrics.density).roundToInt()
@@ -92,20 +111,39 @@ internal class LibraryViews(private val host: Activity) {
         pad(12)
     }
 
-    fun confirm(title: String, source: View, remove: () -> Unit): Dialog {
+    fun status(outcome: Outcome, size: Int) = text(host.getString(outcome.label), size, outcome.color, true).apply {
+        if (outcome != Outcome.SAVED) {
+            val icon = host.getDrawable(android.R.drawable.ic_dialog_alert)?.mutate()
+            icon?.setTint(outcome.color)
+            icon?.setBounds(0, 0, dp(size + 4), dp(size + 4))
+            setCompoundDrawablesRelative(icon, null, null, null)
+            compoundDrawablePadding = dp(8)
+        }
+    }
+
+    fun confirm(title: String, source: View, export: Outcome? = null, proceed: () -> Unit): Dialog {
         val dialog = Dialog(host)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        val cancel = button(S.iso_library_cancel, blue) { dialog.cancel() }
-        val delete = button(S.iso_library_permanent, red) {
+        val cancel = button(S.iso_library_cancel, if (export == null) blue else ink) { dialog.cancel() }
+        val action = button(if (export == null) S.iso_library_permanent else S.iso_library_choose,
+            if (export == null) red else blue) {
             dialog.dismiss()
-            remove()
+            proceed()
         }
         dialog.setContentView(scroll(column(20).apply {
             background = shape(card, 24)
-            item(text(host.getString(S.iso_library_confirm, title), 24, white, true), 0)
-            item(text(host.getString(S.iso_library_explain), 17))
+            if (export == null) {
+                item(text(host.getString(S.iso_library_confirm, title), 24, white, true), 0)
+                item(text(host.getString(S.iso_library_explain), 17))
+            } else {
+                item(text(host.getString(S.iso_library_confirm_export), 24, white, true), 0)
+                item(text(title, 17, white, true))
+                item(status(export, 18))
+                item(text(host.getString(requireNotNull(export.reason)), 16, white))
+                item(text(host.getString(S.iso_library_available)))
+            }
             item(cancel, 20)
-            item(delete)
+            item(action)
         }))
         dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         dialog.setOnCancelListener { source.restoreFocus() }
@@ -113,7 +151,7 @@ internal class LibraryViews(private val host: Activity) {
             when (code) {
                 KeyEvent.KEYCODE_TAB -> {
                     if (event.action == KeyEvent.ACTION_DOWN) {
-                        (if (cancel.hasFocus()) delete else cancel).restoreFocus()
+                        (if (cancel.hasFocus()) action else cancel).restoreFocus()
                     }
                     true
                 }

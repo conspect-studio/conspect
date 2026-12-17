@@ -148,9 +148,28 @@ internal class IsoViews(private val host: Activity, split: Boolean = false) {
             setOnClickListener { action() }
         }, gap, weight)
 
+    /** The timer and Stop live outside the scrolling preview and details, even at large type. */
+    fun recordingBanner(): Pair<TextView, TextView> {
+        val bar = box(large || (wide && config.screenWidthDp < 880)).apply {
+            background = shape(0xff301a21.toInt(), 0xff301a21.toInt())
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        actions.addView(bar, 0, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+            setMargins(dp(20), dp(12), dp(20), 0)
+        })
+        val label = text(bar, "●  Recording", RED, 17, true, 0,
+            if (bar.orientation == LinearLayout.HORIZONTAL) 1f else 0f)
+        val time = text(bar, "", WHITE, if (large) 20 else 24, true, 0)
+        time.fontFeatureSettings = "tnum"
+        bar.visibility = View.GONE
+        return label to time
+    }
+
+    private var primaryButton: Button? = null
     fun primary(label: String, enabled: Boolean = true, color: Int = BLUE, action: () -> Unit): Button {
-        if (actions.childCount > 1) actions.removeViewAt(1)
+        primaryButton?.let(actions::removeView)
         val button = button(actions, label, color, enabled, 0, action = action)
+        primaryButton = button
         (button.layoutParams as LayoutParams).setMargins(dp(20), dp(6), dp(20), dp(16))
         if (enabled && !root.isInTouchMode) button.requestFocus()
         return button

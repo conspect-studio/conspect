@@ -38,7 +38,10 @@ internal class IsoStart(
     val preview: Surface?,
 )
 
-internal fun interface IsoStop { fun request(reason: IsoReason) }
+internal fun interface IsoStop {
+    fun request(reason: IsoReason)
+    fun latestPeak(): Int? = null
+}
 
 /** Main-thread API. The process owns the disk queue and recorder, never an Activity. */
 internal class IsoController(
@@ -52,9 +55,6 @@ internal class IsoController(
     private val record: (IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop,
 ) {
     companion object {
-        private const val RESERVE = 64L * 1024 * 1024
-        // At 5 Mbps AVC + 128 kbps AAC this leaves several seconds to stop and flush.
-        private const val HEADROOM = 8L * 1024 * 1024
         private var instance: IsoController? = null
 
         @Synchronized fun get(context: Context): IsoController = instance ?: create(context.applicationContext)
@@ -64,7 +64,7 @@ internal class IsoController(
             val handler = Handler(Looper.getMainLooper())
             return IsoController(
                 openStore = {
-                    IsoClipStore(app.noBackupFilesDir, reserveBytes = RESERVE) { file, mic ->
+                    IsoClipStore(app.noBackupFilesDir, reserveBytes = IsoCapacity.RESERVE) { file, mic ->
                         IsoClipProbe.inspect(file, mic) != null
                     }
                 },
@@ -80,8 +80,9 @@ internal class IsoController(
                     app, options.cameraId, options.output, options.isForeground, options.microphone,
                     onStarted = started, preview = options.preview, onFinished = finished,
                 )
-                IsoStop { reason ->
-                    when (reason) {
+                object : IsoStop {
+                    override fun latestPeak() = recorder.latestPeak()
+                    override fun request(reason: IsoReason) = when (reason) {
                         IsoReason.STOPPED -> recorder.stop()
                         IsoReason.CANCELLED -> recorder.cancel()
                         IsoReason.PERMISSION_LOST -> recorder.permissionsChanged()
@@ -103,6 +104,8 @@ internal class IsoController(
         var recorder: IsoStop? = null
         var requested: IsoReason? = null
         var lowSpace = false
+        var freeBytes: Long? = null
+        var observedAt = 0L
         var disposing = false
     }
     private var session: Session? = null
@@ -112,6 +115,15 @@ internal class IsoController(
             observers.toList().forEach { if (state === value && it in observers) it(value) }
         }
     val busy get() = state.busy
+
+    // Read-only telemetry: no observer churn, camera calls or disk access on the UI thread.
+    fun latestPeak(): Int? = if (state.recording && state.microphone && permitted(true)) {
+        session?.recorder?.latestPeak()
+    } else null
+
+    fun freshFreeBytes(): Long? = session?.takeIf {
+        state.recording && now() - it.observedAt in 0..3000L
+    }?.freeBytes
 
     fun observe(listener: (IsoState) -> Unit): () -> Unit {
         observers.add(listener)
@@ -147,7 +159,7 @@ internal class IsoController(
         val current = Session(take)
         session = current
         state = IsoState(busy = true, active = true, microphone = microphone, message = "Starting…")
-        io({ it.reserve(microphone, HEADROOM * 2) }) { result ->
+        io({ it.reserve(microphone, IsoCapacity.HEADROOM * 2) }) { result ->
             val reservation = result.getOrNull()
             if (reservation == null) {
                 complete(current, failure("Cannot start: check free space and local storage"))
@@ -192,9 +204,12 @@ internal class IsoController(
     private fun watch(current: Session) {
         later.execute {
             if (!current.take.enabled()) return@execute
+            val observedAt = now()
             io({ usableBytes() }) { result ->
                 if (!current.take.enabled()) return@io
-                if (result.getOrDefault(0) <= RESERVE + HEADROOM) {
+                current.observedAt = observedAt
+                current.freeBytes = result.getOrNull()
+                if (result.getOrDefault(0) <= IsoCapacity.STOP_AT) {
                     current.lowSpace = true
                     stop()
                 } else watch(current)
@@ -219,12 +234,17 @@ internal class IsoController(
                 if (cancelled) IsoState(message = "Cancelled", outcome = IsoOutcome.CANCELLED)
                 else failure("No clip recorded")
             } else {
-                val clip = clips.publish(reservation.id) ?: return@io failure("Clip failed validation")
-                when {
-                    current.lowSpace -> IsoState(message = "Low space: partial clip available",
-                        outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)
+                val status = when {
+                    current.lowSpace -> IsoClipStore.Status.LOW_SPACE
                     result.finalized && result.reason == IsoReason.STOPPED &&
-                        (current.requested == null || current.requested == IsoReason.STOPPED) ->
+                        (current.requested == null || current.requested == IsoReason.STOPPED) -> IsoClipStore.Status.COMPLETE
+                    else -> IsoClipStore.Status.INTERRUPTED
+                }
+                val clip = clips.publish(reservation.id, status) ?: return@io failure("Clip failed validation")
+                when (status) {
+                    IsoClipStore.Status.LOW_SPACE -> IsoState(message = "Low space: partial clip available",
+                        outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)
+                    IsoClipStore.Status.COMPLETE ->
                         IsoState(message = "Saved locally", outcome = IsoOutcome.SAVED, clipId = clip.id)
                     else -> IsoState(message = "Interrupted: partial clip available",
                         outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)

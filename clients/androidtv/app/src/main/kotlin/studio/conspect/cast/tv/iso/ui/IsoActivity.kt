@@ -20,6 +20,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
+import studio.conspect.cast.tv.iso.IsoCapacity
 import studio.conspect.cast.tv.iso.IsoController
 import studio.conspect.cast.tv.iso.IsoOutcome
 import studio.conspect.cast.tv.iso.IsoState
@@ -132,7 +133,11 @@ class IsoActivity : Activity() {
         startActivity(Intent().setClassName(this, "studio.conspect.cast.tv.iso.library.IsoLibraryActivity"))
     }
 
-    private fun freeSpace() = Formatter.formatShortFileSize(this, noBackupFilesDir.usableSpace) + " free"
+    private fun freeSpace(bytes: Long?, audio: Boolean): String {
+        val free = if (bytes == null || bytes < 0) "Storage unavailable"
+            else Formatter.formatShortFileSize(this, bytes) + " free"
+        return "$free   ·   ${estimate(bytes, audio)}"
+    }
 
     private fun showSetup() {
         setup = true
@@ -173,10 +178,17 @@ class IsoActivity : Activity() {
                     }
                 }
             }
-            mic(microphone) { microphone = it; updateAction() }
+            val available = runCatching { noBackupFilesDir.usableSpace }.getOrNull()
+            lateinit var capacity: TextView
+            mic(microphone) {
+                microphone = it
+                capacity.text = freeSpace(available, it)
+                updateAction()
+            }
             val privacy = card(content)
             text(privacy, "Private on this device", WHITE, 18, true, 0)
-            text(privacy, "720p   ·   30 fps   ·   H.264\n${freeSpace()}", gap = 8)
+            text(privacy, "720p   ·   30 fps   ·   H.264", gap = 8)
+            capacity = text(privacy, freeSpace(available, microphone), gap = 2)
             text(content, "Camera access is needed for preview.\nNothing records until you press Start.", gap = 18)
             if (notice.isNotEmpty()) text(content, notice, if (denied) AMBER else BLUE)
             if (denied && missing() != null) button(content, "Open settings") {
@@ -209,6 +221,12 @@ class IsoActivity : Activity() {
     private inner class Capture(val lens: Lens, val audio: Boolean) {
         val gate = LocalConsent()
         private val views = IsoViews(this@IsoActivity, split = true)
+        private val clock = views.recordingBanner().second
+        private val banner = clock.parent as View
+        private var bars: PeakBars? = null
+        private lateinit var warning: TextView
+        private var lowAnnounced = false
+        private var lastSecond = -1L
         private var preview: LocalIsoPreview? = null
         private lateinit var texture: IsoPreview
         private lateinit var title: TextView
@@ -239,9 +257,15 @@ class IsoActivity : Activity() {
             }, ::interrupt)
             add(content, texture, 16)
             val info = card(details)
-            text(info, "${lens.name} camera   ·   720p   ·   30 fps", WHITE, 16, true, 0)
-            space = text(info, freeSpace(), WHITE)
+            text(info, "${lens.name} camera   ·   720p   ·   30 fps   ·   H.264", WHITE, 16, true, 0)
+            space = text(info, freeSpace(runCatching { noBackupFilesDir.usableSpace }.getOrNull(), audio), WHITE)
             audioInfo = text(info, if (audio) "Mic on at Start" else "Mic off   ·   No audio track")
+            if (audio) {
+                bars = add(info, PeakBars(this@IsoActivity))
+                text(info, "To turn off audio, stop and start a new take with the microphone off.")
+            }
+            warning = text(details, "Low storage. Recording will stop soon to save the file.", AMBER, 16, true)
+            warning.visibility = View.GONE
             text(content, "This device only   ·   Not sharing", WHITE, 16, true, 18)
             text(content, "Locking the screen or leaving Camera stops recording.")
             edit = button(details, "Edit setup") { interrupt() }
@@ -303,9 +327,26 @@ class IsoActivity : Activity() {
                 val start = state.startedAtMillis ?: return
                 if (!state.recording || capture !== this@Capture || !gate.enabled) return
                 val s = (SystemClock.elapsedRealtime() - start).coerceAtLeast(0L) / 1000
-                status.text = String.format(Locale.ROOT, "●  Recording    %02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
-                if (s % 5 == 0L) space.text = freeSpace()
-                status.postDelayed(this, 1000)
+                if (s != lastSecond) {
+                    lastSecond = s
+                    clock.text = String.format(Locale.ROOT, "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+                    val bytes = controller.freshFreeBytes()
+                    val low = bytes != null && IsoCapacity.secondsLeft(bytes, audio) < 60
+                    space.text = freeSpace(bytes, audio)
+                    space.setTextColor(if (low) AMBER else WHITE)
+                    warning.visibility = if (low) View.VISIBLE else View.GONE
+                    if (low && !lowAnnounced) {
+                        lowAnnounced = true
+                        @Suppress("DEPRECATION") // One announcement only, never move keyboard focus.
+                        warning.announceForAccessibility(warning.text)
+                    }
+                }
+                if (audio) {
+                    val peak = controller.latestPeak()
+                    bars?.update(peak)
+                    audioInfo.text = if (peak != null) "Mic on   ·   Relative peak $peak" else "Mic on   ·   Level unavailable"
+                }
+                status.postDelayed(this, if (audio) 250 else 1000)
             }
         }
 
@@ -316,12 +357,15 @@ class IsoActivity : Activity() {
                 return@with
             }
             if (isDestroyed || isFinishing) return@with
-            title.text = "Record ISO"
+            title.text = "${lens.name} camera"
+            banner.visibility = if (state.recording) View.VISIBLE else View.GONE
+            status.visibility = if (state.recording) View.GONE else View.VISIBLE
             status.text = state.message
-            status.setTextColor(if (state.recording) RED else BLUE)
-            status.setBackgroundColor(if (state.recording) 0xff301a21.toInt() else INK)
-            status.setPadding(dp(12), dp(14), dp(12), dp(14))
-            if (audio) audioInfo.text = if (state.recording) "Recording microphone on" else "Microphone selected"
+            if (!state.recording) {
+                warning.visibility = View.GONE
+                bars?.update(null)
+                if (audio) audioInfo.text = if (state.stopping) "Microphone stopping" else "Microphone selected"
+            }
             texture.keepScreenOn = !state.stopping
             status.removeCallbacks(timer)
             if (state.recording) timer.run()
@@ -333,6 +377,7 @@ class IsoActivity : Activity() {
             gate.revoke()
             status.removeCallbacks(timer)
             if (!isDestroyed) {
+                bars?.update(null)
                 texture.keepScreenOn = false
                 texture.visibility = View.INVISIBLE
             }
