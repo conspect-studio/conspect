@@ -35,6 +35,8 @@ fn fixture_profile_defaults_and_validation() {
     assert!(FixtureProfile::parse(&valid(1, 10000, 5000, "1", "10")).is_err());
     assert!(FixtureProfile::parse(&valid(7, 5000, 5000, "1", "7")).is_ok());
     assert!(FixtureProfile::parse(&valid(1, 10000, 5000, "2", "10")).is_err());
+    assert!(FixtureProfile::parse(&json!({"name":"funded-expiry","rateMicroPerMinute":1,"bookingDurationMs":10000,"extraDurationMs":5000})).is_err());
+    assert!(FixtureProfile::parse(&json!({"name":"funded-expiry","rateMicroPerMinute":600000,"bookingDurationMs":10000,"extraDurationMs":10000})).is_err());
 
     for invalid in [
         json!({"name":"unknown"}),
@@ -69,6 +71,8 @@ fn fixture_profile_defaults_and_validation() {
         &initial.to_string(),
         &max_rate.to_string(),
     );
+    assert_eq!(initial, 750_599_937_895_083);
+    assert_eq!(extended, 1_501_199_875_790_166);
     assert_eq!(extended - initial, 750_599_937_895_083);
     assert!(FixtureProfile::parse(&boundary).is_ok());
 
@@ -81,6 +85,7 @@ fn fixture_profile_defaults_and_validation() {
         FixtureProfile::parse(&json!({"name":"standard","expectedExtensionAddedMicro":"invented"}))
             .unwrap();
     assert!(!standard.funded_expiry());
+    assert!(FixtureProfile::parse(&json!({"name":"funded-expiry"})).is_ok());
 }
 
 #[test]

@@ -201,20 +201,24 @@ impl FixtureProfile {
         if name != "funded-expiry" {
             return Err("profile name rejected");
         }
+        const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
         let number = |key, default| -> Result<u64> {
             v.get(key).map_or(Ok(default), |n| {
                 n.as_u64()
-                    .filter(|n| *n > 0 && *n <= 9007199254740991)
+                    .filter(|n| *n > 0 && *n <= MAX_SAFE_INTEGER)
                     .ok_or("profile integer rejected")
             })
         };
         let duration = number("bookingDurationMs", 10000)?;
         let extra = number("extraDurationMs", 5000)?;
         let due = number("extensionDueAfterBookingMs", 3000)?;
-        number("rateMicroPerMinute", 600000)?;
-        if due >= duration
-            || duration > 60000
-            || extra > 60000
+        let rate = number("rateMicroPerMinute", 600000)?;
+        if duration < 5000
+            || extra < 5000
+            || duration
+                .checked_add(extra)
+                .is_none_or(|total| total > 60000)
+            || due >= duration
             || number("expectedExtensionStatus", 409)? != 409
         {
             return Err("profile window rejected");
@@ -234,13 +238,27 @@ impl FixtureProfile {
                     .ok_or("profile detail rejected")
             })?
             .to_owned();
-        for key in ["takerAAvailableMicro", "takerBAvailableMicro"] {
-            if let Some(n) = v.get(key) {
-                let s = n.as_str().ok_or("profile funding must be decimal text")?;
-                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        let a_credit = decimal_credit(v.get("takerAAvailableMicro"))?;
+        let b_credit = decimal_credit(v.get("takerBAvailableMicro"))?;
+        let initial = reserve_micro(rate, duration);
+        let extended = reserve_micro(rate, duration + extra);
+        let b_window = reserve_micro(rate, 60000);
+        // A zero-delta extension cannot prove an insufficient-credit refusal,
+        // even when an older manifest omits both funding fields.
+        if extended <= initial {
+            return Err("profile extension reserve rejected");
+        }
+        match (a_credit, b_credit) {
+            // One explicitly supported pre-funding profile: the original
+            // default 10s + 5s / 600000 rate handoff omitted both credits.
+            // Do not extend that exception to custom windows or rates.
+            (None, None) if duration == 10000 && extra == 5000 && rate == 600000 => {}
+            (Some(a), Some(b)) => {
+                if u128::from(a) != initial || u128::from(b) < b_window {
                     return Err("profile funding rejected");
                 }
             }
+            _ => return Err("profile funding pair rejected"),
         }
         Ok(Self {
             funded: true,
@@ -260,6 +278,34 @@ impl FixtureProfile {
             60000
         }
     }
+}
+
+/// Parse a bounded non-negative safe-integer decimal string. Credits are never JSON numbers.
+fn decimal_credit(value: Option<&Value>) -> Result<Option<u64>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or("profile funding must be decimal text")?;
+    if text.is_empty()
+        || !text.bytes().all(|byte| byte.is_ascii_digit())
+        || (text.len() > 1 && text.starts_with('0'))
+    {
+        return Err("profile funding rejected");
+    }
+    let credit = text
+        .parse::<u64>()
+        .map_err(|_| "profile funding rejected")?;
+    if credit > 9_007_199_254_740_991 {
+        return Err("profile funding rejected");
+    }
+    Ok(Some(credit))
+}
+
+/// Ceil(rate microcredits/minute × duration milliseconds / 60000), widened before multiply.
+fn reserve_micro(rate: u64, duration_ms: u64) -> u128 {
+    (u128::from(rate) * u128::from(duration_ms) + 59_999) / 60_000
 }
 
 /// No Debug: this owns bearer credentials and the in-process canonical lease.
