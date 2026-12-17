@@ -924,6 +924,18 @@ def collect(head: str, work: pathlib.Path, staged: pathlib.Path, logs: pathlib.P
             print(smoke.stdout + smoke.stderr, flush=True)
             if smoke.returncode != 0:
                 raise fail("emulator_smoke.py failed (see smoke.log)")
+            iso_class = "studio.conspect.cast.tv.iso.IsoClipProbeInstrumentedTest"
+            iso = subprocess.run(
+                [str(device.adb), "-s", SERIAL, "shell", "am", "instrument", "-w", "-r", "-e", "class",
+                 iso_class, f"{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner"],
+                capture_output=True, text=True, timeout=120, check=True)
+            print(iso.stdout, flush=True)
+            lines = [line.strip() for line in iso.stdout.splitlines() if line.strip()]
+            if (not lines or lines[-1] != "INSTRUMENTATION_CODE: -1" or
+                    lines.count("OK (1 test)") != 1 or lines.count("INSTRUMENTATION_STATUS_CODE: 0") != 1 or
+                    f"INSTRUMENTATION_STATUS: class={iso_class}" not in lines or
+                    "INSTRUMENTATION_STATUS: test=validateTracksAndRejectTruncation" not in lines):
+                raise fail("ISO extractor instrumentation did not pass")
             install_release(device, signed, release["signed_apk_sha256"])
             idle_shots = captures(device, staged)
             playback = playback_captures(device, staged, apks)
