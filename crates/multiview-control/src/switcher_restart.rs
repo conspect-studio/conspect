@@ -74,7 +74,7 @@ impl SwitcherRestartCoordinator {
                 BootState::Existing {
                     record,
                     had_pending,
-                } => (record, had_pending),
+                } => (*record, had_pending),
             };
             record.validate(&me_id)?;
             let prepared = prepare(&record.completed)?;

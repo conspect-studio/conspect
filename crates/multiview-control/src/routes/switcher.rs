@@ -1017,12 +1017,9 @@ pub(crate) async fn submit_switcher(
         Reservation::Capacity => return Err(ControlError::IdempotencyCapacity),
         Reservation::Replay(op) => op,
         Reservation::Fresh(op) => {
-            let permit = match handle.reserve(&op.to_string()) {
-                Ok(permit) => permit,
-                Err(()) => {
-                    state.idempotency.release(volatile_key, &op);
-                    return Err(ControlError::EngineBusy);
-                }
+            let Ok(permit) = handle.reserve(&op.to_string()) else {
+                state.idempotency.release(volatile_key, &op);
+                return Err(ControlError::EngineBusy);
             };
             // A layout select registers the layout as an M/E source first
             // (the registry leases its bound sources; no per-select lease).
@@ -1162,7 +1159,7 @@ pub(crate) async fn submit_switcher(
                     } else {
                         &mut pair.preview
                     };
-                    *bus = selected.engine_ref.as_str().to_owned();
+                    selected.engine_ref.as_str().clone_into(bus);
                 } else {
                     std::mem::swap(&mut pair.program, &mut pair.preview);
                 }

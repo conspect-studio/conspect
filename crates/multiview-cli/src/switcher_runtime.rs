@@ -385,7 +385,7 @@ fn attach_prepared(
             driver
                 .seed_durable_generation(floor)
                 .and_then(|()| control.seed_durable_generation(floor))
-                .map_err(|()| {
+                .map_err(|_| {
                     PipelineError::Engine("switcher generation already initialized".into())
                 })?;
             (Some(p.restart), p.leases, None)

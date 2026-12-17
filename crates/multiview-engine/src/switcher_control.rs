@@ -531,6 +531,10 @@ pub struct ScenePair {
     pub preview: Arc<Layout>,
 }
 
+/// No slot can be reserved, or the durable generation is already initialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionRefused;
+
 impl SwitcherControl {
     /// Construct a bounded mailbox and engine-owned driver; initial state is not
     /// reported as applied until the first output tick calls `drain_at_tick`.
@@ -620,9 +624,8 @@ impl SwitcherControl {
     // mpsc `TrySendError` contract); boxing it would allocate per command
     // and change every construction site for a cold error path.
     pub fn try_send(&self, command: SwitcherCommand) -> Result<(), SwitcherCommand> {
-        let state = match self.admission.state.lock() {
-            Ok(state) => state,
-            Err(_) => return Err(command),
+        let Ok(state) = self.admission.state.lock() else {
+            return Err(command);
         };
         let capacity = self.tx.max_capacity();
         let occupied = capacity.saturating_sub(self.tx.capacity());
@@ -645,15 +648,17 @@ impl SwitcherControl {
     /// Reserve a queue slot before durable storage work. This method is
     /// control-plane only and never waits; the permit must be consumed by
     /// `try_send_reserved` or dropped.
-    pub fn reserve(&self, operation_id: &str) -> Result<SwitcherPermit, ()> {
-        let mut state = self.admission.state.lock().map_err(|_| ())?;
+    /// # Errors
+    /// Refuses a duplicate operation, unavailable admission state or a full mailbox.
+    pub fn reserve(&self, operation_id: &str) -> Result<SwitcherPermit, AdmissionRefused> {
+        let mut state = self.admission.state.lock().map_err(|_| AdmissionRefused)?;
         let capacity = self.tx.max_capacity();
         if state.reserved.contains(operation_id) {
-            return Err(());
+            return Err(AdmissionRefused);
         }
         let occupied = capacity.saturating_sub(self.tx.capacity());
         if state.reserved.len().saturating_add(occupied) >= SWITCHER_ADMISSION_CAPACITY {
-            return Err(());
+            return Err(AdmissionRefused);
         }
         state.reserved.insert(operation_id.to_owned());
         Ok(SwitcherPermit {
@@ -667,7 +672,9 @@ impl SwitcherControl {
     /// Seed the bus-pair generation restored before output startup. Call once
     /// before exposing this handle to routes; later durable submissions must
     /// strictly advance the generation.
-    pub fn seed_durable_generation(&self, generation: u64) -> Result<(), ()> {
+    /// # Errors
+    /// Refuses reseeding after initialization.
+    pub fn seed_durable_generation(&self, generation: u64) -> Result<(), AdmissionRefused> {
         if self.durable_only.load(std::sync::atomic::Ordering::Acquire)
             || self
                 .durable_generation
@@ -679,7 +686,7 @@ impl SwitcherControl {
                 )
                 .is_err()
         {
-            return Err(());
+            return Err(AdmissionRefused);
         }
         self.durable_only
             .store(true, std::sync::atomic::Ordering::Release);
@@ -695,6 +702,8 @@ impl SwitcherControl {
 
     /// Submit with a pre-reserved durable slot so concurrent admissions cannot
     /// consume capacity promised to a durable command.
+    /// # Errors
+    /// Returns the unsent command if the permit is invalid or the mailbox is closed or fenced.
     #[allow(clippy::result_large_err)]
     pub fn try_send_reserved(
         &self,
@@ -708,9 +717,8 @@ impl SwitcherControl {
         {
             return Err(command);
         }
-        let mut state = match self.admission.state.lock() {
-            Ok(state) => state,
-            Err(_) => return Err(command),
+        let Ok(mut state) = self.admission.state.lock() else {
+            return Err(command);
         };
         if !state.reserved.remove(&permit.operation_id) {
             return Err(command);
@@ -734,6 +742,9 @@ impl SwitcherControl {
 
     /// Durable-only reserved submission. Missing terminal delivery capability
     /// is refused before consuming the permit or touching the mailbox.
+    /// # Errors
+    /// Returns the unsent command on an invalid permit, stale generation or unavailable mailbox.
+    #[allow(clippy::result_large_err)] // Match try_send: return ownership without boxing.
     pub fn try_send_durable_reserved(
         &self,
         permit: SwitcherPermit,
@@ -748,9 +759,8 @@ impl SwitcherControl {
         {
             return Err(command);
         }
-        let mut state = match self.admission.state.lock() {
-            Ok(state) => state,
-            Err(_) => return Err(command),
+        let Ok(mut state) = self.admission.state.lock() else {
+            return Err(command);
         };
         if !state.reserved.remove(&permit.operation_id) {
             return Err(command);
@@ -1092,9 +1102,11 @@ struct Staged {
 impl SwitcherTickDriver {
     /// Seed the output-clock driver's stale-generation floor before its first
     /// drain. This mutates only the driver, never shared tick state.
-    pub fn seed_durable_generation(&mut self, generation: u64) -> Result<(), ()> {
+    /// # Errors
+    /// Refuses reseeding after initialization.
+    pub fn seed_durable_generation(&mut self, generation: u64) -> Result<(), AdmissionRefused> {
         if self.generation_seeded || self.last_tick != 0 {
-            return Err(());
+            return Err(AdmissionRefused);
         }
         self.last_generation = generation;
         self.generation_seeded = true;

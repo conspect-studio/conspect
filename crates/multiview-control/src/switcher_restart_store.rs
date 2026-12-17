@@ -139,6 +139,8 @@ impl SwitcherRestartRecord {
     }
 
     /// Validate schema, identity, generation ordering and field bounds.
+    /// # Errors
+    /// Rejects mismatched identity, unsupported format or inconsistent operation history.
     pub fn validate(&self, expected_me_id: &str) -> Result<(), StoreError> {
         if self.store_version != STORE_VERSION
             || self.me_id != expected_me_id
@@ -161,7 +163,7 @@ impl SwitcherRestartRecord {
                 || entry.operation_id.len() > MAX_FIELD_BYTES
                 || entry.generation == 0
                 || entry.generation > self.store_generation
-                || self.history[..index].iter().any(|old| {
+                || self.history.iter().take(index).any(|old| {
                     old.idempotency_key == entry.idempotency_key
                         || old.operation_id == entry.operation_id
                 })
@@ -205,6 +207,8 @@ impl SwitcherRestartRecord {
     }
 
     /// Build the bounded history entry for one accepted request.
+    /// # Errors
+    /// Rejects stale generations, duplicate keys and concurrent operations.
     pub fn with_pending(&self, pending: PendingOperation) -> Result<Self, StoreError> {
         if self.pending.is_some()
             || pending.generation <= self.store_generation
@@ -238,12 +242,16 @@ impl SwitcherRestartRecord {
 
     /// Replace the pending envelope after a queue admission failure. The
     /// operation is retained as interrupted and never replayed on restart.
+    /// # Errors
+    /// Fails if no pending operation can be interrupted or the generation overflows.
     pub fn interrupt_enqueue_failure(&self) -> Result<Self, StoreError> {
         self.terminal_without_apply(OperationStatus::Interrupted)
     }
 
     /// Create terminal state after engine apply. The caller must persist this
     /// result before it releases the one-in-flight admission fence.
+    /// # Errors
+    /// Fails if no intent is pending or the generation overflows.
     pub fn applied(&self, resulting_pair: BusPair) -> Result<Self, StoreError> {
         let pending = self.pending.as_ref().ok_or(StoreError::NoPending)?;
         let mut next = self.clone();
@@ -260,11 +268,15 @@ impl SwitcherRestartRecord {
     }
 
     /// Create terminal refusal state without changing the completed pair.
+    /// # Errors
+    /// Fails if no operation is pending or the generation overflows.
     pub fn refused(&self) -> Result<Self, StoreError> {
         self.terminal_without_apply(OperationStatus::Refused)
     }
 
     /// Mark an operation interrupted, preserving completed generation and pair.
+    /// # Errors
+    /// Fails if no operation is pending or the generation overflows.
     pub fn interrupted(&self) -> Result<Self, StoreError> {
         self.terminal_without_apply(OperationStatus::Interrupted)
     }
@@ -326,7 +338,7 @@ pub enum BootState {
     /// Valid existing record, with pending operation marked for interruption.
     Existing {
         /// Validated stored envelope.
-        record: SwitcherRestartRecord,
+        record: Box<SwitcherRestartRecord>,
         /// Whether caller must durably classify pending as interrupted.
         had_pending: bool,
     },
@@ -389,26 +401,29 @@ impl SwitcherRestartStore {
 
     #[cfg(test)]
     fn set_test_failpoint(&self, point: StoreFailpoint) {
+        let code = match point {
+            StoreFailpoint::BeforeRename => 1,
+            StoreFailpoint::DirectorySync => 2,
+        };
         self.failpoint
-            .store(point as u8, std::sync::atomic::Ordering::SeqCst);
+            .store(code, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Read, parse and validate the record, distinguishing absent storage.
+    /// # Errors
+    /// Rejects unreadable, corrupt, oversized or incompatible envelopes.
     pub fn load(&self, expected_me_id: &str) -> Result<BootState, StoreError> {
-        let bytes = match read_bounded(&self.path)? {
-            Some(bytes) => bytes,
-            None => {
-                return if self.established_marker().try_exists()? {
-                    Ok(BootState::MissingEstablished)
-                } else {
-                    Ok(BootState::FirstBoot)
-                };
-            }
+        let Some(bytes) = read_bounded(&self.path)? else {
+            return if self.established_marker().try_exists()? {
+                Ok(BootState::MissingEstablished)
+            } else {
+                Ok(BootState::FirstBoot)
+            };
         };
         let record = decode(&bytes, expected_me_id)?;
         let had_pending = record.pending.is_some();
         Ok(BootState::Existing {
-            record,
+            record: Box::new(record),
             had_pending,
         })
     }
@@ -419,6 +434,8 @@ impl SwitcherRestartStore {
 
     /// Write a complete envelope with file sync, atomic rename and directory
     /// sync. If directory sync fails after rename, report `VisibleUnconfirmed`.
+    /// # Errors
+    /// Rejects invalid state or a failed file write before replacement.
     pub fn commit(&self, record: &SwitcherRestartRecord) -> Result<CommitState, StoreError> {
         record.validate(&record.me_id)?;
         let parent = self.path.parent().ok_or(StoreError::InvalidRecord)?;
@@ -429,7 +446,7 @@ impl SwitcherRestartStore {
             sha256: checksum(record)?,
         })
         .map_err(|_| StoreError::InvalidRecord)?;
-        if bytes.len() as u64 > MAX_RECORD_BYTES {
+        if u64::try_from(bytes.len()).map_err(|_| StoreError::InvalidRecord)? > MAX_RECORD_BYTES {
             return Err(StoreError::InvalidRecord);
         }
         tmp.write_all(&bytes)?;
@@ -494,6 +511,8 @@ impl SwitcherRestartStore {
 
     /// Re-read the currently visible file on the caller's blocking worker and
     /// require exact envelope equality before any reconciliation action.
+    /// # Errors
+    /// Fails on read errors, invalid records or any mismatch with the expected record.
     pub fn validate_visible_exact(
         &self,
         expected: &SwitcherRestartRecord,
@@ -518,6 +537,8 @@ impl SwitcherRestartStore {
     }
 
     /// Persist an interrupted operation only after its pending replacement is durable.
+    /// # Errors
+    /// Fails if the exact generation cannot be confirmed, interrupted or persisted.
     pub fn interrupt_exact(
         &self,
         expected_visible: &SwitcherRestartRecord,
@@ -542,7 +563,7 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     let mut bytes =
         Vec::with_capacity(usize::try_from(size).map_err(|_| StoreError::InvalidRecord)?);
     file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_RECORD_BYTES {
+    if u64::try_from(bytes.len()).map_err(|_| StoreError::InvalidRecord)? > MAX_RECORD_BYTES {
         return Err(StoreError::InvalidRecord);
     }
     Ok(Some(bytes))
@@ -650,7 +671,7 @@ mod tests {
         assert_eq!(
             store.load("me1").unwrap(),
             BootState::Existing {
-                record: prior,
+                record: Box::new(prior),
                 had_pending: false,
             }
         );
