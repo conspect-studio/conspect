@@ -12,12 +12,37 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const STORE_VERSION: u32 = 1;
-const MAX_RECORD_BYTES: u64 = 64 * 1024;
+// 256 operation IDs with two hex SHA-256 values and status metadata
+// already exceed 64 KiB. Keep space for both bus pairs and the pending intent.
+const MAX_RECORD_BYTES: u64 = 128 * 1024;
 const MAX_HISTORY: usize = 256;
 const MAX_FIELD_BYTES: usize = 1024;
 const STORE_FILE: &str = "switcher-restart.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    record: SwitcherRestartRecord,
+    sha256: [u8; 32],
+}
+
+fn checksum(record: &SwitcherRestartRecord) -> Result<[u8; 32], StoreError> {
+    let bytes = serde_json::to_vec(record).map_err(|_| StoreError::InvalidRecord)?;
+    Ok(Sha256::digest(bytes).into())
+}
+
+fn decode(bytes: &[u8], me: &str) -> Result<SwitcherRestartRecord, StoreError> {
+    let envelope: Envelope =
+        serde_json::from_slice(bytes).map_err(|_| StoreError::InvalidRecord)?;
+    if checksum(&envelope.record)? != envelope.sha256 {
+        return Err(StoreError::InvalidRecord);
+    }
+    envelope.record.validate(me)?;
+    Ok(envelope.record)
+}
 
 /// Stable pair of Program and Preview source references.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,7 +144,6 @@ impl SwitcherRestartRecord {
             || self.me_id != expected_me_id
             || self.me_id.is_empty()
             || self.store_generation < self.completed_generation
-            || self.completed_generation > self.store_generation
             || self.completed.program.is_empty()
             || self.completed.preview.is_empty()
         {
@@ -374,16 +398,14 @@ impl SwitcherRestartStore {
         let bytes = match read_bounded(&self.path)? {
             Some(bytes) => bytes,
             None => {
-                return if self.established_marker().exists() {
+                return if self.established_marker().try_exists()? {
                     Ok(BootState::MissingEstablished)
                 } else {
                     Ok(BootState::FirstBoot)
                 };
             }
         };
-        let record: SwitcherRestartRecord =
-            serde_json::from_slice(&bytes).map_err(|_| StoreError::InvalidRecord)?;
-        record.validate(expected_me_id)?;
+        let record = decode(&bytes, expected_me_id)?;
         let had_pending = record.pending.is_some();
         Ok(BootState::Existing {
             record,
@@ -402,7 +424,11 @@ impl SwitcherRestartStore {
         let parent = self.path.parent().ok_or(StoreError::InvalidRecord)?;
         fs::create_dir_all(parent)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        let bytes = serde_json::to_vec(record).map_err(|_| StoreError::InvalidRecord)?;
+        let bytes = serde_json::to_vec(&Envelope {
+            record: record.clone(),
+            sha256: checksum(record)?,
+        })
+        .map_err(|_| StoreError::InvalidRecord)?;
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             return Err(StoreError::InvalidRecord);
         }
@@ -453,7 +479,7 @@ impl SwitcherRestartStore {
 
     fn write_established_marker(&self, parent: &Path) -> Result<(), StoreError> {
         let marker = self.established_marker();
-        if marker.exists() {
+        if marker.try_exists()? {
             return Ok(());
         }
         let mut marker_file = OpenOptions::new()
@@ -472,31 +498,39 @@ impl SwitcherRestartStore {
         &self,
         expected: &SwitcherRestartRecord,
     ) -> Result<SwitcherRestartRecord, StoreError> {
-        let record: SwitcherRestartRecord =
-            serde_json::from_slice(&read_bounded(&self.path)?.ok_or(StoreError::VisibleMismatch)?)
-                .map_err(|_| StoreError::InvalidRecord)?;
-        record.validate(&expected.me_id)?;
+        let record = decode(
+            &read_bounded(&self.path)?.ok_or(StoreError::VisibleMismatch)?,
+            &expected.me_id,
+        )?;
         if &record != expected {
             return Err(StoreError::VisibleMismatch);
         }
         Ok(record)
     }
 
-    /// Persist the validated pending operation as interrupted. Caller must first
-    /// call `validate_visible_exact` against the intended envelope.
+    /// Confirm an uncertain replacement without writing another generation.
+    pub(crate) fn confirm_exact(&self, expected: &SwitcherRestartRecord) -> Result<(), StoreError> {
+        self.validate_visible_exact(expected)?;
+        File::open(&self.path)?.sync_all()?;
+        let parent = self.path.parent().ok_or(StoreError::InvalidRecord)?;
+        File::open(parent)?.sync_all()?;
+        self.write_established_marker(parent)
+    }
+
+    /// Persist an interrupted operation only after its pending replacement is durable.
     pub fn interrupt_exact(
         &self,
         expected_visible: &SwitcherRestartRecord,
     ) -> Result<(SwitcherRestartRecord, CommitState), StoreError> {
-        let actual = self.validate_visible_exact(expected_visible)?;
-        let interrupted = actual.interrupted()?;
+        self.confirm_exact(expected_visible)?;
+        let interrupted = expected_visible.interrupted()?;
         let result = self.commit(&interrupted)?;
         Ok((interrupted, result))
     }
 }
 
 fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
-    let mut file = match OpenOptions::new().read(true).open(path) {
+    let file = match OpenOptions::new().read(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(StoreError::Io(error)),
@@ -505,8 +539,12 @@ fn read_bounded(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
     if size > MAX_RECORD_BYTES {
         return Err(StoreError::InvalidRecord);
     }
-    let mut bytes = Vec::with_capacity(size as usize);
-    file.read_to_end(&mut bytes)?;
+    let mut bytes =
+        Vec::with_capacity(usize::try_from(size).map_err(|_| StoreError::InvalidRecord)?);
+    file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(StoreError::InvalidRecord);
+    }
     Ok(Some(bytes))
 }
 
@@ -629,6 +667,50 @@ mod tests {
         assert_eq!(refused.completed_generation, 0);
         assert_eq!(refused.completed, pair("source-a", "source-b"));
         assert_eq!(refused.store_generation, 2);
+    }
+
+    #[test]
+    fn valid_json_with_changed_program_fails_boot_and_reconciliation() {
+        let dir = TempDir::new().unwrap();
+        let store = SwitcherRestartStore::new(dir.path());
+        let original = first();
+        store.commit(&original).unwrap();
+        let text = fs::read_to_string(store.path()).unwrap();
+        let changed = text.replace("source-a", "source-c");
+        assert_ne!(text, changed);
+        fs::write(store.path(), changed).unwrap();
+        assert!(matches!(store.load("me1"), Err(StoreError::InvalidRecord)));
+        assert!(matches!(
+            store.validate_visible_exact(&original),
+            Err(StoreError::InvalidRecord)
+        ));
+    }
+
+    #[test]
+    fn realistic_history_rolls_over_without_exhausting_the_record_limit() {
+        let dir = TempDir::new().unwrap();
+        let store = SwitcherRestartStore::new(dir.path());
+        let mut current = first();
+        for index in 0..=MAX_HISTORY {
+            let next = current
+                .with_pending(PendingOperation {
+                    generation: current.store_generation + 1,
+                    operation_id: format!("{index:036}"),
+                    idempotency_key: format!("{index:064x}"),
+                    request_hash: "a".repeat(64),
+                    kind: "cut".into(),
+                    target: pair("source-b", "source-a"),
+                })
+                .unwrap();
+            if index == MAX_HISTORY {
+                assert_eq!(store.commit(&next).unwrap(), CommitState::Durable);
+            }
+            current = next.refused().unwrap();
+        }
+        assert_eq!(current.history.len(), MAX_HISTORY);
+        assert!(current.operation_for_key(&"0".repeat(64)).is_none());
+        assert_eq!(store.commit(&current).unwrap(), CommitState::Durable);
+        assert_eq!(store.validate_visible_exact(&current).unwrap(), current);
     }
 
     #[test]

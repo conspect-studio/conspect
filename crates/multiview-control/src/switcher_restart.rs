@@ -148,9 +148,12 @@ impl SwitcherRestartCoordinator {
         let record = current.with_pending(pending)?;
         let store = self.store.clone();
         let saved = record.clone();
-        let result = tokio::task::spawn_blocking(move || store.commit(&saved))
-            .await
-            .map_err(|_| crate::switcher_restart_store::StoreError::InvalidRecord)??;
+        let result = tokio::task::spawn_blocking(move || {
+            store.validate_visible_exact(&current)?;
+            store.commit(&saved)
+        })
+        .await
+        .map_err(|_| crate::switcher_restart_store::StoreError::InvalidRecord)??;
         if result == CommitState::VisibleUnconfirmed {
             self.compensate(record).await?;
             return Ok(false);
@@ -243,9 +246,18 @@ impl SwitcherRestartCoordinator {
         };
         let store = self.store.clone();
         let saved = record.clone();
-        let result = tokio::task::spawn_blocking(move || store.commit(&saved))
-            .await
-            .map_err(|_| crate::switcher_restart_store::StoreError::InvalidRecord)??;
+        let result = tokio::task::spawn_blocking(move || {
+            store.validate_visible_exact(&current)?;
+            match store.commit(&saved)? {
+                CommitState::VisibleUnconfirmed => {
+                    store.confirm_exact(&saved)?;
+                    Ok::<_, crate::switcher_restart_store::StoreError>(CommitState::Durable)
+                }
+                other => Ok(other),
+            }
+        })
+        .await
+        .map_err(|_| crate::switcher_restart_store::StoreError::InvalidRecord)??;
         if result != CommitState::Durable {
             return Err(crate::switcher_restart_store::StoreError::VisibleMismatch);
         }
@@ -333,12 +345,15 @@ impl SwitcherRestartCoordinator {
             + 'static,
     {
         let (reply, response) = tokio::sync::oneshot::channel();
-        let mut flight = Flight {
+        let flight = Flight {
             owner: self.clone(),
             _gate: gate,
             settled: false,
         };
         tokio::spawn(async move {
+            // Capture the entire drop guard, not just its status flag. The
+            // worker, never the HTTP request, owns the gate through fsync.
+            let mut flight = flight;
             let Intent {
                 operation_id,
                 key,

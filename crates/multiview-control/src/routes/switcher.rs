@@ -902,10 +902,18 @@ pub(crate) async fn submit_switcher(
         use sha2::{Digest, Sha256};
         let bytes = serde_json::to_vec(&req)
             .map_err(|error| ControlError::Repository(error.to_string()))?;
-        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let digest = |input: &[u8]| {
+            use std::fmt::Write;
+            let mut hex = String::with_capacity(64);
+            for byte in Sha256::digest(input) {
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            hex
+        };
+        let hash = digest(&bytes);
         let scoped = serde_json::to_vec(&(&principal.key_id, key))
             .map_err(|error| ControlError::Repository(error.to_string()))?;
-        let durable_key = format!("{:x}", Sha256::digest(&scoped));
+        let durable_key = digest(&scoped);
         let lookup = || {
             coordinator.lookup(&durable_key, &hash).map_err(|()| {
                 ControlError::Conflict(
