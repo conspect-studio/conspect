@@ -10,6 +10,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.ScrollView
+import android.widget.TextView
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -20,6 +21,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.util.ReflectionHelpers
 import studio.conspect.cast.tv.R
 import studio.conspect.cast.tv.iso.store.IsoClipStore
+import studio.conspect.cast.tv.iso.store.IsoClipStore.Status
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
@@ -71,6 +73,65 @@ class IsoLibraryUiTest {
             assertEquals("Play · 04:18", play.text.toString())
             assertSame(play, root.findFocus())
             assertNull(ReflectionHelpers.getField<Any?>(host, "player"))
+        }
+    }
+
+    @Test fun verifiedCompleteTakeOpensPickerOnlyOnExplicitExport() {
+        val row = LibraryRow("abcdefgh", IsoClipStore.Clip("abcdefgh", 10, 1, Status.COMPLETE))
+        val preview = Preview(java.io.File("unused"), length = "01:23", audio = true)
+        withPage(LibraryPage(listOf(row), 0, mapOf(row.id to preview))) { host, root ->
+            val entry = root.tree().single { it.tag == row.id }
+            assertTrue(entry.contentDescription.contains("Saved"))
+            entry.performClick()
+            assertNull(shadowOf(host).nextStartedActivity)
+            root.tree().filterIsInstance<Button>().single { it.text == "Export a copy…" }.performClick()
+            assertEquals(Intent.ACTION_CREATE_DOCUMENT, shadowOf(host).nextStartedActivity.action)
+        }
+    }
+
+    @Test fun nonCompleteTakesRepeatWarningBeforePickerAndCancelRestoresExport() {
+        val labels = mapOf(Status.LOW_SPACE to "Low space", Status.INTERRUPTED to "Interrupted",
+            Status.RECOVERED to "Recovered", Status.UNKNOWN to "Completion unknown")
+        for ((status, label) in labels) {
+            val row = LibraryRow("abcdefgh", IsoClipStore.Clip("abcdefgh", 10, 1, status))
+            val preview = Preview(java.io.File("unused"), length = "01:23", audio = false)
+            withPage(LibraryPage(listOf(row), 0, mapOf(row.id to preview))) { host, root ->
+                val entry = root.tree().single { it.tag == row.id }
+                assertTrue(entry.contentDescription.contains(label))
+                entry.performClick()
+                assertTrue(root.tree().filterIsInstance<TextView>().any { it.text == label })
+                val export = root.tree().filterIsInstance<Button>().single { it.text == "Export a copy…" }
+                export.performClick()
+                val dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog()
+                assertEquals("Cancel", (dialog.currentFocus as Button).text.toString())
+                val copy = dialog.window!!.decorView.tree().filterIsInstance<TextView>().map { it.text.toString() }.toList()
+                assertTrue(label in copy && "Take ABCDEFGH" in copy && "Choose location…" in copy)
+                assertNull(shadowOf(host).nextStartedActivity)
+                dialog.cancel()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertSame(export, root.findFocus())
+                assertNull(shadowOf(host).nextStartedActivity)
+                export.performClick()
+                org.robolectric.shadows.ShadowDialog.getLatestDialog().window!!.decorView.tree()
+                    .filterIsInstance<Button>().single { it.text == "Choose location…" }.performClick()
+                assertEquals(Intent.ACTION_CREATE_DOCUMENT, shadowOf(host).nextStartedActivity.action)
+            }
+        }
+    }
+
+    @Test @Config(qualifiers = "w1280dp-h800dp-land-xhdpi")
+    fun tabletQuarantineKeepsSelectionAndHasNoMediaControls() {
+        val row = LibraryRow("bad-take", null)
+        withPage(LibraryPage(listOf(row), 0, emptyMap())) { _, root ->
+            root.tree().single { it.tag == row.id }.performClick()
+            assertTrue(root.tree().single { it.tag == row.id }.isSelected)
+            assertTrue(root.tree().filterIsInstance<TextView>().any { it.text == "Unplayable" })
+            assertFalse(root.tree().any { it is androidx.media3.ui.PlayerView })
+            assertFalse(root.tree().filterIsInstance<Button>().any { it.text.startsWith("Play") || it.text.startsWith("Export") })
+            val back = root.findFocus() as Button
+            assertEquals("Back to list", back.text.toString())
+            back.performClick()
+            assertEquals(row.id, root.findFocus().tag)
         }
     }
 

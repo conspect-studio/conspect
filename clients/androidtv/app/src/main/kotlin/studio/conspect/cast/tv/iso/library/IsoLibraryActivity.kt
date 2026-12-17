@@ -31,6 +31,7 @@ import androidx.media3.ui.PlayerView
 import studio.conspect.cast.tv.R
 import studio.conspect.cast.tv.R.string as S
 import studio.conspect.cast.tv.iso.IsoController
+import studio.conspect.cast.tv.iso.store.IsoClipStore
 import java.util.Date
 
 @UnstableApi
@@ -40,6 +41,7 @@ class IsoLibraryActivity : Activity() {
     private var page: LibraryPage? = null
     private var selected: String? = null
     private var pendingExport: String? = null
+    private var exportSnapshot: Bundle? = null
     private var modal: Dialog? = null
     private var player: ExoPlayer? = null
     private var working = false
@@ -52,6 +54,7 @@ class IsoLibraryActivity : Activity() {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::back)
         }
         pendingExport = state?.getString("picker")
+        exportSnapshot = state?.getBundle("snapshot")
         // A recreated picker delivers its result before resume. Do not race it with a disk read.
         if (pendingExport == null) load(state?.getString("anchor"), state?.getString("selected"))
         else progress(S.iso_library_loading)
@@ -59,6 +62,7 @@ class IsoLibraryActivity : Activity() {
 
     override fun onSaveInstanceState(out: Bundle) {
         out.putString("picker", pendingExport)
+        out.putBundle("snapshot", exportSnapshot)
         out.putString("selected", selected)
         out.putString("anchor", selected ?: currentFocus?.tag as? String ?: page?.let { it.rows.getOrNull(it.start)?.id })
         super.onSaveInstanceState(out)
@@ -132,11 +136,16 @@ class IsoLibraryActivity : Activity() {
     private fun showList(anchor: String? = null): Unit = with(ui) {
         releasePlayer()
         selected = null
-        val data = requireNotNull(page)
         val camera = button(S.iso_library_camera) { finish() }
+        val pane = listPane(camera)
+        display(if (expanded) rail(camera, pane) else pane, anchor?.let { pane.findViewWithTag<View>(it) }
+            ?: page?.let { it.rows.getOrNull(it.start) }?.let { pane.findViewWithTag<View>(it.id) } ?: camera)
+    }
+
+    private fun listPane(camera: View, split: Boolean = false): LinearLayout = with(ui) {
+        val data = requireNotNull(page)
         val content = column(18)
         val setup = button(if (data.rows.isEmpty()) S.iso_library_first else S.iso_library_setup, blue) { finish() }
-        var target: View? = null
         with(content) {
             if (!expanded) item(header(camera), 0)
             item(text(getString(S.iso_library_title), 28, white, true))
@@ -146,27 +155,23 @@ class IsoLibraryActivity : Activity() {
             var group = ""
             for (row in data.rows.drop(data.start).take(PAGE_SIZE)) {
                 val date = row.clip?.let { DateFormat.getMediumDateFormat(context).format(Date(it.modifiedAtMillis)) }
-                    ?: getString(S.iso_library_incomplete)
-                if (date != group) {
+                if (!split && date != null && date != group) {
                     group = date
                     item(text(group, 18, blue, true), 24)
                 }
-                val entry = recording(row, data.previews[row.id])
-                if (target == null || anchor == row.id) target = entry
-                item(entry)
+                item(recording(row, data.previews[row.id], split))
             }
             data.rows.getOrNull(data.start + PAGE_SIZE)?.let { next ->
                 item(button(S.iso_library_next) { load(next.id) })
             }
         }
-        val pane = column().apply {
+        column().apply {
             addView(scroll(content), LayoutParams(MATCH_PARENT, 0, 1f))
-            addView(setup, LayoutParams(if (expanded) dp(360) else MATCH_PARENT, WRAP_CONTENT).apply {
+            addView(setup, LayoutParams(if (expanded && !split) dp(360) else MATCH_PARENT, WRAP_CONTENT).apply {
                 gravity = Gravity.START
                 setMargins(dp(18), dp(8), dp(18), dp(16))
             })
         }
-        display(if (expanded) rail(camera, pane) else pane, target ?: camera)
     }
 
     private fun rail(camera: View, pane: View) = with(ui) {
@@ -181,39 +186,46 @@ class IsoLibraryActivity : Activity() {
         }
     }
 
-    private fun recording(row: LibraryRow, preview: Preview?) = with(ui) {
+    private fun recording(row: LibraryRow, preview: Preview?, split: Boolean) = with(ui) {
         column(12).apply {
             tag = row.id
-            control(card, 16) { showDetail(row) }
+            isSelected = selected == row.id
+            control(if (isSelected) 0xff1d304b.toInt() else card, 16) { showDetail(row) }
             gravity = Gravity.CENTER_VERTICAL
-            if (preview?.frame != null && resources.configuration.fontScale <= 1.3f && resources.configuration.screenWidthDp >= 360) {
+            if (!split && row.outcome == Outcome.SAVED && preview?.frame != null && resources.configuration.fontScale <= 1.3f && resources.configuration.screenWidthDp >= 360) {
                 orientation = LinearLayout.HORIZONTAL
                 addView(ImageView(context).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
                     setImageBitmap(preview.frame)
                 }, LayoutParams(dp(92), dp(58)).apply { marginEnd = dp(14) })
             }
-            val title = name(row)
-            val status = getString(if (row.clip == null) S.iso_library_incomplete else S.iso_library_saved)
-            val info = row.clip?.let { clip ->
-                pair(preview?.length ?: DateFormat.getTimeFormat(context).format(Date(clip.modifiedAtMillis)), size(row))
-            }
-            contentDescription = listOfNotNull(title, status, info).joinToString(", ")
+            val title = if (isSelected) getString(S.iso_library_selected, name(row)) else name(row)
+            val info = row.clip?.let { preview?.length?.let { pair(it, size(row)) } ?: size(row) }
+            contentDescription = listOfNotNull(name(row), getString(row.outcome.label),
+                row.outcome.reason?.let { getString(it) }, info).joinToString(", ")
             addView(column().apply {
                 item(text(title, 17, white, true), 0)
-                item(text(status, 15, if (info == null) amber else green, true), 2)
-                if (info != null) item(text(info, 15), 3)
+                item(status(row.outcome, 16), 4)
+                if (!split && info != null) item(text(info, 15), 3)
             }, MATCH_PARENT, WRAP_CONTENT)
         }
     }
 
     private fun showDetail(row: LibraryRow, focusExport: Boolean = false): Unit = with(ui) {
+        releasePlayer()
         selected = row.id
         val preview = page?.previews?.get(row.id)
         val camera = button(S.iso_library_camera) { finish() }
         val back = button(S.iso_library_title) { showList(row.id) }
         val play = button(S.iso_library_play, blue) {}
-        val export = button(S.iso_library_export) { chooseDestination(row) }
+        val returnToList = button(if (expanded) S.iso_library_back_list else S.iso_library_back, blue) { showList(row.id) }
+        val export = button(S.iso_library_export) {}
+        export.setOnClickListener {
+            player?.pause()
+            val audio = requireNotNull(preview?.audio)
+            if (row.outcome == Outcome.SAVED) chooseDestination(row, audio)
+            else modal = confirm(name(row), export, row.outcome) { chooseDestination(row, audio) }
+        }
         val delete = button(S.iso_library_delete) {}
         delete.setOnClickListener {
             player?.pause()
@@ -222,9 +234,13 @@ class IsoLibraryActivity : Activity() {
         val content = column(18).apply {
             if (!expanded) item(header(back), 0)
             item(text(name(row), 26, white, true))
+            item(column(14).apply {
+                background = shape(card)
+                item(status(row.outcome, 18), 0)
+                row.outcome.reason?.let { item(text(getString(it)), 8) }
+            })
             if (preview == null) {
-                item(text(getString(S.iso_library_incomplete), 20, amber, true))
-                item(text(getString(S.iso_library_reason)))
+                item(text(getString(S.iso_library_keep)), 24)
             } else {
                 val surface = PlayerView(context).apply {
                     useController = false
@@ -241,7 +257,8 @@ class IsoLibraryActivity : Activity() {
                     addView(poster)
                 })
                 val label = getString(S.iso_library_play)
-                play.text = preview.length?.let { pair(label, it) } ?: label
+                val playLabel = preview.length?.let { pair(label, it) } ?: label
+                play.text = playLabel
                 play.setOnClickListener {
                     if (player == null) {
                         val video = ExoPlayer.Builder(context).build()
@@ -250,14 +267,14 @@ class IsoLibraryActivity : Activity() {
                         video.addListener(object : Player.Listener {
                             override fun onRenderedFirstFrame() { poster.visibility = View.GONE }
                             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                                play.setText(if (isPlaying) S.iso_library_pause else S.iso_library_play)
+                                play.text = if (isPlaying) getString(S.iso_library_pause) else playLabel
                             }
                             override fun onPlayerError(error: PlaybackException) {
                                 if (player !== video) return
                                 surface.player = null
                                 releasePlayer()
                                 poster.visibility = View.VISIBLE
-                                play.setText(S.iso_library_play)
+                                play.text = playLabel
                                 notice(S.iso_library_player_error)
                             }
                         })
@@ -276,15 +293,23 @@ class IsoLibraryActivity : Activity() {
                 item(column(16).apply {
                     background = shape(card)
                     item(text(getString(S.iso_library_clock), 16, amber, true), 0)
-                    item(text(getString(S.iso_library_copy), 15), 8)
+                    if (row.outcome == Outcome.SAVED) item(text(getString(S.iso_library_copy), 15), 8)
                 }, 20)
                 item(export, 20)
             }
             item(delete)
+            if (preview == null) item(returnToList)
         }
         val pane = scroll(content)
-        display(if (expanded) rail(camera, pane) else pane, when {
-            preview == null -> delete
+        val body = if (expanded) rail(camera, LinearLayout(this@IsoLibraryActivity).apply {
+            val list = listPane(camera, split = true)
+            addView(list, dp(minOf(396, resources.configuration.screenWidthDp / 3)), MATCH_PARENT)
+            addView(pane, LayoutParams(0, MATCH_PARENT, 1f))
+            val entry = list.findViewWithTag<View>(row.id)
+            entry?.post { entry.requestRectangleOnScreen(android.graphics.Rect(0, 0, entry.width, entry.height), true) }
+        }) else pane
+        display(body, when {
+            preview == null -> returnToList
             focusExport -> export
             else -> play
         })
@@ -304,13 +329,22 @@ class IsoLibraryActivity : Activity() {
         player = null
     }
 
-    private fun chooseDestination(row: LibraryRow) {
+    private fun chooseDestination(row: LibraryRow, audio: Boolean) {
         player?.pause()
         pendingExport = row.id
+        val clip = requireNotNull(row.clip)
+        exportSnapshot = Bundle().apply {
+            putString("id", clip.id)
+            putLong("bytes", clip.bytes)
+            putLong("modified", clip.modifiedAtMillis)
+            putString("status", clip.status.name)
+            putBoolean("audio", audio)
+        }
         try {
             startActivityForResult(exportIntent(row), EXPORT)
         } catch (_: RuntimeException) {
             pendingExport = null
+            exportSnapshot = null
             notice(S.iso_library_export_error)
         }
     }
@@ -320,8 +354,10 @@ class IsoLibraryActivity : Activity() {
         if (requestCode != EXPORT) return
         val id = pendingExport ?: return
         pendingExport = null
+        val snapshot = exportSnapshot
+        exportSnapshot = null
         val uri = data?.data
-        if (resultCode != RESULT_OK || uri?.scheme != "content" || uri.authority.isNullOrBlank()) {
+        if (resultCode != RESULT_OK || uri?.scheme != "content" || uri.authority.isNullOrBlank() || snapshot?.getString("id") != id) {
             if (resultCode == RESULT_OK) notice(S.iso_library_export_error)
             load(id, id, true)
             return
@@ -329,9 +365,11 @@ class IsoLibraryActivity : Activity() {
         progress(S.iso_library_copying)
         val resolver = applicationContext.contentResolver
         controller.library({ store ->
-            val length = store.playbackFile(id).length()
-            check(length > 0)
-            checkNotNull(resolver.openOutputStream(uri, "wt")).use { check(store.export(id, it) == length) }
+            val expected = IsoClipStore.Clip(id, snapshot.getLong("bytes"), snapshot.getLong("modified"),
+                IsoClipStore.Status.valueOf(checkNotNull(snapshot.getString("status"))))
+            store.exportVerified(expected, snapshot.getBoolean("audio")) {
+                checkNotNull(resolver.openOutputStream(uri, "wt"))
+            }
         }) { result ->
             if (alive) {
                 notice(if (result.isSuccess) S.iso_library_exported else S.iso_library_export_error)
