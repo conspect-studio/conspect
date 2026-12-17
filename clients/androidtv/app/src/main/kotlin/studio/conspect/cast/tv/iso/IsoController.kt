@@ -12,6 +12,7 @@ import studio.conspect.cast.tv.iso.camera.IsoReason
 import studio.conspect.cast.tv.iso.camera.IsoResult
 import studio.conspect.cast.tv.iso.camera.LocalIsoRecorder
 import studio.conspect.cast.tv.iso.store.IsoClipStore
+import studio.conspect.cast.tv.iso.store.IsoTiming
 import java.io.File
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -241,6 +242,16 @@ internal class IsoController(
                     else -> IsoClipStore.Status.INTERRUPTED
                 }
                 val clip = clips.publish(reservation.id, status) ?: return@io failure("Clip failed validation")
+                // Timing is supplemental. A failed scan, storage exhaustion or crash must not
+                // hide an already published original, nor invent clock data during recovery.
+                result.clock?.let { sensor ->
+                    try {
+                        val media = IsoTiming.scan(clips.playbackFile(clip.id))
+                        clips.saveTiming(clip, IsoTiming(clip.id, current.take.cameraId, 30, sensor, media))
+                    } catch (_: Exception) {
+                        // Missing sidecar means no timing evidence. The MP4 remains unsynchronised.
+                    }
+                }
                 when (status) {
                     IsoClipStore.Status.LOW_SPACE -> IsoState(message = "Low space: partial clip available",
                         outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)
