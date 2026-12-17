@@ -1,0 +1,4 @@
+<resources>
+    <string name="offline_entry_description">No link required. Recordings stay on this device.</string>
+    <string name="offline_entry_label">Record ISO offline</string>
+</resources>

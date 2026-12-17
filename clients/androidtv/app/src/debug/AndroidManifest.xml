@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Debug variant only (#848): lets the instrumented playback harness reach a controlled feed on the device's own
-     loopback. The release manifest and its cleartext ban are untouched; nothing here ships. -->
+<!-- Debug variant only. Nothing here ships; the release manifest is untouched and fixture-free.
+     (#848/#855/#857) networkSecurityConfig lets the instrumented playback harness reach a controlled feed on the
+     device's own loopback. (#850) FixtureShellActivity presents labelled non-live fixtures for presentation review. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:networkSecurityConfig="@xml/debug_network_security" />
+    <application android:networkSecurityConfig="@xml/debug_network_security">
+        <activity
+            android:name=".link.FixtureShellActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+    </application>
 </manifest>

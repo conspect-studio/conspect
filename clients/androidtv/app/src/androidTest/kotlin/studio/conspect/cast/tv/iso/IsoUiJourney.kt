@@ -1,0 +1,165 @@
+package studio.conspect.cast.tv.iso
+
+import android.app.Activity
+import android.graphics.Rect
+import android.media.MediaMetadataRetriever
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.TextureView
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager.LayoutParams.FLAG_SECURE
+import android.view.inspector.WindowInspector
+import android.widget.Button
+import android.widget.ImageView
+import android.widget.TextView
+import androidx.annotation.RequiresApi
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.PlayerView
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import studio.conspect.cast.tv.R
+import studio.conspect.cast.tv.iso.library.IsoLibraryActivity
+import studio.conspect.cast.tv.iso.library.duration
+import studio.conspect.cast.tv.iso.store.IsoClipStore
+import studio.conspect.cast.tv.iso.ui.IsoActivity
+import studio.conspect.cast.tv.link.ShellActivity
+import java.io.File
+import java.util.concurrent.FutureTask
+
+/** No direct activity launches after the shell, controller calls, capture of pixels, or media exports. */
+@RequiresApi(36)
+@androidx.annotation.OptIn(UnstableApi::class)
+internal class IsoUiJourney {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext
+    private val monitor = ActivityLifecycleMonitorRegistry.getInstance()
+
+    fun run(decode: (File) -> String): String {
+        stage("shell")
+        val store = IsoClipStore(context.noBackupFilesDir) { file, mic -> IsoClipProbe.inspect(file, mic) != null }
+        check(store.list().isEmpty() && store.incompleteIds().isEmpty())
+        ActivityScenario.launch(ShellActivity::class.java).use {
+            await(ShellActivity::class.java) { _, views -> views.clickLabel(context.getString(R.string.offline_entry_label)) }
+            stage("setup")
+            await(IsoActivity::class.java) { _, views ->
+                views.has("Microphone off") && views.clickLabel("Preview camera")
+            }
+            stage("preview")
+            var firstTimestamp = 0L
+            await(IsoActivity::class.java) { activity, views ->
+                val texture = views.filterIsInstance<TextureView>().singleOrNull()
+                val timestamp = texture?.surfaceTexture?.timestamp ?: 0L
+                if (firstTimestamp == 0L) firstTimestamp = timestamp
+                activity.secure() && timestamp > firstTimestamp && views.has("Ready to record") &&
+                    views.has("Mic off   ·   No audio track") && views.clickLabel("Start recording")
+            }
+            stage("record")
+            await(IsoActivity::class.java) { activity, views ->
+                activity.secure() && views.filterIsInstance<TextView>().any { view ->
+                    val timer = view.text.toString()
+                    timer.startsWith("●  Recording") && (timer.takeLast(2).toIntOrNull() ?: 0) >= 4
+                } && views.clickLabel("Stop recording")
+            }
+            stage("save")
+            await(IsoActivity::class.java) { _, views -> views.has("Recording saved") }
+            stage("decode")
+            val clip = store.list().single()
+            val file = store.playbackFile(clip.id)
+            val decoded = decode(file)
+            // AAPT normalizes whitespace in iso_library_metadata. Format the compiled resource,
+            // using the same container duration as the library (not the video track duration).
+            val length = MediaMetadataRetriever().use { reader ->
+                file.inputStream().use { reader.setDataSource(it.fd) }
+                duration(checkNotNull(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)).toLong() * 1000)
+            }
+            stage("library")
+            await(IsoActivity::class.java) { _, views -> views.clickLabel("View recordings") }
+            await(IsoLibraryActivity::class.java) { _, views -> views.singleOrNull { it.tag == clip.id }?.click() == true }
+            stage("detail")
+            await(IsoLibraryActivity::class.java) { _, views ->
+                views.has(context.getString(R.string.iso_library_silent)) && views.filterIsInstance<PlayerView>().size == 1
+            }
+            stage("play")
+            await(IsoLibraryActivity::class.java) { activity, views ->
+                views.clickLabel(activity.getString(R.string.iso_library_metadata, activity.getString(R.string.iso_library_play), length))
+            }
+            stage("render")
+            // The app removes the sibling poster only on Media3's first rendered frame. Require progress too.
+            await(IsoLibraryActivity::class.java) { _, views ->
+                val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
+                surface.player != null && surface.rendered()
+            }
+            stage("progress")
+            await(IsoLibraryActivity::class.java) { _, views ->
+                val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
+                val player = surface.player ?: return@await false
+                player.isPlaying && player.currentPosition >= 250 && surface.rendered() &&
+                    views.clickLabel(context.getString(R.string.iso_library_pause))
+            }
+            stage("pause")
+            await(IsoLibraryActivity::class.java) { _, views ->
+                views.filterIsInstance<PlayerView>().singleOrNull()?.player?.isPlaying == false
+            }
+            stage("delete")
+            await(IsoLibraryActivity::class.java) { _, views -> views.clickLabel(context.getString(R.string.iso_library_delete)) }
+            stage("confirm")
+            check(file.isFile)
+            await(IsoLibraryActivity::class.java, dialog = true) { _, views ->
+                views.clickLabel(context.getString(R.string.iso_library_permanent))
+            }
+            stage("empty")
+            await(IsoLibraryActivity::class.java) { _, views -> views.has(context.getString(R.string.iso_library_empty)) }
+            check(!file.exists() && store.list().isEmpty() && store.incompleteIds().isEmpty())
+            return decoded
+        }
+    }
+
+    // Only a fixed stage vocabulary leaves the device, even on failure.
+    private fun stage(name: String) = instrumentation.sendStatus(2, Bundle().apply { putString("iso_stage", name) })
+
+    private fun Activity.secure() = window.attributes.flags and FLAG_SECURE != 0
+    private fun PlayerView.rendered(): Boolean {
+        val container = parent as ViewGroup
+        val poster = (0 until container.childCount).map { container.getChildAt(it) }.filterIsInstance<ImageView>().single()
+        return poster.visibility == View.GONE
+    }
+    private fun List<View>.has(label: String) = any { it is TextView && it.text.toString() == label }
+    private fun List<View>.clickLabel(label: String) = filterIsInstance<Button>().singleOrNull {
+        it.text.toString() == label
+    }?.click() == true
+
+    private fun View.click(): Boolean {
+        if (!isEnabled || !isClickable || !isLaidOut) return false
+        val box = Rect(0, 0, width, height)
+        if (requestRectangleOnScreen(box, true)) return false
+        if (!getGlobalVisibleRect(box) || box.isEmpty) return false
+        return performClick()
+    }
+
+    private fun View.visibleTree(out: MutableList<View>) {
+        if (!isShown) return
+        out.add(this)
+        if (this is ViewGroup) for (i in 0 until childCount) getChildAt(i).visibleTree(out)
+    }
+
+    private fun await(type: Class<out Activity>, dialog: Boolean = false, action: (Activity, List<View>) -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + 25_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            // Propagate assertion failures on the instrumentation thread, not as an app process crash.
+            val step = FutureTask {
+                val activity = monitor.getActivitiesInStage(Stage.RESUMED).singleOrNull() ?: return@FutureTask false
+                if (!type.isInstance(activity)) return@FutureTask false
+                val root = WindowInspector.getGlobalWindowViews().singleOrNull { it.hasWindowFocus() } ?: return@FutureTask false
+                if ((root !== activity.window.decorView) != dialog) return@FutureTask false
+                action(activity, mutableListOf<View>().also { root.visibleTree(it) })
+            }
+            instrumentation.runOnMainSync(step)
+            if (step.get()) return
+            SystemClock.sleep(100)
+        }
+        error("ISO UI step timed out")
+    }
+}

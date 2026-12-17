@@ -12,6 +12,9 @@ class ConspectApp : Application() {
         // Media3 logs failing URLs and stack traces; a URL here holds the cast token (ADR-0114 5.8).
         Log.setLogLevel(Log.LOG_LEVEL_OFF)
         Log.setLogStackTraces(false)
-        CastReceiverContext.initInstance(this)
+        // The phone/tablet shell must start where Google Play services is missing or too old; Cast Connect is a TV
+        // feature. Initialise exactly as before, but a failure here no longer kills the process (the TV path, where
+        // the receiver is provided by the platform, is unchanged).
+        runCatching { CastReceiverContext.initInstance(this) }
     }
 }

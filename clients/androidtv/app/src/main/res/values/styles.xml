@@ -42,4 +42,13 @@
         <item name="android:layout_height">0dp</item>
         <item name="android:layout_weight">1</item>
     </style>
+
+    <!-- Dark confirmation dialogs (#850): same surface as the app, Cancel first. -->
+    <style name="ShellDialog" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/shell_dialog_bg</item>
+        <item name="android:textColorPrimary">#e8ecf1</item>
+        <item name="android:textColorSecondary">#b4bdca</item>
+        <item name="android:colorBackground">#141a24</item>
+        <item name="android:buttonBarButtonStyle">@android:style/Widget.Material.Button.Borderless</item>
+    </style>
 </resources>

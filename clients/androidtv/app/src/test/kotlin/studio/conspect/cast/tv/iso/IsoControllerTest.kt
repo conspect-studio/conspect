@@ -1,0 +1,185 @@
+package studio.conspect.cast.tv.iso
+
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import studio.conspect.cast.tv.iso.camera.IsoReason
+import studio.conspect.cast.tv.iso.camera.IsoResult
+import studio.conspect.cast.tv.iso.store.IsoClipStore
+import java.util.ArrayDeque
+
+class IsoControllerTest {
+    @get:Rule val folder = TemporaryFolder()
+    private val disk = ArrayDeque<Runnable>()
+    private val main = ArrayDeque<Runnable>()
+    private val timers = ArrayDeque<Runnable>()
+    private var free = 200L * 1024 * 1024
+    private var allowed = true
+    private var visible = true
+    private var valid = true
+    private val store by lazy { IsoClipStore(folder.root, usableBytes = { free }) { _, mic -> valid && mic } }
+    private val sessions = mutableListOf<Session>()
+    private class Session(val options: IsoStart, val started: () -> Unit, val finished: (IsoResult) -> Unit) {
+        var request: IsoReason? = null
+        fun finish(reason: IsoReason = IsoReason.STOPPED, finalized: Boolean = true) {
+            options.output.writeText("media")
+            finished(IsoResult(options.output, reason, finalized))
+        }
+    }
+    private val controller by lazy {
+        IsoController({ store }, { free }, { allowed }, { 42L }, { disk.add(it) }, { main.add(it) },
+            { timers.add(it) }) { options, started, finished ->
+            val session = Session(options, started, finished)
+            sessions.add(session)
+            IsoStop { session.request = it }
+        }
+    }
+    private fun drain() {
+        while (main.isNotEmpty() || disk.isNotEmpty()) (main.poll() ?: disk.remove()).run()
+    }
+    private fun start() = controller.start("0", true, { visible })
+
+    @Test fun startupRecoveryRunsOnceAndLibraryFailureRestoresIdleState() {
+        val pending = store.reserve(true, 1)
+        pending.file.writeText("media")
+        val states = mutableListOf<IsoState>()
+        val unsubscribe = controller.observe { states.add(it) }
+        drain()
+        assertEquals(pending.id, store.list().single().id)
+        val later = store.reserve(true, 1)
+        later.file.writeText("media")
+        controller.library<Unit>({ error("destination unavailable") }) { assertTrue(it.isFailure) }
+        drain()
+        assertEquals(listOf(false, true, false), states.map { it.busy })
+        unsubscribe()
+        controller.library({ it.list() }) { assertEquals(pending.id, it.getOrThrow().single().id) }
+        drain()
+        assertEquals(3, states.size)
+        assertTrue(later.file.exists())
+    }
+
+    @Test fun recoveryPrecedesReservationAndLibraryCannotRaceWithTake() {
+        val old = store.reserve(true, 1)
+        old.file.writeText("media")
+        start()
+        start()
+        drain()
+        assertEquals(old.id, store.list().single().id)
+        val session = sessions.single()
+        session.started()
+        assertEquals(42L, controller.state.startedAtMillis)
+        var rejected = false
+        controller.library({ fail() }) { rejected = it.isFailure }
+        assertTrue(rejected)
+        controller.stop()
+        assertFalse(session.options.isForeground())
+        session.finish()
+        assertTrue(controller.busy)
+        drain()
+        assertEquals(IsoOutcome.SAVED, controller.state.outcome)
+        assertEquals(2, store.list().size)
+        controller.library({ it.list() }) { assertEquals(2, it.getOrThrow().size) }
+        start()
+        drain()
+        assertEquals(1, sessions.size)
+    }
+
+    @Test fun cancellationInvalidatesReservationAndDiscardsEvenValidFinalizedMedia() {
+        start()
+        controller.cancel()
+        drain()
+        assertTrue(sessions.isEmpty())
+        start()
+        drain()
+        controller.cancel()
+        val session = sessions.single()
+        session.started()
+        assertFalse(controller.state.recording)
+        session.finish(IsoReason.CANCELLED)
+        drain()
+        assertEquals(IsoOutcome.CANCELLED, controller.state.outcome)
+        assertTrue(store.recover().isEmpty())
+        assertTrue(store.list().isEmpty())
+        assertTrue(store.incompleteIds().isEmpty())
+        assertFalse(session.options.output.exists())
+    }
+
+    @Test fun accessCheckedBeforeAndAfterReservationAndDuringRecording() {
+        visible = false
+        start()
+        visible = true
+        assertFalse(controller.busy)
+        start()
+        allowed = false
+        drain()
+        assertTrue(sessions.isEmpty())
+        allowed = true
+        start()
+        drain()
+        allowed = false
+        controller.permissionsChanged()
+        assertEquals(IsoReason.PERMISSION_LOST, sessions.single().request)
+        sessions.single().finish(IsoReason.PERMISSION_LOST)
+        drain()
+        assertEquals(IsoOutcome.INTERRUPTED, controller.state.outcome)
+    }
+
+    @Test fun staleCallbacksCannotPublishOrStopAnotherTake() {
+        start()
+        drain()
+        val old = sessions.single()
+        controller.foregroundLost()
+        assertEquals(IsoReason.FOREGROUND_LOST, old.request)
+        old.finish(IsoReason.FOREGROUND_LOST)
+        old.finished(IsoResult(old.options.output, IsoReason.ERROR, false))
+        drain()
+        assertEquals(IsoOutcome.INTERRUPTED, controller.state.outcome)
+        start()
+        drain()
+        old.started()
+        old.finished(IsoResult(old.options.output, IsoReason.STOPPED, true))
+        drain()
+        assertFalse(controller.state.recording)
+        assertTrue(controller.state.active)
+        assertNull(sessions.last().request)
+    }
+
+    @Test fun invalidMediaNeverReportsSavedAndUnfinalizedValidMediaIsInterrupted() {
+        start()
+        drain()
+        valid = false
+        sessions.single().finish()
+        drain()
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertNull(controller.state.clipId)
+        assertEquals(1, store.incompleteIds().size)
+        valid = true
+        start()
+        drain()
+        sessions.last().finish(finalized = false)
+        drain()
+        assertEquals(IsoOutcome.INTERRUPTED, controller.state.outcome)
+        assertEquals(store.list().single().id, controller.state.clipId)
+    }
+
+    @Test fun spaceMonitorStopsAboveReserveAndReleasesGateAfterFailedReservation() {
+        free = 65L * 1024 * 1024
+        start()
+        drain()
+        assertFalse(controller.busy)
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        free *= 3
+        start()
+        drain()
+        sessions.single().started()
+        free = 65L * 1024 * 1024
+        timers.remove().run()
+        drain()
+        assertEquals(IsoReason.STOPPED, sessions.single().request)
+        sessions.single().finish()
+        drain()
+        assertEquals(IsoOutcome.INTERRUPTED, controller.state.outcome)
+        assertTrue(controller.state.message.contains("space"))
+    }
+}
