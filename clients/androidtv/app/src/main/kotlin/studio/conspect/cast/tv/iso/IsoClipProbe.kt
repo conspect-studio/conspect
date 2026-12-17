@@ -5,6 +5,44 @@ import android.media.MediaFormat
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+
+/** Reject a truncated fast-start MP4 even if its index and first sample are readable. The
+ * recorder finalizes explicitly sized boxes. Skip payloads without loading a long take into RAM. */
+internal fun completeIsoContainer(channel: FileChannel): Boolean {
+    val length = channel.size()
+    val header = ByteBuffer.allocate(8)
+    fun readHeader(position: Long): Boolean {
+        header.clear()
+        while (header.hasRemaining()) {
+            if (channel.read(header, position + header.position()) <= 0) return false
+        }
+        header.flip()
+        return true
+    }
+    var offset = 0L
+    var hasIndex = false
+    var hasMedia = false
+    var boxes = 0
+    while (offset < length) {
+        if (++boxes > 4096 || length - offset < 8 || !readHeader(offset)) return false
+        var size = header.int.toLong() and 0xffffffffL
+        val type = header.int
+        val extended = size == 1L
+        if (extended) {
+            if (length - offset < 16 || !readHeader(offset + 8)) return false
+            size = header.long
+        }
+        val headerSize = if (extended) 16 else 8
+        if (size < headerSize || size > length - offset) return false
+        when (type) {
+            0x6d6f6f76 -> if (size > headerSize) hasIndex = true // moov
+            0x6d646174 -> if (size > headerSize) hasMedia = true // mdat
+        }
+        offset += size
+    }
+    return hasIndex && hasMedia
+}
 
 internal data class IsoTrack(
     val mime: String,
@@ -32,6 +70,7 @@ internal object IsoClipProbe {
         if (!file.isFile || file.length() == 0L) return null
         return try {
             file.inputStream().use { input ->
+                if (!completeIsoContainer(input.channel)) return null
                 val extractor = MediaExtractor()
                 try {
                     // Only a local descriptor is accepted. Never interpret a filename as a URL.
