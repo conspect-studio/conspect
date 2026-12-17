@@ -174,6 +174,9 @@ class IsoLibraryReviewTest {
         instrumentation.waitForIdleSync()
         await(root, dialog, expected)
         instrumentation.uiAutomation.waitForIdle(300, 5000)
+        // Accessibility idle can predate the first composited detail frame on SwiftShader.
+        SystemClock.sleep(850)
+        await(root, dialog, expected)
         // The view hierarchy can advance before SurfaceFlinger presents the new window.
         // Require visible status ink within the first rows, not merely a loaded view tree.
         val bounds = mutableListOf<Rect>()
@@ -196,7 +199,22 @@ class IsoLibraryReviewTest {
             finally { raw.recycle() }
         }
         var bitmap = screen()
-        while (!bounds.all { box ->
+        // Do not publish the old list while the selected detail is still being composited.
+        // Skip system bars and the scroll indicator when comparing sequential frames.
+        fun stable(): Boolean {
+            SystemClock.sleep(300)
+            val next = screen()
+            val previous = bitmap
+            bitmap = next
+            return try {
+                (next.height / 12 until next.height * 11 / 12 step 12).all { y ->
+                    (next.width / 20 until next.width * 19 / 20 step 12).all { x ->
+                        previous.getPixel(x, y) == next.getPixel(x, y)
+                    }
+                }
+            } finally { previous.recycle() }
+        }
+        while (!stable() || !bounds.all { box ->
             (box.top until box.bottom step 2).any { y -> (box.left until box.right step 2).any { x ->
                 android.graphics.Color.green(bitmap.getPixel(x, y)) > 150
             } }
