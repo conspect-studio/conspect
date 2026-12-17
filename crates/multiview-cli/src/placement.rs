@@ -255,13 +255,9 @@ pub(crate) fn live_add_fits(load: &DeviceLoad, size: Resolution, demand: &Pipeli
         return false;
     };
     let policy = PlacementPolicy::default();
-    let mut projected_load = load.clone();
-    projected_load.vram_used_bytes = Some(projected);
-    if projected_load
-        .vram_used_frac()
-        .is_none_or(|share| share > policy.headroom_ceiling)
-        || projected > total
-    {
+    // The live-open policy reserves exactly 15% of physical bytes. Do not
+    // round the projection to a telemetry fraction before enforcing it.
+    if total == 0 || u128::from(projected) * 100 > u128::from(total) * 85 {
         return false;
     }
     let loads = std::slice::from_ref(load);
@@ -811,6 +807,12 @@ gpu_budget_policy = "{policy}"
         load.vram_used_bytes = Some(81_880_000);
         assert!(fits(&load));
         load.vram_used_bytes = Some(81_900_000);
+        assert!(!fits(&load));
+        // A boundary-crossing byte disappears when VRAM is rounded to f32.
+        load.vram_total_bytes = Some(20_000_000_000);
+        load.vram_used_bytes = Some(17_000_000_000 - 3_110_400);
+        assert!(fits(&load));
+        load.vram_used_bytes = Some(17_000_000_001 - 3_110_400);
         assert!(!fits(&load));
         load.vram_used_bytes = Some(0);
         load.enc_util_frac = Some(0.97);
