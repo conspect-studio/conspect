@@ -115,9 +115,13 @@ impl History {
 
     fn commit(&self, item: &BakedTick) -> Option<()> {
         let mut pool = self.pool.try_lock().ok()?;
-        let picture = pool.commit(&item.canvas);
         let mut slot = self.slot(item.tick)?.try_lock().ok()?;
-        *slot = picture.map(|canvas| BakedTick {
+        // This slot is d+1 ticks old, not the reader's d-tick sample.
+        // Release it before choosing a writable picture so one indefinitely
+        // held older publication can consume the spare without causing gaps.
+        // A busy slot skips even the copy; readers only ever try_lock.
+        *slot = None;
+        *slot = pool.commit(&item.canvas).map(|canvas| BakedTick {
             tick: item.tick,
             canvas,
         });

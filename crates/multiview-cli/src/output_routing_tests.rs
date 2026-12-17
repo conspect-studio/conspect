@@ -158,6 +158,45 @@ fn history_plan_charges_shared_formatted_pool_once_until_readers_release() {
 }
 
 #[test]
+fn formatted_delay_survives_one_indefinitely_held_old_picture() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let meter = Arc::new(FormattedMeter::default());
+    let mut image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let bytes = 64 * 32 * 3 / 2 * 4;
+    let feed = FormattedTap::new(&meter)
+        .subscribe_delay(format, 2, bytes)
+        .unwrap();
+    let mut held = None;
+    for tick in 0..10_000 {
+        Arc::get_mut(&mut image)
+            .unwrap()
+            .planes_mut()
+            .0
+            .fill(u8::try_from(tick % 200).unwrap());
+        meter.record(&BakedTick {
+            tick,
+            canvas: image.clone(),
+        });
+        if tick >= 2 {
+            let frame = feed.at(tick).unwrap();
+            assert_eq!(u64::from(frame.y_plane()[0]), (tick - 2) % 200);
+            if tick == 2 {
+                held = Some(frame);
+            }
+        }
+    }
+    assert_eq!(held.unwrap().y_plane()[0], 0);
+    assert_eq!(feed.work().unwrap().exhausted, 0);
+    assert_eq!(feed.work().unwrap().reserved_bytes, bytes);
+}
+
+#[test]
 fn formatted_delay_is_exact_shared_and_does_not_pin_the_producer() {
     use multiview_compositor::pipeline::history::PictureFormat;
     let meter = Arc::new(FormattedMeter::default());
