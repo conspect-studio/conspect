@@ -1,0 +1,262 @@
+package studio.conspect.cast.tv.iso
+
+import android.Manifest.permission.CAMERA
+import android.Manifest.permission.RECORD_AUDIO
+import android.content.Context
+import android.content.pm.PackageManager.PERMISSION_GRANTED
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Surface
+import studio.conspect.cast.tv.iso.camera.IsoReason
+import studio.conspect.cast.tv.iso.camera.IsoResult
+import studio.conspect.cast.tv.iso.camera.LocalIsoRecorder
+import studio.conspect.cast.tv.iso.store.IsoClipStore
+import java.io.File
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+
+internal enum class IsoOutcome { SAVED, INTERRUPTED, FAILED, CANCELLED }
+
+internal data class IsoState(
+    val busy: Boolean = false,
+    val active: Boolean = false,
+    val recording: Boolean = false,
+    val stopping: Boolean = false,
+    val message: String = "Ready",
+    val startedAtMillis: Long? = null,
+    val microphone: Boolean = false,
+    val outcome: IsoOutcome? = null,
+    val clipId: String? = null,
+)
+
+internal class IsoStart(
+    val cameraId: String,
+    val microphone: Boolean,
+    val output: File,
+    val isForeground: () -> Boolean,
+    val preview: Surface?,
+)
+
+internal fun interface IsoStop {
+    fun request(reason: IsoReason)
+    fun latestPeak(): Int? = null
+}
+
+/** Main-thread API. The process owns the disk queue and recorder, never an Activity. */
+internal class IsoController(
+    openStore: () -> IsoClipStore,
+    private val usableBytes: () -> Long,
+    private val permitted: (Boolean) -> Boolean,
+    private val now: () -> Long,
+    private val disk: Executor,
+    private val main: Executor,
+    private val later: Executor,
+    private val record: (IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop,
+) {
+    companion object {
+        private var instance: IsoController? = null
+
+        @Synchronized fun get(context: Context): IsoController = instance ?: create(context.applicationContext)
+            .also { instance = it }
+
+        private fun create(app: Context): IsoController {
+            val handler = Handler(Looper.getMainLooper())
+            return IsoController(
+                openStore = {
+                    IsoClipStore(app.noBackupFilesDir, reserveBytes = IsoCapacity.RESERVE) { file, mic ->
+                        IsoClipProbe.inspect(file, mic) != null
+                    }
+                },
+                usableBytes = { app.noBackupFilesDir.usableSpace },
+                permitted = { mic -> app.checkSelfPermission(CAMERA) == PERMISSION_GRANTED &&
+                    (!mic || app.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED) },
+                now = SystemClock::elapsedRealtime,
+                disk = Executors.newSingleThreadExecutor(),
+                main = Executor { handler.post(it) },
+                later = Executor { handler.postDelayed(it, 1000) },
+            ) { options, started, finished ->
+                val recorder = LocalIsoRecorder.startFromLocalAction(
+                    app, options.cameraId, options.output, options.isForeground, options.microphone,
+                    onStarted = started, preview = options.preview, onFinished = finished,
+                )
+                object : IsoStop {
+                    override fun latestPeak() = recorder.latestPeak()
+                    override fun request(reason: IsoReason) = when (reason) {
+                        IsoReason.STOPPED -> recorder.stop()
+                        IsoReason.CANCELLED -> recorder.cancel()
+                        IsoReason.PERMISSION_LOST -> recorder.permissionsChanged()
+                        IsoReason.FOREGROUND_LOST, IsoReason.ERROR -> recorder.foregroundLost()
+                    }
+                }
+            }
+        }
+    }
+
+    // The first disk task recovers before any reserve. Retry failed initialization only before
+    // the first successful open: no library operation can ever recover a live reservation.
+    private val store by lazy { openStore().also { it.recover() } }
+    init { disk.execute { runCatching { store } } }
+
+    private val gate = TakeGate()
+    private val observers = mutableSetOf<(IsoState) -> Unit>()
+    private class Session(val take: TakeGate.Take) {
+        var recorder: IsoStop? = null
+        var requested: IsoReason? = null
+        var lowSpace = false
+        var freeBytes: Long? = null
+        var observedAt = 0L
+        var disposing = false
+    }
+    private var session: Session? = null
+    var state = IsoState()
+        private set(value) {
+            field = value
+            observers.toList().forEach { if (state === value && it in observers) it(value) }
+        }
+    val busy get() = state.busy
+
+    // Read-only telemetry: no observer churn, camera calls or disk access on the UI thread.
+    fun latestPeak(): Int? = if (state.recording && state.microphone && permitted(true)) {
+        session?.recorder?.latestPeak()
+    } else null
+
+    fun freshFreeBytes(): Long? = session?.takeIf {
+        state.recording && now() - it.observedAt in 0..3000L
+    }?.freeBytes
+
+    fun observe(listener: (IsoState) -> Unit): () -> Unit {
+        observers.add(listener)
+        listener(state)
+        return { observers.remove(listener) }
+    }
+
+    private fun <T> io(work: (IsoClipStore) -> T, done: (Result<T>) -> Unit) {
+        disk.execute {
+            val result = runCatching { work(store) }
+            main.execute { done(result) }
+        }
+    }
+
+    /** Library clients may list, read, export or delete. Do not retain the store or recover here. */
+    fun <T> library(work: (IsoClipStore) -> T, done: (Result<T>) -> Unit) {
+        if (busy) return done(Result.failure(IllegalStateException("Recorder busy")))
+        state = state.copy(busy = true)
+        io(work) {
+            state = state.copy(busy = false)
+            done(it)
+        }
+    }
+
+    /** Only from a local Record action. isForeground must be safe to read on the camera thread. */
+    fun start(cameraId: String, microphone: Boolean, isForeground: () -> Boolean, preview: Surface? = null) {
+        if (busy) return
+        if (!isForeground() || !permitted(microphone) || cameraId.isBlank()) {
+            state = failure("Check camera selection, permissions and foreground access")
+            return
+        }
+        val take = gate.begin(cameraId, microphone) ?: return
+        val current = Session(take)
+        session = current
+        state = IsoState(busy = true, active = true, microphone = microphone, message = "Starting…")
+        io({ it.reserve(microphone, IsoCapacity.HEADROOM * 2) }) { result ->
+            val reservation = result.getOrNull()
+            if (reservation == null) {
+                complete(current, failure("Cannot start: check free space and local storage"))
+                return@io
+            }
+            if (!take.enabled() || !isForeground() || !permitted(microphone)) {
+                dispose(current, reservation, null)
+                return@io
+            }
+            val options = IsoStart(cameraId, microphone, reservation.file,
+                { take.enabled() && isForeground() }, preview)
+            try {
+                current.recorder = record(options, {
+                    if (gate.started(take)) {
+                        state = state.copy(recording = true, startedAtMillis = now(), message = "Recording")
+                    }
+                }, { dispose(current, reservation, it) })
+                watch(current)
+            } catch (_: Exception) {
+                dispose(current, reservation, null)
+            }
+        }
+    }
+
+    fun stop() = request(IsoReason.STOPPED)
+    fun cancel() = request(IsoReason.CANCELLED)
+    fun foregroundLost() = request(IsoReason.FOREGROUND_LOST)
+    fun permissionsChanged() {
+        if (state.active && !permitted(state.microphone)) request(IsoReason.PERMISSION_LOST)
+    }
+
+    private fun request(reason: IsoReason) {
+        val current = session ?: return
+        if (!current.take.enabled()) return
+        current.requested = reason
+        // Latch the real stop reason before invalidating the worker's foreground predicate.
+        current.recorder?.request(reason)
+        gate.stop()
+        state = state.copy(stopping = true, recording = false, message = "Stopping…")
+    }
+
+    private fun watch(current: Session) {
+        later.execute {
+            if (!current.take.enabled()) return@execute
+            val observedAt = now()
+            io({ usableBytes() }) { result ->
+                if (!current.take.enabled()) return@io
+                current.observedAt = observedAt
+                current.freeBytes = result.getOrNull()
+                if (result.getOrDefault(0) <= IsoCapacity.STOP_AT) {
+                    current.lowSpace = true
+                    stop()
+                } else watch(current)
+            }
+        }
+    }
+
+    private fun dispose(current: Session, reservation: IsoClipStore.Reservation, result: IsoResult?) {
+        if (session !== current || current.disposing) return
+        current.disposing = true
+        current.recorder = null
+        gate.stop()
+        state = state.copy(stopping = true, recording = false, message = "Finalizing…")
+        val cancelled = current.requested == IsoReason.CANCELLED || result?.reason == IsoReason.CANCELLED
+        io({ clips ->
+            val file = reservation.file
+            if (cancelled || result == null || file.length() == 0L) {
+                // Only this coordinator owns this exact pending path, and capture is closed.
+                // Never publish a cancelled take, even transiently, before deleting it.
+                check(file.delete() || !file.exists())
+                file.parentFile?.delete()
+                if (cancelled) IsoState(message = "Cancelled", outcome = IsoOutcome.CANCELLED)
+                else failure("No clip recorded")
+            } else {
+                val status = when {
+                    current.lowSpace -> IsoClipStore.Status.LOW_SPACE
+                    result.finalized && result.reason == IsoReason.STOPPED &&
+                        (current.requested == null || current.requested == IsoReason.STOPPED) -> IsoClipStore.Status.COMPLETE
+                    else -> IsoClipStore.Status.INTERRUPTED
+                }
+                val clip = clips.publish(reservation.id, status) ?: return@io failure("Clip failed validation")
+                when (status) {
+                    IsoClipStore.Status.LOW_SPACE -> IsoState(message = "Low space: partial clip available",
+                        outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)
+                    IsoClipStore.Status.COMPLETE ->
+                        IsoState(message = "Saved locally", outcome = IsoOutcome.SAVED, clipId = clip.id)
+                    else -> IsoState(message = "Interrupted: partial clip available",
+                        outcome = IsoOutcome.INTERRUPTED, clipId = clip.id)
+                }
+            }
+        }) { complete(current, it.getOrElse { failure("Could not finalize local recording") }) }
+    }
+
+    private fun failure(message: String) = IsoState(message = message, outcome = IsoOutcome.FAILED)
+    private fun complete(current: Session, next: IsoState) {
+        if (!gate.finished(current.take)) return
+        session = null
+        state = next
+    }
+}

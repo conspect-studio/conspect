@@ -1,0 +1,646 @@
+"""Protocol-fixture tests for emulator_smoke.py (#830). No SDK, emulator, device or network service is started.
+
+The attach path talks to a fake smart-socket server on loopback (real TCP) and a recording fake adb binary.
+Run: python3 -m unittest -q clients/androidtv/scripts/test_emulator_smoke.py
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import os
+import pathlib
+import shutil
+import socket
+import stat
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+HERE = pathlib.Path(__file__).resolve().parent
+SPEC = importlib.util.spec_from_file_location("emulator_smoke", HERE / "emulator_smoke.py")
+es = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(es)
+
+OK_RUN = (
+    "INSTRUMENTATION_STATUS: numtests=2\n"
+    "INSTRUMENTATION_STATUS_CODE: 1\n"
+    "INSTRUMENTATION_STATUS: numtests=2\n"
+    "INSTRUMENTATION_STATUS_CODE: 0\n"
+    "INSTRUMENTATION_STATUS: numtests=2\n"
+    "INSTRUMENTATION_STATUS_CODE: 0\n"
+    "\nOK (2 tests)\n\n"
+    "INSTRUMENTATION_CODE: -1\n"
+)
+
+
+def make_transfer(root: pathlib.Path, *, app=b"app-apk", test=b"test-apk") -> pathlib.Path:
+    dest = root / "transfer"
+    dest.mkdir(parents=True)
+    (dest / es.APP_APK).write_bytes(app)
+    (dest / es.TEST_APK).write_bytes(test)
+    lines = "".join(f"{hashlib.sha256(d).hexdigest()}  {n}\n"
+                    for n, d in ((es.APP_APK, app), (es.TEST_APK, test)))
+    (dest / es.CHECKSUMS).write_text(lines)
+    return dest
+
+
+class SmartSocketFixture:
+    """A loopback adb smart-socket stub. It answers host requests from a table and records every request it sees.
+    It never answers host:kill with success: a kill request is recorded and refused, so a test can assert none was sent."""
+
+    def __init__(self, answers: dict[str, bytes]):
+        self.answers = answers
+        self.requests: list[str] = []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    length = int(conn.recv(4), 16)
+                    request = conn.recv(length).decode("ascii")
+                except (OSError, ValueError):
+                    continue
+                self.requests.append(request)
+                if request == "host:kill":
+                    conn.sendall(b"FAIL" + b"0014" + b"refused by fixture")
+                    continue
+                payload = self.answers.get(request)
+                if payload is None:
+                    conn.sendall(b"FAIL0008unknown!")
+                else:
+                    conn.sendall(b"OKAY" + b"%04x" % len(payload) + payload)
+
+    def close(self):
+        self.sock.close()
+
+
+class SmartSocketTests(unittest.TestCase):
+    def test_matching_version_is_accepted(self):
+        fixture = SmartSocketFixture({"host:version": b"0029"})
+        self.addCleanup(fixture.close)
+        self.assertEqual(es.require_server("127.0.0.1", fixture.port, "0029"), "0029")
+        self.assertEqual(fixture.requests, ["host:version"])
+
+    def test_mismatched_protocol_is_refused(self):
+        fixture = SmartSocketFixture({"host:version": b"0028"})
+        self.addCleanup(fixture.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", fixture.port, "0029")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_no_server_is_refused_not_started(self):
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", port, "0029")
+        self.assertEqual(ctx.exception.code, "no-server")
+
+    def test_fail_reply_is_refused(self):
+        fixture = SmartSocketFixture({})
+        self.addCleanup(fixture.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", fixture.port, "0029")
+        self.assertEqual(ctx.exception.code, "no-server")
+
+    def test_harness_never_sends_host_kill_or_start(self):
+        fixture = SmartSocketFixture({"host:version": b"0029"})
+        self.addCleanup(fixture.close)
+        es.require_server("127.0.0.1", fixture.port, "0029")
+        self.assertFalse([r for r in fixture.requests if r in ("host:kill", "host:start-server")])
+
+
+class RawServer:
+    """A loopback endpoint that replies with raw bytes you choose, to exercise framing and EOF handling."""
+
+    def __init__(self, reply: bytes):
+        self.reply = reply
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                try:
+                    conn.recv(64)
+                    for piece in self.reply:
+                        conn.sendall(piece)
+                        time.sleep(0.01)
+                except OSError:
+                    pass
+
+    def close(self):
+        self.sock.close()
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_local_version_maps_to_the_wire_protocol(self):
+        self.assertEqual(es.adb_protocol_from_version_text(
+            "Android Debug Bridge version 1.0.41\nVersion 35.0.2-12345\n"), "0029")
+
+    def test_unsupported_client_major_is_refused(self):
+        with self.assertRaises(es.Fail) as ctx:
+            es.adb_protocol_from_version_text("Android Debug Bridge version 2.0.0\n")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_missing_version_line_is_refused(self):
+        with self.assertRaises(es.Fail) as ctx:
+            es.adb_protocol_from_version_text("garbage")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_fragmented_reply_is_read_exactly(self):
+        server = RawServer([b"OK", b"AY", b"00", b"04", b"00", b"29"])
+        self.addCleanup(server.close)
+        self.assertEqual(es.require_server("127.0.0.1", server.port, "0029"), "0029")
+
+    def test_premature_eof_is_a_protocol_failure(self):
+        server = RawServer([b"OKAY", b"0004", b"00"])
+        self.addCleanup(server.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", server.port, "0029")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_non_hex_length_is_a_protocol_failure(self):
+        server = RawServer([b"OKAY", b"zzzz"])
+        self.addCleanup(server.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", server.port, "0029")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_oversize_reply_is_refused(self):
+        server = RawServer([b"OKAY", b"ffff"])
+        self.addCleanup(server.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", server.port, "0029")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_non_exact_version_body_is_refused(self):
+        server = RawServer([b"OKAY", b"0005", b"00291"])
+        self.addCleanup(server.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", server.port, "0029")
+        self.assertEqual(ctx.exception.code, "protocol")
+
+    def test_fail_reply_is_refused_with_reason(self):
+        server = RawServer([b"FAIL", b"0007", b"refused"])
+        self.addCleanup(server.close)
+        with self.assertRaises(es.Fail) as ctx:
+            es.require_server("127.0.0.1", server.port, "0029")
+        self.assertEqual(ctx.exception.code, "no-server")
+
+
+class MismatchMeansNoDeviceCallTests(unittest.TestCase):
+    """A protocol mismatch or invalid wire reply must stop before any adb device-client call."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _adb_with_replies(self):
+        fake = FakeAdb(self.tmp, good_device_replies())
+        return fake, es.Adb(fake.binary, ("127.0.0.1", 1), "emulator-5554", "0029")
+
+    def test_protocol_mismatch_before_identity_makes_no_client_call(self):
+        fixture = SmartSocketFixture({"host:version": b"0028"})
+        self.addCleanup(fixture.close)
+        fake, adb = self._adb_with_replies()
+        adb.endpoint = ("127.0.0.1", fixture.port)
+        with self.assertRaises(es.Fail) as ctx:
+            es.check_identity(adb, "conspect-tv-test")
+        self.assertEqual(ctx.exception.code, "protocol")
+        self.assertEqual(device_calls(fake), [])
+
+    def test_invalid_wire_before_device_check_makes_no_client_call(self):
+        server = RawServer([b"OKAY", b"0004", b"00"])
+        self.addCleanup(server.close)
+        fake, adb = self._adb_with_replies()
+        adb.endpoint = ("127.0.0.1", server.port)
+        with self.assertRaises(es.Fail) as ctx:
+            es.check_device(adb)
+        self.assertEqual(ctx.exception.code, "protocol")
+        self.assertEqual(device_calls(fake), [])
+
+    def test_server_swapped_mid_run_is_caught_before_the_next_call(self):
+        good = SmartSocketFixture({"host:version": b"0029"})
+        self.addCleanup(good.close)
+        bad = SmartSocketFixture({"host:version": b"0028"})
+        self.addCleanup(bad.close)
+        fake, adb = self._adb_with_replies()
+        adb.endpoint = ("127.0.0.1", good.port)
+        es.check_identity(adb, "conspect-tv-test")
+        self.assertEqual(len(device_calls(fake)), 2)
+        adb.endpoint = ("127.0.0.1", bad.port)
+        before = len(device_calls(fake))
+        with self.assertRaises(es.Fail) as ctx:
+            es.check_device(adb)
+        self.assertEqual(ctx.exception.code, "protocol")
+        self.assertEqual(len(device_calls(fake)), before)
+
+
+class EndpointTests(unittest.TestCase):
+    def test_default_endpoint_is_loopback_5037(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(es.server_endpoint(), ("127.0.0.1", 5037))
+
+    def test_numeric_loopback_socket_is_accepted(self):
+        with mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": "tcp:127.0.0.1:37123"}):
+            self.assertEqual(es.server_endpoint(), ("127.0.0.1", 37123))
+
+    def test_port_out_of_range_is_refused(self):
+        for raw in ("tcp:127.0.0.1:0", "tcp:127.0.0.1:65536"):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": raw}):
+                with self.assertRaises(es.Fail) as ctx:
+                    es.server_endpoint()
+                self.assertEqual(ctx.exception.code, "endpoint")
+
+    def test_remote_or_odd_socket_is_refused(self):
+        for raw in ("tcp:203.0.113.9:5037", "tcp:localhost:notaport", "localfilesystem:/tmp/x"):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": raw}):
+                with self.assertRaises(es.Fail) as ctx:
+                    es.server_endpoint()
+                self.assertEqual(ctx.exception.code, "endpoint")
+
+
+class TransferTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_good_transfer_verifies(self):
+        es.verify_dir(make_transfer(self.tmp))
+
+    def test_missing_entry_is_refused(self):
+        dest = make_transfer(self.tmp)
+        (dest / es.TEST_APK).unlink()
+        with self.assertRaises(es.Fail) as ctx:
+            es.verify_dir(dest)
+        self.assertEqual(ctx.exception.code, "transfer-set")
+
+    def test_extra_entry_is_refused(self):
+        dest = make_transfer(self.tmp)
+        (dest / "extra.txt").write_text("x")
+        with self.assertRaises(es.Fail) as ctx:
+            es.verify_dir(dest)
+        self.assertEqual(ctx.exception.code, "transfer-set")
+
+    def test_checksum_mismatch_is_refused(self):
+        dest = make_transfer(self.tmp)
+        (dest / es.APP_APK).write_bytes(b"tampered")
+        with self.assertRaises(es.Fail) as ctx:
+            es.verify_dir(dest)
+        self.assertEqual(ctx.exception.code, "checksum")
+
+    def test_symlink_apk_is_refused(self):
+        dest = make_transfer(self.tmp)
+        real = self.tmp / "real.apk"
+        real.write_bytes(b"app-apk")
+        (dest / es.APP_APK).unlink()
+        os.symlink(real, dest / es.APP_APK)
+        with self.assertRaises(es.Fail) as ctx:
+            es.verify_dir(dest)
+        self.assertEqual(ctx.exception.code, "non-regular")
+
+    def test_fifo_in_transfer_is_refused_without_blocking(self):
+        dest = make_transfer(self.tmp)
+        (dest / es.APP_APK).unlink()
+        os.mkfifo(dest / es.APP_APK)
+        with self.assertRaises(es.Fail) as ctx:
+            es.verify_dir(dest)
+        self.assertEqual(ctx.exception.code, "non-regular")
+
+    def test_symlink_checksum_file_is_refused(self):
+        dest = make_transfer(self.tmp)
+        real = self.tmp / "sums.real"
+        real.write_text((dest / es.CHECKSUMS).read_text())
+        (dest / es.CHECKSUMS).unlink()
+        os.symlink(real, dest / es.CHECKSUMS)
+        with self.assertRaises(es.Fail) as ctx:
+            es.verify_dir(dest)
+        self.assertEqual(ctx.exception.code, "non-regular")
+
+    def test_oversize_regular_file_is_refused(self):
+        big = self.tmp / "big"
+        big.write_bytes(b"0" * 64)
+        with self.assertRaises(es.Fail) as ctx:
+            es.read_regular(big, 16)
+        self.assertEqual(ctx.exception.code, "size")
+
+    def test_pack_writes_exactly_the_two_apks_and_sums(self):
+        src = self.tmp / "src"
+        for name, data in ((es.APP_APK, b"app"), (es.TEST_APK, b"test")):
+            path = src / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        with mock.patch.dict(es.APKS, {
+            es.APP_APK: src / es.APP_APK,
+            es.TEST_APK: src / es.TEST_APK,
+        }):
+            es.pack(self.tmp / "out")
+        self.assertEqual(sorted(p.name for p in (self.tmp / "out").iterdir()),
+                         sorted([es.APP_APK, es.TEST_APK, es.CHECKSUMS]))
+        es.verify_dir(self.tmp / "out")
+
+    def test_stage_private_copies_and_verifies(self):
+        transfer = make_transfer(self.tmp)
+        dest = self.tmp / "private"
+        es.stage_private(transfer, dest)
+        self.assertEqual(sorted(p.name for p in dest.iterdir()),
+                         sorted([es.APP_APK, es.TEST_APK, es.CHECKSUMS]))
+        self.assertNotEqual(os.stat(dest / es.APP_APK).st_ino, os.stat(transfer / es.APP_APK).st_ino)
+        self.assertEqual(stat.S_IMODE(os.stat(dest / es.APP_APK).st_mode), 0o600)
+
+
+class FakeAdb:
+    """A recording stand-in for the adb binary. Each call appends its argv and ADB_SERVER_SOCKET to a log, and the
+    first reply whose key is a substring of the joined argv gives the exit code and stdout."""
+
+    def __init__(self, root: pathlib.Path, replies: dict[str, tuple[int, str]]):
+        import json
+        self.log = root / "adb.log"
+        self.log.write_text("")
+        self.replies_file = root / "adb-replies.json"
+        self.replies_file.write_text(json.dumps({k: [c, o] for k, (c, o) in replies.items()}))
+        self.binary = root / "adb"
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"LOG = {str(self.log)!r}\n"
+            f"REPLIES = {str(self.replies_file)!r}\n"
+            "argv = sys.argv[1:]\n"
+            "with open(LOG, 'a') as handle:\n"
+            "    handle.write(json.dumps({'argv': argv, 'server': os.environ.get('ADB_SERVER_SOCKET')}) + '\\n')\n"
+            "replies = json.load(open(REPLIES))\n"
+            "key = ' '.join(argv)\n"
+            "for pattern, (code, out) in replies.items():\n"
+            "    if (argv == ['version']) if pattern == 'version' else (pattern in key):\n"
+            "        sys.stdout.write(out)\n"
+            "        sys.exit(code)\n"
+            "sys.exit(0)\n"
+        )
+        self.binary.chmod(0o755)
+
+    def calls(self):
+        import json
+        return [json.loads(line) for line in self.log.read_text().splitlines() if line.strip()]
+
+
+def device_calls(fake):
+    """Every adb call except the local `version` check, which starts no server and sends no host request."""
+    return [c for c in fake.calls() if c["argv"] != ["version"]]
+
+
+def good_device_replies(serial="emulator-5554", avd="conspect-tv-test"):
+    return {
+        "version": (0, "Android Debug Bridge version 1.0.41\nVersion 35.0.2-12345\n"),
+        "emu avd name": (0, f"{avd}\nOK\n"),
+        "get-state": (0, "device\n"),
+        "sys.boot_completed": (0, "1\n"),
+        "ro.build.version.sdk": (0, "36\n"),
+        "ro.product.cpu.abi": (0, "arm64-v8a\n"),
+        "has-feature android.software.leanback": (0, "true\n"),
+        "install -r": (0, "Success\n"),
+        "resolve-activity": (0, f"priority=0\n{es.ACTIVITY}\n"),
+        "am start -W": (0, "Status: ok\n"),
+        "dumpsys activity activities": (0, f"  mResumedActivity: ActivityRecord{{1 u0 {es.ACTIVITY} t1}}\n"),
+        "am instrument": (0, OK_RUN),
+    }
+
+
+class IdentityAndDeviceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.server = SmartSocketFixture({"host:version": b"0029"})
+        self.addCleanup(self.server.close)
+
+    def _adb(self, replies, serial="emulator-5554"):
+        fake = FakeAdb(self.tmp, replies)
+        return fake, es.Adb(fake.binary, ("127.0.0.1", self.server.port), serial, "0029")
+
+    def test_good_identity_and_device_pass(self):
+        _fake, adb = self._adb(good_device_replies())
+        es.check_identity(adb, "conspect-tv-test")
+        es.check_device(adb)
+
+    def test_wrong_avd_name_is_refused(self):
+        _fake, adb = self._adb(good_device_replies(avd="someone-else"))
+        with self.assertRaises(es.Fail) as ctx:
+            es.check_identity(adb, "conspect-tv-test")
+        self.assertEqual(ctx.exception.code, "identity")
+
+    def test_wrong_api_is_refused(self):
+        replies = good_device_replies()
+        replies["ro.build.version.sdk"] = (0, "34\n")
+        _fake, adb = self._adb(replies)
+        with self.assertRaises(es.Fail) as ctx:
+            es.check_device(adb)
+        self.assertEqual(ctx.exception.code, "identity")
+
+    def test_missing_leanback_feature_is_refused(self):
+        replies = good_device_replies()
+        replies["has-feature android.software.leanback"] = (0, "false\n")
+        _fake, adb = self._adb(replies)
+        with self.assertRaises(es.Fail) as ctx:
+            es.check_device(adb)
+        self.assertEqual(ctx.exception.code, "feature")
+
+    def test_boot_not_completed_is_refused(self):
+        replies = good_device_replies()
+        replies["sys.boot_completed"] = (0, "0\n")
+        _fake, adb = self._adb(replies)
+        with self.assertRaises(es.Fail) as ctx:
+            es.check_device(adb)
+        self.assertEqual(ctx.exception.code, "boot")
+
+    def test_every_device_call_names_the_serial(self):
+        fake, adb = self._adb(good_device_replies(serial="emulator-5560"), serial="emulator-5560")
+        es.check_identity(adb, "conspect-tv-test")
+        es.check_device(adb)
+        for call in fake.calls():
+            self.assertEqual(call["argv"][:2], ["-s", "emulator-5560"])
+
+    def test_adb_env_pins_the_verified_endpoint_and_drops_inherited_routing(self):
+        fake, adb = self._adb(good_device_replies())
+        with mock.patch.dict(os.environ, {"ADBHOST": "203.0.113.9", "ANDROID_SERIAL": "other",
+                                          "ADB_SERVER_SOCKET": "tcp:198.51.100.1:5037"}):
+            es.check_identity(adb, "conspect-tv-test")
+        for call in fake.calls():
+            self.assertEqual(call["server"], f"tcp:127.0.0.1:{self.server.port}")
+
+    def test_harness_never_passes_kill_or_start_to_adb(self):
+        fake, adb = self._adb(good_device_replies())
+        es.check_identity(adb, "conspect-tv-test")
+        es.check_device(adb)
+        es.launch(adb)
+        for call in fake.calls():
+            joined = " ".join(call["argv"])
+            self.assertNotIn("kill-server", joined)
+            self.assertNotIn("start-server", joined)
+            self.assertNotIn("emu kill", joined)
+            self.assertNotIn("nodaemon", joined)
+
+
+class LaunchAndInstrumentTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.server = SmartSocketFixture({"host:version": b"0029"})
+        self.addCleanup(self.server.close)
+
+    def _adb(self, replies):
+        fake = FakeAdb(self.tmp, replies)
+        return fake, es.Adb(fake.binary, ("127.0.0.1", self.server.port), "emulator-5554", "0029")
+
+    def test_launch_resolves_then_starts_the_component_explicitly(self):
+        fake, adb = self._adb(good_device_replies())
+        es.launch(adb)
+        starts = [c["argv"] for c in fake.calls() if "start" in c["argv"]]
+        self.assertTrue(starts)
+        self.assertIn("-n", starts[0])
+        self.assertIn(es.ACTIVITY, starts[0])
+        self.assertNotIn("-a", starts[0])
+
+    def test_wrong_resolved_launcher_is_refused(self):
+        replies = good_device_replies()
+        replies["resolve-activity"] = (0, "studio.conspect.cast.tv/.Other\n")
+        _fake, adb = self._adb(replies)
+        with self.assertRaises(es.Fail) as ctx:
+            es.launch(adb)
+        self.assertEqual(ctx.exception.code, "launch-resolve")
+
+    def test_failed_start_is_refused(self):
+        replies = good_device_replies()
+        replies["am start -W"] = (0, "Error: Activity class does not exist.\n")
+        _fake, adb = self._adb(replies)
+        with self.assertRaises(es.Fail) as ctx:
+            es.launch(adb)
+        self.assertEqual(ctx.exception.code, "launch-start")
+
+    def test_not_foreground_is_refused(self):
+        replies = good_device_replies()
+        replies["dumpsys activity activities"] = (0, "  mResumedActivity: ActivityRecord{1 u0 com.other/.Main t1}\n")
+        _fake, adb = self._adb(replies)
+        with self.assertRaises(es.Fail) as ctx:
+            es.launch(adb)
+        self.assertEqual(ctx.exception.code, "launch-foreground")
+
+    def test_good_instrument_run_passes_with_exact_count(self):
+        self.assertEqual(es.parse_instrument(OK_RUN, 0), 2)
+
+    def test_transport_failure_is_refused_even_with_ok_text(self):
+        with self.assertRaises(es.Fail) as ctx:
+            es.parse_instrument(OK_RUN, 1)
+        self.assertEqual(ctx.exception.code, "instrument-transport")
+
+    def test_missing_final_code_is_refused(self):
+        with self.assertRaises(es.Fail) as ctx:
+            es.parse_instrument(OK_RUN.replace("INSTRUMENTATION_CODE: -1\n", ""), 0)
+        self.assertEqual(ctx.exception.code, "instrument-no-final")
+
+    def test_failure_record_is_refused(self):
+        bad = OK_RUN.replace("OK (2 tests)", "FAILURES!!!\nTests run: 2,  Failures: 1")
+        with self.assertRaises(es.Fail) as ctx:
+            es.parse_instrument(bad, 0)
+        self.assertEqual(ctx.exception.code, "instrument-failure")
+
+    def test_zero_tests_is_refused(self):
+        with self.assertRaises(es.Fail) as ctx:
+            es.parse_instrument("OK (0 tests)\n\nINSTRUMENTATION_CODE: -1\n", 0)
+        self.assertEqual(ctx.exception.code, "instrument-count")
+
+    def test_wrong_count_is_refused(self):
+        with self.assertRaises(es.Fail) as ctx:
+            es.parse_instrument(OK_RUN.replace("OK (2 tests)", "OK (1 test)"), 0)
+        self.assertEqual(ctx.exception.code, "instrument-count")
+
+
+class SmokeFlowTests(unittest.TestCase):
+    """The whole attach flow against a fake smart-socket server and a recording fake adb."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.transfer = make_transfer(self.tmp)
+
+    def _run(self, replies, serial="emulator-5554", avd="conspect-tv-test", server_version=b"0029"):
+        server = SmartSocketFixture({"host:version": server_version})
+        self.addCleanup(server.close)
+        fake = FakeAdb(self.tmp, replies)
+        with mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{server.port}"}):
+            es.smoke(self.transfer, serial, avd, fake.binary)
+        return server, fake
+
+    def test_good_path_attaches_installs_launches_and_instruments(self):
+        server, fake = self._run(good_device_replies())
+        self.assertTrue(server.requests)
+        self.assertTrue(all(r == "host:version" for r in server.requests))
+        self.assertGreaterEqual(len(server.requests), len(device_calls(fake)))
+        joined = [" ".join(c["argv"]) for c in fake.calls()]
+        self.assertTrue(any("install -r" in j for j in joined))
+        self.assertTrue(any("am instrument" in j for j in joined))
+
+    def test_missing_server_stops_before_any_device_call(self):
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        fake = FakeAdb(self.tmp, good_device_replies())
+        with mock.patch.dict(os.environ, {"ADB_SERVER_SOCKET": f"tcp:127.0.0.1:{port}"}):
+            with self.assertRaises(es.Fail) as ctx:
+                es.smoke(self.transfer, "emulator-5554", "conspect-tv-test", fake.binary)
+        self.assertEqual(ctx.exception.code, "no-server")
+        self.assertEqual(device_calls(fake), [])
+
+    def test_bad_serial_shape_is_refused(self):
+        with self.assertRaises(es.Fail) as ctx:
+            self._run(good_device_replies(), serial="R58M1234ABC")
+        self.assertEqual(ctx.exception.code, "serial")
+
+    def test_odd_console_port_is_refused(self):
+        with self.assertRaises(es.Fail) as ctx:
+            self._run(good_device_replies(), serial="emulator-5555")
+        self.assertEqual(ctx.exception.code, "serial")
+
+    def test_wrong_avd_stops_before_install(self):
+        fake_replies = good_device_replies(avd="other-avd")
+        with self.assertRaises(es.Fail) as ctx:
+            self._run(fake_replies, avd="conspect-tv-test")
+        self.assertEqual(ctx.exception.code, "identity")
+
+    def test_tampered_transfer_stops_before_device_use(self):
+        (self.transfer / es.APP_APK).write_bytes(b"tampered")
+        with self.assertRaises(es.Fail) as ctx:
+            self._run(good_device_replies())
+        self.assertEqual(ctx.exception.code, "checksum")
+
+    def test_failed_install_is_reported(self):
+        replies = good_device_replies()
+        replies["install -r"] = (1, "Failure [INSTALL_FAILED]\n")
+        with self.assertRaises(es.Fail) as ctx:
+            self._run(replies)
+        self.assertEqual(ctx.exception.code, "install")
+
+
+if __name__ == "__main__":
+    unittest.main()

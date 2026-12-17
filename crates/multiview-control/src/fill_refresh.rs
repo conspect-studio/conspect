@@ -212,6 +212,10 @@ impl RefreshBackend for LiveBackend {
             ("succeeded", Some(artifact)) => JobPoll::Succeeded { artifact },
             ("queued" | "running", _) => JobPoll::Pending,
             ("uncertain", _) => JobPoll::Uncertain("capture uncertain".into()),
+            ("failed", _) if view.failure.is_some() => JobPoll::Failed(format!(
+                "capture failed: {}",
+                view.failure.unwrap_or("capture_failed")
+            )),
             (state, _) => JobPoll::Failed(format!("capture {state}")),
         })
     }
@@ -1081,6 +1085,22 @@ pub fn spec_from_config(fill: &multiview_config::MediaFill) -> Result<FillSpec, 
         Some(mf::ParamValue::String(s)) => s.clone(),
         _ => return Err("view.params.overlay missing".into()),
     };
+    let model = match view.params.get("model") {
+        Some(mf::ParamValue::String(s)) => Some(s.clone()),
+        None => None,
+        _ => return Err("view.params.model must be a catalog id".into()),
+    };
+    let history_minutes = weather_minutes(view.params.get("history_minutes"), "history_minutes")?;
+    let public = match view.params.get("premium") {
+        None => true,
+        Some(mf::ParamValue::Bool(premium)) => !premium,
+        _ => return Err("view.params.premium must be a boolean".into()),
+    };
+    if public && history_minutes.is_some_and(|m| m > if overlay == "satellite" { 0 } else { 60 }) {
+        return Err("This Windy history requires premium = true".into());
+    }
+    let forecast_minutes =
+        weather_minutes(view.params.get("forecast_minutes"), "forecast_minutes")?;
     let capture = match view.capture {
         mf::CaptureMode::Steps => CaptureMode::Steps,
         _ => CaptureMode::Realtime,
@@ -1097,11 +1117,14 @@ pub fn spec_from_config(fill: &multiview_config::MediaFill) -> Result<FillSpec, 
             lon,
             zoom,
             overlay,
+            model,
+            history_minutes,
+            forecast_minutes,
             width: view.width,
             height: view.height,
             fps: CONFIG_FPS,
             frames: CONFIG_FRAMES,
-            public: true,
+            public,
             capture: Some(capture),
             timing,
             frame_ms: view.frame_ms,
@@ -1339,3 +1362,16 @@ pub fn spawn_for_state(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests;
+
+fn weather_minutes(
+    value: Option<&multiview_config::media_fill::ParamValue>,
+    key: &str,
+) -> Result<Option<u32>, String> {
+    match value {
+        Some(multiview_config::media_fill::ParamValue::Integer(n)) => u32::try_from(*n)
+            .map(Some)
+            .map_err(|_| format!("view.params.{key} out of range")),
+        None => Ok(None),
+        _ => Err(format!("view.params.{key} must be an integer")),
+    }
+}

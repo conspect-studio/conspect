@@ -183,6 +183,8 @@ fn success_returns_durable_artifact_and_pins() {
     assert_eq!(good.artifact, *artifact);
     assert_eq!(good.bytes, 15);
     assert_eq!(good.job, id);
+    assert!(e.service.windy_recording("o", "f").is_none());
+    assert!(e.service.windy_recording("other", "f").is_none());
     assert!(e.service.latest_good("o", "other").is_none());
     assert!(e.service.latest_good("x", "f").is_none());
     // No plaintext document anywhere in published metadata.
@@ -700,6 +702,102 @@ impl Durable {
             let _ = std::fs::remove_file(f);
         }
     }
+}
+
+#[test]
+fn windy_failure_code_is_allowlisted_and_survives_restart() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let service = d.start().unwrap();
+    let fail = |message: &str| {
+        exe(
+            &d.node,
+            &format!("#!/bin/sh\ncat >/dev/null\necho '{message}' >&2\nexit 1\n"),
+        );
+        let mut req = request("radar");
+        req.capture=serde_json::from_value(serde_json::json!({"width":1280,"height":720,"fps":10,"frames":10,"document":"","windy":{"lat":-33.87,"lon":151.21,"zoom":9,"overlay":"radar","terms_accepted":true,"require_premium":false}})).unwrap();
+        let id = accepted(service.submit(req).unwrap());
+        assert!(matches!(
+            wait(&service, id, terminal).state,
+            State::Failed { .. }
+        ));
+        id
+    };
+    let failure = fail("Windy requested layer unavailable");
+    let unknown = fail("Windy requested layer unavailable private-data");
+    let check = |s: &Service| {
+        assert_eq!(
+            s.status("o", failure).unwrap().failure_code,
+            Some("windy_map_unavailable")
+        );
+        assert_eq!(s.status("o", unknown).unwrap().failure_code, None);
+        assert!(s.status("other", failure).is_none());
+    };
+    check(&service);
+    service.shutdown();
+    drop(service);
+    check(&d.start().unwrap());
+    assert!(!std::fs::read_to_string(d.journal())
+        .unwrap()
+        .contains("private-data"));
+}
+
+#[test]
+fn radar_recording_is_owner_scoped_and_survives_restart() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    exe(
+        &d.node,
+        r#"#!/bin/sh
+cat >/dev/null
+printf 'recorded-clip'
+printf '%s\n' '{"event":"capture_complete","frames":34,"output_frames":102,"steps_kept":12,"hold_frames":10,"radar_start_ms":1700000000000,"radar_end_ms":1700003600000}' >&2
+"#,
+    );
+    let service = d.start().unwrap();
+    let mut req = request("radar");
+    let c = &mut req.capture;
+    c.width = 1280;
+    c.height = 720;
+    c.fps = 10;
+    c.capture.frame_ms = 200;
+    c.document.clear();
+    c.output_cadence = Some(multiview_webengine::capture::OutputCadence {
+        num: 30000,
+        den: 1001,
+    });
+    c.windy = Some(multiview_webengine::capture::WindyView {
+        lat: -33.87,
+        lon: 151.21,
+        zoom: 6,
+        overlay: "radar".into(),
+        model: None,
+        history_minutes: None,
+        forecast_minutes: None,
+        terms_accepted: true,
+        require_premium: false,
+        credentials: None,
+    });
+    let id = accepted(service.submit(req).unwrap());
+    assert!(matches!(
+        wait(&service, id, terminal).state,
+        State::Succeeded { .. }
+    ));
+    let check = |s: &Service| {
+        assert!(s.windy_recording("other", "radar").is_none());
+        assert!(s.windy_recording("o", "different").is_none());
+        let a = s.windy_recording("o", "radar").unwrap();
+        let facts = a.windy.unwrap();
+        assert_eq!(facts.encoded_frames, 102);
+        assert_eq!(facts.steps_kept, Some(12));
+        assert_eq!(facts.radar_start_ms, Some(1_700_000_000_000));
+        assert_eq!(facts.radar_end_ms, Some(1_700_003_600_000));
+        a.id
+    };
+    let artifact = check(&service);
+    service.shutdown();
+    drop(service);
+    assert_eq!(check(&d.start().unwrap()), artifact);
 }
 
 #[test]
@@ -1647,6 +1745,74 @@ fn capture_artifact(service: &Service, id: JobId) -> multiview_webengine::artifa
         panic!("{state:?}")
     };
     artifact
+}
+
+#[test]
+fn manual_windy_can_replace_only_superseded_scheduled_history_of_its_own_fill() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let service = Service::start_durable(
+        d.tools(),
+        d.store_with_limits(Limits {
+            bytes: 100_000,
+            count: 9,
+        }),
+        config(2, 16),
+        &d.journal(),
+    )
+    .unwrap();
+    service
+        .install_reclaim_protection(|| {
+            Ok(multiview_webengine::service::ReclaimProtection::default())
+        })
+        .unwrap();
+    let archived = capture_artifact(&service, accepted(service.submit(request("f")).unwrap()));
+    let scheduled = |token: &str| {
+        capture_artifact(
+            &service,
+            accepted(
+                service
+                    .submit_scheduled_correlated(request("f"), &token.repeat(64))
+                    .unwrap(),
+            ),
+        )
+    };
+    let pinned = scheduled("1");
+    let lease = service.pin(&pinned, "o").unwrap();
+    let expired = scheduled("2");
+    let latest = scheduled("3");
+    let manual = |fill: &str| {
+        let mut r = request(fill);
+        r.capture.width = 1280;
+        r.capture.height = 720;
+        r.capture.document.clear();
+        r.capture.windy = Some(multiview_webengine::capture::WindyView {
+            lat: -33.87,
+            lon: 151.21,
+            zoom: 6,
+            overlay: "wind".into(),
+            model: None,
+            history_minutes: None,
+            forecast_minutes: None,
+            terms_accepted: true,
+            require_premium: false,
+            credentials: None,
+        });
+        accepted(service.submit(r).unwrap())
+    };
+    assert!(matches!(
+        wait(&service, manual("other"), terminal).state,
+        State::Failed {
+            kind: ErrorKind::StorageFull
+        }
+    ));
+    let staged = capture_artifact(&service, manual("f"));
+    assert!(service.pin(&expired, "o").is_err());
+    for id in [&archived, &pinned, &latest, &staged] {
+        assert!(service.pin(id, "o").is_ok());
+    }
+    drop(lease);
+    service.shutdown();
 }
 
 #[test]

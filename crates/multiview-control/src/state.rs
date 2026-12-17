@@ -850,6 +850,8 @@ pub struct AppState {
     /// ([`NoPreview`](crate::preview::NoPreview)) yields no frames; the binary
     /// swaps in an engine-backed provider. Isolation-safe (invariant #10).
     pub preview: crate::preview::SharedPreview,
+    /// Optional local inference broker, isolated from the output loop.
+    pub(crate) vision: Option<Arc<crate::routes::vision::Broker>>,
     /// Optional read-only source-event adapter; absent until wired by the binary.
     pub source_events: Option<crate::source_events::SharedSourceEvents>,
     /// Source demand status and preview leases. `None` on run paths with no
@@ -1190,6 +1192,7 @@ impl AppState {
             corr: Arc::new(crate::realtime::CorrRegistry::new(256)),
             ack_clock: Arc::new(system_ack_clock),
             preview: crate::preview::no_preview(),
+            vision: crate::routes::vision::Broker::configured(),
             source_events: None,
             source_demand: None,
             event_journal: None,
@@ -1707,6 +1710,13 @@ impl AppState {
     #[must_use]
     pub fn with_preview(mut self, preview: crate::preview::SharedPreview) -> Self {
         self.preview = preview;
+        self
+    }
+
+    /// Configure a private machine-local inference endpoint. Never selected by a client.
+    #[must_use]
+    pub fn with_vision_socket(mut self, socket: std::path::PathBuf) -> Self {
+        self.vision = crate::routes::vision::Broker::at(socket);
         self
     }
 

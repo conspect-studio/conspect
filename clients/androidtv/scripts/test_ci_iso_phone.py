@@ -1,0 +1,143 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import ci_iso_phone as iso
+import emulator_smoke as es
+
+
+class IsoPhoneTests(unittest.TestCase):
+    def test_dual_requires_distinct_silent_invocation_and_no_ui_or_mic(self):
+        device = Mock()
+        with patch.object(iso, 'parse_dual_results'):
+            iso.instrument_dual(device)
+        calls = [c.args for c in device.shell.call_args_list]
+        self.assertIn(('pm', 'grant', es.APP_ID, 'android.permission.CAMERA'), calls)
+        self.assertFalse(any('android.permission.RECORD_AUDIO' in args for args in calls))
+        self.assertNotIn('isoUi', calls[-1])
+        for key, value in [('isoCamera', 'synthetic-ci-avd'), ('isoAudio', 'off'), ('isoDual', 'drained-yuv')]:
+            self.assertEqual(calls[-1][calls[-1].index(key) + 1], value)
+        with self.assertRaises(es.Fail):
+            iso.collect(Path('.'), True, dual=True)
+
+    def test_dual_needs_confirmed_detach_quiet_sink_and_late_decoded_samples(self):
+        def event(field, value):
+            return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
+        stages = ['dual-open', 'dual-frames', 'dual-detach', 'dual-quiet', 'dual-stop', 'dual-probe', 'dual-decode']
+        prefix = 'INSTRUMENTATION_STATUS_CODE: 1\n' + ''.join(event('iso_stage', stage) for stage in stages)
+        counts = '31,32,32,2100000,10,3540000'
+        good = (prefix + event('iso_dual', counts) + event('iso_result', 'DUAL_DETACHED,false,6100000,1280x720')
+                + 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        proof = iso.parse_dual_results(good)
+        self.assertEqual(proof['stages'], stages)
+        self.assertEqual(proof['decoded_after_detach'], 10)
+        for old, new in [('31,32,32', '0,32,32'), ('31,32,32', '31,30,30'), ('31,32,32', '31,32,33'),
+                         ('2100000', '5000000'), ('10,3540000', '1,3540000'), ('3540000', '7000000'),
+                         ('6100000', '3000000'), ('false', 'true'), ('DUAL_DETACHED', 'STOPPED'),
+                         ('dual-detach', 'unsupported'), ('CODE: 0', 'CODE: -3'), (counts, 'untrusted')]:
+            with self.assertRaises(es.Fail):
+                iso.parse_dual_results(good.replace(old, new))
+        with self.assertRaises(es.Fail) as failure:
+            iso.parse_dual_results(prefix + event('iso_stage', 'untrusted') + 'untrusted' * 1000)
+        self.assertIn('dual-decode', str(failure.exception))
+        self.assertNotIn('untrusted', str(failure.exception))
+
+    def test_ui_is_a_separate_silent_invocation_with_all_guards(self):
+        device = Mock()
+        with patch.object(iso, 'parse_ui_results'):
+            iso.instrument_ui(device)
+        args = device.shell.call_args.args
+        for key, value in [('isoCamera', 'synthetic-ci-avd'), ('isoAudio', 'off'), ('isoUi', 'record-play-delete')]:
+            self.assertEqual(args[args.index(key) + 1], value)
+        self.assertNotIn('android.permission.RECORD_AUDIO', args)
+
+    def test_requires_silent_ui_decode_and_delete_and_reports_only_safe_stage(self):
+        start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
+        def event(field, value):
+            return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
+        stages = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'detail', 'play', 'render',
+                  'progress', 'pause', 'delete', 'confirm', 'empty']
+        body = ''.join(event('iso_stage', stage) for stage in stages)
+        result = event('iso_result', 'UI_DELETED,false,3456000,720x1280')
+        end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
+        good = start + body + result + end
+        self.assertEqual(iso.parse_ui_results(good)['stages'], stages)
+        for name in ('detail', 'play', 'render', 'progress', 'pause', 'delete', 'confirm'):
+            partial = start + ''.join(event('iso_stage', stage) for stage in stages[:stages.index(name) + 1])
+            with self.assertRaisesRegex(es.Fail, f'ISO UI failed at {name}:'):
+                iso.parse_ui_results(partial + 'INSTRUMENTATION_STATUS_CODE: -2')
+        for bad in (good.replace('false', 'true'), good.replace('720x1280', ''), good.replace('empty', 'play'),
+                    good.replace('CODE: 0', 'CODE: -2'), start + body + end, start + result + end):
+            with self.assertRaises(es.Fail):
+                iso.parse_ui_results(bad)
+        with self.assertRaises(es.Fail) as failure:
+            iso.parse_ui_results(start + event('iso_stage', 'shell') + event('iso_stage', 'setup') +
+                                 event('iso_stage', 'sensitive') + 'sensitive' * 500)
+        self.assertIn('setup', str(failure.exception))
+        self.assertNotIn('sensitive', str(failure.exception))
+
+    def test_fresh_emulator_has_no_host_sensors_and_is_stopped_on_failed_verification(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(iso.os.environ, ANDROID_HOME=tmp), \
+                patch.object(iso.cs, 'port_free', return_value=False) as free, \
+                patch.object(iso.subprocess, 'run'), patch.object(iso.subprocess, 'Popen') as launch, \
+                patch.object(iso.cs, 'start_adb_server') as start, patch.object(iso.cs, 'stop_owned') as stop, \
+                patch.object(iso.cc, 'wait_for_boot'), patch.object(iso.cs, 'OwnedDevice') as device:
+            with self.assertRaises(es.Fail):
+                iso.collect(Path(tmp), False)
+            launch.assert_not_called()
+            start.assert_not_called()
+            free.return_value = True
+            with self.assertRaises(es.Fail):
+                iso.collect(Path(tmp), False)
+            options = launch.call_args.args[0]
+            self.assertEqual(options[options.index('-camera-back') + 1], 'emulated')
+            self.assertEqual(options[options.index('-camera-front') + 1], 'none')
+            self.assertIn('-no-audio', options)
+            self.assertIn('-no-snapshot', options)
+            device.return_value.checked.assert_not_called()
+            stop.assert_called_once_with(launch.return_value, start.return_value)
+
+    def test_requires_hosted_manual_dispatch_and_exact_mode(self):
+        hosted = dict(GITHUB_ACTIONS='true', GITHUB_EVENT_NAME='workflow_dispatch', RUNNER_ENVIRONMENT='github-hosted',
+                      HEAD_SHA='a' * 40, GITHUB_SHA='a' * 40)
+        with patch.dict(iso.os.environ, hosted, clear=True), patch.object(iso.subprocess, 'check_output', return_value='a' * 40):
+            for key in hosted:
+                with patch.dict(iso.os.environ, {key: ''}), self.assertRaises(es.Fail):
+                    iso.require_host('iso-phone')
+            with self.assertRaises(es.Fail):
+                iso.require_host('phone')
+            self.assertEqual(iso.require_host('iso-phone-mic'), 'a' * 40)
+            self.assertEqual(iso.require_host('iso-phone-dual'), 'a' * 40)
+
+    def test_deny_before_grants(self):
+        device = Mock()
+        device.shell.return_value = '0'
+        with self.assertRaises(es.Fail):
+            iso.verify_device(device)
+        self.assertFalse(any('grant' in call.args for call in device.shell.call_args_list))
+
+    def test_no_mic_grant_without_separate_mode(self):
+        for audio in (False, True):
+            device = Mock()
+            with patch.object(iso, 'parse_results'):
+                iso.instrument(device, audio)
+            calls = [c.args for c in device.shell.call_args_list]
+            self.assertIn(('pm', 'grant', es.APP_ID, 'android.permission.CAMERA'), calls)
+            self.assertEqual(('pm', 'grant', es.APP_ID, 'android.permission.RECORD_AUDIO') in calls, audio)
+            self.assertIn('virtual-mic' if audio else 'off', calls[-1])
+
+    def test_rejects_missing_decode_wrong_mode_or_unclean_instrumentation(self):
+        def case(reason, audio):
+            return f'INSTRUMENTATION_STATUS: iso_result={reason},{audio},3456000,720x1280\nINSTRUMENTATION_STATUS_CODE: 2\n'
+        start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
+        end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
+        silent = start + case('STOPPED', 'false') + case('FOREGROUND_LOST', 'false') + end
+        mic = start + case('STOPPED', 'true') + end
+        self.assertEqual(len(iso.parse_results(silent, False)), 2)
+        self.assertEqual(len(iso.parse_results(mic, True)), 1)
+        for bad in (mic, start + end, silent.replace('720x1280', ''), silent.replace('3456000', '0'),
+                    silent.replace('FOREGROUND_LOST', 'STOPPED'), silent.replace('OK (1 test)', 'OK (0 tests)'),
+                    silent.replace('CODE: 0', 'CODE: -3'), silent + '\nFAILURES!!!', silent + '\n' + silent):
+            with self.assertRaises(es.Fail):
+                iso.parse_results(bad, False)

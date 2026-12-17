@@ -180,6 +180,73 @@ pub fn publish_status(
     slot.store(Arc::new(update(*slot.load())));
 }
 
+/// Bounded atomics written only by the ingest owner and sampled by management requests.
+#[cfg(feature = "ffmpeg")]
+#[derive(Debug, Default)]
+pub struct PlayerTelemetry {
+    /// Seqlock sequence: odd during writer update, even for stable snapshots.
+    sequence: std::sync::atomic::AtomicU64,
+    /// Committed generation belonging to the sampled fields.
+    generation: std::sync::atomic::AtomicU64,
+    /// Last successfully decoded and published source frame.
+    position_frames: std::sync::atomic::AtomicU64,
+    /// Stable numeric applied-state code, not a requested command.
+    transport: std::sync::atomic::AtomicU64,
+    /// Applied vamp exit-arm bit.
+    exit_armed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "ffmpeg")]
+impl PlayerTelemetry {
+    /// Publish a real ingest observation; a generation change resets stale transport.
+    pub fn publish(&self, generation: u64, position: u64, transport: u64, exit_armed: bool) {
+        use std::sync::atomic::Ordering;
+        if self.generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let sequence = self.sequence.fetch_add(1, Ordering::AcqRel);
+        debug_assert_eq!(sequence & 1, 0, "PlayerTelemetry requires a single writer");
+        self.position_frames.store(position, Ordering::Release);
+        self.transport.store(transport, Ordering::Release);
+        self.exit_armed.store(exit_armed, Ordering::Release);
+        self.sequence.fetch_add(1, Ordering::Release);
+    }
+    /// Switch the visible generation and reset stale fields at clip adoption.
+    pub fn commit(&self, generation: u64, position: u64, transport: u64, exit_armed: bool) {
+        use std::sync::atomic::Ordering;
+        let current = self.generation.load(Ordering::Acquire);
+        if generation < current {
+            return;
+        }
+        let sequence = self.sequence.fetch_add(1, Ordering::AcqRel);
+        debug_assert_eq!(sequence & 1, 0, "PlayerTelemetry requires a single writer");
+        self.position_frames.store(position, Ordering::Release);
+        self.transport.store(transport, Ordering::Release);
+        self.exit_armed.store(exit_armed, Ordering::Release);
+        self.generation.store(generation, Ordering::Release);
+        self.sequence.fetch_add(1, Ordering::Release);
+    }
+    /// A payload read from a newer write synchronizes its release store with
+    /// the acquire fence. Its preceding odd increment must then be visible to
+    /// the closing sequence read. Never wait for the writer or retry here.
+    #[must_use]
+    pub fn sample(&self, generation: u64) -> Option<(u64, u64, bool)> {
+        use std::sync::atomic::Ordering;
+        let before = self.sequence.load(Ordering::Acquire);
+        if before & 1 != 0 || self.generation.load(Ordering::Relaxed) != generation {
+            return None;
+        }
+        let position = self.position_frames.load(Ordering::Relaxed);
+        let transport = self.transport.load(Ordering::Relaxed);
+        let exit_armed = self.exit_armed.load(Ordering::Relaxed);
+        // Keep every field read before the closing sequence check, even on ARM.
+        std::sync::atomic::fence(Ordering::Acquire);
+        (self.sequence.load(Ordering::Relaxed) == before
+            && self.generation.load(Ordering::Relaxed) == generation)
+            .then_some((position, transport, exit_armed))
+    }
+}
+
 /// Shared handles of one player's native load runtime (opener, slot, journal).
 #[cfg(feature = "ffmpeg")]
 #[derive(Clone)]
@@ -206,6 +273,8 @@ pub struct PlayerRuntime {
     pub native: Arc<
         multiview_framestore::SwapCell<Option<Arc<multiview_control::player_load::NativeLoadAck>>>,
     >,
+    /// Ingest-written transport and source cursor; fixed atomic fields, no per-frame allocation.
+    pub telemetry: Arc<PlayerTelemetry>,
     /// Test-only nonblocking publication observer (bounded receiver in tests).
     #[cfg(test)]
     pub observer: Option<
@@ -226,4 +295,70 @@ pub struct PlayerRuntime {
     #[cfg(test)]
     pub trace:
         Option<std::sync::mpsc::SyncSender<(multiview_core::time::MediaTime, i64, bool, bool)>>,
+}
+
+#[cfg(all(test, feature = "ffmpeg"))]
+mod telemetry_tests {
+    use super::PlayerTelemetry;
+
+    #[test]
+    fn a_late_old_generation_cannot_replace_committed_telemetry() {
+        let telemetry = PlayerTelemetry::default();
+        telemetry.commit(8, 40, 5, true);
+        telemetry.commit(7, 9, 1, false);
+        assert_eq!(telemetry.sample(8), Some((40, 5, true)));
+        assert_eq!(telemetry.sample(7), None);
+    }
+
+    #[test]
+    fn concurrent_commits_never_cross_clip_boundaries() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        let telemetry = Arc::new(PlayerTelemetry::default());
+        telemetry.commit(1, 1, 1, true);
+        let writer = Arc::clone(&telemetry);
+        let join = std::thread::spawn(move || {
+            for generation in 2..100_000 {
+                writer.commit(generation, generation, generation % 7, generation % 2 == 1);
+            }
+        });
+        while !join.is_finished() {
+            let generation = telemetry.generation.load(Ordering::Acquire);
+            if let Some(snapshot) = telemetry.sample(generation) {
+                assert_eq!(snapshot, (generation, generation % 7, generation % 2 == 1));
+            }
+        }
+        join.join().unwrap();
+        telemetry.sequence.fetch_add(1, Ordering::AcqRel);
+        assert!(telemetry.sample(99_999).is_none());
+    }
+
+    #[test]
+    fn concurrent_samples_never_mix_generation_fields() {
+        use std::sync::Arc;
+        let telemetry = Arc::new(PlayerTelemetry::default());
+        telemetry.commit(1, 0, 1, false);
+        let writer = Arc::clone(&telemetry);
+        let join = std::thread::spawn(move || {
+            for frame in 1..100_000 {
+                writer.publish(1, frame, 1 + frame % 2, frame % 3 == 1);
+            }
+        });
+        while !join.is_finished() {
+            if let Some((position, transport, exit)) = telemetry.sample(1) {
+                assert_eq!(transport, 1 + position % 2);
+                assert_eq!(exit, position % 3 == 1);
+                assert!(position < 100_000);
+            }
+        }
+        join.join().unwrap();
+    }
+
+    #[test]
+    fn new_generation_does_not_inherit_old_transport_or_exit() {
+        let telemetry = PlayerTelemetry::default();
+        telemetry.commit(8, 40, 5, true);
+        telemetry.commit(9, 2, 1, false);
+        assert_eq!(telemetry.sample(9), Some((2, 1, false)));
+    }
 }

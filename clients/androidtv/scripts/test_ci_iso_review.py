@@ -1,0 +1,56 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import ci_iso_phone as iso
+import emulator_smoke as es
+
+
+class ReviewTests(unittest.TestCase):
+    def test_fresh_review_avds_have_no_camera_or_audio(self):
+        for form in ('phone', 'tablet'):
+            with self.subTest(form=form), tempfile.TemporaryDirectory() as tmp, patch.dict(iso.os.environ, ANDROID_HOME=tmp), \
+                    patch.object(iso.cs, 'port_free', return_value=True), patch.object(iso.subprocess, 'run') as create, \
+                    patch.object(iso.subprocess, 'Popen') as launch, patch.object(iso.cs, 'start_adb_server'), \
+                    patch.object(iso.cs, 'stop_owned'), patch.object(iso.cc, 'wait_for_boot'), \
+                    patch.object(iso.cs, 'OwnedDevice') as device:
+                with self.assertRaises(es.Fail):
+                    iso.collect(Path(tmp), False, review=form)
+                self.assertIn(iso.cs.PROFILES[form]['image'], create.call_args.args[0])
+                args = launch.call_args.args[0]
+                self.assertIn('-no-audio', args)
+                for camera in ('-camera-back', '-camera-front'):
+                    self.assertEqual(args[args.index(camera) + 1], 'none')
+                device.return_value.checked.assert_not_called()
+        for form, audio, dual in [('phone', True, False), ('tablet', False, True), ('tv', False, False)]:
+            with self.assertRaises(es.Fail):
+                iso.collect(Path('.'), audio, dual=dual, review=form)
+
+    def test_only_complete_label_checked_screenshot_sequence_and_no_media(self):
+        device = Mock()
+        names = ['list', 'normal', 'partial', 'export-warning', 'cancel', 'low-space', 'recovered', 'unknown', 'unplayable']
+        start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
+        body = ''.join(f'INSTRUMENTATION_STATUS: iso_review={name}\nINSTRUMENTATION_STATUS_CODE: 2\n' for name in names)
+        end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
+        good = start + body + end
+        for bad in (good.replace('cancel', 'other'), good.replace('CODE: 0', 'CODE: -3'), start + end, good + good):
+            device.shell.return_value = bad
+            with self.assertRaises(es.Fail):
+                iso.instrument_review(device, Path('.'), 'phone')
+        device.checked.assert_not_called()
+        device.shell.return_value = good
+        device.checked.side_effect = [f'{name}IEND'.encode() + b'\xaeB`\x82' for name in names]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(iso.cc, 'png_stats', return_value=(1080, 2400, 100000)):
+            shots = iso.instrument_review(device, Path(tmp), 'tablet')
+            self.assertEqual([shot['state'] for shot in shots], names)
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), sorted(f'{name}.png' for name in names))
+        for call in device.shell.call_args_list:
+            self.assertNotIn('grant', call.args)
+        self.assertEqual([c.args[-1] for c in device.checked.call_args_list], [f'cache/iso-review/{name}.png' for name in names])
+
+    def test_rejects_blank_or_untrusted_screenshot(self):
+        with self.assertRaises(es.Fail):
+            iso.review_png(b'not a png')
+        with patch.object(iso.cc, 'png_stats', return_value=(1080, 2400, 0)), self.assertRaises(es.Fail):
+            iso.review_png(b'IEND\xaeB`\x82')

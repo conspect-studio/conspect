@@ -1,0 +1,181 @@
+package studio.conspect.cast.tv.iso.library
+
+import android.app.Activity
+import android.app.Application
+import android.content.Intent
+import android.os.Bundle
+import android.os.Looper
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.ScrollView
+import android.widget.TextView
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
+import studio.conspect.cast.tv.R
+import studio.conspect.cast.tv.iso.store.IsoClipStore
+import studio.conspect.cast.tv.iso.store.IsoClipStore.Status
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class IsoLibraryUiTest {
+    private fun View.tree(): Sequence<View> = sequence {
+        yield(this@tree)
+        if (this@tree is ViewGroup) for (i in 0 until childCount) yieldAll(getChildAt(i).tree())
+    }
+
+    private fun withPage(page: LibraryPage, check: (IsoLibraryActivity, View) -> Unit) {
+        // Recreate while the picker owns focus to avoid starting real disk work in this layout test.
+        val state = Bundle().apply { putString("picker", "pending") }
+        Robolectric.buildActivity(IsoLibraryActivity::class.java).create(state).start().resume().visible().use { owner ->
+            val host = owner.get()
+            ReflectionHelpers.setField(host, "page", page)
+            ReflectionHelpers.callInstanceMethod<Unit>(host, "showList", ReflectionHelpers.ClassParameter.from(String::class.java, null))
+            shadowOf(Looper.getMainLooper()).idle()
+            check(host, host.findViewById(android.R.id.content))
+        }
+    }
+
+    @Test @Config(qualifiers = "w1280dp-h800dp-land-xhdpi")
+    fun emptyTabletHasFullHeightRailAndBoundedAction() {
+        withPage(LibraryPage(emptyList(), 0, emptyMap())) { host, root ->
+            val setup = root.tree().filterIsInstance<Button>().single { it.text.toString().startsWith("Set up") }
+            assertEquals("Set up a take", setup.text.toString())
+            assertTrue(setup.width in 1..LibraryViews(host).dp(400))
+            val rail = root.tree().filterIsInstance<ScrollView>().first()
+            assertTrue(rail.height > 0)
+            assertEquals(rail.height, rail.getChildAt(0).height)
+        }
+    }
+
+    @Test @Config(qualifiers = "w390dp-h844dp-port-xhdpi")
+    fun emptyPhoneHasFirstTakeAction() {
+        withPage(LibraryPage(emptyList(), 0, emptyMap())) { _, root ->
+            assertTrue(root.tree().filterIsInstance<Button>().any { it.text == "Set up a take" })
+        }
+    }
+
+    @Test fun savedTakeShowsDurationOnPlayWithoutAutoStart() {
+        val row = LibraryRow("01234567-test", IsoClipStore.Clip("01234567-test", 123, 1))
+        val preview = Preview(java.io.File("unused"), length = "04:18")
+        withPage(LibraryPage(listOf(row), 0, mapOf(row.id to preview))) { host, root ->
+            assertTrue(root.tree().filterIsInstance<Button>().any { it.text == "Set up another take" })
+            root.tree().single { it.tag == row.id }.performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+            val play = root.tree().filterIsInstance<Button>().single { it.text.toString().startsWith("Play") }
+            assertEquals("Play · 04:18", play.text.toString())
+            assertSame(play, root.findFocus())
+            assertNull(ReflectionHelpers.getField<Any?>(host, "player"))
+        }
+    }
+
+    @Test fun verifiedCompleteTakeOpensPickerOnlyOnExplicitExport() {
+        val row = LibraryRow("abcdefgh", IsoClipStore.Clip("abcdefgh", 10, 1, Status.COMPLETE))
+        val preview = Preview(java.io.File("unused"), length = "01:23", audio = true)
+        withPage(LibraryPage(listOf(row), 0, mapOf(row.id to preview))) { host, root ->
+            val entry = root.tree().single { it.tag == row.id }
+            assertTrue(entry.contentDescription.contains("Saved"))
+            entry.performClick()
+            assertNull(shadowOf(host).nextStartedActivity)
+            root.tree().filterIsInstance<Button>().single { it.text == "Export a copy…" }.performClick()
+            assertEquals(Intent.ACTION_CREATE_DOCUMENT, shadowOf(host).nextStartedActivity.action)
+        }
+    }
+
+    @Test fun nonCompleteTakesRepeatWarningBeforePickerAndCancelRestoresExport() {
+        val labels = mapOf(Status.LOW_SPACE to "Low space", Status.INTERRUPTED to "Interrupted",
+            Status.RECOVERED to "Recovered", Status.UNKNOWN to "Completion unknown")
+        for ((status, label) in labels) {
+            val row = LibraryRow("abcdefgh", IsoClipStore.Clip("abcdefgh", 10, 1, status))
+            val preview = Preview(java.io.File("unused"), length = "01:23", audio = false)
+            withPage(LibraryPage(listOf(row), 0, mapOf(row.id to preview))) { host, root ->
+                val entry = root.tree().single { it.tag == row.id }
+                assertTrue(entry.contentDescription.contains(label))
+                entry.performClick()
+                assertTrue(root.tree().filterIsInstance<TextView>().any { it.text == label })
+                val export = root.tree().filterIsInstance<Button>().single { it.text == "Export a copy…" }
+                export.performClick()
+                val dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog()
+                assertEquals("Cancel", (dialog.currentFocus as Button).text.toString())
+                val copy = dialog.window!!.decorView.tree().filterIsInstance<TextView>().map { it.text.toString() }.toList()
+                assertTrue(label in copy && "Take ABCDEFGH" in copy && "Choose location…" in copy)
+                assertNull(shadowOf(host).nextStartedActivity)
+                dialog.cancel()
+                shadowOf(Looper.getMainLooper()).idle()
+                assertSame(export, root.findFocus())
+                assertNull(shadowOf(host).nextStartedActivity)
+                export.performClick()
+                org.robolectric.shadows.ShadowDialog.getLatestDialog().window!!.decorView.tree()
+                    .filterIsInstance<Button>().single { it.text == "Choose location…" }.performClick()
+                assertEquals(Intent.ACTION_CREATE_DOCUMENT, shadowOf(host).nextStartedActivity.action)
+            }
+        }
+    }
+
+    @Test @Config(qualifiers = "w1280dp-h800dp-land-xhdpi")
+    fun tabletQuarantineKeepsSelectionAndHasNoMediaControls() {
+        val row = LibraryRow("bad-take", null)
+        withPage(LibraryPage(listOf(row), 0, emptyMap())) { _, root ->
+            root.tree().single { it.tag == row.id }.performClick()
+            assertTrue(root.tree().single { it.tag == row.id }.isSelected)
+            assertTrue(root.tree().filterIsInstance<TextView>().any { it.text == "Unplayable" })
+            assertFalse(root.tree().any { it is androidx.media3.ui.PlayerView })
+            assertFalse(root.tree().filterIsInstance<Button>().any { it.text.startsWith("Play") || it.text.startsWith("Export") })
+            val back = root.findFocus() as Button
+            assertEquals("Back to list", back.text.toString())
+            back.performClick()
+            assertEquals(row.id, root.findFocus().tag)
+        }
+    }
+
+    @Test fun documentPickerReceivesOnlySuggestedNameAndMimeNotPrivateMedia() {
+        val clip = IsoClipStore.Clip("01234567-test", 123, 1)
+        val intent = exportIntent(LibraryRow(clip.id, clip))
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, intent.action)
+        assertEquals("video/mp4", intent.type)
+        assertTrue(intent.hasCategory(Intent.CATEGORY_OPENABLE))
+        assertEquals("Conspect-01234567.mp4", intent.getStringExtra(Intent.EXTRA_TITLE))
+        assertNull(intent.data)
+        assertNull(intent.clipData)
+        assertEquals(setOf(Intent.EXTRA_TITLE), intent.extras!!.keySet())
+        assertThrows(IllegalArgumentException::class.java) { exportIntent(LibraryRow(clip.id, null)) }
+    }
+
+    @Test fun modalCyclesFocusAndOnlyExplicitConfirmationDeletes() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { owner ->
+            val host = owner.get()
+            val ui = LibraryViews(host)
+            val source = ui.button(R.string.iso_library_delete) {}
+            host.setContentView(source)
+            var removed = 0
+            val dialog = ui.confirm("Take 1234", source) { removed++ }
+            fun focused() = (dialog.currentFocus as Button).text.toString()
+            fun key(code: Int, shift: Boolean = false) {
+                for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                    dialog.dispatchKeyEvent(KeyEvent(0, 0, action, code, 0, if (shift) KeyEvent.META_SHIFT_ON else 0))
+                }
+            }
+            assertEquals("Cancel", focused())
+            key(KeyEvent.KEYCODE_TAB)
+            assertEquals("Delete permanently", focused())
+            key(KeyEvent.KEYCODE_TAB, shift = true)
+            assertEquals("Cancel", focused())
+            key(KeyEvent.KEYCODE_ESCAPE)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(dialog.isShowing)
+            assertTrue(source.hasFocus())
+            assertEquals(0, removed)
+            val confirm = ui.confirm("Take 1234", source) { removed++ }
+            confirm.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB))
+            confirm.currentFocus!!.performClick()
+            assertEquals(1, removed)
+        }
+    }
+}

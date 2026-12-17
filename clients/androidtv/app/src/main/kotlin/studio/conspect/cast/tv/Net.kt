@@ -80,7 +80,15 @@ class NetWorker(
             var task: Task? = null
             var rep: Report? = null
             synchronized(lock) {
-                while (!disposed && control.isEmpty() && report == null && finalReport == null) lock.wait()
+                // dispose() interrupts after setting the flag; an interrupt landing while this thread re-acquires the
+                // lock surfaces here and is the shutdown signal, not a crash (it killed the app process, #849 capture).
+                try {
+                    while (!disposed && control.isEmpty() && report == null && finalReport == null) lock.wait()
+                } catch (e: InterruptedException) {
+                    if (disposed) return
+                    Thread.currentThread().interrupt()
+                    return
+                }
                 if (disposed) return
                 task = control.removeFirstOrNull()
                 if (task == null) {

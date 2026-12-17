@@ -3,7 +3,9 @@
 Cast Connect receiver for Android TV and Google TV, `studio.conspect.cast.tv`. ADR-0114 slice 6 (app half),
 decision 7. Two rungs: SRT (AES-256, MPEG-TS) and HLS. Not a Cargo workspace member.
 
-Opened by hand it shows "Cast from Conspect to this TV" and the app version. Launched by a cast, it validates
+Opened by hand it shows the idle screen: "Cast to this TV", the three steps in the sender's browser and the app
+version (static, with no readiness or device state; `IdleScreenTest` lays it out at font scale 1.0 and 1.3 under
+Robolectric). Launched by a cast, it validates
 the LOAD URL (https, `/cast/<token>/master.m3u8`, 43-char token, no credentials, query or fragment), asks
 `POST /cast/<token>/ladder`, tries SRT (5 s to the first frame, two automatic retries with 1 s / 3 s backoff on a fresh
 negotiation), else plays HLS and remembers the SRT failure for that engine origin for 60 seconds (cleared at
@@ -70,3 +72,139 @@ is reported.
 No notice file is generated or edited here. The repo has no notice tooling for this app
 (`tools/`, `scripts/`, `xtask/` have none); one that lists the dependency licences would need the Gradle
 dependency list above as its input.
+
+## Local emulator smoke (opt-in, #830)
+
+`scripts/emulator_smoke.py` is attach-only. It does not start, reconfigure, replace or stop any adb server or emulator. It
+connects to the operator's server and emulator, checks the named emulator, and runs the connected test. CI and Gradle sync
+never run it.
+
+### Prerequisites (operator-owned)
+
+- A **dedicated local host**: an Apple Silicon macOS host or an x86_64 Linux host with KVM, used by one operator account.
+  Not a shared or remote host. ADB and the emulator are reachable only on that host's loopback.
+- An **adb server** the operator started and owns on numeric loopback. The harness uses `ADB_SERVER_SOCKET` if set (it must
+  be `tcp:127.0.0.1:<port>` or `tcp:localhost:<port>`), otherwise the default `127.0.0.1:5037`. It does not start one.
+- A **Google TV or Android TV AVD** that the operator started with the official SDK tools or Android Studio, using the
+  arm64 image `system-images;android-36;android-tv;arm64-v8a` (Apple Silicon) or the x86_64 image (Linux with KVM).
+  Install the SDK packages and accept the SDK licences yourself through `sdkmanager`; the harness never installs or accepts.
+
+### Operator setup and teardown
+
+```sh
+# setup (operator): start the owned adb server and the dedicated AVD with the official tools
+adb -L tcp:localhost:5037 nodaemon server   # or your usual adb server; keep it running
+emulator -avd <your-tv-avd> -port 5554      # or start it from Android Studio's Device Manager
+adb devices                                  # confirm the emulator-<port> serial is listed
+
+# teardown (operator): stop only what you started
+adb -s emulator-5554 emu kill               # stops that emulator
+adb kill-server                             # only if you started this server and want it stopped
+```
+
+The harness requires the AVD name you pass with `--avd` to match what the emulator reports on its console
+(`emu avd name`). It requires the serial to be `emulator-<even console port>`.
+
+### Two-sided flow
+
+1. **Container** builds the two debug APKs and packs exactly them, with `SHA256SUMS`, into a transfer directory.
+2. **Transfer** that directory to the dedicated host over an authenticated, explicit channel.
+3. **Native host** verifies the transfer and runs the smoke against the operator's running emulator:
+
+```sh
+# container
+python3 scripts/emulator_smoke.py build
+python3 scripts/emulator_smoke.py pack /path/to/transfer
+# dedicated host, after the authenticated copy
+python3 scripts/emulator_smoke.py verify /path/to/transfer
+python3 scripts/emulator_smoke.py smoke /path/to/transfer --serial emulator-5554 --avd <your-tv-avd>
+```
+
+### What `smoke` checks
+
+1. The local `adb version` (no server, no host request) gives the client protocol: `1.0.41` maps to `0029`. The operator's
+   server must answer `host:version` with exactly that 4-hex value, read with exact-size reads. A missing server is
+   `no-server`; a non-hex, short, oversize or prematurely closed reply is `protocol`; a different protocol is `protocol`.
+   Nothing is sent that could start or kill a server, and no device-client call runs before this check passes.
+   The protocol is re-checked before every adb call, so a server replaced mid-run is caught at the next call.
+2. The serial is `emulator-<even port>`, is an attached device, and its console reports exactly the `--avd` name.
+3. `sys.boot_completed=1`, API 36, an expected ABI, and `android.software.leanback`.
+4. The two staged APKs are copied to an owner-only private directory, checksum-verified there, and installed from that copy.
+5. `cmd package resolve-activity` for MAIN + LEANBACK_LAUNCHER scoped to `studio.conspect.cast.tv` resolves to
+   `studio.conspect.cast.tv/.MainActivity`. The harness then starts that component with `am start -W -n` and checks it is the
+   resumed activity. The manifest filter has no `CATEGORY_DEFAULT`, so an implicit launch cannot match.
+6. `am instrument -w -r -e class studio.conspect.cast.tv.TsExtractorInstrumentedTest` must exit 0, print exactly
+   `OK (2 tests)` with two passing status records, and end with `INSTRUMENTATION_CODE: -1`.
+
+Every device call passes `-s <serial>` and `ADB_SERVER_SOCKET` for the verified endpoint. Inherited routing variables are not
+passed on. Each failure has a stable code (for example `no-server`, `serial`, `identity`, `boot`, `feature`, `install`,
+`launch-resolve`, `launch-start`, `launch-foreground`, `instrument-count`).
+
+### Limits and caveats
+
+- This is not an isolation guarantee. The harness trusts the server and emulator the operator started. It checks the
+  protocol and the serial's identity, not how the server was started. Do not run it against a server or emulator that
+  other people or processes use.
+- Narrow limit: the protocol is checked before each call, but an endpoint can still be replaced between that check and the
+  adb client's own connection. The harness does not claim an absolute no-start or no-kill guarantee across endpoint
+  replacement. Run on a dedicated host and do not replace the server during a run.
+- The harness does not claim to disable USB or mDNS discovery on a server it does not own.
+- Live proof is **pending**: no emulator boot, install, launch or instrumented run has been performed on any host yet.
+
+### CI screenshot capture (#838)
+
+`.github/workflows/android-tv-capture.yml` runs on a PR labelled `android-tv-capture`, or from a `ship/android-visual-*`
+branch. On a GitHub-hosted x86_64 KVM runner, `scripts/ci_capture.py` boots the official
+`system-images;android-36;android-tv;x86_64` image and runs `smoke` above on the debug APKs. It then installs the
+non-debuggable release configuration, signed with a throwaway key made for that run, and takes `adb screencap` images of
+it. That APK is not the Play-signed or Play-delivered build, and no Play key is used.
+
+Images `01`–`03` are the cold start, resume and Cast LAUNCH states at font scale 1.0; `04-idle-font-1.3` is a cold start
+after `settings put system font_scale 1.3`. Before each screencap the `uiautomator` dump must hold every `idle_*`
+resource id with its exact text inside the 96,54–1824,1026 safe area, and the 1.3 sender line must be taller than at 1.0.
+The dump cannot show ellipsis or overlap; the image review covers those.
+
+The `android-tv-capture-<sha>` artifact (images, `provenance.json`, `smoke.log`) is uploaded only when every step and
+attestation succeeded. A failed run uploads logs only. Neither holds an APK. The script owns and stops the adb server and
+emulator, so it refuses to run outside CI. The workflow accepts no SDK licence. The images are evidence only after they have
+been reviewed.
+
+#### Playback and track menu (#848): Android-local, not Cast sender proof
+
+After `01`–`04`, `ci_capture.py` reinstalls the debug pair and runs `PlaybackCaptureInstrumentedTest` (never part of the
+smoke's `-e class`, so the smoke still expects 2 tests). The test starts the real `MainActivity` and its real `PlaybackSession`
+HLS path against `scripts/playback_fixture.py`, which serves `scripts/fixtures/hls` (an ffmpeg test pattern and two sine tones:
+1 video, 2 audio eng/spa, 2 WebVTT; regenerate with `scripts/make-hls-fixture.sh`, digests in `fixture-manifest.json`) from the
+runner's loopback through `adb reverse`. The fixture's ladder answer is 404, so the app plays HLS. Reaching the player
+needs a hand-off the Cast LOAD would otherwise give (test reflection on the activity's session, a `ParsedLoad` over cleartext
+`127.0.0.1`), allowed only by `app/src/debug` (a debug-only network security config). No `main` source or release manifest changed.
+
+`05-playback` is taken after the player reports a position and rendered-frame count that advanced and two screencaps 2 s apart
+differ. `06-track-menu` follows a real `adb shell input keyevent KEYCODE_MENU` and shows the app's own dialog (#849): AUDIO and SUBTITLES
+groups (Off first), language display names with the tag beside them, a check and "Selected" on the playing rows, and a separate
+focus ring on the D-pad row. Rows are found by content description (`<Group>: <label>, selected|not selected`) and the ring by
+`focused`. `07-audio-switched` follows one D-pad DOWN and CENTER and needs the player to report the second audio rendition selected and position and
+frames to advance by fresh samples; `08-track-menu-reopened-spanish` reopens the menu and shows Spanish selected. The host then
+sets font scale 1.3 and the test restarts the activity and plays again (position and frames gated again); `09-track-menu-font-1.3`
+and `10-track-menu-font-1.3-last-row` (D-pad DOWN to the terminal row, fully inside the scroll area, no "more below" footer)
+follow. The activity stays open between phases until the host touches a test-only acknowledgement file (120 s bound each). `provenance.json` records the feed digests, request counts, key events and these
+limits. They are the debuggable debug APK, not the release configuration of `01`–`04`; the Cast sender, the https LOAD check,
+the engine ladder, SRT and Play services are not exercised. Subtitle rendering is not shown (the app never selects a text track
+by default, and the dialog only lists them).
+
+### Tests
+
+`python3 -m unittest discover -s scripts` also runs the capture script's checks.
+`python3 -m unittest -q scripts/test_emulator_smoke.py` runs 42 protocol-fixture cases with a loopback smart-socket fixture and
+a recording fake `adb`. No SDK, emulator or device is used. The cases cover transfer verification (including symlink, FIFO,
+oversize and checksum refusals), private staging, endpoint validation, the no-server path, the no-kill/no-start guarantee,
+serial and AVD identity, boot, feature and API checks, the launch resolve and start path, and instrumentation pass and fail
+parsing.
+
+## Unified client shell (#850, foundation slice)
+
+`studio.conspect.cast.tv.link`: a pure `LinkMachine` (unlinked → pending → linked; exact-rights review gate, TV/phone
+Back, default-off independent camera/mic selectors, sticky local denial, stop/forget/revoke) with a phone/tablet/TV
+`ShellScreen` and a `LAUNCHER` `ShellActivity`. The release runtime is always unlinked and says linking is not available:
+there is no network, storage, sensor or media code in it, pending web#580 / engine #689. Non-live fixtures live in test
+source and the debug-only `FixtureShellActivity` (`--es scenario approval|pending|linked|sharing|denied`).

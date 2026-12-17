@@ -251,6 +251,18 @@ sys.exit(subprocess.run([{}]+sys.argv[1:],input=json.dumps(request).encode()).re
     .await
     .unwrap();
     assert!(status["artifact_id"].as_str().unwrap().starts_with('a'));
+    let details = "/api/v1/media/fills/radar/recording";
+    let own = request(address, "GET", details, "", support::OPERATOR_TOKEN).await;
+    assert!(own.contains(" 200"), "{own}");
+    let recording = json(&own);
+    assert_eq!(recording["artifact_id"], status["artifact_id"]);
+    assert_eq!(recording["overlay"], "radar");
+    assert_eq!(recording["encoded_frames"], 2);
+    assert_eq!(recording["zoom"], 10);
+    assert!(recording.get("owner").is_none());
+    assert!(recording.get("credentials").is_none());
+    let other = request(address, "GET", details, "", support::ADMIN_TOKEN).await;
+    assert!(other.contains(" 404"), "{other}");
     let denied = request(address, "GET", &path, "", support::VIEWER_TOKEN).await;
     assert!(denied.contains("404"));
     // A different key with the same Operator role must not see the job or artifact.

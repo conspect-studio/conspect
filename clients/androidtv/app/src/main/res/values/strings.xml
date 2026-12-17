@@ -1,4 +1,83 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Conspect Cast</string>
+
+    <!-- Idle screen (#844). No-break spaces keep each phrase on one line. -->
+    <string name="idle_wordmark" translatable="false">Conspect</string>
+    <string name="idle_headline">Cast to this TV</string>
+    <string name="idle_sender">Use a supported browser on the same network as this TV</string>
+    <string name="idle_step_1_number" translatable="false">1</string>
+    <string name="idle_step_1">Open Conspect in your\u00A0browser</string>
+    <string name="idle_step_2_number" translatable="false">2</string>
+    <!-- %1$s is the sender's Cast button: its glyph and idle_cast_button. -->
+    <string name="idle_step_2">Select %1$s, then choose what to\u00A0show</string>
+    <string name="idle_cast_button">Cast</string>
+    <string name="idle_step_3_number" translatable="false">3</string>
+    <!-- %1$s is the sender's idle_choose_tv_button. -->
+    <string name="idle_step_3">Select %1$s and pick this\u00A0TV</string>
+    <string name="idle_choose_tv_button">Choose\u00A0a\u00A0TV\u2026</string>
+    <string name="idle_version">Version %1$s</string>
+    <!-- Unified client shell (#850). Local state only; rights are listed exactly as the approver granted them. -->
+    <string name="shell_unlinked_title">Not linked</string>
+    <string name="shell_unlinked_body">Link this device to an organisation to show its screens and, if you choose, share your camera or microphone with a Conspect instance.</string>
+    <string name="shell_unconfigured">Linking is not available in this build yet.</string>
+    <string name="shell_pending_title">Link waiting for your approval</string>
+    <string name="shell_pending_body">Nothing is shared and no rights are active until you review and accept them.</string>
+    <string name="shell_pending_status">Pending</string>
+    <string name="shell_review">Review</string>
+    <string name="shell_approve_title">Approve this link?</string>
+    <string name="shell_approve_lead">Read every line. Accept stays off until all of it has been shown.</string>
+    <string name="shell_row_account">Approved by %1$s</string>
+    <string name="shell_row_org">Organisation: %1$s</string>
+    <string name="shell_approve_default_off">Camera and microphone stay off. You choose each one, and start it, separately.</string>
+    <string name="shell_accept">Accept</string>
+    <string name="shell_reject">Reject</string>
+    <string name="shell_right_screen">Show screens (receive)</string>
+    <string name="shell_right_camera">Share camera (send), asking first</string>
+    <string name="shell_right_mic">Share microphone (send), asking first</string>
+    <string name="shell_linked_title">Linked</string>
+    <string name="shell_linked_org">%1$s · approved by %2$s</string>
+    <string name="shell_screens">Screens</string>
+    <string name="shell_no_screens">No screens reported yet.</string>
+    <string name="shell_screen_available">Available</string>
+    <string name="shell_screen_unavailable">Unavailable</string>
+    <string name="shell_sources">Share from this device</string>
+    <string name="shell_no_sources">No instance has asked for a camera or microphone.</string>
+    <string name="shell_destination">Destination: %1$s (%2$s)</string>
+    <string name="shell_camera">Camera</string>
+    <string name="shell_microphone">Microphone</string>
+    <string name="shell_source_unavailable">Not available on this device.</string>
+    <string name="shell_denied">Blocked here. Clearing removes only Conspect’s block; Android’s permission is unchanged.</string>
+    <string name="shell_clear_denial">Clear block</string>
+    <string name="shell_capture_unavailable">Sharing is not available in this build yet.</string>
+    <string name="shell_sharing">Sharing %1$s to %2$s</string>
+    <string name="shell_start">Start</string>
+    <string name="shell_start_to">Start sharing to %1$s (%2$s)</string>
+    <string name="shell_instance_id">%1$s\nID: %2$s</string>
+    <string name="shell_approve_adds">This adds to a link you already have.</string>
+    <string name="shell_cancel">Cancel</string>
+    <string name="shell_clear_title">Clear this block?</string>
+    <string name="shell_clear_body">This removes only Conspect\u2019s block of %2$s for %1$s. No camera or microphone opens. Android\u2019s permission is unchanged. Only a later, explicit Start on this device can ask Android again, if Android allows it; otherwise use Settings.</string>
+    <string name="shell_forget_title">Forget this link?</string>
+    <string name="shell_forget_body">This stops any sharing now and removes the link, selections and blocks from this device. Destinations: %1$s. Rights held on the server are not removed from here; they end when they expire or when an administrator removes them in the dashboard.</string>
+    <string name="shell_forget_confirm">Forget</string>
+    <string name="shell_stop">Stop</string>
+    <string name="shell_forget">Forget this link</string>
+    <string name="shell_label_approved_by">Approved by</string>
+    <string name="shell_label_org">Organisation</string>
+    <string name="shell_label_instance">Instance</string>
+    <string name="shell_label_may">This device may</string>
+    <string name="shell_label_destination">Destination</string>
+    <string name="shell_accept_ready">Every line has been shown. Accept is ready.</string>
+    <string name="shell_accept_hint">Accept turns on once every line above has been shown.</string>
+    <string name="shell_off_default">%1$s is off. It stays off until you choose it and press Start.</string>
+    <string name="shell_selected_not_started">%1$s is chosen but not running. Nothing starts until you press Start.</string>
+    <string name="shell_simulated_tag">(SIMULATED, no media)</string>
+    <string name="shell_running_simulated">SIMULATED (debug fixture): %1$s is shown as sharing, but no media is captured or sent.</string>
+    <string name="shell_start_needs_camera">Start needs the camera chosen and available. Microphone alone is not offered yet.</string>
+    <string name="shell_running">%1$s is sharing to this destination now. Press Stop to end it.</string>
+    <string name="shell_label_start_to">Will share to</string>
+    <string name="shell_start_confirm_title">Start sharing?</string>
+    <string name="shell_start_confirm_sources">Sharing: %1$s. Nothing else on this device is used.</string>
+    <string name="shell_start_confirm_target">To: %1$s\nID: %2$s</string>
 </resources>

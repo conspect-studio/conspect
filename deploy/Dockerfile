@@ -83,6 +83,8 @@ COPY web/package.json web/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm \
     npm ci
 COPY web/ ./
+# Preserve the shared catalog's relative path from /web/src/pages.
+COPY crates/multiview-webengine/src/windy-catalog.json /crates/multiview-webengine/src/windy-catalog.json
 RUN npm run build
 
 # -----------------------------------------------------------------------------

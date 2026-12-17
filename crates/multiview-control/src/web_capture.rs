@@ -34,8 +34,17 @@ pub struct View {
     pub lon: f64,
     /// Map zoom.
     pub zoom: u8,
-    /// Radar or wind.
+    /// Catalog layer identifier; special layers are not supported.
     pub overlay: String,
+    /// Catalog model identifier; omitted for radar and satellite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Requested history window, in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_minutes: Option<u32>,
+    /// Requested forecast window, in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_minutes: Option<u32>,
     /// Pixel width.
     pub width: u32,
     /// Pixel height.
@@ -47,8 +56,8 @@ pub struct View {
     /// Explicitly use the public unauthenticated page. Default requests Premium.
     #[serde(default)]
     pub public: bool,
-    /// `steps` iterates the radar timeline (default for radar; radar only);
-    /// `realtime` records `frames` wall-clock screenshots (default for wind).
+    /// `steps` iterates observed or forecast timestamps (default for radar/satellite);
+    /// `realtime` records `frames` wall-clock screenshots (default otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<CaptureMode>,
     /// Steps-mode per-step duration rule (default `equal`).
@@ -125,6 +134,121 @@ pub struct Terms {
     /// Must match the built-in template version.
     pub version: String,
 }
+/// One base64 JPEG preview frame from the capture's existing screenshots.
+#[derive(Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PreviewFrame {
+    /// Base64-encoded JPEG image bytes.
+    pub image_base64: String,
+    /// Duration represented by this thumbnail, in milliseconds.
+    pub duration_ms: u32,
+    /// Radar step timestamp, when applicable.
+    pub radar_timestamp_ms: Option<u64>,
+    /// Weather validity time, distinct from capture and playback time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_timestamp_ms: Option<u64>,
+}
+/// Owner-scoped transient preview. Never persisted with artifact metadata.
+#[derive(Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CapturePreview {
+    /// Validated catalog model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Requested history window in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_minutes: Option<u32>,
+    /// Requested forecast window in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_minutes: Option<u32>,
+    /// Oldest retained weather timestamp in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_start_ms: Option<u64>,
+    /// Newest retained weather timestamp in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_end_ms: Option<u64>,
+    /// Number of retained future weather steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_steps: Option<u32>,
+
+    /// Exact capture job identity.
+    pub job_id: u64,
+    /// Authorized fill identity.
+    pub fill_id: String,
+    /// Ordered, sampled frames from the completed capture.
+    pub frames: Vec<PreviewFrame>,
+}
+
+/// Owner-scoped recording metadata. No path, credentials or owner identity.
+#[derive(Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct RecordingView {
+    /// Validated catalog model identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Requested history window in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_minutes: Option<u32>,
+    /// Requested forecast window in minutes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_minutes: Option<u32>,
+    /// Oldest retained weather timestamp in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_start_ms: Option<u64>,
+    /// Newest retained weather timestamp in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_end_ms: Option<u64>,
+    /// Number of retained future weather steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast_steps: Option<u32>,
+
+    /// Immutable recording identity.
+    pub artifact_id: String,
+    /// Encoded file size in bytes.
+    pub bytes: u64,
+    /// Capture start time, Unix epoch milliseconds.
+    pub started_at_ms: u64,
+    /// Validated producer completion time, Unix epoch milliseconds.
+    pub finished_at_ms: u64,
+    /// Requested Windy overlay.
+    pub overlay: String,
+    /// Requested center latitude in degrees.
+    pub lat: f64,
+    /// Requested center longitude in degrees.
+    pub lon: f64,
+    /// Requested integer map zoom.
+    pub zoom: u8,
+    /// Capture width in pixels.
+    pub width: u32,
+    /// Capture height in pixels.
+    pub height: u32,
+    /// Whether Premium authentication was required.
+    pub premium_requested: bool,
+    /// Effective capture mode.
+    pub mode: String,
+    /// Screenshot frames written to encoder input.
+    pub input_frames: u32,
+    /// Frames validated in encoded output.
+    pub encoded_frames: u32,
+    /// Exact output frame rate numerator.
+    pub output_fps_num: u32,
+    /// Exact output frame rate denominator.
+    pub output_fps_den: u32,
+    /// Distinct steps retained by the producer in step mode.
+    pub steps_kept: Option<u8>,
+    /// Oldest retained Windy radar timestamp, Unix epoch milliseconds.
+    pub radar_start_ms: Option<u64>,
+    /// Newest retained Windy radar timestamp, Unix epoch milliseconds.
+    pub radar_end_ms: Option<u64>,
+    /// Step duration selection rule.
+    pub timing: String,
+    /// Requested per-step duration in milliseconds.
+    pub frame_ms: u32,
+    /// Requested newest-step hold in milliseconds.
+    pub end_hold_ms: u32,
+    /// Actual newest-step hold frame count.
+    pub hold_frames: u32,
+}
 /// Public job status projection with no URL, credentials, document or disk path.
 #[derive(Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -137,6 +261,9 @@ pub struct JobView {
     pub state: &'static str,
     /// Present only after the immutable artifact is committed.
     pub artifact_id: Option<String>,
+    /// Safe failure class. Never includes producer logs or paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<&'static str>,
     /// Estimated producer resources; GPU remains unknown.
     pub resources: Option<serde_json::Value>,
 }

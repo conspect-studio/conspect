@@ -24,6 +24,7 @@ tempfile = "3"
 
 # The capture runtime modules are unix-only (see lib.rs).
 [target.'cfg(unix)'.dependencies]
+base64 = "0.22"
 rustix = { workspace = true, features = ["event", "fs", "process", "param"] }
 
 [dev-dependencies]

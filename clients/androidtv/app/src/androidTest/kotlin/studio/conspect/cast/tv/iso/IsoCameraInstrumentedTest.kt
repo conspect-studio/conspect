@@ -1,0 +1,155 @@
+package studio.conspect.cast.tv.iso
+
+import android.Manifest.permission.CAMERA
+import android.Manifest.permission.RECORD_AUDIO
+import android.content.pm.PackageManager.PERMISSION_GRANTED
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.MediaMetadataRetriever
+import android.os.Build
+import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import androidx.lifecycle.Lifecycle
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleCallback
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import studio.conspect.cast.tv.iso.camera.IsoReason
+import studio.conspect.cast.tv.iso.camera.IsoResult
+import studio.conspect.cast.tv.iso.camera.LocalIsoRecorder
+import studio.conspect.cast.tv.link.ShellActivity
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/** Only ci_iso_phone.py's disposable AVD. Backend and full UI run in separate instrumentation invocations. */
+@RunWith(AndroidJUnit4::class)
+class IsoCameraInstrumentedTest {
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val context = instrumentation.targetContext
+
+    @Test fun syntheticCamera() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("isoCamera") == "synthetic-ci-avd")
+        val audio = when (args.getString("isoAudio")) {
+            "off" -> false
+            "virtual-mic" -> true
+            else -> error("explicit isoAudio required")
+        }
+        if (Build.VERSION.SDK_INT != 36) error("requires API 36")
+        check(Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64")
+        check(shell("getprop ro.boot.qemu") == "1")
+        check(shell("settings get global conspect_iso_test") == "synthetic-ci-avd")
+        check(context.checkSelfPermission(CAMERA) == PERMISSION_GRANTED)
+        check((context.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED) == audio)
+        val manager = checkNotNull(context.getSystemService(CameraManager::class.java))
+        val camera = manager.cameraIdList.single { id ->
+            manager.getCameraCharacteristics(id)[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_BACK
+        }
+        if (args.containsKey("isoDual")) {
+            check(!audio && !args.containsKey("isoUi") && args.getString("isoDual") == "drained-yuv")
+            check(manager.cameraIdList.size == 1)
+            IsoDualSink().use { take(camera, false, IsoReason.STOPPED, it) }
+            return
+        }
+        if (args.containsKey("isoUi")) {
+            check(!audio && args.getString("isoUi") == "record-play-delete" && manager.cameraIdList.size == 1)
+            val decoded = IsoUiJourney().run { decode(it, false) }
+            report("UI_DELETED", false, decoded)
+            return
+        }
+        take(camera, audio, IsoReason.STOPPED)
+        // Reopen the same camera after shutdown; pause the actual Activity during the second take.
+        if (!audio) take(camera, false, IsoReason.FOREGROUND_LOST)
+    }
+
+    private fun shell(command: String): String = ParcelFileDescriptor.AutoCloseInputStream(
+        instrumentation.uiAutomation.executeShellCommand(command),
+    ).bufferedReader().use { it.readText().trim() }
+
+    private fun take(camera: String, audio: Boolean, expected: IsoReason, dual: IsoDualSink? = null) {
+        val file = File.createTempFile("iso-test-", ".mp4", context.noBackupFilesDir)
+        try {
+            ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
+                val resumed = AtomicBoolean(false)
+                val started = CountDownLatch(1)
+                val finished = CountDownLatch(1)
+                val result = AtomicReference<IsoResult>()
+                var recorder: LocalIsoRecorder? = null
+                val monitor = ActivityLifecycleMonitorRegistry.getInstance()
+                val callback = ActivityLifecycleCallback { activity, stage ->
+                    if (activity is ShellActivity && stage == Stage.PAUSED) {
+                        resumed.set(false)
+                        recorder?.foregroundLost()
+                    }
+                }
+                monitor.addLifecycleCallback(callback)
+                try {
+                    scenario.onActivity {
+                        check(monitor.getLifecycleStageOf(it) == Stage.RESUMED)
+                        resumed.set(true)
+                        val complete = { final: IsoResult -> result.set(final); finished.countDown(); started.countDown() }
+                        recorder = if (dual == null) {
+                            LocalIsoRecorder.startFromLocalAction(
+                                context, camera, file, resumed::get, microphone = audio, preview = null,
+                                onStarted = started::countDown, onFinished = complete,
+                            )
+                        } else {
+                            LocalIsoRecorder.startFromLocalAction(
+                                context, camera, file, resumed::get, live = dual.begin(), microphone = false,
+                                onStarted = started::countDown, onFinished = complete,
+                            )
+                        }
+                    }
+                    check(started.await(30, SECONDS) && result.get() == null) { "start: ${result.get()?.reason}" }
+                    dual?.detach()
+                    check(!finished.await(4, SECONDS)) { "premature stop: ${result.get()?.reason}" }
+                    dual?.beforeStop()
+                    if (expected == IsoReason.STOPPED) scenario.onActivity { checkNotNull(recorder).stop() }
+                    else scenario.moveToState(Lifecycle.State.CREATED)
+                    check(finished.await(30, SECONDS)) { "camera did not close" }
+                    val final = result.get()
+                    check(final.reason == expected && final.finalized && final.output == file) { "stop: ${final.reason}" }
+                    if (expected == IsoReason.FOREGROUND_LOST) check(!resumed.get())
+                } finally {
+                    monitor.removeLifecycleCallback(callback)
+                    recorder?.let { if (result.get() == null) { it.cancel(); finished.await(30, SECONDS) } }
+                }
+            }
+            if (dual == null) report(expected.name, audio, decode(file, audio))
+            else report("DUAL_DETACHED", false, dual.verify(file))
+        } finally {
+            check(file.delete())
+        }
+    }
+
+    private fun report(reason: String, audio: Boolean, decoded: String) {
+        instrumentation.sendStatus(2, Bundle().apply { putString("iso_result", "$reason,$audio,$decoded") })
+    }
+
+    private fun decode(file: File, audio: Boolean): String {
+        val info = checkNotNull(IsoClipProbe.inspect(file, audio)) { "invalid private MP4" }
+        check(info.width == 1280 && info.height == 720 && info.hasAudio == audio && info.durationUs >= 1_000_000)
+        check(IsoClipProbe.inspect(file, !audio) == null)
+        val decoder = MediaMetadataRetriever()
+        try {
+            file.inputStream().use { decoder.setDataSource(it.fd) }
+            val frame = checkNotNull(decoder.getFrameAtTime(info.durationUs / 2, MediaMetadataRetriever.OPTION_CLOSEST))
+            try {
+                check(setOf(frame.width, frame.height) == setOf(720, 1280))
+                return "${info.durationUs},${frame.width}x${frame.height}"
+            } finally {
+                frame.recycle()
+            }
+        } finally {
+            decoder.release()
+        }
+    }
+}

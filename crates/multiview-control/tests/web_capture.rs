@@ -18,6 +18,17 @@ fn post_json(
         .insert("idempotency-key", "capture-test".parse().unwrap());
     request
 }
+#[tokio::test]
+async fn recording_authorizes_fill_before_lookup_and_never_invents_metadata() {
+    let h = harness_with(|s| s);
+    for (token, expected) in [
+        (SCOPED_TOKEN, StatusCode::FORBIDDEN),
+        (VIEWER_TOKEN, StatusCode::NOT_FOUND),
+    ] {
+        let r = send(&h.router, get("/api/v1/media/fills/radar/recording", token)).await;
+        assert_eq!(r.status(), expected);
+    }
+}
 fn body() -> serde_json::Value {
     json!({"fill_id":"radar","target_player":null,"view":{"lat":-33.946,"lon":150.37,"zoom":10,"overlay":"radar","width":1280,"height":720,"fps":2,"frames":12,"public":true},"terms":{"accepted":true,"version":"windy-2023-09-01"}})
 }

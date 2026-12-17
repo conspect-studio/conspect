@@ -2,6 +2,34 @@
 
 This candidate starts a real background capture service only when explicitly configured. It does not load the result into a player automatically. Premium capture and URL downloads are unavailable until their separate capability gates pass.
 
+## Record and inspect a Windy loop
+
+In **Media players**, select a VT. The source monitor uses the input whose `kind` is `media_player` and whose `player` matches the VT. Only the selected deck requests a preview. Close the monitor to release it. A still is a fallback, not proof of playback speed. The deck reads the committed clip and observed position from `GET /api/v1/media/players/{id}/status`. Playing is not a program tally. Pause before frame jog or seek; Cue returns to the in-point. Time is relative to the clip, not source SMPTE timecode.
+
+Select **Windy studio**. Set the centre, zoom and overlay on the geographic framing map. This map is not a weather feed. For radar, 100, 200 and 600 ms select the time per image. New console drafts request 200 ms. Config-declared fills still default to 600 ms if omitted. The estimate assumes all requested steps survive deduplication. At 10 FPS, 12 equal steps of 200 ms plus a 1 s hold give 3.4 s before output cadence rounding. Capture FPS is not the broadcast clock. Use **Now** for realtime wind particles or choose a forecast horizon for a model loop.
+
+**Browse layers** searches the provider catalog. The model list is filtered by the selected layer and geographic centre. Coverage at the centre does not guarantee data everywhere in the frame. Changing location can invalidate a regional model: select a valid model before capture. The hurricane tracker, City heatmaps, outdoor map, weather warnings and avalanche tools open externally rather than pretending to be forecast products. Location search is offline, using the public-domain [Natural Earth populated places](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/) data. The layer/product index was checked against Windy 51.5.0; it is not an availability guarantee. The producer verifies the selected product at capture time and does not switch to a different forecast model if unavailable.
+
+**Weather time** is independent of playback. History and prediction are relative to the latest radar or satellite observation. Use History 1 h on radar or History Off on public satellite, with prediction Off, for recent observations only. Public satellite is conservatively limited to the current observation and prediction because earlier imagery can be hatched even inside the published public boundary. With Premium, choose 2 h, 6 h, 12 h or 24 h. Public capture excludes the provider's Premium-only interval; the reported span can therefore be shorter. Existing radar step requests with no explicit period now default to the previous hour, not the end of the nowcast. A saved configuration is not rewritten. Observed layers use Windy’s `radsatTimestamp` and its layer calendar, not the forecast clock. Prediction frames are extrapolations, not observations. A captured 24 h history is a bounded sample, not 24 h of continuous video.
+
+For a model layer the first frame is the nearest available model time; the horizon extends from that frame. One hour needs an hourly product. If the window lacks two distinct model frames the capture fails: choose a longer period. Forecast range is limited by the model, its current run and the configured 168 h ceiling. Accumulations use one total over the requested interval (up to 120 h) held for the recording duration. Check **Weather range** against the capture time before delivery. Keep the capture machine's UTC clock synchronized.
+
+The API fields `history_minutes` and `forecast_minutes` are a pair, independent of `frame_ms`, `max_steps` and `end_hold_ms`. Use `model` on forecast products, not radar or satellite. For example, `overlay = "temp"`, `model = "gfs"`, `history_minutes = 0`, `forecast_minutes = 720` in `view.params` with `capture = "steps"` on the view. Config-declared fills default to public; set `premium = true` in `view.params` to request the provisioned account explicitly. A missing or expired Premium account never downgrades an authenticated job.
+
+**Save session** stores a named view in this browser for the selected VT. Open it again under **Saved sessions**. To rename, edit the name and save; **Duplicate** prepares an independent copy. Up to 32 per player. Session names are not schedule IDs. Saving does not send commands or accept terms. **Update schedule…** opens the existing interval for editing.
+
+**Save local draft** stores the map, size, access preference and timing for this player in this browser. It never stores credentials, terms acceptance or a load instruction. To change an automatic session without replacing the current clip immediately, choose **Replace with new schedule**, check the interval and refresh action, accept the terms, and confirm **Save schedule…**. The next scheduled run uses those settings. Configuration-owned schedules cannot be edited here.
+
+Accept the terms and select **Capture new preview**. Review the sampled frames before replacing a clip. The manual job alone never loads or schedules the result. `GET /api/v1/media/captures/{id}/preview` returns up to 24 small JPEGs for the authorized owner. This transient proxy is not the broadcast master: a restart, later capture or bounded history eviction can remove it. Capture again if unavailable. Scheduled jobs do not create proxies.
+
+Select **Load & cue…** or **Load & play…**. Verify the destination and the existing schedule before confirmation. Keep, replace or stop the schedule explicitly. An unchanged schedule can replace the one-off clip at its next refresh. Verify native adoption separately from request acceptance.
+
+Select **Recording details** on the player for the latest successful capture under your key. **Refresh details** reads metadata only. The UTC capture interval covers the producer job; the radar interval covers the oldest and newest retained weather images. The map centre, zoom and dimensions describe the requested view, not a measured geographic boundary. The output count includes repeated frames and the hold. Compare the recording ID with the scheduled load status: a capture can succeed even when the load fails or another clip replaces it. Old recordings have no retroactive metadata. Config-declared fills run as a separate service owner, not the interactive key. `GET /api/v1/media/fills/{id}/recording` requires read permission for the fill and returns 404 if this key has no latest recording with metadata.
+
+### Windy map readiness and stale recordings
+
+A playing VT can be showing old weather. Check **Last success** and the actual UTC weather range before treating it as current. A failed scheduled capture does not replace the previous clip. `windy_map_unavailable` means the selected map, layer or model did not become ready. Windy 52 uses an attached MapLibre canvas instead of Leaflet image tiles. Readiness requires a non-moving, loaded map and loaded style and tiles; a startup weather card canvas is not sufficient. `windy_frame_timeout` or `windy_tiles_pending` means the frame or tile requests never settled inside the budget. `windy_range_unavailable` indicates unavailable calendar coverage. Historical failures from older builds cannot be reconstructed from `capture_failed`. A successful restart is not proof of recovery: verify fresh recording timestamps and two successive scheduled adoptions.
+
 ## Provisioning
 
 The service account must own a private capture directory beneath a service-controlled parent. Do not choose a user-writable or symlinked parent. Browser profiles, temporary media and credentials must never enter support bundles.
@@ -15,6 +43,10 @@ CONSPECT_WEB_NODE=/usr/bin/node
 CONSPECT_WEB_BROWSER=/opt/chromium/chrome-headless-shell
 CONSPECT_WEB_FFMPEG=/opt/multiview-ffmpeg/bin/ffmpeg
 ```
+
+### Manual Windy captures at the storage limit
+
+A capture reserves three physical files, even though a successful result retains only two. Manual Windy previews can use the same pressure-only retirement path as refreshes. Only older, affirmatively settled scheduled artifacts of the same owner and fill qualify. Active references, leases, the latest good clip, manual recordings, other owners and other fills remain protected. No general cleanup runs. If those protections leave insufficient space, the job reports `storage_full`; no player load is sent. Do not delete individual files from the store.
 
 ### Temporary artifact quota headroom
 
@@ -166,3 +198,32 @@ The service requires affirmative, durable success evidence for each candidate, e
 11. Windy Premium: a wrong password reports `rejected`, the test account reports `premium`, and the secret appears in no response, audit entry, log or plaintext file (`tests/windy_account.rs`).
 
 No production installation or restart has been performed by this runbook.
+
+## Capture accounting and live admission (issue #797)
+
+Status: measurement protocol and blocker record. No live measurement has been taken, and no runtime behaviour has changed.
+
+### Current bounds (from source)
+
+- `ARTIFACT_STREAMS = 2` (`crates/multiview-control/src/web_capture.rs`) limits concurrent artifact streams and pin requests.
+- The production capture service uses one management worker thread for captures and fetches (`crates/multiview-webengine/src/service.rs`). Its production configuration (`crates/multiview-control/src/web_capture_startup.rs`) retains at most 4 queued (not running) jobs, 64 finished jobs for status, and 32 fills with retained latest-good artifacts. These are service bounds, not a guarantee of four simultaneous browser jobs: one job runs at a time and accepted work waits in the bounded queue. `JobQueue` in `crates/multiview-webengine/src/job.rs` is not used by this production service and is not a production admission bound.
+- Each provider capture request is capped at 64 MiB and 120 seconds (`crates/multiview-control/src/web_capture/provider.rs`).
+- The browser host sets the spool encoder to `-threads 2` and caps the spool at 512 MiB (`crates/multiview-webengine/src/browser_host.cjs`).
+
+### Measurement protocol (required before any admission change)
+
+Run on mda001 under an active dense Program, with a matching baseline window for each phase:
+
+1. Phases: zero jobs; one submitted job; and several submitted jobs. In the multi-job phase, confirm one capture runs while remaining accepted jobs wait in the service queue (capacity 4). Measure `browser_verifier` separately if exercising the Premium account verification route; it is not a capture-service queue worker.
+2. Per phase, record: process-tree CPU and PSS (browser, GPU, encoder; include verifier only in its separate phase), GPU utilisation, spool bytes, elapsed time, and tick latency and misses from two authenticated `/api/v1/metrics/program` snapshots.
+3. Fault injection: hung browser, failed decode, and cancellation. Verify bounded cleanup, no published partial artifact, and an exact conformed frame count.
+4. Paired before/after evidence per #768, with exact output time, isolation, quality and functionality preserved.
+5. For invariant #1/#10 risk: an R3 design note and chaos/soak coverage.
+
+### Blocker
+
+BLOCKED: web capture and verification bursts in live host admission (#797)
+Evidence: this run had no access to mda001 or to a running dense Program. The acceptance requires live process-tree, PSS, GPU, spool and tick measurements, which cannot be produced from this worktree.
+Tried: read the job queue, artifact stream bounds and browser host spool settings; recorded the bounds and the measurement protocol above.
+Unblock: an operator run of steps 1–4 on mda001 under a dense Program, with the results attached to #797.
+Record-ID: 797-live-measurement

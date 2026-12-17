@@ -1193,13 +1193,43 @@ pub fn composite_with(
     )
 }
 
-/// The number of worker threads to fan the composite across: the machine's
-/// available parallelism, clamped to `[1, 64]`. Falls back to 1 when the count
-/// is unavailable (the serial path).
+/// The automatic worker count uses `available_parallelism` clamped to `[1, 8]`.
+/// If the count is unavailable, it defaults to 1. The explicit
+/// [`composite_with_threads`] argument has a separate `[1, 64]` clamp.
+///
+/// This is a local worker cap, not a reservation of CPUs for other pipeline
+/// work: subtracting two penalizes small hosts and can impair CPU fallback.
 pub(crate) fn auto_thread_count() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(64)
+    auto_thread_count_for(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+}
+
+fn auto_thread_count_for(available: usize) -> usize {
+    available.clamp(1, 8)
+}
+
+#[cfg(test)]
+mod cpu_budget_tests {
+    use super::auto_thread_count_for;
+
+    #[test]
+    fn automatic_worker_count_clamps_to_supported_range() {
+        for (available, expected) in [
+            (0, 1),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 4),
+            (8, 8),
+            (9, 8),
+            (64, 8),
+        ] {
+            assert_eq!(
+                auto_thread_count_for(available),
+                expected,
+                "available={available}"
+            );
+        }
+    }
 }
 
 /// Below this many canvas pixels the thread-spawn overhead outweighs the win,

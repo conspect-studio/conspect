@@ -64,3 +64,59 @@ test('host wires the guard and registers its safe error', () => {
   assert.match(host, /CHROME_VISIBLE_EXPRESSION/);
   assert.match(host, /await bounded\(assertClean\(\)\);\s*\n\s*const shot = await bounded\(screenshot\(\)\)/);
 });
+
+test('catalog validates exact layer/model and uses radar startup for satellite', () => {
+  const view={lat:50,lon:10,zoom:5,overlay:'satellite'};
+  assert.match(t.url(view),/Weather-radar/);
+  assert.strictEqual(t.model(view),'satellite');
+  assert.match(t.url({...view,overlay:'temp',model:'gfs'}),/com\/\?50/);
+  assert.throws(()=>t.validate({...view,overlay:'temp',model:'radar'}),/invalid Windy model/);
+  assert.throws(()=>t.statusExpression("wind');alert(1)//"),/unsupported overlay/);
+});
+test('selection sets overlay and product; calendar comes from requested product', () => {
+  const view={lat:50,lon:10,zoom:5,overlay:'temp',model:'gfs'};
+  const calls=[];
+  const window={W:{store:{set:(...a)=>calls.push(a)},products:{gfs:{calendar:{timestamps:[1,2],dataTsArray:[1]}}}}};
+  vm.runInNewContext(t.selectExpression(view),{window});
+  assert.deepStrictEqual(calls,[['overlay','temp'],['product','gfs']]);
+  assert.deepStrictEqual(JSON.parse(vm.runInNewContext(t.calendarExpression(view),{window})),{timestamps:[1,2],dataTsArray:[1]});
+});
+test('host never starts uncontrolled Windy animation', () => {
+  const host=fs.readFileSync(path.join(__dirname,'..','src','browser_host.cjs'),'utf8');
+  assert.doesNotMatch(host,/play-pause.*click/);
+  assert.match(host,/weather_timestamp_ms/);
+});
+
+test('radar and satellite use the displayed radsat clock, not just the forecast timestamp', () => {
+  for (const overlay of ['radar','satellite','temp',null]) {
+    const values = {timestamp:700, radsatTimestamp:600, overlay};
+    const store = {get:k=>values[k],set:(k,v)=>{values[k]=v}};
+    const ctx = {window:{W:{store}},document:{querySelector:()=>null,querySelectorAll:()=>[]}};
+    vm.runInNewContext(t.setTimestampExpression(500,overlay),ctx);
+    const observed=overlay==='radar'||overlay==='satellite';
+    assert.equal(values.radsatTimestamp,observed?500:600);
+    assert.equal(values.timestamp,observed?700:500);
+    assert.equal(JSON.parse(vm.runInNewContext(t.statusExpression(overlay??'radar',overlay!==null),ctx)).timestamp,500);
+  }
+});
+
+test('observed calendar reads the layer-specific service with its history boundary',()=>{
+ for (const overlay of ['radar','satellite']) {
+  const c={timestamps:[1,2,3],dataTsArray:[1,2],premiumEnd:1};
+  const window={W:{products:{},store:{get:k=>k===overlay+'Calendar'?c:null}}};
+  assert.deepEqual(JSON.parse(vm.runInNewContext(t.calendarExpression({lat:0,lon:0,zoom:4,overlay}),{window})),c);
+ }
+});
+
+test('Windy 52 accepts only a loaded attached map canvas and never falls back to stale Leaflet tiles',()=>{
+  const canvas={isConnected:true,width:1920,height:1080,getBoundingClientRect:()=>({width:1920,height:1080})};
+  const ready={getCanvas:()=>canvas,loaded:()=>true,areTilesLoaded:()=>true,isStyleLoaded:()=>true,isMoving:()=>false};
+  function check(gl,legacy=0){
+    const document={querySelector:s=>s==='canvas.maplibregl-canvas'&&gl?canvas:null,querySelectorAll:s=>s==='canvas'?[canvas]:s==='.leaflet-tile-loaded'?Array(legacy):[]};
+    const window={W:{map:{map:{_maplibreMap:gl}},store:{get:k=>['overlay','product'].includes(k)?'radar':null}}};
+    return JSON.parse(vm.runInNewContext(t.statusExpression('radar'),{document,window})).mapReady;
+  }
+  assert.equal(check(ready),true);
+  for(const bad of [{isStyleLoaded:()=>false},{loaded:()=>false},{isMoving:()=>true},{areTilesLoaded:()=>false},{getCanvas:()=>({...canvas,isConnected:false})},{getCanvas:()=>null},{loaded:()=>{throw Error('switching')}}])assert.equal(check({...ready,...bad},3),false);
+  assert.equal(check(null,2),true);assert.equal(check(null,0),false);
+});

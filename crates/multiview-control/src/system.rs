@@ -281,7 +281,7 @@ pub struct NetworkCapability {
     /// The receive buffer the kernel granted for the front-door socket(s).
     pub recv_buffer: RecvBufferCapability,
     /// Whether the kernel-drop gauges are sampled on this platform (Linux
-    /// `/proc/net/udp6` only).
+    /// only).
     pub kernel_drops_supported: bool,
     /// Whether the nftables UDP-443 floor was seen at startup (design note,
     /// "Slice 3 as built, part B"): `"present"`, `"absent"`, or `"unknown"`
