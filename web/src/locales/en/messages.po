@@ -5744,8 +5744,8 @@ msgid "Estimate at"
 msgstr "Estimate at"
 
 #: src/pages/approved/ReturnPanel.tsx
-msgid "Estimated end tick"
-msgstr "Estimated end tick"
+msgid "Estimated end tick (exclusive)"
+msgstr "Estimated end tick (exclusive)"
 
 #: src/components/SourceDemandBadge.tsx
 msgid "event automation"
@@ -7698,8 +7698,8 @@ msgid "Lease installed"
 msgstr "Lease installed"
 
 #: src/pages/approved/ReturnPanel.tsx
-msgid "Lease released. Previously encoded pictures may still be in flight."
-msgstr "Lease released. Previously encoded pictures may still be in flight."
+msgid "Lease released. Applied at tick {tick}. Previously encoded pictures may still be in flight."
+msgstr "Lease released. Applied at tick {tick}. Previously encoded pictures may still be in flight."
 
 #: src/pages/LicencePage.tsx
 msgid "Lease serial"
@@ -9166,10 +9166,6 @@ msgstr "No alternatives are available."
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "No analysis for this mode — no analysis service supplied it."
 msgstr "No analysis for this mode — no analysis service supplied it."
-
-#: src/pages/approved/ReturnPanel.tsx
-msgid "No application tick was observed."
-msgstr "No application tick was observed."
 
 #: src/pages/MediaPlayersPage.tsx
 msgid "No asset browser is available here yet: this control plane has no library listing to pick from, so the asset id must be typed exactly as the media library defines it."
@@ -12168,6 +12164,10 @@ msgid "Retry window expired. Verify the output before planning another return."
 msgstr "Retry window expired. Verify the output before planning another return."
 
 #: src/pages/approved/ReturnPanel.tsx
+msgid "Return not applied. The router rejected it or the lease ended before acceptance."
+msgstr "Return not applied. The router rejected it or the lease ended before acceptance."
+
+#: src/pages/approved/ReturnPanel.tsx
 msgid "Return refused. Check permissions and review the current wall again."
 msgstr "Return refused. Check permissions and review the current wall again."
 
@@ -12202,10 +12202,6 @@ msgstr "Review changes: {sourceName}"
 #: src/pages/WindyFillDialog.tsx
 msgid "Review loop"
 msgstr "Review loop"
-
-#: src/pages/approved/ReturnPanel.tsx
-msgid "Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate."
-msgstr "Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate."
 
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Review return"
@@ -14642,6 +14638,10 @@ msgstr "The driver probes on its own cadence; the latest status shows here as it
 #: src/pages/CapabilitiesPage.tsx
 msgid "The effective build-profile licence of this artifact (its codec-linking licence), distinct from the project’s source-available licence."
 msgstr "The effective build-profile licence of this artifact (its codec-linking licence), distinct from the project’s source-available licence."
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "The end tick is recalculated at submission. Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate."
+msgstr "The end tick is recalculated at submission. Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate."
 
 #: src/pages/CastPage.tsx
 msgid "The engine dials the TV itself, so this only works when the engine and the TV share a network. A session can be saved as a permanent device. The session list refreshes on its own."

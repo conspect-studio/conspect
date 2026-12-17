@@ -96,11 +96,12 @@ function Monitor({ client, accepted, close }: { client: MultiviewApiClient; acce
   return <div className="space-y-2">
     <code className="break-all text-xs">{id}</code>
     <div role="status">
-      {status.finished ? <p><Trans>Lease released. Previously encoded pictures may still be in flight.</Trans></p>
+      {status.finished ? tick == null
+        ? <p><Trans>Return not applied. The router rejected it or the lease ended before acceptance.</Trans></p>
+        : <p><Trans>Lease released. Applied at tick {tick}. Previously encoded pictures may still be in flight.</Trans></p>
         : read.isError ? <p><Trans>Operation status unavailable. Do not assume the return has stopped.</Trans></p>
           : tick == null ? <p><Trans>Queued. Waiting for the routing boundary.</Trans></p>
             : <p><Trans>Applied at tick {tick}. Downstream delivery is not confirmed.</Trans></p>}
-      {status.finished && tick == null && <p><Trans>No application tick was observed.</Trans></p>}
     </div>
     {release.isError && !status.finished && <p role="alert"><Trans>Release not confirmed. Retry release or check the output.</Trans></p>}
     {!status.finished && <Button type="button" variant="outline" disabled={release.isPending} onClick={() => { release.mutate(); }}><Trans>Release return</Trans></Button>}
@@ -121,9 +122,9 @@ function Review({ client, body, locked, submit }: { client: MultiviewApiClient; 
         <div><dt><Trans>Submitted size</Trans></dt><dd>{plan.sample.width} × {plan.sample.height}</dd></div>
         <div><dt><Trans>History bytes before sharing</Trans></dt><dd>{plan.history_bytes}</dd></div>
         <div><dt><Trans>Sample tick</Trans></dt><dd>{plan.sample.tick}</dd></div>
-        <div><dt><Trans>Estimated end tick</Trans></dt><dd>{plan.end_tick}</dd></div>
+        <div><dt><Trans>Estimated end tick (exclusive)</Trans></dt><dd>{plan.end_tick}</dd></div>
       </dl>
-      <p><Trans>Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate.</Trans></p>
+      <p><Trans>The end tick is recalculated at submission. Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate.</Trans></p>
       {!plan.submission_enabled && <p><Trans>Planning only. Submission requires an unrestricted operator and an enabled engine.</Trans></p>}
       {plan.submission_enabled && (locked ? <p><Trans>Takes are locked. Unlock and review again to change the live wall.</Trans></p>
         : <Button type="button" onClick={() => { submit({ body, plan, key: newIdempotencyKey(), started: Date.now(), monotonic: performance.now() }); }}><Trans>Apply return</Trans></Button>)}

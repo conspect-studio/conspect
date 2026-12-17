@@ -5744,7 +5744,7 @@ msgid "Estimate at"
 msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
-msgid "Estimated end tick"
+msgid "Estimated end tick (exclusive)"
 msgstr ""
 
 #: src/components/SourceDemandBadge.tsx
@@ -7698,7 +7698,7 @@ msgid "Lease installed"
 msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
-msgid "Lease released. Previously encoded pictures may still be in flight."
+msgid "Lease released. Applied at tick {tick}. Previously encoded pictures may still be in flight."
 msgstr ""
 
 #: src/pages/LicencePage.tsx
@@ -9165,10 +9165,6 @@ msgstr ""
 
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "No analysis for this mode — no analysis service supplied it."
-msgstr ""
-
-#: src/pages/approved/ReturnPanel.tsx
-msgid "No application tick was observed."
 msgstr ""
 
 #: src/pages/MediaPlayersPage.tsx
@@ -12168,6 +12164,10 @@ msgid "Retry window expired. Verify the output before planning another return."
 msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
+msgid "Return not applied. The router rejected it or the lease ended before acceptance."
+msgstr ""
+
+#: src/pages/approved/ReturnPanel.tsx
 msgid "Return refused. Check permissions and review the current wall again."
 msgstr ""
 
@@ -12201,10 +12201,6 @@ msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Review loop"
-msgstr ""
-
-#: src/pages/approved/ReturnPanel.tsx
-msgid "Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate."
 msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
@@ -14641,6 +14637,10 @@ msgstr ""
 
 #: src/pages/CapabilitiesPage.tsx
 msgid "The effective build-profile licence of this artifact (its codec-linking licence), distinct from the project’s source-available licence."
+msgstr ""
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "The end tick is recalculated at submission. Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate."
 msgstr ""
 
 #: src/pages/CastPage.tsx

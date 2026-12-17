@@ -52,6 +52,20 @@ it('honors the take lock and only retries the same reviewed operation after a lo
   expect(release).toHaveBeenCalledWith('/api/v1/buses/returns/{id}', { params: { path: { id: accepted.operation_id } } });
 });
 
+it('distinguishes a terminal operation without boundary acceptance from an applied release', async () => {
+  const client = createApiClient();
+  vi.spyOn(client, 'POST')
+    .mockResolvedValueOnce({ response: new Response(), data: review })
+    .mockResolvedValueOnce({ response: new Response(null, { status: 202 }), data: accepted });
+  vi.spyOn(client, 'GET').mockResolvedValue({ response: new Response(), data: { ...accepted, finished: true } });
+  renderWithProviders(<ReturnPanel client={client} outputs={outputs} layouts={layouts} entries={[entry]} locked={false} enabled />);
+  selectReturn();
+  fireEvent.click(await screen.findByRole('button', { name: 'Apply return' }));
+  expect(await screen.findByText(/Return not applied/)).toBeVisible();
+  expect(screen.queryByText(/Queued|Lease released|Applied at tick/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Release return' })).toBeNull();
+});
+
 it('does not replay a lost submission after the safe retry window', async () => {
   const client = createApiClient();
   const post = vi.spyOn(client, 'POST')
