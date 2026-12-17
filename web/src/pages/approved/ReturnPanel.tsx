@@ -1,7 +1,8 @@
-import { useId, useState, type JSX } from 'react';
+import { useEffect, useId, useRef, useState, type JSX } from 'react';
 import { Trans } from '@lingui/react/macro';
-import { useMutation } from '@tanstack/react-query';
-import { planReturn, type BusEntry, type ReturnPatch } from '../../api/buses';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { applyReturn, cancelReturn, getReturn, planReturn, type BusEntry, type ReturnPatch, type ReturnPlan, type ReturnStatus } from '../../api/buses';
+import { newIdempotencyKey, OperationApiError } from '../../api/operations';
 import type { MultiviewApiClient } from '../../api/client';
 import type { Layout } from '../../api/layouts';
 import type { OutputPatchView } from '../../api/patch';
@@ -51,8 +52,64 @@ function choices({ entries, outputs, layouts }: Props) {
   return { sources, cells };
 }
 
-function Review({ client, body }: { client: MultiviewApiClient; body: ReturnPatch }): JSX.Element {
-  const review = useMutation({ mutationFn: () => planReturn(client, body), retry: false });
+interface Submission {
+  body: ReturnPatch;
+  plan: ReturnPlan;
+  key: string;
+  started: number;
+  monotonic: number;
+}
+
+// Keep a minute of margin below the shortest possible server replay lifetime.
+function remaining(attempt: Submission): number {
+  const elapsed = Date.now() - attempt.started;
+  return elapsed < 0 ? 0 : Math.max(0, 240000 - Math.max(elapsed, performance.now() - attempt.monotonic));
+}
+
+function Retry({ attempt, disabled, retry }: { attempt: Submission; disabled: boolean; retry: () => void }): JSX.Element {
+  const [expired, setExpired] = useState(() => remaining(attempt) === 0);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { setExpired(true); }, remaining(attempt));
+    return () => { window.clearTimeout(timer); };
+  }, [attempt]);
+  if (expired) return <p role="alert"><Trans>Retry window expired. Verify the output before planning another return.</Trans></p>;
+  return <Button type="button" disabled={disabled} onClick={() => {
+    if (remaining(attempt) === 0) setExpired(true);
+    else retry();
+  }}><Trans>Retry same return</Trans></Button>;
+}
+
+function Monitor({ client, accepted, close }: { client: MultiviewApiClient; accepted: ReturnStatus; close: () => void }): JSX.Element {
+  const id = accepted.operation_id;
+  const queryClient = useQueryClient();
+  const refresh = () => { void queryClient.invalidateQueries({ queryKey: ['buses'] }); };
+  const release = useMutation({ mutationFn: () => cancelReturn(client, id), retry: false, networkMode: 'always', onSuccess: refresh });
+  const read = useQuery({
+    queryKey: ['formatted-return', id], queryFn: () => getReturn(client, id), initialData: accepted,
+    enabled: !accepted.finished && !release.isSuccess, retry: false, gcTime: 0,
+    refetchInterval: q => q.state.data?.finished || (q.state.error instanceof OperationApiError && q.state.error.status === 404) ? false : 1000,
+  });
+  // Never let an earlier GET undo a successful release.
+  const status = release.data ?? read.data;
+  const tick = status.applied_tick;
+  const missing = read.error instanceof OperationApiError && read.error.status === 404;
+  return <div className="space-y-2">
+    <code className="break-all text-xs">{id}</code>
+    <div role="status">
+      {status.finished ? <p><Trans>Lease released. Previously encoded pictures may still be in flight.</Trans></p>
+        : read.isError ? <p><Trans>Operation status unavailable. Do not assume the return has stopped.</Trans></p>
+          : tick == null ? <p><Trans>Queued. Waiting for the routing boundary.</Trans></p>
+            : <p><Trans>Applied at tick {tick}. Downstream delivery is not confirmed.</Trans></p>}
+      {status.finished && tick == null && <p><Trans>No application tick was observed.</Trans></p>}
+    </div>
+    {release.isError && !status.finished && <p role="alert"><Trans>Release not confirmed. Retry release or check the output.</Trans></p>}
+    {!status.finished && <Button type="button" variant="outline" disabled={release.isPending} onClick={() => { release.mutate(); }}><Trans>Release return</Trans></Button>}
+    {(status.finished || missing) && <Button type="button" variant="outline" onClick={close}><Trans>Dismiss operation</Trans></Button>}
+  </div>;
+}
+
+function Review({ client, body, locked, submit }: { client: MultiviewApiClient; body: ReturnPatch; locked: boolean; submit: (submission: Submission) => void }): JSX.Element {
+  const review = useMutation({ mutationFn: () => planReturn(client, body), retry: false, networkMode: 'always' });
   const plan = review.data;
   return <div className="space-y-3">
     <Button type="button" variant="outline" disabled={review.isPending} onClick={() => { review.mutate(); }}><Trans>Review return</Trans></Button>
@@ -68,6 +125,8 @@ function Review({ client, body }: { client: MultiviewApiClient; body: ReturnPatc
       </dl>
       <p><Trans>Review reserves no capacity. Audio and tally do not change. Missing frames show the cell slate.</Trans></p>
       {!plan.submission_enabled && <p><Trans>Planning only. Submission requires an unrestricted operator and an enabled engine.</Trans></p>}
+      {plan.submission_enabled && (locked ? <p><Trans>Takes are locked. Unlock and review again to change the live wall.</Trans></p>
+        : <Button type="button" onClick={() => { submit({ body, plan, key: newIdempotencyKey(), started: Date.now(), monotonic: performance.now() }); }}><Trans>Apply return</Trans></Button>)}
     </div>}
   </div>;
 }
@@ -78,6 +137,21 @@ export function ReturnPanel(props: Props): JSX.Element {
   const [target, setTarget] = useState('');
   const [delay, setDelay] = useState('2');
   const [duration, setDuration] = useState('300');
+  // Keep the operation outside keyed review state: the destination can lose
+  // its ordinary layout proof precisely because this return was applied.
+  const active = useRef(false);
+  const apply = useMutation({
+    mutationFn: ({ body, plan, key }: Submission) => applyReturn(props.client, body, plan, key),
+    retry: false, networkMode: 'always',
+  });
+  const submit = (submission: Submission) => {
+    if (active.current || !props.enabled || props.locked) return;
+    active.current = true;
+    apply.mutate(submission);
+  };
+  const close = () => { active.current = false; apply.reset(); };
+  const attempt = apply.variables;
+  const refused = apply.error instanceof OperationApiError && [403, 409, 412, 422, 428, 429].includes(apply.error.status ?? 0);
   const { sources, cells } = choices(props);
   const input = sources.get(upstream);
   const dest = cells.get(target);
@@ -85,7 +159,17 @@ export function ReturnPanel(props: Props): JSX.Element {
   const body = input && dest && valid ? { upstream, source: input.source, ...dest, delay: +delay, duration: +duration } : undefined;
   return <details className="rounded border p-3 text-sm">
     <summary className="cursor-pointer font-semibold"><Trans>Temporary video return</Trans></summary>
-    {!props.enabled ? <p role="status"><Trans>Waiting for write access and current routing readback.</Trans></p>
+    {attempt ? <div className="mt-3 space-y-2">
+      <p className="break-all font-mono">{attempt.body.source} → {attempt.body.upstream} → {attempt.body.layout} / {attempt.body.cell} → {attempt.body.destination}</p>
+      {apply.isPending && <p role="status"><Trans>Submitting reviewed return…</Trans></p>}
+      {apply.data && <Monitor client={props.client} accepted={apply.data} close={close} />}
+      {apply.isError && <div className="space-y-2">
+        {refused ? <p role="alert"><Trans>Return refused. Check permissions and review the current wall again.</Trans></p>
+          : <p role="alert"><Trans>Submission unconfirmed. Check the output. Retry only with the same key within four minutes.</Trans></p>}
+        {!refused && <Retry attempt={attempt} disabled={!props.enabled || props.locked} retry={() => { apply.mutate(attempt); }} />}
+        <Button type="button" variant="outline" onClick={close}><Trans>Dismiss operation</Trans></Button>
+      </div>}
+    </div> : !props.enabled ? <p role="status"><Trans>Waiting for write access and current routing readback.</Trans></p>
       : !sources.size || !cells.size ? <p><Trans>Route a direct source to an encoder and a layout with an empty named cell to another output.</Trans></p>
         : <div className="mt-3 space-y-3">
           <p><Trans>Send a delayed copy of the formatted picture before encoding. This changes a live output, not the saved layout.</Trans></p>
@@ -106,7 +190,7 @@ export function ReturnPanel(props: Props): JSX.Element {
             <label htmlFor={`${id}-duration`}><Trans>Duration (ticks)</Trans><Input id={`${id}-duration`} type="number" min={3} max={9000} value={duration} onChange={e => { setDuration(e.target.value); }} /></label>
           </div>
           {!valid && <p role="alert"><Trans>Use a positive whole delay and allow at least two more ticks for duration, up to 9000.</Trans></p>}
-          {body && <Review key={JSON.stringify([body, input, props.locked])} client={props.client} body={body} />}
+          {body && <Review key={JSON.stringify([body, input, props.locked])} client={props.client} body={body} locked={props.locked} submit={submit} />}
         </div>}
   </details>;
 }

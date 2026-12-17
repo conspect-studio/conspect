@@ -1674,6 +1674,10 @@ msgstr ""
 msgid "Applied as {0}. Operation {1}."
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Applied at tick {tick}. Downstream delivery is not confirmed."
+msgstr ""
+
 #: src/pages/OutputFormatFields.tsx
 msgid "Applies on the next restart."
 msgstr ""
@@ -1702,6 +1706,10 @@ msgstr ""
 
 #: src/pages/RelayConfigurationControls.tsx
 msgid "Apply requested configuration"
+msgstr ""
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Apply return"
 msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx
@@ -5053,6 +5061,10 @@ msgstr ""
 msgid "Dismiss"
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Dismiss operation"
+msgstr ""
+
 #: src/pages/SourcesPage.tsx
 msgid "Display format"
 msgstr ""
@@ -7685,6 +7697,10 @@ msgstr ""
 msgid "Lease installed"
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Lease released. Previously encoded pictures may still be in flight."
+msgstr ""
+
 #: src/pages/LicencePage.tsx
 msgid "Lease serial"
 msgstr ""
@@ -9151,6 +9167,10 @@ msgstr ""
 msgid "No analysis for this mode — no analysis service supplied it."
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "No application tick was observed."
+msgstr ""
+
 #: src/pages/MediaPlayersPage.tsx
 msgid "No asset browser is available here yet: this control plane has no library listing to pick from, so the asset id must be typed exactly as the media library defines it."
 msgstr ""
@@ -10236,6 +10256,10 @@ msgstr ""
 
 #: src/pages/RelayManagementPage.tsx
 msgid "Operation in progress"
+msgstr ""
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Operation status unavailable. Do not assume the return has stopped."
 msgstr ""
 
 #: src/pages/docs/ApiPage.tsx
@@ -11328,6 +11352,10 @@ msgstr ""
 msgid "Queued remote actions you can cancel locally, and the immutable account audit trail."
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Queued. Waiting for the routing boundary."
+msgstr ""
+
 #: src/pages/WindyRecording.tsx
 msgid "Radar"
 msgstr ""
@@ -11727,6 +11755,14 @@ msgstr ""
 msgid "Relaying for us"
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Release not confirmed. Retry release or check the output."
+msgstr ""
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Release return"
+msgstr ""
+
 #: src/pages/AccountPage.tsx
 msgid "Release this machine from its owner and return its lease. Program output is never interrupted by deactivation."
 msgstr ""
@@ -12111,6 +12147,10 @@ msgstr ""
 msgid "Retry same request"
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Retry same return"
+msgstr ""
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Retry schedule"
 msgstr ""
@@ -12121,6 +12161,14 @@ msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Retry status"
+msgstr ""
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Retry window expired. Verify the output before planning another return."
+msgstr ""
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Return refused. Check permissions and review the current wall again."
 msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
@@ -13873,9 +13921,17 @@ msgstr ""
 msgid "Subject"
 msgstr ""
 
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Submission unconfirmed. Check the output. Retry only with the same key within four minutes."
+msgstr ""
+
 #: src/pages/approved/BusInspector.tsx
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Submitted size"
+msgstr ""
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Submitting reviewed return…"
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -14139,6 +14195,10 @@ msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Takes are locked and this set changes a crosspoint that currently carries Program. Confirm to apply it."
+msgstr ""
+
+#: src/pages/approved/ReturnPanel.tsx
+msgid "Takes are locked. Unlock and review again to change the live wall."
 msgstr ""
 
 #: src/pages/SwitcherPage.tsx
