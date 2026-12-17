@@ -75,7 +75,12 @@ internal class IsoDocumentPicker(id: String, source: File) {
     fun save() = check(button().performAction(AccessibilityNodeInfo.ACTION_CLICK))
 
     private fun shell(command: String) = AutoCloseInputStream(ui.executeShellCommand(command))
-    fun requireNoCopy() = check(shell("test ! -e $path && echo absent").bufferedReader().use { it.readLine() } == "absent")
+    fun requireNoCopy() {
+        // UiAutomation executes an argv, not a shell expression. Inspect only the disposable
+        // AVD's Download directory. Never log entries or accept a name collision.
+        val entries = shell("ls -1a /sdcard/Download").bufferedReader().use { it.readLines() }
+        check("." in entries && ".." in entries && entries.none { it.equals(name, ignoreCase = true) })
+    }
 
     fun readVerifiedCopy(): File {
         val copy = File.createTempFile("picker-", ".mp4", instrumentation.targetContext.noBackupFilesDir)
