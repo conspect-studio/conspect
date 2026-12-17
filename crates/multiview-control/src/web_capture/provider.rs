@@ -46,6 +46,18 @@ impl Default for Provider {
         }
     }
 }
+
+fn map_cleanup_error(error: std::io::Error) -> ControlError {
+    if error.to_string().starts_with("disposable cleanup outcome uncertain:") {
+        return ControlError::CaptureOutcomeUncertain;
+    }
+    match error.kind() {
+        std::io::ErrorKind::InvalidInput => ControlError::Validation("invalid cleanup limit".into()),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::Other => ControlError::CaptureOutcomeUncertain,
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::StorageFull => ControlError::EngineBusy,
+        _ => ControlError::EngineBusy,
+    }
+}
 impl Provider {
     /// Inject a configured real service plus its private terms and idempotency stores.
     #[must_use]
@@ -660,15 +672,7 @@ impl Provider {
                 executed: report.executed,
                 uncertain: report.uncertain,
             })
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::InvalidInput => {
-                    ControlError::Validation("invalid cleanup limit".into())
-                }
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::Other => {
-                    ControlError::CaptureOutcomeUncertain
-                }
-                _ => ControlError::EngineBusy,
-            })
+            .map_err(map_cleanup_error)
     }
 
     /// Cancel an actor-owned, authorized job under an idempotency key. Blocking.
@@ -931,10 +935,10 @@ mod cadence_tests {
             provider.cleanup_disposable(&operator(), "radar", 33, true),
             Err(ControlError::Validation(_))
         ));
-        assert!(matches!(
-            provider.cleanup_disposable(&operator(), "radar", 8, true),
-            Err(ControlError::EngineBusy)
-        ));
+        assert_eq!(super::map_cleanup_error(std::io::Error::from(std::io::ErrorKind::StorageFull)), ControlError::EngineBusy);
+        assert_eq!(super::map_cleanup_error(std::io::Error::other("disposable cleanup outcome uncertain: StorageFull unlink")), ControlError::CaptureOutcomeUncertain);
+        assert_eq!(super::map_cleanup_error(std::io::Error::other("cleanup changed state")), ControlError::CaptureOutcomeUncertain);
+        assert_eq!(super::map_cleanup_error(std::io::Error::from(std::io::ErrorKind::WouldBlock)), ControlError::EngineBusy);
     }
 
     #[test]

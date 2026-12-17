@@ -1616,7 +1616,7 @@ fn cleanup_disposable(
             doc.settled_disposable_previews.remove(id);
         }
         doc.jobs.retain(|j| !jobs.contains(&j.id));
-    })?;
+    }).map_err(cleanup_uncertain)?;
     drop(journal);
     {
         let mut shared = lock(inner);
@@ -1629,7 +1629,7 @@ fn cleanup_disposable(
             return Err(io::Error::from(io::ErrorKind::TimedOut));
         }
         if let Err(error) = store.remove(&id, &owner, |_| !refs.contains(&id)) {
-            return Err(error);
+            return Err(cleanup_uncertain(error));
         }
     }
     {
@@ -1640,6 +1640,10 @@ fn cleanup_disposable(
     }
     report.executed = true;
     Ok(report)
+}
+
+fn cleanup_uncertain(error: io::Error) -> io::Error {
+    io::Error::other(format!("disposable cleanup outcome uncertain: {error}"))
 }
 
 /// Retire the oldest unpinned, superseded scheduled captures of this exact

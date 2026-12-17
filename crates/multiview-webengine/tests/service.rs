@@ -1955,7 +1955,7 @@ fn fail_second_remove(boundary: multiview_webengine::artifact::Boundary) -> std:
     if boundary == multiview_webengine::artifact::Boundary::RemoveData
         && REMOVE_CALLS.fetch_add(1, AtomicOrdering::SeqCst) == 0
     {
-        return Err(std::io::Error::other("injected delete interruption"));
+        return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
     }
     Ok(())
 }
@@ -1989,7 +1989,8 @@ fn partial_batch_cleanup_restart_preserves_other_job_and_reconciles_orphans() {
         accepted(service.submit(request("elsewhere")).unwrap()),
     );
     REMOVE_CALLS.store(0, AtomicOrdering::SeqCst);
-    assert!(service.cleanup_disposable("o", "f", 8, false).is_err());
+    let err = service.cleanup_disposable("o", "f", 8, false).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
     service.shutdown();
     drop(service);
     let restarted = d.start().unwrap();
