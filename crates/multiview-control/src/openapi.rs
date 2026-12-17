@@ -226,6 +226,7 @@ const ASYNCAPI_JSON: &str = include_str!("../../../docs/api/asyncapi.json");
         crate::routes::web_capture::capabilities,
         crate::routes::web_capture::create,
         crate::routes::web_capture::recording,
+        crate::routes::web_capture::cleanup_disposable,
         crate::routes::web_capture::get,
         crate::routes::web_capture::preview,
         crate::routes::web_capture::cancel,

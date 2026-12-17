@@ -256,6 +256,7 @@ fn service_status_exposes_descendant_sample_while_running() {
             },
             maximum_bytes: 1000,
             timeout: Duration::from_secs(60),
+            disposable_preview: false,
         })
         .unwrap()
     else {

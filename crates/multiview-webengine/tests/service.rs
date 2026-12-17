@@ -98,6 +98,7 @@ fn request(fill: &str) -> Request {
         },
         maximum_bytes: 1000,
         timeout: Duration::from_secs(60),
+        disposable_preview: false,
     }
 }
 fn accepted(s: Submitted) -> JobId {
@@ -1813,6 +1814,194 @@ fn manual_windy_can_replace_only_superseded_scheduled_history_of_its_own_fill() 
     }
     drop(lease);
     service.shutdown();
+}
+
+#[test]
+fn explicit_disposable_cleanup_keeps_two_newest_and_protects_legacy() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let service = Service::start_durable(
+        d.tools(),
+        d.store_with_limits(Limits {
+            bytes: 100_000,
+            count: 30,
+        }),
+        config(2, 32),
+        &d.journal(),
+    )
+    .unwrap();
+    service
+        .install_reclaim_protection(|| {
+            Ok(multiview_webengine::service::ReclaimProtection::default())
+        })
+        .unwrap();
+    let legacy = request("f");
+    let protected = capture_artifact(&service, accepted(service.submit(legacy).unwrap()));
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let mut r = request("f");
+        r.disposable_preview = true;
+        ids.push(capture_artifact(
+            &service,
+            accepted(service.submit(r).unwrap()),
+        ));
+    }
+    let plan = service.cleanup_disposable("o", "f", 8, true).unwrap();
+    assert_eq!(plan.candidates, vec![ids[0].as_str().to_owned()]);
+    assert!(!plan.executed);
+    let done = service.cleanup_disposable("o", "f", 8, false).unwrap();
+    assert!(done.executed);
+    for id in [&protected, &ids[2], &ids[3]] {
+        assert!(service.pin(id, "o").is_ok());
+    }
+    assert!(service.pin(&ids[0], "o").is_err());
+    service.shutdown();
+}
+
+#[test]
+fn explicit_disposable_cleanup_respects_pin_reference_and_ambiguous_evidence() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let service = Service::start_durable(
+        d.tools(),
+        d.store_with_limits(Limits {
+            bytes: 100_000,
+            count: 36,
+        }),
+        config(2, 32),
+        &d.journal(),
+    )
+    .unwrap();
+    let protected_ids =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let captured = protected_ids.clone();
+    service
+        .install_reclaim_protection(move || {
+            Ok(multiview_webengine::service::ReclaimProtection {
+                artifacts: captured.lock().unwrap().clone(),
+                pending: std::collections::BTreeMap::default(),
+            })
+        })
+        .unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..6 {
+        let mut r = request("f");
+        r.disposable_preview = true;
+        ids.push(capture_artifact(
+            &service,
+            accepted(service.submit(r).unwrap()),
+        ));
+    }
+    let lease = service.pin(&ids[0], "o").unwrap();
+    protected_ids.lock().unwrap().insert(ids[1].clone());
+    let report = service.cleanup_disposable("o", "f", 8, true).unwrap();
+    assert_eq!(report.candidates, vec![ids[2].as_str().to_owned()]);
+    drop(lease);
+    assert_eq!(
+        service
+            .cleanup_disposable("other", "f", 8, true)
+            .unwrap()
+            .candidates,
+        Vec::<String>::new()
+    );
+    service.shutdown();
+}
+
+#[test]
+fn explicit_disposable_cleanup_survives_restart_after_settlement() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let limits = Limits {
+        bytes: 100_000,
+        count: 30,
+    };
+    let start = || {
+        Service::start_durable(
+            d.tools(),
+            d.store_with_limits(limits),
+            config(1, 32),
+            &d.journal(),
+        )
+        .unwrap()
+    };
+    let first = start();
+    first
+        .install_reclaim_protection(|| {
+            Ok(multiview_webengine::service::ReclaimProtection::default())
+        })
+        .unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let mut r = request("f");
+        r.disposable_preview = true;
+        ids.push(capture_artifact(&first, accepted(first.submit(r).unwrap())));
+    }
+    first.shutdown();
+    let second = start();
+    second
+        .install_reclaim_protection(|| {
+            Ok(multiview_webengine::service::ReclaimProtection::default())
+        })
+        .unwrap();
+    let report = second.cleanup_disposable("o", "f", 8, true).unwrap();
+    assert_eq!(report.candidates, vec![ids[0].as_str().to_owned()]);
+    let done = second.cleanup_disposable("o", "f", 8, false).unwrap();
+    assert!(done.executed);
+    assert!(second.pin(&ids[0], "o").is_err());
+    assert!(second.pin(&ids[2], "o").is_ok());
+    second.shutdown();
+}
+
+static REMOVE_CALLS: AtomicUsize = AtomicUsize::new(0);
+fn fail_second_remove(boundary: multiview_webengine::artifact::Boundary) -> std::io::Result<()> {
+    if boundary == multiview_webengine::artifact::Boundary::RemoveData
+        && REMOVE_CALLS.fetch_add(1, AtomicOrdering::SeqCst) == 0
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_batch_cleanup_restart_preserves_other_job_and_reconciles_orphans() {
+    let _g = SERIAL.lock().unwrap();
+    let d = Durable::new();
+    let mut store = d.store_with_limits(Limits {
+        bytes: 100_000,
+        count: 36,
+    });
+    store.set_test_boundary_hook(fail_second_remove);
+    let service = Service::start_durable(d.tools(), store, config(2, 32), &d.journal()).unwrap();
+    service
+        .install_reclaim_protection(|| {
+            Ok(multiview_webengine::service::ReclaimProtection::default())
+        })
+        .unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let mut r = request("f");
+        r.disposable_preview = true;
+        ids.push(capture_artifact(
+            &service,
+            accepted(service.submit(r).unwrap()),
+        ));
+    }
+    let unrelated = capture_artifact(
+        &service,
+        accepted(service.submit(request("elsewhere")).unwrap()),
+    );
+    REMOVE_CALLS.store(0, AtomicOrdering::SeqCst);
+    let err = service.cleanup_disposable("o", "f", 8, false).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
+    service.shutdown();
+    drop(service);
+    let restarted = d.start().unwrap();
+    assert!(restarted.pin(&unrelated, "o").is_ok());
+    for id in &ids[2..] {
+        assert!(restarted.pin(id, "o").is_ok());
+    }
+    assert!(restarted.pin(&ids[0], "o").is_err());
+    restarted.shutdown();
 }
 
 #[test]

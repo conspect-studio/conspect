@@ -2014,6 +2014,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/media/fills/{id}/disposable-previews/cleanup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Report quota and explicitly clean only opted-in disposable previews. */
+        post: operations["cleanup_disposable_previews"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/media/fills/{id}/recording": {
         parameters: {
             query?: never;
@@ -4898,6 +4915,8 @@ export interface components {
         };
         /** @description One authorized, bounded Windy view. Premium needs a verified Windy account. */
         CaptureBody: {
+            /** @description Explicitly allow bounded retention cleanup of this manual artifact. Defaults protected. */
+            disposable_preview?: boolean;
             /** @description Fill authorization object. */
             fill_id: string;
             /**
@@ -5171,6 +5190,36 @@ export interface components {
             seq: number;
             /** @description Transition preset. */
             transition: components["schemas"]["TransitionDoc"];
+        };
+        /** @description Explicit bounded cleanup request for one authorized fill. */
+        CleanupRequest: {
+            /** @description Report only when true; false executes cleanup. */
+            dry_run: boolean;
+            /** @description Maximum number of candidates, from 1 through 32. */
+            limit: number;
+        };
+        /** @description Object-scoped cleanup report; aggregate store quota is intentionally omitted. */
+        CleanupView: {
+            /** @description Candidates selected within the requested bounded operation. */
+            candidates: string[];
+            /** @description Whether cleanup executed rather than returned a dry-run report. */
+            executed: boolean;
+            /** @description Items protected by safety fences. */
+            protected_count: number;
+            /**
+             * Format: int64
+             * @description Bytes reclaimable by this execution.
+             */
+            reclaimable_bytes: number;
+            /** @description Whether the caller should query state after an interrupted execution. */
+            uncertain: boolean;
+            /**
+             * Format: int64
+             * @description Total artifact bytes scoped to the authorized fill.
+             */
+            used_bytes: number;
+            /** @description Physical artifact files scoped to the authorized fill. */
+            used_files: number;
         };
         /** @description `OpenAPI` mirror of [`crate::routes::tally::ClearOverrideRequest`]. */
         ClearOverrideRequestDoc: {
@@ -17543,6 +17592,87 @@ export interface operations {
             };
             /** @description Not authorized to read. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cleanup_disposable_previews: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Authorized fill object. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CleanupRequest"];
+            };
+        };
+        responses: {
+            /** @description Object-scoped quota report or bounded cleanup result. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CleanupView"];
+                };
+            };
+            /** @description Invalid cleanup limit. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Missing or invalid credentials. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Fill not authorized. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Cleanup outcome uncertain. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid cleanup limit. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Capture service unavailable. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -99,6 +99,23 @@ fn interrupted_delete_hides_artifact_and_charges_residue_after_restart() {
 }
 
 #[test]
+fn pin_guard_serializes_acquisition_and_removal_without_blocking_lease_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = ArtifactStore::open(dir.path(), limits()).unwrap();
+    let artifact = commit(&mut store, 1);
+    let lease = store.pin(&artifact.id, "owner", |_| true).unwrap();
+    assert_eq!(
+        store
+            .remove(&artifact.id, "owner", |_| true)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(lease);
+    store.remove(&artifact.id, "owner", |_| true).unwrap();
+}
+
+#[test]
 fn missing_partial_mutable_acl_and_paths_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = ArtifactStore::open(dir.path(), limits()).unwrap();

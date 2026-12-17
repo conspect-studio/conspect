@@ -7,6 +7,37 @@ pub const ARTIFACT_STREAMS: usize = 2;
 
 /// Windy terms version attached to this built-in template.
 pub const WINDY_TERMS_VERSION: &str = "windy-2023-09-01";
+/// Explicit bounded cleanup request for one authorized fill.
+#[derive(Clone, Deserialize, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CleanupRequest {
+    /// Maximum number of candidates, from 1 through 32.
+    pub limit: usize,
+    /// Report only when true; false executes cleanup.
+    pub dry_run: bool,
+}
+
+/// Object-scoped cleanup report; aggregate store quota is intentionally omitted.
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CleanupView {
+    /// Total artifact bytes scoped to the authorized fill.
+    pub used_bytes: u64,
+    /// Physical artifact files scoped to the authorized fill.
+    pub used_files: usize,
+    /// Candidates selected within the requested bounded operation.
+    pub candidates: Vec<String>,
+    /// Bytes reclaimable by this execution.
+    pub reclaimable_bytes: u64,
+    /// Items protected by safety fences.
+    pub protected_count: usize,
+    /// Whether cleanup executed rather than returned a dry-run report.
+    pub executed: bool,
+    /// Whether the caller should query state after an interrupted execution.
+    pub uncertain: bool,
+}
+
 /// One authorized, bounded Windy view. Premium needs a verified Windy account.
 #[derive(Clone, Deserialize, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -22,6 +53,9 @@ pub struct CaptureBody {
     pub view: View,
     /// User acceptance checked against the current template version.
     pub terms: Terms,
+    /// Explicitly allow bounded retention cleanup of this manual artifact. Defaults protected.
+    #[serde(default)]
+    pub disposable_preview: bool,
 }
 /// Site-specific bounded view.
 #[derive(Clone, Deserialize, Serialize)]

@@ -112,6 +112,7 @@ fn recovery_case(prune: bool) {
                 },
                 maximum_bytes: 64 * 1024 * 1024,
                 timeout: Duration::from_secs(120),
+                disposable_preview: false,
             },
             &token,
         )
@@ -150,6 +151,7 @@ fn recovery_case(prune: bool) {
                 },
                 maximum_bytes: 1024,
                 timeout: Duration::from_secs(120),
+                disposable_preview: false,
             };
             let job = match service.submit(request).unwrap() {
                 Submitted::Accepted(id) | Submitted::Coalesced(id) => id,

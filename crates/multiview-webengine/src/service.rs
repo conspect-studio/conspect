@@ -118,6 +118,8 @@ pub struct Request {
     pub maximum_bytes: u64,
     /// Deadline from job start, 1 ns through 120 s.
     pub timeout: Duration,
+    /// Explicit opt-in to bounded disposable-preview retention.
+    pub disposable_preview: bool,
 }
 
 /// One trusted URL-fetch request (see [`Service::submit_fetch`]). The URL lives
@@ -380,6 +382,14 @@ struct PinCommand {
     reply: mpsc::Sender<io::Result<Lease>>,
     cancelled: Arc<AtomicBool>,
 }
+struct CleanupCommand {
+    owner: String,
+    fill: String,
+    limit: usize,
+    dry_run: bool,
+    deadline: Instant,
+    reply: mpsc::Sender<io::Result<CleanupReport>>,
+}
 #[derive(Default)]
 struct Shared {
     next: u64,
@@ -390,6 +400,7 @@ struct Shared {
     running: Option<(JobId, Arc<AtomicBool>)>,
     good: BTreeMap<(String, String), Good>,
     pins: Vec<PinCommand>,
+    cleanups: VecDeque<CleanupCommand>,
     shutdown: bool,
 }
 /// Snapshot of durable artifact references and pending receipt correlations.
@@ -400,6 +411,25 @@ pub struct ReclaimProtection {
     pub artifacts: BTreeSet<ArtifactId>,
     /// Correlation tokens for admissions not yet acknowledged, indexed by owner.
     pub pending: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Dry-run or execute result for one exact owner/fill object.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct CleanupReport {
+    /// Current bytes in the authorized owner/fill object.
+    pub used_bytes: u64,
+    /// Physical files in the authorized owner/fill object.
+    pub used_files: usize,
+    /// Artifact IDs selected for this bounded operation.
+    pub candidates: Vec<String>,
+    /// Bytes selected for removal.
+    pub reclaimable_bytes: u64,
+    /// Number of protected artifacts or evidence gaps.
+    pub protected_count: usize,
+    /// True when this call removed the selected artifacts.
+    pub executed: bool,
+    /// True when the caller timed out after destructive work began.
+    pub uncertain: bool,
 }
 
 type ProtectionReader = dyn Fn() -> io::Result<ReclaimProtection> + Send + Sync;
@@ -1162,6 +1192,48 @@ impl Service {
         outcome
     }
 
+    /// Report quota and optionally remove up to `limit` safe disposable artifacts.
+    /// This operation shares worker serialization with pins and captures.
+    ///
+    /// # Errors
+    /// Returns an error for invalid bounds, unavailable service capacity, a
+    /// deadline, or any mutation whose outcome is uncertain.
+    pub fn cleanup_disposable(
+        &self,
+        owner: &str,
+        fill: &str,
+        limit: usize,
+        dry_run: bool,
+    ) -> io::Result<CleanupReport> {
+        if bad_name(owner) || bad_name(fill) || limit == 0 || limit > 32 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let (reply, receive) = mpsc::channel();
+        {
+            let mut shared = lock(&self.inner);
+            if shared.shutdown || shared.cleanups.len() >= self.inner.config.queue_capacity {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            shared.cleanups.push_back(CleanupCommand {
+                owner: owner.to_owned(),
+                fill: fill.to_owned(),
+                limit,
+                dry_run,
+                deadline: Instant::now() + Duration::from_secs(10),
+                reply,
+            });
+        }
+        self.inner.wake.notify_all();
+        receive
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => {
+                    io::Error::other("cleanup outcome uncertain; query quota and retry explicitly")
+                }
+                mpsc::RecvTimeoutError::Disconnected => io::Error::other("capture service stopped"),
+            })?
+    }
+
     /// Cancel the active and queued jobs, stop the worker and join it. Idempotent.
     pub fn shutdown(&self) {
         {
@@ -1204,6 +1276,7 @@ impl Drop for Service {
 
 enum Work {
     Pins(Vec<PinCommand>),
+    Cleanup(CleanupCommand),
     Job(JobId, Box<Payload>, Arc<AtomicBool>, u64),
     Stop,
 }
@@ -1215,6 +1288,22 @@ fn next_work(inner: &Inner) -> Work {
         }
         if !shared.pins.is_empty() {
             return Work::Pins(std::mem::take(&mut shared.pins));
+        }
+        if shared
+            .cleanups
+            .front()
+            .is_some_and(|c| c.deadline <= Instant::now())
+        {
+            let Some(command) = shared.cleanups.pop_front() else {
+                continue;
+            };
+            let _ = command
+                .reply
+                .send(Err(io::Error::from(io::ErrorKind::TimedOut)));
+            continue;
+        }
+        if let Some(command) = shared.cleanups.pop_front() {
+            return Work::Cleanup(command);
         }
         if let Some(id) = shared.queue.pop_front() {
             let Some(generation) = shared.next_generation.checked_add(1) else {
@@ -1261,6 +1350,10 @@ fn worker(inner: &Inner, mut store: ArtifactStore, tools: &Tools, fetch: Option<
                         store.pin(&c.id, &c.owner, |_| !c.cancelled.load(Ordering::Acquire));
                     let _ = c.reply.send(result);
                 }
+            }
+            Work::Cleanup(command) => {
+                let result = cleanup_disposable(inner, &mut store, &command);
+                let _ = command.reply.send(result);
             }
             Work::Job(id, request, flag, generation) => {
                 // Reserve the generation and the running intent durably BEFORE
@@ -1336,6 +1429,7 @@ fn worker(inner: &Inner, mut store: ArtifactStore, tools: &Tools, fetch: Option<
                             reserved,
                             &mut observe,
                             *scheduled,
+                            r.disposable_preview,
                         )
                         .map(|(artifact, frames)| {
                             preview = frames;
@@ -1415,6 +1509,152 @@ fn reconcile(store: &ArtifactStore, provenance: &Provenance, error: io::Error) -
         None if is_commit_uncertain(&error) => Done::Uncertain,
         None => Done::Failed(error),
     }
+}
+
+#[allow(clippy::too_many_lines)] // Keep eligibility, journaling, and deletion safety auditable together.
+fn cleanup_disposable(
+    inner: &Inner,
+    store: &mut ArtifactStore,
+    command: &CleanupCommand,
+) -> io::Result<CleanupReport> {
+    if command.deadline <= Instant::now() {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
+    let snapshot = store.snapshot(|owner| owner == command.owner);
+    let Some(journal) = inner.journal.as_ref() else {
+        return Err(io::Error::from(io::ErrorKind::StorageFull));
+    };
+    let mut journal = journal.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(reader) = inner.reclaim_protection.get() else {
+        return Err(io::Error::from(io::ErrorKind::StorageFull));
+    };
+    let protection = reader().map_err(|_| io::Error::from(io::ErrorKind::StorageFull))?;
+    let leased = store.leased_ids();
+    let mut eligible: Vec<_> = snapshot
+        .iter()
+        .filter(|a| {
+            let p = &a.provenance;
+            a.disposable_preview
+                && !a.scheduled
+                && p.owner == command.owner
+                && p.fill == command.fill
+                && journal.doc.settled_disposable_previews.contains(&a.id)
+                && !protection.artifacts.contains(&a.id)
+                && !leased.contains(&a.id)
+                && !journal.doc.good.iter().any(|g| g.artifact == a.id)
+                && parse_job(&p.job).is_some()
+        })
+        .collect();
+    let pending = protection.pending.get(&command.owner);
+    let unbound_pending = pending.is_some_and(|tokens| {
+        tokens.iter().any(|token| {
+            !journal
+                .doc
+                .jobs
+                .iter()
+                .any(|j| j.owner == command.owner && j.correlation.as_ref() == Some(token))
+        })
+    });
+    eligible.retain(|a| {
+        let Some(job_id) = parse_job(&a.provenance.job) else {
+            return false;
+        };
+        journal
+            .doc
+            .jobs
+            .iter()
+            .find(|j| j.id == job_id)
+            .is_some_and(|job| {
+                job.owner == command.owner
+                    && job.fill == command.fill
+                    && job
+                        .correlation
+                        .as_ref()
+                        .is_none_or(|c| pending.is_none_or(|tokens| !tokens.contains(c)))
+            })
+            && !unbound_pending
+    });
+    eligible.sort_by_key(|a| a.provenance.generation);
+    let retention_floor: BTreeSet<_> = eligible
+        .iter()
+        .rev()
+        .take(2)
+        .map(|a| a.id.clone())
+        .collect();
+    eligible.retain(|a| !retention_floor.contains(&a.id));
+    let protected_count = snapshot
+        .iter()
+        .filter(|a| a.provenance.owner == command.owner && a.provenance.fill == command.fill)
+        .count()
+        .saturating_sub(eligible.len());
+    // Keep two newest across all eligible items; protected items do not count toward that floor.
+    let victims: Vec<_> = eligible.into_iter().take(command.limit).collect();
+    let (used_bytes, used_files) = snapshot
+        .iter()
+        .filter(|a| a.provenance.fill == command.fill)
+        .fold((0_u64, 0_usize), |(bytes, files), a| {
+            (bytes.saturating_add(a.bytes), files.saturating_add(2))
+        });
+    let mut report = CleanupReport {
+        used_bytes,
+        used_files,
+        candidates: victims.iter().map(|a| a.id.as_str().to_owned()).collect(),
+        reclaimable_bytes: victims.iter().map(|a| a.bytes).sum(),
+        protected_count,
+        executed: false,
+        uncertain: false,
+    };
+    if command.dry_run || victims.is_empty() {
+        return Ok(report);
+    }
+    if command.deadline <= Instant::now() {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
+    let ids: BTreeSet<_> = victims.iter().map(|a| a.id.clone()).collect();
+    let jobs: BTreeSet<_> = victims
+        .iter()
+        .filter_map(|a| parse_job(&a.provenance.job))
+        .collect();
+    let refs = protection.artifacts.clone();
+    let owner = command.owner.clone();
+    let victim_ids = victims.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
+    journal
+        .update(|doc| {
+            for id in &ids {
+                doc.settled_disposable_previews.remove(id);
+            }
+            doc.jobs.retain(|j| !jobs.contains(&j.id));
+        })
+        .map_err(cleanup_uncertain)?;
+    drop(journal);
+    {
+        let mut shared = lock(inner);
+        for job in &jobs {
+            shared.finished.retain(|id| id.raw() != *job);
+        }
+    }
+    for id in victim_ids {
+        if command.deadline <= Instant::now() {
+            return Err(cleanup_uncertain(io::Error::from(io::ErrorKind::TimedOut)));
+        }
+        if let Err(error) = store.remove(&id, &owner, |_| !refs.contains(&id)) {
+            return Err(cleanup_uncertain(error));
+        }
+    }
+    {
+        let mut shared = lock(inner);
+        for job in &jobs {
+            shared.jobs.remove(&JobId(*job));
+        }
+    }
+    report.executed = true;
+    Ok(report)
+}
+
+fn cleanup_uncertain(error: io::Error) -> io::Error {
+    let message = error.to_string();
+    drop(error);
+    io::Error::other(format!("disposable cleanup outcome uncertain: {message}"))
 }
 
 /// Retire the oldest unpinned, superseded scheduled captures of this exact
@@ -1552,6 +1792,9 @@ fn settle(
                 d.good
                     .retain(|g| (&g.owner, &g.fill) != (&rec.owner, &rec.fill));
                 d.good.push(rec.clone());
+                if artifact.disposable_preview && !artifact.scheduled {
+                    d.settled_disposable_previews.insert(artifact.id.clone());
+                }
             });
             if durable.is_err() {
                 // Not proven durable: never success, never latest-good; the
@@ -1710,6 +1953,15 @@ fn recover(
     {
         return Err(bad_journal());
     }
+    if doc.settled_disposable_previews.len() > arts.len()
+        || doc.settled_disposable_previews.iter().any(|id| {
+            !arts
+                .iter()
+                .any(|a| a.disposable_preview && !a.scheduled && &a.id == id)
+        })
+    {
+        return Err(bad_journal());
+    }
     let mut seen = std::collections::BTreeSet::new();
     let mut tokens = std::collections::BTreeSet::new();
     for j in &doc.jobs {
@@ -1820,6 +2072,17 @@ fn recover(
     }
     doc.good = good.values().cloned().collect();
     doc.prune(config.history);
+    // Settlement is a compact proof, independent of pruned diagnostic history.
+    // Validate every proof against a verified durable opted-in manifest.
+    doc.settled_disposable_previews.retain(|id| {
+        arts.iter().any(|a| {
+            &a.id == id
+                && a.disposable_preview
+                && !a.scheduled
+                && a.provenance.generation < doc.generation_high
+                && parse_job(&a.provenance.job).is_some_and(|job| job < doc.job_high)
+        })
+    });
     let now = Instant::now();
     let mut shared = Shared {
         next: doc.job_high,
@@ -1973,6 +2236,7 @@ mod digest_tests {
                 },
                 maximum_bytes: 1,
                 timeout: Duration::from_secs(1),
+                disposable_preview: false,
             },
             false,
         )

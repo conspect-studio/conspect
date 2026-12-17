@@ -7263,6 +7263,113 @@
         }
       }
     },
+    "/api/v1/media/fills/{id}/disposable-previews/cleanup": {
+      "post": {
+        "tags": [
+          "media-captures"
+        ],
+        "summary": "Report quota and explicitly clean only opted-in disposable previews.",
+        "operationId": "cleanup_disposable_previews",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Authorized fill object.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CleanupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Object-scoped quota report or bounded cleanup result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CleanupView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid cleanup limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Fill not authorized.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cleanup outcome uncertain.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid cleanup limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Capture service unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/api/v1/media/fills/{id}/recording": {
       "get": {
         "tags": [
@@ -17561,6 +17668,10 @@
           "terms"
         ],
         "properties": {
+          "disposable_preview": {
+            "type": "boolean",
+            "description": "Explicitly allow bounded retention cleanup of this manual artifact. Defaults protected."
+          },
           "fill_id": {
             "type": "string",
             "description": "Fill authorization object."
@@ -18114,6 +18225,78 @@
           "transition": {
             "$ref": "#/components/schemas/TransitionDoc",
             "description": "Transition preset."
+          }
+        }
+      },
+      "CleanupRequest": {
+        "type": "object",
+        "description": "Explicit bounded cleanup request for one authorized fill.",
+        "required": [
+          "limit",
+          "dry_run"
+        ],
+        "properties": {
+          "dry_run": {
+            "type": "boolean",
+            "description": "Report only when true; false executes cleanup."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of candidates, from 1 through 32.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "CleanupView": {
+        "type": "object",
+        "description": "Object-scoped cleanup report; aggregate store quota is intentionally omitted.",
+        "required": [
+          "used_bytes",
+          "used_files",
+          "candidates",
+          "reclaimable_bytes",
+          "protected_count",
+          "executed",
+          "uncertain"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Candidates selected within the requested bounded operation."
+          },
+          "executed": {
+            "type": "boolean",
+            "description": "Whether cleanup executed rather than returned a dry-run report."
+          },
+          "protected_count": {
+            "type": "integer",
+            "description": "Items protected by safety fences.",
+            "minimum": 0
+          },
+          "reclaimable_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes reclaimable by this execution.",
+            "minimum": 0
+          },
+          "uncertain": {
+            "type": "boolean",
+            "description": "Whether the caller should query state after an interrupted execution."
+          },
+          "used_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Total artifact bytes scoped to the authorized fill.",
+            "minimum": 0
+          },
+          "used_files": {
+            "type": "integer",
+            "description": "Physical artifact files scoped to the authorized fill.",
+            "minimum": 0
           }
         }
       },
