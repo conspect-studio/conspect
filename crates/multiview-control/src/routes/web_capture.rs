@@ -85,16 +85,20 @@ pub(crate) async fn recording(
     params(("id" = String, Path, description = "Authorized fill object.")),
     request_body = crate::web_capture::CleanupRequest,
     security(("bearer_auth" = [])),
-    responses((status = 200, description = "Quota report or bounded cleanup result."),
-        (status = 403, description = "Fill not authorized."),
-        (status = 401, description = "Missing or invalid credentials."))
+    responses((status = 200, description = "Object-scoped quota report or bounded cleanup result.", body = crate::web_capture::CleanupView),
+        (status = 400, description = "Invalid cleanup limit.", body = crate::problem::Problem),
+        (status = 403, description = "Fill not authorized.", body = crate::problem::Problem),
+        (status = 401, description = "Missing or invalid credentials.", body = crate::problem::Problem),
+        (status = 422, description = "Invalid cleanup limit.", body = crate::problem::Problem),
+        (status = 409, description = "Cleanup outcome uncertain.", body = crate::problem::Problem),
+        (status = 503, description = "Capture service unavailable.", body = crate::problem::Problem))
 ))]
 pub(crate) async fn cleanup_disposable(
     State(state): State<AppState>,
     principal: Principal,
     Path(fill): Path<String>,
     Json(body): Json<crate::web_capture::CleanupRequest>,
-) -> ControlResult<Json<multiview_webengine::service::CleanupReport>> {
+) -> ControlResult<Json<crate::web_capture::CleanupView>> {
     if body.limit == 0 || body.limit > 32 {
         return Err(ControlError::Validation(
             "cleanup limit must be from 1 through 32".into(),

@@ -638,7 +638,7 @@ impl Provider {
         fill: &str,
         limit: usize,
         dry_run: bool,
-    ) -> ControlResult<multiview_webengine::service::CleanupReport> {
+    ) -> ControlResult<crate::web_capture::CleanupView> {
         p.role
             .require(if dry_run { Action::Read } else { Action::Write })?;
         authorize_object(p, fill)?;
@@ -651,6 +651,15 @@ impl Provider {
             .as_ref()
             .ok_or(ControlError::EngineBusy)?
             .cleanup_disposable(&p.key_id, fill, limit, dry_run)
+            .map(|report| crate::web_capture::CleanupView {
+                used_bytes: report.used_bytes,
+                used_files: report.used_files,
+                candidates: report.candidates,
+                reclaimable_bytes: report.reclaimable_bytes,
+                protected_count: report.protected_count,
+                executed: report.executed,
+                uncertain: report.uncertain,
+            })
             .map_err(|error| match error.kind() {
                 std::io::ErrorKind::InvalidInput => {
                     ControlError::Validation("invalid cleanup limit".into())
@@ -906,19 +915,26 @@ mod cadence_tests {
         let mut scoped = operator();
         scoped.scoped_object_ids = Some(vec!["other-fill".into()]);
         let provider = super::Provider::default();
-        assert!(provider
-            .cleanup_disposable(&scoped, "radar", 8, true)
-            .is_err());
+        assert!(matches!(
+            provider.cleanup_disposable(&scoped, "radar", 8, true),
+            Err(ControlError::Forbidden(_))
+        ));
         let viewer = Principal {
             role: Role::Viewer,
             ..operator()
         };
-        assert!(provider
-            .cleanup_disposable(&viewer, "radar", 8, false)
-            .is_err());
-        assert!(provider
-            .cleanup_disposable(&operator(), "radar", 33, true)
-            .is_err());
+        assert!(matches!(
+            provider.cleanup_disposable(&viewer, "radar", 8, false),
+            Err(ControlError::Forbidden(_))
+        ));
+        assert!(matches!(
+            provider.cleanup_disposable(&operator(), "radar", 33, true),
+            Err(ControlError::Validation(_))
+        ));
+        assert!(matches!(
+            provider.cleanup_disposable(&operator(), "radar", 8, true),
+            Err(ControlError::EngineBusy)
+        ));
     }
 
     #[test]

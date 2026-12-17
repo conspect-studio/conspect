@@ -416,14 +416,10 @@ pub struct ReclaimProtection {
 /// Dry-run or execute result for one exact owner/fill object.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct CleanupReport {
-    /// Current committed and reserved bytes.
+    /// Current bytes in the authorized owner/fill object.
     pub used_bytes: u64,
-    /// Physical files in use.
+    /// Physical files in the authorized owner/fill object.
     pub used_files: usize,
-    /// Byte ceiling.
-    pub byte_limit: u64,
-    /// File-count ceiling.
-    pub file_limit: usize,
     /// Artifact IDs selected for this bounded operation.
     pub candidates: Vec<String>,
     /// Bytes selected for removal.
@@ -1586,12 +1582,15 @@ fn cleanup_disposable(
         .saturating_sub(eligible.len());
     // Keep two newest across all eligible items; protected items do not count toward that floor.
     let victims: Vec<_> = eligible.into_iter().take(command.limit).collect();
-    let (used_bytes, used_files, limits) = store.quota();
+    let (used_bytes, used_files) = snapshot
+        .iter()
+        .filter(|a| a.provenance.fill == command.fill)
+        .fold((0_u64, 0_usize), |(bytes, files), a| {
+            (bytes.saturating_add(a.bytes), files.saturating_add(2))
+        });
     let mut report = CleanupReport {
         used_bytes,
         used_files,
-        byte_limit: limits.bytes,
-        file_limit: limits.count,
         candidates: victims.iter().map(|a| a.id.as_str().to_owned()).collect(),
         reclaimable_bytes: victims.iter().map(|a| a.bytes).sum(),
         protected_count,

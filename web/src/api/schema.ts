@@ -5198,6 +5198,29 @@ export interface components {
             /** @description Maximum number of candidates, from 1 through 32. */
             limit: number;
         };
+        /** @description Object-scoped cleanup report; aggregate store quota is intentionally omitted. */
+        CleanupView: {
+            /** @description Candidates selected within the requested bounded operation. */
+            candidates: string[];
+            /** @description Whether cleanup executed rather than returned a dry-run report. */
+            executed: boolean;
+            /** @description Items protected by safety fences. */
+            protected_count: number;
+            /**
+             * Format: int64
+             * @description Bytes reclaimable by this execution.
+             */
+            reclaimable_bytes: number;
+            /** @description Whether the caller should query state after an interrupted execution. */
+            uncertain: boolean;
+            /**
+             * Format: int64
+             * @description Total artifact bytes scoped to the authorized fill.
+             */
+            used_bytes: number;
+            /** @description Physical artifact files scoped to the authorized fill. */
+            used_files: number;
+        };
         /** @description `OpenAPI` mirror of [`crate::routes::tally::ClearOverrideRequest`]. */
         ClearOverrideRequestDoc: {
             /** @description The tally target whose override is cleared. */
@@ -17594,26 +17617,68 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Quota report or bounded cleanup result. */
+            /** @description Object-scoped quota report or bounded cleanup result. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["CleanupView"];
+                };
+            };
+            /** @description Invalid cleanup limit. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
             /** @description Missing or invalid credentials. */
             401: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
             /** @description Fill not authorized. */
             403: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Cleanup outcome uncertain. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid cleanup limit. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Capture service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
         };
     };
