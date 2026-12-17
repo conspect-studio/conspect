@@ -60,6 +60,10 @@ fn scene_admits_source(scene: &Layout, source: &str) -> bool {
 /// Maximum queued commands, including unresponsive data-plane scenarios.
 pub const COMMAND_CAPACITY: usize = 64;
 
+/// Maximum queued commands plus durable-intent reservations. Existing
+/// non-durable callers use queue capacity alone; durable callers reserve first.
+pub const SWITCHER_ADMISSION_CAPACITY: usize = COMMAND_CAPACITY;
+
 /// Output ticks a take may wait for its incoming source's first fresh frame
 /// before it is refused (ADR-0104). The clock never waits; the take does.
 pub const TAKE_PRIME_DEADLINE_TICKS: u64 = 50;
@@ -410,6 +414,8 @@ pub struct SwitcherOutcome {
 #[derive(Debug, Clone)]
 pub struct SwitcherControl {
     tx: mpsc::Sender<SwitcherCommand>,
+    /// Queue slots reserved by durable admission before disk commit.
+    admission: Arc<AdmissionSlots>,
     snapshots: LatestState<SwitcherSnapshot>,
     outcomes: EventStream<SwitcherOutcome>,
     scenes: LatestState<ScenePair>,
@@ -431,6 +437,39 @@ pub struct SwitcherControl {
     /// The `keyer` demand consumer set (ADR-0113 §4), installed at attach so
     /// a committed `keyer_set` republishes the fill/key leases off the clock.
     keyer_demand: Arc<std::sync::OnceLock<crate::ConsumerSet<Nv12Image>>>,
+}
+
+#[derive(Debug)]
+struct AdmissionSlots {
+    state: std::sync::Mutex<AdmissionState>,
+}
+
+#[derive(Debug, Default)]
+struct AdmissionState {
+    reserved: std::collections::HashSet<String>,
+}
+
+/// An off-clock reservation for one durable switcher operation.
+#[derive(Debug)]
+pub struct SwitcherPermit {
+    operation_id: String,
+    slots: Arc<AdmissionSlots>,
+}
+
+impl Drop for SwitcherPermit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.slots.state.lock() {
+            state.reserved.remove(&self.operation_id);
+        }
+    }
+}
+
+impl SwitcherPermit {
+    /// The operation identity whose slot this permit holds.
+    #[must_use]
+    pub fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
 }
 
 /// Actual paired-bus frame capability, published after the rendering provider
@@ -474,6 +513,9 @@ impl SwitcherControl {
         let (keyer_events, _) = event_stream(256);
         let handle = Self {
             tx,
+            admission: Arc::new(AdmissionSlots {
+                state: std::sync::Mutex::new(AdmissionState::default()),
+            }),
             snapshots,
             outcomes,
             scenes: LatestState::new(),
@@ -544,9 +586,70 @@ impl SwitcherControl {
     // mpsc `TrySendError` contract); boxing it would allocate per command
     // and change every construction site for a cold error path.
     pub fn try_send(&self, command: SwitcherCommand) -> Result<(), SwitcherCommand> {
+        let state = match self.admission.state.lock() {
+            Ok(state) => state,
+            Err(_) => return Err(command),
+        };
+        let capacity = self.tx.max_capacity();
+        let occupied = capacity.saturating_sub(self.tx.capacity());
+        if occupied.saturating_add(state.reserved.len()) >= SWITCHER_ADMISSION_CAPACITY {
+            return Err(command);
+        }
         self.tx
             .try_send(command)
             .map_err(tokio::sync::mpsc::error::TrySendError::into_inner)
+    }
+
+    /// Reserve a queue slot before durable storage work. This method is
+    /// control-plane only and never waits; the permit must be consumed by
+    /// `try_send_reserved` or dropped.
+    pub fn reserve(&self, operation_id: &str) -> Result<SwitcherPermit, ()> {
+        let mut state = self.admission.state.lock().map_err(|_| ())?;
+        let capacity = self.tx.max_capacity();
+        if state.reserved.contains(operation_id) {
+            return Err(());
+        }
+        let occupied = capacity.saturating_sub(self.tx.capacity());
+        if state.reserved.len().saturating_add(occupied) >= SWITCHER_ADMISSION_CAPACITY {
+            return Err(());
+        }
+        state.reserved.insert(operation_id.to_owned());
+        Ok(SwitcherPermit {
+            operation_id: operation_id.to_owned(),
+            slots: Arc::clone(&self.admission),
+        })
+    }
+
+    /// Submit with a pre-reserved durable slot so concurrent admissions cannot
+    /// consume capacity promised to a durable command.
+    #[allow(clippy::result_large_err)]
+    pub fn try_send_reserved(
+        &self,
+        permit: SwitcherPermit,
+        command: SwitcherCommand,
+    ) -> Result<(), SwitcherCommand> {
+        if permit.operation_id != command.operation_id {
+            return Err(command);
+        }
+        let mut state = match self.admission.state.lock() {
+            Ok(state) => state,
+            Err(_) => return Err(command),
+        };
+        if !state.reserved.remove(&permit.operation_id) {
+            return Err(command);
+        }
+        match self.tx.try_send(command) {
+            Ok(()) => {
+                drop(state);
+                drop(permit);
+                Ok(())
+            }
+            Err(error) => {
+                state.reserved.insert(permit.operation_id.clone());
+                drop(state);
+                Err(error.into_inner())
+            }
+        }
     }
 
     /// Whether the engine side of the mailbox is gone (the run ended): no
@@ -2569,6 +2672,36 @@ mod tests {
             layout_revision,
             member_revisions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn durable_reservations_share_the_bounded_mailbox_capacity() {
+        let (handle, _driver) = SwitcherControl::new(SwitcherState::new(
+            SourceRef::new("a"),
+            SourceRef::new("b"),
+            vec![],
+        ));
+        let permits: Vec<_> = (0..COMMAND_CAPACITY)
+            .map(|n| handle.reserve(&format!("durable-{n}")).expect("bounded permit"))
+            .collect();
+        assert!(handle.reserve("overflow").is_err());
+        let unsent = SwitcherCommand::new("legacy", 1, SwitcherVerb::Cut);
+        assert!(handle.try_send(unsent).is_err());
+        drop(permits);
+        assert!(handle.reserve("released").is_ok());
+    }
+
+    #[test]
+    fn reserved_submit_consumes_its_slot_once() {
+        let (handle, _driver) = SwitcherControl::new(SwitcherState::new(
+            SourceRef::new("a"),
+            SourceRef::new("b"),
+            vec![],
+        ));
+        let permit = handle.reserve("durable-1").unwrap();
+        let command = SwitcherCommand::new("durable-1", 1, SwitcherVerb::Cut);
+        handle.try_send_reserved(permit, command).unwrap();
+        assert!(handle.reserve("durable-1").is_ok());
     }
 
     #[test]
