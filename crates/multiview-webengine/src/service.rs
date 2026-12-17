@@ -1611,12 +1611,14 @@ fn cleanup_disposable(
     let refs = protection.artifacts.clone();
     let owner = command.owner.clone();
     let victim_ids = victims.iter().map(|a| a.id.clone()).collect::<Vec<_>>();
-    journal.update(|doc| {
-        for id in &ids {
-            doc.settled_disposable_previews.remove(id);
-        }
-        doc.jobs.retain(|j| !jobs.contains(&j.id));
-    }).map_err(cleanup_uncertain)?;
+    journal
+        .update(|doc| {
+            for id in &ids {
+                doc.settled_disposable_previews.remove(id);
+            }
+            doc.jobs.retain(|j| !jobs.contains(&j.id));
+        })
+        .map_err(cleanup_uncertain)?;
     drop(journal);
     {
         let mut shared = lock(inner);
