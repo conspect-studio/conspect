@@ -109,6 +109,19 @@ After specializing exact full-frame 2:1 NV12 reduction, three repeats of the sam
 
 The specialization walks adjacent rows and preserves the scalar integer floor of four luma samples and the nearest interleaved chroma pair. Partial buffers, crops, offsets, padding between rows and other ratios use the scalar path. Scalar parity is tested separately from shared-versus-isolated equality. The outliers remain in the data; these short runs are not a deadline guarantee.
 
+### UHD AVC → HD HEVC transfer witness
+
+Run `CONSPECT_TEST_UHD_CUDA_ORDINAL=0 cargo test --locked -p multiview-ffmpeg --features ffmpeg,cuda --test hwdecode_fallback paired_uhd_avc_to_hd_hevc_hardware_witness -- --nocapture` per GPU with an NVENC-capable `ffmpeg` CLI on PATH. Filter to this test because transfer counters are process-wide. Generate a one-second 3840×2160 AVC `testsrc2` clip at 25 fps on that card. In each trial use CUVID resize to 1920×1080 NV12 and HEVC NVENC at 6 Mbit/s. Compare all-host upload with direct same-context surface submission except one deliberate host fallback. Repeat in reverse order. Assert 25 frames, packet PTS 0–24, byte-exact payload equality within each pair, and transfer counts through drain.
+
+On mda001, both orders on both cards reduced accounted host-to-device payload from 77,760,000 to 3,110,400 bytes per trial (24 direct submissions, 96% fewer upload bytes). **Both paths still downloaded 77,760,000 bytes** for the host store. Total accounted payload fell 48%, not 96%. These are wrapper transfer counts, not PCIe hardware counters.
+
+| GPU | Baseline ms (first, last) | Direct ms (second, third) | HEVC bytes per trial |
+| --- | ---: | ---: | ---: |
+| RTX 4060 | 186.58, 205.74 | 180.23, 188.19 | 1,015,274 |
+| Quadro P2000 | 202.83, 228.59 | 198.32, 201.53 | 1,014,171 |
+
+Unpaced wall times include encoder opening, input reads, decode, submission, payload collection and drain, not fixture creation or opening the decoder. These short samples on a shared host do not prove a speedup, a deadline, simultaneous layout reuse or full application residency. The production service stayed active with unchanged PID and no restarts; the trial did not deploy or reconfigure it.
+
 ## Proof before release
 
 On clean EOF only, close live video inputs and drain their generation-checked tail events before draining base windows. Retain dispatcher bindings until those base windows close. Budget one shared routing shutdown grace, never a timeout per key; a worker that exceeds it is isolated rather than delaying healthy sinks indefinitely. This is not a per-tick wait. Verify exact packet indices on both a still-routed output and its Program sibling through the final tick.
