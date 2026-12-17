@@ -168,7 +168,7 @@ rumqttc = { version = "0.25.1", default-features = false, optional = true }
 # awaits concurrently across every browse channel, so no service type can
 # starve another and the daemon's bounded blocking send never wedges on an
 # undrained channel.
-mdns-sd = { version = "0.22.0", default-features = false, features = [
+mdns-sd = { version = "0.23.0", default-features = false, features = [
     "async",
 ], optional = true }
 serde_path_to_error = "0.1"
