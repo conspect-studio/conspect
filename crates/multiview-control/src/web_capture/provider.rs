@@ -935,18 +935,18 @@ mod cadence_tests {
             provider.cleanup_disposable(&operator(), "radar", 33, true),
             Err(ControlError::Validation(_))
         ));
-        assert_eq!(
+        assert!(matches!(
             super::map_cleanup_error(std::io::Error::from(std::io::ErrorKind::StorageFull)),
             ControlError::EngineBusy
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             super::map_cleanup_error(std::io::Error::other("cleanup changed state")),
             ControlError::CaptureOutcomeUncertain
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             super::map_cleanup_error(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
             ControlError::EngineBusy
-        );
+        ));
     }
 
     #[test]
