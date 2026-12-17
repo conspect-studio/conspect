@@ -128,16 +128,44 @@ impl OutputRouteRequest {
     }
 }
 
+/// Requested clean history, not incremental memory or a reservation. Counts
+/// each requested layout once regardless of the number of outputs or taps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FrameStoreCost {
+    /// Requested payload including writer spares. Excludes unrequested layouts.
+    pub bytes: usize,
+    /// Peak overlap with live work fits the worker at plan time.
+    pub fits: bool,
+}
+
+pub(super) const HISTORY_REFUSAL:&str="Not enough shared frame store for delayed layout video. Reduce the delay or retry after pending routes settle.";
+
+pub(super) fn history_cost(
+    control: &crate::output_routing::OutputRoutingControl,
+    layout: Option<&LayoutBody>,
+) -> Option<FrameStoreCost> {
+    let layout = &layout?.0;
+    let bytes = layout.feedback.as_ref()?.bytes;
+    Some(FrameStoreCost {
+        bytes,
+        fits: control.routing.history_take_fits(&[(&layout.id, bytes)]),
+    })
+}
+
 /// The cost of an output take (§6.2, §6.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct OutputPlanCost {
+    /// Shared frame store required by a delayed layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<FrameStoreCost>,
     /// `0` when an existing encoder carries the feed, `1` for a new one.
     pub new_encoders: u8,
     /// `"N of M in use"` — whole-system principals only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder_sessions: Option<String>,
-    /// Whether the take fits the encoder budget now.
+    /// Whether the take fits the encoder and frame-store budgets now.
     pub fits: bool,
     /// `1` when the take changes the output's audio and the output has no
     /// private audio bus yet (+1 transient CPU AAC encode), else `0`.
@@ -158,13 +186,28 @@ pub struct OutputPlanCost {
     pub follow_audio: Option<String>,
 }
 
+impl OutputPlanCost {
+    fn idle() -> Self {
+        Self {
+            history: None,
+            new_encoders: 0,
+            encoder_sessions: None,
+            fits: true,
+            audio_encoders: 0,
+            audio_cost: None,
+            new_aux_canvases: 0,
+            follow_audio: None,
+        }
+    }
+}
+
 /// A typed plan refusal (RFC 9457 `type` suffix + operator text).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct OutputPlanRefusal {
     /// `capacity` | `unknown-feed` | `switcher-required` |
     /// `output-kind-unroutable` | `audio-unsupported` | `layout-not-admissible`
-    /// | `aux-capacity`.
+    /// | `aux-capacity` | `frame-store-capacity`.
     #[serde(rename = "type")]
     pub kind: String,
     /// Operator-facing text (never names an encoder group).
@@ -256,6 +299,7 @@ pub(crate) fn authorize_video_feed(
     match feed {
         VideoFeed::Source(id) => crate::auth::authorize_object(principal, id),
         VideoFeed::Layout(id) => authorize_layout_feed(principal, id, layout),
+        VideoFeed::Cell(address) => authorize_layout_feed(principal, &address.layout, layout),
         VideoFeed::Bus(_) => authorize_bus(principal),
         _ => Err(ControlError::Forbidden("unsupported feed kind".to_owned())),
     }
@@ -368,10 +412,12 @@ const NO_TRACKS: &str = "This output's transport cannot select a discrete audio 
 /// track, `audio-unsupported` 409 for a transport without tracks), with its
 /// plan refusal twin. Track inputs are authorized earlier, by
 /// [`authorize_track_inputs`].
-fn resolve_audio(
+pub(super) fn resolve_audio(
     state: &AppState,
+    principal: &Principal,
     output: &multiview_config::Output,
     audio: &AudioFeed,
+    track_owner: Option<&str>,
 ) -> ControlResult<Result<RoutedAudio, (Response, OutputPlanRefusal)>> {
     let refused = |status: u16, kind: &str, detail: &str| {
         Ok(Err((
@@ -397,9 +443,16 @@ fn resolve_audio(
                 return refused(422, "audio-unsupported", ONE_TRACK);
             };
             let config = desired(state)?;
-            let Some(input) = track_input(&config, name) else {
+            // A typed discrete address pins the authorized input. Check the
+            // same snapshot that supplies the engine request, not a preflight
+            // lookup: a concurrent remap must not redirect an old address.
+            let Some(input) = track_input(&config, name)
+                .filter(|input| track_owner.is_none_or(|owner| owner == input))
+            else {
                 return refused(422, "unknown-feed", "the audio track does not exist");
             };
+            // Legacy name-only requests can race a config edit after preflight.
+            crate::auth::authorize_object(principal, &input)?;
             if output.audio_capability().delivery == multiview_config::TrackDelivery::None {
                 return refused(409, "audio-unsupported", NO_TRACKS);
             }
@@ -524,7 +577,9 @@ pub(crate) async fn read_feed_layout(
     feed: Option<&VideoFeed>,
 ) -> ControlResult<Option<LayoutRead>> {
     match feed {
-        Some(VideoFeed::Layout(id)) => {
+        Some(
+            VideoFeed::Layout(id) | VideoFeed::Cell(multiview_config::CellFeed { layout: id, .. }),
+        ) => {
             crate::auth::authorize_object(principal, id)?;
             Ok(Some(read_layout(state, id).await?))
         }
@@ -566,7 +621,7 @@ fn resolve_layout(
     // 422 detail reaches a principal who may not read every bound source.
     authorize_document_closure(principal, body)?;
     let resolved =
-        match crate::command::resolve_layout_document(id, body, state.running_canvas.as_ref()) {
+        match crate::command::resolve_routed_document(id, body, state.running_canvas.as_ref()) {
             Ok(resolved) => resolved,
             Err(ControlError::Validation(detail)) => {
                 return Ok(Err((422, "layout-not-admissible", detail)));
@@ -576,14 +631,7 @@ fn resolve_layout(
     authorize_layout_sources(principal, &resolved.solved)?;
     // The revision of the request's one read, taken before that read (#306).
     let revision = read.map_or(0, |r| r.revision);
-    let routed = RoutedLayout {
-        id: id.to_owned(),
-        slates: resolved.document.cell_slates(),
-        audio: resolved.document.audio.clone(),
-        overlays: resolved.document.overlays,
-        layout: resolved.solved,
-        revision,
-    };
+    let routed = routed_body(id, resolved, revision)?;
     if !routed.integer_drawable() {
         return Ok(Err((
             422,
@@ -594,6 +642,36 @@ fn resolve_layout(
         )));
     }
     Ok(Ok(routed))
+}
+
+// solve_named validates unique cell IDs and preserves declaration order.
+fn routed_body(
+    id: &str,
+    resolved: crate::command::ResolvedLayout,
+    revision: u64,
+) -> ControlResult<RoutedLayout> {
+    let cell_indices = resolved
+        .document
+        .cell_ids()
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, id)| id.map(|id| (id, index)))
+        .collect();
+    Ok(RoutedLayout {
+        id: id.to_owned(),
+        cell_indices,
+        feedback: resolved
+            .document
+            .feedback_plan()
+            .map_err(|e| ControlError::Validation(e.to_string()))?
+            .map(std::sync::Arc::new),
+        sampling: resolved.document.routed_sampling,
+        slates: resolved.document.cell_slates(),
+        audio: resolved.document.audio.clone(),
+        overlays: resolved.document.overlays,
+        layout: resolved.solved,
+        revision,
+    })
 }
 
 /// The 422 kind and detail of a layout that is not admissible as an M/E
@@ -633,6 +711,11 @@ pub(crate) fn resolve_me_layout(
             "the layout does not exist".to_owned(),
         )),
         Err(refusal) => Err(refusal),
+        Ok(routed) if routed.feedback.is_some() => Err((
+            422,
+            "layout-not-admissible",
+            "clean feedback requires a routed output, not an M/E source".into(),
+        )),
         Ok(routed) if binds_layout_or_bus(&routed.layout) => {
             Err((422, "layout-not-admissible", ME_NESTED_DETAIL.to_owned()))
         }
@@ -661,14 +744,8 @@ pub(crate) fn resolve_me_layout_body(
             ControlError::Validation(detail) => detail,
             other => other.to_string(),
         })?;
-    let routed = RoutedLayout {
-        id: id.to_owned(),
-        slates: resolved.document.cell_slates(),
-        audio: resolved.document.audio.clone(),
-        overlays: resolved.document.overlays,
-        layout: resolved.solved,
-        revision: crate::output_routing::next_layout_revision(),
-    };
+    let routed = routed_body(id, resolved, crate::output_routing::next_layout_revision())
+        .map_err(|e| e.to_string())?;
     if !routed.integer_drawable() {
         return Err(
             "this layout has a translucent cell; an M/E layout source draws opaque cells \
@@ -682,8 +759,11 @@ pub(crate) fn resolve_me_layout_body(
     Ok(LayoutBody(std::sync::Arc::new(routed)))
 }
 
-/// The outputs (config ids) whose live feed or pending take is layout `id`.
-fn outputs_on_layout(state: &AppState, id: &str) -> Vec<String> {
+/// The affected ends, including a pending take not yet carrying pictures.
+fn outputs_on_layout(
+    state: &AppState,
+    id: &str,
+) -> Vec<(String, Option<multiview_config::CellFeed>)> {
     let bus = RoutedFeed::Layout(id.to_owned()).bus_name();
     let Some(live) = state
         .output_routing
@@ -692,15 +772,28 @@ fn outputs_on_layout(state: &AppState, id: &str) -> Vec<String> {
     else {
         return Vec::new();
     };
-    let mut outputs: Vec<String> = live
-        .outputs
-        .iter()
-        .filter(|(_, o)| o.bus == bus || o.pending.as_ref().is_some_and(|(p, _)| *p == bus))
-        .map(|(output, _)| output.clone())
-        .collect();
-    outputs.sort_unstable();
+    let mut outputs = Vec::new();
+    for (output, route) in &live.outputs {
+        let next = route
+            .pending
+            .as_ref()
+            .map(|(p, _)| p)
+            .filter(|p| **p != route.bus);
+        for name in std::iter::once(&route.bus).chain(next) {
+            if *name == bus {
+                outputs.push((output.clone(), None));
+            } else if let Some(address) =
+                multiview_config::CellFeed::from_bus_name(name).filter(|a| a.layout == id)
+            {
+                outputs.push((output.clone(), Some(address)));
+            }
+        }
+    }
+    outputs.sort_by(|a, b| a.0.cmp(&b.0));
     outputs
 }
+
+pub(crate) type CellEnds = std::collections::HashSet<(String, multiview_config::CellFeed)>;
 
 /// §6.3 "the rule is checked on every change": an edit of a layout that is
 /// on air (or pending) on any output needs Write on each such output and
@@ -714,10 +807,21 @@ pub(crate) fn authorize_routed_layout_edit(
     principal: &Principal,
     id: &str,
     body: Option<&serde_json::Value>,
-) -> ControlResult<()> {
-    let outputs = outputs_on_layout(state, id);
+) -> ControlResult<CellEnds> {
+    let mut outputs = outputs_on_layout(state, id);
+    // A saved cell can feed a destination on restart even if the engine is
+    // stopped, still priming, or temporarily showing another picture.
+    if let Some(desired) = super::authoritative_layouts(state)? {
+        for xp in desired.config.output_feeds() {
+            if let VideoFeed::Cell(address) = xp.effective_video() {
+                if address.layout == id {
+                    outputs.push((xp.output, Some(address)));
+                }
+            }
+        }
+    }
     if outputs.is_empty() {
-        return Ok(());
+        return Ok(CellEnds::new());
     }
     let forbidden = || {
         ControlError::Forbidden(
@@ -726,7 +830,7 @@ pub(crate) fn authorize_routed_layout_edit(
                 .to_owned(),
         )
     };
-    let writable = outputs.iter().all(|output| {
+    let writable = outputs.iter().all(|(output, _)| {
         crate::routes::routing::api_id_of(state, output)
             .is_some_and(|api| authorize_output_end(principal, &api).is_ok())
     });
@@ -745,7 +849,10 @@ pub(crate) fn authorize_routed_layout_edit(
             return Err(forbidden());
         }
     }
-    Ok(())
+    Ok(outputs
+        .into_iter()
+        .filter_map(|(output, cell)| Some((output, cell?)))
+        .collect())
 }
 
 /// After a committed layout edit (`body: Some`) or delete (`None`): tell the
@@ -755,52 +862,83 @@ pub(crate) fn authorize_routed_layout_edit(
 /// ignores a layout it does not route. An edited body that no longer routes
 /// (another canvas, a translucent cell, a bad audio source) is a removal.
 /// Non-blocking and coalesced per layout on the engine side.
-pub(crate) fn notify_layout_change(state: &AppState, id: &str, body: Option<&serde_json::Value>) {
+pub(crate) fn notify_layout_change(
+    state: &AppState,
+    id: &str,
+    body: Option<&serde_json::Value>,
+    authorized: &CellEnds,
+) {
     let Some(control) = state.output_routing.as_ref() else {
         return;
     };
     let actor = "layout-change";
+    let revision = crate::output_routing::next_layout_revision();
     let resolved = body.and_then(|body| {
         let resolved =
-            crate::command::resolve_layout_document(id, body, state.running_canvas.as_ref())
+            crate::command::resolve_routed_document(id, body, state.running_canvas.as_ref())
                 .ok()?;
-        let routed = RoutedLayout {
-            id: id.to_owned(),
-            slates: resolved.document.cell_slates(),
-            audio: resolved.document.audio.clone(),
-            overlays: resolved.document.overlays,
-            layout: resolved.solved,
-            revision: crate::output_routing::next_layout_revision(),
-        };
+        let routed = routed_body(id, resolved, revision).ok()?;
         routed
             .integer_drawable()
             .then(|| LayoutBody(std::sync::Arc::new(routed)))
     });
     // ABUSE-1: an output on this layout now carries the new body (or falls
     // back to Program): re-check its cast tokens before the engine hears.
-    for output in outputs_on_layout(state, id) {
-        match &resolved {
-            Some(body) => crate::cast_streams::reauth::before_change(
-                state,
-                &output,
-                None,
-                Some(&RoutedFeed::Layout(id.to_owned())),
-                Some(body.0.as_ref()),
-                None,
-                actor,
-            ),
-            None => crate::cast_streams::reauth::before_change(
-                state,
-                &output,
-                None,
-                Some(&RoutedFeed::Program),
-                None,
-                None,
-                actor,
-            ),
+    let mut cells = Vec::new();
+    // A pre-placement tap needs neither a drawable wall nor its audio.
+    // Index once for the whole edit and check owners against accepted inputs.
+    let doc = body
+        .filter(|_| !authorized.is_empty())
+        .and_then(|b| multiview_config::LayoutDocument::from_body(b).ok());
+    let bindings = doc.as_ref().and_then(|d| d.binding_index().ok());
+    let config = bindings.as_ref().and_then(|_| desired(state).ok());
+    for (output, cell) in outputs_on_layout(state, id) {
+        let layout = resolved.as_ref().map(|body| body.0.as_ref());
+        let video = match cell {
+            Some(address) => {
+                if !authorized.contains(&(output.clone(), address.clone())) {
+                    crate::cast_streams::reauth::unresolved_cell(state, &output, actor);
+                    continue;
+                }
+                let Some(input) = bindings
+                    .as_ref()
+                    .and_then(|b| b.get(address.cell.as_str()).copied().flatten())
+                    .filter(|input| {
+                        !input.starts_with("layout:")
+                            && !input.starts_with("bus:")
+                            && config
+                                .as_ref()
+                                .is_some_and(|c| c.sources.iter().any(|s| s.id == *input))
+                    })
+                else {
+                    crate::cast_streams::reauth::unresolved_cell(state, &output, actor);
+                    continue;
+                };
+                let binding = crate::output_routing::CellBinding {
+                    address: std::sync::Arc::new(address),
+                    input: input.to_owned(),
+                    revision,
+                };
+                cells.push((output.clone(), binding.clone()));
+                RoutedFeed::Cell(binding)
+            }
+            None if layout.is_some() => RoutedFeed::Layout(id.to_owned()),
+            None => RoutedFeed::Program,
         };
+        crate::cast_streams::reauth::before_change(
+            state,
+            &output,
+            None,
+            Some(&video),
+            layout,
+            None,
+            actor,
+        );
     }
-    if !control.routing.layout_changed(id, resolved) {
+    if !control
+        .routing
+        .layout_changed_with_cells(id, resolved, cells)
+    {
         tracing::warn!(layout = %id, "output routing: a layout change was not delivered to the engine; outputs on it keep their picture until a re-take");
     }
 }
@@ -833,9 +971,10 @@ fn authorize_document_closure(
         return Err(closure_forbidden());
     };
     let readable = document
-        .cells
-        .iter()
-        .filter_map(|cell| cell.source.input_id.as_deref())
+        .binding_index()
+        .map_err(|_| closure_forbidden())?
+        .into_values()
+        .flatten()
         .all(|source| crate::auth::authorize_object(principal, source).is_ok());
     if readable {
         Ok(())
@@ -879,6 +1018,48 @@ fn closure_forbidden() -> ControlError {
     ControlError::Forbidden("not authorized for every source this layout shows".to_owned())
 }
 
+/// A cell tap precedes placement, opacity and wall audio. Its owner is
+/// frozen from the exact same read as the full layout authorization.
+fn resolve_cell(
+    state: &AppState,
+    principal: &Principal,
+    address: &multiview_config::CellFeed,
+    read: Option<&LayoutRead>,
+) -> ControlResult<Result<(RoutedFeed, Option<LayoutBody>), FeedRefusal>> {
+    authorize_layout_feed(principal, &address.layout, read)?;
+    let unavailable = || {
+        Err((
+            422,
+            "unknown-feed",
+            "unavailable layout cell input".to_owned(),
+        ))
+    };
+    let Some(read) = read.filter(|r| r.id == address.layout && r.revision != 0) else {
+        return Ok(unavailable());
+    };
+    let Some(document) = read
+        .body
+        .as_ref()
+        .and_then(|b| multiview_config::LayoutDocument::from_body(b).ok())
+    else {
+        return Ok(unavailable());
+    };
+    let Ok(input) = address.resolve(&read.id, &document) else {
+        return Ok(unavailable());
+    };
+    if input.starts_with("layout:") || input.starts_with("bus:") || !source_exists(state, input)? {
+        return Ok(unavailable());
+    }
+    Ok(Ok((
+        RoutedFeed::Cell(crate::output_routing::CellBinding {
+            address: std::sync::Arc::new(address.clone()),
+            input: input.to_owned(),
+            revision: read.revision,
+        }),
+        None,
+    )))
+}
+
 /// The video feed as a routed feed (and, for a layout, its resolved body and
 /// its source closure authorized, §6.3), after existence checks: `Err` is the
 /// typed refusal. Shared by the alias, `/patch` output crosspoints and their
@@ -889,6 +1070,9 @@ pub(crate) fn resolve_feed(
     feed: &VideoFeed,
     layout: Option<&LayoutRead>,
 ) -> ControlResult<Result<(RoutedFeed, Option<LayoutBody>), FeedRefusal>> {
+    if let VideoFeed::Cell(address) = feed {
+        return resolve_cell(state, principal, address, layout);
+    }
     let Some(routed) = RoutedFeed::of(feed) else {
         return Ok(Err((
             422,
@@ -932,7 +1116,7 @@ fn layout_follow_audio(audio: &multiview_config::LayoutAudio) -> &'static str {
 /// The audio a video feed carries when the output's audio follows (§5.1).
 fn follow_audio(feed: &RoutedFeed) -> &'static str {
     match feed {
-        RoutedFeed::Source(_) => "source",
+        RoutedFeed::Source(_) | RoutedFeed::Cell(_) => "source",
         RoutedFeed::Preview => "preview",
         RoutedFeed::Program | RoutedFeed::Clean | RoutedFeed::Layout(_) => "program",
     }
@@ -975,15 +1159,7 @@ pub(crate) async fn plan_output(
     };
     let config_id = output.id();
     let mut refusals = Vec::new();
-    let mut cost = OutputPlanCost {
-        new_encoders: 0,
-        encoder_sessions: None,
-        fits: true,
-        audio_encoders: 0,
-        audio_cost: None,
-        new_aux_canvases: 0,
-        follow_audio: None,
-    };
+    let mut cost = OutputPlanCost::idle();
     let mut routed_video = None;
     let mut routed_layout: Option<LayoutBody> = None;
     if let Some(feed) = video {
@@ -1008,6 +1184,14 @@ pub(crate) async fn plan_output(
                 if let (Some(body), Some(_)) = (&layout, &cost.follow_audio) {
                     cost.follow_audio = Some(layout_follow_audio(&body.0.audio).to_owned());
                 }
+                cost.history = history_cost(control, layout.as_ref());
+                if cost.history.is_some_and(|h| !h.fits) {
+                    cost.fits = false;
+                    refusals.push(OutputPlanRefusal {
+                        kind: "frame-store-capacity".into(),
+                        detail: HISTORY_REFUSAL.into(),
+                    });
+                }
                 routed_layout = layout;
                 routed_video = Some(feed);
             }
@@ -1015,7 +1199,7 @@ pub(crate) async fn plan_output(
     }
     let routed_audio = match &req.audio {
         None => None,
-        Some(audio) => match resolve_audio(state, &output, audio)? {
+        Some(audio) => match resolve_audio(state, principal, &output, audio, None)? {
             Ok(audio) => Some(audio),
             Err((_, refusal)) => {
                 refusals.push(refusal);
@@ -1322,7 +1506,7 @@ pub(crate) async fn take_output_as(
         idem,
         &output,
         video,
-        req.audio.as_ref(),
+        (req.audio.as_ref(), None),
         layout.as_ref(),
     )? {
         SlotTake::Accepted(op) => op,
@@ -1372,7 +1556,7 @@ pub(crate) fn take_output_slot0(
     idem: &IdempotencyKey,
     output_id: &str,
     video: Option<&VideoFeed>,
-    audio: Option<&AudioFeed>,
+    selection: (Option<&AudioFeed>, Option<&str>),
     layout: Option<&LayoutRead>,
 ) -> ControlResult<SlotTake> {
     let Some(control) = state.output_routing.clone() else {
@@ -1383,7 +1567,7 @@ pub(crate) fn take_output_slot0(
     // re-authorized under current grants (the closure from the request's one
     // pre-read layout); a different body is refused, nothing enqueued.
     if let Some(replay) = replay_slot0(
-        state, principal, &control, &key, output_id, video, audio, layout,
+        state, principal, &control, &key, output_id, video, selection, layout,
     )? {
         return Ok(SlotTake::Replay(replay));
     }
@@ -1410,9 +1594,9 @@ pub(crate) fn take_output_slot0(
             }
         },
     };
-    let audio = match audio {
+    let audio = match selection.0 {
         None => None,
-        Some(audio) => match resolve_audio(state, &output, audio)? {
+        Some(audio) => match resolve_audio(state, principal, &output, audio, selection.1)? {
             Ok(audio) => Some(audio),
             Err((response, _)) => return Ok(SlotTake::Refused(response)),
         },
@@ -1528,19 +1712,23 @@ fn replay_slot0(
     key: &str,
     output_id: &str,
     video: Option<&VideoFeed>,
-    audio: Option<&AudioFeed>,
+    selection: (Option<&AudioFeed>, Option<&str>),
     layout: Option<&LayoutRead>,
 ) -> ControlResult<Option<TakeReplay>> {
     let Some((replay, recorded)) = control.replay_with_take(key) else {
         return Ok(None);
     };
-    if !same_take(state, &recorded, output_id, video, audio)? {
+    if !same_take(state, principal, &recorded, output_id, video, selection)? {
         return Err(key_reused());
     }
     // The recorded feed equals this request's (`same_take`), so the
     // request's one pre-read layout is the recorded layout's body (T-I1).
     if let Some(RoutedFeed::Layout(id)) = &recorded.feed {
         authorize_layout_closure(principal, id, layout)?;
+    }
+    if let Some(RoutedFeed::Cell(binding)) = &recorded.feed {
+        authorize_layout_feed(principal, &binding.address.layout, layout)?;
+        crate::auth::authorize_object(principal, &binding.input)?;
     }
     Ok(Some(replay))
 }
@@ -1556,29 +1744,26 @@ pub(crate) fn key_reused() -> ControlError {
 /// resolve is not the same take.
 fn same_take(
     state: &AppState,
+    principal: &Principal,
     recorded: &PendingTake,
     output_id: &str,
     video: Option<&VideoFeed>,
-    audio: Option<&AudioFeed>,
+    selection: (Option<&AudioFeed>, Option<&str>),
 ) -> ControlResult<bool> {
     if recorded.api_id != output_id {
         return Ok(false);
     }
-    let feed = video.map(RoutedFeed::of);
-    let same_video = match (feed, &recorded.feed) {
-        (None, None) => true,
-        (Some(Some(feed)), Some(recorded)) => feed == *recorded,
-        _ => false,
-    };
+    // Idempotency compares operator intent, not a later resolution of the
+    // same address. The recorded owner is separately reauthorized above.
+    let same_video = video == recorded.feed.as_ref().map(RoutedFeed::video_feed).as_ref();
     if !same_video {
         return Ok(false);
     }
-    Ok(match (audio, &recorded.audio) {
+    Ok(match (selection.0, &recorded.audio) {
         (None, None) => true,
         (Some(audio), Some(recorded)) => match output_of(state, output_id)? {
-            Some(output) => {
-                resolve_audio(state, &output, audio)?.is_ok_and(|resolved| resolved == *recorded)
-            }
+            Some(output) => resolve_audio(state, principal, &output, audio, selection.1)?
+                .is_ok_and(|resolved| resolved == *recorded),
             None => false,
         },
         _ => false,

@@ -57,9 +57,12 @@ use crate::state::AppState;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct SetCost {
+    /// Deduplicated frame-store requirements across all requested walls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<super::output_routing::FrameStoreCost>,
     /// New encoder sessions the whole set opens.
     pub new_encoders: usize,
-    /// Whether that delta fits the caller's cap and the global sessions now.
+    /// Whether that delta and the requested shared frame stores fit now.
     pub fits: bool,
 }
 
@@ -219,6 +222,7 @@ fn shape_set(req: &PatchRequest) -> Result<Shaped, Box<Response>> {
 fn layout_for<'a>(video: &VideoFeed, layouts: &'a [LayoutRead]) -> Option<&'a LayoutRead> {
     match video {
         VideoFeed::Layout(id) => layouts.iter().find(|l| l.id == *id),
+        VideoFeed::Cell(address) => layouts.iter().find(|l| l.id == address.layout),
         _ => None,
     }
 }
@@ -303,20 +307,27 @@ pub(crate) fn plan_set(
         );
     }
     let mut encoders: Vec<String> = Vec::new();
+    let mut writers = std::collections::BTreeMap::new();
     let mut global = None;
     for (sub, patch) in &shaped.outputs {
-        let layout = layout_for(&patch.video, layouts);
-        let plan = match super::patch_output::plan(state, principal, sub, patch, layout)? {
+        let layout = patch.video.as_ref().and_then(|v| layout_for(v, layouts));
+        let slot = match super::patch_output::plan(state, principal, sub, patch, layout)? {
             Ok(plan) => plan,
             Err(response) => return Ok(response),
         };
+        let plan = slot.plan;
         can_take &= plan.can_take;
         for (xp, member) in sub.crosspoints.iter().zip(&plan.crosspoints) {
+            if let (Some(RoutedFeed::Layout(id)), Some(history)) =
+                (&slot.feed, member.cost.as_ref().and_then(|c| c.history))
+            {
+                writers.insert(id.clone(), history.bytes);
+            }
             if let Some(cost) = member.cost.as_ref().filter(|c| c.new_encoders == 1) {
-                let feed = RoutedFeed::of(&patch.video);
+                let feed = slot.feed.as_ref();
                 let output = output_of(state, &patch.output)?;
                 if let (Some(feed), Some(output)) = (feed, output) {
-                    let key = encoder_key(state, &output.id(), &feed);
+                    let key = encoder_key(state, &output.id(), feed);
                     if !encoders.contains(&key) {
                         encoders.push(key);
                     }
@@ -332,7 +343,8 @@ pub(crate) fn plan_set(
         }
     }
     let delta = encoders.len();
-    let fits = delta_fits(state, principal, delta, global);
+    let history = set_history(state, &writers);
+    let fits = delta_fits(state, principal, delta, global) && history.is_none_or(|h| h.fits);
     can_take &= fits;
     // Request order.
     let mut crosspoints = Vec::with_capacity(req.crosspoints.len());
@@ -350,12 +362,33 @@ pub(crate) fn plan_set(
                 can_take,
             },
             set: SetCost {
+                history,
                 new_encoders: delta,
                 fits,
             },
         }),
     )
         .into_response())
+}
+
+fn set_history(
+    state: &AppState,
+    writers: &std::collections::BTreeMap<String, usize>,
+) -> Option<super::output_routing::FrameStoreCost> {
+    if writers.is_empty() {
+        return None;
+    }
+    let requested: Vec<_> = writers
+        .iter()
+        .map(|(id, bytes)| (id.as_str(), *bytes))
+        .collect();
+    Some(super::output_routing::FrameStoreCost {
+        bytes: writers.values().copied().fold(0, usize::saturating_add),
+        fits: state
+            .output_routing
+            .as_ref()
+            .is_some_and(|c| c.routing.history_take_fits(&requested)),
+    })
 }
 
 fn same_xp(a: &PatchCrosspoint, b: &PatchCrosspoint) -> bool {
@@ -383,9 +416,9 @@ fn live_sessions(state: &AppState) -> Option<(usize, usize)> {
 struct ReadyOutput {
     api_id: String,
     config_id: String,
-    feed: RoutedFeed,
+    feed: Option<RoutedFeed>,
     layout: Option<LayoutBody>,
-    audio_follow: bool,
+    audio: Option<RoutedAudio>,
     new_encoder: Option<String>,
 }
 
@@ -409,23 +442,43 @@ fn ready_output(
         });
     };
     let config_id = output.id();
-    let (feed, layout) = match resolve_feed(
-        state,
-        principal,
-        &patch.video,
-        layout_for(&patch.video, layouts),
-    )? {
-        Ok(found) => found,
-        Err((status, kind, detail)) => {
-            return Ok(Err(refusal_problem(status, kind, detail)));
+    let (feed, layout) = if let Some(video) = patch.video.as_ref() {
+        match resolve_feed(state, principal, video, layout_for(video, layouts))? {
+            Ok((feed, layout)) => (Some(feed), layout),
+            Err((status, kind, detail)) => return Ok(Err(refusal_problem(status, kind, detail))),
         }
+    } else {
+        (None, None)
     };
-    if patch.audio_follow {
-        if let Some(refused) = audio_gate(control, &config_id, Some(&feed), &RoutedAudio::Follow) {
+    let audio = if let Some(choice) = &patch.audio {
+        let resolved = match super::output_routing::resolve_audio(
+            state,
+            principal,
+            &output,
+            choice,
+            patch.track_owner.as_deref(),
+        )? {
+            Ok(audio) => audio,
+            Err((response, _)) => return Ok(Err(response)),
+        };
+        if let Some(refused) = audio_gate(control, &config_id, feed.as_ref(), &resolved) {
             return Ok(Err(refused));
         }
-    }
-    let cost = match control.routing.plan(&config_id, &feed) {
+        Some(resolved)
+    } else {
+        None
+    };
+    let Some(video) = feed.as_ref() else {
+        return Ok(Ok(ReadyOutput {
+            api_id: patch.output.clone(),
+            config_id,
+            feed: None,
+            layout: None,
+            audio,
+            new_encoder: None,
+        }));
+    };
+    let cost = match control.routing.plan(&config_id, video) {
         Ok(cost) if cost.fits() => cost,
         Ok(cost) => {
             return Ok(Err(refusal_problem(
@@ -469,11 +522,11 @@ fn ready_output(
         api_id: patch.output.clone(),
         new_encoder: cost
             .needs_encoder
-            .then(|| encoder_key(state, &config_id, &feed)),
+            .then(|| encoder_key(state, &config_id, video)),
         config_id,
         feed,
         layout,
-        audio_follow: patch.audio_follow,
+        audio,
     }))
 }
 
@@ -512,8 +565,18 @@ pub(crate) fn take_set(
     // set may hold the very encoders a fresh plan would count); a different
     // body is 409 `conflict`. Nothing is enqueued either way.
     let digest = digest(req);
+    let replay = |op: crate::command::OperationId| {
+        let owners = state
+            .patch_sets
+            .cell_owners(key, &op)
+            .ok_or_else(super::output_routing::key_reused)?;
+        for owner in owners {
+            crate::auth::authorize_object(principal, &owner)?;
+        }
+        Ok(Ok(op.to_string()))
+    };
     match state.patch_sets.peek(key, &digest) {
-        Some(Ok(op)) => return Ok(Ok(op.to_string())),
+        Some(Ok(op)) => return replay(op),
         Some(Err(())) => return Err(super::output_routing::key_reused()),
         None => {}
     }
@@ -648,6 +711,13 @@ pub(crate) fn take_set(
         &digest,
         &principal.key_id,
         &SetMembers {
+            cell_owners: outputs
+                .iter()
+                .filter_map(|o| match &o.feed {
+                    Some(RoutedFeed::Cell(binding)) => Some(binding.input.clone()),
+                    _ => None,
+                })
+                .collect(),
             outputs: outputs.iter().map(|o| o.api_id.clone()).collect(),
             mixer: mixer.is_some(),
         },
@@ -659,7 +729,7 @@ pub(crate) fn take_set(
         // reaches the engine.
         SetReservation::Capacity => return Err(ControlError::IdempotencyCapacity),
         SetReservation::Conflict => return Err(super::output_routing::key_reused()),
-        SetReservation::Replay(op) => return Ok(Ok(op.to_string())),
+        SetReservation::Replay(op) => return replay(op),
         SetReservation::Fresh(op) => op,
     };
     let arm = (mixer.is_some() && !outputs.is_empty()).then(|| Arc::new(SetArm::new()));
@@ -725,8 +795,8 @@ pub(crate) fn take_set(
             .map(|o| OutputTakeRequest {
                 operation_id: op.to_string(),
                 output: o.config_id.clone(),
-                video: Some(o.feed.clone()),
-                audio: o.audio_follow.then_some(RoutedAudio::Follow),
+                video: o.feed.clone(),
+                audio: o.audio.clone(),
                 layout: o.layout.clone(),
                 principal: principal.key_id.clone(),
             })
@@ -766,7 +836,7 @@ pub(crate) fn take_set(
             "operation_id": op.to_string(),
             "mixer_inputs": mixer.as_ref().map_or(0, |m| m.members.len()),
             "outputs": outputs.iter().map(|o| Value::String(o.api_id.clone())).collect::<Vec<_>>(),
-            "feeds": outputs.iter().map(|o| Value::String(o.feed.bus_name())).collect::<Vec<_>>(),
+            "feeds": outputs.iter().map(|o| o.feed.as_ref().map(RoutedFeed::bus_name)).collect::<Vec<_>>(),
         })),
     );
     Ok(Ok(op.to_string()))
@@ -803,9 +873,10 @@ pub(crate) fn salvo_request(salvo: &multiview_config::Salvo) -> PatchRequest {
 /// sources are checked by the document validation.
 ///
 /// # Errors
-/// 422 for a bad shape or an unknown output or layout.
+/// 422 for a bad shape, unknown output/layout or ineligible discrete route.
 pub(crate) fn validate_stored(
     state: &AppState,
+    principal: &Principal,
     req: &PatchRequest,
     layouts: &[LayoutRead],
 ) -> ControlResult<()> {
@@ -817,11 +888,28 @@ pub(crate) fn validate_stored(
         );
     };
     for (_, patch) in &shaped.outputs {
-        if output_of(state, &patch.output)?.is_none() {
+        let Some(output) = output_of(state, &patch.output)? else {
             return refuse(format!("unknown output {:?}", patch.output));
+        };
+        if let (Some(audio), Some(owner)) = (&patch.audio, patch.track_owner.as_deref()) {
+            if let Err((_, reason)) =
+                super::output_routing::resolve_audio(state, principal, &output, audio, Some(owner))?
+            {
+                return refuse(reason.detail);
+            }
         }
-        if let VideoFeed::Layout(id) = &patch.video {
-            if layout_for(&patch.video, layouts)
+        if let Some(video @ VideoFeed::Cell(_)) = &patch.video {
+            if let Err((_, _, detail)) =
+                resolve_feed(state, principal, video, layout_for(video, layouts))?
+            {
+                return refuse(detail);
+            }
+        }
+        if let Some(VideoFeed::Layout(id)) = &patch.video {
+            if patch
+                .video
+                .as_ref()
+                .and_then(|v| layout_for(v, layouts))
                 .and_then(|l| l.body.as_ref())
                 .is_none()
             {

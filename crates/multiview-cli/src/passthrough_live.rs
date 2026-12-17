@@ -326,6 +326,80 @@ impl FormatSlate {
     }
 }
 
+// Bound retained Annex B payload separately from metadata. An active loop
+// can outlive eviction: it owns an Arc, not a borrow of the cache.
+const SLATE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const SLATE_CACHE_KEYS: usize = 32;
+
+struct CachedSlate {
+    settings: usize,
+    codec: CodecKind,
+    slate: FormatSlate,
+    bytes: usize,
+}
+
+/// One per serial routing opener. Settings index names the immutable encoder
+/// config for this run, including rate, dimensions, colour and device. Never
+/// cache a tap, matcher, cursor, source AU or source parameter generation.
+#[derive(Default)]
+pub(crate) struct SlateCache {
+    entries: std::collections::VecDeque<CachedSlate>,
+    bytes: usize,
+}
+
+impl SlateCache {
+    pub(crate) fn get_or_bake(
+        &mut self,
+        settings: usize,
+        codec: CodecKind,
+        bake: impl FnOnce() -> Result<FormatSlate, String>,
+    ) -> Result<FormatSlate, String> {
+        let hit = self
+            .entries
+            .iter()
+            .position(|entry| entry.settings == settings && entry.codec == codec);
+        if let Some(entry) = hit.and_then(|i| self.entries.remove(i)) {
+            let slate = entry.slate.clone();
+            tracing::debug!(
+                settings,
+                bytes = entry.bytes,
+                packets = slate.packets.len(),
+                "reused passthrough slate without opening an encoder"
+            );
+            self.entries.push_back(entry);
+            return Ok(slate);
+        }
+        let slate = bake()?;
+        let bytes = slate
+            .packets
+            .iter()
+            .fold(0usize, |sum, p| sum.saturating_add(p.len()));
+        if bytes > SLATE_CACHE_BYTES || slate.packets.len() > MAX_SLATE_PACKETS {
+            return Ok(slate);
+        }
+        while self.entries.len() >= SLATE_CACHE_KEYS || self.bytes + bytes > SLATE_CACHE_BYTES {
+            let Some(old) = self.entries.pop_front() else {
+                return Ok(slate);
+            };
+            self.bytes -= old.bytes;
+        }
+        self.bytes += bytes;
+        self.entries.push_back(CachedSlate {
+            settings,
+            codec,
+            slate: slate.clone(),
+            bytes,
+        });
+        tracing::debug!(
+            settings,
+            bytes,
+            retained = self.bytes,
+            "cached passthrough slate"
+        );
+        Ok(slate)
+    }
+}
+
 /// Bake a format slate once with the slot's own encoder settings: encode
 /// `gop` black pictures at `cfg`'s format and keep the packets up to (not
 /// including) the second keyframe. The encoder is dropped before returning:
@@ -1023,6 +1097,69 @@ mod tests {
         let mut packets = vec![idr_au(SPS_SLATE, 0xEE)];
         packets.extend((0..9).map(|_| p_au(0xEE)));
         FormatSlate::new(packets, CodecKind::H264).unwrap()
+    }
+
+    #[test]
+    fn repeated_passthrough_opens_share_one_bake_but_not_other_settings() {
+        let mut cache = SlateCache::default();
+        let mut bakes = 0;
+        let mut bake = || {
+            bakes += 1;
+            Ok(slate())
+        };
+        let first = cache.get_or_bake(3, CodecKind::H264, &mut bake).unwrap();
+        for _ in 0..7 {
+            let other = cache.get_or_bake(3, CodecKind::H264, &mut bake).unwrap();
+            assert!(Arc::ptr_eq(&first.packets, &other.packets));
+        }
+        assert!(cache
+            .get_or_bake(3, CodecKind::Hevc, || Err("different codec".into()))
+            .is_err());
+        assert!(cache
+            .get_or_bake(4, CodecKind::H264, || Err("no capacity".into()))
+            .is_err());
+        let next = cache.get_or_bake(4, CodecKind::H264, &mut bake).unwrap();
+        assert!(!Arc::ptr_eq(&first.packets, &next.packets));
+        assert_eq!(bakes, 2);
+    }
+
+    #[test]
+    fn slate_cache_evicts_cold_keys_and_bounds_retained_bytes() {
+        let mut cache = SlateCache::default();
+        let mut get = |key| {
+            cache
+                .get_or_bake(key, CodecKind::H264, || Ok(slate()))
+                .unwrap()
+        };
+        let hot = get(0);
+        let cold = get(1);
+        for key in 2..SLATE_CACHE_KEYS {
+            get(key);
+        }
+        get(0);
+        get(SLATE_CACHE_KEYS);
+        assert!(Arc::ptr_eq(&hot.packets, &get(0).packets));
+        assert!(!Arc::ptr_eq(&cold.packets, &get(1).packets));
+        assert_eq!(cache.entries.len(), SLATE_CACHE_KEYS);
+        // Simulate large packets without a real encoder. The cache counts
+        // logical payload even when a synthetic fixture repeats the same Arc.
+        let packet: Arc<[u8]> = vec![0; SLATE_CACHE_BYTES / 128].into();
+        let large = |n| FormatSlate {
+            packets: vec![Arc::clone(&packet); n].into(),
+        };
+        cache
+            .get_or_bake(100, CodecKind::H264, || Ok(large(128)))
+            .unwrap();
+        assert_eq!(cache.bytes, SLATE_CACHE_BYTES);
+        assert_eq!(cache.entries.len(), 1);
+        cache
+            .get_or_bake(101, CodecKind::H264, || Ok(large(129)))
+            .unwrap();
+        assert!(cache
+            .get_or_bake(101, CodecKind::H264, || Err("uncached".into()))
+            .is_err());
+        assert_eq!(cache.entries.front().unwrap().settings, 100);
+        assert_eq!(cold.packets.len(), 10);
     }
 
     /// The scripted source: frame `k` arrives on tick `k`, IDR every 30

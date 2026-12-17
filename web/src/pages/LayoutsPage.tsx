@@ -6,20 +6,22 @@ import { useEffect, useMemo, useState } from 'react';
 import type { JSX } from 'react';
 import { Trans, useLingui } from '@lingui/react/macro';
 import { Link } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { hashKey, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   flexRender,
   getCoreRowModel,
   useReactTable,
 } from '@tanstack/react-table';
 import type { ColumnDef } from '@tanstack/react-table';
-import { Layers, MonitorPlay, Pencil, Plus, Send, Trash2 } from 'lucide-react';
+import { Layers, MonitorPlay, Pencil, Plus, Send, Trash2, Copy } from 'lucide-react';
 
 import { createApiClient } from '../api/client';
 import type { MultiviewApiClient } from '../api/client';
-import { fetchLayoutForEdit, useDeleteLayout, useLayouts, useSaveLayout } from '../api/queries';
+import { fetchLayoutForEdit, queryKeys, useDeleteLayout, useLayouts, useSaveLayout } from '../api/queries';
 import type { ApiError, Layout } from '../api/queries';
 import { getSwitcher } from '../api/switcher';
+import { createLayoutInstance, LayoutApiError, patchLayoutBindings } from '../api/layouts';
+import { busAddressKey, getBuses } from '../api/buses';
 import {
   applyLayoutCommand,
   blockedBySwitcher,
@@ -27,7 +29,9 @@ import {
   isSwitcherRefusal,
 } from '../layout/applyLayout';
 import { isRecord } from '../layout/cellProps';
+import { planFeedback, readFeedback } from '../layout/feedback';
 import { fromLayoutBody } from '../layout/model';
+import { WallPatch } from '../layout/WallPatch';
 import {
   DEFAULT_LAYOUT_OVERLAYS,
   overlaysFromBody,
@@ -78,6 +82,7 @@ function useColumns(
   onEditLayers: (layout: Layout) => void,
   applying: boolean,
   switcherOn: boolean,
+  onClone: (layout: Layout, patch?: boolean) => void,
 ): ColumnDef<Layout>[] {
   const { t } = useLingui();
   return useMemo<ColumnDef<Layout>[]>(
@@ -135,15 +140,16 @@ function useColumns(
           // #307: known in advance — with the switcher on, the Program canvas
           // is the M/E bus. Disabled WITH the reason in text.
           const blocked = blockedBySwitcher(switcherOn);
+          const routedOnly = isRecord(layout.body) && Array.isArray(layout.body.routed_feedback) && layout.body.routed_feedback.length > 0;
           const reasonId = `apply-blocked-${layout.id}`;
           return (
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
                 size="sm"
-                disabled={applying || blocked}
+                disabled={applying || blocked || routedOnly}
                 aria-label={`${t`Apply layout to engine`}: ${layout.name}`}
-                aria-describedby={blocked ? reasonId : undefined}
+                aria-describedby={blocked || routedOnly ? reasonId : undefined}
                 data-testid={blocked ? 'layout-apply-blocked-by-switcher' : undefined}
                 onClick={(): void => {
                   onApply(layout);
@@ -152,7 +158,11 @@ function useColumns(
                 <Send aria-hidden="true" />
                 <Trans>Apply</Trans>
               </Button>
-              {blocked ? (
+              {routedOnly ? (
+                <span id={reasonId} className="text-xs text-muted-foreground">
+                  <Trans>Clean feedback requires a routed output. Edit delays in Layers.</Trans>
+                </span>
+              ) : blocked ? (
                 <span
                   id={reasonId}
                   className="text-xs text-muted-foreground"
@@ -172,6 +182,13 @@ function useColumns(
                   <Pencil aria-hidden="true" />
                   <Trans>Edit</Trans>
                 </Link>
+              </Button>
+              <Button type="button" variant="outline" size="sm" aria-label={`${t`Patch cells`}: ${layout.name}`} onClick={(): void => { onClone(layout, true); }}>
+                <Trans>Patch cells</Trans>
+              </Button>
+              <Button type="button" variant="outline" size="sm" aria-label={`${t`Create instance`}: ${layout.name}`} onClick={(): void => { onClone(layout); }}>
+                <Copy aria-hidden="true" />
+                <Trans>Instance</Trans>
               </Button>
               <Button
                 variant="outline"
@@ -200,7 +217,7 @@ function useColumns(
         },
       },
     ],
-    [t, onRequestDelete, onApply, onEditLayers, applying, switcherOn],
+    [t, onRequestDelete, onApply, onEditLayers, applying, switcherOn, onClone],
   );
 }
 
@@ -276,8 +293,12 @@ function LayersDialogSession({
 }): JSX.Element {
   const { t } = useLingui();
   const saveLayout = useSaveLayout({ api: client });
+  const queryClient = useQueryClient();
   const [target, setTarget] = useState<LayersEditTarget | 'loading' | 'error'>('loading');
   const [draft, setDraft] = useState<LayoutOverlays>(DEFAULT_LAYOUT_OVERLAYS);
+  const [box, setBox] = useState(false);
+  const [feedback, setFeedback] = useState(() => readFeedback(undefined));
+  const history = planFeedback(feedback);
   const [conflict, setConflict] = useState(false);
 
   useEffect(() => {
@@ -301,6 +322,8 @@ function LayersDialogSession({
           etag,
         });
         setDraft(overlaysFromBody(result.layout.body));
+        setFeedback(readFeedback(result.layout.body));
+        setBox(isRecord(result.layout.body) && result.layout.body.routed_sampling === 'box');
       })
       .catch((): void => {
         if (!cancelled) {
@@ -332,20 +355,25 @@ function LayersDialogSession({
   const saving = saveLayout.isPending;
 
   const save = (): void => {
-    if (!loaded) {
+    if (!loaded || !history.valid) {
       return;
     }
-    const body = isRecord(target.body) ? target.body : {};
+    const body = withOverlays(isRecord(target.body) ? target.body : {}, draft);
+    if (history.taps.length) body.routed_feedback = history.taps;
+    else delete body.routed_feedback;
+    if (box) body.routed_sampling = 'box';
+    else if (body.routed_sampling === 'box') delete body.routed_sampling;
     saveLayout.mutate(
       {
         id: target.id,
         create: false,
         ifMatch: target.etag,
-        input: { name: target.name, body: withOverlays(body, draft) },
+        input: { name: target.name, body },
       },
       {
         onSuccess: (): void => {
           toast({ title: t`Layers saved` });
+          void queryClient.invalidateQueries({ queryKey: ['buses'] });
           onSaved();
         },
         onError: (error): void => {
@@ -366,7 +394,7 @@ function LayersDialogSession({
   };
 
   return (
-    <DialogContent>
+    <DialogContent className="max-h-[90dvh] overflow-y-auto">
       <DialogHeader>
         <DialogTitle>
           <Trans>Layers</Trans>
@@ -485,12 +513,54 @@ function LayersDialogSession({
               size="sm"
               disabled={saving || conflict}
               onClick={(): void => {
-                setDraft(DEFAULT_LAYOUT_OVERLAYS);
+                  setDraft(DEFAULT_LAYOUT_OVERLAYS);
+                  setBox(false);
               }}
             >
               <Trans>Reset to defaults</Trans>
             </Button>
           </div>
+          <div className="grid gap-2 border-t pt-3">
+            <Label htmlFor="routed-sampling"><Trans>Routed cell scaling</Trans></Label>
+            <select id="routed-sampling" aria-describedby="sampling-help" disabled={saving || conflict}
+              className="h-9 rounded-md border bg-background px-2 text-sm"
+              value={box ? 'box' : 'reference'} onChange={(event): void => { setBox(event.currentTarget.value === 'box'); }}>
+              <option value="reference">{t`Reference (nearest neighbour)`}</option>
+              <option value="box">{t`Box filter (share matching output resizes)`}</option>
+            </select>
+            <p id="sampling-help" className="text-xs text-muted-foreground">
+              <Trans>Box filtering can soften the picture. Aligned cells can reuse a matching source output before encoding. This changes routed layouts, not the Program compositor.</Trans>
+            </p>
+          </div>
+          {feedback.unresolved ? <p role="alert" className="text-sm text-destructive">
+            <Trans>Cannot resolve the saved clean feedback. Check cell names and source bindings before editing layers.</Trans>
+          </p> : feedback.fields.size ? (
+            <fieldset className="grid gap-2 border-t pt-3" disabled={saving || conflict}>
+              <legend className="text-sm font-medium"><Trans>Delayed clean feedback</Trans></legend>
+              <p id="delay-help" className="text-xs text-muted-foreground">
+                <Trans>Show this layout before overlays in an empty cell. Enter whole output ticks, or leave blank for no feedback. Missing frames show the cell slate. Feedback works on routed outputs only, not Program or M/E.</Trans>
+              </p>
+              <div className="max-h-48 space-y-2 overflow-y-auto">
+                {[...feedback.fields].map(([id, value], index) => (
+                  <div key={id} className="flex items-center justify-between gap-2 text-sm">
+                    <Label htmlFor={`feedback-${String(index)}`} className="break-all"><Trans>Delay in ticks: {id}</Trans></Label>
+                    <input id={`feedback-${String(index)}`} type="text" inputMode="numeric" value={value} placeholder={t`Off`} aria-describedby="delay-help delay-cost"
+                      className="h-9 w-24 rounded-md border bg-background px-2 tabular-nums"
+                      onChange={(event): void => {
+                        const next = event.currentTarget.value;
+                        setFeedback((prior) => ({ ...prior, fields: new Map(prior.fields).set(id, next) }));
+                      }} />
+                  </div>
+                ))}
+              </div>
+              <div id="delay-cost" aria-live="polite" className="text-xs">
+                {!history.valid && !history.bytes ? <p role="alert" className="text-destructive"><Trans>Use a whole number from 1 to 65535, or clear the field.</Trans></p> : null}
+                {history.bytes > 0 ? <p><Trans>Shared frame store: {(history.bytes / 1048576).toFixed(2)} MiB including one spare. All active and priming layouts share 256 MiB.</Trans></p> : null}
+                {history.valid && history.bytes > 0 ? <p className="mt-1 font-medium"><Trans>Saving resets history on live outputs. Delayed cells start on slate. If capacity is unavailable, the routed layout can fall back to Program.</Trans></p> : null}
+                {!history.valid && history.bytes > 0 ? <p role="alert" className="text-destructive"><Trans>Reduce the longest delay to fit the frame store.</Trans></p> : null}
+              </div>
+            </fieldset>
+          ) : null}
         </>
       )}
 
@@ -498,7 +568,7 @@ function LayersDialogSession({
         <Button variant="outline" disabled={saving} onClick={onClose}>
           <Trans>Cancel</Trans>
         </Button>
-        <Button disabled={saving || !loaded || conflict} onClick={save}>
+        <Button disabled={saving || !loaded || conflict || !history.valid} onClick={save}>
           <Trans>Save</Trans>
         </Button>
       </DialogFooter>
@@ -568,11 +638,22 @@ function LayersDialog({
 export function LayoutsPage(): JSX.Element {
   const { t } = useLingui();
   const client = useMemo(() => createApiClient(), []);
+  const queryClient = useQueryClient();
   const layouts = useLayouts(client);
   const deleteLayout = useDeleteLayout({ api: client });
   const [pendingDelete, setPendingDelete] = useState<Layout | null>(null);
   const [editingLayers, setEditingLayers] = useState<Layout | null>(null);
   const [applying, setApplying] = useState(false);
+  const [instanceTemplate, setInstanceTemplate] = useState<Layout | null>(null);
+  const [patching, setPatching] = useState(false);
+  const [patchTag, setPatchTag] = useState<string>();
+  const [initialBindings, setInitialBindings] = useState<Record<string, string>>({});
+  const [instanceName, setInstanceName] = useState('');
+  const [instanceSearch, setInstanceSearch] = useState('');
+  const [instanceBindings, setInstanceBindings] = useState<Record<string, string>>({});
+  const [instanceBusy, setInstanceBusy] = useState(false);
+  const [instanceError, setInstanceError] = useState<string | undefined>();
+  const buses = useQuery({ queryKey: ['buses'], queryFn: () => getBuses(client), enabled: instanceTemplate !== null, retry: false });
   // The switcher is "on" when the server serves a live M/E state; a 409 (no
   // switcher runtime) or any failure leaves Apply enabled and the server
   // authoritative.
@@ -612,7 +693,34 @@ export function LayoutsPage(): JSX.Element {
       });
   };
 
-  const columns = useColumns(setPendingDelete, applyLayout, setEditingLayers, applying, switcherOn);
+  const openInstance = (layout: Layout, patch = false): void => {
+    setPatching(patch);
+    setPatchTag(undefined);
+    setInstanceTemplate(layout);
+    setInstanceName(`${layout.name} instance`);
+    setInstanceSearch('');
+    setInstanceError(undefined);
+    const empty = Object.fromEntries((fromLayoutBody(layout.id, layout.name, layout.body)?.cells ?? []).map(({ id }) => [id, '']));
+    setInstanceBindings(empty);
+    setInitialBindings({});
+    if (!patch) return;
+    setInstanceBusy(true);
+    void fetchLayoutForEdit(client, layout.id).then(({ layout: current, etag }) => {
+      if (!etag?.trim()) throw new Error(t`Cannot patch cells without a layout revision. Reopen to try again.`);
+      const model = fromLayoutBody(current.id, current.name, current.body);
+      if (!model?.cells.length) throw new Error(t`This layout has no editable cells.`);
+      const initial = Object.fromEntries(model.cells.map((cell) => [cell.id, cell.sourceId
+        ? busAddressKey({ node: 'local', producer: { kind: 'source', id: cell.sourceId }, plane: 'video' })
+        : Object.keys(cell.sourceExtra).length ? 'inline' : '']));
+      setInstanceTemplate(current);
+      setInitialBindings(initial);
+      setInstanceBindings(initial);
+      setPatchTag(etag);
+    }).catch((error: unknown) => {
+      setInstanceError(error instanceof Error ? error.message : String(error));
+    }).finally(() => { setInstanceBusy(false); });
+  };
+  const columns = useColumns(setPendingDelete, applyLayout, setEditingLayers, applying, switcherOn, openInstance);
   const data = useMemo<Layout[]>(() => layouts.data ?? [], [layouts.data]);
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Table instance is a leaf; see prior note.
@@ -734,6 +842,129 @@ export function LayoutsPage(): JSX.Element {
           <Trans>Accessible editing path: Cells form + Inspector in the editor</Trans>
         </Badge>
       </p>
+
+      <Dialog open={instanceTemplate !== null} onOpenChange={(open): void => { if (!open && !instanceBusy) setInstanceTemplate(null); }}>
+        <DialogContent className="dark max-h-[94dvh] max-w-6xl overflow-y-auto bg-background text-foreground [color-scheme:dark]">
+          <DialogHeader>
+            <DialogTitle>{patching ? <Trans>Patch cells: {instanceTemplate?.name}</Trans> : <Trans>Create independent layout instance</Trans>}</DialogTitle>
+            <DialogDescription>{patching ? <Trans>Live edit. Routed outputs and switcher sources may change immediately. Audio following a replaced source moves with it or becomes silent when cleared.</Trans> : <Trans>Clone template geometry and assign every cell. This creates an editable snapshot; it does not change any live output.</Trans>}</DialogDescription>
+          </DialogHeader>
+          {instanceTemplate !== null ? (() => {
+            const model = fromLayoutBody(instanceTemplate.id, instanceTemplate.name, instanceTemplate.body);
+            const delays = readFeedback(instanceTemplate.body).fields;
+            const cells = model?.cells ?? [];
+            const available = buses.data ?? [];
+            const query = instanceSearch.trim().toLocaleLowerCase();
+            const byAddress = new Map(available.map((bus) => [busAddressKey(bus.address), bus]));
+            const choices = new Map([...byAddress].filter(([, bus]) => bus.selectable));
+            const filtered = [...choices].filter(([key, bus]) => `${bus.label} ${key}`.toLocaleLowerCase().includes(query));
+            const edits = cells.filter(({ id }) => !patching || instanceBindings[id] !== initialBindings[id]);
+            const consumers = new Set(edits.map(({ id }) => instanceBindings[id] ?? '').filter(Boolean));
+            const wallKey = busAddressKey({ node: 'local', plane: 'video', producer: { kind: 'layout', id: instanceTemplate.id } });
+            const wall = byAddress.get(wallKey);
+            const missing = [...consumers].some((key) => !choices.has(key));
+            const impact = [...new Set([...consumers].flatMap((key) => choices.get(key)?.consumers.map((consumer) => {
+              const address = busAddressKey(consumer);
+              return byAddress.get(address)?.label ?? address;
+            }) ?? []))];
+            const saveBindings = async (): Promise<void> => {
+              setInstanceBusy(true); setInstanceError(undefined);
+              try {
+                // Review routing changes separately from layout revision changes.
+                // This is advisory: the server still checks live grants at commit.
+                if (patching) {
+                  const { data } = await buses.refetch({ throwOnError: true });
+                  const now = new Map(data?.map((bus) => [busAddressKey(bus.address), bus]));
+                  const before = wall?.consumers.map(busAddressKey).sort();
+                  const after = now.get(wallKey)?.consumers.map(busAddressKey).sort();
+                  if (JSON.stringify(before) !== JSON.stringify(after)) {
+                    throw new Error(t`Connections changed. Review the affected consumers before applying again.`);
+                  }
+                  if ([...consumers].some((key) => !now.get(key)?.selectable)) {
+                    throw new Error(t`A selected bus is no longer available.`);
+                  }
+                }
+                const fresh = patching ? undefined : await fetchLayoutForEdit(client, instanceTemplate.id);
+                const tag = patching ? patchTag : fresh?.etag;
+                if (!tag?.trim()) throw new Error(t`The template has no ETag; refresh and try again.`);
+                if (fresh && hashKey([fresh.layout.body]) !== hashKey([instanceTemplate.body])) {
+                  throw new Error(t`Template changed. Reopen the instance dialog to review its new cells.`);
+                }
+                const bindings = Object.fromEntries(edits.map((cell) => {
+                  const key = instanceBindings[cell.id];
+                  const selected = key ? choices.get(key) : undefined;
+                  if (key && !selected) throw new Error(t`A selected bus is no longer available.`);
+                  return [cell.id, selected?.address ?? null] as const;
+                }));
+                const id = patching ? instanceTemplate.id : crypto.randomUUID();
+                const result = patching ? await patchLayoutBindings(client, id, { bindings }, tag)
+                  : await createLayoutInstance(client, instanceTemplate.id, id, { name: instanceName, bindings }, tag);
+                if (result.etag !== undefined) {
+                  queryClient.setQueryData(queryKeys.etags, (current: Record<string, string> | undefined) => ({ ...(current ?? {}), [id]: result.etag ?? '' }));
+                }
+                await Promise.all(['layouts', 'buses'].map((key) => queryClient.invalidateQueries({ queryKey: [key] })));
+                if (patching) toast({ title: t`Cell bindings saved`, description: instanceTemplate.name });
+                setInstanceTemplate(null);
+              } catch (error) {
+                if (patching && error instanceof LayoutApiError && error.status === 412) setPatchTag(undefined);
+                setInstanceError(error instanceof LayoutApiError ? error.detail ?? error.message : error instanceof Error ? error.message : String(error));
+              } finally { setInstanceBusy(false); }
+            };
+            return <div className="space-y-4">
+              <div className="grid min-w-0 gap-6 md:grid-cols-[minmax(0,1fr)_minmax(16rem,32%)]">
+              {model && <WallPatch model={model} delays={delays} choices={choices} filtered={filtered}
+                original={initialBindings} bindings={instanceBindings} busy={instanceBusy}
+                assign={(id, key) => { setInstanceBindings(current => ({ ...current, [id]: key })); }} />}
+              <div className="min-w-0 space-y-4">
+              {patching ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-sm">
+                <p className="font-medium"><Trans>Visible downstream consumers</Trans></p>
+                {wall?.consumers.length ? <ul>{wall.consumers.map((address) => {
+                  const key = busAddressKey(address);
+                  return <li key={key}>{byAddress.get(key)?.label ?? key}</li>;
+                })}</ul> : <p><Trans>No visible connections. Other consumers may still be affected.</Trans></p>}
+              </section> : <div><Label htmlFor="instance-name"><Trans>Instance name</Trans></Label><input id="instance-name" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceName} disabled={instanceBusy} onChange={(event): void => { setInstanceName(event.target.value); }} /></div>}
+              <div><Label htmlFor="bus-search"><Trans>Search buses</Trans></Label><input id="bus-search" className="mt-1 h-9 w-full rounded-md border bg-transparent px-3 text-sm" value={instanceSearch} onChange={(event): void => { setInstanceSearch(event.target.value); }} placeholder={t`Filter by label or address`} /></div>
+              {buses.isPending ? <p role="status"><Trans>Loading buses…</Trans></p> : buses.isError ? <p role="alert">{buses.error.message}</p> : null}
+              <div className="max-h-72 space-y-3 overflow-y-auto">
+                {cells.map((cell) => {
+                  const delay = delays.get(cell.id);
+                  if (delay) return <p key={cell.id} className="text-sm"><bdi>{cell.label || cell.id}</bdi> · <Trans>Clean feedback: {delay} ticks. Clear the delay in Layers to patch a source.</Trans></p>;
+                  const selected = instanceBindings[cell.id] ?? '';
+                  const original = initialBindings[cell.id];
+                  const retained = patching && original && !choices.has(original);
+                  return <div key={cell.id} className="grid gap-1">
+                    <Label htmlFor={`binding-${cell.id}`}>{cell.label || cell.id}</Label>
+                    <select id={`binding-${cell.id}`} className="h-9 rounded-md border bg-background px-2"
+                      value={selected} disabled={instanceBusy}
+                      onChange={(event): void => {
+                        const value = event.currentTarget.value;
+                        setInstanceBindings((current) => ({ ...current, [cell.id]: value }));
+                      }}>
+                      <option value=""><Trans>Unbound</Trans></option>
+                      {retained ? <option value={original}>{original === 'inline' ? t`Keep inline source` : t`Keep current source: ${cell.sourceId}`}</option> : null}
+                      {selected && !(retained && selected === original) && !filtered.some(([key]) => key === selected) ?
+                        <option value={selected} disabled={!choices.has(selected)}>{choices.get(selected)?.label ?? t`Bus unavailable`}</option> : null}
+                      {filtered.map(([key, bus]) => <option key={key} value={key}>{bus.label}</option>)}
+                    </select>
+                    {patching && original !== selected ? <span className="text-xs text-muted-foreground"><Trans>Replacing</Trans>: {original ? choices.get(original)?.label ?? cell.sourceId ?? t`Inline source` : t`Unbound`}</span> : null}
+                  </div>;
+                })}
+              </div>
+              </div>
+              </div>
+              {missing ? <p role="alert"><Trans>A selected bus is no longer available.</Trans></p> : null}
+              {!patching && impact.length > 0 ? <section aria-label={t`Binding impact`} className="rounded border p-3 text-xs"><p className="font-medium"><Trans>Already using these buses</Trans></p><ul>{impact.map((line) => <li key={line}>{line}</li>)}</ul><p className="mt-2 text-muted-foreground"><Trans>Creating an instance does not reroute these consumers.</Trans></p></section> : null}
+              {instanceError !== undefined ? <p role="alert" className="text-sm text-destructive">{instanceError}</p> : null}
+              {patching && !patchTag && !instanceBusy ? <p><Trans>Reopen to review the latest revision before applying changes.</Trans></p> : null}
+              <DialogFooter><Button type="button" variant="outline" disabled={instanceBusy} onClick={(): void => { setInstanceTemplate(null); }}><Trans>Cancel</Trans></Button>
+                <Button type="button" disabled={instanceBusy || missing || buses.isError || buses.isFetching || (patching ? !patchTag : !instanceName.trim()) || !edits.length || !buses.data} onClick={(): void => { void saveBindings(); }}>
+                  {patching ? <Trans>Apply cell changes</Trans> : instanceBusy ? <Trans>Creating…</Trans> : <Trans>Create instance</Trans>}
+                </Button>
+              </DialogFooter>
+            </div>;
+          })() : null}
+        </DialogContent>
+      </Dialog>
 
       <Dialog
         open={pendingDelete !== null}

@@ -154,6 +154,75 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/buses": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Discover authorized addresses. `selectable` is specifically for layout video bindings. */
+        get: operations["inventory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buses/returns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Submit a reviewed hot return. An acceptance is queued, not delivery. */
+        post: operations["apply_formatted_return"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buses/returns/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Inspect a delayed video-only return into an empty routed wall cell. No take or reservation. */
+        post: operations["plan_formatted_return"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buses/returns/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a temporary return submitted by this key. */
+        get: operations["formatted_return_status"];
+        put?: never;
+        post?: never;
+        /** Release the lease. Previous encoded pictures and in-flight packets are not flushed. */
+        delete: operations["cancel_formatted_return"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cast/config": {
         parameters: {
             query?: never;
@@ -1672,6 +1741,43 @@ export interface paths {
         post: operations["create_layout"];
         /** `DELETE /api/v1/layouts/{id}` — delete a layout (role: administer; If-Match). */
         delete: operations["delete_layout"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/layouts/{id}/bindings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Class 1: change cell inputs together without resubmitting geometry. Routed
+         *     instances follow the committed edit live; this does not take an idle layout.
+         */
+        patch: operations["rebind"];
+        trace?: never;
+    };
+    "/api/v1/layouts/{id}/instances/{instance}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Snapshot the template and replace all bindings in one desired-state transaction. Never takes to air. */
+        post: operations["instantiate"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4500,6 +4606,11 @@ export interface components {
              */
             width: number;
         };
+        BindingPatch: {
+            bindings: {
+                [key: string]: components["schemas"]["Bus"] | null;
+            };
+        };
         /** @description `OpenAPI` mirror of [`multiview_config::BitColor`]. */
         BitColorDoc: {
             /**
@@ -4695,6 +4806,32 @@ export interface components {
          * @enum {string}
          */
         BundleWindow: "1h" | "24h" | "7d";
+        /** @description Wire address. Physical placement and transient frame generations never affect this key. */
+        Bus: {
+            /** @description Origin namespace; `local` is relative to this engine. */
+            node: string;
+            /** @description Stream family. */
+            plane: components["schemas"]["Plane"];
+            /** @description Signal owner. */
+            producer: components["schemas"]["Producer"];
+            /** @description Stage of this track. */
+            tap?: components["schemas"]["Tap"];
+            /** @description None selects the default track of this family. */
+            track?: string | null;
+        };
+        BusEntry: {
+            address: components["schemas"]["Bus"];
+            consumers: components["schemas"]["Bus"][];
+            encoded?: components["schemas"]["EncodedVideoWork"] | null;
+            formatted?: components["schemas"]["FormattedVideo"] | null;
+            label: string;
+            /** @description True if this address may be used for a layout video binding. */
+            selectable: boolean;
+            work?: components["schemas"]["PictureWork"] | null;
+        };
+        BusInventory: {
+            buses: components["schemas"]["BusEntry"][];
+        };
         /**
          * @description `OpenAPI` mirror of [`multiview_core::tally::BusSource`].
          *
@@ -5637,6 +5774,32 @@ export interface components {
          */
         EffectiveLicense: "LGPL-clean" | "GPL";
         /**
+         * @description Actual video offered at the physical output's complete-window boundary.
+         *     Run totals span route changes, not a sink acknowledgement or additive cost.
+         */
+        EncodedVideoWork: {
+            /**
+             * Format: int64
+             * @description Encoded video payload bytes, excluding container overhead.
+             */
+            bytes: number;
+            /**
+             * Format: int64
+             * @description Video packets marked as keyframes.
+             */
+            keyframes: number;
+            /**
+             * Format: int64
+             * @description Non-empty video packets.
+             */
+            packets: number;
+            /**
+             * Format: int64
+             * @description Windows with at least one non-empty video payload.
+             */
+            windows: number;
+        };
+        /**
          * @description `OpenAPI` mirror of [`multiview_licence::EnforcementLevel`].
          *
          *     Serde-equivalent: a unit enum rendered `kebab-case`. Every level keeps a
@@ -5824,10 +5987,82 @@ export interface components {
             max_per_scope: number;
         };
         /**
+         * @description Last successful NV12 input to a rendition, after fit and gap fill. Totals
+         *     belong to the worker, not the output or the current selection.
+         */
+        FormattedVideo: {
+            /**
+             * Format: int32
+             * @description Surface height in pixels.
+             */
+            height: number;
+            /**
+             * Format: int64
+             * @description Successful submissions, including holds and encoder delay.
+             */
+            submitted: number;
+            /**
+             * Format: int64
+             * @description Output clock index submitted to the encoder.
+             */
+            tick: number;
+            /**
+             * Format: int32
+             * @description Surface width in pixels.
+             */
+            width: number;
+        };
+        /**
          * @description Which presented-frame counter the receiver's stall watchdog uses.
          * @enum {string}
          */
         FrameCounter: "rvfc" | "quality";
+        /**
+         * @description Requested clean history, not incremental memory or a reservation. Counts
+         *     each requested layout once regardless of the number of outputs or taps.
+         */
+        FrameStoreCost: {
+            /** @description Requested payload including writer spares. Excludes unrequested layouts. */
+            bytes: number;
+            /** @description Peak overlap with live work fits the worker at plan time. */
+            fits: boolean;
+        };
+        /**
+         * @description Measured payload and activity of one shared clean writer since its last
+         *     reset, before overlays. A tick may have many reads but at most one copy.
+         */
+        FrameStoreWork: {
+            /**
+             * Format: int64
+             * @description Actual bytes copied into the detached pool.
+             */
+            copied_bytes: number;
+            /**
+             * Format: int64
+             * @description Commits lost because all writer buffers were in use.
+             */
+            exhausted: number;
+            /**
+             * Format: int64
+             * @description Commits rejected because the source format differed.
+             */
+            incompatible: number;
+            /**
+             * Format: int64
+             * @description Per-cell reads without a picture, including startup and skipped ticks.
+             */
+            missing_reads: number;
+            /**
+             * Format: int64
+             * @description Allocated NV12 payload including the writer spare.
+             */
+            reserved_bytes: number;
+            /**
+             * Format: int64
+             * @description Unchanged publications committed without copying.
+             */
+            reused: number;
+        };
         /** @description Fetch freshness of one product. */
         FreshnessDoc: {
             /** @description Last attempt, good or bad (RFC 3339 UTC). */
@@ -6103,6 +6338,12 @@ export interface components {
              * @description The zero-based source/display index in the tally protocol.
              */
             index: number;
+        };
+        Instance: {
+            bindings: {
+                [key: string]: components["schemas"]["Bus"] | null;
+            };
+            name: string;
         };
         /** @description `OpenAPI` mirror of `multiview_config::IptvConfig` (`[iptv]`). */
         IptvConfigDoc: {
@@ -7689,7 +7930,7 @@ export interface components {
             audio_encoders?: number;
             /** @description `"N of M in use"` — whole-system principals only. */
             encoder_sessions?: string | null;
-            /** @description Whether the take fits the encoder budget now. */
+            /** @description Whether the take fits the encoder and frame-store budgets now. */
             fits: boolean;
             /**
              * @description The audio the output carries on this video feed when its audio
@@ -7698,6 +7939,7 @@ export interface components {
              *     attribute: the mix by default, `none`, or one cell's `source`.
              */
             follow_audio?: string | null;
+            history?: components["schemas"]["FrameStoreCost"] | null;
             /**
              * Format: int32
              * @description `1` when the take starts a new layout canvas (`routing-aux`), else `0`.
@@ -7716,7 +7958,7 @@ export interface components {
             /**
              * @description `capacity` | `unknown-feed` | `switcher-required` |
              *     `output-kind-unroutable` | `audio-unsupported` | `layout-not-admissible`
-             *     | `aux-capacity`.
+             *     | `aux-capacity` | `frame-store-capacity`.
              */
             type: string;
         };
@@ -7977,12 +8219,13 @@ export interface components {
             /** @description `video`, `audio` or `subtitle` (output subtitle slots, #345). */
             plane: string;
             /**
-             * @description A mixer input: `{"source": id}`, `{"layout": id}` (a stored layout as
+             * @description A local default-track bus address from `GET /buses`, or a legacy feed.
+             *     A mixer input: `{"source": id}`, `{"layout": id}` (a stored layout as
              *     an M/E source, #307: Read on it AND on every source its cells bind;
              *     it must solve on the running canvas with opaque cells and bind no other
              *     layout or bus) or `"none"`; `{"bus": ..}` is refused. An output video slot 0:
              *     `{"source": id}`, `{"layout": id}` (a stored layout; Read on it AND on
-             *     every source its cells bind) or `{"bus": ..}`; audio slot 0: `"follow"`;
+             *     every source its cells bind) or `{"bus": ..}`; audio slot 0: `"follow"` or `{"source": id}`;
              *     an output subtitle slot: `{"source": id}` or `"none"`.
              */
             source: Record<string, never>;
@@ -8147,6 +8390,64 @@ export interface components {
             window_ticks: number;
         };
         /**
+         * @description Diagnostic sample of a shared auxiliary picture feed, before any encoder
+         *     worker conversion. Counts are approximate slot-lifetime totals, not per
+         *     consumer charges. Neither frames sent nor encoded packets are inferred.
+         */
+        PictureWork: {
+            /**
+             * Format: int64
+             * @description Successful layout overlay bakes.
+             */
+            baked: number;
+            /**
+             * Format: int64
+             * @description Layout cell box-filter operations actually performed.
+             */
+            box_blits: number;
+            /**
+             * Format: int64
+             * @description Source or preview fits actually performed.
+             */
+            fitted: number;
+            /**
+             * Format: int64
+             * @description Layout compositions forwarding a whole surface before overlays.
+             */
+            forwarded: number;
+            /**
+             * Format: int32
+             * @description Feed height.
+             */
+            height: number;
+            history?: components["schemas"]["FrameStoreWork"] | null;
+            /**
+             * Format: int64
+             * @description Frames published, including shared frames.
+             */
+            published: number;
+            /**
+             * Format: int64
+             * @description Whole-picture cache hits, excluding individual cell hits.
+             */
+            reused: number;
+            /**
+             * Format: int64
+             * @description Layout cells using an existing fitted surface.
+             */
+            shared_cells: number;
+            /**
+             * Format: int64
+             * @description Most recent published output tick.
+             */
+            tick: number;
+            /**
+             * Format: int32
+             * @description Feed width, not necessarily the encoded width.
+             */
+            width: number;
+        };
+        /**
          * @description `OpenAPI` mirror of `multiview_config::placement::PinVendor`.
          * @enum {string}
          */
@@ -8156,8 +8457,18 @@ export interface components {
          * @enum {string}
          */
         PipelineStage: "decode" | "composite" | "encode";
+        /**
+         * @description Broad routing class. The track carries the stable stream identifier, not its demux index.
+         * @enum {string}
+         */
+        Plane: "video" | "audio" | "subtitle" | "event" | "metadata" | "timecode";
         /** @description One planned crosspoint. */
         PlannedCrosspoint: {
+            /**
+             * @description Authorized source id resolved from a video cell in this plan. Compare
+             *     with the reviewed selection before echoing X-Cell-Plan on take.
+             */
+            cell_owner?: string | null;
             cost?: components["schemas"]["SlotCost"] | null;
             /** @description The destination as requested. */
             destination: components["schemas"]["PatchDestination"];
@@ -8177,7 +8488,7 @@ export interface components {
             passthrough?: string | null;
             /**
              * @description The path this crosspoint takes: `mixer-input`, `P0`, `P1`, `P2`, `P3`
-             *     (§12.4), `follow` (an audio slot riding the video take) or
+             *     (§12.4), `follow`, `audio` (independent source), or
              *     `subtitle` (a subtitle slot's route-table re-point).
              */
             path: string;
@@ -8417,6 +8728,45 @@ export interface components {
             title: string;
             /** @description A URI reference identifying the problem type (here a `/problems/<slug>`). */
             type: string;
+        };
+        /** @description Producer identity. A cell is scoped by its instance, never its template. */
+        Producer: {
+            /** @description Source registry key. */
+            id: string;
+            /** @enum {string} */
+            kind: "source";
+        } | {
+            /** @description Output registry key. */
+            id: string;
+            /** @enum {string} */
+            kind: "output";
+        } | {
+            /** @description Instance key. */
+            id: string;
+            /** @enum {string} */
+            kind: "layout";
+        } | {
+            /** @description Cell key. */
+            cell: string;
+            /** @enum {string} */
+            kind: "cell";
+            /** @description Instance key. */
+            layout: string;
+        } | {
+            /** @description Mixer bus key. */
+            id: string;
+            /** @enum {string} */
+            kind: "mixer";
+        } | {
+            /** @description Frame-store key. */
+            id: string;
+            /** @enum {string} */
+            kind: "delay";
+            /**
+             * Format: int32
+             * @description Committed ticks of history.
+             */
+            ticks: number;
         };
         /**
          * @description The fidelity a **program** WHEP focus would carry (ADR-P005/P006). Serialized
@@ -9030,6 +9380,61 @@ export interface components {
          * @enum {string}
          */
         ResourceType: "node" | "device" | "sender" | "receiver";
+        ReturnPatch: {
+            cell: string;
+            /**
+             * Format: int32
+             * @description Positive delay in output ticks.
+             */
+            delay: number;
+            /** @description Output API ID exclusively carrying the wall. */
+            destination: string;
+            /**
+             * Format: int32
+             * @description Requested lifetime in output ticks, including priming.
+             */
+            duration: number;
+            layout: string;
+            /** @description Direct source ID, not a mixer or layout alias. */
+            source: string;
+            /** @description Output API ID carrying the direct input. */
+            upstream: string;
+        };
+        ReturnPlan: {
+            /**
+             * Format: int32
+             * @description Class 1: hot wall update, not a controlled engine reset.
+             */
+            change_class: number;
+            /**
+             * Format: int64
+             * @description Exclusive upper bound for this observation.
+             */
+            end_tick: number;
+            /** @description Full NV12 payload before sharing. No capacity is reserved. */
+            history_bytes: number;
+            /**
+             * @description Opaque review of the requested selection, resolved wall and cost.
+             *     This neither reserves history nor grants authority to take.
+             */
+            review: string;
+            /** @description Observed encoder input, not a downstream delivery confirmation. */
+            sample: components["schemas"]["FormattedVideo"];
+            /** @description Whether this caller and engine support submission of this plan. */
+            submission_enabled: boolean;
+        };
+        /** @description Status reflects boundary acceptance, never downstream delivery. */
+        ReturnStatus: {
+            /**
+             * Format: int64
+             * @description First observed routing boundary, absent on rejection or while pending.
+             */
+            applied_tick?: number | null;
+            /** @description Control released (not a guarantee that queued pictures are flushed). */
+            finished: boolean;
+            /** @description Random, process-local handle. */
+            operation_id: components["schemas"]["OperationId"];
+        };
         /** @description The `POST /api/v1/config/revert-to-start` response (ADR-W024 §5). */
         RevertToStartBody: {
             /** @description The operation id this revert is correlated under. */
@@ -9358,8 +9763,9 @@ export interface components {
          *     caller's per-principal cap and the global sessions.
          */
         SetCost: {
-            /** @description Whether that delta fits the caller's cap and the global sessions now. */
+            /** @description Whether that delta and the requested shared frame stores fit now. */
             fits: boolean;
+            history?: components["schemas"]["FrameStoreCost"] | null;
             /** @description New encoder sessions the whole set opens. */
             new_encoders: number;
         };
@@ -9452,8 +9858,9 @@ export interface components {
              *     live yet, else `0`.
              */
             converts: number;
-            /** @description Whether the take fits the encoder budget now. */
+            /** @description Whether the take fits the encoder and frame-store budgets now. */
             fits: boolean;
+            history?: components["schemas"]["FrameStoreCost"] | null;
             /**
              * Format: int32
              * @description `0` (P1: an encoded bus already carries it) or `1`.
@@ -9487,7 +9894,7 @@ export interface components {
          * @description When a source starts (`sources[].activation`).
          * @enum {string}
          */
-        SourceActivationView: "always_on" | "on_demand";
+        SourceActivationView: "automatic" | "warm" | "always_on" | "always_active" | "on_demand";
         /** @description `OpenAPI` mirror of `multiview_config::SourceAuth` (reference-only secret). */
         SourceAuthDoc: {
             /** @description A secret reference (e.g. `op://Servers/cam/credentials`), never plaintext. */
@@ -10435,6 +10842,25 @@ export interface components {
             preview: string[];
             /** @description Sources contributing to Program. */
             program: string[];
+        };
+        /** @description The requested signal, independent of its physical device or representation owner. */
+        Tap: {
+            /** @enum {string} */
+            stage: "auto";
+        } | {
+            /** @enum {string} */
+            stage: "original";
+        } | {
+            /** @enum {string} */
+            stage: "formatted";
+        } | {
+            /** @enum {string} */
+            stage: "encoded";
+        } | {
+            /** @description Stable representation key, scoped to this producer and track. */
+            key: string;
+            /** @enum {string} */
+            stage: "derived";
         };
         /**
          * @description `OpenAPI` mirror of [`multiview_core::stream::TcSourceKind`].
@@ -11683,6 +12109,258 @@ export interface operations {
             };
             /** @description Authenticated but not authorized to read. */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    inventory: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bus addresses, labels, visible consumers and cell compatibility */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BusInventory"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Read access required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    apply_formatted_return: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Quoted review from the plan */
+                "If-Match": string;
+                /** @description Unique submission key; retries retained five minutes after release */
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReturnPatch"];
+            };
+        };
+        responses: {
+            /** @description Queued or replayed operation */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnStatus"];
+                };
+            };
+            /** @description Requires unrestricted operator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Conflicting retry */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Plan changed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unavailable selection, disabled or missing key */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Missing review */
+            428: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Output take rate limit */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Lease or engine capacity */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    plan_formatted_return: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReturnPatch"];
+            };
+        };
+        responses: {
+            /** @description Observed pre-encode input and detached history cost */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnPlan"];
+                };
+            };
+            /** @description Missing output or transitive source grant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Unavailable return or incompatible wall */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    formatted_return_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current operation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnStatus"];
+                };
+            };
+            /** @description Requires unrestricted operator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such operation for this key */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancel_formatted_return: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Released operation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReturnStatus"];
+                };
+            };
+            /** @description Requires unrestricted operator */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description No such operation for this key */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -16009,6 +16687,15 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            /** @description Cannot admit the shared frame store for the routed layout. No edit was committed. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             /** @description If-Match precondition failed. */
             412: {
                 headers: {
@@ -16136,6 +16823,176 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rebind: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Current layout ETag */
+                "If-Match": string;
+            };
+            path: {
+                /** @description Layout instance */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BindingPatch"];
+            };
+        };
+        responses: {
+            /** @description Updated layout revision */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Layout"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Insufficient layout, binding or on-air access */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Layout not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Live frame store unavailable; no changes committed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Layout changed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid cell bindings */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    instantiate: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Template ETag */
+                "If-Match": string;
+            };
+            path: {
+                /** @description Template */
+                id: string;
+                /** @description New layout */
+                instance: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Instance"];
+            };
+        };
+        responses: {
+            /** @description Independent layout instance */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Layout"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Insufficient layout or binding access */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Template not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Instance already exists */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Template changed */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Invalid cell bindings */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
         };
@@ -18604,6 +19461,8 @@ export interface operations {
             /** @description The plan: a `PatchPlan`, or for an atomic set of two or more destinations a `SetPlan` that adds `set: {new_encoders, fits}` (#308). */
             200: {
                 headers: {
+                    /** @description Present for resolved cell crosspoints. Echo this opaque value on take to check the reviewed selection and bindings. It neither grants access nor reserves capacity. */
+                    "X-Cell-Plan"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -18663,6 +19522,8 @@ export interface operations {
             header: {
                 /** @description Required; a replay answers the first 202. */
                 "Idempotency-Key": string;
+                /** @description Echo once from POST /patch/plan to require the same crosspoints and cell owners. Omit for an unconditional binding read. */
+                "X-Cell-Plan"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -18707,6 +19568,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description cell-plan-changed: the supplied review value is duplicated or no longer matches. Plan and review again before taking. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             /** @description `slot-medium-mismatch`, `unknown-slot`, `unknown-source` (also: a mixer input's `{layout}` inside a multi-destination set), `unknown-feed` (an output slot's unknown layout or subtitle source) / `layout-not-admissible` (an output slot's or a mixer input's layout), missing Idempotency-Key, or not 1..=64 crosspoints (subtitle rules as on `/patch/plan`). A subtitle take re-points the output's subtitle route table at once; its outcome rides `route.output` as `subtitle:applied` or `subtitle:refused:not-in-run` (see the subtitle design note). */
@@ -20587,6 +21457,8 @@ export interface operations {
             /** @description The patch plan of the salvo's crosspoints (as `POST /patch/plan`): a `PatchPlan`, or a `SetPlan` with `set: {new_encoders, fits}` for two or more destinations. */
             200: {
                 headers: {
+                    /** @description Present for resolved cell crosspoints. Echo this opaque value on salvo take to check the saved salvo and bindings. It neither grants access nor reserves capacity. */
+                    "X-Cell-Plan"?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -20655,7 +21527,10 @@ export interface operations {
                 /** @description The output head this recall targets, if scoped to one head. */
                 head?: string | null;
             };
-            header?: never;
+            header?: {
+                /** @description Echo once from this salvo's plan to check the saved salvo and resolved cell bindings. Omit for an unconditional binding read. */
+                "X-Cell-Plan"?: string | null;
+            };
             path: {
                 /** @description Salvo id to take. */
                 id: string;
@@ -20707,6 +21582,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description cell-plan-changed: the supplied review value is duplicated or no longer matches. Plan and review the salvo again. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
                 };
             };
             /** @description `switcher-owns-program`: a switcher M/E is declared and the salvo recalls a layout or cell sources (Program is the M/E bus; edit the stored layout with `PUT /api/v1/layouts/{id}` or use a switcher select). Refused before the Idempotency-Key is reserved. A salvo of only tally/UMD recalls is unaffected. */

@@ -16,6 +16,7 @@ import { I18nProvider } from '@lingui/react';
 import { MemoryRouter } from 'react-router-dom';
 import { messages } from '../locales/en/messages';
 import { LayoutsPage } from './LayoutsPage';
+import { busAddressKey } from '../api/buses';
 import { Toaster } from '../components/ui/toaster';
 
 i18n.load('en', messages);
@@ -39,6 +40,7 @@ let putStatus = 200;
 let getEtag: string | undefined = 'v1';
 let getBodyOverride: Record<string, unknown> | undefined;
 let getCallCount = 0;
+let instanceRequest: { body: unknown; etag: string | null; instance: string; status: number } | undefined;
 const server = setupServer(
   http.get('*/api/v1/layouts', () => HttpResponse.json(layouts)),
   http.get('*/api/v1/layouts/:id', ({ params }) => {
@@ -77,6 +79,14 @@ const server = setupServer(
       { headers: { ETag: 'v2' } },
     );
   }),
+  http.get('*/api/v1/buses', () => HttpResponse.json({ buses: [
+    { address: { node: 'local', producer: { kind: 'source', id: 'cam-1' }, plane: 'video', tap: { stage: 'auto' } }, label: 'Camera One', consumers: [{ node: 'local', producer: { kind: 'source', id: 'cam-1' }, plane: 'video', tap: { stage: 'auto' } }], selectable: true },
+    { address: { node: 'local', producer: { kind: 'source', id: 'cam-2' }, plane: 'video', tap: { stage: 'auto' } }, label: 'Camera Two', consumers: [], selectable: true },
+  ] })),
+  http.post('*/api/v1/layouts/:id/instances/:instance', async ({ request, params }) => {
+    instanceRequest = { body: await request.json(), etag: request.headers.get('If-Match'), instance: String(params.instance), status: 201 };
+    return HttpResponse.json({ id: params.instance, name: 'News Copy', body: { cells: [] } }, { status: 201, headers: { ETag: 'v2' } });
+  }),
   http.get('*/api/v1/switcher/me1', () => (switcherOn
     ? HttpResponse.json({ program_source: 'cam-1', preview_source: 'cam-2', tick: 7, in_flight: false })
     : HttpResponse.json({ type: '/problems/conflict', title: 'Conflict', status: 409 }, { status: 409 }))),
@@ -97,6 +107,7 @@ afterEach(() => {
   applied = [];
   putBodies = [];
   putIfMatches = [];
+  instanceRequest = undefined;
   putStatus = 200;
   getEtag = 'v1';
   getBodyOverride = undefined;
@@ -161,12 +172,268 @@ describe('LayoutsPage Apply with the switcher on (#307)', () => {
   });
 });
 
+describe('LayoutsPage independent instances', () => {
+  it('only starts requested input stills, shares duplicate bindings and clears them on opt-out', async () => {
+    const user = userEvent.setup();
+    const requests: string[] = [];
+    server.use(http.get('*/api/v1/preview/inputs/:file', ({ params }) => {
+      requests.push(String(params.file));
+      return new HttpResponse('sample', { headers: { 'Content-Type': 'image/jpeg' } });
+    }));
+    vi.stubGlobal('URL', class extends URL {
+      static override createObjectURL() { return 'blob:camera-one'; }
+      static override revokeObjectURL() { /* test URL */ }
+    });
+    try {
+      page();
+      await user.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+      await screen.findByRole('button', { name: 'Select cell b: Camera Two' });
+      await user.selectOptions(screen.getByLabelText('b'), 'Camera One');
+      expect(requests).toEqual([]);
+      const toggle = screen.getByRole('checkbox', { name: 'Show input stills' });
+      await user.click(toggle);
+      const dialog = screen.getByRole('dialog');
+      await waitFor(() => { expect(dialog.querySelectorAll('img[src="blob:camera-one"]')).toHaveLength(2); });
+      expect(within(dialog).getAllByText('Input still · not output')).toHaveLength(2);
+      expect(requests).toEqual(['cam-1.jpg']);
+      await user.click(toggle);
+      expect(dialog.querySelector('img')).toBeNull();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('cues a source by position without touching the neighbouring cell or taking it live', async () => {
+    const user = userEvent.setup();
+    page();
+    await user.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+    const right = await screen.findByRole('button', { name: 'Select cell b: Camera Two' });
+    expect(right).toHaveStyle({ left: '50%', width: '50%' });
+    await user.click(right);
+    await user.click(screen.getByRole('button', { name: 'Assign Camera One to b' }));
+    expect(screen.getByLabelText('a')).toHaveDisplayValue('Camera One');
+    expect(screen.getByLabelText('b')).toHaveDisplayValue('Camera One');
+    expect(right).toHaveTextContent(/Camera Two.*Camera One/);
+    expect(screen.getByRole('button', { name: 'Apply cell changes' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Undo change to b' }));
+    expect(screen.getByLabelText('b')).toHaveDisplayValue('Camera Two');
+    expect(screen.getByRole('button', { name: 'Apply cell changes' })).toBeDisabled();
+  });
+
+  it('reviews affected outputs, sends only changed cells and pins the opening revision', async () => {
+    const user = userEvent.setup();
+    const edits: unknown[] = [];
+    const output = { node: 'local', producer: { kind: 'output', id: 'out' }, plane: 'video' };
+    server.use(http.get('*/api/v1/buses', () => HttpResponse.json({ buses: [
+      { address: { node: 'local', producer: { kind: 'layout', id: 'news' }, plane: 'video' }, label: 'NewsOne', consumers: [output], selectable: false },
+      { address: output, label: 'Lobby screen', consumers: [], selectable: false },
+      ...['One', 'Two'].map((name, i) => ({ address: { node: 'local', producer: { kind: 'source', id: `cam-${String(i + 1)}` }, plane: 'video' }, label: `Camera ${name}`, consumers: [], selectable: true })),
+    ] })), http.patch('*/api/v1/layouts/news/bindings', async ({ request }) => {
+      edits.push([request.headers.get('If-Match'), await request.json()]);
+      return HttpResponse.json(layouts[1], { headers: { ETag: 'v3' } });
+    }));
+    page();
+    await user.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+    expect(await screen.findByText('Lobby screen')).toBeInTheDocument();
+    const save = screen.getByRole('button', { name: 'Apply cell changes' });
+    expect(save).toBeDisabled();
+    expect(screen.getByLabelText('a')).toHaveDisplayValue('Camera One');
+    await user.selectOptions(screen.getByLabelText('a'), 'Camera Two');
+    expect(save).toBeEnabled();
+    await user.selectOptions(screen.getByLabelText('a'), 'Camera One');
+    expect(save).toBeDisabled();
+    await user.selectOptions(screen.getByLabelText('b'), 'Unbound');
+    getEtag = 'v2';
+    await user.click(save);
+    await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull(); });
+    expect(edits).toEqual([['v1', { bindings: { b: null } }]]);
+    expect(instanceRequest).toBeUndefined();
+    expect(putBodies).toEqual([]);
+  });
+
+  it('requires another review when a new output starts using the layout before apply', async () => {
+    let writes = 0;
+    let routed = false;
+    const output = { node: 'local', producer: { kind: 'output', id: 'tx' }, plane: 'video' };
+    server.use(http.get('*/api/v1/buses', () => HttpResponse.json({ buses: [
+      { address: { node: 'local', producer: { kind: 'layout', id: 'news' }, plane: 'video' }, label: 'NewsOne', consumers: routed ? [output] : [], selectable: false },
+      { address: output, label: 'Transmission', consumers: [], selectable: false },
+    ] })), http.patch('*/api/v1/layouts/news/bindings', () => {
+      writes += 1;
+      return HttpResponse.json(layouts[1], { headers: { ETag: 'v3' } });
+    }));
+    page();
+    await userEvent.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+    await screen.findByText('Keep current source: cam-1');
+    await userEvent.selectOptions(screen.getByLabelText('a'), 'Unbound');
+    const apply = screen.getByRole('button', { name: 'Apply cell changes' });
+    routed = true;
+    await userEvent.click(apply);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Connections changed');
+    expect(writes).toBe(0);
+    expect(screen.getByText('Transmission')).toBeInTheDocument();
+    await userEvent.click(apply);
+    await waitFor(() => { expect(writes).toBe(1); });
+  });
+
+  it('retains the intended cell patch but refuses to retry a stale revision', async () => {
+    const edits: unknown[] = [];
+    server.use(http.patch('*/api/v1/layouts/news/bindings', async ({ request }) => {
+      edits.push(await request.json());
+      return HttpResponse.json({ title: 'Conflict', detail: 'Layout changed since opening.' }, { status: 412 });
+    }));
+    page();
+    await userEvent.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+    await screen.findAllByText('Camera One');
+    await userEvent.selectOptions(screen.getByLabelText('a'), 'Camera Two');
+    const save = screen.getByRole('button', { name: 'Apply cell changes' });
+    await userEvent.click(save);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Layout changed since opening.');
+    expect(screen.getByLabelText('a')).toHaveDisplayValue('Camera Two');
+    expect(save).toBeDisabled();
+    await userEvent.click(save);
+    expect(edits).toEqual([{ bindings: { a: { node: 'local', producer: { kind: 'source', id: 'cam-2' }, plane: 'video', tap: { stage: 'auto' } } } }]);
+  });
+
+  it('matches reordered bus addresses and explicit defaults without conflating tracks or stages', () => {
+    const source = { node: 'local', plane: 'video', producer: { id: 'cam', kind: 'source' } } as const;
+    const key = busAddressKey(source);
+    expect(busAddressKey({ tap: { stage: 'auto' }, track: null, producer: { kind: 'source', id: 'cam' }, plane: 'video', node: 'local' })).toBe(key);
+    expect(busAddressKey({ ...source, track: '1' })).not.toBe(key);
+    expect(busAddressKey({ ...source, tap: { stage: 'original' } })).not.toBe(key);
+  });
+
+  it('shows the precise refusal for an invalid instance without losing bindings', async () => {
+    server.use(http.post('*/api/v1/layouts/:id/instances/:instance', () => HttpResponse.json({
+      title: 'Validation failed', status: 422, detail: 'Audio follows two different sources.',
+    }, { status: 422 })));
+    page();
+    await userEvent.click(await screen.findByRole('button', { name: 'Create instance: NewsOne' }));
+    await screen.findAllByText('Camera One');
+    await userEvent.selectOptions(screen.getByLabelText('a'), 'Camera One');
+    await userEvent.click(screen.getByRole('button', { name: 'Create instance' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Audio follows two different sources.');
+    expect(screen.getByLabelText('a')).toHaveDisplayValue('Camera One');
+  });
+
+  it('searches selectable cell bindings, exposes consumers, and creates via the template ETag only', async () => {
+    const user = userEvent.setup();
+    page();
+    await user.click(await screen.findByRole('button', { name: 'Create instance: NewsOne' }));
+    expect(await screen.findByText('a')).toBeInTheDocument();
+    expect(screen.getAllByText('Camera One').length).toBe(2);
+    expect(screen.getAllByText('Camera One').length).toBe(2);
+    await user.type(screen.getByLabelText('Search buses'), 'Camera Two');
+    const addr = JSON.stringify({ node: 'local', producer: { kind: 'source', id: 'cam-2' }, plane: 'video', tap: { stage: 'auto' } });
+    await user.selectOptions(screen.getByLabelText('a'), addr);
+    await user.selectOptions(screen.getByLabelText('b'), addr);
+    await user.clear(screen.getByLabelText('Search buses'));
+    await user.type(screen.getByLabelText('Search buses'), 'Camera One');
+    expect(screen.getByLabelText('a')).toHaveDisplayValue('Camera Two');
+    expect(screen.getByLabelText('b')).toHaveDisplayValue('Camera Two');
+    await user.clear(screen.getByLabelText('Instance name'));
+    await user.type(screen.getByLabelText('Instance name'), 'News Copy');
+    await user.click(screen.getByRole('button', { name: 'Create instance' }));
+    await waitFor(() => { expect(instanceRequest).toBeDefined(); });
+    expect(instanceRequest?.etag).toBe('v1');
+    const body = instanceRequest?.body as { name: string; bindings: Record<string, unknown> };
+    expect(body.name).toBe('News Copy');
+    expect(body.bindings).toEqual({ a: JSON.parse(addr), b: JSON.parse(addr) });
+    expect(Object.keys(body.bindings).sort()).toEqual(['a', 'b']);
+    expect(instanceRequest?.instance).toBeTruthy();
+    expect(screen.queryByText('News Copy')).not.toBeInTheDocument();
+  });
+});
+
 // PR-B: the "Layers" column + dialog editing the engine `overlays` sub-doc.
 function layersButton(name: string): HTMLButtonElement {
   return screen.getByRole('button', { name: `Layers: ${name}` });
 }
 
 describe('LayoutsPage Layers column + dialog', () => {
+  it('keeps delayed cells out of source patching and removes the final tap explicitly', async () => {
+    const user = userEvent.setup();
+    const cells = [cell('a', 0, 0.5, 'cam-1'), { ...cell('b', 0.5, 0.5, ''), source: {} }];
+    const base = { ...layouts[1]?.body, cells };
+    getBodyOverride = { ...base, routed_feedback: [{ cell: 'b', ticks: 6 }] };
+    page();
+    await user.click(await screen.findByRole('button', { name: 'Patch cells: NewsOne' }));
+    expect(await screen.findByText(/Clean feedback: 6 ticks/)).toBeInTheDocument();
+    expect(screen.queryByLabelText('b')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await user.click(layersButton('NewsOne'));
+    const delay = await screen.findByLabelText('Delay in ticks: b');
+    await user.click(screen.getByRole('button', { name: 'Reset to defaults' }));
+    expect(delay).toHaveValue('6');
+    await user.clear(delay);
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => { expect(putBodies).toHaveLength(1); });
+    expect(putBodies[0]?.body).toEqual(base);
+  });
+
+  it('budgets a shared clean writer by deepest tap and saves only empty destinations', async () => {
+    const user = userEvent.setup();
+    const cells = [cell('live', 0, 0.4, 'cam-1'), { id: 'echo', source: {} },
+      { id: 'second', source: {} }, { id: 'inline', source: { kind: 'ndi' } }];
+    getBodyOverride = { canvas: { ...canvas, width: 2048, height: 1024 }, cells,
+      routed_feedback: [{ cell: 'echo', ticks: 2 }], routed_sampling: 'box' };
+    page();
+    await screen.findByText('Single');
+    await user.click(layersButton('Single'));
+    const echo = await screen.findByLabelText('Delay in ticks: echo');
+    expect(echo).toHaveValue('2');
+    expect(screen.getAllByLabelText(/^Delay in ticks:/)).toHaveLength(2);
+    const second = screen.getByLabelText('Delay in ticks: second');
+    const save = screen.getByRole('button', { name: 'Save' });
+    for (const invalid of ['0', '1.5', '85']) {
+      await user.type(second, invalid);
+      expect(save).toBeDisabled();
+      await user.clear(second);
+    }
+    await user.type(second, '4');
+    expect(screen.getByText(/15\.00 MiB/)).toBeInTheDocument();
+    await user.clear(echo);
+    await user.click(save);
+    await waitFor(() => { expect(putBodies).toHaveLength(1); });
+    expect(putIfMatches).toEqual(['v1']);
+    expect(putBodies[0]?.body).toMatchObject({ cells, routed_sampling: 'box', routed_feedback: [{ cell: 'second', ticks: 4 }] });
+  });
+
+  it('does not erase a feedback destination it cannot resolve', async () => {
+    getBodyOverride = { ...layouts[0]?.body, routed_feedback: [{ cell: 'gone', ticks: 2 }] };
+    page();
+    await screen.findByText('Single');
+    await userEvent.click(layersButton('Single'));
+    await screen.findByLabelText('Routed cell scaling');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/feedback/i);
+  });
+
+  it('enables routed box sampling independently of overlays with a conditional save', async () => {
+    page();
+    await screen.findByText('Single');
+    await userEvent.click(layersButton('Single'));
+    const sampling = await screen.findByLabelText('Routed cell scaling');
+    expect(sampling).toHaveValue('reference');
+    await userEvent.selectOptions(sampling, 'box');
+    await userEvent.click(screen.getByRole('button', { name: 'Clean (no overlays)' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => { expect(putBodies).toHaveLength(1); });
+    expect(putIfMatches[0]).toBe('v1');
+    expect(putBodies[0]?.body).toMatchObject({ routed_sampling: 'box', overlays: { labels: false } });
+  });
+
+  it('loads the latest routed sampling choice and can restore reference scaling', async () => {
+    getBodyOverride = { ...layouts[0]?.body, routed_sampling: 'box' };
+    page();
+    await screen.findByText('Single');
+    await userEvent.click(layersButton('Single'));
+    const sampling = await screen.findByLabelText('Routed cell scaling');
+    expect(sampling).toHaveValue('box');
+    await userEvent.selectOptions(sampling, 'reference');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => { expect(putBodies).toHaveLength(1); });
+    expect(putBodies[0]?.body).toEqual(layouts[0]?.body);
+  });
+
   it('shows "All" for a layout with no overlays key (every layer at its default)', async () => {
     page();
     await screen.findByText('Single');

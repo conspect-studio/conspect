@@ -32,19 +32,13 @@ pub(crate) fn may_patch_output(principal: &Principal, output: &str) -> bool {
     super::output_routing::authorize_output_end(principal, output).is_ok()
 }
 
-/// One validated output-slot request: the output, its video feed and
-/// whether audio slot 0 `"follow"` was named. Named, it rides the video take
-/// exactly as the alias's `audio: "follow"` does (the output's audio follows
-/// its video from then on, replacing an explicit choice); omitted, the
-/// output keeps its current audio choice, as the alias without `audio`
-/// (#342 review T-M1).
-pub(crate) struct OutputPatch {
-    /// The output API id.
+/// An output patch changes one or both media; omitted slots stay untouched.
+pub(super) struct OutputPatch {
     pub output: String,
-    /// Video slot 0's feed.
-    pub video: VideoFeed,
-    /// Audio slot 0 `"follow"` was named in the patch.
-    pub audio_follow: bool,
+    pub video: Option<VideoFeed>,
+    pub audio: Option<AudioFeed>,
+    /// The authorized producer of a discrete track, never inferred by name.
+    pub track_owner: Option<String>,
 }
 
 /// Whether any crosspoint addresses an output slot.
@@ -73,6 +67,11 @@ fn video_feed(xp: &PatchCrosspoint) -> Result<VideoFeed, Box<Response>> {
     if let Some(id) = map.get("layout").and_then(Value::as_str) {
         return Ok(VideoFeed::Layout(id.to_owned()));
     }
+    if let Some(cell) = map.get("cell") {
+        return serde_json::from_value(cell.clone())
+            .map(VideoFeed::Cell)
+            .map_err(|_| refuse("invalid layout cell address"));
+    }
     match map.get("bus").and_then(Value::as_str) {
         Some("program") => Ok(VideoFeed::Bus(OutputBus::Program)),
         Some("preview") => Ok(VideoFeed::Bus(OutputBus::Preview)),
@@ -84,12 +83,45 @@ fn video_feed(xp: &PatchCrosspoint) -> Result<VideoFeed, Box<Response>> {
     }
 }
 
-/// Shape of an output request: one output, video slot 0 (required) and
-/// optionally audio slot 0 `follow`; nothing else.
-pub(crate) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
+fn audio_feed(value: &Value) -> Result<AudioFeed, Box<Response>> {
+    if value.as_str() == Some("follow") {
+        return Ok(AudioFeed::Follow);
+    }
+    if value == &json!({"bus":"program"}) {
+        return Ok(AudioFeed::Program);
+    }
+    if let (Some(owner), Some(track)) = (
+        value.get("source").and_then(Value::as_str),
+        value.get("track").and_then(Value::as_str),
+    ) {
+        if !owner.is_empty()
+            && !track.is_empty()
+            && value.as_object().is_some_and(|fields| fields.len() == 2)
+        {
+            return Ok(AudioFeed::Tracks(vec![track.to_owned()]));
+        }
+    }
+    value
+        .as_object()
+        .filter(|fields| fields.len() == 1)
+        .and_then(|fields| fields.get("source"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(|id| AudioFeed::Source(id.to_owned()))
+        .ok_or_else(|| {
+            Box::new(problem(
+                422,
+                "slot-medium-mismatch",
+                "expected follow, the program mix bus or a source audio bus",
+            ))
+        })
+}
+
+pub(super) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
     let mut output: Option<&str> = None;
     let mut video: Option<VideoFeed> = None;
-    let mut audio_follow = false;
+    let mut audio = None;
+    let mut track_owner = None;
     for xp in &req.crosspoints {
         let d = &xp.destination;
         let Some(this) = d.output.as_deref() else {
@@ -137,22 +169,28 @@ pub(crate) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
                 video = Some(video_feed(xp)?);
             }
             "audio" => {
-                if slot != 0 || xp.source != Value::String("follow".to_owned()) {
+                if slot != 0 {
                     return Err(Box::new(problem(
                         422,
                         "slot-medium-mismatch",
-                        "audio slots are fixed by the output's configuration in this release; \
-                         only audio slot 0 with \"follow\" (it rides the video take) is patchable",
+                        "audio slots above 0 are fixed by the output's configuration",
                     )));
                 }
-                if audio_follow {
+                if audio.is_some() {
                     return Err(Box::new(problem(
                         422,
                         "unknown-slot",
                         "audio slot 0 appears twice in one patch",
                     )));
                 }
-                audio_follow = true;
+                audio = Some(audio_feed(&xp.source)?);
+                if matches!(audio, Some(AudioFeed::Tracks(_))) {
+                    track_owner = xp
+                        .source
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
             }
             "subtitle" => {
                 return Err(Box::new(problem(
@@ -170,17 +208,18 @@ pub(crate) fn shape(req: &PatchRequest) -> Result<OutputPatch, Box<Response>> {
             }
         }
     }
-    let (Some(output), Some(video)) = (output, video) else {
+    let Some(output) = output else {
         return Err(Box::new(problem(
             422,
             "unknown-slot",
-            "an output patch needs its video slot 0 (audio slot 0 follow rides it)",
+            "an output patch needs a video or audio slot 0",
         )));
     };
     Ok(OutputPatch {
         output: output.to_owned(),
         video,
-        audio_follow,
+        audio,
+        track_owner,
     })
 }
 
@@ -191,28 +230,73 @@ fn refusal(kind: &str, detail: impl Into<String>) -> PatchRefusal {
     }
 }
 
+/// Audio and aggregate cost must use the same resolved owner as video.
+pub(super) struct SlotPlan {
+    pub plan: PatchPlan,
+    pub feed: Option<crate::output_routing::RoutedFeed>,
+}
+
+fn slot_cost(
+    principal: &Principal,
+    planned: &crate::output_routing::SlotPlan,
+    history: Option<super::output_routing::FrameStoreCost>,
+) -> (SlotCost, Option<PatchRefusal>) {
+    let global = principal.is_global();
+    let refusal = if !planned.cost.fits() {
+        Some(refusal(
+            "capacity",
+            capacity_text(
+                principal,
+                planned.cost.sessions_in_use,
+                planned.cost.sessions_max,
+            ),
+        ))
+    } else if history.is_some_and(|h| !h.fits) {
+        Some(refusal(
+            "frame-store-capacity",
+            super::output_routing::HISTORY_REFUSAL,
+        ))
+    } else {
+        None
+    };
+    (
+        SlotCost {
+            history,
+            new_encoders: u8::from(planned.cost.needs_encoder),
+            converts: planned.converts,
+            sessions_in_use: global.then_some(planned.cost.sessions_in_use),
+            sessions_max: global.then_some(planned.cost.sessions_max),
+            fits: refusal.is_none(),
+        },
+        refusal,
+    )
+}
+
 /// Plan an output patch (after role, count, authorization and shape).
-pub(crate) fn plan(
+fn video_plan(
     state: &AppState,
     principal: &Principal,
     req: &PatchRequest,
-    patch: &OutputPatch,
+    output: &str,
+    video: &VideoFeed,
     layout: Option<&super::output_routing::LayoutRead>,
-) -> ControlResult<Result<PatchPlan, Response>> {
+) -> ControlResult<Result<SlotPlan, Response>> {
     let Some(control) = state.output_routing.as_ref() else {
         return Ok(Err(routing_unavailable()));
     };
-    let Some(config_id) = config_id_of(state, &patch.output)? else {
+    let Some(config_id) = config_id_of(state, output)? else {
         return Err(ControlError::NotFound {
             kind: "output",
-            id: patch.output.clone(),
+            id: output.to_owned(),
         });
     };
     let mut planned_path = "P1";
     let mut passthrough: Option<String> = None;
     let mut cost = None;
-    let mut refused: Option<PatchRefusal> = None;
-    match resolve_feed(state, principal, &patch.video, layout)? {
+    let refused: Option<PatchRefusal>;
+    let resolved = resolve_feed(state, principal, video, layout)?;
+    let owner = resolved.as_ref().ok().map(|(feed, _)| feed.clone());
+    match resolved {
         Err((_, "unknown-feed", _)) => {
             refused = Some(refusal(
                 "unknown-source",
@@ -221,29 +305,14 @@ pub(crate) fn plan(
         }
         // `layout-not-admissible` (another canvas, unsolvable, translucent).
         Err((_, kind, detail)) => refused = Some(refusal(kind, detail)),
-        Ok((feed, _)) => match control.routing.plan_slot(&config_id, &feed) {
+        Ok((feed, body)) => match control.routing.plan_slot(&config_id, &feed) {
             Ok(planned) => {
                 planned_path = planned.path.as_str();
                 passthrough.clone_from(&planned.passthrough);
-                let fits = planned.cost.fits();
-                let global = principal.is_global();
-                cost = Some(SlotCost {
-                    new_encoders: u8::from(planned.cost.needs_encoder),
-                    converts: planned.converts,
-                    sessions_in_use: global.then_some(planned.cost.sessions_in_use),
-                    sessions_max: global.then_some(planned.cost.sessions_max),
-                    fits,
-                });
-                if !fits {
-                    refused = Some(refusal(
-                        "capacity",
-                        capacity_text(
-                            principal,
-                            planned.cost.sessions_in_use,
-                            planned.cost.sessions_max,
-                        ),
-                    ));
-                }
+                let history = super::output_routing::history_cost(control, body.as_ref());
+                let (charge, reason) = slot_cost(principal, &planned, history);
+                cost = Some(charge);
+                refused = reason;
             }
             Err(PlanRefusal::SwitcherRequired) => {
                 refused = Some(refusal(
@@ -281,6 +350,12 @@ pub(crate) fn plan(
     for xp in &req.crosspoints {
         let video = xp.plane == "video";
         crosspoints.push(PlannedCrosspoint {
+            cell_owner: match &owner {
+                Some(crate::output_routing::RoutedFeed::Cell(binding)) if video => {
+                    Some(binding.input.clone())
+                }
+                _ => None,
+            },
             destination: xp.destination.clone(),
             path: if video { planned_path } else { "follow" },
             passthrough: if video { passthrough.clone() } else { None },
@@ -290,17 +365,120 @@ pub(crate) fn plan(
             note: None,
         });
     }
-    Ok(Ok(PatchPlan {
-        class: "class1",
-        can_take: refused.is_none(),
-        crosspoints,
+    Ok(Ok(SlotPlan {
+        feed: owner,
+        plan: PatchPlan {
+            class: "class1",
+            can_take: refused.is_none(),
+            crosspoints,
+        },
     }))
+}
+
+pub(super) fn plan(
+    state: &AppState,
+    principal: &Principal,
+    req: &PatchRequest,
+    patch: &OutputPatch,
+    layout: Option<&super::output_routing::LayoutRead>,
+) -> ControlResult<Result<SlotPlan, Response>> {
+    plan_slots(
+        state,
+        principal,
+        req,
+        &patch.output,
+        patch.video.as_ref(),
+        (patch.audio.as_ref(), patch.track_owner.as_deref()),
+        layout,
+    )
+}
+
+fn plan_slots(
+    state: &AppState,
+    principal: &Principal,
+    req: &PatchRequest,
+    output_id: &str,
+    video: Option<&VideoFeed>,
+    selection: (Option<&AudioFeed>, Option<&str>),
+    layout: Option<&super::output_routing::LayoutRead>,
+) -> ControlResult<Result<SlotPlan, Response>> {
+    let mut result = if let Some(feed) = video {
+        match video_plan(state, principal, req, output_id, feed, layout)? {
+            Ok(plan) => plan,
+            Err(response) => return Ok(Err(response)),
+        }
+    } else {
+        SlotPlan {
+            feed: None,
+            plan: PatchPlan {
+                class: "class1",
+                can_take: true,
+                crosspoints: req
+                    .crosspoints
+                    .iter()
+                    .map(|xp| PlannedCrosspoint {
+                        cell_owner: None,
+                        destination: xp.destination.clone(),
+                        path: "follow",
+                        passthrough: None,
+                        on_air: false,
+                        cost: None,
+                        refusal: None,
+                        note: None,
+                    })
+                    .collect(),
+            },
+        }
+    };
+    let (Some(audio), owner) = selection else {
+        return Ok(Ok(result));
+    };
+    let Some(control) = &state.output_routing else {
+        return Ok(Err(routing_unavailable()));
+    };
+    let output = super::output_routing::output_of(state, output_id)?.ok_or_else(|| {
+        ControlError::NotFound {
+            kind: "output",
+            id: output_id.to_owned(),
+        }
+    })?;
+    let video = &result.feed;
+    let reason =
+        match super::output_routing::resolve_audio(state, principal, &output, audio, owner)? {
+            Err((_, r)) => Some(refusal(&r.kind, r.detail)),
+            Ok(choice) => {
+                match control
+                    .routing
+                    .plan_audio(&output.id(), video.as_ref(), Some(&choice))
+                {
+                    Ok(_) => None,
+                    Err(PlanRefusal::OutputKindUnroutable) => Some(refusal(
+                        "output-kind-unroutable",
+                        "This output cannot switch feeds live",
+                    )),
+                    Err(_) => Some(refusal(
+                        "audio-unsupported",
+                        "This output cannot carry the requested audio",
+                    )),
+                }
+            }
+        };
+    result.plan.can_take &= reason.is_none();
+    for (xp, row) in req.crosspoints.iter().zip(&mut result.plan.crosspoints) {
+        if xp.plane == "audio" {
+            if !matches!(audio, AudioFeed::Follow) {
+                row.path = "audio";
+            }
+            row.refusal.clone_from(&reason);
+        }
+    }
+    Ok(Ok(result))
 }
 
 /// Take an output patch through the slot-0 take machinery. `Ok(op)` is the
 /// operation id to answer `202 {operation_id, status:"accepted"}` with (a
 /// replay answers its own first operation).
-pub(crate) fn take(
+pub(super) fn take(
     state: &AppState,
     principal: &Principal,
     idem: &IdempotencyKey,
@@ -322,8 +500,8 @@ pub(crate) fn take(
             principal,
             idem,
             &patch.output,
-            Some(&patch.video),
-            patch.audio_follow.then_some(&AudioFeed::Follow),
+            patch.video.as_ref(),
+            (patch.audio.as_ref(), patch.track_owner.as_deref()),
             layout,
         )? {
             SlotTake::Accepted(op) => Ok(op),
@@ -372,10 +550,10 @@ pub(crate) async fn outputs_view(
             continue;
         };
         let readback = live.as_ref().and_then(|l| l.outputs.get(&body.id()));
-        let feed_view = |bus: &str| {
-            crate::output_routing::RoutedFeed::from_bus_name(bus)
+        let feed_view = |resolved: Option<crate::output_routing::RoutedFeed>, layout| {
+            resolved
+                .filter(|feed| super::routing::may_read_live(principal, &layouts, feed, layout))
                 .map(|feed| feed.video_feed())
-                .filter(|feed| super::routing::may_read_feed(principal, &layouts, feed))
                 .and_then(|feed| serde_json::to_value(feed).ok())
                 .unwrap_or_else(|| redacted.clone())
         };
@@ -383,10 +561,14 @@ pub(crate) async fn outputs_view(
         // not in this run): the live state is unknown and reported as such
         // (`source`/`path` null, `live: false`), never an invented Program
         // P1 (#342 review T-M2).
-        let video_source = readback.map_or(Value::Null, |r| feed_view(&r.bus));
-        let pending = readback
-            .and_then(|r| r.pending.as_ref())
-            .map(|(bus, held)| json!({ "source": feed_view(bus), "held_ticks": held }));
+        let video_source = readback.map_or(Value::Null, |r| {
+            feed_view(r.current_feed(), r.cells.layout.as_ref())
+        });
+        let pending = readback.and_then(|r| {
+            r.pending.as_ref().map(
+                |(_, held)| json!({ "source": feed_view(r.pending_feed(),r.cells.pending_layout.as_ref()), "held_ticks": held }),
+            )
+        });
         let path = readback
             .and(state.output_routing.as_ref())
             .and_then(|c| c.routing.current_path(&body.id()))
@@ -470,7 +652,11 @@ async fn layouts_on_air(
             let buses = std::iter::once(readback.bus.as_str())
                 .chain(readback.pending.as_ref().map(|(bus, _)| bus.as_str()));
             for bus in buses {
-                if let Some(id) = bus.strip_prefix("aux:") {
+                let cell = multiview_config::CellFeed::from_bus_name(bus);
+                if let Some(id) = bus
+                    .strip_prefix("aux:")
+                    .or_else(|| cell.as_ref().map(|c| c.layout.as_str()))
+                {
                     if crate::auth::authorize_object(principal, id).is_ok()
                         && !wanted.iter().any(|w| w == id)
                     {
@@ -483,23 +669,12 @@ async fn layouts_on_air(
     let mut layouts = super::routing::LayoutSources::new();
     for id in wanted {
         let read = super::output_routing::read_layout(state, &id).await?;
-        if let Some(body) = read.body.as_ref() {
-            if let Ok(doc) = multiview_config::LayoutDocument::from_body(body) {
-                let sources = doc
-                    .cells
-                    .iter()
-                    .filter_map(|c| c.source.input_id.clone())
-                    .collect();
-                // #306: the layout's `audio` attribute rides along (what
-                // `follow` resolves to on it), exactly as `layout_sources`.
-                layouts.insert(
-                    id,
-                    super::routing::LayoutReadback {
-                        sources,
-                        audio: doc.audio,
-                    },
-                );
-            }
+        if let Some(layout) = read
+            .body
+            .as_ref()
+            .and_then(super::routing::LayoutReadback::from_body)
+        {
+            layouts.insert(id, layout);
         }
     }
     Ok(layouts)

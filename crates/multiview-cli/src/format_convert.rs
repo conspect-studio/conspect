@@ -12,10 +12,10 @@
 //! consumer hands it each baked canvas with a non-blocking `try_send` on a
 //! bounded channel of capacity [`CONVERT_QUEUE`] (full: dropped and counted);
 //! the thread converts and publishes `(tick, picture)` into a wait-free
-//! [`SwapCell`]. A base worker at that format ([`ConvertedWorker`]) never
-//! converts and never fails on a convert: each tick it encodes the newest
-//! published picture (at most one tick old in the steady state), or a black
-//! picture at the format, allocated once on the worker. So a slow or wedged convert freezes (or blacks) only its own
+//! [`SwapCell`]. Before dispatch the bake consumer latches one causal sample
+//! per format for all its base keys. A worker backlog can never pull a later
+//! picture into an earlier tick. Before the first sample all keys share one
+//! preallocated black picture. A slow or wedged convert freezes only its own
 //! outputs; the clock, the consumer, Program and every other output are
 //! untouched. A converted base output lags by up to one tick (the aux path's
 //! newest-frame rule). One convert per (Program, format) holds by
@@ -68,6 +68,7 @@ pub struct FormatConvert {
     format: AuxFormat,
     ring: Vec<Arc<Nv12Image>>,
     last: Option<Arc<Nv12Image>>,
+    last_source: Option<std::num::NonZeroU64>,
     converts: u64,
 }
 
@@ -79,6 +80,7 @@ impl FormatConvert {
             format,
             ring: Vec::new(),
             last: None,
+            last_source: None,
             converts: 0,
         }
     }
@@ -106,12 +108,21 @@ impl FormatConvert {
     /// downstream it repeats its last picture; `None` only when nothing could
     /// ever be drawn (a degenerate size before any success).
     pub fn convert(&mut self, src: &Arc<Nv12Image>) -> Option<Arc<Nv12Image>> {
+        self.current(src).or_else(|| self.last.clone())
+    }
+
+    // The asynchronous slot already holds the previous picture. Do not
+    // republish it with a false source tick when all buffers are leased.
+    fn current(&mut self, src: &Arc<Nv12Image>) -> Option<Arc<Nv12Image>> {
         if src.width() == self.format.width && src.height() == self.format.height {
             return Some(Arc::clone(src));
         }
-        let Some(frame) = self.draw(src) else {
+        let publication = src.publication_id();
+        if publication.is_some() && publication == self.last_source {
             return self.last.clone();
-        };
+        }
+        let frame = self.draw(src)?;
+        self.last_source = publication;
         self.converts = self.converts.saturating_add(1);
         self.last = Some(Arc::clone(&frame));
         Some(frame)
@@ -195,6 +206,8 @@ pub type ConvertHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// One base format's convert thread, owned by the bake consumer.
 pub struct ConvertStage {
+    #[cfg(feature = "ffmpeg")]
+    latched: Option<Arc<Nv12Image>>,
     format: AuxFormat,
     tx: Option<std::sync::mpsc::SyncSender<(u64, Arc<Nv12Image>)>>,
     slot: Arc<ConvertedSlot>,
@@ -237,7 +250,7 @@ impl ConvertStage {
                         if let Some(hook) = hook.as_ref() {
                             hook(tick);
                         }
-                        convert.convert(&canvas)
+                        convert.current(&canvas)
                     }));
                     match body {
                         Ok(Some(frame)) => thread_slot.publish(tick, frame),
@@ -255,6 +268,8 @@ impl ConvertStage {
                 }
             })?;
         Ok(Self {
+            #[cfg(feature = "ffmpeg")]
+            latched: None,
             format,
             tx: Some(tx),
             slot,
@@ -293,6 +308,66 @@ pub struct ConvertStages {
 }
 
 impl ConvertStages {
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn bind(
+        &mut self,
+        format: AuxFormat,
+        color: ColorInfo,
+        hook: Option<&ConvertHook>,
+    ) -> Result<usize, PipelineError> {
+        if let Some(index) = self
+            .stages
+            .iter()
+            .position(|stage| stage.format == format && stage.latched.is_some())
+        {
+            return Ok(index);
+        }
+        let black = black_at(format, color).ok_or_else(|| PipelineError::Output {
+            kind: "format-convert",
+            reason: format!(
+                "cannot allocate a {}x{} picture",
+                format.width, format.height
+            ),
+        })?;
+        let slot = self
+            .slot_for(format, hook)
+            .map_err(|e| PipelineError::thread_spawn("format-convert", e))?;
+        let (index, stage) = self
+            .stages
+            .iter_mut()
+            .enumerate()
+            .find(|(_, stage)| Arc::ptr_eq(&stage.slot, &slot))
+            .ok_or_else(|| PipelineError::Output {
+                kind: "format-convert",
+                reason: "missing conversion stage".into(),
+            })?;
+        stage.latched = Some(black);
+        Ok(index)
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn latch(&mut self, tick: u64) {
+        for stage in &mut self.stages {
+            if let Some(sample) = stage.slot.latest().filter(|sample| sample.tick <= tick) {
+                stage.latched = Some(Arc::clone(&sample.frame));
+            }
+        }
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    pub(crate) fn canvas_for(
+        &self,
+        binding: Option<usize>,
+        canvas: &Arc<Nv12Image>,
+    ) -> Arc<Nv12Image> {
+        Arc::clone(
+            binding
+                .and_then(|index| self.stages.get(index))
+                .and_then(|stage| stage.latched.as_ref())
+                .unwrap_or(canvas),
+        )
+    }
+
     /// The slot of `format`, spawning its stage on first use.
     ///
     /// # Errors
@@ -480,6 +555,9 @@ impl VideoEncodeWorker for ConvertLive {
 
 #[cfg(feature = "ffmpeg")]
 impl LiveEncoder for ConvertLive {
+    fn formatted_tap(&self) -> crate::output_routing::FormattedTap {
+        self.inner.formatted_tap()
+    }
     fn start_at(&mut self, t0: u64) {
         self.inner.start_at(t0);
     }
@@ -529,6 +607,49 @@ mod tests {
     }
 
     #[test]
+    fn repeated_publication_reuses_one_resize_but_mutated_source_redraws() {
+        let mut convert = FormatConvert::new(vertical());
+        let mut src = picture(192, 108);
+        let first = convert.convert(&src).unwrap();
+        for _ in 0..20 {
+            assert!(Arc::ptr_eq(&first, &convert.convert(&src).unwrap()));
+        }
+        assert_eq!(convert.converts(), 1);
+        Arc::get_mut(&mut src).unwrap().planes_mut().0.fill(80);
+        let next = convert.convert(&src).unwrap();
+        assert_eq!(convert.converts(), 2);
+        assert!(next.y_plane().iter().all(|v| *v == 80));
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn base_keys_share_one_causal_sample_even_when_the_converter_overtakes_workers() {
+        let mut stages = ConvertStages::default();
+        let slot = stages.slot_for(vertical(), None).unwrap();
+        let canvas = picture(192, 108);
+        let first = picture(108, 192);
+        let binding = Some(stages.bind(vertical(), canvas.color(), None).unwrap());
+        assert_eq!(
+            binding,
+            Some(stages.bind(vertical(), canvas.color(), None).unwrap())
+        );
+        slot.publish(2, first.clone());
+        stages.latch(1);
+        let black = stages.canvas_for(binding, &canvas);
+        assert!(black.y_plane().iter().all(|v| *v == 16));
+        stages.latch(2);
+        let a = stages.canvas_for(binding, &canvas);
+        slot.publish(4, picture(108, 192));
+        let b = stages.canvas_for(binding, &canvas);
+        assert!(Arc::ptr_eq(&first, &a) && Arc::ptr_eq(&a, &b));
+        stages.latch(3);
+        assert!(Arc::ptr_eq(&a, &stages.canvas_for(binding, &canvas)));
+        stages.latch(4);
+        assert!(!Arc::ptr_eq(&a, &stages.canvas_for(binding, &canvas)));
+        assert!(Arc::ptr_eq(&canvas, &stages.canvas_for(None, &canvas)));
+    }
+
+    #[test]
     fn identity_passes_the_same_arc_and_allocates_nothing() {
         let mut c = FormatConvert::new(AuxFormat::new(192, 108, OutputFit::default()));
         let src = picture(192, 108);
@@ -558,6 +679,33 @@ mod tests {
         drop(held);
         let fresh = c.convert(&picture(192, 108)).unwrap();
         assert_eq!((fresh.width(), fresh.height()), (108, 192));
+    }
+
+    #[test]
+    fn pinned_stage_does_not_relabel_an_old_surface_or_cache_a_missed_resize() {
+        let stage = ConvertStage::spawn(vertical(), None).unwrap();
+        let slot = stage.slot();
+        let mut held = Vec::new();
+        for tick in 0..u64::try_from(CONVERT_RING_BUFFERS).unwrap() {
+            stage.offer(tick, &picture(192, 108));
+            assert!(wait_for(|| slot.latest().is_some_and(|c| c.tick == tick)));
+            held.push(slot.latest().unwrap());
+        }
+        let next = picture(192, 108);
+        stage.offer(20, &next);
+        // FIFO barrier: an identity never needs the ring, so the converter
+        // can acknowledge tick 21 even while every resize surface is pinned.
+        stage.offer(21, &picture(108, 192));
+        assert!(wait_for(|| slot.latest().is_some_and(|c| c.tick == 21)));
+        drop(held);
+        stage.offer(22, &next);
+        assert!(wait_for(|| slot.latest().is_some_and(|c| c.tick == 22)));
+        drop(stage);
+        assert!(wait_for(|| slot.failed.load(Ordering::Acquire)));
+        assert_eq!(
+            slot.published.load(Ordering::Relaxed),
+            u64::try_from(CONVERT_RING_BUFFERS).unwrap() + 2
+        );
     }
 
     #[test]

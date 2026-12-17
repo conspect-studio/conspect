@@ -30,6 +30,20 @@ fn on_demand_is_explicit_and_round_trips() {
 }
 
 #[test]
+fn bus_lifecycle_modes_round_trip_without_rewriting_legacy_defaults() {
+    for (token, want) in [
+        ("automatic", SourceActivation::Automatic),
+        ("warm", SourceActivation::Warm),
+        ("always_active", SourceActivation::AlwaysActive),
+        ("on_demand", SourceActivation::OnDemand),
+    ] {
+        let source = source(serde_json::json!({"id":"a", "kind":"bars", "activation":token}));
+        assert_eq!(source.effective_activation(), want);
+        assert_eq!(serde_json::to_value(&source).unwrap()["activation"], token);
+    }
+}
+
+#[test]
 fn the_legacy_demand_block_still_loads_and_is_not_written_back() {
     let pinned =
         source(serde_json::json!({"id": "a", "kind": "bars", "demand": {"always_on": true}}));
@@ -114,4 +128,13 @@ fn the_legacy_alias_survives_a_json_and_toml_round_trip() {
     built.activation = None;
     let json = serde_json::to_value(&built).unwrap();
     assert_eq!(json["activation"], "on_demand", "{json}");
+}
+
+#[test]
+fn demand_guarantee_cannot_exceed_start_concurrency() {
+    let config = multiview_config::MultiviewConfig::load_from_toml(
+        "schema_version = 1\n[canvas]\nwidth = 1280\nheight = 720\nfps = \"30/1\"\npixel_format = \"nv12\"\nbackground = \"#000000\"\n[canvas.color]\nprofile = \"sdr-bt709-limited\"\n[layout]\nkind = \"preset\"\npreset = \"2x2\"\n[system.demand]\nguaranteed_starts = 3\nmax_concurrent_starts = 2\n",
+    )
+    .unwrap();
+    assert!(config.validate().is_err());
 }

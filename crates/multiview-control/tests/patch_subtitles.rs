@@ -673,6 +673,67 @@ async fn between_runs_a_take_is_503_and_frees_its_key() {
 }
 
 #[tokio::test]
+async fn inventory_subtitle_addresses_patch_and_follow_live_slots_not_desired_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let inventory = body_json(send(&rig.router, get("/api/v1/buses", SUBS)).await).await;
+    let rail = |inventory: &Value, id: &str| {
+        inventory["buses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row["address"]["producer"]["id"] == id
+                    && row["address"]["plane"] == "subtitle"
+                    && row["address"]["tap"]["stage"] == "auto"
+            })
+            .expect("default subtitle rail")
+            .clone()
+    };
+    let a = rail(&inventory, "cam_a");
+    let b = rail(&inventory, "cam_b");
+    assert_eq!(a["consumers"][0]["track"], "slot:0");
+    assert_eq!(b["consumers"], json!([]));
+    let request = patch(vec![sub("output-0", 1, b["address"].clone())]);
+    let (status, detail) = plan(&rig, SUBS, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["can_take"], true);
+    let (status, detail) = take(&rig, SUBS, "inventory-sub", request).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{detail}");
+    let after = body_json(send(&rig.router, get("/api/v1/buses", SUBS)).await).await;
+    let slot = &rail(&after, "cam_b")["consumers"][0];
+    assert_eq!(slot["producer"], json!({"kind":"output","id":"output-0"}));
+    assert_eq!(slot["track"], "slot:1");
+    assert!(after["buses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["address"] == *slot));
+    rig.fake
+        .state
+        .lock()
+        .unwrap()
+        .tables
+        .insert(OUT_A.into(), vec![Some("secret-cam".into())]);
+    let limited = body_json(send(&rig.router, get("/api/v1/buses", LIMITED)).await).await;
+    assert!(!limited.to_string().contains("secret-cam"));
+    assert!(!limited.to_string().contains("cam_b"));
+    assert_eq!(rail(&limited, "cam_a")["consumers"], json!([]));
+    let slots = limited["buses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["address"]["producer"]["kind"] == "output" && row["address"]["plane"] == "subtitle"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(slots.len(), 1, "no stale or config-only slots");
+    assert_eq!(slots[0]["address"]["track"], "slot:0");
+    let denied = body_json(send(&rig.router, get("/api/v1/buses", NO_AXIS)).await).await;
+    assert!(!denied.to_string().contains("output-0"));
+}
+
+#[tokio::test]
 async fn get_lists_subtitle_slots_live_or_from_config_with_redaction() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));

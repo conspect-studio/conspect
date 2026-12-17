@@ -26,12 +26,16 @@ use support::{
 /// A fake demand manager: `cam` is ready under one cell, everything else idle.
 #[derive(Default)]
 struct FakeDemand {
+    automatic: bool,
     touched: Mutex<Vec<String>>,
     started: Mutex<Vec<String>>,
     stopped: Mutex<Vec<String>>,
 }
 
 impl SourceDemandProvider for FakeDemand {
+    fn automatic(&self) -> bool {
+        self.automatic
+    }
     fn status(&self, id: &str) -> SourceDemandView {
         self.active()
             .into_iter()
@@ -109,6 +113,21 @@ fn harness_with_demand(demand: Arc<FakeDemand>) -> support::Harness {
         let state = state.with_source_demand(demand);
         state.with_seeded_resources(seeded)
     })
+}
+
+#[tokio::test]
+async fn implicit_activation_tracks_the_live_manager_default_across_status_views() {
+    let h = harness_with_demand(Arc::new(FakeDemand {
+        automatic: true,
+        ..FakeDemand::default()
+    }));
+    let list =
+        body_json(send(&h.router, get("/api/v1/sources/status", OPERATOR_TOKEN)).await).await;
+    assert_eq!(list[0]["activation"], "automatic");
+    assert_eq!(list[1]["activation"], "on_demand");
+    let single =
+        body_json(send(&h.router, get("/api/v1/sources/cam/status", OPERATOR_TOKEN)).await).await;
+    assert_eq!(single["activation"], "automatic");
 }
 
 #[tokio::test]

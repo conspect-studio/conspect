@@ -203,6 +203,20 @@ pub enum LayoutChange {
     /// The layout was edited: its newly resolved body (same id). Outputs on
     /// it compose the new body from the next tick, at an IDR.
     Edited(LayoutRef),
+    /// Same edit with the control-authorized output targets for cell refresh.
+    WithCells(
+        LayoutRef,
+        Arc<[(usize, multiview_control::output_routing::CellBinding)]>,
+    ),
+    /// The wall no longer routes, but named inputs can still be tapped.
+    CellsOnly {
+        /// Instance id shared by all bindings.
+        id: String,
+        /// Same edit fence as the wall removal.
+        revision: u64,
+        /// Authorized outputs and pre-placement owners.
+        targets: Arc<[(usize, multiview_control::output_routing::CellBinding)]>,
+    },
     /// The layout was deleted or no longer routes (another canvas, a
     /// translucent cell), at `revision` ([`next_layout_revision`] order):
     /// outputs on it fall back to Program, and a take carrying an older body
@@ -218,15 +232,15 @@ pub enum LayoutChange {
 impl LayoutChange {
     fn id(&self) -> &str {
         match self {
-            Self::Edited(layout) => &layout.id,
-            Self::Removed { id, .. } => id,
+            Self::Edited(layout) | Self::WithCells(layout, _) => &layout.id,
+            Self::Removed { id, .. } | Self::CellsOnly { id, .. } => id,
         }
     }
 
     fn revision(&self) -> u64 {
         match self {
-            Self::Edited(layout) => layout.body.revision,
-            Self::Removed { revision, .. } => *revision,
+            Self::Edited(layout) | Self::WithCells(layout, _) => layout.body.revision,
+            Self::Removed { revision, .. } | Self::CellsOnly { revision, .. } => *revision,
         }
     }
 }
@@ -253,11 +267,25 @@ pub const LAYOUT_CHANGES_PER_TICK: usize = 8;
 /// blocks the consumer; on contention it retries next tick).
 #[derive(Default)]
 struct InboxState {
+    drained: u64,
     changes: HashMap<String, LayoutChange>,
     forgotten: u64,
 }
 
 type LayoutInbox = Arc<Mutex<InboxState>>;
+
+// The review HMAC salt rotates at process start, so run IDs only need to
+// distinguish successive router instances within this process.
+static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+
+use multiview_compositor::pipeline::history::PictureBudget;
+
+fn history_within_budget(costs: impl Iterator<Item = usize>, formatted: &PictureBudget) -> bool {
+    std::iter::once(formatted.used())
+        .chain(costs)
+        .try_fold(crate::routing_aux::MAX_HISTORY_BYTES, usize::checked_sub)
+        .is_some()
+}
 
 /// Insert `change` into a revision-ordered map (an older revision for the
 /// same id is ignored). At `bound` entries the oldest is evicted (removals
@@ -280,7 +308,7 @@ fn remember(
         if let Some((oldest, revision)) = map
             .iter()
             .filter(|(id, _)| !keep.iter().any(|k| k == *id))
-            .min_by_key(|(_, c)| (matches!(c, LayoutChange::Edited(_)), c.revision()))
+            .min_by_key(|(_, c)| (!matches!(c, LayoutChange::Removed { .. }), c.revision()))
             .map(|(id, c)| (id.clone(), c.revision()))
         {
             map.remove(&oldest);
@@ -416,9 +444,236 @@ pub struct PendingView {
     pub held_ticks: u64,
 }
 
+/// Identity of the exact landed feed, without pinning a retired surface or
+/// looking up a replacement with the same name after a reset.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WorkSlot(std::sync::Weak<PictureBusSlot>);
+
+impl PartialEq for WorkSlot {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+impl Eq for WorkSlot {}
+
+impl WorkSlot {
+    pub(crate) fn review_generation(&self) -> Option<u64> {
+        Some(self.0.upgrade()?.review_generation())
+    }
+
+    pub(crate) fn sample(&self) -> Option<multiview_control::output_routing::PictureWork> {
+        self.0.upgrade()?.work()
+    }
+}
+
+pub use multiview_control::output_routing::FormattedVideo;
+#[path = "formatted_delay.rs"]
+mod formatted_delay;
+pub use formatted_delay::{FormattedDelay, SourceGrant};
+#[path = "formatted_return.rs"]
+mod formatted_return;
+pub use formatted_return::{FormattedReturn, ReturnLease};
+
+#[derive(Debug, Default)]
+pub(crate) struct FormattedMeter {
+    pub(crate) headroom: EncodeHeadroom,
+    sequence: AtomicU64,
+    tick: AtomicU64,
+    dimensions: AtomicU64,
+    requested: AtomicBool,
+    delay: formatted_delay::Publisher,
+    reader: std::sync::Mutex<std::sync::Weak<std::sync::OnceLock<BakedTick>>>,
+}
+
+/// Single writer. A measured service-time screen, not a prediction of
+/// downstream latency or a reservation of future hardware throughput.
+#[derive(Debug, Default)]
+pub(crate) struct EncodeHeadroom {
+    origin: std::sync::OnceLock<std::time::Instant>,
+    sequence: AtomicU64,
+    tick: AtomicU64,
+    period: AtomicU64,
+    streak: AtomicU64,
+    stamp: AtomicU64,
+}
+
+impl EncodeHeadroom {
+    const REQUIRED: u64 = 120;
+
+    pub(crate) fn finish(
+        &self,
+        tick: u64,
+        num: i64,
+        den: i64,
+        elapsed: std::time::Duration,
+        now: std::time::Instant,
+    ) {
+        let period = if num > 0 && den > 0 {
+            u64::try_from(i128::from(num) * 1_000_000_000 / i128::from(den)).unwrap_or(0)
+        } else {
+            0
+        };
+        let origin = self.origin.get_or_init(|| now);
+        let stamp =
+            u64::try_from(now.saturating_duration_since(*origin).as_nanos()).unwrap_or(u64::MAX);
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+        let contiguous = self.tick.load(Ordering::SeqCst).checked_add(1) == Some(tick)
+            && self.period.load(Ordering::SeqCst) == period
+            && stamp.saturating_sub(self.stamp.load(Ordering::SeqCst)) <= period.saturating_mul(3);
+        let streak = if period == 0 || elapsed.as_nanos() > u128::from(period / 2) {
+            0
+        } else if contiguous {
+            self.streak.load(Ordering::SeqCst).saturating_add(1)
+        } else {
+            1
+        };
+        self.tick.store(tick, Ordering::SeqCst);
+        self.stamp.store(stamp, Ordering::SeqCst);
+        self.period.store(period, Ordering::SeqCst);
+        self.streak.store(streak, Ordering::SeqCst);
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn ready(&self, since: u64, now: std::time::Instant) -> bool {
+        let Some(origin) = self.origin.get() else {
+            return false;
+        };
+        let seq = self.sequence.load(Ordering::SeqCst);
+        let stamp = self.stamp.load(Ordering::SeqCst);
+        let period = self.period.load(Ordering::SeqCst);
+        let elapsed = now.saturating_duration_since(*origin).as_nanos();
+        seq % 2 == 0
+            && self.streak.load(Ordering::SeqCst) >= Self::REQUIRED
+            && self.tick.load(Ordering::SeqCst).saturating_sub(since) >= Self::REQUIRED - 1
+            && elapsed >= u128::from(stamp)
+            && elapsed - u128::from(stamp) <= 3 * u128::from(period)
+            && self.sequence.load(Ordering::SeqCst) == seq
+    }
+}
+
+impl FormattedMeter {
+    /// Single encoder worker writer. Metering alone never pins a picture.
+    pub(crate) fn record(&self, item: &BakedTick) {
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+        self.tick.store(item.tick, Ordering::SeqCst);
+        self.dimensions.store(
+            (u64::from(item.canvas.width()) << 32) | u64::from(item.canvas.height()),
+            Ordering::SeqCst,
+        );
+        self.sequence.fetch_add(1, Ordering::SeqCst);
+        self.delay.offer(item);
+        if self.requested.load(Ordering::Acquire) {
+            // Contention simply defers the optional sample. Never execute
+            // consumer code, wait for a reader, or allocate a picture here.
+            if let Ok(reader) = self.reader.try_lock() {
+                self.requested.store(false, Ordering::Release);
+                if let Some(reply) = reader.upgrade() {
+                    let _ = reply.set(BakedTick {
+                        tick: item.tick,
+                        canvas: Arc::clone(&item.canvas),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// One optional sample of an encoder worker's successful submission. All
+/// consumers of this request borrow the same picture; dropping the last
+/// handle cancels an unanswered request or releases its one ring reference.
+#[derive(Clone)]
+pub struct FormattedPictureRequest(Arc<std::sync::OnceLock<BakedTick>>, FormattedTap);
+
+impl FormattedPictureRequest {
+    /// Absolute submission tick and exact immutable input, never a decode
+    /// of the output packets. Returns immediately, including on worker exit.
+    #[must_use]
+    pub fn picture(&self) -> Option<(u64, &Nv12Image)> {
+        let item = self.0.get()?;
+        let FormattedTap(worker, landing) = &self.1;
+        let _live = worker.upgrade()?;
+        if let Some(landing) = landing {
+            landing.accepts(worker, item.tick)?;
+        }
+        Some((item.tick, item.canvas.as_ref()))
+    }
+}
+
+/// Weak worker identity. Reusing a dispatcher key never revives a stale tap.
+#[derive(Debug, Clone, Default)]
+pub struct FormattedTap(
+    std::sync::Weak<FormattedMeter>,
+    Option<formatted_delay::Landing>,
+);
+
+impl PartialEq for FormattedTap {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0) && self.layout_body().ptr_eq(&other.layout_body())
+    }
+}
+impl Eq for FormattedTap {}
+
+impl FormattedTap {
+    pub(crate) fn has_headroom(&self, since: u64, now: std::time::Instant) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|m| m.headroom.ready(since, now))
+    }
+
+    /// Request the next available submitted picture off clock. At most one
+    /// outstanding sample per worker, including across identical outputs.
+    /// A busy or retired tap refuses instead of queueing. The caller must
+    /// check the landed tap identity again before using a delayed answer.
+    #[must_use]
+    pub fn request_picture(&self) -> Option<FormattedPictureRequest> {
+        let meter = self.0.upgrade()?;
+        if let Some(landing) = &self.1 {
+            landing.current(&self.0)?;
+        }
+        let mut reader = meter.reader.try_lock().ok()?;
+        if reader.strong_count() != 0 {
+            return None;
+        }
+        let reply = Arc::new(std::sync::OnceLock::new());
+        *reader = Arc::downgrade(&reply);
+        meter.requested.store(true, Ordering::Release);
+        Some(FormattedPictureRequest(reply, self.clone()))
+    }
+
+    pub(crate) fn new(meter: &Arc<FormattedMeter>) -> Self {
+        Self(Arc::downgrade(meter), None)
+    }
+
+    /// Omit a racing, retired or not-yet-submitted sample rather than wait.
+    #[must_use]
+    pub fn sample(&self) -> Option<FormattedVideo> {
+        let meter = self.0.upgrade()?;
+        let seq = meter.sequence.load(Ordering::SeqCst);
+        if seq == 0 || seq % 2 != 0 {
+            return None;
+        }
+        let tick = meter.tick.load(Ordering::SeqCst);
+        let dimensions = meter.dimensions.load(Ordering::SeqCst);
+        let width = u32::try_from(dimensions >> 32).ok()?;
+        let height = u32::try_from(dimensions & u64::from(u32::MAX)).ok()?;
+        (seq == meter.sequence.load(Ordering::SeqCst)).then_some(FormattedVideo {
+            tick,
+            width,
+            height,
+            submitted: seq / 2,
+        })
+    }
+}
+
 /// One output's routing state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRouteView {
+    pub(crate) cells: multiview_control::output_routing::CellOwners,
+    /// The landed key's pre-encode input; never inferred from desired format.
+    pub formatted: FormattedTap,
+    pub(crate) work_slot: WorkSlot,
+    pub(crate) audio_settled: bool,
+    pub(crate) settled_track_input: Option<String>,
     /// Current bus name (`program`, `preview`, `clean`, `src:<id>`,
     /// `aux:<layout>`).
     pub bus: String,
@@ -449,6 +704,17 @@ pub struct OutputRouteView {
     /// part of the encoder-sharing identity a later take opens at (#308
     /// §12.8 rule 1). `None` (no reset) costs nothing to publish.
     pub reset: Option<ReformatSettings>,
+}
+
+impl OutputRouteView {
+    /// Fabric needs an upstream only after the audio transition settles.
+    pub(crate) fn fabric_audio(&self) -> &str {
+        if self.audio_settled {
+            &self.audio
+        } else {
+            "transition"
+        }
+    }
 }
 
 /// Wait-free routing state, written by the consumer only on change.
@@ -500,6 +766,9 @@ pub struct RoutingSnapshot {
     pub move_cancel_failures: u64,
     /// Routed layouts composing now (`aux:<id>` buses in use).
     pub aux_canvases: Vec<String>,
+    // Includes zero-cost writers: an edit can add a first tap to a live bus.
+    history_writers: Vec<(String, usize)>,
+    drained_edits: u64,
     /// The aux thread composes every second tick because Program is late
     /// (ADR-0108 §7 back-off).
     pub aux_halved: bool,
@@ -531,6 +800,10 @@ pub struct RoutingSnapshot {
 /// calling [`Self::try_take`]. Both strings are length-bounded here.
 #[derive(Clone)]
 pub struct OutputRoutingHandle {
+    pub(crate) run_id: u64,
+    /// Run-local physical slots held through codec destruction. Absent for
+    /// embedders supplying their own encoder factory without a slot meter.
+    physical_encoders: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
     pub(crate) audio_tap: crate::routing_audio::AudioTapCell,
     /// The active aux feeds (tests read their slots' counters).
@@ -548,7 +821,9 @@ pub struct OutputRoutingHandle {
     pub(crate) worker_lag: Arc<AtomicU64>,
     takes: SyncSender<RouterMsg>,
     reformats: SyncSender<Reformat>,
+    returns: SyncSender<formatted_return::Command>,
     layout_changes: LayoutInbox,
+    formatted_history: Arc<PictureBudget>,
     snapshot: Arc<SwapCell<Arc<RoutingSnapshot>>>,
     outcomes: Arc<Mutex<Option<Receiver<TakeOutcome>>>>,
     outputs: Arc<[RunOutput]>,
@@ -698,13 +973,42 @@ impl std::fmt::Debug for OutputRoutingHandle {
 }
 
 impl OutputRoutingHandle {
+    pub(crate) fn with_physical_encoders(
+        mut self,
+        physical: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.physical_encoders = Some(physical);
+        self
+    }
+
+    /// The logical and physical limits both apply. A live worker normally
+    /// occupies both, so remaining capacity is the lesser of the two free
+    /// counts, not the limit minus their sum. Sample at read time: teardown
+    /// can complete without another tick. The opener still decides races.
+    pub(crate) fn sessions_in_use(&self, snapshot: &RoutingSnapshot) -> usize {
+        let logical = snapshot
+            .dynamic_encoders_live
+            .saturating_add(snapshot.opens_in_flight);
+        let physical = self.physical_encoders.as_ref().map_or(0, |slots| {
+            // A failed fetch-add can transiently exceed the physical cap
+            // before the rejected slot drops; no codec is opened for it.
+            slots
+                .load(std::sync::atomic::Ordering::Acquire)
+                .min(DEFAULT_MAX_ENCODERS)
+        });
+        logical.max(physical)
+    }
+
     /// Enqueue a take without waiting.
     ///
     /// # Errors
     /// [`TakeBusy`] when the mailbox is full or the run ended, or an id is
     /// longer than [`MAX_TAKE_ID_BYTES`].
     pub fn try_take(&self, take: OutputTake) -> Result<(), TakeBusy> {
-        if take.principal.len() > MAX_TAKE_ID_BYTES || take.operation_id.len() > MAX_TAKE_ID_BYTES {
+        if take.principal.len() > MAX_TAKE_ID_BYTES
+            || take.operation_id.len() > MAX_TAKE_ID_BYTES
+            || take.operation_id.starts_with(CELL_REFRESH)
+        {
             return Err(TakeBusy);
         }
         self.takes
@@ -723,6 +1027,7 @@ impl OutputRoutingHandle {
     /// long, or the set has no or more than [`MAX_SET_MEMBERS`] members.
     pub fn try_take_set(&self, mut set: TakeSet) -> Result<(), TakeBusy> {
         if set.principal.len() > MAX_TAKE_ID_BYTES
+            || set.operation_id.starts_with(CELL_REFRESH)
             || set.operation_id.len() > MAX_TAKE_ID_BYTES
             || set.members.is_empty()
             || set.members.len() > MAX_SET_MEMBERS
@@ -778,6 +1083,66 @@ impl OutputRoutingHandle {
             inbox.forgotten = inbox.forgotten.max(evicted);
         }
         Ok(())
+    }
+
+    /// Compare against the same peak writers as clock admission, including
+    /// submitted edits not yet drained. Do not count on reductions until the
+    /// clock publishes them. A competing take can still win after preflight.
+    pub(crate) fn history_edit_fits(&self, id: &str, bytes: usize) -> bool {
+        self.history_preflight(&[(id, bytes)], false)
+    }
+
+    pub(crate) fn history_take_fits(&self, requests: &[(&str, usize)]) -> bool {
+        self.history_preflight(requests, true)
+    }
+
+    fn history_preflight(&self, requests: &[(&str, usize)], taking: bool) -> bool {
+        let inbox = self
+            .layout_changes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = self.snapshot.load();
+        Self::history_peak_fits(
+            &inbox,
+            &snapshot,
+            requests,
+            taking,
+            &self.formatted_history,
+            0,
+        )
+    }
+
+    fn history_peak_fits(
+        inbox: &InboxState,
+        snapshot: &RoutingSnapshot,
+        requests: &[(&str, usize)],
+        taking: bool,
+        formatted: &PictureBudget,
+        additional: usize,
+    ) -> bool {
+        if snapshot.drained_edits != inbox.drained {
+            return false;
+        }
+        let mut writers = std::collections::BTreeMap::new();
+        for (name, cost) in &snapshot.history_writers {
+            let entry = writers.entry(name.as_str()).or_insert(0usize);
+            *entry = (*entry).max(*cost);
+        }
+        for &(id, bytes) in requests {
+            if !taking && !writers.contains_key(id) {
+                return true;
+            }
+            let current = writers.entry(id).or_insert(0);
+            *current = (*current).max(bytes);
+        }
+        for (name, cost) in &mut writers {
+            if let Some(LayoutChange::Edited(layout) | LayoutChange::WithCells(layout, _)) =
+                inbox.changes.get(*name)
+            {
+                *cost = (*cost).max(layout.history_bytes());
+            }
+        }
+        history_within_budget(writers.values().copied().chain([additional]), formatted)
     }
 
     /// The layouts on air or pending on any output (`aux:<id>` ids), from the
@@ -1102,6 +1467,10 @@ pub fn output_routing_slot() -> OutputRoutingSlot {
 
 /// A live-openable encoder: the worker contract plus the live-open seams.
 pub trait LiveEncoder: VideoEncodeWorker {
+    /// Optional post-conversion input observation. Packet passthrough has none.
+    fn formatted_tap(&self) -> FormattedTap {
+        FormattedTap::default()
+    }
     /// Accept `t0` as the first tick, as a keyframe (`starting_at`).
     fn start_at(&mut self, t0: u64);
     /// The opened encoder's time base (must be 1/cadence).
@@ -1292,6 +1661,7 @@ pub const FOLLOWER_PRINCIPAL: &str = "cast-hevc";
 pub const ALIGN_RETRY_TICKS: u64 = 300;
 /// Operation ids of follower takes (never reported to a caller).
 const FOLLOWER_OP: &str = "follower:";
+const CELL_REFRESH: &str = "cell-refresh:";
 
 /// How a refused start-up (boot) take is retried: re-issued at most once per
 /// `retry_secs`, for at most `window_secs` after the run's first tick.
@@ -1376,6 +1746,10 @@ enum Reap {
 // the consumer tick (seen, refused, degraded, reformat); a state enum would
 // conflate orthogonal facts.
 struct DynamicKey {
+    formatted: FormattedTap,
+    /// First accepted worker offer from the replacement layout slot. Holds
+    /// and fills before this tick may still show the previous layout.
+    layout_start: Option<Arc<AtomicU64>>,
     bus: PictureBus,
     format: Option<AuxFormat>,
     settings: usize,
@@ -1465,6 +1839,9 @@ enum Phase {
 }
 
 struct Pending {
+    /// A post-commit cell edit belongs to this exact move. Discard it on
+    /// cancellation; transfer it only when the dispatcher confirms adoption.
+    refresh: Option<multiview_control::output_routing::CellBinding>,
     take: OutputTake,
     started: u64,
     phase: Phase,
@@ -1473,6 +1850,7 @@ struct Pending {
 }
 
 struct OutputState {
+    refresh: Option<multiview_control::output_routing::CellBinding>,
     bus: PictureBus,
     key: usize,
     /// The output's rendition settings index (review M-2): fixed for the
@@ -1490,6 +1868,61 @@ struct OutputState {
     /// The principal whose take patched the output's current feed (#344
     /// D2b: an on-demand picture bridge is charged to it).
     principal: Option<String>,
+}
+
+impl OutputState {
+    fn land(&mut self, key: usize, at: u64, pending: Pending) -> (String, Option<PictureBus>) {
+        let scheduled = pending.take.bus;
+        // Grouped stays receive Applied for the audio fence too. That is
+        // not a new on-air picture interval or a new video owner.
+        if key != self.key || scheduled.as_ref().is_some_and(|bus| *bus != self.bus) {
+            self.since = at;
+        }
+        if let Some(bus) = &scheduled {
+            self.bus.clone_from(bus);
+            self.refresh = pending.refresh;
+            self.principal = Some(pending.take.principal);
+        }
+        self.key = key;
+        (pending.take.operation_id, scheduled)
+    }
+
+    fn stage_cell_edit(&mut self, binding: &multiview_control::output_routing::CellBinding) {
+        let eligible = |bus: &PictureBus| matches!(bus,PictureBus::Cell(old) if old.address==binding.address && old.revision<binding.revision);
+        // The current and the moving cell may be different addresses in
+        // the same layout. Keep both until we know which one survived.
+        if eligible(&self.bus) {
+            self.refresh = Some(binding.clone());
+        }
+        if let Some(pending) = &mut self.pending {
+            if pending.take.bus.as_ref().is_some_and(eligible) {
+                pending.refresh = Some(binding.clone());
+            }
+        }
+    }
+
+    fn cell_owners(&self) -> multiview_control::output_routing::CellOwners {
+        let cell = |bus: &PictureBus| match bus {
+            PictureBus::Cell(binding) => Some(binding.clone()),
+            _ => None,
+        };
+        let layout = |bus: &PictureBus| match bus {
+            PictureBus::Layout(l) if l.formatted_cell().is_none() => Some(
+                multiview_control::output_routing::LayoutBody(Arc::clone(&l.body)),
+            ),
+            _ => None,
+        };
+        let pending = self
+            .pending
+            .as_ref()
+            .map(|p| p.take.bus.as_ref().unwrap_or(&self.bus));
+        multiview_control::output_routing::CellOwners {
+            layout: layout(&self.bus),
+            pending_layout: pending.and_then(layout),
+            current: cell(&self.bus),
+            pending: pending.and_then(cell),
+        }
+    }
 }
 
 /// One live format reset's progress.
@@ -1519,7 +1952,12 @@ struct BootRetry {
     due: Option<u64>,
 }
 
+#[derive(Default)]
 struct BusHealth {
+    /// Cleared after fanout. Cache misses as well as successful reads.
+    sample: std::cell::OnceCell<Option<Arc<crate::routing_aux::AuxFrame>>>,
+    /// Publication consumed by the bus, independent of joining encoder keys.
+    last_publication: Option<u64>,
     held: u64,
     fallen: bool,
 }
@@ -1531,16 +1969,22 @@ struct BusHealth {
 pub struct OutputRouter {
     cfg: RouterConfig,
     aux: AuxWiring,
+    video_demand: Option<RouteVideoDemand>,
+    audio_demand: Option<crate::routing_audio::RouteAudioDemand>,
     takes: Receiver<RouterMsg>,
     reformats: Receiver<Reformat>,
+    returns: Receiver<formatted_return::Command>,
+    active_returns: Vec<formatted_return::Command>,
     /// Whether this run has a reformat opener (else `restart-required`).
     can_reformat: bool,
     layout_changes: LayoutInbox,
+    formatted_history: Arc<PictureBudget>,
     /// The latest known state of each layout seen (bounded): a take carrying
     /// an older body than a later edit or removal is refused.
     layout_states: HashMap<String, LayoutChange>,
     /// The newest revision `layout_states` forgot (0: none).
     layout_states_forgotten: u64,
+    drained_edits: u64,
     /// Changes left in the inbox after this tick's budget, by id (at most
     /// [`LAYOUT_INBOX`]): a take older than one is refused too.
     layout_pending: HashMap<String, u64>,
@@ -1557,6 +2001,7 @@ pub struct OutputRouter {
     dyn_rx: Receiver<(u64, DispatchEvent)>,
     next_generation: u64,
     feeds: HashMap<FeedKey, AuxFeed>,
+    base_formatted: Vec<FormattedTap>,
     /// Whether a Clean feed is active (cached so `publish_clean` costs one
     /// bool load when nothing selects Clean).
     clean_active: bool,
@@ -1717,6 +2162,7 @@ impl OutputRouter {
     ) -> std::io::Result<(Self, OutputRoutingHandle)> {
         let (take_tx, takes) = mpsc::sync_channel(TAKE_MAILBOX);
         let (reformat_tx, reformats) = mpsc::sync_channel(REFORMAT_MAILBOX);
+        let (return_tx, returns) = mpsc::sync_channel(1);
         let layout_changes: LayoutInbox = Arc::new(Mutex::new(InboxState::default()));
         let layout_tx = Arc::clone(&layout_changes);
         let (outcomes, outcome_rx) = mpsc::sync_channel(OUTCOME_CAPACITY);
@@ -1758,6 +2204,7 @@ impl OutputRouter {
                 pending: None,
                 reformat: None,
                 principal: None,
+                refresh: None,
             })
             .collect();
         let snapshot = Arc::new(SwapCell::from_pointee(RoutingSnapshot::default()));
@@ -1768,6 +2215,8 @@ impl OutputRouter {
         #[cfg(test)]
         let worker_lag = Arc::new(AtomicU64::new(0));
         let handle = OutputRoutingHandle {
+            run_id: NEXT_RUN.fetch_add(1, Ordering::Relaxed),
+            physical_encoders: None,
             #[cfg(test)]
             ticked: Arc::clone(&ticked),
             #[cfg(test)]
@@ -1778,7 +2227,9 @@ impl OutputRouter {
             aux_feeds: Arc::clone(&aux.feeds),
             takes: take_tx,
             reformats: reformat_tx,
+            returns: return_tx,
             layout_changes: layout_tx,
+            formatted_history: Arc::new(crate::routing_aux::HISTORY_PAYLOAD.subset()),
             snapshot: Arc::clone(&snapshot),
             outcomes: Arc::new(Mutex::new(Some(outcome_rx))),
             outputs: Arc::from(Vec::new()),
@@ -1797,14 +2248,20 @@ impl OutputRouter {
         };
         let pass = passthrough::PassState::new(pass_traits, pass_reset);
         let mut router = Self {
+            active_returns: Vec::with_capacity(cfg.base_keys.len()),
             cfg,
             aux,
+            video_demand: None,
+            audio_demand: None,
             takes,
             reformats,
+            returns,
             can_reformat,
             layout_changes,
+            formatted_history: Arc::clone(&handle.formatted_history),
             layout_states: HashMap::new(),
             layout_states_forgotten: 0,
+            drained_edits: 0,
             layout_pending: HashMap::new(),
             outcomes,
             snapshot,
@@ -1819,6 +2276,7 @@ impl OutputRouter {
             dyn_rx,
             next_generation: 0,
             feeds: HashMap::new(),
+            base_formatted: Vec::new(),
             clean_active: false,
             clean_gate: CleanDskGate::new(),
             clean_holds: Vec::new(),
@@ -1892,6 +2350,11 @@ impl OutputRouter {
                     audio.set_inert(index);
                 }
             }
+            for (index, eligibility) in self.cfg.passthrough.iter().enumerate() {
+                if matches!(eligibility, PassEligibility::Eligible { .. }) {
+                    audio.set_source_time_capable(index);
+                }
+            }
         }
         #[cfg(test)]
         if let Some(audio) = self.audio.as_mut() {
@@ -1950,10 +2413,11 @@ impl OutputRouter {
         }
     }
 
-    /// Whether any output has a private audio bus (no take = `false`, and
-    /// the consumer then does no routed-audio work at all).
+    /// Whether routed audio has a live stage or a pending recovery.
     pub(crate) fn has_private_audio(&self) -> bool {
-        self.audio.as_ref().is_some_and(|a| a.private_buses() > 0)
+        self.audio
+            .as_ref()
+            .is_some_and(crate::routing_audio::RoutedAudio::has_audio_work)
     }
 
     /// Feed this tick's program block and per-source clean blocks to every
@@ -2278,6 +2742,12 @@ impl OutputRouter {
     /// (`identity::video_content`).
     pub(crate) fn cast_video_content(&self, index: usize) -> Option<String> {
         let bus = &self.outputs.get(index)?.bus;
+        if let PictureBus::Cell(binding) = bus {
+            return Some(multiview_control::cast_streams::identity::video_content(
+                &binding.content_name(),
+                None,
+            ));
+        }
         let body = match bus {
             PictureBus::Layout(layout) => Some(layout.body.as_ref()),
             _ => None,
@@ -2332,27 +2802,50 @@ impl OutputRouter {
         self.drain_opens(tick, dispatcher);
         self.expire_orphan_opens(tick);
         self.drain_moves(tick, dispatcher);
+        self.cancel_stale_cells(tick, dispatcher);
+        self.refresh_cells(tick, dispatcher);
         self.advance_takes(tick, pts, dispatcher);
         self.advance_sets(tick, dispatcher);
         self.advance_reformats(tick, dispatcher);
         self.advance_passthrough(tick, dispatcher);
+        self.retire_returns(tick);
         self.feed(tick, dispatcher);
         self.feed_passthrough(tick, dispatcher);
         self.check_aux(tick, dispatcher);
         self.linger(tick, dispatcher);
         self.sync_feeds();
+        self.drain_return(tick);
+        if let (Some(audio), Some(demand)) = (&self.audio, &mut self.audio_demand) {
+            audio.publish_demand(
+                demand,
+                self.outputs.iter().enumerate().filter_map(|(i, output)| {
+                    let take = &output.pending.as_ref()?.take;
+                    Some((
+                        i,
+                        take.bus.as_ref().unwrap_or(&output.bus),
+                        take.audio.as_ref(),
+                    ))
+                }),
+            );
+        }
         self.reconcile_clean();
         self.sync_live_keys(dispatcher);
         self.tag_keys(dispatcher);
-        let halved_changed =
-            self.aux.halved.load(Ordering::Relaxed) != self.snapshot.load().aux_halved;
-        if self.dirty
-            || halved_changed
-            || self
-                .outputs
-                .iter()
-                .any(|o| o.pending.is_some() || o.reformat.is_some())
-        {
+        // A fade can settle after the take has already applied. Compare
+        // borrowed inputs during the existing scan; publish only on change.
+        let changed = self.dirty || {
+            let last = self.snapshot.load();
+            self.aux.halved.load(Ordering::Relaxed) != last.aux_halved
+                || self.outputs.iter().enumerate().any(|(i, o)| {
+                    o.pending.is_some()
+                        || o.reformat.is_some()
+                        || last.outputs.get(i).is_none_or(|v| {
+                            (v.audio_settled, v.settled_track_input.as_deref())
+                                != self.audio_binding(i)
+                        })
+                })
+        };
+        if changed {
             self.publish_snapshot_at(tick);
         }
         #[cfg(test)]
@@ -2442,6 +2935,9 @@ impl OutputRouter {
 
     fn emit(&mut self, operation_id: String, output_index: usize, tick: u64, outcome: TakeResult) {
         self.dirty = true;
+        if operation_id.starts_with(CELL_REFRESH) {
+            return;
+        }
         if self.parent_of(output_index).is_some() {
             // A follower's own outcomes are internal: a refused or ended
             // alignment retries later; nobody waits on them.
@@ -2585,6 +3081,7 @@ impl OutputRouter {
                 continue;
             }
             out.pending = Some(Pending {
+                refresh: None,
                 take,
                 started: tick,
                 phase: Phase::Priming,
@@ -2646,6 +3143,7 @@ impl OutputRouter {
             let take = boot.take.clone();
             if let Some(out) = self.outputs.get_mut(index) {
                 out.pending = Some(Pending {
+                    refresh: None,
                     take,
                     started: tick,
                     phase: Phase::Priming,
@@ -2670,6 +3168,9 @@ impl OutputRouter {
                 }
                 // Changes for composing layouts first (they are on air), then
                 // the oldest revisions.
+                inbox.drained = inbox.drained.wrapping_add(1);
+                self.drained_edits = inbox.drained;
+                self.dirty = true;
                 let mut ids: Vec<(bool, u64, String)> = inbox
                     .changes
                     .iter()
@@ -2699,14 +3200,40 @@ impl OutputRouter {
             {
                 continue;
             }
-            self.remember_state(change.clone());
+            if let LayoutChange::WithCells(_, targets) | LayoutChange::CellsOnly { targets, .. } =
+                &change
+            {
+                for (index, binding) in targets.iter() {
+                    if let Some(o) = self.outputs.get_mut(*index) {
+                        o.stage_cell_edit(binding);
+                    }
+                }
+            }
             match change {
-                LayoutChange::Edited(layout) => {
+                LayoutChange::Edited(layout) | LayoutChange::WithCells(layout, _) => {
+                    // The revision cache never retains per-output refresh lists.
+                    self.remember_state(LayoutChange::Edited(layout.clone()));
+                    if self.composes_layout(&layout.id)
+                        && !self.history_fits(std::iter::once(&layout))
+                    {
+                        // Never keep serving the obsolete content of a replaced
+                        // document, or evict a different on-air writer for it.
+                        tracing::warn!(layout=%layout.id,"edited layout exceeds frame-store capacity");
+                        self.drop_layout(&layout.id, tick, dispatcher);
+                        continue;
+                    }
                     if self.refresh_layout_body(&layout, tick) {
                         self.refollow_layout_audio(&layout, tick, dispatcher);
                     }
                 }
-                LayoutChange::Removed { id, .. } => self.drop_layout(&id, tick, dispatcher),
+                LayoutChange::Removed { id, revision }
+                | LayoutChange::CellsOnly { id, revision, .. } => {
+                    self.remember_state(LayoutChange::Removed {
+                        id: id.clone(),
+                        revision,
+                    });
+                    self.drop_layout(&id, tick, dispatcher);
+                }
             }
         }
     }
@@ -2715,23 +3242,110 @@ impl OutputRouter {
     /// or removal of that layout (it was authorized for content that is no
     /// longer the layout's): such a take is refused.
     fn layout_take_is_stale(&self, layout: &LayoutRef) -> bool {
+        self.stale_revision(&layout.id, layout.body.revision)
+    }
+
+    fn stale_resolution(&self, bus: &PictureBus) -> bool {
+        match bus {
+            PictureBus::Layout(layout) => self.layout_take_is_stale(layout),
+            PictureBus::Cell(cell) => self.stale_revision(&cell.address.layout, cell.revision),
+            _ => false,
+        }
+    }
+
+    fn stale_revision(&self, id: &str, resolved: u64) -> bool {
         // A change still waiting in the inbox (beyond this tick's budget)
         // counts as known.
         if self
             .layout_pending
-            .get(&layout.id)
-            .is_some_and(|revision| *revision > layout.body.revision)
+            .get(id)
+            .is_some_and(|revision| *revision > resolved)
         {
             return true;
         }
         // Fail closed: any forgotten (evicted, never applied) change could be
         // a newer state of this layout, so no take at or below it passes.
-        if layout.body.revision <= self.layout_states_forgotten {
+        if resolved <= self.layout_states_forgotten {
             return true;
         }
         self.layout_states
-            .get(&layout.id)
-            .is_some_and(|known| known.revision() > layout.body.revision)
+            .get(id)
+            .is_some_and(|known| known.revision() > resolved)
+    }
+
+    // Drain already-landed moves first. An undecided move must not survive
+    // its take and land later, nor can we cancel half a clock-owned set.
+    fn cancel_stale_cells(&mut self, tick: u64, dispatcher: &mut RenditionDispatcher) {
+        let refused = TakeResult::Refused(RefuseReason::Unroutable);
+        for index in 0..self.outputs.len() {
+            let Some(pending) = self.outputs.get(index).and_then(|o| o.pending.as_ref()) else {
+                continue;
+            };
+            let Some(PictureBus::Cell(cell)) = &pending.take.bus else {
+                continue;
+            };
+            if !self.stale_revision(&cell.address.layout, cell.revision) {
+                continue;
+            }
+            if let Some(group) = pending.group {
+                if self.try_cancel_set(group, dispatcher, refused) {
+                    self.end_set(group, refused, tick, dispatcher);
+                }
+            } else {
+                self.cancel_single(index, tick, dispatcher, refused);
+            }
+        }
+    }
+
+    // An edit is not a new operator patch. Never displace a take or format
+    // reset, and never redirect an output which has since left the cell.
+    fn refresh_cells(&mut self, tick: u64, dispatcher: &mut RenditionDispatcher) {
+        for index in 0..self.outputs.len() {
+            let Some(out) = self.outputs.get(index) else {
+                continue;
+            };
+            if out.refresh.is_none()
+                || out.pending.is_some()
+                || out.reformat.is_some()
+                || self.deferred_on(index)
+            {
+                continue;
+            }
+            let Some(out) = self.outputs.get_mut(index) else {
+                continue;
+            };
+            let Some(next) = out.refresh.take() else {
+                continue;
+            };
+            let PictureBus::Cell(old) = &out.bus else {
+                continue;
+            };
+            if old.address != next.address
+                || old.revision >= next.revision
+                || old.input == next.input
+            {
+                continue;
+            }
+            let Some(principal) = out.principal.clone() else {
+                continue;
+            };
+            if self.parent_of(index).is_some()
+                || self.stale_revision(&next.address.layout, next.revision)
+            {
+                continue;
+            }
+            self.process_take(
+                OutputTake {
+                    operation_id: format!("{CELL_REFRESH}{index}:{}", next.revision),
+                    output_index: index,
+                    principal,
+                    bus: Some(PictureBus::Cell(next)),
+                    audio: None,
+                },
+                tick,
+                dispatcher,
+            );
+        }
     }
 
     /// Whether layout `id` composes now (an output on it, or a feed for it).
@@ -2890,9 +3504,14 @@ impl OutputRouter {
             });
             return;
         }
-        if !internal {
-            if let Some(bus) = take.bus.clone() {
-                self.follow_take(index, &bus, tick);
+        if let Some(bus) = &take.bus {
+            if self.stale_resolution(bus) {
+                let refused = TakeResult::Refused(RefuseReason::Unroutable);
+                self.emit(take.operation_id, index, tick, refused);
+                return;
+            }
+            if !internal {
+                self.follow_take(index, bus, tick);
             }
         }
         // Newest wins over an older deferred op on this output; while a set
@@ -2921,20 +3540,9 @@ impl OutputRouter {
         // §7 rule 1, checked again here (the plan's answer can be stale):
         // a layout not composing yet needs a free aux canvas.
         if let Some(PictureBus::Layout(layout)) = &take.bus {
-            if self.layout_take_is_stale(layout) {
-                self.emit(
-                    take.operation_id,
-                    take.output_index,
-                    tick,
-                    TakeResult::Refused(RefuseReason::Unroutable),
-                );
-                return;
-            }
-            self.remember_state(LayoutChange::Edited(layout.clone()));
-            // A re-take of a composing layout carries its latest body
-            // (an edited layout): the canvas follows it from this tick.
-            let _ = self.refresh_layout_body(layout, tick);
-            if !self.admit_aux_canvas(layout, take.output_index, dispatcher) {
+            if !self.history_fits(std::iter::once(layout))
+                || !self.admit_aux_canvas(layout, take.output_index, dispatcher)
+            {
                 self.emit(
                     take.operation_id,
                     take.output_index,
@@ -2943,6 +3551,9 @@ impl OutputRouter {
                 );
                 return;
             }
+            self.remember_state(LayoutChange::Edited(layout.clone()));
+            // Follow an edited body only after both capacity checks pass.
+            let _ = self.refresh_layout_body(layout, tick);
         }
         // Audio rides the output's program-audio slot (§5.5): a run
         // without program audio, or an output without that slot (NDI,
@@ -2984,6 +3595,7 @@ impl OutputRouter {
             return;
         };
         out.pending = Some(Pending {
+            refresh: None,
             take,
             started: tick,
             phase: Phase::Priming,
@@ -3066,6 +3678,16 @@ impl OutputRouter {
             self.end_set(group, TakeResult::Superseded, tick, dispatcher);
             return;
         }
+        self.cancel_single(index, tick, dispatcher, TakeResult::Superseded);
+    }
+
+    fn cancel_single(
+        &mut self,
+        index: usize,
+        tick: u64,
+        dispatcher: &mut RenditionDispatcher,
+        result: TakeResult,
+    ) {
         let Some(old) = self.outputs.get_mut(index).and_then(|o| o.pending.take()) else {
             return;
         };
@@ -3078,7 +3700,7 @@ impl OutputRouter {
                 open.waiter = None;
             }
         }
-        self.emit(old.take.operation_id, index, tick, TakeResult::Superseded);
+        self.emit(old.take.operation_id, index, tick, result);
     }
 
     /// [`Self::supersede`] only a take whose dispatcher move is in flight
@@ -3268,6 +3890,7 @@ impl OutputRouter {
             let _ = dispatcher.set_parameter_sets(key, params);
         }
         let force_at = Arc::new(AtomicU64::new(NO_FORCE));
+        let formatted = encoder.formatted_tap();
         let worker = GapFill {
             inner: encoder,
             force_at: Arc::clone(&force_at),
@@ -3285,6 +3908,7 @@ impl OutputRouter {
         };
         self.last_forced.insert(key, tick);
         self.push_key(DynamicKey {
+            formatted,
             bus: open.bus.clone(),
             format: open.format,
             settings: open.settings,
@@ -3299,6 +3923,7 @@ impl OutputRouter {
             lingering_since: tick,
             last_fed: None,
             last_aux_tick: None,
+            layout_start: None,
             seen_event: false,
             lost,
             generation,
@@ -3403,7 +4028,7 @@ impl OutputRouter {
         let Some(audio) = self.audio.as_mut() else {
             return;
         };
-        audio.video_applied(index);
+        audio.video_applied(index, landed);
         if matches!(
             (scheduled, landed),
             (Some(PictureBus::Layout(_)), PictureBus::Layout(_))
@@ -3455,10 +4080,9 @@ impl OutputRouter {
                         self.parameter_set_changes = self.parameter_set_changes.saturating_add(1);
                         self.dirty = true;
                     }
-                    if self.reformat_applied(output_index, key, at, dispatcher) {
-                        continue;
-                    }
-                    if self.passthrough_applied(output_index, key, at, dispatcher) {
+                    if self.reformat_applied(output_index, key, at, dispatcher)
+                        || self.passthrough_applied(output_index, key, at, dispatcher)
+                    {
                         continue;
                     }
                     let Some(out) = self.outputs.get_mut(output_index) else {
@@ -3467,13 +4091,7 @@ impl OutputRouter {
                     let expected = matches!(out.pending.as_ref().map(|p| p.phase), Some(Phase::Moving(k)) if k == key);
                     if expected {
                         if let Some(p) = out.pending.take() {
-                            let scheduled = p.take.bus.clone();
-                            if let Some(bus) = p.take.bus.clone() {
-                                out.bus = bus;
-                                out.principal = Some(p.take.principal.clone());
-                            }
-                            out.key = key;
-                            out.since = at;
+                            let (operation_id, scheduled) = out.land(key, at, p);
                             let landed = out.bus.clone();
                             self.audio_applied(
                                 output_index,
@@ -3482,7 +4100,7 @@ impl OutputRouter {
                                 at,
                                 dispatcher,
                             );
-                            self.emit(p.take.operation_id, output_index, at, TakeResult::Applied);
+                            self.emit(operation_id, output_index, at, TakeResult::Applied);
                         }
                     } else if out.key != key {
                         // A fallback (or a stale, uncancelled) move landing
@@ -3663,7 +4281,7 @@ impl OutputRouter {
         self.feeds
             .get(feed)
             .and_then(|f| f.slot.latest.load())
-            .is_some_and(|frame| frame.tick.saturating_add(lag) >= tick)
+            .is_some_and(|frame| frame.tick <= tick && tick - frame.tick <= lag)
     }
 
     fn feed_fresh(&self, feed: &FeedKey, tick: u64, pts: MediaTime) -> bool {
@@ -3673,6 +4291,7 @@ impl OutputRouter {
             // bake consumer's own Program canvas.
             PictureBus::Program | PictureBus::Clean => return true,
             PictureBus::Source(id) => Some(Arc::from(id.as_str())),
+            PictureBus::Cell(binding) => Some(Arc::from(binding.input.as_str())),
             PictureBus::Preview => self.aux.preview_selection.as_ref().and_then(|s| s.load()),
             // A layout is fresh once its canvas is composing: a dead cell
             // shows its slate, so a layout never waits on one source.
@@ -3735,6 +4354,18 @@ impl OutputRouter {
                         // A set member never moves alone: it parks warm.
                         self.member_ready(index, key);
                     } else if seen == Some(true) {
+                        if let Some(audio) = self.audio.as_mut() {
+                            audio.admit(index, &bus, choice.as_ref(), tick, dispatcher);
+                            if !audio.move_has_audio_capacity(index, &bus, choice.as_ref()) {
+                                self.refuse_pending(
+                                    index,
+                                    tick,
+                                    RefuseReason::EncoderNotReady,
+                                    dispatcher,
+                                );
+                                continue;
+                            }
+                        }
                         // The key has no subscriber yet: an IDR on it costs no
                         // viewer anything, so the warm-up force skips the floor.
                         let at = tick.saturating_add(1);
@@ -3749,8 +4380,16 @@ impl OutputRouter {
                             {
                                 p.phase = Phase::Moving(key);
                             }
-                            if let Some(audio) = self.audio.as_mut() {
-                                audio.follow(index, &bus, choice, at, Some(key), dispatcher);
+                            if self.audio.as_mut().is_some_and(|audio| {
+                                !audio.follow(index, &bus, choice, at, Some(key), dispatcher)
+                            }) {
+                                dispatcher.cancel_video_move(index);
+                                self.refuse_pending(
+                                    index,
+                                    tick,
+                                    RefuseReason::EncoderNotReady,
+                                    dispatcher,
+                                );
                             }
                         } else {
                             self.refuse_pending(
@@ -3937,6 +4576,10 @@ impl OutputRouter {
         // video move (§5.2), so it is warm at the grid boundary G.
         if let Some(audio) = self.audio.as_mut() {
             audio.admit(index, bus, choice, tick, dispatcher);
+            if !audio.move_has_audio_capacity(index, bus, choice) {
+                self.refuse_pending(index, tick, RefuseReason::EncoderNotReady, dispatcher);
+                return;
+            }
         }
         let existing = if *bus == PictureBus::Program {
             Some(base)
@@ -3975,8 +4618,12 @@ impl OutputRouter {
             });
             if dispatcher.rebind_video(index, key, tick, windows).is_ok() {
                 set(self, Phase::Moving(key));
-                if let Some(audio) = self.audio.as_mut() {
-                    audio.follow(index, bus, choice.cloned(), tick, Some(key), dispatcher);
+                if self.audio.as_mut().is_some_and(|audio| {
+                    !audio.follow(index, bus, choice.cloned(), tick, Some(key), dispatcher)
+                }) {
+                    dispatcher.cancel_video_move(index);
+                    self.refuse_pending(index, tick, RefuseReason::EncoderNotReady, dispatcher);
+                    return;
                 }
                 // A re-take of a lingering key adopts it (re-attributed,
                 // linger cleared). A key another output still subscribes
@@ -4106,15 +4753,20 @@ impl OutputRouter {
     /// closed (outputs fall back) even though its picture bus (Clean
     /// included) is published fresh every tick by the bake consumer.
     fn feed(&mut self, tick: u64, dispatcher: &mut RenditionDispatcher) {
-        let mut fresh_buses: Vec<(FeedKey, bool)> = Vec::new();
+        // A producer may publish between worker offers. Latch misses as well
+        // as pictures so sibling encoders see one decision for this tick.
         let mut dead: Vec<usize> = Vec::new();
         for d in &mut self.dynamic {
             let feed_key = (d.bus.clone(), d.format);
-            let latest = self.feeds.get(&feed_key).and_then(|f| f.slot.latest.load());
+            let health = self.health.entry(feed_key);
+            let slot = self.feeds.get(health.key());
+            let latest = health.or_default().sample.get_or_init(|| {
+                slot.and_then(|f| f.slot.latest.load())
+                    .filter(|f| f.tick <= tick)
+            });
             let new = latest
                 .as_ref()
                 .filter(|f| d.last_aux_tick.is_none_or(|t| f.tick > t));
-            let fresh = new.is_some();
             if let Some(frame) = new {
                 d.last_aux_tick = Some(frame.tick);
                 d.last_fed = Some(Arc::clone(&frame.frame));
@@ -4122,11 +4774,20 @@ impl OutputRouter {
             let (Some(canvas), Some(worker)) = (d.last_fed.clone(), d.worker.as_ref()) else {
                 // No canvas to offer yet: nothing was dropped, so this is
                 // not (yet) a held tick for the bus beyond slot freshness.
-                fresh_buses.push((feed_key, fresh));
                 continue;
             };
             // Never blocks: a full queue drops and the worker gap-fills.
             let offer_result = worker.offer(BakedTick { tick, canvas });
+            // FIFO try_send: a rejected offer may become a gap fill from the
+            // old image. Only a successful offer of a new publication proves
+            // this and all subsequent holds belong to the replacement slot.
+            if new.is_some() && offer_result.is_ok() {
+                if let Some(start) = &d.layout_start {
+                    if start.load(Ordering::Relaxed) == u64::MAX {
+                        start.store(tick, Ordering::Release);
+                    }
+                }
+            }
             let ended = matches!(offer_result, Err(OfferRejection::Ended));
             // The bus's health is its picture's freshness; this KEY's
             // encoder refusing frames is counted on the key itself, so a
@@ -4143,7 +4804,6 @@ impl OutputRouter {
                 d.reported_degraded = !d.reported_degraded;
                 self.dirty = true;
             }
-            fresh_buses.push((feed_key, fresh));
             d.silent = d.silent.saturating_add(1);
             // A panicked/exited worker, or one that emits nothing while fed
             // (wedged), would freeze its outputs forever: close the key so
@@ -4163,17 +4823,22 @@ impl OutputRouter {
             self.close(key, dispatcher);
         }
         let halved = self.aux.halved.load(Ordering::Relaxed);
-        for (bus, fresh) in fresh_buses {
+        for (bus, health) in &mut self.health {
+            let Some(sample) = health.sample.take() else {
+                continue;
+            };
+            let published = sample.map(|f| f.tick);
             // A tick the halved aux cadence skips by design is not a hold:
-            // only while the slot's latest picture is at most one tick old
-            // (a stalled canvas still counts every tick).
-            let fresh = fresh || (halved && aux_composed(&bus.0) && self.slot_fresh(&bus, tick));
-            let health = self.health.entry(bus).or_insert(BusHealth {
-                held: 0,
-                fallen: false,
-            });
-            let before = health.held >= DEGRADED_AFTER_TICKS;
+            // allow the normal one-tick handoff plus one skipped tick. Never
+            // sample the slot again after feeding the workers.
+            let on_time =
+                halved && aux_composed(&bus.0) && published.is_some_and(|t| tick - t <= 2);
+            let fresh = published > health.last_publication;
             if fresh {
+                health.last_publication = published;
+            }
+            let before = health.held >= DEGRADED_AFTER_TICKS;
+            if fresh || on_time {
                 health.held = 0;
                 health.fallen = false;
             } else {
@@ -4338,10 +5003,24 @@ impl OutputRouter {
         self.dirty = true;
     }
 
+    pub(crate) fn attach_route_demand(
+        &mut self,
+        manager: &multiview_engine::DemandManager<Nv12Image>,
+    ) {
+        self.video_demand = Some(RouteVideoDemand(manager.consumer_set(
+            multiview_engine::ConsumerClass::VideoRoute,
+            multiview_engine::Rails::VIDEO,
+        )));
+        self.audio_demand = Some(crate::routing_audio::RouteAudioDemand::new(manager));
+    }
+
     /// Publish the composing layouts' cells for the decoders (§2.4 aux
     /// sizing). Runs only when the feed set or a layout body changes; one
     /// O(cells) allocation and a wait-free store, never per tick.
     fn publish_sizing(&self) {
+        if let Some(demand) = &self.video_demand {
+            demand.update(self.feeds.values());
+        }
         self.publish_source_sizing();
         let Some(slot) = &self.aux.sizing else {
             return;
@@ -4371,7 +5050,11 @@ impl OutputRouter {
             .feeds
             .keys()
             .filter_map(|(bus, format)| match bus {
-                PictureBus::Source(id) => Some((
+                PictureBus::Source(id)
+                | PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                    input: id,
+                    ..
+                }) => Some((
                     Arc::from(id.as_str()),
                     format.map_or((u32::MAX, u32::MAX), |f| (f.width, f.height)),
                 )),
@@ -4406,48 +5089,93 @@ impl OutputRouter {
         }
     }
 
+    fn audio_binding(&self, output: usize) -> (bool, Option<&str>) {
+        self.audio
+            .as_ref()
+            .map_or((true, None), |audio| audio.binding(output))
+    }
+
+    pub(crate) fn add_base_tap(&mut self, tap: FormattedTap) {
+        self.base_formatted.push(tap);
+        self.dirty = true;
+    }
+
     fn publish_snapshot(&mut self) {
         self.publish_snapshot_at(0);
     }
 
-    fn publish_snapshot_at(&mut self, tick: u64) {
-        let outputs = self
-            .outputs
+    fn output_views(&self, tick: u64) -> Vec<OutputRouteView> {
+        self.outputs
             .iter()
             .enumerate()
-            .map(|(i, o)| OutputRouteView {
-                bus: o.bus.as_str().into_owned(),
-                key: format!("{}/{}", o.bus.as_str(), o.key),
-                since_tick: o.since,
-                pending: o.pending.as_ref().map(|p| PendingView {
-                    bus: p.take.bus.as_ref().unwrap_or(&o.bus).as_str().into_owned(),
-                    audio: p.take.audio.as_ref().map(AudioChoice::label),
-                    held_ticks: tick.saturating_sub(p.started),
-                }),
-                degraded: self
-                    .health
-                    .get(&self.feed_key(i, &o.bus))
-                    .is_some_and(|h| h.held >= DEGRADED_AFTER_TICKS)
-                    || self
-                        .dynamic
-                        .iter()
-                        .any(|d| d.key == o.key && d.starved >= DEGRADED_AFTER_TICKS),
-                audio: self
-                    .audio
-                    .as_ref()
-                    .map_or_else(|| "program".to_owned(), |a| a.carried_label(i)),
-                audio_choice: self
-                    .audio
-                    .as_ref()
-                    .map_or_else(|| "follow".to_owned(), |a| a.choice(i).label()),
-                private_audio: self.audio.as_ref().is_some_and(|a| a.has_private_bus(i)),
-                path: self.pass.on_key(i, o.key).then(|| "P0".to_owned()),
-                passthrough: self.pass.view(i),
-                reset: o.reset.clone(),
+            .map(|(i, o)| {
+                let (audio_settled, owner) = self.audio_binding(i);
+                OutputRouteView {
+                    cells: o.cell_owners(),
+                    formatted: if self.pass.on_key(i, o.key) {
+                        FormattedTap::default()
+                    } else {
+                        self.base_formatted
+                            .get(o.key)
+                            .or_else(|| {
+                                self.dynamic
+                                    .iter()
+                                    .find(|d| d.key == o.key && d.bus == o.bus)
+                                    .map(|d| &d.formatted)
+                            })
+                            .cloned()
+                            .map(|mut tap| {
+                                tap.1 = Some(formatted_delay::Landing::new(self, i, o.since));
+                                tap
+                            })
+                            .unwrap_or_default()
+                    },
+                    work_slot: if aux_composed(&o.bus) && !self.pass.on_key(i, o.key) {
+                        self.feeds
+                            .get(&self.feed_key(i, &o.bus))
+                            .map(|feed| WorkSlot(Arc::downgrade(&feed.slot)))
+                            .unwrap_or_default()
+                    } else {
+                        WorkSlot::default()
+                    },
+                    bus: o.bus.as_str().into_owned(),
+                    key: format!("{}/{}", o.bus.as_str(), o.key),
+                    since_tick: o.since,
+                    pending: o.pending.as_ref().map(|p| PendingView {
+                        bus: p.take.bus.as_ref().unwrap_or(&o.bus).as_str().into_owned(),
+                        audio: p.take.audio.as_ref().map(AudioChoice::label),
+                        held_ticks: tick.saturating_sub(p.started),
+                    }),
+                    degraded: self
+                        .health
+                        .get(&self.feed_key(i, &o.bus))
+                        .is_some_and(|h| h.held >= DEGRADED_AFTER_TICKS)
+                        || self
+                            .dynamic
+                            .iter()
+                            .any(|d| d.key == o.key && d.starved >= DEGRADED_AFTER_TICKS),
+                    audio: self
+                        .audio
+                        .as_ref()
+                        .map_or_else(|| "program".to_owned(), |a| a.carried_label(i)),
+                    audio_settled,
+                    settled_track_input: owner.map(str::to_owned),
+                    audio_choice: self
+                        .audio
+                        .as_ref()
+                        .map_or_else(|| "follow".to_owned(), |a| a.choice(i).label()),
+                    private_audio: self.audio.as_ref().is_some_and(|a| a.has_private_bus(i)),
+                    path: self.pass.on_key(i, o.key).then(|| "P0".to_owned()),
+                    passthrough: self.pass.view(i),
+                    reset: o.reset.clone(),
+                }
             })
-            .collect();
+            .collect()
+    }
+
+    fn publish_snapshot_at(&mut self, tick: u64) {
         let next = RoutingSnapshot {
-            outputs,
+            outputs: self.output_views(tick),
             dropped_aux_ticks: self.aux.dropped.load(Ordering::Relaxed),
             dynamic_encoders_live: self.dynamic.len(),
             opens_in_flight: self.opens.len(),
@@ -4472,6 +5200,11 @@ impl OutputRouter {
             boot_takes_given_up: self.boot.given_up,
             move_cancel_failures: self.move_cancel_failures,
             aux_canvases: self.layout_buses(),
+            history_writers: self
+                .history_layouts()
+                .map(|layout| (layout.id.clone(), layout.history_bytes()))
+                .collect(),
+            drained_edits: self.drained_edits,
             aux_halved: self.aux.halved.load(Ordering::Relaxed),
             sets_pending: self.sets.active.len(),
             set_partial: self.sets.partial,
@@ -4507,6 +5240,15 @@ impl OutputRouter {
     /// random-access point (within the per-key force floor). `true` when the
     /// body changed.
     fn refresh_layout_body(&mut self, layout: &LayoutRef, tick: u64) -> bool {
+        self.refresh_layout_if(layout, tick, || true)
+    }
+
+    fn refresh_layout_if(
+        &mut self,
+        layout: &LayoutRef,
+        tick: u64,
+        commit: impl FnOnce() -> bool,
+    ) -> bool {
         let bus = PictureBus::Layout(layout.clone());
         // A layout is composed at the canvas (like Program; a non-canvas
         // output format converts on the key's worker), so its feed key has
@@ -4521,7 +5263,16 @@ impl OutputRouter {
                 return false;
             }
         }
+        // All fallible checks precede the acceptance point. Cancellation
+        // races only this decision, never a later status write.
+        if !commit() {
+            return false;
+        }
         feed.bus = bus.clone();
+        // An in-flight aux tick may still publish to the old feed. Change
+        // the slot, not the encoder or its last airing canvas, so late work
+        // cannot be mistaken for the first publication of this body.
+        feed.slot = Arc::default();
         for o in &mut self.outputs {
             if o.bus == bus {
                 o.bus = bus.clone();
@@ -4534,9 +5285,12 @@ impl OutputRouter {
         }
         let keys: Vec<usize> = self
             .dynamic
-            .iter()
+            .iter_mut()
             .filter(|d| d.bus == bus)
-            .map(|d| d.key)
+            .map(|d| {
+                d.layout_start = Some(Arc::new(AtomicU64::new(u64::MAX)));
+                d.key
+            })
             .collect();
         for key in keys {
             let _ = self.request_idr(key, tick.saturating_add(1));
@@ -4568,6 +5322,51 @@ impl OutputRouter {
             }
         }
         held
+    }
+
+    /// History is per logical canvas, not per consumer. Charge peak overlap
+    /// (including the outgoing writer until retirement), not the settled set.
+    /// A second admission in one drain sees pending work before `sync_feeds`.
+    fn history_fits<'a>(&'a self, proposed: impl Iterator<Item = &'a LayoutRef>) -> bool {
+        let mut proposed = proposed
+            .filter(|layout| layout.history_bytes() != 0)
+            .peekable();
+        if proposed.peek().is_none() {
+            return true;
+        }
+        let mut writers = std::collections::BTreeMap::new();
+        for layout in proposed.chain(self.history_layouts()) {
+            let entry = writers.entry(layout.id.as_str()).or_insert(0usize);
+            *entry = (*entry).max(layout.history_bytes());
+        }
+        history_within_budget(writers.values().copied(), &self.formatted_history)
+    }
+
+    fn history_layouts(&self) -> impl Iterator<Item = &LayoutRef> {
+        let pending = self
+            .outputs
+            .iter()
+            .filter_map(|o| o.pending.as_ref()?.take.bus.as_ref());
+        // Feed values (not keys) track live edits. A pre-existing dynamic
+        // key or open can retain the older body, but consumes this one feed.
+        let opening = self
+            .opens
+            .values()
+            .map(|o| &o.bus)
+            .chain(self.dynamic.iter().map(|d| &d.bus))
+            .filter(|bus| {
+                matches!(bus, PictureBus::Layout(_))
+                    && !self.feeds.contains_key(&((*bus).clone(), None))
+            });
+        self.feeds
+            .values()
+            .map(|f| &f.bus)
+            .chain(pending)
+            .chain(opening)
+            .filter_map(|bus| match bus {
+                PictureBus::Layout(layout) => Some(layout),
+                _ => None,
+            })
     }
 
     /// §7 admission rule 1 for a take of `layout` onto output `index`: the
@@ -4643,6 +5442,35 @@ impl OutputRouter {
             .collect()
     }
 
+    /// Clean EOF only, after the clock sender is gone. Keep each key bound
+    /// while the base encoders flush: retiring now would discard the last
+    /// delayed picture(s) before their base windows close. One shared bound
+    /// across all workers, with normal generation and loss checks throughout.
+    pub(crate) fn flush_live_video<D: WindowDelivery>(
+        &mut self,
+        dispatcher: &mut RenditionDispatcher,
+        delivery: &mut D,
+        bound: std::time::Duration,
+    ) -> Result<(), DispatchError> {
+        let start = Instant::now();
+        let closing: Vec<_> = self
+            .dynamic
+            .iter_mut()
+            .filter_map(|d| d.worker.take().map(|worker| (d.key, worker.close_input())))
+            .collect();
+        while closing.iter().any(|(_, worker)| !worker.is_finished()) && start.elapsed() < bound {
+            self.drain_live_events(dispatcher, delivery)?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        for (key, worker) in closing {
+            if !worker.is_finished() {
+                self.close(key, dispatcher);
+            }
+            self.reap(Reap::Worker(worker));
+        }
+        self.drain_live_events(dispatcher, delivery)
+    }
+
     /// End of run: retire every live key and hand its worker to the reaper,
     /// then let the reaper finish. Joins only the reaper, bounded by `bound`,
     /// and only when something was handed to it: a run without a live open
@@ -4690,10 +5518,57 @@ impl OutputRouter {
     }
 }
 
+/// Wait-free publication only. `DemandLease::drop` locks the manager's book,
+/// so the worker, never the output consumer, must own the actual leases.
+struct RouteVideoDemand(multiview_engine::ConsumerSet<Nv12Image>);
+
+impl RouteVideoDemand {
+    fn update<'a>(&self, feeds: impl Iterator<Item = &'a AuxFeed>) {
+        use multiview_engine::{RequestedSize, SetItem};
+        let mut items = Vec::new();
+        let label: Arc<str> = "output-picture".into();
+        for feed in feeds {
+            let id = match &feed.bus {
+                PictureBus::Source(id) => id,
+                PictureBus::Cell(binding) => &binding.input,
+                PictureBus::Layout(layout) => {
+                    for mut item in crate::source_demand::layout_items_for(&layout.body.layout) {
+                        item.label = Arc::clone(&label);
+                        items.push(item);
+                    }
+                    continue;
+                }
+                PictureBus::Program | PictureBus::Clean | PictureBus::Preview => continue,
+            };
+            items.push(SetItem {
+                id: Arc::from(id.as_str()),
+                label: Arc::clone(&label),
+                size: feed.format.map(|f| RequestedSize {
+                    width: f.width,
+                    height: f.height,
+                }),
+            });
+        }
+        items.sort_unstable_by_key(|item| {
+            (Arc::clone(&item.id), item.size.map(|s| (s.width, s.height)))
+        });
+        items.dedup();
+        if *self.0.items() != items {
+            self.0.publish(items);
+        }
+    }
+}
+
+impl Drop for RouteVideoDemand {
+    fn drop(&mut self) {
+        self.0.publish(Vec::new());
+    }
+}
+
 /// A total order over feed keys (dedup and stable listings).
 fn feed_order(key: &FeedKey) -> (String, Option<(u32, u32, String)>) {
     (
-        key.0.as_str().into_owned(),
+        crate::routing_aux::feed_name(&key.0, None),
         key.1.map(|f| {
             (
                 f.width,
@@ -4769,7 +5644,7 @@ fn spawn_opener(
 fn aux_composed(bus: &PictureBus) -> bool {
     matches!(
         bus,
-        PictureBus::Preview | PictureBus::Source(_) | PictureBus::Layout(_)
+        PictureBus::Preview | PictureBus::Source(_) | PictureBus::Cell(_) | PictureBus::Layout(_)
     )
 }
 

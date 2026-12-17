@@ -31,7 +31,11 @@ Config:
 
 | Key | Default | Notes |
 |---|---|---|
-| `sources[].activation` | `always_on` | `on_demand` opts in. Edited through the source API (`commit_resource` under `lock_config_mutation`), survives restart (`desired_source_activation.rs`). |
+| `sources[].activation` | `automatic` | Inherits process policy. `always_active` (legacy `always_on`) pins the source, `on_demand` releases after linger, `warm` retains rails after use. |
+| `[system.demand] automatic` | `false` | Automatic sources stay pinned for compatibility unless this is set to `true`. |
+| `sources[].start_priority` | inherited | Signed integer. Higher wins between queued starts of equal protection and consumer rank, then source ID breaks ties. Hot edits affect future decisions, not running rails. |
+| `[system.demand] priority` | 0 | Inherited start priority. Even the highest preview priority cannot outrank an on-air start. This orders demand-manager opens, not initial pipeline construction. |
+| `[system.demand] guaranteed_starts` | 0 | Reserves start slots for waiting always-on demand, not running CPU, memory or encoder capacity. |
 | `sources[].demand.always_on` | — | Read-only alias from earlier builds of this branch: `false` = `on_demand`. Never written back. `journal_events` is accepted and ignored. |
 | `[system.demand] close_after_secs` | 30 | `linger_secs` is read as an alias. |
 | `[system.demand] start_timeout_secs` | 20 | |

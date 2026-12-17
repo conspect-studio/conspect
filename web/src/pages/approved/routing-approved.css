@@ -173,3 +173,19 @@
 [data-approved-page="routing"] .patch-table th.dest-h,
 [data-approved-page="routing"] .patch-table td{width:120px;min-width:120px;max-width:120px}
 [data-approved-page="routing"] .xpt{width:116px;min-height:48px;height:auto;padding:6px;white-space:normal;flex-direction:column;gap:2px;line-height:1.3}
+
+/* The output patch has a pinned readback strip, independent of the cell router. */
+[data-approved-page="routing"] .patch-wrap[role="region"] { max-height: min(60vh, 720px); }
+[data-approved-page="routing"] .patch-wrap[role="region"] .dest-h {
+  padding: 9px 4px; vertical-align: top; font-size: 13px; color: var(--text-1);
+  white-space: normal; overflow-wrap: anywhere; border-inline-start: 1px solid var(--line-2);
+}
+[data-approved-page="routing"] .dest-h span { display: block; margin-top: 4px; font-size: 12px; text-transform: none; }
+[data-approved-page="routing"] .route-now { color: #7ee2b4; }
+[data-approved-page="routing"] .route-next { color: var(--amber); }
+[data-approved-page="routing"] .route-unverified { color: var(--text-2); }
+[data-approved-page="routing"] .xpt[data-state] { width: 100%; min-height: 44px; flex-direction: row; gap: 6px; border-style: solid; overflow-wrap: anywhere; }
+[data-approved-page="routing"] .xpt[data-state="available"]:not(.plan) { background: transparent; border-color: var(--line); font-size: 16px; }
+[data-approved-page="routing"] .xpt[data-state="available"]:enabled:hover { background: var(--bg-3); border-color: var(--blue); }
+[data-approved-page="routing"] .xpt[data-state="on-air"]:not(.plan) { background: #11392f; border-color: #438872; color: #a2f0cf; }
+[data-approved-page="routing"] .xpt[data-state="pending"] { color: var(--amber); border-color: var(--amber); }

@@ -104,6 +104,15 @@ fn keys() -> ApiKeyStore {
         scoped_discovery_domains: None,
     };
     keys.register(
+        "returns",
+        "returns-secret",
+        scoped(
+            "returns",
+            &["output-0", "output-1", "NewsOne", "a", "bars"],
+            &["output-0", "output-1"],
+        ),
+    );
+    keys.register(
         "patch-out1",
         "patch-out1-secret",
         scoped("patch-out1", &["output-1", "bars"], &["output-1"]),
@@ -143,6 +152,9 @@ fn keys() -> ApiKeyStore {
 
 #[derive(Default)]
 struct FakeState {
+    return_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    landing: [u64; 4],
+    return_busy: bool,
     takes: Vec<OutputTakeRequest>,
     reformats: Vec<multiview_control::output_routing::OutputReformatRequest>,
     /// When set, the fake engine's reset mailbox is full (review X2).
@@ -195,7 +207,79 @@ impl Fake {
     }
 }
 
+use multiview_control::output_routing::{
+    FormattedVideo, LayoutBody, ReturnControl, ReturnOffer, ReturnRequest,
+};
+struct TestOffer(
+    LayoutBody,
+    Option<Arc<std::sync::atomic::AtomicUsize>>,
+    [u64; 4],
+    bool,
+);
+struct TestLease;
+impl ReturnControl for TestLease {
+    fn applied_tick(&self) -> Option<u64> {
+        Some(21)
+    }
+    fn finished(&self) -> bool {
+        false
+    }
+}
+impl ReturnOffer for TestOffer {
+    fn landing(&self) -> [u64; 4] {
+        self.2
+    }
+    fn submission_enabled(&self) -> bool {
+        self.1.is_some()
+    }
+    fn wall(&self) -> &LayoutBody {
+        &self.0
+    }
+    fn sample(&self) -> FormattedVideo {
+        FormattedVideo {
+            width: 640,
+            height: 360,
+            tick: 19,
+            submitted: 20,
+        }
+    }
+    fn bytes(&self) -> usize {
+        1_382_400
+    }
+    fn end(&self) -> u64 {
+        119
+    }
+    fn enqueue(
+        self: Box<Self>,
+        _: multiview_control::auth::KeyEpoch,
+    ) -> Option<Box<dyn ReturnControl>> {
+        if self.3 {
+            return None;
+        }
+        self.1
+            .expect("planning must not enqueue a return")
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(TestLease))
+    }
+}
 impl OutputRouting for Fake {
+    fn plan_return(&self, r: ReturnRequest) -> Option<Box<dyn ReturnOffer>> {
+        assert_eq!(
+            (r.upstream.as_str(), r.destination.as_str()),
+            (OUT_A, OUT_B)
+        );
+        let state = self.state.lock().unwrap();
+        let body = state.takes.last()?.layout.clone()?;
+        Some(Box::new(TestOffer(
+            body,
+            state.return_count.clone(),
+            state.landing,
+            state.return_busy,
+        )))
+    }
+    fn history_take_fits(&self, writers: &[(&str, usize)]) -> bool {
+        writers.iter().map(|(_, bytes)| bytes).sum::<usize>() <= 256 * 1024 * 1024
+    }
     fn plan(&self, _output: &str, feed: &RoutedFeed) -> Result<PlanCost, PlanRefusal> {
         let rendezvous = self.rendezvous.lock().unwrap().clone();
         if let Some(arrived) = rendezvous {
@@ -304,6 +388,57 @@ impl OutputRouting for Fake {
     fn snapshot(&self) -> Option<RoutingLive> {
         self.state.lock().unwrap().live.clone()
     }
+    fn encoded_video(
+        &self,
+    ) -> HashMap<String, multiview_control::output_routing::EncodedVideoWork> {
+        HashMap::from([(
+            OUT_B.into(),
+            multiview_control::output_routing::EncodedVideoWork {
+                windows: 21,
+                packets: 22,
+                bytes: 9001,
+                keyframes: 2,
+            },
+        )])
+    }
+    fn snapshot_for_fabric(
+        &self,
+        work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
+        _: Option<&mut HashMap<String, String>>,
+        formatted: Option<&mut HashMap<String, multiview_control::output_routing::FormattedVideo>>,
+    ) -> Option<RoutingLive> {
+        if let Some(samples) = formatted {
+            samples.insert(
+                OUT_B.into(),
+                multiview_control::output_routing::FormattedVideo {
+                    tick: 40,
+                    submitted: 34,
+                    width: 960,
+                    height: 540,
+                },
+            );
+        }
+        self.snapshot_with_work(work)
+    }
+    fn snapshot_with_work(
+        &self,
+        work: Option<&mut HashMap<String, multiview_control::output_routing::PictureWork>>,
+    ) -> Option<RoutingLive> {
+        if let Some(work) = work {
+            work.insert(
+                OUT_B.into(),
+                multiview_control::output_routing::PictureWork {
+                    tick: 42,
+                    width: 1920,
+                    height: 1080,
+                    fitted: 17,
+                    published: 23,
+                    ..Default::default()
+                },
+            );
+        }
+        self.snapshot()
+    }
     fn subscribe_outcomes(&self) -> Option<Receiver<OutputOutcome>> {
         self.rx.lock().unwrap().take()
     }
@@ -397,6 +532,259 @@ fn alias(output: &str, feed: Value) -> Value {
 }
 
 #[tokio::test]
+async fn original_tracks_are_searchable_by_codec_language_and_exact_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let streams = json!([
+        {"id":{"kind_scope":"v","key":"pid:256","tier":"hard"},"kind":"video","codec":"hevc","default":false,
+        "detail":{"detail":"video","params":{"width":3840,"height":2160,"frame_rate":{"num":30000,"den":1001}}}},
+        {"id":{"kind_scope":"a","key":"pid:257","tier":"hard"},"kind":"audio","codec":"aac","language":"eng","default":true,
+        "detail":{"detail":"audio","params":{"channels":6,"sample_rate":48000}}}
+    ]);
+    rig.state.engine.publish_state(json!({"inputs":{
+        "bars":{"streams":{"input_id":"bars","streams":streams}},
+        "secret-cam":{"streams":{"input_id":"secret-cam","streams":streams}}
+    }}));
+    let inventory = body_json(send(&rig.router, get("/api/v1/buses", TRACK_ONLY)).await).await;
+    assert!(!inventory.to_string().contains("secret-cam"));
+    let originals: Vec<_> = inventory["buses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["address"]["tap"]["stage"] == "original")
+        .collect();
+    assert_eq!(originals.len(), 2);
+    for row in originals {
+        assert_eq!(row["selectable"], false);
+        let label = row["label"].as_str().unwrap();
+        assert!(label.contains(row["address"]["track"].as_str().unwrap()));
+        let fields = if row["address"]["plane"] == "video" {
+            vec!["hevc", "3840 × 2160", "30000/1001"]
+        } else {
+            vec!["eng", "aac", "6 ch", "48000 Hz"]
+        };
+        assert!(fields.iter().all(|field| label.contains(field)), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn mixer_audio_impact_uses_only_the_visible_carried_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    for signal in ["program", "preview", "none"] {
+        rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+            outputs: HashMap::from([(
+                OUT_B.into(),
+                OutputLive {
+                    cells: multiview_control::output_routing::CellOwners::default(),
+                    bus: "src:bars".into(),
+                    since_tick: 7,
+                    pending: None,
+                    degraded: false,
+                    audio: Some(signal.into()),
+                    pending_audio: Some("preview".into()),
+                    private_audio: false,
+                },
+            )]),
+            ..RoutingLive::default()
+        });
+        for token in [OPERATOR_TOKEN, TRACK_ONLY, NO_OUTPUT_AXIS] {
+            let inventory = body_json(send(&rig.router, get("/api/v1/buses", token)).await).await;
+            let mixes: Vec<_> = inventory["buses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| {
+                    r["address"]["producer"]["kind"] == "mixer" && r["address"]["plane"] == "audio"
+                })
+                .collect();
+            if token == OPERATOR_TOKEN && signal != "none" {
+                assert_eq!(mixes.len(), 1);
+                assert_eq!(mixes[0]["address"]["producer"]["id"], signal);
+                assert_eq!(mixes[0]["consumers"][0]["producer"]["id"], "output-1");
+                assert_eq!(mixes[0]["consumers"][0]["plane"], "audio");
+            } else {
+                assert_eq!(mixes.len(), 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn encoded_video_is_a_distinct_observed_tap_not_aux_work_or_a_layout_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    for live in [false, true] {
+        if live {
+            rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+                outputs: HashMap::from([(
+                    OUT_B.into(),
+                    OutputLive {
+                        cells: multiview_control::output_routing::CellOwners::default(),
+                        bus: "src:secret-cam".into(),
+                        since_tick: 7,
+                        pending: None,
+                        degraded: false,
+                        audio: None,
+                        pending_audio: None,
+                        private_audio: false,
+                    },
+                )]),
+                ..RoutingLive::default()
+            });
+        }
+        for token in [OPERATOR_TOKEN, TRACK_ONLY, NO_OUTPUT_AXIS] {
+            let inventory = body_json(send(&rig.router, get("/api/v1/buses", token)).await).await;
+            let buses = inventory["buses"].as_array().unwrap();
+            let taps: Vec<_> = buses
+                .iter()
+                .filter(|row| row["address"]["tap"]["stage"] == "encoded")
+                .collect();
+            let formatted: Vec<_> = buses
+                .iter()
+                .filter(|row| row["address"]["tap"]["stage"] == "formatted")
+                .collect();
+            if live && token == OPERATOR_TOKEN {
+                assert_eq!(formatted.len(), 1);
+                let pre = formatted[0];
+                assert_eq!(
+                    pre["formatted"],
+                    json!({"tick":40,"submitted":34,"width":960,"height":540})
+                );
+                assert_eq!(pre["selectable"], false);
+                assert!(pre.get("work").is_none() && pre.get("encoded").is_none());
+                assert_eq!(pre["consumers"], json!([taps[0]["address"]]));
+                assert!(buses
+                    .iter()
+                    .any(|row| row.get("work").is_some()
+                        && row["consumers"] == json!([pre["address"]])));
+                assert_eq!(taps.len(), 1);
+                let tap = taps[0];
+                assert_eq!(
+                    tap["address"]["producer"],
+                    json!({"kind":"output", "id":"output-1"})
+                );
+                assert_eq!(tap["address"]["plane"], "video");
+                assert_eq!(tap["selectable"], false);
+                assert_eq!(
+                    tap["encoded"],
+                    json!({"windows":21,"packets":22,"bytes":9001,"keyframes":2})
+                );
+                assert!(tap.get("work").is_none());
+                assert!(buses.iter().any(|row| row["address"]["producer"]
+                    == tap["address"]["producer"]
+                    && row["consumers"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&tap["address"])));
+            } else {
+                assert_eq!(taps.len(), 0);
+                assert_eq!(formatted.len(), 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn picture_work_requires_both_output_and_upstream_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+        outputs: HashMap::from([(
+            OUT_B.into(),
+            OutputLive {
+                cells: multiview_control::output_routing::CellOwners::default(),
+                bus: "src:secret-cam".into(),
+                since_tick: 7,
+                pending: None,
+                degraded: false,
+                audio: Some("src:bars".into()),
+                pending_audio: None,
+                private_audio: false,
+            },
+        )]),
+        ..RoutingLive::default()
+    });
+    for token in [OPERATOR_TOKEN, TRACK_ONLY, NO_OUTPUT_AXIS] {
+        let inventory = body_json(send(&rig.router, get("/api/v1/buses", token)).await).await;
+        let samples: Vec<_> = inventory["buses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row.get("work").is_some())
+            .collect();
+        if token == OPERATOR_TOKEN {
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0]["address"]["plane"], "video");
+            assert_eq!(samples[0]["address"]["producer"]["id"], "output-1");
+            assert_eq!(samples[0]["work"]["tick"], 42);
+            assert_eq!(samples[0]["work"]["fitted"], 17);
+        } else {
+            assert_eq!(samples.len(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn inventory_uses_carried_audio_not_picture_or_pending_choice() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let live = |audio: Option<&str>| OutputLive {
+        cells: multiview_control::output_routing::CellOwners::default(),
+        bus: "src:bars".into(),
+        since_tick: 7,
+        pending: None,
+        degraded: false,
+        audio: audio.map(str::to_owned),
+        pending_audio: Some("src:bars".into()),
+        private_audio: false,
+    };
+    rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+        outputs: HashMap::from([
+            (OUT_A.into(), live(None)),
+            (OUT_B.into(), live(Some("src:secret-cam"))),
+        ]),
+        ..RoutingLive::default()
+    });
+    let all = body_json(send(&rig.router, get("/api/v1/buses", OPERATOR_TOKEN)).await).await;
+    let rows = all["buses"].as_array().unwrap();
+    let output = rows
+        .iter()
+        .find(|r| r["address"]["producer"]["kind"] == "output" && r["address"]["plane"] == "audio")
+        .expect("live audio bus");
+    assert_eq!(output["address"]["producer"]["id"], "output-1");
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["address"]["producer"]["kind"] == "output"
+                && r["address"]["plane"] == "audio")
+            .count(),
+        1
+    );
+    for id in ["bars", "secret-cam"] {
+        let source = rows
+            .iter()
+            .find(|r| r["address"]["producer"]["id"] == id && r["address"]["plane"] == "audio")
+            .unwrap();
+        assert_eq!(
+            source["consumers"]
+                .as_array()
+                .unwrap()
+                .contains(&output["address"]),
+            id == "secret-cam"
+        );
+    }
+    let scoped = body_json(send(&rig.router, get("/api/v1/buses", OUT1)).await).await;
+    assert!(!scoped.to_string().contains("secret-cam"));
+    assert!(scoped["buses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["address"] == output["address"]));
+    let none = body_json(send(&rig.router, get("/api/v1/buses", NO_OUTPUT_AXIS)).await).await;
+    assert!(!none.to_string().contains("output-1"));
+}
+
+#[tokio::test]
 async fn get_lists_output_slots_with_redaction_and_per_object_omission() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(&dir.path().join("boot.toml"));
@@ -405,6 +793,7 @@ async fn get_lists_output_slots_with_redaction_and_per_object_omission() {
             (
                 OUT_A.to_owned(),
                 OutputLive {
+                    cells: multiview_control::output_routing::CellOwners::default(),
                     bus: "program".to_owned(),
                     since_tick: 1,
                     pending: None,
@@ -417,6 +806,7 @@ async fn get_lists_output_slots_with_redaction_and_per_object_omission() {
             (
                 OUT_B.to_owned(),
                 OutputLive {
+                    cells: multiview_control::output_routing::CellOwners::default(),
                     bus: "src:secret-cam".to_owned(),
                     since_tick: 5,
                     pending: Some(("src:bars".to_owned(), 3)),
@@ -1476,6 +1866,389 @@ fn store_layout(rig: &Rig, id: &str, right: &str) {
         .unwrap();
 }
 
+#[tokio::test]
+async fn temporary_return_requires_review_global_operator_and_replays_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    rig.fake.state.lock().unwrap().return_count = Some(count.clone());
+    let url = "/api/v1/buses/returns";
+    let req = json!({"upstream":"output-0","destination":"output-1","source":"bars","layout":"NewsOne","cell":"r","delay":2,"duration":100});
+    rig.state.repository.create_layout("NewsOne",multiview_control::repository::LayoutInput{name:"NewsOne".into(),body:json!({"canvas":{"width":640,"height":360,"fps":"30000/1001"},"layout":{"kind":"grid","columns":["1fr","1fr"],"rows":["1fr"],"areas":["a b"]},"cells":[{"id":"l","area":"a","source":{"input_id":"a"}},{"id":"r","area":"b","source":{}}]})}).unwrap();
+    let (status, _) = take(
+        &rig,
+        OPERATOR_TOKEN,
+        "live-wall",
+        patch(vec![video("output-1", json!({"layout":"NewsOne"}))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let plan = body_json(
+        send(
+            &rig.router,
+            post(&format!("{url}/plan"), OPERATOR_TOKEN, None, &req),
+        )
+        .await,
+    )
+    .await;
+    let review = plan["review"].as_str().unwrap();
+    let apply = |token: &str, proof: &str| {
+        let mut request = post(url, token, Some("return1"), &req);
+        request
+            .headers_mut()
+            .insert(header::IF_MATCH, format!("\"{proof}\"").parse().unwrap());
+        request
+    };
+    assert_eq!(
+        send(&rig.router, apply("returns.returns-secret", review))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(
+            &rig.router,
+            post(url, OPERATOR_TOKEN, Some("return1"), &req)
+        )
+        .await
+        .status(),
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    assert_eq!(
+        send(&rig.router, apply(OPERATOR_TOKEN, &"0".repeat(64)))
+            .await
+            .status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let submit = || send(&rig.router, apply(OPERATOR_TOKEN, review));
+    for landing in [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]] {
+        rig.fake.state.lock().unwrap().landing = landing;
+        assert_eq!(
+            submit().await.status(),
+            StatusCode::PRECONDITION_FAILED,
+            "review must not cross a run or a retake: {landing:?}"
+        );
+        assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+    rig.fake.state.lock().unwrap().landing = [0; 4];
+    rig.fake.state.lock().unwrap().return_busy = true;
+    for _ in 0..3 {
+        assert_eq!(
+            submit().await.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a failed enqueue must refund the take and key"
+        );
+    }
+    rig.fake.state.lock().unwrap().return_busy = false;
+    let reply = submit().await;
+    let status = reply.status();
+    let body = body_json(reply).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["operation_id"].as_str().unwrap();
+    let query = |method: &str, token: &str| {
+        Request::builder()
+            .method(method)
+            .uri(format!("{url}/{id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        send(&rig.router, query("DELETE", "returns.returns-secret"))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let current = body_json(send(&rig.router, query("GET", OPERATOR_TOKEN)).await).await;
+    assert_eq!(current["finished"], false);
+    assert_eq!(current["applied_tick"], 21);
+    let cancelled = body_json(send(&rig.router, query("DELETE", OPERATOR_TOKEN)).await).await;
+    assert_eq!(cancelled["finished"], true);
+    let retry = body_json(submit().await).await;
+    assert_eq!(retry, cancelled);
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn return_plan_requires_both_outputs_and_current_and_landed_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let token = "returns.returns-secret";
+    let url = "/api/v1/buses/returns/plan";
+    let req = json!({"upstream":"output-0","destination":"output-1","source":"bars","layout":"NewsOne","cell":"r","delay":2,"duration":100});
+    for denied in [OUT1, OTHER, NO_OUTPUT_AXIS, "patch-lay.patch-lay-secret"] {
+        assert_eq!(
+            send(&rig.router, post(url, denied, None, &req))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    rig.state.repository.create_layout("NewsOne",multiview_control::repository::LayoutInput{name:"NewsOne".into(),body:json!({"canvas":{"width":640,"height":360,"fps":"30000/1001"},"layout":{"kind":"grid","columns":["1fr","1fr"],"rows":["1fr"],"areas":["a b"]},"cells":[{"id":"l","area":"a","source":{"input_id":"a"}},{"id":"r","area":"b","source":{}}]})}).unwrap();
+    let (status, accepted) = take(
+        &rig,
+        OPERATOR_TOKEN,
+        "return-wall",
+        patch(vec![video("output-1", json!({"layout":"NewsOne"}))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let resp = send(&rig.router, post(url, token, None, &req)).await;
+    let status = resp.status();
+    let json = body_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["history_bytes"], 1_382_400);
+    assert_eq!(json["end_tick"], 119);
+    assert!(!json.to_string().contains("/tmp/"));
+    assert_eq!(json["change_class"], 1);
+    let proof = json["review"].as_str().unwrap();
+    assert_eq!(proof.len(), 64);
+    let again = body_json(send(&rig.router, post(url, token, None, &req)).await).await;
+    assert_eq!(
+        again["review"], proof,
+        "unrelated layout reads must not invalidate review"
+    );
+    let mut shorter = req.clone();
+    shorter["duration"] = json!(99);
+    let changed = body_json(send(&rig.router, post(url, token, None, &shorter)).await).await;
+    assert!(changed["review"].is_string());
+    assert_ne!(changed["review"], proof);
+    {
+        let mut s = rig.fake.state.lock().unwrap();
+        let body = s.takes[0].layout.as_mut().unwrap();
+        Arc::make_mut(&mut body.0).layout.cells[0].source = Some("bars".into());
+    }
+    let changed = body_json(send(&rig.router, post(url, token, None, &req)).await).await;
+    assert!(changed["review"].is_string());
+    assert_ne!(
+        changed["review"], proof,
+        "same revision with different owner"
+    );
+    let mut hidden = req.clone();
+    hidden["source"] = json!("secret-cam");
+    assert_eq!(
+        send(&rig.router, post(url, token, None, &hidden))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    {
+        let mut s = rig.fake.state.lock().unwrap();
+        let body = s.takes[0].layout.as_mut().unwrap();
+        Arc::make_mut(&mut body.0).layout.cells[0].source = Some("secret-cam".into());
+    }
+    assert_eq!(
+        send(&rig.router, post(url, token, None, &req))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn scoped_layout_readback_cannot_borrow_a_visible_successors_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let (status, accepted) = take(
+        &rig,
+        OPERATOR_TOKEN,
+        "closure",
+        patch(vec![video("output-1", json!({"layout":"NewsOne"}))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let public = rig.fake.takes()[0].layout.clone().unwrap();
+    let mut hidden = (*public.0).clone();
+    hidden.layout.cells[1].source = Some("secret-cam".into());
+    let hidden = multiview_control::output_routing::LayoutBody(Arc::new(hidden));
+    for (layout, pending_layout, visible, target_visible) in [
+        (Some(hidden.clone()), Some(public.clone()), false, true),
+        (None, None, false, false),
+        (Some(public), Some(hidden), true, false),
+    ] {
+        let route = OutputLive {
+            cells: multiview_control::output_routing::CellOwners {
+                layout,
+                pending_layout,
+                ..Default::default()
+            },
+            bus: "aux:NewsOne".into(),
+            since_tick: 42,
+            pending: Some(("aux:NewsOne".into(), 3)),
+            degraded: false,
+            audio: None,
+            pending_audio: None,
+            private_audio: false,
+        };
+        rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+            outputs: HashMap::from([(OUT_B.to_owned(), route)]),
+            ..RoutingLive::default()
+        });
+        let patch = body_json(
+            send(
+                &rig.router,
+                get("/api/v1/patch", "patch-lay.patch-lay-secret"),
+            )
+            .await,
+        )
+        .await;
+        let row = &patch["outputs"][0]["video"][0];
+        assert_eq!(
+            row["source"],
+            if visible {
+                json!({"layout":"NewsOne"})
+            } else {
+                json!({"redacted":true})
+            },
+            "{patch}"
+        );
+        assert_eq!(
+            row["pending"]["source"],
+            if target_visible {
+                json!({"layout":"NewsOne"})
+            } else {
+                json!({"redacted":true})
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn layout_inventory_requires_matching_landed_cell_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let (status, accepted) = take(
+        &rig,
+        OPERATOR_TOKEN,
+        "proof",
+        patch(vec![video("output-0", json!({"layout":"NewsOne"}))]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let landed = rig.fake.takes()[0].layout.clone().unwrap();
+    let mut swapped = (*landed.0).clone();
+    swapped.layout.cells.swap(0, 1);
+    for (layout, visible) in [
+        (None, false),
+        (
+            Some(multiview_control::output_routing::LayoutBody(Arc::new(
+                swapped,
+            ))),
+            false,
+        ),
+        (Some(landed), true),
+    ] {
+        let route = OutputLive {
+            cells: multiview_control::output_routing::CellOwners {
+                layout,
+                ..Default::default()
+            },
+            bus: "aux:NewsOne".into(),
+            since_tick: 1,
+            pending: None,
+            degraded: false,
+            audio: None,
+            pending_audio: None,
+            private_audio: false,
+        };
+        rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+            outputs: HashMap::from([(OUT_A.to_owned(), route)]),
+            ..RoutingLive::default()
+        });
+        let inventory =
+            body_json(send(&rig.router, get("/api/v1/buses", OPERATOR_TOKEN)).await).await;
+        let row = inventory["buses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row["address"]["producer"]["id"] == "NewsOne"
+                    && row["address"]["producer"]["kind"] == "layout"
+            })
+            .unwrap();
+        assert_eq!(
+            row["consumers"].as_array().unwrap().len(),
+            usize::from(visible),
+            "{row}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn frame_store_plans_share_one_wall_but_charge_distinct_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    for id in ["EchoOne", "EchoTwo"] {
+        rig.state.repository.create_layout(id,multiview_control::repository::LayoutInput{
+            name:id.into(),body:json!({
+                "canvas":{"width":640,"height":360,"fps":"30000/1001"},
+                "layout":{"kind":"grid","columns":["1fr","1fr"],"rows":["1fr"],"areas":["a b"]},
+                "cells":[{"id":"l","area":"a","source":{"input_id":"a"}},{"id":"r","area":"b","source":{}}],
+                "routed_feedback":[{"cell":"r","ticks":400}]
+            })
+        }).unwrap();
+    }
+    let bytes = 401 * 640 * 360 * 3 / 2;
+    let first = video("output-0", json!({"layout":"EchoOne"}));
+    let (status, single) = plan(&rig, OPERATOR_TOKEN, patch(vec![first.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    assert_eq!(
+        single["crosspoints"][0]["cost"]["history"],
+        json!({"bytes":bytes,"fits":true}),
+        "{single}"
+    );
+    for (id, count, fits) in [("EchoOne", 1, true), ("EchoTwo", 2, false)] {
+        let (status, set) = plan(
+            &rig,
+            OPERATOR_TOKEN,
+            patch(vec![first.clone(), video("output-1", json!({"layout":id}))]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{set}");
+        assert_eq!(
+            set["set"]["history"],
+            json!({"bytes":count*bytes,"fits":fits}),
+            "{set}"
+        );
+        assert_eq!(set["can_take"], fits, "{set}");
+        assert_eq!(set["set"]["fits"], fits);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_cell_bindings_from_one_revision_commit_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let path = "/api/v1/layouts/NewsOne";
+    let before = send(&rig.router, get(path, OPERATOR_TOKEN)).await;
+    let tag = before.headers()[header::ETAG].clone();
+    let edit = |cell: &str, source: &str| {
+        let mut req = post(
+            &format!("{path}/bindings"),
+            OPERATOR_TOKEN,
+            None,
+            &json!({"bindings":{(cell):{"node":"local","producer":{"kind":"source","id":source},"plane":"video"}}}),
+        );
+        *req.method_mut() = axum::http::Method::PATCH;
+        req.headers_mut().insert(header::IF_MATCH, tag.clone());
+        send(&rig.router, req)
+    };
+    let (left, right) = tokio::join!(edit("l", "bars"), edit("r", "a"));
+    let winner = match (left.status(), right.status()) {
+        (StatusCode::OK, StatusCode::PRECONDITION_FAILED) => "bars",
+        (StatusCode::PRECONDITION_FAILED, StatusCode::OK) => "a",
+        result => panic!("unexpected binding outcomes: {result:?}"),
+    };
+    let after = body_json(send(&rig.router, get(path, OPERATOR_TOKEN)).await).await;
+    for cell in after["body"]["cells"].as_array().unwrap() {
+        assert_eq!(cell["source"]["input_id"], winner);
+    }
+}
+
 /// #342 B2 x #368: `{layout}` on an output's video slot 0 goes through the
 /// shared slot-0 take (the alias's machinery): it plans (+1 encoder), takes
 /// with the resolved layout body, and replays; an unknown layout is
@@ -1637,6 +2410,96 @@ fn bars() -> Value {
     json!({"source": "bars"})
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn program_mix_address_patches_audio_alone_with_both_mixer_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let request = |source: Value| {
+        patch(vec![
+            json!({"plane":"audio", "destination":{"output":"output-1","slot":0}, "source":source}),
+        ])
+    };
+    let typed = request(
+        json!({"node":"local","plane":"audio","producer":{"kind":"mixer","id":"program"},"tap":{"stage":"auto"}}),
+    );
+    let canonical = request(json!({"bus":"program"}));
+    for body in [&typed, &canonical] {
+        assert_eq!(
+            plan(&rig, TRACK_ONLY, body.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            take(&rig, TRACK_ONLY, "mix", body.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, result) = plan(&rig, OPERATOR_TOKEN, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["can_take"], true);
+        assert_eq!(
+            take(&rig, OPERATOR_TOKEN, "mix", body.clone()).await.0,
+            StatusCode::ACCEPTED
+        );
+    }
+    for invalid in [
+        json!({"bus":"preview"}),
+        json!({"bus":"clean"}),
+        json!({"bus":"program","source":"bars"}),
+    ] {
+        assert_eq!(
+            take(&rig, OPERATOR_TOKEN, "invalid", request(invalid))
+                .await
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let takes = rig.fake.takes();
+    assert_eq!(takes.len(), 1);
+    assert!(takes[0].video.is_none());
+    assert_eq!(takes[0].audio, Some(RoutedAudio::Program));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_audio_patch_authorizes_and_preserves_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    let audio = |id: &str| {
+        json!({"plane":"audio", "destination":{"output":"output-1","slot":0},
+        "source":{"node":"local","plane":"audio","producer":{"kind":"source","id":id},"tap":{"stage":"auto"}}})
+    };
+    let forbidden = patch(vec![audio("secret-cam")]);
+    assert_eq!(
+        plan(&rig, TRACK_ONLY, forbidden.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        take(&rig, TRACK_ONLY, "split", forbidden).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let request = patch(vec![audio("bars")]);
+    let (status, body) = plan(&rig, TRACK_ONLY, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["can_take"], true);
+    assert_eq!(
+        take(&rig, TRACK_ONLY, "split", request).await.0,
+        StatusCode::ACCEPTED
+    );
+    let takes = rig.fake.takes();
+    assert_eq!(takes.len(), 1);
+    assert!(takes[0].video.is_none());
+    assert_eq!(takes[0].audio, Some(RoutedAudio::Source("bars".into())));
+    let linked = patch(vec![video("output-1", bars()), audio("secret-cam")]);
+    assert_eq!(
+        take(&rig, OPERATOR_TOKEN, "linked", linked).await.0,
+        StatusCode::ACCEPTED
+    );
+    let takes = rig.fake.takes();
+    assert!(takes[1].video.is_some());
+    assert_eq!(
+        takes[1].audio,
+        Some(RoutedAudio::Source("secret-cam".into()))
+    );
+}
+
 fn audio_follow(output: &str) -> Value {
     json!({ "plane": "audio", "destination": {"output": output, "slot": 0}, "source": "follow" })
 }
@@ -1792,6 +2655,7 @@ async fn get_without_a_readback_reports_the_live_state_unknown() {
         outputs: HashMap::from([(
             OUT_A.to_owned(),
             OutputLive {
+                cells: multiview_control::output_routing::CellOwners::default(),
                 bus: "src:bars".to_owned(),
                 since_tick: 1,
                 pending: None,
@@ -1970,6 +2834,65 @@ async fn layout_reads_without_a_free_permit_are_503_and_never_touch_the_reposito
     assert_eq!(gets(), 1);
 }
 
+#[tokio::test]
+async fn cell_impact_does_not_claim_the_desired_owner_before_cutover() {
+    use multiview_control::output_routing::{CellBinding, CellOwners};
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(&dir.path().join("boot.toml"));
+    store_layout(&rig, "NewsOne", "bars");
+    let cell = Arc::new(multiview_config::CellFeed {
+        layout: "NewsOne".into(),
+        cell: "l".into(),
+    });
+    for input in ["bars", "a"] {
+        let route = OutputLive {
+            cells: CellOwners {
+                pending_layout: None,
+                layout: None,
+                current: Some(CellBinding {
+                    address: Arc::clone(&cell),
+                    revision: 1,
+                    input: input.into(),
+                }),
+                pending: None,
+            },
+            bus: cell.picture_bus(),
+            since_tick: 1,
+            pending: None,
+            degraded: false,
+            audio: None,
+            pending_audio: None,
+            private_audio: false,
+        };
+        rig.fake.state.lock().unwrap().live = Some(RoutingLive {
+            outputs: HashMap::from([(OUT_A.to_owned(), route)]),
+            ..RoutingLive::default()
+        });
+        let patch = body_json(send(&rig.router, get("/api/v1/patch", OPERATOR_TOKEN)).await).await;
+        assert_eq!(
+            patch["outputs"][0]["video"][0]["source"],
+            json!({"cell":cell.as_ref()})
+        );
+        let inventory =
+            body_json(send(&rig.router, get("/api/v1/buses", OPERATOR_TOKEN)).await).await;
+        let addr = serde_json::to_value((*cell).clone().into_video_bus()).unwrap();
+        let tap = inventory["buses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["address"] == addr)
+            .unwrap();
+        assert_eq!(
+            tap["consumers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["producer"]["id"] == "output-0"),
+            input == "a"
+        );
+    }
+}
+
 /// Review T-I2: `GET /patch` never lists the layout library on the async
 /// handler. It reads only the layouts the live readback names for outputs the
 /// caller may see (each once, through the bounded off-handler read); with no
@@ -1989,6 +2912,7 @@ async fn get_patch_reads_only_the_layouts_on_air_and_never_lists_the_library() {
     assert_eq!((gets(), lists()), (0, 0), "no layout on air, no read");
     // A layout on air (and pending on another output): one read each.
     let live = |bus: &str, pending: Option<&str>| OutputLive {
+        cells: multiview_control::output_routing::CellOwners::default(),
         bus: bus.to_owned(),
         since_tick: 1,
         pending: pending.map(|p| (p.to_owned(), 3)),
@@ -2110,6 +3034,7 @@ async fn plan_and_get_report_p0_and_the_passthrough_state() {
             outputs: HashMap::from([(
                 OUT_A.to_owned(),
                 OutputLive {
+                    cells: multiview_control::output_routing::CellOwners::default(),
                     bus: "src:bars".to_owned(),
                     since_tick: 1,
                     pending: None,

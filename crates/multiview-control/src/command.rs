@@ -131,6 +131,18 @@ pub fn resolve_layout_document(
     body: &serde_json::Value,
     running_canvas: Option<&multiview_config::LayoutCanvas>,
 ) -> Result<ResolvedLayout, crate::error::ControlError> {
+    let resolved = resolve_routed_document(id, body, running_canvas)?;
+    if !resolved.document.routed_feedback.is_empty() {
+        return Err(crate::error::ControlError::Validation("clean feedback requires a routed layout output; it cannot be applied to Program or an M/E source".into()));
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn resolve_routed_document(
+    id: &str,
+    body: &serde_json::Value,
+    running_canvas: Option<&multiview_config::LayoutCanvas>,
+) -> Result<ResolvedLayout, crate::error::ControlError> {
     use crate::error::ControlError;
     let document = multiview_config::LayoutDocument::from_body(body).map_err(|e| {
         ControlError::Validation(format!(

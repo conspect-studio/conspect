@@ -26,6 +26,8 @@ use crate::key::{key_factor, SceneMember, SceneMerge, TileGroup, TileKey};
 use crate::transfer_lut::LutSet;
 use crate::{matrix, primaries, range, transfer};
 
+pub mod history;
+
 /// The fixed canvas color description (ADR-C001).
 ///
 /// Default is SDR BT.709 limited: BT.709 primaries, BT.709/BT.1886 transfer,
@@ -179,6 +181,25 @@ fn rgb_to_canvas_yuv(r: u8, g: u8, b: u8, canvas: CanvasColor) -> Result<[u8; 3]
     canvas_linear_to_output_yuv(lin, canvas)
 }
 
+// Zero is reserved for an uncacheable image. On exhaustion, disable new
+// identities permanently rather than wrap and alias any still-resident plane.
+fn next_publication_id() -> Option<std::num::NonZeroU64> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut id = NEXT.load(Ordering::Relaxed);
+    loop {
+        let valid = std::num::NonZeroU64::new(id)?;
+        match NEXT.compare_exchange_weak(
+            id,
+            id.wrapping_add(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(valid),
+            Err(current) => id = current,
+        }
+    }
+}
+
 /// A tiny owned NV12 image: a `width x height` Y plane followed by a
 /// `width x (height/2)` interleaved Cb/Cr plane (4:2:0 semi-planar).
 ///
@@ -187,6 +208,7 @@ fn rgb_to_canvas_yuv(r: u8, g: u8, b: u8, canvas: CanvasColor) -> Result<[u8; 3]
 /// to be even (4:2:0 chroma subsampling).
 #[derive(Debug)]
 pub struct Nv12Image {
+    publication_id: Option<std::num::NonZeroU64>,
     width: u32,
     height: u32,
     y_plane: Vec<u8>,
@@ -200,6 +222,8 @@ pub struct Nv12Image {
     /// public constructors leave this `None`; only the persistent CPU backend
     /// leases planes from its pool and installs a return path.
     plane_return: Option<Arc<PlaneReturn>>,
+    // Dropped after the planes, including when a reader outlives its writer.
+    history_charge: Option<Arc<history::Charge>>,
 }
 
 impl Clone for Nv12Image {
@@ -207,6 +231,9 @@ impl Clone for Nv12Image {
         // A clone owns independent bytes and therefore must not return them into
         // the source image's lease. This preserves the old deep-clone semantics.
         Self {
+            // A byte-identical clone can reuse uploads. An exclusive write to
+            // either image changes only that image's ID before access escapes.
+            publication_id: self.publication_id,
             width: self.width,
             height: self.height,
             y_plane: self.y_plane.clone(),
@@ -215,6 +242,7 @@ impl Clone for Nv12Image {
             alpha_return: None,
             color: self.color,
             plane_return: None,
+            history_charge: None,
         }
     }
 }
@@ -307,6 +335,7 @@ impl AlphaPlanePool {
             self.give_back(plane);
             return Err(err);
         }
+        image.invalidate_publication();
         image.alpha_plane = Some(plane);
         image.alpha_return = Some(Arc::clone(self));
         Ok(image)
@@ -423,6 +452,20 @@ impl PlaneReturn {
 }
 
 impl Nv12Image {
+    // Safe borrows prevent publication while either mutable plane is live.
+    fn invalidate_publication(&mut self) {
+        self.publication_id = next_publication_id();
+    }
+
+    /// Process-local immutable sample identity, shared by byte-identical clones.
+    /// Mutable access invalidates it before exposing bytes. Not a timestamp:
+    /// consumers still stamp each presentation from their own clock tick.
+    /// `None` disables caching permanently after identity exhaustion.
+    #[must_use]
+    pub const fn publication_id(&self) -> Option<std::num::NonZeroU64> {
+        self.publication_id
+    }
+
     /// Build an NV12 image from explicit planes.
     ///
     /// # Errors
@@ -461,6 +504,7 @@ impl Nv12Image {
             )));
         }
         Ok(Self {
+            publication_id: next_publication_id(),
             width,
             height,
             y_plane,
@@ -469,6 +513,7 @@ impl Nv12Image {
             alpha_return: None,
             color,
             plane_return: None,
+            history_charge: None,
         })
     }
 
@@ -514,6 +559,7 @@ impl Nv12Image {
             }
         }
         Ok(Self {
+            publication_id: next_publication_id(),
             width,
             height,
             y_plane,
@@ -522,6 +568,7 @@ impl Nv12Image {
             alpha_return: None,
             color,
             plane_return: None,
+            history_charge: None,
         })
     }
 
@@ -647,6 +694,7 @@ impl Nv12Image {
     /// owner that redraws a reusable buffer in place (the routing aux
     /// letterbox ring). Geometry and colour tag are unchanged.
     pub fn planes_mut(&mut self) -> (&mut [u8], &mut [u8]) {
+        self.invalidate_publication();
         (&mut self.y_plane, &mut self.uv_plane)
     }
 
@@ -2571,4 +2619,33 @@ mod transfer_set_tests {
             "an empty key never matches"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn publication_identity_changes_before_nv12_or_alpha_mutation() -> Result<()> {
+    let color = CanvasColor::default().output_tag();
+    let original = Nv12Image::solid(8, 8, 80, 128, 128, color)?;
+    let distinct = Nv12Image::solid(8, 8, 80, 128, 128, color)?;
+    let mut clone = original.clone();
+    assert_ne!(distinct.publication_id(), original.publication_id());
+    assert_eq!(clone.publication_id(), original.publication_id());
+    let id = clone.publication_id();
+    let (y, uv) = clone.planes_mut();
+    y.fill(120);
+    uv.fill(130);
+    assert_ne!(clone.publication_id(), id);
+    assert_eq!(original.publication_id(), id);
+    assert!(original.y_plane().iter().all(|&p| p == 80));
+    let pool = Arc::new(AlphaPlanePool::default());
+    let id = clone.publication_id();
+    let clone = pool.attach(clone, &[128; 64])?;
+    assert_ne!(clone.publication_id(), id);
+    let id = clone.publication_id();
+    let clone = pool.attach_with(clone, |alpha| {
+        alpha.fill(255);
+        Ok(())
+    })?;
+    assert_ne!(clone.publication_id(), id);
+    Ok(())
 }

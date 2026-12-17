@@ -8,14 +8,16 @@
 // `SetPlan` (adds `set: {new_encoders, fits}`) instead of a plain `PatchPlan`.
 // The matrix page (`RoutingMatrix`) builds on these.
 import type { components } from './types';
+import { validHistoryCost } from './outputRouting';
 import { apiUrl, buildHeaders, OperationApiError, readPendingProblem, newIdempotencyKey } from './operations';
 import type { RequestOptions } from './operations';
 
 export type OnAir = components['schemas']['OnAir'];
 /** A crosspoint source: the generated schema types it as an opaque object. */
 export type PatchSource =
-  | { readonly source: string }
+  | { readonly source: string; readonly track?: string }
   | { readonly layout: string }
+  | { readonly cell: { readonly layout: string; readonly cell: string } }
   | { readonly bus: 'program' | 'preview' | 'clean' }
   | 'follow'
   | 'none';
@@ -54,12 +56,20 @@ export interface PatchRequest {
 export type PatchPlan = components['schemas']['PatchPlan'];
 export type PatchAccepted = components['schemas']['PatchAccepted'];
 /** The set's aggregate cost (`SetPlan.set`): present only for a set of 2+ destinations. */
-export interface SetCost {
-  readonly new_encoders: number;
-  readonly fits: boolean;
-}
+export type SetCost = components['schemas']['SetCost'];
 /** A plan response: a plain `PatchPlan`, or a `SetPlan` for an atomic set. */
-export type PatchPlanResponse = PatchPlan & { readonly set?: SetCost };
+export type PatchPlanResponse = PatchPlan & { readonly set?: SetCost; readonly cellPlan?: string };
+
+export function reviewedPlan(body: PatchPlanResponse, response: Response): PatchPlanResponse {
+  const proof = response.headers.get('X-Cell-Plan');
+  return proof && /^[a-f0-9]{64}$/.test(proof) ? { ...body, cellPlan: proof } : body;
+}
+
+export function reviewedHeaders(options: RequestOptions & { readonly cellPlan?: string | undefined }, json: boolean): Headers {
+  const headers = buildHeaders(options, json);
+  if (options.cellPlan) headers.set('X-Cell-Plan', options.cellPlan);
+  return headers;
+}
 
 /** One mixer input as the engine reports it. */
 export interface MixerInputView {
@@ -246,13 +256,13 @@ function isRefusal(value: unknown): boolean {
 function isPlannedCrosspoint(value: unknown): boolean {
   return isRecord(value) && isDestination(value.destination) && typeof value.path === 'string'
     && typeof value.on_air === 'boolean' && isRefusal(value.refusal)
-    && (value.cost === undefined || value.cost === null || isRecord(value.cost));
+    && (value.cost === undefined || value.cost === null || (isRecord(value.cost) && validHistoryCost(value.cost)));
 }
 /** Shared guard: a `PatchPlan` or `SetPlan` body, as `/patch/plan` and `/salvos/{id}/plan` both answer. */
 export function isPatchPlanResponse(value: unknown): value is PatchPlanResponse {
   return isRecord(value) && typeof value.can_take === 'boolean' && typeof value.class === 'string'
     && Array.isArray(value.crosspoints) && value.crosspoints.every(isPlannedCrosspoint)
-    && (value.set === undefined || (isRecord(value.set) && typeof value.set.new_encoders === 'number' && typeof value.set.fits === 'boolean'));
+    && (value.set === undefined || (isRecord(value.set) && validHistoryCost(value.set) && typeof value.set.new_encoders === 'number' && typeof value.set.fits === 'boolean'));
 }
 const isPlan = isPatchPlanResponse;
 function isAccepted(value: unknown): value is PatchAccepted {
@@ -299,7 +309,7 @@ export function outputVideoCrosspoint(output: string, slot: number, source: Patc
   return { plane: 'video', destination: { output, slot }, source };
 }
 
-/** One audio crosspoint onto `output.audio[slot]` (slot 0 "follow" in this release). */
+/** One audio crosspoint onto `output.audio[slot]` (slot 0 follow or source). */
 export function outputAudioCrosspoint(output: string, slot: number, source: PatchSource): OutputPatchCrosspoint {
   return { plane: 'audio', destination: { output, slot }, source };
 }
@@ -357,14 +367,14 @@ export async function planPatch(request: PatchRequest, options: RequestOptions =
   if (!response.ok) throw await readPendingProblem(response);
   const body: unknown = await response.json();
   if (!isPlan(body)) throw new OperationApiError('Invalid patch plan');
-  return body;
+  return reviewedPlan(body, response);
 }
 
 /** Take once; 202 is acceptance. One destination settles on `switcher.operation`/`route.output`; a set of 2+ on `patch.take`. */
-export async function takePatch(request: PatchRequest, options: RequestOptions = {}): Promise<PatchAccepted> {
+export async function takePatch(request: PatchRequest, options: RequestOptions & { readonly cellPlan?: string | undefined } = {}): Promise<PatchAccepted> {
   const requestOptions = { ...options, idempotencyKey: options.idempotencyKey ?? newIdempotencyKey() };
   const response = await fetch(apiUrl(requestOptions, '/api/v1/patch/take'), {
-    method: 'POST', headers: buildHeaders(requestOptions, true), body: JSON.stringify(request),
+    method: 'POST', headers: reviewedHeaders(requestOptions, true), body: JSON.stringify(request),
   });
   if (!response.ok) throw await readPendingProblem(response);
   if (response.status !== 202) throw new OperationApiError('Patch take was not accepted', response.status);
@@ -384,6 +394,16 @@ export interface DestinationRef {
 function parseSource(value: unknown): PatchSource | undefined {
   if (value === 'follow' || value === 'none') return value;
   if (!isRecord(value)) return undefined;
+  if ('cell' in value) {
+    const address = value.cell;
+    if (Object.keys(value).length !== 1 || !isRecord(address) || Object.keys(address).length !== 2
+      || typeof address.layout !== 'string' || !address.layout.trim() || typeof address.cell !== 'string' || !address.cell.trim()) return undefined;
+    return { cell: { layout: address.layout, cell: address.cell } };
+  }
+  if ('track' in value) {
+    return typeof value.source === 'string' && value.source !== '' && typeof value.track === 'string' && value.track !== '' && Object.keys(value).length === 2
+      ? { source: value.source, track: value.track } : undefined;
+  }
   if (typeof value.source === 'string') return { source: value.source };
   if (typeof value.layout === 'string') return { layout: value.layout };
   if (value.bus === 'program' || value.bus === 'preview' || value.bus === 'clean') return { bus: value.bus };
@@ -407,7 +427,10 @@ export function parseCrosspoints(value: unknown): { readonly crosspoints: readon
     }
     const source = parseSource(item.source);
     const d = item.destination;
-    if (source === undefined || !isRecord(d)) {
+    if (source === undefined || !isRecord(d) || (typeof source === 'object' && 'cell' in source
+      && (item.plane !== 'video' || typeof d.output !== 'string' || d.mixer != null || d.input != null || (d.slot ?? 0) !== 0))
+      || (typeof source === 'object' && 'track' in source
+      && (item.plane !== 'audio' || (d.slot ?? 0) !== 0))) {
       invalid += 1;
       continue;
     }

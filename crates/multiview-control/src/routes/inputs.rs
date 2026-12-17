@@ -46,7 +46,7 @@ const INPUT_KIND: &str = "input";
 ///
 /// Pure projection over an immutable snapshot value: no engine, no I/O, no lock
 /// the engine holds (inv #10).
-fn inventory_from_snapshot(
+pub(super) fn inventory_from_snapshot(
     snapshot: &EngineStateSnapshot,
     id: &str,
 ) -> Result<StreamInventory, ControlError> {

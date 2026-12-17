@@ -188,6 +188,7 @@ fn routing() -> Arc<FakeRouting> {
     live.outputs.insert(
         "cast-1".to_owned(),
         OutputLive {
+            cells: multiview_control::output_routing::CellOwners::default(),
             bus: "program".to_owned(),
             since_tick: 0,
             pending: None,

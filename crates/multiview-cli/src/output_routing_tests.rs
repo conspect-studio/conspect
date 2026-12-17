@@ -13,6 +13,291 @@ use std::sync::atomic::AtomicUsize;
 
 const CADENCE: Rational = Rational::new(5, 1);
 
+#[test]
+fn formatted_source_grants_check_both_ends_of_the_window_and_each_live_owner() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.add_base_tap(FormattedTap::new(&meter));
+    x.r.publish_snapshot();
+    let mut routes = (*x.h.snapshot()).clone();
+    let tap = routes.outputs[0].formatted.clone();
+    let canvas = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: canvas.color(),
+        alpha: false,
+    };
+    let open = |range| tap.subscribe_source_delay(format, 2, usize::MAX, "cam", range);
+    assert!(open(10..16).is_none(), "Program is not a fixed source");
+    for indirect in ["layout:wall", "bus:program"] {
+        routes.outputs[0].bus = format!("src:{indirect}");
+        x.h.snapshot.store(Arc::new(routes.clone()));
+        assert!(tap
+            .subscribe_source_delay(format, 2, usize::MAX, indirect, 10..16)
+            .is_none());
+    }
+    routes.outputs[0].bus = "src:cam".into();
+    x.h.snapshot.store(Arc::new(routes.clone()));
+    assert!(open(10..12).is_none(), "no authorized display tick");
+    let (reader, grant) = open(10..16).unwrap();
+    let (sibling, _other) = open(9..20).unwrap();
+    for tick in 9..=14 {
+        meter.record(&BakedTick {
+            tick,
+            canvas: canvas.clone(),
+        });
+        assert_eq!(
+            reader.at(tick + 2).is_some(),
+            (10..14).contains(&tick),
+            "tick {tick}"
+        );
+        assert!(sibling.at(tick + 2).is_some());
+    }
+    assert!(reader.at(15).is_some());
+    drop(grant);
+    assert!(reader.at(15).is_none());
+    assert!(sibling.at(15).is_some());
+    routes.outputs[0].bus = "src:cam2".into();
+    x.h.snapshot.store(Arc::new(routes));
+    assert!(
+        sibling.at(15).is_none(),
+        "same worker and since tick but wrong owner"
+    );
+    assert!(open(10..20).is_none());
+}
+
+#[test]
+fn formatted_open_respects_unallocated_layout_peak_and_landed_output_lifetime() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.add_base_tap(FormattedTap::new(&meter));
+    x.r.publish_snapshot();
+    let mut routes = (*x.h.snapshot()).clone();
+    let tap = routes.outputs[0].formatted.clone();
+    let image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let bytes = 64 * 32 * 3 / 2 * 4;
+    let subscribe = || tap.subscribe_delay(format, 2, bytes);
+    let room = crate::routing_aux::MAX_HISTORY_BYTES - bytes;
+    routes.history_writers = vec![("priming".into(), room + 1)];
+    x.h.snapshot.store(Arc::new(routes.clone()));
+    assert!(subscribe().is_none());
+    routes.history_writers = vec![("priming".into(), room); 2];
+    routes.drained_edits += 1;
+    x.h.snapshot.store(Arc::new(routes.clone()));
+    assert!(subscribe().is_none());
+    routes.drained_edits -= 1;
+    routes.outputs[0].since_tick = 71;
+    x.h.snapshot.store(Arc::new(routes.clone()));
+    assert!(subscribe().is_none());
+    // Re-publish the original route to test the exact budget boundary.
+    routes.outputs[0].since_tick = 0;
+    x.h.snapshot.store(Arc::new(routes.clone()));
+    let feed = subscribe().unwrap();
+    let shared = subscribe().unwrap();
+    let request = tap.request_picture().unwrap();
+    meter.record(&BakedTick {
+        tick: 70,
+        canvas: image,
+    });
+    assert!(shared.at(72).is_some());
+    assert!(request.picture().is_some());
+    routes.outputs[0].since_tick = 71;
+    x.h.snapshot.store(Arc::new(routes));
+    assert!(feed.at(72).is_none());
+    assert!(request.picture().is_none());
+    drop(request);
+    assert!(tap.request_picture().is_none());
+    assert!(subscribe().is_none());
+}
+
+#[test]
+fn history_plan_charges_shared_formatted_pool_once_until_readers_release() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.add_base_tap(FormattedTap::new(&meter));
+    x.r.publish_snapshot();
+    let snapshot = x.h.snapshot();
+    let image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let bytes = 64 * 32 * 3 / 2 * 4;
+    let room = crate::routing_aux::MAX_HISTORY_BYTES - bytes;
+    assert!(snapshot.outputs[0].formatted.1.is_some());
+    assert!(snapshot.outputs[1].formatted.1.is_some());
+    assert!(Arc::ptr_eq(&x.h.formatted_history, &x.r.formatted_history));
+    assert_eq!(x.h.formatted_history.used(), 0);
+    let a = snapshot.outputs[0]
+        .formatted
+        .subscribe_delay(format, 2, bytes)
+        .unwrap();
+    let b = snapshot.outputs[1]
+        .formatted
+        .subscribe_delay(format, 2, bytes)
+        .unwrap();
+    assert_eq!(x.h.formatted_history.used(), bytes);
+    assert!(x.h.history_take_fits(&[("wall", room)]));
+    assert!(!x.h.history_take_fits(&[("wall", room + 1)]));
+    meter.record(&BakedTick {
+        tick: 70,
+        canvas: image,
+    });
+    let held = b.at(72).unwrap();
+    drop((a, b, meter));
+    assert_eq!(x.h.formatted_history.used(), bytes);
+    assert!(!x.h.history_take_fits(&[("wall", room + 1)]));
+    drop(held);
+    assert_eq!(x.h.formatted_history.used(), 0);
+    assert!(x.h.history_take_fits(&[("wall", room + 1)]));
+}
+
+#[test]
+fn formatted_delay_survives_one_indefinitely_held_old_picture() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let meter = Arc::new(FormattedMeter::default());
+    let mut image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let bytes = 64 * 32 * 3 / 2 * 4;
+    let feed = FormattedTap::new(&meter)
+        .subscribe_delay(format, 2, bytes)
+        .unwrap();
+    let mut held = None;
+    for tick in 0..10_000 {
+        Arc::get_mut(&mut image)
+            .unwrap()
+            .planes_mut()
+            .0
+            .fill(u8::try_from(tick % 200).unwrap());
+        meter.record(&BakedTick {
+            tick,
+            canvas: image.clone(),
+        });
+        if tick >= 2 {
+            let frame = feed.at(tick).unwrap();
+            assert_eq!(u64::from(frame.y_plane()[0]), (tick - 2) % 200);
+            if tick == 2 {
+                held = Some(frame);
+            }
+        }
+    }
+    assert_eq!(held.unwrap().y_plane()[0], 0);
+    assert_eq!(feed.work().unwrap().exhausted, 0);
+    assert_eq!(feed.work().unwrap().reserved_bytes, bytes);
+}
+
+#[test]
+fn formatted_delay_is_exact_shared_and_does_not_pin_the_producer() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let meter = Arc::new(FormattedMeter::default());
+    let tap = FormattedTap::new(&meter);
+    let mut image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let bytes = 64 * 32 * 3 / 2 * 4;
+    assert!(tap.subscribe_delay(format, 0, bytes).is_none());
+    assert!(tap.subscribe_delay(format, 2, bytes - 1).is_none());
+    let feed = tap.subscribe_delay(format, 2, bytes).unwrap();
+    let sibling = tap.clone().subscribe_delay(format, 2, bytes).unwrap();
+    assert!(tap.subscribe_delay(format, 1, bytes).is_none());
+    let mut held = Vec::new();
+    for tick in 0..10_000 {
+        Arc::get_mut(&mut image)
+            .unwrap()
+            .planes_mut()
+            .0
+            .fill(u8::try_from(tick % 200).unwrap());
+        meter.record(&BakedTick {
+            tick,
+            canvas: image.clone(),
+        });
+        assert_eq!(Arc::strong_count(&image), 1);
+        if tick < 2 {
+            assert!(feed.at(tick).is_none());
+            continue;
+        }
+        if tick < 6 {
+            let frame = feed.at(tick).unwrap();
+            assert_eq!(u64::from(frame.y_plane()[0]), tick - 2);
+            assert!(Arc::ptr_eq(&frame, &sibling.at(tick).unwrap()));
+            held.push(frame);
+        } else {
+            assert!(feed.at(tick).is_none());
+        }
+    }
+    assert!(feed.work().unwrap().exhausted > 0);
+    assert_eq!(feed.work().unwrap().reserved_bytes, bytes);
+    drop(held);
+    meter.record(&BakedTick {
+        tick: 10_000,
+        canvas: image,
+    });
+    assert!(feed.at(10_001).is_none());
+    assert!(feed.at(10_002).is_some());
+    drop(meter);
+    assert!(feed.at(10_002).is_none());
+}
+
+#[test]
+fn formatted_picture_request_borrows_one_submission_without_pinning_the_ring_at_idle() {
+    let meter = Arc::new(FormattedMeter::default());
+    let tap = FormattedTap::new(&meter);
+    let first = BakedTick {
+        tick: 17,
+        canvas: Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap()),
+    };
+    let second = BakedTick {
+        tick: 18,
+        canvas: Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap()),
+    };
+    meter.record(&first);
+    assert_eq!(Arc::strong_count(&first.canvas), 1);
+    drop(tap.request_picture().unwrap());
+    let request = tap.request_picture().unwrap();
+    assert!(request.picture().is_none());
+    assert!(tap.clone().request_picture().is_none());
+    meter.record(&second);
+    for tick in 19..10_019 {
+        meter.record(&BakedTick {
+            tick,
+            canvas: first.canvas.clone(),
+        });
+    }
+    let (tick, picture) = request.picture().unwrap();
+    assert_eq!(tick, 18);
+    assert!(std::ptr::eq(picture, second.canvas.as_ref()));
+    assert_eq!(tap.sample().unwrap().tick, 10_018);
+    assert_eq!(Arc::strong_count(&first.canvas), 1);
+    assert!(tap.request_picture().is_none());
+    drop(request);
+    assert_eq!(Arc::strong_count(&second.canvas), 1);
+    let pending = tap.request_picture().unwrap();
+    drop(meter);
+    assert!(pending.picture().is_none());
+    assert!(tap.request_picture().is_none());
+}
+
 /// A fake live encoder: one packet per tick, keyframe when forced or first.
 struct FakeEnc {
     forced: bool,
@@ -754,6 +1039,39 @@ fn harness_inner(
         aux_sent,
         settle: SETTLE_BOUND,
         base_keys: if follows.is_empty() { 1 } else { 2 },
+    }
+}
+
+#[test]
+fn shared_dynamic_feed_holds_once_per_tick_and_rejects_future_samples() {
+    let mut x = harness(2, 6, None);
+    x.h.try_take(take("source", 1, src())).unwrap();
+    let (_, now) = apply(&mut x, 0, "source");
+    let slot = x.r.slot(&src()).unwrap();
+    let live = Arc::new(AtomicUsize::new(0));
+    inject(&mut x.r, &mut x.d, src(), Counted::boxed(&live, 0));
+    x.tick(now);
+    x.aux_publishes = false;
+    x.tick(now + 1);
+    assert_eq!(x.r.health[&(src(), None)].held, 1, "one bus, not two keys");
+    let future = canvas();
+    slot.latest
+        .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+            tick: now + 3,
+            generation: 1,
+            frame: future.clone(),
+        })));
+    assert!(!x.r.slot_fresh(&(src(), None), now + 2));
+    x.tick(now + 2);
+    assert_eq!(x.r.health[&(src(), None)].held, 2);
+    assert_eq!(x.r.dynamic.len(), 2);
+    for key in &x.r.dynamic {
+        assert!(!Arc::ptr_eq(key.last_fed.as_ref().unwrap(), &future));
+    }
+    x.tick(now + 3);
+    assert_eq!(x.r.health[&(src(), None)].held, 0);
+    for key in &x.r.dynamic {
+        assert!(Arc::ptr_eq(key.last_fed.as_ref().unwrap(), &future));
     }
 }
 
@@ -1902,6 +2220,8 @@ fn inject(
         .unwrap();
     r.holdings_dirty = true;
     r.dynamic.push(DynamicKey {
+        layout_start: None,
+        formatted: FormattedTap::default(),
         bus,
         format: None,
         settings: 0,
@@ -2825,6 +3145,60 @@ fn clean_without_a_switcher_is_refused() {
 
 /// Slice 1 limit fixed: the plan counts a lingering live encoder for the
 /// same (bus, settings) as +0 (the take reuses it), and +1 once it closed.
+#[test]
+fn a_retiring_codec_still_counts_in_plan_and_live_capacity() {
+    use multiview_control::output_routing::{OutputRouting, RoutedFeed};
+    use std::sync::atomic::AtomicUsize;
+    let mut x = harness(1, DEFAULT_MAX_ENCODERS, None);
+    let physical = Arc::new(AtomicUsize::new(DEFAULT_MAX_ENCODERS));
+    let h =
+        x.h.clone()
+            .with_physical_encoders(Arc::clone(&physical))
+            .with_outputs(vec![RunOutput {
+                id: Some("a".into()),
+                settings: 0,
+                feed_format: None,
+                base_format: None,
+                routable: true,
+                program_audio: true,
+                audio_capability: multiview_config::OutputAudioCapability::new(
+                    multiview_config::TrackDelivery::None,
+                    multiview_config::TrackCapacity::AtMost(0),
+                ),
+                codec_name: String::new(),
+            }]);
+    let slot = output_routing_slot();
+    slot.store(Some(Arc::new(h)));
+    let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
+    x.tick(0);
+    let cam = RoutedFeed::Source("cam".into());
+    assert!(!adapter.plan("a", &cam).unwrap().fits());
+    assert!(adapter.plan("a", &RoutedFeed::Program).unwrap().fits());
+    assert_eq!(
+        adapter.snapshot().unwrap().sessions_in_use,
+        DEFAULT_MAX_ENCODERS
+    );
+    // No new tick: a reaper can finish between two calls.
+    physical.store(1, std::sync::atomic::Ordering::Release);
+    assert!(adapter.plan("a", &cam).unwrap().fits());
+    x.h.try_take(take("to-src", 0, src())).unwrap();
+    let _ = apply(&mut x, 1, "to-src");
+    assert_eq!(
+        adapter.snapshot().unwrap().sessions_in_use,
+        1,
+        "no double billing"
+    );
+    physical.store(DEFAULT_MAX_ENCODERS, std::sync::atomic::Ordering::Release);
+    assert!(
+        adapter.plan("a", &cam).unwrap().fits(),
+        "the live key still shares"
+    );
+    assert!(!adapter
+        .plan("a", &RoutedFeed::Source("cam2".into()))
+        .unwrap()
+        .fits());
+}
+
 #[test]
 fn the_plan_counts_a_lingering_encoder_as_plus_zero() {
     use multiview_control::output_routing::{OutputRouting, RoutedFeed};
@@ -3860,6 +4234,92 @@ fn an_explicit_source_follows_the_live_route_gain_and_a_track_does_not() {
     let snap = x.h.snapshot();
     assert_eq!(snap.outputs[1].audio, "track:eng");
     assert_eq!(snap.outputs[1].audio_choice, "track:eng");
+}
+
+#[test]
+fn fabric_audio_does_not_claim_scheduled_sources_or_returns_to_program() {
+    use multiview_control::output_routing::OutputRouting;
+    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let slot = output_routing_slot();
+    let outputs = ["a", "b"].map(|id| RunOutput {
+        id: Some(id.to_owned()),
+        settings: 0,
+        feed_format: None,
+        base_format: None,
+        routable: true,
+        program_audio: true,
+        audio_capability: multiview_config::OutputAudioCapability::new(
+            multiview_config::TrackDelivery::None,
+            multiview_config::TrackCapacity::AtMost(0),
+        ),
+        codec_name: String::new(),
+    });
+    slot.store(Some(Arc::new(x.h.clone().with_outputs(outputs.into()))));
+    let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot);
+    let fabric = || {
+        adapter
+            .snapshot_for_fabric(None, None, None)
+            .unwrap()
+            .outputs["b"]
+            .audio
+            .clone()
+    };
+    let mut t = x.run(0, 12);
+    assert_eq!(x.h.snapshot().outputs[1].fabric_audio(), "program");
+    assert_eq!(fabric().as_deref(), Some("program"));
+    for (op, choice, target) in [
+        ("source", bars_src(), "src:bars"),
+        ("return", AudioChoice::Program, "program"),
+    ] {
+        x.h.try_take(audio_only(op, 1, choice)).unwrap();
+        x.tick(t);
+        let snapshot = x.h.snapshot();
+        assert_eq!(
+            snapshot.outputs[1].audio, target,
+            "planner keeps its scheduled label"
+        );
+        assert_eq!(snapshot.outputs[1].fabric_audio(), "transition");
+        assert_eq!(
+            adapter.snapshot().unwrap().outputs["b"].audio.as_deref(),
+            Some(target)
+        );
+        assert_eq!(fabric().as_deref(), Some("transition"));
+        let (outcome, next) = x.until(t + 1, op, 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+        assert_eq!(x.h.snapshot().outputs[1].fabric_audio(), target);
+        assert_eq!(fabric().as_deref(), Some(target));
+    }
+}
+
+#[test]
+fn discrete_track_owner_is_published_only_after_the_fade_settles() {
+    let mut x = audio_harness(2, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let t = x.run(0, 12);
+    x.h.try_take(audio_only(
+        "track",
+        1,
+        AudioChoice::Track {
+            name: "eng".into(),
+            input: "bars".into(),
+        },
+    ))
+    .unwrap();
+    x.tick(t);
+    assert_eq!(x.h.snapshot().outputs[1].settled_track_input, None);
+    let (outcome, t) = x.until(t + 1, "track", 60);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    let t = x.run(t, 6);
+    let snapshot = x.h.snapshot();
+    assert_eq!(snapshot.outputs[1].audio, "track:eng");
+    assert_eq!(
+        snapshot.outputs[1].settled_track_input.as_deref(),
+        Some("bars")
+    );
+    x.h.try_take(audio_only("mix", 1, AudioChoice::Program))
+        .unwrap();
+    x.tick(t);
+    assert_eq!(x.h.snapshot().outputs[1].settled_track_input, None);
 }
 
 /// An audio take on a run without program audio, or with neither video nor
@@ -4915,6 +5375,274 @@ fn take_until_applied(x: &mut Harness, ops: &[&str], from: u64) -> u64 {
     }
     assert_eq!(applied, ops.len(), "every take applied");
     now
+}
+
+#[test]
+fn a_cell_edit_fences_queued_and_priming_takes_including_atomic_sets() {
+    for removed in [false, true] {
+        for grouped in [false, true] {
+            for priming in [false, true] {
+                let mut x = harness(3, 6, None);
+                let bus = PictureBus::Cell(multiview_control::output_routing::CellBinding {
+                    revision: next_layout_revision(),
+                    address: Arc::new(multiview_config::CellFeed {
+                        layout: "show".into(),
+                        cell: "left".into(),
+                    }),
+                    input: "cam".into(),
+                });
+                if grouped {
+                    x.h.try_take_set(take_set("set", "p", &[(1, bus), (2, cam2())], None))
+                        .unwrap();
+                } else {
+                    x.h.try_take(take("single", 1, bus)).unwrap();
+                }
+                if priming {
+                    x.tick(0);
+                    assert!(x.r.outputs[1].pending.is_some());
+                }
+                let PictureBus::Layout(edit) = layout_bus("show") else {
+                    panic!("expected a layout fixture")
+                };
+                let change = if removed {
+                    LayoutChange::Removed {
+                        id: "show".into(),
+                        revision: next_layout_revision(),
+                    }
+                } else {
+                    LayoutChange::Edited(edit)
+                };
+                x.h.try_layout_change(change).unwrap();
+                x.tick(u64::from(priming));
+                assert!(x
+                    .r
+                    .outputs
+                    .iter()
+                    .all(|o| o.pending.is_none() && o.bus == PictureBus::Program));
+                let outcomes = x.results();
+                assert_eq!(outcomes.len(), if grouped { 2 } else { 1 });
+                assert!(outcomes
+                    .iter()
+                    .all(|o| *o == TakeResult::Refused(RefuseReason::Unroutable)));
+            }
+        }
+    }
+}
+
+#[test]
+fn cell_edit_after_clock_commit_refreshes_the_landed_member_without_splitting_the_set() {
+    exercise_committed_cell_edit(3);
+}
+
+#[test]
+fn cell_edit_after_clock_commit_keeps_landed_owner_without_overlap_capacity() {
+    exercise_committed_cell_edit(2);
+}
+
+fn exercise_committed_cell_edit(cap: usize) {
+    let mut x = harness(3, 6, None);
+    // Two distinct encoders in the set, plus the make-before-break candidate.
+    x.r.cfg.max_per_principal = cap;
+    let arm = Arc::new(SetArm::new());
+    assert!(arm.switcher_ready());
+    let address = Arc::new(multiview_config::CellFeed {
+        layout: "show".into(),
+        cell: "left".into(),
+    });
+    let binding = |input: &str| multiview_control::output_routing::CellBinding {
+        address: Arc::clone(&address),
+        revision: next_layout_revision(),
+        input: input.into(),
+    };
+    let old = PictureBus::Cell(binding("cam"));
+    x.tick(0);
+    x.h.try_take_set(take_set(
+        "cell-set",
+        "p",
+        &[(1, old.clone()), (2, src())],
+        Some(&arm),
+    ))
+    .unwrap();
+    let mut t = 1;
+    loop {
+        assert!(t < OPEN_DEADLINE_TICKS);
+        x.tick_layouts(t, std::slice::from_ref(&old));
+        let committed = clock_composes(&arm, t);
+        t += 1;
+        if committed {
+            break;
+        }
+    }
+    assert_eq!(
+        x.h.snapshot().outputs[1]
+            .cells
+            .pending
+            .as_ref()
+            .unwrap()
+            .input,
+        "cam"
+    );
+    let target = binding("cam2");
+    let new = PictureBus::Cell(target.clone());
+    x.h.try_layout_change(LayoutChange::CellsOnly {
+        id: "show".into(),
+        revision: target.revision,
+        targets: Arc::from([(1, target)]),
+    })
+    .unwrap();
+    let start = t;
+    while t < start + OPEN_DEADLINE_TICKS && x.r.outputs[1].bus != new {
+        x.tick_layouts(t, &[old.clone(), new.clone()]);
+        t += 1;
+    }
+    let outcomes = x.outcomes.try_iter().collect::<Vec<_>>();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes.iter().all(|o| o.operation_id == "cell-set"
+        && o.tick == arm.tick()
+        && o.outcome == TakeResult::Applied));
+    assert_eq!(x.r.outputs[2].bus, src());
+    assert_eq!(x.h.snapshot().set_partial, 0);
+    if cap == 3 {
+        assert_eq!(x.r.outputs[1].bus, new);
+        assert!(x.r.outputs[1].since > arm.tick());
+    } else {
+        assert_eq!(x.r.outputs[1].bus, old);
+        assert_eq!(x.r.outputs[1].since, arm.tick());
+    }
+    program_is_contiguous(&x, t - 1);
+}
+
+#[test]
+fn cell_edit_primes_only_authorized_outputs_and_keeps_old_owner_until_fresh() {
+    exercise_cell_refresh(true);
+}
+
+#[test]
+fn cell_edit_keeps_preplacement_tap_when_whole_wall_cannot_render() {
+    exercise_cell_refresh(false);
+}
+
+fn exercise_cell_refresh(drawable: bool) {
+    let mut x = harness(2, 6, None);
+    let address = Arc::new(multiview_config::CellFeed {
+        layout: "show".into(),
+        cell: "left".into(),
+    });
+    let old = PictureBus::Cell(multiview_control::output_routing::CellBinding {
+        revision: next_layout_revision(),
+        address: Arc::clone(&address),
+        input: "cam".into(),
+    });
+    let mut t = 0;
+    for i in 0..2 {
+        for _ in 0..FORCE_FLOOR_TICKS {
+            x.tick_layouts(t, std::slice::from_ref(&old));
+            t += 1;
+        }
+        x.h.try_take(take("patch", i, old.clone())).unwrap();
+        let start = t;
+        while x.r.outputs[i].bus != old {
+            assert!(t < start + OPEN_DEADLINE_TICKS);
+            x.tick_layouts(t, std::slice::from_ref(&old));
+            t += 1;
+        }
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied; 2]);
+    let PictureBus::Layout(mut edit) = layout_bus("show") else {
+        panic!("layout fixture")
+    };
+    let body = Arc::make_mut(&mut edit.body);
+    body.cell_indices.insert("left".into(), 0);
+    body.layout.cells[0].source = Some("cam2".into());
+    let target = body.cell_binding(&address).unwrap();
+    let new = PictureBus::Cell(target.clone());
+    let old_key = x.d.binding_video_key(0);
+    let change = if drawable {
+        LayoutChange::WithCells(edit, Arc::from([(0, target)]))
+    } else {
+        LayoutChange::CellsOnly {
+            id: address.layout.clone(),
+            revision: target.revision,
+            targets: Arc::from([(0, target)]),
+        }
+    };
+    x.h.try_layout_change(change).unwrap();
+    for _ in 0..3 {
+        x.tick_layouts(t, std::slice::from_ref(&old));
+        t += 1;
+        assert_eq!(x.r.outputs[0].bus, old);
+        assert_eq!(x.d.binding_video_key(0), old_key);
+    }
+    assert!(x.r.outputs[0].pending.is_some());
+    assert!(x.r.outputs[1].pending.is_none());
+    let preparing = x.h.snapshot();
+    let owners = &preparing.outputs[0].cells;
+    assert_eq!(owners.current.as_ref().unwrap().input, "cam");
+    assert_eq!(owners.pending.as_ref().unwrap().input, "cam2");
+    let start = t;
+    while x.r.outputs[0].bus != new {
+        assert!(t < start + OPEN_DEADLINE_TICKS);
+        x.tick_layouts(t, &[old.clone(), new.clone()]);
+        t += 1;
+        assert_eq!(x.r.outputs[1].bus, old);
+    }
+    assert_ne!(x.d.binding_video_key(0), old_key);
+    assert_eq!(x.h.snapshot().outputs[0].bus, address.picture_bus());
+    let landed = x.h.snapshot();
+    assert_eq!(landed.outputs[0].cells.current, owners.pending);
+    assert_eq!(landed.outputs[0].cells.pending, None);
+    assert_eq!(landed.outputs[1].cells.current, owners.current);
+    assert!(
+        x.outcomes.try_recv().is_err(),
+        "no synthetic operator outcome"
+    );
+    // The base worker publishes tick t-1 at t, closing the last window.
+    x.tick_layouts(t, &[old, new]);
+    program_is_contiguous(&x, t);
+}
+
+#[test]
+fn a_cell_take_changes_owner_without_changing_its_public_address() {
+    let mut x = harness(1, 6, None);
+    let mut tick = 0;
+    let mut prior = None;
+    for input in ["cam", "cam2"] {
+        let binding = multiview_control::output_routing::CellBinding {
+            revision: next_layout_revision(),
+            address: Arc::new(multiview_config::CellFeed {
+                layout: "show".into(),
+                cell: "left".into(),
+            }),
+            input: input.into(),
+        };
+        let bus = PictureBus::Cell(binding.clone());
+        x.h.try_take(take(input, 0, bus.clone())).unwrap();
+        let start = tick;
+        loop {
+            assert!(tick < start + OPEN_DEADLINE_TICKS);
+            for (active, _) in x.r.feed_keys() {
+                if let Some(slot) = x.r.slot(&active) {
+                    slot.latest
+                        .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+                            tick,
+                            generation: 1,
+                            frame: canvas(),
+                        })));
+                }
+            }
+            x.tick(tick);
+            tick += 1;
+            if let Some(outcome) = x.outcomes.try_iter().find(|o| o.operation_id == input) {
+                assert_eq!(outcome.outcome, TakeResult::Applied);
+                break;
+            }
+        }
+        assert_eq!(x.h.snapshot().outputs[0].bus, binding.address.picture_bus());
+        assert_eq!(x.r.outputs[0].bus, bus);
+        let content = x.r.cast_video_content(0).unwrap();
+        assert_ne!(prior.as_ref(), Some(&content));
+        prior = Some(content);
+    }
 }
 
 #[test]
@@ -5983,6 +6711,9 @@ fn layout_bus(id: &str) -> PictureBus {
     use multiview_core::layout::{Canvas, Cell, Layout};
     PictureBus::Layout(crate::routing_aux::LayoutRef::new(Arc::new(
         crate::aux_layout::RoutedLayout {
+            cell_indices: std::collections::HashMap::new(),
+            feedback: None,
+            sampling: multiview_config::layout_doc::RoutedSampling::Reference,
             id: id.to_owned(),
             layout: Layout {
                 name: id.to_owned(),
@@ -6022,6 +6753,126 @@ impl Harness {
         }
         self.tick(t);
     }
+}
+
+#[test]
+fn history_preflight_fails_closed_between_inbox_drain_and_snapshot() {
+    let mut x = harness(1, 2, None);
+    x.tick(0);
+    let PictureBus::Layout(edit) = layout_bus("offline") else {
+        panic!("layout fixture")
+    };
+    x.h.try_layout_change(LayoutChange::Edited(edit)).unwrap();
+    assert!(x.h.history_edit_fits("offline", 384));
+    x.r.drain_layout_changes(1, &mut x.d);
+    assert!(!x.h.history_edit_fits("offline", 384));
+    x.tick(1);
+    assert!(x.h.history_edit_fits("offline", 384));
+    program_is_contiguous(&x, 1);
+}
+
+#[test]
+fn history_admission_counts_concurrent_primes_and_retains_the_airing_writer() {
+    let mut x = harness(3, 6, None);
+    let wall = |id: &str| {
+        let PictureBus::Layout(mut layout) = layout_bus(id) else {
+            panic!("layout fixture")
+        };
+        let body = Arc::make_mut(&mut layout.body);
+        body.layout.canvas.width = 3840;
+        body.layout.canvas.height = 2160;
+        body.cell_indices.insert("echo".into(), 0);
+        body.layout.cells[0].source = None;
+        // Eleven prior frames and one spare: 149,299,200 B per writer.
+        PictureBus::Layout(
+            layout
+                .with_clean_feedback([("echo", 11)], usize::MAX)
+                .unwrap(),
+        )
+    };
+    let first = wall("first");
+    let second = wall("second");
+    let mut grouped = harness(3, 6, None);
+    grouped.tick(0);
+    grouped
+        .h
+        .try_take_set(take_set(
+            "over-set",
+            "p",
+            &[(1, first.clone()), (2, second.clone())],
+            None,
+        ))
+        .unwrap();
+    grouped.tick(1);
+    assert_eq!(
+        grouped.results(),
+        vec![TakeResult::Refused(RefuseReason::Capacity); 2]
+    );
+    assert!(grouped.r.slot(&first).is_none() && grouped.r.slot(&second).is_none());
+    x.tick(0);
+    x.h.try_take(take("prime", 0, first.clone())).unwrap();
+    x.h.try_take(take("over", 1, second.clone())).unwrap();
+    x.tick(1);
+    assert_eq!(
+        x.results(),
+        vec![TakeResult::Refused(RefuseReason::Capacity)]
+    );
+    assert!(x.r.slot(&second).is_none());
+    assert!(x.h.history_edit_fits("first", 149_299_200));
+    // An offline template consumes nothing until taken.
+    assert!(x.h.history_edit_fits("second", 149_299_200));
+    assert!(!x.h.history_take_fits(&[("second", 149_299_200)]));
+    assert!(x
+        .h
+        .history_take_fits(&[("first", 149_299_200), ("first", 149_299_200)]));
+    let mut t = 2;
+    while x.r.outputs[0].bus != first {
+        assert!(t < OPEN_DEADLINE_TICKS);
+        x.tick_layouts(t, std::slice::from_ref(&first));
+        t += 1;
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    let key = x.d.binding_video_key(0);
+    x.h.try_take(take("replace", 0, second.clone())).unwrap();
+    x.tick_layouts(t, std::slice::from_ref(&first));
+    assert_eq!(
+        x.results(),
+        vec![TakeResult::Refused(RefuseReason::Capacity)]
+    );
+    assert_eq!(x.d.binding_video_key(0), key);
+    assert!(x.r.slot(&second).is_none());
+    for _ in 0..FORCE_FLOOR_TICKS {
+        t += 1;
+        x.tick_layouts(t, std::slice::from_ref(&first));
+    }
+    x.h.try_take(take("share", 2, first.clone())).unwrap();
+    let start = t;
+    while x.r.outputs[2].bus != first {
+        assert!(t < start + OPEN_DEADLINE_TICKS);
+        t += 1;
+        x.tick_layouts(t, std::slice::from_ref(&first));
+    }
+    assert_eq!(x.results(), vec![TakeResult::Applied]);
+    assert_eq!(x.d.binding_video_key(2), key);
+    // A second composing canvas without a store can gain one only if the
+    // simultaneous prime fits. Two outputs on first pay just once.
+    let plain = layout_bus("plain");
+    x.h.try_take(take("plain", 1, plain.clone())).unwrap();
+    t += 1;
+    x.tick_layouts(t, std::slice::from_ref(&first));
+    assert!(x
+        .h
+        .history_edit_fits("plain", crate::routing_aux::MAX_HISTORY_BYTES - 149_299_200));
+    assert!(!x.h.history_edit_fits(
+        "plain",
+        crate::routing_aux::MAX_HISTORY_BYTES - 149_299_200 + 1
+    ));
+    let PictureBus::Layout(edit) = wall("plain") else {
+        panic!("layout fixture")
+    };
+    x.h.try_layout_change(LayoutChange::Edited(edit)).unwrap();
+    assert!(!x.h.history_edit_fits("first", 149_299_200));
+    program_is_contiguous(&x, t);
 }
 
 /// ADR-0108 slice 3 admission and failure (design §7, §4.4): with
@@ -6342,6 +7193,472 @@ fn on_layout(x: &mut Harness, bus: &PictureBus) -> u64 {
         assert!(t < 60);
     }
     t
+}
+
+fn return_authority() -> (
+    multiview_control::auth::ApiKeyStore,
+    multiview_control::auth::KeyEpoch,
+) {
+    use multiview_control::auth::{ApiKeyStore, Principal, Role};
+    let mut keys = ApiKeyStore::new(b"test");
+    let op = Principal {
+        key_id: "op".into(),
+        role: Role::Operator,
+        scoped_object_ids: None,
+        scoped_output_ids: None,
+        scoped_discovery_domains: None,
+    };
+    keys.register("op", "test", op.clone());
+    let epoch = keys.epoch_for(&op).unwrap();
+    (keys, epoch)
+}
+
+#[test]
+fn formatted_headroom_requires_fresh_contiguous_fast_work_on_this_landing() {
+    use std::time::{Duration, Instant};
+    let meter = Arc::new(FormattedMeter::default());
+    let tap = FormattedTap::new(&meter);
+    let start = Instant::now();
+    let frame = Duration::from_nanos(33_366_666);
+    let half = Duration::from_nanos(16_683_333);
+    let stamp = |tick: u32| start + frame * tick;
+    let record = |tick: u32, elapsed| {
+        meter
+            .headroom
+            .finish(u64::from(tick), 1001, 30000, elapsed, stamp(tick));
+    };
+    assert!(!tap.has_headroom(0, start));
+    for t in 0..119 {
+        record(t, half);
+    }
+    assert!(!tap.has_headroom(0, stamp(118)));
+    record(119, half);
+    assert!(tap.has_headroom(0, stamp(121)));
+    assert!(
+        !tap.has_headroom(1, stamp(121)),
+        "previous landing does not count"
+    );
+    assert!(!tap.has_headroom(0, stamp(123)), "stalled worker");
+    record(120, half + Duration::from_nanos(1));
+    assert!(!tap.has_headroom(0, stamp(120)));
+    for t in 121..241 {
+        record(t, half);
+    }
+    assert!(tap.has_headroom(121, stamp(240)));
+    record(242, half);
+    assert!(!tap.has_headroom(0, stamp(242)), "missing tick");
+    for t in 243..363 {
+        record(t, half);
+    }
+    meter.headroom.finish(363, 1, 0, Duration::ZERO, stamp(363));
+    assert!(!tap.has_headroom(0, stamp(363)));
+    drop(meter);
+    assert!(!tap.has_headroom(0, stamp(362)));
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "exercise cancellation and acceptance against the same live wall fixture"
+)]
+fn formatted_control_offer_is_bound_to_the_reviewed_run_wall_and_history_cost() {
+    use multiview_control::output_routing::{OutputRouting, ReturnRequest};
+    let mut x = harness(2, 6, None);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.add_base_tap(FormattedTap::new(&meter));
+    let PictureBus::Layout(mut wall) = layout_bus("wall") else {
+        panic!()
+    };
+    let body = Arc::get_mut(&mut wall.body).unwrap();
+    body.layout.cells[0].source = None;
+    body.cell_indices.insert("empty".into(), 0);
+    let bus = PictureBus::Layout(wall.clone());
+    let t = on_layout(&mut x, &bus);
+    x.r.outputs[0].bus = PictureBus::Source("cam".into());
+    x.r.publish_snapshot_at(t);
+    let outputs = ["feed", "screen"].map(|id| RunOutput {
+        id: Some(id.into()),
+        settings: 0,
+        feed_format: None,
+        base_format: None,
+        routable: true,
+        program_audio: true,
+        audio_capability: multiview_config::OutputAudioCapability::new(
+            multiview_config::TrackDelivery::None,
+            multiview_config::TrackCapacity::AtMost(0),
+        ),
+        codec_name: String::new(),
+    });
+    let slot = output_routing_slot();
+    let handle = Arc::new(
+        x.h.clone()
+            .with_outputs(outputs.into())
+            .with_pictures(PlanPictures {
+                stores: Arc::new(|_| None),
+                canvas: crate::routing_aux::AuxCanvas {
+                    width: 16,
+                    height: 16,
+                    color: CanvasColor::default().output_tag(),
+                },
+                preview_selection: None,
+            }),
+    );
+    slot.store(Some(handle.clone()));
+    let adapter = crate::output_routing_control::OutputRoutingAdapter::new(slot.clone());
+    let req = ReturnRequest {
+        upstream: "feed".into(),
+        destination: "screen".into(),
+        layout: "wall".into(),
+        source: "cam".into(),
+        cell: "empty".into(),
+        delay: 2,
+        duration: 30,
+    };
+    assert!(adapter.plan_return(req.clone()).is_none());
+    meter.record(&BakedTick {
+        tick: t,
+        canvas: Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap()),
+    });
+    for invalid in [
+        ReturnRequest {
+            source: "other".into(),
+            ..req.clone()
+        },
+        ReturnRequest {
+            cell: "missing".into(),
+            ..req.clone()
+        },
+        ReturnRequest {
+            delay: 0,
+            ..req.clone()
+        },
+        ReturnRequest {
+            duration: 3,
+            ..req.clone()
+        },
+    ] {
+        assert!(adapter.plan_return(invalid).is_none());
+    }
+    let offer = adapter.plan_return(req.clone()).unwrap();
+    assert!(Arc::ptr_eq(&offer.wall().0, &wall.body));
+    assert_eq!(offer.bytes(), 64 * 32 * 3 / 2 * 4);
+    assert_eq!(offer.end(), t + 30);
+    assert_eq!(offer.sample().tick, t);
+    let prior = offer.landing();
+    assert_eq!(adapter.plan_return(req.clone()).unwrap().landing(), prior);
+    // The same-wall take path refreshes the feed slot even when neither
+    // landing tick nor any serialized layout value changes.
+    let replacement = LayoutRef::new(Arc::new((*wall.body).clone()));
+    assert!(x.r.refresh_layout_body(&replacement, t));
+    x.r.publish_snapshot_at(t);
+    let fresh = adapter.plan_return(req.clone()).unwrap();
+    assert_ne!(fresh.landing(), prior);
+    assert_eq!(fresh.wall().0.revision, offer.wall().0.revision);
+    let bus = PictureBus::Layout(replacement);
+    slot.store(None);
+    let (_keys, epoch) = return_authority();
+    assert!(offer.enqueue(epoch.clone()).is_none());
+    slot.store(Some(handle));
+    let cancelled = adapter
+        .plan_return(req.clone())
+        .unwrap()
+        .enqueue(epoch.clone())
+        .unwrap();
+    assert_eq!(cancelled.close_before_release(), None);
+    // Simulate a paused registry between sampling final status and dropping
+    // its lease. The clock must not accept the queued command in this gap.
+    x.r.drain_return(t + 1);
+    assert_eq!(cancelled.applied_tick(), None);
+    assert!(cancelled.finished());
+    drop(cancelled);
+    let lease = adapter.plan_return(req).unwrap().enqueue(epoch).unwrap();
+    x.tick_layouts(t + 1, std::slice::from_ref(&bus));
+    assert_eq!(lease.applied_tick(), Some(t + 1));
+    assert!(!lease.finished());
+    slot.store(None);
+    assert!(lease.finished());
+    assert_eq!(lease.close_before_release(), Some(t + 1));
+    drop(lease);
+    x.tick_layouts(t + 2, std::slice::from_ref(&bus));
+    assert!(x.h.snapshot().outputs[1].cells.layout.is_some());
+}
+
+#[test]
+fn formatted_return_swaps_only_the_reviewed_wall_at_a_tick_boundary() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.add_base_tap(FormattedTap::new(&meter));
+    let PictureBus::Layout(mut wall) = layout_bus("return") else {
+        panic!()
+    };
+    let body = Arc::get_mut(&mut wall.body).unwrap();
+    body.layout.cells[0].source = None;
+    body.cell_indices.insert("empty".into(), 0);
+    let bus = PictureBus::Layout(wall.clone());
+    let t = on_layout(&mut x, &bus);
+    x.r.outputs[0].bus = PictureBus::Source("cam".into());
+    x.r.publish_snapshot_at(t);
+    let reviewed = x.h.snapshot();
+    let old = x.r.slot(&bus).unwrap();
+    let img = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let (keys, epoch) = return_authority();
+    let request = || FormattedReturn {
+        epoch: epoch.clone(),
+        upstream: 0,
+        source: "cam",
+        destination: 1,
+        layout: "return",
+        cell: "empty",
+        format: PictureFormat {
+            width: 64,
+            height: 32,
+            color: img.color(),
+            alpha: false,
+        },
+        delay: 2,
+        budget: usize::MAX,
+        window: t..t + 100,
+    };
+    let lease = x.h.try_formatted_return(&reviewed, request()).unwrap();
+    assert!(x.h.try_formatted_return(&reviewed, request()).is_none());
+    assert!(Arc::ptr_eq(&old, &x.r.slot(&bus).unwrap()));
+    x.tick_layouts(t + 1, std::slice::from_ref(&bus));
+    assert_eq!(lease.applied_tick(), Some(t + 1));
+    assert!(!Arc::ptr_eq(&old, &x.r.slot(&bus).unwrap()));
+    assert!(x.h.snapshot().outputs[1].cells.layout.is_none());
+    let stale = x.h.try_formatted_return(&reviewed, request()).unwrap();
+    x.tick_layouts(t + 2, std::slice::from_ref(&bus));
+    assert_eq!(stale.applied_tick(), None);
+    assert!(stale.rejected());
+    assert!(stale.finished());
+    let PictureBus::Layout(active) = &x.r.outputs[1].bus else {
+        panic!()
+    };
+    for tick in t..=t + 2 {
+        meter.record(&BakedTick {
+            tick,
+            canvas: img.clone(),
+        });
+        assert_eq!(
+            active.delayed_picture(0, tick + 2, &[]).is_some(),
+            tick == t + 2
+        );
+    }
+    drop(lease);
+    assert!(active.delayed_picture(0, t + 4, &[]).is_none());
+    let restored = |x: &Harness| {
+        x.h.snapshot().outputs[1]
+            .cells
+            .layout
+            .as_ref()
+            .is_some_and(|body| Arc::ptr_eq(&body.0, &wall.body))
+    };
+    x.tick_layouts(t + 3, std::slice::from_ref(&bus));
+    assert!(
+        restored(&x),
+        "revocation must restore the original wall proof"
+    );
+    let short =
+        x.h.try_formatted_return(
+            &x.h.snapshot(),
+            FormattedReturn {
+                window: t..t + 8,
+                ..request()
+            },
+        )
+        .unwrap();
+    for i in 4..=8 {
+        x.tick_layouts(t + i, std::slice::from_ref(&bus));
+        assert_eq!(restored(&x), i == 8, "expiry at {i}");
+        assert_eq!(short.finished(), i == 8);
+    }
+    assert_eq!(short.applied_tick(), Some(t + 4));
+    let replacement =
+        x.h.try_formatted_return(&x.h.snapshot(), request())
+            .unwrap();
+    x.tick_layouts(t + 9, std::slice::from_ref(&bus));
+    assert_eq!(replacement.applied_tick(), Some(t + 9));
+    x.r.outputs[0].bus = PictureBus::Source("new-owner".into());
+    x.tick_layouts(t + 10, std::slice::from_ref(&bus));
+    assert!(restored(&x), "upstream change must retire the return");
+    assert!(replacement.finished());
+    check_return_supersession(&mut x, request(), &wall, t);
+    check_return_revocation(&mut x, request(), &bus, t, &meter, &keys);
+}
+
+fn check_return_revocation(
+    x: &mut Harness,
+    request: FormattedReturn<'_>,
+    bus: &PictureBus,
+    t: u64,
+    meter: &FormattedMeter,
+    keys: &multiview_control::auth::ApiKeyStore,
+) {
+    let PictureBus::Layout(wall) = bus else {
+        panic!()
+    };
+    assert!(x.r.refresh_layout_body(wall, t + 13));
+    x.r.publish_snapshot_at(t + 13);
+    let lease = x.h.try_formatted_return(&x.h.snapshot(), request).unwrap();
+    x.tick_layouts(t + 14, std::slice::from_ref(bus));
+    assert_eq!(lease.applied_tick(), Some(t + 14));
+    let PictureBus::Layout(active) = &x.r.outputs[1].bus else {
+        panic!()
+    };
+    meter.record(&BakedTick {
+        tick: t + 15,
+        canvas: Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap()),
+    });
+    assert!(active.delayed_picture(0, t + 17, &[]).is_some());
+    assert!(keys.revoke("op"));
+    assert!(
+        active.delayed_picture(0, t + 17, &[]).is_none(),
+        "no polling interval for revoked samples"
+    );
+    x.tick_layouts(t + 15, std::slice::from_ref(bus));
+    assert!(lease.finished());
+}
+
+fn check_return_supersession(
+    x: &mut Harness,
+    request: FormattedReturn<'_>,
+    wall: &LayoutRef,
+    t: u64,
+) {
+    let bus = PictureBus::Layout(wall.clone());
+    x.r.outputs[0].bus = PictureBus::Source("cam".into());
+    x.r.publish_snapshot_at(t + 10);
+    let last = x.h.try_formatted_return(&x.h.snapshot(), request).unwrap();
+    x.tick_layouts(t + 11, std::slice::from_ref(&bus));
+    assert_eq!(last.applied_tick(), Some(t + 11));
+    let mut edited = (*wall.body).clone();
+    edited.layout.cells[0].source = Some("edited".into());
+    let edited = LayoutRef::new(Arc::new(edited));
+    assert!(x.r.refresh_layout_body(&edited, t + 12));
+    x.tick_layouts(t + 12, std::slice::from_ref(&bus));
+    assert!(last.finished());
+    assert!(
+        Arc::ptr_eq(
+            &x.h.snapshot().outputs[1].cells.layout.as_ref().unwrap().0,
+            &edited.body
+        ),
+        "same-revision replacement must survive retirement"
+    );
+}
+
+#[test]
+fn formatted_edit_waits_for_new_body_not_queued_or_held_submissions() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let first = layout_bus("L1");
+    let t = on_layout(&mut x, &first);
+    let previous = x.r.slot(&first).unwrap();
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.dynamic[0].formatted = FormattedTap::new(&meter);
+    let PictureBus::Layout(edit) = layout_bus("L1") else {
+        panic!("layout fixture")
+    };
+    assert!(x.r.refresh_layout_body(&edit, t + 1));
+    x.r.publish_snapshot_at(t + 1);
+    let snapshot = x.h.snapshot();
+    let tap = &snapshot.outputs[1].formatted;
+    let image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let delayed = tap.subscribe_delay(format, 2, usize::MAX).unwrap();
+    let record = |tick| {
+        meter.record(&BakedTick {
+            tick,
+            canvas: image.clone(),
+        });
+    };
+    let queued = tap.request_picture().unwrap();
+    record(t);
+    assert!(queued.picture().is_none());
+    drop(queued);
+    // The old compositor finishes late, after the edit. The encoder may
+    // legitimately continue airing its previous image while the new one primes.
+    previous
+        .latest
+        .store(Some(Arc::new(crate::routing_aux::AuxFrame {
+            tick: t + 1,
+            generation: 1,
+            frame: canvas(),
+        })));
+    x.tick(t + 1);
+    record(t + 1);
+    assert!(delayed.at(t + 3).is_none());
+    x.tick_layouts(t + 2, &[first]);
+    let fresh = tap.request_picture().unwrap();
+    record(t + 2);
+    assert!(fresh.picture().is_some());
+    assert!(delayed.at(t + 4).is_some());
+    assert!(
+        delayed.at(t + 3).is_none(),
+        "opening the fence never admits the preceding hold"
+    );
+}
+
+#[test]
+fn live_layout_edit_retires_formatted_readers_without_changing_worker_or_take() {
+    use multiview_compositor::pipeline::history::PictureFormat;
+    let mut x = harness(2, 6, None);
+    let first = layout_bus("L1");
+    let t = on_layout(&mut x, &first);
+    let meter = Arc::new(FormattedMeter::default());
+    x.r.dynamic[0].formatted = FormattedTap::new(&meter);
+    x.r.publish_snapshot();
+    let old = x.h.snapshot();
+    let tap = &old.outputs[1].formatted;
+    let image = Arc::new(Nv12Image::color_bars(64, 32, CanvasColor::default()).unwrap());
+    let format = PictureFormat {
+        width: 64,
+        height: 32,
+        color: image.color(),
+        alpha: false,
+    };
+    let subscribe = |tap: &FormattedTap| tap.subscribe_delay(format, 2, usize::MAX);
+    let delayed = subscribe(tap).unwrap();
+    let one = tap.request_picture().unwrap();
+    meter.record(&BakedTick {
+        tick: t,
+        canvas: image,
+    });
+    assert!(one.picture().is_some());
+    assert!(delayed.at(t + 2).is_some());
+    let PictureBus::Layout(original) = first else {
+        panic!("layout fixture")
+    };
+    let PictureBus::Layout(mut edit) = layout_bus("L1") else {
+        panic!("layout fixture")
+    };
+    Arc::get_mut(&mut edit.body).unwrap().revision = original.body.revision;
+    assert!(x.r.refresh_layout_body(&edit, t + 1));
+    x.r.publish_snapshot_at(t + 1);
+    let current = x.h.snapshot();
+    let new = &current.outputs[1].formatted;
+    assert_eq!(old.outputs[1].since_tick, current.outputs[1].since_tick);
+    assert!(new.0.ptr_eq(&tap.0));
+    assert!(one.picture().is_none());
+    assert!(delayed.at(t + 2).is_none());
+    assert!(subscribe(tap).is_none());
+    assert!(
+        subscribe(new).is_none(),
+        "never inherit previous body history"
+    );
+    drop(delayed);
+    assert!(subscribe(new).unwrap().at(t + 2).is_none());
+    assert!(x.r.refresh_layout_body(&original, t + 2));
+    x.r.publish_snapshot_at(t + 2);
+    assert!(
+        one.picture().is_none(),
+        "restoring the exact body cannot revive a retired handle"
+    );
 }
 
 /// PR 2 (#306): an edit of a stored layout reaches the routed canvas live,
@@ -8555,6 +9872,71 @@ fn a_format_mismatch_is_found_before_the_set_is_proposed() {
     assert_eq!(x.d.move_groups(), 0);
 }
 
+#[test]
+fn atomic_audio_only_stays_on_current_picture_and_fades_at_commit() {
+    let mut x = audio_harness(
+        3,
+        CADENCE,
+        Box::new(|_| panic!("audio-only must not open a video encoder")),
+    );
+    let mut t = x.run(0, 4);
+    let arm = Arc::new(SetArm::new());
+    assert!(arm.switcher_ready());
+    let before = x.h.snapshot();
+    let mut set = take_set("audio-only", "p", &[(1, src()), (2, src())], Some(&arm));
+    for member in &mut set.members {
+        member.bus = None;
+        member.audio = Some(bars_src());
+    }
+    x.h.try_take_set(set).unwrap();
+    let mut outcomes = Vec::new();
+    for _ in 0..120 {
+        x.tick(t);
+        clock_composes(&arm, t);
+        outcomes.extend(x.outcomes.try_iter());
+        t += 1;
+        if outcomes.len() >= 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        arm.state(),
+        ArmState::Committed,
+        "reason={:?}, outcomes={:?}",
+        arm.reason(),
+        outcomes
+            .iter()
+            .map(|o| (o.output_index, o.tick, o.outcome))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(outcomes.len(), 2);
+    for output in [1, 2] {
+        assert!(outcomes.iter().any(|o| o.output_index == output
+            && o.tick == arm.tick()
+            && o.outcome == TakeResult::Applied
+            && o.audio == Some(bars_src())));
+        assert_eq!(x.d.binding_video_key(output), Some(0));
+        let after = x.h.snapshot();
+        assert_eq!(
+            after.outputs[output].since_tick, before.outputs[output].since_tick,
+            "audio-only commit must not restart the picture's on-air duration"
+        );
+        let moves: Vec<_> = x
+            .tap
+            .lock()
+            .unwrap()
+            .moves
+            .iter()
+            .filter(|m| m.0 == output)
+            .map(|m| m.1)
+            .collect();
+        assert_eq!(
+            moves,
+            vec![grid_ceil(x.clock.total_at(arm.tick()), AAC_FRAME_SAMPLES)]
+        );
+    }
+}
+
 /// A-3: a member already on its video bus carrying an audio change switches
 /// that audio at the set's `T`, inside the shared decision.
 #[test]
@@ -8578,6 +9960,7 @@ fn a_set_member_staying_on_its_video_switches_its_audio_at_t() {
         Some(&arm),
     );
     set.members[1].audio = Some(bars_src());
+    let before = x.h.snapshot();
     x.h.try_take_set(set).unwrap();
     let mut got = Vec::new();
     for _ in 0..120 {
@@ -8622,6 +10005,12 @@ fn a_set_member_staying_on_its_video_switches_its_audio_at_t() {
     let _ = t;
     assert!(x.d.binding_audio_key(2).is_some(), "on its private bus");
     assert_eq!(x.d.binding_video_key(2), Some(0), "video unchanged");
+    let after = x.h.snapshot();
+    assert_eq!(after.outputs[1].since_tick, at, "new picture starts at T");
+    assert_eq!(
+        after.outputs[2].since_tick, before.outputs[2].since_tick,
+        "explicit picture stay preserves duration"
+    );
 }
 
 /// A-3: when the staying member's audio cannot be prepared, the whole set is
@@ -8870,6 +10259,787 @@ fn silence_on_private_bus(x: &mut AudioHarness) -> (usize, u64) {
     let key = x.d.binding_audio_key(2).expect("on its private bus");
     assert_eq!(x.r.audio.as_ref().unwrap().private_buses(), 1);
     (key, t)
+}
+
+/// The second output arrives later, so its own fade cannot be shared. Once
+/// both are settled, they must read one actual encoder and dispatcher stage.
+#[test]
+fn steady_aac_shares_one_worker_after_independent_fades() {
+    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let (first_key, t) = silence_on_private_bus(&mut x);
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (outcome, t) = x.until(t, "join", 120);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    x.run(t, 16);
+
+    assert_eq!(x.d.binding_audio_key(1), Some(first_key));
+    assert_eq!(x.d.binding_audio_key(2), Some(first_key));
+    assert_eq!(x.r.audio.as_ref().unwrap().private_buses(), 1);
+    assert_eq!(x.r.worker_progress().len(), 1);
+}
+
+#[test]
+fn steady_aac_churn_retires_only_the_final_subscriber() {
+    let mut x = audio_harness(4, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut t = x.run(0, 8);
+    for (output, id) in [(1, "bars-1"), (2, "bars-2"), (3, "bars-3")] {
+        x.h.try_take(audio_only(id, output, bars_src())).unwrap();
+        let (outcome, next) = x.until(t, id, 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+    }
+    let key = x.d.binding_audio_key(3).unwrap();
+    assert_eq!(x.r.worker_progress().len(), 1);
+    for output in 1..=3 {
+        assert_eq!(x.d.binding_audio_key(output), Some(key));
+    }
+    let compare_from = i64::try_from(x.clock.total_at(t)).unwrap();
+    t = x.run(t, 10);
+    let compare_to = i64::try_from(x.clock.total_at(t - 4)).unwrap();
+    let common = |o| {
+        x.audio_packets(o)
+            .into_iter()
+            .filter(|p| (compare_from..compare_to).contains(&p.dts().unwrap()))
+            .map(|p| (p.pts(), p.dts(), p.payload().unwrap().to_vec()))
+            .collect::<Vec<_>>()
+    };
+    assert_ne!(common(1).len(), 0);
+    assert_eq!(common(1), common(2));
+    assert_eq!(common(1), common(3));
+
+    for n in 0..12 {
+        let output = n % 2 + 1;
+        for choice in [AudioChoice::Silence, bars_src()] {
+            x.h.try_take(audio_only("churn", output, choice.clone()))
+                .unwrap();
+            let (outcome, next) = x.until(t, "churn", 60);
+            assert_eq!(outcome.outcome, TakeResult::Applied);
+            t = x.run(next, 9);
+            assert_eq!(x.d.binding_audio_key(3), Some(key));
+            assert_eq!(
+                x.d.binding_audio_key(output) == Some(key),
+                choice == bars_src()
+            );
+            assert!(x.r.worker_progress().len() <= 2);
+        }
+    }
+    for output in 1..=3 {
+        x.h.try_take(audio_only("leave", output, AudioChoice::Program))
+            .unwrap();
+        let (outcome, next) = x.until(t, "leave", 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+        assert_eq!(x.d.binding_audio_key(output), None);
+        assert_eq!(x.d.is_audio_key_failed(key), output == 3);
+    }
+    assert!(x.r.worker_progress().is_empty());
+    for output in 0..=3 {
+        assert_pts_step(&x.audio_pts(output), "NTSC shared-bus churn");
+    }
+}
+
+#[test]
+fn steady_aac_worker_failure_does_not_touch_an_incompatible_feed() {
+    let mut x = audio_harness(4, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let mut t = x.run(0, 8);
+    x.h.try_take(audio_only("unlike", 3, bars_src())).unwrap();
+    let (unlike, next) = x.until(t, "unlike", 60);
+    assert_eq!(unlike.outcome, TakeResult::Applied);
+    t = x.run(next, 8);
+    let unlike = x.d.binding_audio_key(3).unwrap();
+    let panic = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&panic);
+    x.r.set_audio_worker_hook(Arc::new(move |_| {
+        assert!(
+            !trigger.load(Ordering::Acquire),
+            "injected steady worker fault"
+        );
+    }));
+    for output in 1..=2 {
+        x.h.try_take(audio_only("join", output, AudioChoice::Silence))
+            .unwrap();
+        let (outcome, next) = x.until(t, "join", 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+    }
+    let key = x.d.binding_audio_key(1).unwrap();
+    assert_eq!(x.d.binding_audio_key(2), Some(key));
+    assert_ne!(key, unlike);
+    assert_eq!(x.r.worker_progress().len(), 2);
+    let failed = x.r.audio.as_ref().unwrap().counters().failed;
+
+    panic.store(true, Ordering::Release);
+    let t = x.run(t, 15);
+    assert_eq!(x.r.audio.as_ref().unwrap().counters().failed, failed + 1);
+    assert_eq!(x.d.binding_audio_key(1), None);
+    assert_eq!(x.d.binding_audio_key(2), None);
+    assert_eq!(x.d.binding_audio_key(3), Some(unlike));
+    assert!(x.d.is_audio_key_failed(key));
+    assert_pts_step(&x.audio_pts(0), "program through shared failure");
+    assert_pts_step(&x.audio_pts(3), "unlike feed through shared failure");
+    panic.store(false, Ordering::Release);
+    x.run(t, 90);
+    assert_eq!(x.h.snapshot().outputs[1].audio, "none");
+    assert_eq!(x.h.snapshot().outputs[2].audio, "none");
+    assert!(x.d.binding_audio_key(1).is_some());
+    assert_eq!(x.d.binding_audio_key(1), x.d.binding_audio_key(2));
+    assert_eq!(x.d.binding_audio_key(3), Some(unlike));
+    for output in [1, 2] {
+        assert_pts_step(&x.audio_pts(output), "failed subscriber through recovery");
+        let mut decoder = multiview_ffmpeg::decode_stream::StreamAudioDecoder::from_aac_config(
+            &[0x11, 0x90],
+            48_000,
+            2,
+            multiview_core::time::Rational::new(1, 48_000),
+        )
+        .unwrap();
+        let packets = x.audio_packets(output);
+        for packet in &packets[packets.len() - 8..] {
+            let pcm = decoder.decode_interleaved(packet).unwrap();
+            assert_eq!(pcm.len(), 2048);
+            assert!(
+                pcm.iter().all(|s| s.abs() < 1e-5),
+                "recovered Silence decodes as silence"
+            );
+        }
+    }
+    assert_eq!(x.h.snapshot().audio.retry_pending, 0);
+    assert!(x.h.snapshot().audio.retry_recovered >= 2);
+}
+
+fn saturate_audio(d: &mut RenditionDispatcher) -> Vec<usize> {
+    let mut filler = Vec::new();
+    while let Ok((key, _)) = d.add_audio_key() {
+        filler.push(key);
+    }
+    assert_ne!(filler.len(), 0);
+    filler
+}
+
+#[test]
+fn steady_aac_operator_take_refuses_without_fade_capacity() {
+    let mut x = audio_harness(4, NTSC, Box::new(|_| Err("no video".to_owned())));
+    let (key, mut t) = silence_on_private_bus(&mut x);
+    for output in [1, 3] {
+        x.h.try_take(audio_only("join", output, AudioChoice::Silence))
+            .unwrap();
+        let (outcome, next) = x.until(t, "join", 60);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 12);
+        assert_eq!(x.d.binding_audio_key(output), Some(key));
+    }
+    let filler = saturate_audio(&mut x.d);
+    let opened = x.r.audio.as_ref().unwrap().counters().opened;
+    x.h.try_take(audio_only("direct", 1, AudioChoice::Program))
+        .unwrap();
+    let (outcome, next) = x.until(t, "direct", 30);
+    assert!(matches!(outcome.outcome, TakeResult::Refused(_)));
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    assert_eq!(x.d.binding_audio_key(2), Some(key));
+    assert_eq!(x.d.binding_audio_key(3), Some(key));
+    t = next;
+
+    let mut set = take_set(
+        "set-program",
+        "p",
+        &[(2, PictureBus::Program), (0, PictureBus::Program)],
+        None,
+    );
+    set.members[0].audio = Some(AudioChoice::Program);
+    x.h.try_take_set(set).unwrap();
+    t = x.run(t, 40);
+    assert_eq!(x.d.binding_audio_key(2), Some(key));
+    assert_eq!(x.d.binding_audio_key(3), Some(key));
+    assert_eq!(x.r.audio.as_ref().unwrap().counters().opened, opened);
+    assert_eq!(
+        x.r.audio
+            .as_ref()
+            .unwrap()
+            .counters()
+            .emergency_program_cuts,
+        0
+    );
+    x.d.retire_audio_key(filler[0]).unwrap();
+    for output in [1, 2] {
+        x.h.try_take(audio_only("fade", output, AudioChoice::Program))
+            .unwrap();
+        let (outcome, next) = x.until(t, "fade", 45);
+        assert_eq!(outcome.outcome, TakeResult::Applied);
+        t = x.run(next, 15);
+        assert_eq!(x.d.binding_audio_key(output), None);
+    }
+    assert!(
+        x.h.snapshot().outputs[3].private_audio,
+        "last subscriber reclaims the encoder"
+    );
+
+    x.h.try_take(audio_only("exclusive", 3, bars_src()))
+        .unwrap();
+    let (outcome, next) = x.until(t, "exclusive", 30);
+    assert_eq!(outcome.outcome, TakeResult::Applied);
+    x.run(next, 10);
+    assert_eq!(x.d.binding_audio_key(3), Some(key));
+    assert_eq!(x.r.audio.as_ref().unwrap().counters().opened, opened + 2);
+    for output in 0..=3 {
+        assert_pts_step(&x.audio_pts(output), "Program exit at capacity");
+    }
+}
+
+#[test]
+fn steady_aac_noop_set_releases_the_private_reservation() {
+    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".into())));
+    let (key, t) = silence_on_private_bus(&mut x);
+    let mut set = take_set(
+        "no-op",
+        "p",
+        &[(2, PictureBus::Program), (0, PictureBus::Program)],
+        None,
+    );
+    set.members[0].audio = Some(AudioChoice::Silence);
+    x.h.try_take_set(set).unwrap();
+    let t = x.run(t, 20);
+    assert!(x
+        .outcomes
+        .try_iter()
+        .any(|o| o.output_index == 2 && o.outcome == TakeResult::Applied));
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (_, t) = x.until(t, "join", 60);
+    x.run(t, 15);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    assert_eq!(x.d.binding_audio_key(2), Some(key));
+    assert_eq!(x.r.worker_progress().len(), 1);
+}
+
+#[test]
+fn steady_aac_moving_set_refuses_at_capacity_then_applies_with_a_reserved_fade() {
+    let mut x = audio_harness(
+        4,
+        CADENCE,
+        Box::new(|_| {
+            Ok(Box::new(FakeEnc {
+                forced: false,
+                encoded: Arc::new(AtomicUsize::new(0)),
+            }))
+        }),
+    );
+    let (key, t) = silence_on_private_bus(&mut x);
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (_, t) = x.until(t, "join", 60);
+    let mut t = x.run(t, 12);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    let filler = saturate_audio(&mut x.d);
+    for (n, capacity) in [false, true].into_iter().enumerate() {
+        if capacity {
+            x.d.retire_audio_key(filler[0]).unwrap();
+        }
+        let op = format!("moving-{n}");
+        let mut set = take_set(&op, "p", &[(1, src()), (3, src())], None);
+        set.members[0].audio = Some(AudioChoice::Program);
+        set.members[1].audio = Some(AudioChoice::Program);
+        x.h.try_take_set(set).unwrap();
+        t = x.run(t, 70);
+        let outcomes: Vec<_> = x
+            .outcomes
+            .try_iter()
+            .filter(|o| o.operation_id == op)
+            .collect();
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        if capacity {
+            assert!(
+                outcomes.iter().all(|o| o.outcome == TakeResult::Applied),
+                "{outcomes:?}"
+            );
+            assert_eq!(outcomes[0].tick, outcomes[1].tick);
+            assert_eq!(x.d.binding_audio_key(1), None);
+        } else {
+            assert!(
+                outcomes
+                    .iter()
+                    .all(|o| matches!(o.outcome, TakeResult::Refused(_))),
+                "{outcomes:?}"
+            );
+            assert_eq!(x.h.snapshot().outputs[3].bus, "program");
+            assert_eq!(x.d.binding_audio_key(1), Some(key));
+        }
+        assert_eq!(x.d.binding_audio_key(2), Some(key));
+    }
+    assert_eq!(x.h.snapshot().audio.emergency_program_cuts, 0);
+    assert_pts_step(&x.audio_pts(1), "moving atomic set with a reserved fade");
+}
+
+#[test]
+fn steady_aac_retries_incompatible_layout_edit_after_capacity_returns() {
+    let encoded = Arc::new(AtomicUsize::new(0));
+    let open: OpenFn = Box::new(move |_| {
+        Ok(Box::new(FakeEnc {
+            forced: false,
+            encoded: Arc::clone(&encoded),
+        }))
+    });
+    let mut x = audio_harness(3, CADENCE, open);
+    let (key, mut t) = silence_on_private_bus(&mut x);
+    x.h.try_take(take(
+        "layout",
+        1,
+        layout_bus_with_audio("L", multiview_config::LayoutAudio::None),
+    ))
+    .unwrap();
+    let drive = |x: &mut AudioHarness, t: &mut u64, n| {
+        for _ in 0..n {
+            x.compose_layouts(*t);
+            x.tick(*t);
+            *t += 1;
+        }
+    };
+    drive(&mut x, &mut t, 45);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    let filler = saturate_audio(&mut x.d);
+    let PictureBus::Layout(edited) =
+        layout_bus_with_audio("L", multiview_config::LayoutAudio::Source("bars".into()))
+    else {
+        panic!("layout fixture must yield a layout bus");
+    };
+    x.h.try_layout_change(crate::output_routing::LayoutChange::Edited(edited))
+        .unwrap();
+    drive(&mut x, &mut t, 40);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    assert_eq!(x.h.snapshot().audio.retry_attempts, 1);
+    assert_eq!(x.h.snapshot().audio.retry_pending, 1);
+    x.d.retire_audio_key(filler[0]).unwrap();
+    drive(&mut x, &mut t, 70);
+    assert_eq!(x.h.snapshot().outputs[1].audio, "src:bars");
+    assert_eq!(x.d.binding_audio_key(1), Some(filler[0]));
+    assert_eq!(x.d.binding_audio_key(2), Some(key));
+    assert_eq!(x.h.snapshot().audio.retry_pending, 0);
+    assert_eq!(x.h.snapshot().audio.retry_recovered, 1);
+    let attempts = x.h.snapshot().audio.retry_attempts;
+    drive(&mut x, &mut t, 140);
+    assert_eq!(
+        x.h.snapshot().audio.retry_attempts,
+        attempts,
+        "success never rearms recovery"
+    );
+    assert_pts_step(&x.audio_pts(1), "retry after stage became available");
+    assert_pts_step(&x.audio_pts(2), "peer through incompatible layout edit");
+}
+
+#[test]
+fn steady_aac_layout_drop_and_aux_failure_exit_at_capacity() {
+    use crate::output_routing::LayoutChange;
+    for drop_layout in [true, false] {
+        let encoded = Arc::new(AtomicUsize::new(0));
+        let open: OpenFn = Box::new(move |_| {
+            Ok(Box::new(FakeEnc {
+                forced: false,
+                encoded: Arc::clone(&encoded),
+            }))
+        });
+        let mut x = audio_harness(3, CADENCE, open);
+        let (key, mut t) = silence_on_private_bus(&mut x);
+        let layout = layout_bus_with_audio("L", multiview_config::LayoutAudio::None);
+        x.h.try_take(take("follow-layout", 1, layout)).unwrap();
+        for _ in 0..45 {
+            x.compose_layouts(t);
+            x.tick(t);
+            t += 1;
+        }
+        assert_eq!(x.d.binding_audio_key(1), Some(key));
+        assert_eq!(x.h.snapshot().outputs[1].bus, "aux:L");
+        let _filler = saturate_audio(&mut x.d);
+        if drop_layout {
+            x.h.try_layout_change(LayoutChange::Removed {
+                id: "L".into(),
+                revision: crate::output_routing::next_layout_revision(),
+            })
+            .unwrap();
+        } else {
+            x.r.aux.failed.store(true, Ordering::Release);
+        }
+        x.run(t, 40);
+        assert_eq!(x.h.snapshot().outputs[1].bus, "program");
+        assert_eq!(x.h.snapshot().outputs[1].audio, "program");
+        assert_eq!(x.d.binding_audio_key(1), None);
+        assert_eq!(x.d.binding_audio_key(2), Some(key));
+        assert_eq!(x.h.snapshot().audio.emergency_program_cuts, 1);
+        assert_pts_step(&x.audio_pts(2), "peer through layout loss");
+    }
+}
+
+#[test]
+fn steady_aac_panic_during_gated_emergency_exit_keeps_follow() {
+    let mut x = audio_harness(
+        3,
+        CADENCE,
+        Box::new(|_| {
+            Ok(Box::new(FakeEnc {
+                forced: false,
+                encoded: Arc::new(AtomicUsize::new(0)),
+            }))
+        }),
+    );
+    let panic = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&panic);
+    x.r.set_audio_worker_hook(Arc::new(move |_| {
+        assert!(!flag.load(Ordering::Acquire), "injected panic");
+    }));
+    let (key, mut t) = silence_on_private_bus(&mut x);
+    let layout = layout_bus_with_audio("L", multiview_config::LayoutAudio::None);
+    x.h.try_take(take("layout", 1, layout.clone())).unwrap();
+    for _ in 0..45 {
+        x.compose_layouts(t);
+        x.tick(t);
+        t += 1;
+    }
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    let _filler = saturate_audio(&mut x.d);
+    let feed = x.r.feed_key(1, &layout);
+    let failed = x.h.snapshot().audio.failed;
+    x.r.fall_back_feed(&feed, t, &mut x.d);
+    assert_eq!(
+        x.d.binding_audio_key(1),
+        Some(key),
+        "cut awaits the next video window"
+    );
+    panic.store(true, Ordering::Release);
+    t = x.run(t, 8);
+    panic.store(false, Ordering::Release);
+    x.run(t, 95);
+    assert!(
+        x.h.snapshot().audio.failed > failed,
+        "the shared worker actually failed"
+    );
+    assert_eq!(x.h.snapshot().outputs[1].audio_choice, "follow");
+    assert_eq!(x.h.snapshot().outputs[1].audio, "program");
+    assert_eq!(x.d.binding_audio_key(1), None);
+    assert!(x.outcomes.try_iter().any(
+        |o| o.output_index == 1 && o.outcome == TakeResult::Fallback(FallbackReason::AuxFailed)
+    ));
+    assert_eq!(x.h.snapshot().outputs[2].audio, "none");
+    assert_pts_step(&x.audio_pts(1), "failed output through emergency splice");
+}
+
+#[test]
+fn steady_aac_refused_take_cannot_cancel_in_flight_layout_emergency_exit() {
+    for combined in [false, true] {
+        let mut x = audio_harness(
+            3,
+            CADENCE,
+            Box::new(|_| {
+                Ok(Box::new(FakeEnc {
+                    forced: false,
+                    encoded: Arc::new(AtomicUsize::new(0)),
+                }))
+            }),
+        );
+        let (key, mut t) = silence_on_private_bus(&mut x);
+        let layout = layout_bus_with_audio("L", multiview_config::LayoutAudio::None);
+        x.h.try_take(take("layout", 1, layout)).unwrap();
+        for _ in 0..45 {
+            x.compose_layouts(t);
+            x.tick(t);
+            t += 1;
+        }
+        assert_eq!(x.d.binding_audio_key(1), Some(key));
+        let _filler = saturate_audio(&mut x.d);
+        x.r.drop_layout("L", t, &mut x.d);
+        assert_eq!(
+            x.d.binding_audio_key(1),
+            Some(key),
+            "emergency exit is still gated"
+        );
+        let attempted = if combined {
+            let mut take = take("bars", 1, src());
+            take.audio = Some(bars_src());
+            take
+        } else {
+            audio_only("bars", 1, bars_src())
+        };
+        x.h.try_take(attempted).unwrap();
+        let (outcome, next) = x.until(t, "bars", 50);
+        assert!(matches!(outcome.outcome, TakeResult::Refused(_)));
+        x.run(next, 70);
+        assert_eq!(x.h.snapshot().outputs[1].bus, "program");
+        assert_eq!(x.h.snapshot().outputs[1].audio_choice, "follow");
+        assert_eq!(x.h.snapshot().outputs[1].audio, "program");
+        assert_eq!(x.d.binding_audio_key(1), None);
+        assert_eq!(x.d.binding_audio_key(2), Some(key));
+        assert_eq!(x.h.snapshot().audio.emergency_program_cuts, 1);
+        for output in [1, 2] {
+            assert_pts_step(&x.audio_pts(output), "refusal during gated layout drop");
+        }
+    }
+}
+
+fn warming_audio_video_take(x: &mut AudioHarness, mut tick: u64) -> (usize, u64) {
+    for _ in 0..25 {
+        x.compose_layouts(tick);
+        x.tick(tick);
+        tick += 1;
+        if let Some(Phase::Warming { key, .. }) = x.r.outputs[1].pending.as_ref().map(|p| p.phase) {
+            return (key, tick);
+        }
+    }
+    panic!("new video encoder never warmed");
+}
+
+#[test]
+fn steady_aac_warming_rechecks_audio_after_layout_drop() {
+    let mut x = audio_harness(
+        3,
+        CADENCE,
+        Box::new(|_| {
+            Ok(Box::new(FakeEnc {
+                forced: false,
+                encoded: Arc::new(AtomicUsize::new(0)),
+            }))
+        }),
+    );
+    let (key, mut t) = silence_on_private_bus(&mut x);
+    x.h.try_take(take(
+        "layout",
+        1,
+        layout_bus_with_audio("L", multiview_config::LayoutAudio::None),
+    ))
+    .unwrap();
+    for _ in 0..45 {
+        x.compose_layouts(t);
+        x.tick(t);
+        t += 1;
+    }
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    let _full = saturate_audio(&mut x.d);
+    let mut request = take("warming", 1, src());
+    request.audio = Some(AudioChoice::Silence);
+    x.h.try_take(request).unwrap();
+    let (video, t) = warming_audio_video_take(&mut x, t);
+    x.r.drop_layout("L", t, &mut x.d);
+    x.r.dynamic
+        .iter_mut()
+        .find(|d| d.key == video)
+        .unwrap()
+        .seen_event = true;
+    let (outcome, t) = x.until(t, "warming", 50);
+    assert!(matches!(outcome.outcome, TakeResult::Refused(_)));
+    x.run(t, 30);
+    assert_eq!(x.h.snapshot().outputs[1].bus, "program");
+    assert_eq!(x.h.snapshot().outputs[1].audio_choice, "follow");
+    assert_eq!(x.h.snapshot().outputs[1].audio, "program");
+    assert_ne!(x.d.video_slot_key(1), Some(video));
+    assert_eq!(x.d.binding_audio_key(2), Some(key));
+    for output in [1, 2] {
+        assert_pts_step(&x.audio_pts(output), "layout dropped during warming");
+    }
+}
+
+#[test]
+fn steady_aac_warming_refuses_after_reserved_worker_fails_and_slot_is_taken() {
+    let mut x = audio_harness(
+        3,
+        CADENCE,
+        Box::new(|_| {
+            Ok(Box::new(FakeEnc {
+                forced: false,
+                encoded: Arc::new(AtomicUsize::new(0)),
+            }))
+        }),
+    );
+    let error = Arc::new(AtomicBool::new(false));
+    x.r.audio.as_mut().unwrap().encode_error = Some(Arc::clone(&error));
+    let mut request = take("warming", 1, src());
+    request.audio = Some(AudioChoice::Silence);
+    x.h.try_take(request).unwrap();
+    let (video, t) = warming_audio_video_take(&mut x, 0);
+    let failed = x.r.audio.as_ref().unwrap().counters().failed;
+    error.store(true, Ordering::Release);
+    for t in t..t + 3 {
+        let block = x.block(t, prog);
+        x.r.feed_audio(t, &block, &[], &mut x.d);
+        settle_workers(&x.r, SETTLE_BOUND);
+    }
+    assert!(x.r.audio.as_ref().unwrap().counters().failed > failed);
+    let _full = saturate_audio(&mut x.d);
+    error.store(false, Ordering::Release);
+    x.r.dynamic
+        .iter_mut()
+        .find(|d| d.key == video)
+        .unwrap()
+        .seen_event = true;
+    let (outcome, t) = x.until(t + 3, "warming", 50);
+    assert!(matches!(outcome.outcome, TakeResult::Refused(_)));
+    x.run(t, 15);
+    assert_eq!(x.h.snapshot().outputs[1].bus, "program");
+    assert_eq!(x.h.snapshot().outputs[1].audio_choice, "follow");
+    assert_ne!(x.d.video_slot_key(1), Some(video));
+}
+
+#[test]
+fn steady_aac_refused_video_preserves_unrelated_silence_recovery() {
+    let mut x = audio_harness(
+        3,
+        CADENCE,
+        Box::new(|_| {
+            Ok(Box::new(GatedEnc {
+                forced: false,
+                no_keys: Arc::new(AtomicBool::new(true)),
+            }))
+        }),
+    );
+    let error = Arc::new(AtomicBool::new(false));
+    x.r.audio.as_mut().unwrap().encode_error = Some(Arc::clone(&error));
+    let (key, t) = silence_on_private_bus(&mut x);
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (_, t) = x.until(t, "join", 60);
+    let t = x.run(t, 12);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    error.store(true, Ordering::Release);
+    let t = x.run(t, 5);
+    assert_eq!(x.d.binding_audio_key(1), None);
+    assert_eq!(x.h.snapshot().audio.retry_pending, 2);
+    let mut request = take("refused", 1, src());
+    request.audio = Some(AudioChoice::Program);
+    x.h.try_take(request).unwrap();
+    let (outcome, t) = x.until(t, "refused", 70);
+    assert!(matches!(outcome.outcome, TakeResult::Refused(_)));
+    assert_eq!(x.h.snapshot().outputs[1].audio_choice, "none");
+    assert_eq!(x.h.snapshot().audio.retry_pending, 2);
+    error.store(false, Ordering::Release);
+    x.run(t, 150);
+    assert_eq!(x.h.snapshot().outputs[1].audio, "none");
+    assert_eq!(x.d.binding_audio_key(1), x.d.binding_audio_key(2));
+    assert!(x.d.binding_audio_key(1).is_some());
+    assert_pts_step(&x.audio_pts(1), "refusal during unrelated recovery");
+}
+
+#[test]
+fn steady_aac_queue_full_retries_without_waiting_for_the_stalled_worker() {
+    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".into())));
+    let stall = Arc::new(AtomicBool::new(false));
+    let worker = Arc::clone(&stall);
+    x.r.set_audio_worker_hook(Arc::new(move |_| {
+        while worker.load(Ordering::Acquire) {
+            std::thread::park_timeout(std::time::Duration::from_millis(1));
+        }
+    }));
+    let (key, t) = silence_on_private_bus(&mut x);
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (_, t) = x.until(t, "join", 60);
+    let t = x.run(t, 12);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    let failed = x.r.audio.as_ref().unwrap().counters().failed;
+    x.settle = std::time::Duration::ZERO;
+    stall.store(true, Ordering::Release);
+    let t = x.run(
+        t,
+        u64::try_from(crate::routing_audio::PRIVATE_AUDIO_QUEUE).unwrap() + 5,
+    );
+    stall.store(false, Ordering::Release);
+    assert_eq!(x.r.audio.as_ref().unwrap().counters().failed, failed + 1);
+    assert_eq!(x.d.binding_audio_key(1), None);
+    assert_eq!(x.d.binding_audio_key(2), None);
+    x.settle = SETTLE_BOUND;
+    x.run(t, 60);
+    assert!(x.d.binding_audio_key(1).is_some());
+    assert_eq!(x.d.binding_audio_key(1), x.d.binding_audio_key(2));
+    assert_eq!(x.h.snapshot().outputs[1].audio, "none");
+    assert_eq!(x.h.snapshot().outputs[2].audio, "none");
+    assert_pts_step(&x.audio_pts(0), "program through full PCM queue");
+    for output in [1, 2] {
+        assert_pts_step(
+            &x.audio_pts(output),
+            "failed subscriber through full PCM queue",
+        );
+    }
+}
+
+#[test]
+fn steady_aac_program_audio_capacity_blocks_combined_and_atomic_video() {
+    let mut x = audio_harness(
+        4,
+        CADENCE,
+        Box::new(|_| {
+            Ok(Box::new(FakeEnc {
+                forced: false,
+                encoded: Arc::new(AtomicUsize::new(0)),
+            }))
+        }),
+    );
+    let t = x.run(0, 8);
+    let _filler = saturate_audio(&mut x.d);
+    let original_video = [x.d.video_slot_key(1), x.d.video_slot_key(2)];
+    let mut combined = take("combined", 1, src());
+    combined.audio = Some(bars_src());
+    x.h.try_take(combined).unwrap();
+    let (outcome, t) = x.until(t, "combined", 60);
+    assert!(matches!(outcome.outcome, TakeResult::Refused(_)));
+    assert_eq!(x.d.video_slot_key(1), original_video[0]);
+    let mut set = take_set("atomic", "p", &[(1, src()), (2, src())], None);
+    set.members[0].audio = Some(bars_src());
+    set.members[1].audio = Some(AudioChoice::Program);
+    x.h.try_take_set(set).unwrap();
+    x.run(t, 70);
+    let outcomes: Vec<_> = x
+        .outcomes
+        .try_iter()
+        .filter(|o| o.operation_id == "atomic")
+        .collect();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes
+        .iter()
+        .all(|o| matches!(o.outcome, TakeResult::Refused(_))));
+    for output in [1, 2] {
+        assert_eq!(x.d.video_slot_key(output), original_video[output - 1]);
+        assert_eq!(x.h.snapshot().outputs[output].bus, "program");
+        assert_eq!(x.d.binding_audio_key(output), None);
+        assert_pts_step(&x.audio_pts(output), "audio-capacity refusal");
+    }
+}
+
+#[test]
+fn steady_aac_encode_error_retries_with_a_bounded_permanent_failure_rate() {
+    let mut x = audio_harness(3, NTSC, Box::new(|_| Err("no video".into())));
+    let error = Arc::new(AtomicBool::new(false));
+    x.r.audio.as_mut().unwrap().encode_error = Some(Arc::clone(&error));
+    let (key, t) = silence_on_private_bus(&mut x);
+    x.h.try_take(audio_only("join", 1, AudioChoice::Silence))
+        .unwrap();
+    let (_, t) = x.until(t, "join", 60);
+    let t = x.run(t, 12);
+    assert_eq!(x.d.binding_audio_key(1), Some(key));
+    error.store(true, Ordering::Release);
+    let failed = x.h.snapshot().audio.failed;
+    let t = x.run(t, 400);
+    let audio = x.h.snapshot().audio;
+    assert_eq!(audio.retry_pending, 2);
+    assert!((6..=8).contains(&audio.retry_attempts), "{audio:?}");
+    assert_eq!(audio.retry_recovered, 0);
+    assert!(audio.failed > failed);
+    // Attempts are due at 30, 90, 210, 450, 930 and 1890 ticks. The
+    // next delay stays capped at 960 rather than doubling to 1920.
+    for tick in t..t + 1500 {
+        x.tick(tick);
+        let (count, cap) = x.r.audio.as_ref().unwrap().audio_thread_count();
+        assert!(count <= cap, "{count} AAC threads exceed hard cap {cap}");
+    }
+    let t = t + 1500;
+    let audio = x.h.snapshot().audio;
+    assert_eq!(audio.retry_attempts, 12, "{audio:?}");
+    assert_eq!(audio.retry_pending, 2);
+    assert_eq!(audio.retry_recovered, 0);
+    error.store(false, Ordering::Release);
+    x.run(t, 980);
+    assert_eq!(x.h.snapshot().audio.retry_pending, 0);
+    for output in [1, 2] {
+        assert_eq!(x.h.snapshot().outputs[output].audio, "none");
+        assert_pts_step(
+            &x.audio_pts(output),
+            "subscriber through persistent encoder errors",
+        );
+    }
 }
 
 /// A-4: a set member staying on its video whose output already reads a
