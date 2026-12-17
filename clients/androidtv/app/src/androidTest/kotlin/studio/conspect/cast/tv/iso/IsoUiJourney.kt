@@ -2,6 +2,7 @@ package studio.conspect.cast.tv.iso
 
 import android.app.Activity
 import android.graphics.Rect
+import android.media.MediaMetadataRetriever
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.TextureView
@@ -21,6 +22,7 @@ import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import studio.conspect.cast.tv.R
 import studio.conspect.cast.tv.iso.library.IsoLibraryActivity
+import studio.conspect.cast.tv.iso.library.duration
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.iso.ui.IsoActivity
 import studio.conspect.cast.tv.link.ShellActivity
@@ -67,31 +69,43 @@ internal class IsoUiJourney {
             val clip = store.list().single()
             val file = store.playbackFile(clip.id)
             val decoded = decode(file)
+            // AAPT normalizes whitespace in iso_library_metadata. Format the compiled resource,
+            // using the same container duration as the library (not the video track duration).
+            val length = MediaMetadataRetriever().use { reader ->
+                file.inputStream().use { reader.setDataSource(it.fd) }
+                duration(checkNotNull(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)).toLong() * 1000)
+            }
             stage("library")
             await(IsoActivity::class.java) { _, views -> views.clickLabel("View recordings") }
             await(IsoLibraryActivity::class.java) { _, views -> views.singleOrNull { it.tag == clip.id }?.click() == true }
-            stage("play")
+            stage("detail")
             await(IsoLibraryActivity::class.java) { _, views ->
-                val label = context.getString(R.string.iso_library_play)
-                views.has(context.getString(R.string.iso_library_silent)) && views.filterIsInstance<Button>().singleOrNull {
-                    it.text.toString() == label || it.text.startsWith("$label   ·   ")
-                }?.click() == true
+                views.has(context.getString(R.string.iso_library_silent)) && views.filterIsInstance<PlayerView>().size == 1
             }
+            stage("play")
+            await(IsoLibraryActivity::class.java) { activity, views ->
+                views.clickLabel(activity.getString(R.string.iso_library_metadata, activity.getString(R.string.iso_library_play), length))
+            }
+            stage("render")
             // The app removes the sibling poster only on Media3's first rendered frame. Require progress too.
             await(IsoLibraryActivity::class.java) { _, views ->
                 val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
+                surface.player != null && surface.rendered()
+            }
+            stage("progress")
+            await(IsoLibraryActivity::class.java) { _, views ->
+                val surface = views.filterIsInstance<PlayerView>().singleOrNull() ?: return@await false
                 val player = surface.player ?: return@await false
-                val parent = surface.parent as ViewGroup
-                val poster = (0 until parent.childCount).map { parent.getChildAt(it) }.filterIsInstance<ImageView>().single()
-                player.isPlaying && player.currentPosition >= 250 && poster.visibility == View.GONE &&
+                player.isPlaying && player.currentPosition >= 250 && surface.rendered() &&
                     views.clickLabel(context.getString(R.string.iso_library_pause))
             }
             stage("pause")
             await(IsoLibraryActivity::class.java) { _, views ->
-                views.filterIsInstance<PlayerView>().singleOrNull()?.player?.isPlaying == false &&
-                    views.clickLabel(context.getString(R.string.iso_library_delete))
+                views.filterIsInstance<PlayerView>().singleOrNull()?.player?.isPlaying == false
             }
             stage("delete")
+            await(IsoLibraryActivity::class.java) { _, views -> views.clickLabel(context.getString(R.string.iso_library_delete)) }
+            stage("confirm")
             check(file.isFile)
             await(IsoLibraryActivity::class.java, dialog = true) { _, views ->
                 views.clickLabel(context.getString(R.string.iso_library_permanent))
@@ -107,6 +121,11 @@ internal class IsoUiJourney {
     private fun stage(name: String) = instrumentation.sendStatus(2, Bundle().apply { putString("iso_stage", name) })
 
     private fun Activity.secure() = window.attributes.flags and FLAG_SECURE != 0
+    private fun PlayerView.rendered(): Boolean {
+        val container = parent as ViewGroup
+        val poster = (0 until container.childCount).map { container.getChildAt(it) }.filterIsInstance<ImageView>().single()
+        return poster.visibility == View.GONE
+    }
     private fun List<View>.has(label: String) = any { it is TextView && it.text.toString() == label }
     private fun List<View>.clickLabel(label: String) = filterIsInstance<Button>().singleOrNull {
         it.text.toString() == label

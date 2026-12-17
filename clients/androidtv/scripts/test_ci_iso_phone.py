@@ -21,12 +21,17 @@ class IsoPhoneTests(unittest.TestCase):
         start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
         def event(field, value):
             return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
-        stages = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'play', 'pause', 'delete', 'empty']
+        stages = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'detail', 'play', 'render',
+                  'progress', 'pause', 'delete', 'confirm', 'empty']
         body = ''.join(event('iso_stage', stage) for stage in stages)
         result = event('iso_result', 'UI_DELETED,false,3456000,720x1280')
         end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
         good = start + body + result + end
         self.assertEqual(iso.parse_ui_results(good)['stages'], stages)
+        for name in ('detail', 'play', 'render', 'progress', 'pause', 'delete', 'confirm'):
+            partial = start + ''.join(event('iso_stage', stage) for stage in stages[:stages.index(name) + 1])
+            with self.assertRaisesRegex(es.Fail, f'ISO UI failed at {name}:'):
+                iso.parse_ui_results(partial + 'INSTRUMENTATION_STATUS_CODE: -2')
         for bad in (good.replace('false', 'true'), good.replace('720x1280', ''), good.replace('empty', 'play'),
                     good.replace('CODE: 0', 'CODE: -2'), start + body + end, start + result + end):
             with self.assertRaises(es.Fail):

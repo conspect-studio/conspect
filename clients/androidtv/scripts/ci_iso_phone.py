@@ -66,7 +66,8 @@ def parse_takes(output: str, audio: bool, reasons: list[str], extra_statuses: in
     return results
 
 
-UI_STAGES = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'play', 'pause', 'delete', 'empty']
+UI_STAGES = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'detail', 'play', 'render',
+             'progress', 'pause', 'delete', 'confirm', 'empty']
 
 
 def parse_ui_results(output: str) -> dict:
