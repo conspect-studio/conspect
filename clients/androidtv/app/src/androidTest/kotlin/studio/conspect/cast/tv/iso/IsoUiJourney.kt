@@ -29,7 +29,7 @@ import studio.conspect.cast.tv.link.ShellActivity
 import java.io.File
 import java.util.concurrent.FutureTask
 
-/** No direct activity launches after the shell, controller calls, capture of pixels, or media exports. */
+/** Synthetic AVD only. Exercise the real system picker. No media or private names leave the AVD. */
 @RequiresApi(36)
 @androidx.annotation.OptIn(UnstableApi::class)
 internal class IsoUiJourney {
@@ -106,6 +106,30 @@ internal class IsoUiJourney {
             await(IsoLibraryActivity::class.java) { _, views ->
                 views.filterIsInstance<PlayerView>().singleOrNull()?.player?.isPlaying == false
             }
+            val picker = IsoDocumentPicker(clip.id, file)
+            val export = context.getString(R.string.iso_library_export)
+            stage("export")
+            await(IsoLibraryActivity::class.java) { _, views -> views.clickLabel(export) }
+            stage("picker")
+            picker.cancel()
+            stage("cancel")
+            await(IsoLibraryActivity::class.java) { _, views -> views.has(export) }
+            check(store.list().single() == clip)
+            picker.requireNoCopy()
+            stage("retry")
+            await(IsoLibraryActivity::class.java) { _, views -> views.clickLabel(export) }
+            stage("save-copy")
+            picker.save()
+            stage("verify-copy")
+            await(IsoLibraryActivity::class.java) { _, views -> views.has(export) }
+            check(store.list().single() == clip)
+            val copy = picker.readVerifiedCopy()
+            try {
+                stage("decode-copy")
+                check(decode(copy) == decoded)
+            } finally {
+                check(copy.delete())
+            }
             stage("delete")
             await(IsoLibraryActivity::class.java) { _, views -> views.clickLabel(context.getString(R.string.iso_library_delete)) }
             stage("confirm")
@@ -116,6 +140,9 @@ internal class IsoUiJourney {
             stage("empty")
             await(IsoLibraryActivity::class.java) { _, views -> views.has(context.getString(R.string.iso_library_empty)) }
             check(!file.exists() && store.list().isEmpty() && store.incompleteIds().isEmpty())
+            stage("retained-copy")
+            check(picker.readVerifiedCopy().delete())
+            // The exported copy lives only on the disposable AVD until teardown.
             return decoded
         }
     }
