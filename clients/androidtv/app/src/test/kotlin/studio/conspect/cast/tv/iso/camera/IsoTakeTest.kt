@@ -136,6 +136,27 @@ class IsoTakeTest {
         assertEquals(listOf("release", "close", "ERROR:false"), events.takeLast(3))
     }
 
+    @Test fun previewNeverPreparesRecorderAndTransferWaitsForClose() {
+        val targets = captureTargets("texture", null) { error("must not prepare recorder") }
+        assertEquals(listOf("texture"), targets)
+        record()
+        take.end(IsoReason.STOPPED)
+        assertEquals("close", events.last())
+        take.closed()
+        assertEquals("STOPPED:true", events.last())
+    }
+
+    @Test fun recordingCanAddPreviewWithoutReplacingRecorder() {
+        val file = java.io.File("reserved.mp4")
+        assertEquals(listOf("encoder", "texture"), captureTargets("texture", file) { "encoder" })
+        assertEquals(listOf("encoder"), captureTargets(null, file) { "encoder" })
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun missingPreviewCannotBecomeImplicitRecording() {
+        captureTargets<String>(null, null) { error("must not prepare recorder") }
+    }
+
     private fun record() {
         take.begin()
         take.opened()
