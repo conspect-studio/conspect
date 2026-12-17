@@ -6,7 +6,9 @@ import java.util.concurrent.atomic.AtomicReference
 enum class IsoReason { STOPPED, CANCELLED, FOREGROUND_LOST, PERMISSION_LOST, ERROR }
 
 /** finalized means MediaRecorder.stop succeeded, not that the store has validated the tracks. */
-data class IsoResult(val output: File, val reason: IsoReason, val finalized: Boolean)
+data class IsoResult(val output: File, val reason: IsoReason, val finalized: Boolean) {
+    internal var clock: SensorClock? = null
+}
 
 internal fun blocked(foreground: Boolean, camera: Boolean, microphone: Boolean, audio: Boolean) = when {
     !foreground -> IsoReason.FOREGROUND_LOST
