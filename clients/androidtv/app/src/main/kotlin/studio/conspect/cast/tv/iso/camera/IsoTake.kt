@@ -1,6 +1,7 @@
 package studio.conspect.cast.tv.iso.camera
 
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 
 enum class IsoReason { STOPPED, CANCELLED, FOREGROUND_LOST, PERMISSION_LOST, ERROR }
 
@@ -17,9 +18,18 @@ internal interface Capture {
     fun open()
     fun configure()
     fun start()
+    fun stopRepeating()
     fun stop()
     fun release()
     fun closeCamera()
+}
+
+/** Only a token, never a camera, surface or activity. An unconfirmed close blocks new runs
+ * until process restart, rather than letting a second run compete for a possibly live device. */
+internal class CameraGate {
+    private val owner = AtomicReference<Any?>(null)
+    fun acquire(token: Any) = owner.compareAndSet(null, token)
+    fun release(token: Any) = owner.compareAndSet(token, null)
 }
 
 /** Confined to the Camera2 callback looper. Each take owns its callbacks until device closure. */
@@ -28,11 +38,15 @@ internal class IsoTake(
     private val denied: () -> IsoReason?,
     private val started: () -> Unit,
     private val finished: (IsoReason, Boolean) -> Unit,
+    private val schedule: (Long, () -> Unit) -> Unit,
+    private val gate: CameraGate,
 ) {
     private enum class State { NEW, OPENING, CONFIGURING, RECORDING, CLOSING, DONE }
     private var state = State.NEW
     private var reason: IsoReason? = null
     private var finalized = false
+    private var startAttempted = false
+    private val token = Any()
 
     fun checkAccess() {
         if (reason == null) denied()?.let(::end)
@@ -41,9 +55,13 @@ internal class IsoTake(
     fun begin() {
         checkAccess()
         if (state != State.NEW) return
+        if (!gate.acquire(token)) return end(IsoReason.ERROR)
         attempt {
             capture.open()
             state = State.OPENING
+            schedule(10_000) {
+                if (state == State.OPENING) quarantine()
+            }
         }
     }
 
@@ -53,7 +71,10 @@ internal class IsoTake(
             state = State.CONFIGURING
             val pending = reason ?: denied()
             if (pending != null || failed) end(pending ?: IsoReason.ERROR)
-            else attempt { capture.configure() }
+            else attempt {
+                capture.configure()
+                schedule(10_000) { if (state == State.CONFIGURING) end(IsoReason.ERROR) }
+            }
         } else if (failed) end(IsoReason.ERROR)
     }
 
@@ -61,6 +82,7 @@ internal class IsoTake(
         checkAccess()
         if (state != State.CONFIGURING) return
         attempt {
+            startAttempted = true
             capture.start()
             state = State.RECORDING
             checkAccess()
@@ -86,12 +108,20 @@ internal class IsoTake(
             State.CONFIGURING, State.RECORDING -> {
                 val recording = state == State.RECORDING
                 state = State.CLOSING
+                // The repeating request can succeed even when MediaRecorder.start fails.
+                if (startAttempted) cleanup { capture.stopRepeating() }
                 if (recording) cleanup {
                     capture.stop()
                     finalized = true
                 }
                 cleanup { capture.release() }
-                cleanup { capture.closeCamera() }
+                schedule(2_000) { if (state == State.CLOSING) quarantine() }
+                try {
+                    capture.closeCamera()
+                } catch (_: Exception) {
+                    reason = IsoReason.ERROR
+                    cleanup { capture.closeCamera() }
+                }
             }
         }
     }
@@ -101,7 +131,6 @@ internal class IsoTake(
             action()
         } catch (_: Exception) {
             reason = IsoReason.ERROR
-            finalized = false
         }
     }
 
@@ -109,8 +138,14 @@ internal class IsoTake(
         if (state == State.CLOSING) complete()
     }
 
-    private fun complete() {
+    private fun quarantine() {
+        reason = IsoReason.ERROR
+        complete(confirmed = false)
+    }
+
+    private fun complete(confirmed: Boolean = true) {
         state = State.DONE
+        if (confirmed) gate.release(token)
         finished(checkNotNull(reason), finalized)
     }
 }

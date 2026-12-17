@@ -9,6 +9,8 @@ class IsoTakeTest {
     private val events = mutableListOf<String>()
     private var denial: IsoReason? = null
     private var failedStep = ""
+    private val deadlines = mutableListOf<() -> Unit>()
+    private val gate = CameraGate()
     private fun step(name: String) {
         events += name
         check(name != failedStep)
@@ -19,6 +21,7 @@ class IsoTakeTest {
             override fun open() = step("open")
             override fun configure() = step("configure")
             override fun start() = step("start")
+            override fun stopRepeating() = step("stopRepeating")
             override fun stop() = step("stop")
             override fun release() = step("release")
             override fun closeCamera() = step("close")
@@ -26,6 +29,8 @@ class IsoTakeTest {
         denied = { denial },
         started = { step("started") },
         finished = { reason, finalized -> step("$reason:$finalized") },
+        schedule = { _, task -> deadlines += task },
+        gate = gate,
     )
 
     @Test fun noSensorAccessWithoutForegroundAndRequiredPermissions() {
@@ -66,7 +71,7 @@ class IsoTakeTest {
         denial = IsoReason.PERMISSION_LOST
         take.checkAccess()
         take.end(IsoReason.STOPPED)
-        assertEquals(listOf("open", "configure", "start", "started", "stop", "release", "close"), events)
+        assertEquals(listOf("open", "configure", "start", "started", "stopRepeating", "stop", "release", "close"), events)
         take.closed()
         assertEquals("PERMISSION_LOST:true", events.last())
     }
@@ -76,6 +81,7 @@ class IsoTakeTest {
         record()
         take.closed()
         assertFalse(events.contains("stop"))
+        assertEquals(listOf("stopRepeating", "release", "close", "ERROR:false"), events.takeLast(4))
         assertTrue(events.contains("release"))
         assertEquals("ERROR:false", events.last())
     }
@@ -112,10 +118,11 @@ class IsoTakeTest {
             }
             override fun configure() = error("unexpected configure")
             override fun start() = error("unexpected start")
+            override fun stopRepeating() = error("unexpected stopRepeating")
             override fun stop() = error("unexpected stop")
             override fun release() = error("unexpected release")
             override fun closeCamera() = error("unexpected close")
-        }, { denial }, {}, { cause, _ -> step(cause.name) })
+        }, { denial }, {}, { cause, _ -> step(cause.name) }, { _, _ -> }, gate)
         pending.begin()
         assertEquals("CANCELLED", events.last())
     }
@@ -133,7 +140,60 @@ class IsoTakeTest {
         failedStep = "release"
         take.end(IsoReason.STOPPED)
         take.closed()
-        assertEquals(listOf("release", "close", "ERROR:false"), events.takeLast(3))
+        assertEquals(listOf("release", "close", "ERROR:true"), events.takeLast(3))
+    }
+
+    @Test fun missingCloseCallbackQuarantinesCameraAndDoesNotDiscardFinalizedClip() {
+        record()
+        take.end(IsoReason.STOPPED)
+        deadlines.toList().forEach { it() }
+        assertEquals("ERROR:true", events.last())
+        assertFalse(gate.acquire(Any()))
+        take.closed()
+        take.configured()
+        assertEquals(1, events.count { ':' in it })
+    }
+
+    @Test fun closeExceptionRetriesThenFailsClosedWithoutSecondCompletion() {
+        record()
+        failedStep = "close"
+        take.end(IsoReason.STOPPED)
+        deadlines.toList().forEach { it() }
+        assertEquals(2, events.count { it == "close" })
+        assertEquals("ERROR:true", events.last())
+        assertFalse(gate.acquire(Any()))
+        take.closed()
+        assertEquals(1, events.count { ':' in it })
+    }
+
+    @Test fun deviceErrorWhileRecordingFinalizesEvenIfRepeatingStopFails() {
+        record()
+        failedStep = "stopRepeating"
+        take.opened(failed = true)
+        take.closed()
+        assertEquals(listOf("stop", "release", "close", "ERROR:true"), events.takeLast(4))
+        assertTrue(gate.acquire(Any()))
+    }
+
+    @Test fun staleTimersAndLateClosureCannotReleaseNextOwner() {
+        record()
+        deadlines.toList().forEach { it() }
+        assertEquals("started", events.last())
+        take.end(IsoReason.STOPPED)
+        take.closed()
+        assertTrue(gate.acquire(Any()))
+        deadlines.toList().forEach { it() }
+        take.closed()
+        assertFalse(gate.acquire(Any()))
+        assertEquals("STOPPED:true", events.last())
+    }
+
+    @Test fun cancelledOpenWithoutCallbackEndsInQuarantine() {
+        take.begin()
+        take.end(IsoReason.CANCELLED)
+        deadlines.single()()
+        assertEquals(listOf("open", "ERROR:false"), events)
+        assertFalse(gate.acquire(Any()))
     }
 
     @Test fun previewNeverPreparesRecorderAndTransferWaitsForClose() {

@@ -97,6 +97,37 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
     fun permissionsChanged() = camera.permissionsChanged()
 }
 
+private val cameraGate = CameraGate()
+
+// Camera2 cannot cancel a pending open. Receive device callbacks on a stable looper so even
+// a camera delivered after the worker's deadline is closed, never configured. Detaching drops
+// the reference to the run (including caller-owned surfaces) even if Camera2 keeps this relay.
+private class DeviceRelay(private val worker: Handler) : CameraDevice.StateCallback() {
+    @Volatile var receiver: CameraDevice.StateCallback? = null
+
+    private fun dispatch(camera: CameraDevice, event: CameraDevice.StateCallback.() -> Unit) {
+        if (!worker.post {
+                val current = receiver
+                if (current == null) closeLate(camera) else current.event()
+            }) closeLate(camera)
+    }
+
+    private fun closeLate(camera: CameraDevice) {
+        try {
+            camera.close()
+        } catch (_: Exception) {
+            // The camera gate remains quarantined after an unconfirmed close.
+        }
+    }
+
+    override fun onOpened(camera: CameraDevice) = dispatch(camera) { onOpened(camera) }
+    override fun onDisconnected(camera: CameraDevice) = dispatch(camera) { onDisconnected(camera) }
+    override fun onError(camera: CameraDevice, error: Int) = dispatch(camera) { onError(camera, error) }
+    override fun onClosed(camera: CameraDevice) {
+        worker.post { receiver?.onClosed(camera) }
+    }
+}
+
 private class CameraRun(
     private val context: Context,
     private val cameraId: String,
@@ -121,15 +152,19 @@ private class CameraRun(
     private val thread = HandlerThread("local-iso").apply { start() }
     private val worker = Handler(thread.looper)
     private val main = Handler(Looper.getMainLooper())
+    private val relay = DeviceRelay(worker)
     private val requested = AtomicReference<IsoReason?>(null)
     private val take = IsoTake(
         PlatformCapture(), ::denied,
         started = { main.post { if (requested.get() == null) onStarted() } },
         finished = { reason, finalized ->
             requested.compareAndSet(null, reason)
+            relay.receiver = null
             thread.quitSafely()
             main.post { onFinished(reason, finalized) }
         },
+        schedule = { delay, task -> worker.postDelayed(task, delay) },
+        gate = cameraGate,
     )
     private val watch = object : Runnable {
         override fun run() {
@@ -162,6 +197,7 @@ private class CameraRun(
     private inner class PlatformCapture : Capture {
         private lateinit var device: CameraDevice
         private var session: CameraCaptureSession? = null
+        private var repeating = false
         private var recorder: MediaRecorder? = null
         private var surface: Surface? = null
         private var targets = emptyList<Surface>()
@@ -214,7 +250,8 @@ private class CameraRun(
             require(info[CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]?.contains(fps) == true)
             orientation = checkNotNull(info[CameraCharacteristics.SENSOR_ORIENTATION])
             check(denied() == null)
-            manager.openCamera(cameraId, cameraCallback, worker)
+            relay.receiver = cameraCallback
+            manager.openCamera(cameraId, relay, main)
         }
 
         @Suppress("DEPRECATION") // Camera2 list/Handler and MediaRecorder() for API 23.
@@ -265,29 +302,34 @@ private class CameraRun(
             }.build()
             check(denied() == null)
             checkNotNull(session).setRepeatingRequest(request, null, worker)
+            repeating = true
             check(denied() == null)
             if (output != null) checkNotNull(recorder).start()
         }
 
+        override fun stopRepeating() {
+            if (repeating) session?.stopRepeating()
+        }
+
         override fun stop() {
-            try {
-                session?.stopRepeating()
-            } finally {
-                recorder?.stop()
-            }
+            recorder?.stop()
         }
 
         override fun release() {
             targets = emptyList()
             val media = recorder
             recorder = null
+            val current = session
+            session = null // Its eventual onClosed is intentional, not a capture failure.
+            val encoderSurface = surface
+            surface = null
             try {
-                session?.close()
+                current?.close()
             } finally {
                 try {
                     media?.release()
                 } finally {
-                    surface?.release()
+                    encoderSurface?.release()
                 }
             }
         }
