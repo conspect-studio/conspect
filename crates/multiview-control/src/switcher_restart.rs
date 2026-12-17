@@ -295,6 +295,16 @@ impl SwitcherRestartCoordinator {
             .store_generation
     }
 
+    /// Only an applied terminal can seed the restored engine's bus generation.
+    /// The storage revision also counts pending, refused and interrupted writes.
+    #[must_use]
+    pub fn completed_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .completed_generation
+    }
+
     /// Current durable completed pair, for startup/readiness and route guards.
     pub fn completed(&self) -> BusPair {
         self.state

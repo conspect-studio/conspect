@@ -384,7 +384,7 @@ fn attach_prepared(
         .map_err(PipelineError::Engine)?;
     let (restart, leases, demand) = match prepared {
         Some(p) => {
-            let floor = p.restart.generation_floor();
+            let floor = p.restart.completed_generation();
             driver
                 .seed_durable_generation(floor)
                 .and_then(|()| control.seed_durable_generation(floor))

@@ -237,10 +237,10 @@ async fn durable_runtime(
         .await
         .unwrap();
     handle
-        .seed_durable_generation(owner.generation_floor())
+        .seed_durable_generation(owner.completed_generation())
         .unwrap();
     driver
-        .seed_durable_generation(owner.generation_floor())
+        .seed_durable_generation(owner.completed_generation())
         .unwrap();
     (owner, handle, driver)
 }
@@ -252,6 +252,68 @@ fn durable_cut(key: &str) -> Request<Body> {
         request("cut", None),
         key,
     )
+}
+
+#[tokio::test]
+async fn durable_refusals_leave_completed_floor_unchanged_then_cut_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SwitcherRestartStore::new(dir.path());
+    let (owner, handle, mut driver) = durable_runtime(store.clone()).await;
+    let h = harness_with(|state| {
+        state
+            .with_sources_store(configured_sources(&["a", "b"]))
+            .with_switcher(handle.clone())
+            .with_switcher_restart(owner.clone())
+    });
+    for index in 1..=3 {
+        let before = owner.generation_floor();
+        assert_eq!(
+            send(&h.router, durable_cut(&format!("cut-{index}")))
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        if index < 3 {
+            handle
+                .set_scenes(ScenePair {
+                    version: index + 1,
+                    program: scene("a"),
+                    preview: scene("b"),
+                })
+                .unwrap();
+            driver.publish_provider_status(multiview_engine::switcher_control::ProviderStatus {
+                scene_version: index + 1,
+                last_tick: index,
+                width: 64,
+                height: 64,
+                fps_num: 25,
+                fps_den: 1,
+            });
+        }
+        let tick = Tick {
+            index,
+            pts: MediaTime::ZERO,
+        };
+        driver.drain_at_tick(tick);
+        driver.commit_composed_tick(tick);
+        until("refusal or application persisted", || {
+            owner.generation_floor() == before + 2
+        })
+        .await;
+        let BootState::Existing {
+            record,
+            had_pending,
+        } = store.load("me1").unwrap()
+        else {
+            panic!("missing journal")
+        };
+        assert!(!had_pending);
+        assert_eq!(
+            record.completed_generation,
+            if index < 3 { 0 } else { before + 1 }
+        );
+        assert_eq!(record.completed.program, if index < 3 { "a" } else { "b" });
+    }
 }
 
 #[tokio::test]
