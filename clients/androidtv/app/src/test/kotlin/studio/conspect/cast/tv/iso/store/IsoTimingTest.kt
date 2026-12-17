@@ -18,7 +18,16 @@ class IsoTimingTest {
         r.file.writeText("original")
         val clip = clips.publish(r.id, IsoClipStore.Status.COMPLETE)!!
         val media = MediaTimeline().apply { sample(0); sample(33_333); sample(120_000) }.snapshot()
-        return IsoTiming(clip.id, "camera-1", 30, sensor, media).also { clips.saveTiming(clip, it) }
+        return IsoTiming(clip.id, "camera-1", 30, sensor.summary(), media).also { clips.saveTiming(clip, it) }
+    }
+
+    @Test fun changingBothClockOriginsCannotChangeThePersistedSummary() {
+        val other = sensor.copy(realtime = true, firstNs = 1_000_091, lastNs = 1_000_092,
+            startElapsedNs = 9_000_100, stopElapsedNs = 9_000_110)
+        assertEquals(sensor.summary(), other.summary())
+        val stored = store().timing(take().clipId)!!.sensor
+        assertEquals(1L, stored.spanNs)
+        assertEquals(10L, stored.workerDurationNs)
     }
 
     @Test fun survivesRestartWithoutExportAndDeletesWithMedia() {

@@ -13,6 +13,7 @@ import studio.conspect.cast.tv.iso.camera.IsoResult
 import studio.conspect.cast.tv.iso.camera.LocalIsoRecorder
 import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.iso.store.IsoTiming
+import studio.conspect.cast.tv.iso.store.summary
 import java.io.File
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -247,7 +248,7 @@ internal class IsoController(
                 result.clock?.let { sensor ->
                     try {
                         val media = IsoTiming.scan(clips.playbackFile(clip.id))
-                        clips.saveTiming(clip, IsoTiming(clip.id, current.take.cameraId, 30, sensor, media))
+                        clips.saveTiming(clip, IsoTiming(clip.id, current.take.cameraId, 30, sensor.summary(), media))
                     } catch (_: Exception) {
                         // Missing sidecar means no timing evidence. The MP4 remains unsynchronised.
                     }

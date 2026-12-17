@@ -77,9 +77,9 @@ internal class IsoUiJourney {
             check(timing.clipId == clip.id && timing.cameraId == camera && timing.fps > 0)
             val sensor = timing.sensor
             val media = timing.media
-            check(sensor.stopElapsedNs > sensor.startElapsedNs)
+            check(sensor.workerDurationNs > 0)
             // Compare only intervals, never absolute timestamps across different clock domains.
-            val sensorUs = (sensor.lastNs - sensor.firstNs) / 1000
+            val sensorUs = sensor.spanNs / 1000
             val mediaUs = media.lastUs - media.firstUs
             val durationUs = decoded.substringBefore(',').toLong()
             check(sensor.frames >= 2 && media.frames >= 2 && sensor.regressions == 0L && media.regressions == 0L)

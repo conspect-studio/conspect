@@ -45,9 +45,18 @@ internal class MediaTimeline {
     }
 }
 
+/** Keep only intervals. Neither device clock origin nor a clock-domain claim belongs on disk. */
+internal data class SensorSummary(
+    val spanNs: Long, val workerDurationNs: Long, val frames: Long, val gaps: Long, val regressions: Long,
+)
+
+internal fun SensorClock.summary() = SensorSummary(
+    lastNs - firstNs, stopElapsedNs - startElapsedNs, frames, gaps, regressions,
+)
+
 /** No mapping from sample zero to the first sensor callback is assumed. Private, not an API. */
 internal data class IsoTiming(
-    val clipId: String, val cameraId: String, val fps: Int, val sensor: SensorClock, val media: MediaClock,
+    val clipId: String, val cameraId: String, val fps: Int, val sensor: SensorSummary, val media: MediaClock,
 ) {
     val quality = "DEVICE_UNSYNCHRONISED"
 
@@ -78,7 +87,7 @@ internal data class IsoTiming(
 internal object TimingRecord {
     const val NAME = "timing.v1"
     const val TEMP = "timing.pending"
-    private const val VERSION = 1
+    private const val VERSION = 2
     private const val HASH = 32
     private const val LIMIT = 4096
 
@@ -95,8 +104,7 @@ internal object TimingRecord {
             out.writeInt(timing.fps)
             out.writeUTF(timing.quality)
             with(timing.sensor) {
-                out.writeBoolean(realtime)
-                listOf(firstNs, lastNs, frames, gaps, regressions, startElapsedNs, stopElapsedNs).forEach(out::writeLong)
+                listOf(spanNs, workerDurationNs, frames, gaps, regressions).forEach(out::writeLong)
             }
             with(timing.media) {
                 listOf(firstUs, lastUs, frames, gaps, regressions).forEach(out::writeLong)
@@ -135,8 +143,7 @@ internal object TimingRecord {
             val camera = input.readUTF()
             val fps = input.readInt()
             val quality = input.readUTF()
-            val sensor = SensorClock(input.readBoolean(), input.readLong(), input.readLong(), input.readLong(),
-                input.readLong(), input.readLong(), input.readLong(), input.readLong())
+            val sensor = SensorSummary(input.readLong(), input.readLong(), input.readLong(), input.readLong(), input.readLong())
             val media = MediaClock(input.readLong(), input.readLong(), input.readLong(), input.readLong(), input.readLong(),
                 List(input.readInt().also { check(it in 0..32) }) { PtsBreak(input.readLong(), input.readLong()) })
             val result = IsoTiming(clip.id, camera, fps, sensor, media)
