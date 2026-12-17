@@ -1628,7 +1628,7 @@ fn cleanup_disposable(
     }
     for id in victim_ids {
         if command.deadline <= Instant::now() {
-            return Err(io::Error::from(io::ErrorKind::TimedOut));
+            return Err(cleanup_uncertain(io::Error::from(io::ErrorKind::TimedOut)));
         }
         if let Err(error) = store.remove(&id, &owner, |_| !refs.contains(&id)) {
             return Err(cleanup_uncertain(error));
