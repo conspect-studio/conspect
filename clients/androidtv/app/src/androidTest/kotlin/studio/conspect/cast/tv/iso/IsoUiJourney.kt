@@ -58,9 +58,12 @@ internal class IsoUiJourney {
             }
             stage("record")
             await(IsoActivity::class.java) { activity, views ->
-                activity.secure() && views.filterIsInstance<TextView>().any { view ->
+                val label = views.filterIsInstance<TextView>().singleOrNull { it.text.toString() == "●  Recording" }
+                    ?: return@await false
+                activity.secure() && label.getGlobalVisibleRect(Rect()) && views.filterIsInstance<TextView>().any { view ->
                     val timer = view.text.toString()
-                    timer.startsWith("●  Recording") && (timer.takeLast(2).toIntOrNull() ?: 0) >= 4
+                    view.parent === label.parent && view.getGlobalVisibleRect(Rect()) &&
+                        timer.matches(Regex("00:00:[0-5][0-9]")) && timer.takeLast(2).toInt() >= 4
                 } && views.clickLabel("Stop recording")
             }
             stage("save")
