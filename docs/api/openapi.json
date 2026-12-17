@@ -609,7 +609,7 @@
           "patch"
         ],
         "summary": "Submit a reviewed hot return. An acceptance is queued, not delivery.",
-        "operationId": "apply",
+        "operationId": "apply_formatted_return",
         "parameters": [
           {
             "name": "If-Match",
@@ -730,7 +730,7 @@
           "patch"
         ],
         "summary": "Inspect a delayed video-only return into an empty routed wall cell. No take or reservation.",
-        "operationId": "plan",
+        "operationId": "plan_formatted_return",
         "requestBody": {
           "content": {
             "application/json": {
@@ -781,7 +781,7 @@
           "patch"
         ],
         "summary": "Read a temporary return submitted by this key.",
-        "operationId": "status",
+        "operationId": "formatted_return_status",
         "parameters": [
           {
             "name": "id",
@@ -830,7 +830,7 @@
           "patch"
         ],
         "summary": "Release the lease. Previous encoded pictures and in-flight packets are not flushed.",
-        "operationId": "cancel",
+        "operationId": "cancel_formatted_return",
         "parameters": [
           {
             "name": "id",

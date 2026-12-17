@@ -165,7 +165,7 @@ async fn prepare(
 }
 
 /// Inspect a delayed video-only return into an empty routed wall cell. No take or reservation.
-#[cfg_attr(feature="openapi",utoipa::path(post,path="/api/v1/buses/returns/plan",tag="patch",request_body=ReturnPatch,responses(
+#[cfg_attr(feature="openapi",utoipa::path(post,path="/api/v1/buses/returns/plan",operation_id="plan_formatted_return",tag="patch",request_body=ReturnPatch,responses(
     (status=200,description="Observed pre-encode input and detached history cost",body=ReturnPlan),
     (status=403,description="Missing output or transitive source grant",body=crate::problem::Problem),
     (status=422,description="Unavailable return or incompatible wall",body=crate::problem::Problem)
@@ -198,7 +198,7 @@ fn operator(p: &Principal) -> ControlResult<()> {
 }
 
 /// Submit a reviewed hot return. An acceptance is queued, not delivery.
-#[cfg_attr(feature="openapi",utoipa::path(post,path="/api/v1/buses/returns",tag="patch",request_body=ReturnPatch,
+#[cfg_attr(feature="openapi",utoipa::path(post,path="/api/v1/buses/returns",operation_id="apply_formatted_return",tag="patch",request_body=ReturnPatch,
     params(("If-Match"=String,Header,description="Quoted review from the plan"),("Idempotency-Key"=String,Header,description="Unique submission key; retries retained five minutes after release")),responses(
     (status=202,description="Queued or replayed operation",body=ReturnStatus),
     (status=403,description="Requires unrestricted operator",body=crate::problem::Problem),
@@ -295,7 +295,7 @@ fn operation(
 }
 
 /// Read a temporary return submitted by this key.
-#[cfg_attr(feature="openapi",utoipa::path(get,path="/api/v1/buses/returns/{id}",tag="patch",params(("id"=String,Path)),responses(
+#[cfg_attr(feature="openapi",utoipa::path(get,path="/api/v1/buses/returns/{id}",operation_id="formatted_return_status",tag="patch",params(("id"=String,Path)),responses(
     (status=200,description="Current operation",body=ReturnStatus),
     (status=403,description="Requires unrestricted operator",body=crate::problem::Problem),
     (status=404,description="No such operation for this key",body=crate::problem::Problem)
@@ -309,7 +309,7 @@ pub(crate) async fn status(
 }
 
 /// Release the lease. Previous encoded pictures and in-flight packets are not flushed.
-#[cfg_attr(feature="openapi",utoipa::path(delete,path="/api/v1/buses/returns/{id}",tag="patch",params(("id"=String,Path)),responses(
+#[cfg_attr(feature="openapi",utoipa::path(delete,path="/api/v1/buses/returns/{id}",operation_id="cancel_formatted_return",tag="patch",params(("id"=String,Path)),responses(
     (status=200,description="Released operation",body=ReturnStatus),
     (status=403,description="Requires unrestricted operator",body=crate::problem::Problem),
     (status=404,description="No such operation for this key",body=crate::problem::Problem)

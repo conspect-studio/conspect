@@ -14,6 +14,26 @@ use axum::http::{header, StatusCode};
 use support::{body_json, harness, send, ADMIN_TOKEN, VIEWER_TOKEN};
 
 #[test]
+fn generated_client_operation_names_are_unique_across_route_modules() {
+    use multiview_control::openapi::ApiDoc;
+    use utoipa::OpenApi;
+    let doc = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI serializes");
+    let mut names = std::collections::BTreeMap::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            if let Some(id) = operation["operationId"].as_str() {
+                let previous = names.insert(id, (method, path));
+                assert!(
+                    previous.is_none(),
+                    "{id} duplicates {previous:?} at {method} {path}"
+                );
+            }
+        }
+    }
+    assert!(names.contains_key("cancel_formatted_return"));
+}
+
+#[test]
 fn openapi_document_builds_as_3_1_and_lists_routes() {
     use multiview_control::openapi::ApiDoc;
     use utoipa::OpenApi;

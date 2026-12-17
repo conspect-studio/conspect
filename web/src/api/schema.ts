@@ -181,7 +181,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Submit a reviewed hot return. An acceptance is queued, not delivery. */
-        post: operations["apply"];
+        post: operations["apply_formatted_return"];
         delete?: never;
         options?: never;
         head?: never;
@@ -198,7 +198,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Inspect a delayed video-only return into an empty routed wall cell. No take or reservation. */
-        post: operations["plan"];
+        post: operations["plan_formatted_return"];
         delete?: never;
         options?: never;
         head?: never;
@@ -213,11 +213,11 @@ export interface paths {
             cookie?: never;
         };
         /** Read a temporary return submitted by this key. */
-        get: operations["status"];
+        get: operations["formatted_return_status"];
         put?: never;
         post?: never;
         /** Release the lease. Previous encoded pictures and in-flight packets are not flushed. */
-        delete: operations["cancel"];
+        delete: operations["cancel_formatted_return"];
         options?: never;
         head?: never;
         patch?: never;
@@ -12156,7 +12156,7 @@ export interface operations {
             };
         };
     };
-    apply: {
+    apply_formatted_return: {
         parameters: {
             query?: never;
             header: {
@@ -12248,7 +12248,7 @@ export interface operations {
             };
         };
     };
-    plan: {
+    plan_formatted_return: {
         parameters: {
             query?: never;
             header?: never;
@@ -12290,7 +12290,7 @@ export interface operations {
             };
         };
     };
-    status: {
+    formatted_return_status: {
         parameters: {
             query?: never;
             header?: never;
@@ -12330,7 +12330,7 @@ export interface operations {
             };
         };
     };
-    cancel: {
+    cancel_formatted_return: {
         parameters: {
             query?: never;
             header?: never;
