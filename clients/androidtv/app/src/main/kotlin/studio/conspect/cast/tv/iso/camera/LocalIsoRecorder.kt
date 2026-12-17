@@ -6,6 +6,7 @@ import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.PackageManager.PERMISSION_GRANTED
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -24,22 +25,55 @@ import android.view.Surface
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 
+internal fun <T : Any> captureTargets(preview: T?, output: File?, prepare: (File) -> T): List<T> =
+    if (output == null) listOf(requireNotNull(preview)) else listOfNotNull(prepare(output), preview)
+
+/**
+ * Explicit foreground preview only. No recording consent, file or audio source. Caller owns
+ * the 1280x720 TextureView surface until main-thread onFinished. For handoff, stop and wait
+ * for STOPPED before acting on a separate, still-current local Record request.
+ */
+class LocalIsoPreview private constructor(private val camera: CameraRun) {
+    companion object {
+        fun startFromLocalAction(
+            context: Context,
+            cameraId: String,
+            preview: Surface,
+            isForeground: () -> Boolean,
+            onStarted: () -> Unit = {},
+            onFinished: (IsoReason) -> Unit,
+        ): LocalIsoPreview = LocalIsoPreview(
+            CameraRun(context.applicationContext, cameraId, null, isForeground, false, preview, onStarted) {
+                reason, _ -> onFinished(reason)
+            }.apply { begin() },
+        )
+    }
+
+    fun stop() = camera.stop()
+    fun cancel() = camera.cancel()
+    fun foregroundLost() = camera.foregroundLost()
+    fun permissionsChanged() = camera.permissionsChanged()
+}
+
 /**
  * One foreground-only, record-only take. Caller reserves an exclusive empty private MP4 and
  * owns validation, recovery and retention (including cancellation). Callbacks run on main.
  * Supply a thread-safe foreground flag for the consenting activity, not process visibility.
  * Signal foregroundLost immediately on pause/lock/PiP; periodic checks are a backstop only.
  */
-class LocalIsoRecorder private constructor(
-    private val context: Context,
-    private val cameraId: String,
-    private val output: File,
-    private val isForeground: () -> Boolean,
-    private val microphone: Boolean,
-    onStarted: () -> Unit,
-    onFinished: (IsoResult) -> Unit,
-) {
+class LocalIsoRecorder private constructor(private val camera: CameraRun) {
     companion object {
+        // Preserve the original positional callback signature.
+        fun startFromLocalAction(
+            context: Context,
+            cameraId: String,
+            output: File,
+            isForeground: () -> Boolean,
+            microphone: Boolean,
+            onStarted: () -> Unit,
+            onFinished: (IsoResult) -> Unit,
+        ) = startFromLocalAction(context, cameraId, output, isForeground, microphone, onStarted, null, onFinished)
+
         /** Invoke only from an explicit local Record action after the app's consent flow. */
         fun startFromLocalAction(
             context: Context,
@@ -48,17 +82,38 @@ class LocalIsoRecorder private constructor(
             isForeground: () -> Boolean,
             microphone: Boolean = false,
             onStarted: () -> Unit = {},
+            preview: Surface? = null,
             onFinished: (IsoResult) -> Unit,
         ): LocalIsoRecorder = LocalIsoRecorder(
-            context.applicationContext, cameraId, output, isForeground, microphone, onStarted, onFinished,
-        ).apply {
-            // Do not redeem a background or denied action if access changes before dispatch.
-            val initial = denied()
-            worker.post {
-                if (initial != null) take.end(initial) else {
-                    worker.postDelayed(watch, 250)
-                    take.begin()
-                }
+            CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, onStarted) {
+                reason, finalized -> onFinished(IsoResult(output, reason, finalized))
+            }.apply { begin() },
+        )
+    }
+
+    fun stop() = camera.stop()
+    fun cancel() = camera.cancel()
+    fun foregroundLost() = camera.foregroundLost()
+    fun permissionsChanged() = camera.permissionsChanged()
+}
+
+private class CameraRun(
+    private val context: Context,
+    private val cameraId: String,
+    private val output: File?,
+    private val isForeground: () -> Boolean,
+    private val microphone: Boolean,
+    private val preview: Surface?,
+    onStarted: () -> Unit,
+    onFinished: (IsoReason, Boolean) -> Unit,
+) {
+    fun begin() {
+        // Do not redeem a background or denied action if access changes before dispatch.
+        val initial = denied()
+        worker.post {
+            if (initial != null) take.end(initial) else {
+                worker.postDelayed(watch, 250)
+                take.begin()
             }
         }
     }
@@ -73,7 +128,7 @@ class LocalIsoRecorder private constructor(
         finished = { reason, finalized ->
             requested.compareAndSet(null, reason)
             thread.quitSafely()
-            main.post { onFinished(IsoResult(output, reason, finalized)) }
+            main.post { onFinished(reason, finalized) }
         },
     )
     private val watch = object : Runnable {
@@ -93,7 +148,7 @@ class LocalIsoRecorder private constructor(
     }
 
     private fun denied(): IsoReason? = requested.get() ?: try {
-        blocked(
+        if (preview?.isValid == false) IsoReason.ERROR else blocked(
             isForeground() && context.getSystemService(PowerManager::class.java)?.isInteractive == true &&
                 context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false,
             context.checkSelfPermission(CAMERA) == PERMISSION_GRANTED,
@@ -109,6 +164,7 @@ class LocalIsoRecorder private constructor(
         private var session: CameraCaptureSession? = null
         private var recorder: MediaRecorder? = null
         private var surface: Surface? = null
+        private var targets = emptyList<Surface>()
         private var orientation = 0
         private val size = Size(1280, 720)
         private val fps = Range(30, 30)
@@ -128,7 +184,7 @@ class LocalIsoRecorder private constructor(
 
         private val sessionCallback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(value: CameraCaptureSession) {
-                if (recorder == null) {
+                if (targets.isEmpty()) {
                     value.close()
                     return
                 }
@@ -144,15 +200,17 @@ class LocalIsoRecorder private constructor(
         // The guard checks current runtime grants again immediately before every sensor operation.
         @SuppressLint("MissingPermission")
         override fun open() {
-            val path = output.canonicalFile
-            require(path.extension == "mp4" && path.isFile && path.length() == 0L)
-            require(listOf(context.noBackupFilesDir, context.filesDir).any {
-                path.path.startsWith(it.canonicalPath + File.separator)
-            })
+            output?.canonicalFile?.let { path ->
+                require(path.extension == "mp4" && path.isFile && path.length() == 0L)
+                require(listOf(context.noBackupFilesDir, context.filesDir).any {
+                    path.path.startsWith(it.canonicalPath + File.separator)
+                })
+            }
             val manager = checkNotNull(context.getSystemService(CameraManager::class.java))
             val info = manager.getCameraCharacteristics(cameraId)
             val map = checkNotNull(info[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP])
-            require(map.getOutputSizes(MediaRecorder::class.java)?.contains(size) == true)
+            if (output != null) require(map.getOutputSizes(MediaRecorder::class.java)?.contains(size) == true)
+            if (preview != null) require(map.getOutputSizes(SurfaceTexture::class.java)?.contains(size) == true)
             require(info[CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]?.contains(fps) == true)
             orientation = checkNotNull(info[CameraCharacteristics.SENSOR_ORIENTATION])
             check(denied() == null)
@@ -161,6 +219,13 @@ class LocalIsoRecorder private constructor(
 
         @Suppress("DEPRECATION") // Camera2 list/Handler and MediaRecorder() for API 23.
         override fun configure() {
+            targets = captureTargets(preview, output, ::prepareRecorder)
+            check(denied() == null)
+            device.createCaptureSession(targets, sessionCallback, worker)
+        }
+
+        @Suppress("DEPRECATION")
+        private fun prepareRecorder(output: File): Surface {
             val media = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
             recorder = media
             media.setOnErrorListener { _, _, _ -> request(IsoReason.ERROR) }
@@ -189,32 +254,31 @@ class LocalIsoRecorder private constructor(
                 check(denied() == null)
                 media.prepare()
             }
-            val target = media.surface
-            surface = target
-            check(denied() == null)
-            device.createCaptureSession(listOf(target), sessionCallback, worker)
+            return media.surface.also { surface = it }
         }
 
         override fun start() {
-            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                addTarget(checkNotNull(surface))
+            val template = if (output == null) CameraDevice.TEMPLATE_PREVIEW else CameraDevice.TEMPLATE_RECORD
+            val request = device.createCaptureRequest(template).apply {
+                targets.forEach { addTarget(it) }
                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
             }.build()
             check(denied() == null)
             checkNotNull(session).setRepeatingRequest(request, null, worker)
             check(denied() == null)
-            checkNotNull(recorder).start()
+            if (output != null) checkNotNull(recorder).start()
         }
 
         override fun stop() {
             try {
                 session?.stopRepeating()
             } finally {
-                checkNotNull(recorder).stop()
+                recorder?.stop()
             }
         }
 
         override fun release() {
+            targets = emptyList()
             val media = recorder
             recorder = null
             try {
