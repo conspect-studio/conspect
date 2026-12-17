@@ -30,7 +30,7 @@ browser-integration = []
 # (RequestResolver::accept_with_frame, FrameStream, poll_accept_request_stream)
 # the WebTransport routing needs; pinned exactly because it is unstable API.
 h3 = { version = "=0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
-h3-datagram = "=0.0.3"
+h3-datagram = "=0.0.2"
 # The QUIC stack the vendored MoQ server and the front door already use
 # (MIT OR Apache-2.0). `rustls` for QuicServerConfig; no crypto provider is
 # selected by this crate (`ring` only for noq-proto's own initial keys, as
