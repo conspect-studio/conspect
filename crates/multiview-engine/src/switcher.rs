@@ -103,6 +103,12 @@ pub struct SwitcherState {
 }
 
 impl SwitcherState {
+    /// Read the current durable bus selections.
+    #[must_use]
+    pub fn buses(&self) -> (&SourceRef, &SourceRef) {
+        (&self.program, &self.preview)
+    }
+
     /// Build one M/E with a background take armed and flip-flop enabled.
     /// `keys_on_air` gives the number of upstream keys and their starting
     /// states; at most [`MAX_KEYS`] are kept (the config refuses more).

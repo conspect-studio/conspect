@@ -142,6 +142,7 @@ where
         preview,
         switcher,
         switcher_leases,
+        None,
         whep,
         whip,
         whep_output,
@@ -177,6 +178,7 @@ pub async fn bind_and_serve_with_moq<F>(
     preview: SharedPreview,
     switcher: Option<multiview_engine::switcher_control::SwitcherControl>,
     switcher_leases: Option<Arc<multiview_control::source_demand::SwitcherPreviewLeases>>,
+    switcher_restart: Option<Arc<multiview_control::switcher_restart::SwitcherRestartCoordinator>>,
     // The WHEP focus transport (ADR-P006), already cap-decorated. `None` keeps
     // the default `NoWhep` (a pure build sheds every focus to the JPEG ladder).
     whep: Option<multiview_control::SharedWhep>,
@@ -387,6 +389,9 @@ where
     }
     if let Some(switcher) = switcher {
         state = state.with_switcher(switcher);
+        if let Some(restart) = switcher_restart {
+            state = state.with_switcher_restart(restart);
+        }
         // Stored layouts as M/E sources (#307): installed by the run only
         // when a switcher is attached.
         #[cfg(feature = "ffmpeg")]

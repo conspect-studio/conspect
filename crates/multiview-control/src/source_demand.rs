@@ -253,6 +253,17 @@ impl SwitcherPreviewLeases {
     /// Minimum age before resource reconciliation.
     pub const RECONCILE_FLOOR: std::time::Duration = std::time::Duration::from_millis(250);
 
+    /// Keep the restored Program source warm until the applied bus moves.
+    pub fn seed_program(&self, source: String, lease: SwitcherPreviewLease) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.closed {
+            state.current_program = Some((source, lease));
+        }
+    }
+
     /// Seed a new owner's initial demand. A detached owner cannot reopen.
     pub fn seed(&self, lease: SwitcherPreviewLease) {
         let mut state = self

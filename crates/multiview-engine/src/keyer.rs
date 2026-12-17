@@ -1022,6 +1022,8 @@ impl OpSink<'_> {
 fn refuse(outcomes: &EventStream<SwitcherOutcome>, operation_id: String, tick: u64, reason: &str) {
     outcomes.publish(SwitcherOutcome {
         operation_id,
+        generation: None,
+        buses: None,
         tick,
         completed: false,
         error: Some(reason.to_owned()),

@@ -613,6 +613,7 @@ struct ControlPlaneWiring {
     program_slot: multiview_cli::preview::ProgramSlot,
     switcher_preview: Option<multiview_cli::preview::ProgramSlot>,
     switcher: Option<multiview_engine::switcher_control::SwitcherControl>,
+    switcher_restart: Option<Arc<multiview_control::switcher_restart::SwitcherRestartCoordinator>>,
     switcher_leases: Option<Arc<multiview_control::source_demand::SwitcherPreviewLeases>>,
     /// The per-source last-good stores (the preview provider's initial map).
     stores: std::collections::HashMap<String, Arc<multiview_framestore::TileStore<Nv12Image>>>,
@@ -790,6 +791,7 @@ async fn serve_control_plane(
         switcher_preview,
         switcher,
         switcher_leases,
+        switcher_restart,
         stores,
         registry,
         ingest,
@@ -950,6 +952,7 @@ async fn serve_control_plane(
         provider,
         switcher,
         switcher_leases,
+        switcher_restart,
         whep,
         whip,
         whep_output,
@@ -1030,13 +1033,13 @@ fn start_config_watch(
 /// silently copying Program. Returns `None` when the document declares no M/E
 /// (the legacy one-canvas run path, byte-identical to today).
 #[cfg(feature = "ffmpeg")]
-fn attach_run_switcher(
+async fn attach_run_switcher(
     pipeline: &mut multiview_cli::pipeline::Pipeline,
     demand: Option<multiview_control::SharedSourceDemand>,
     publisher: &Arc<EnginePublisher<EngineStateSnapshot, Event>>,
     stop: &StopSignal,
 ) -> anyhow::Result<Option<multiview_cli::switcher_runtime::FirstSliceSwitcher>> {
-    let Some(attached) = multiview_cli::switcher_runtime::attach_first_slice(pipeline, demand)?
+    let Some(attached) = multiview_cli::switcher_runtime::attach_run(pipeline, demand).await?
     else {
         return Ok(None);
     };
@@ -1249,7 +1252,9 @@ async fn run_pipeline_until_ctrl_c(
             multiview_cli::source_demand::installed_control_demand(),
             &publisher,
             &stop,
-        )? {
+        )
+        .await?
+        {
             // Stored layouts as M/E sources (#307): only with a switcher.
             multiview_cli::me_layouts::install_me_layouts(Some(pipeline.me_layouts()));
             lease_cleanup.0 = Some(Arc::clone(&attached.leases));
@@ -1272,6 +1277,7 @@ async fn run_pipeline_until_ctrl_c(
                 switcher_preview: switcher_preview_slot.clone(),
                 switcher: pipeline.switcher_control(),
                 switcher_leases: switcher_leases.clone(),
+                switcher_restart: attached_switcher.as_ref().and_then(|a| a.restart.clone()),
                 stores: pipeline.preview_stores(),
                 registry: pipeline.stop_registry(),
                 // The real decoded-ingest spawner (ADR-W018 level 2):
@@ -1349,7 +1355,7 @@ async fn run_pipeline_until_ctrl_c(
     // skipped honestly (the configured PVW source is warmed by whoever selects
     // it, which in this run means nobody).
     if !switcher_attached {
-        attached_switcher = attach_run_switcher(&mut pipeline, None, &publisher, &stop)?;
+        attached_switcher = attach_run_switcher(&mut pipeline, None, &publisher, &stop).await?;
     }
 
     let stop_for_signal = stop.clone();
@@ -1821,6 +1827,7 @@ async fn run_software_until_ctrl_c(
                 switcher_preview: None,
                 switcher: None,
                 switcher_leases: None,
+                switcher_restart: None,
                 stores: engine.preview_stores(),
                 registry: engine.stop_registry(),
                 // The software engine has no decoder: no ingest spawner, so

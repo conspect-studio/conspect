@@ -76,19 +76,16 @@ pub const TAKE_PRIME_DEADLINE_TICKS: u64 = 50;
 pub const KEYER_SET_DEADLINE_TICKS: u64 = TAKE_PRIME_DEADLINE_TICKS;
 
 /// Typed refusal: the incoming source had no fresh frame before the deadline.
-pub const REFUSE_NO_FRESH_FRAME: &str =
-    "incoming source was not primed with a fresh frame before the bounded take deadline; Program is unchanged";
+pub const REFUSE_NO_FRESH_FRAME: &str = "incoming source was not primed with a fresh frame before the bounded take deadline; Program is unchanged";
 /// Typed refusal: the AUTO's incoming source lost its fresh frame before the
 /// terminal tick (review SW2-02). Program keeps the outgoing source.
-pub const REFUSE_LOST_DURING_AUTO: &str =
-    "incoming source lost its fresh frame during AUTO; the take was aborted and Program kept the outgoing source";
+pub const REFUSE_LOST_DURING_AUTO: &str = "incoming source lost its fresh frame during AUTO; the take was aborted and Program kept the outgoing source";
 /// Typed refusal: Preview already carries the Program source (#247).
 pub const REFUSE_SAME_SOURCE: &str =
     "preview and program carry the same source; select a different preview source";
 
 /// Typed refusal: a patch member targets the input on PGM under `protect`.
-pub const REFUSE_ON_AIR_PROTECTED: &str =
-    "on-air-protected: the patch re-patches the input on Program; retry with on_air=allow to cut Program";
+pub const REFUSE_ON_AIR_PROTECTED: &str = "on-air-protected: the patch re-patches the input on Program; retry with on_air=allow to cut Program";
 /// Typed refusal: a patch member targets the PGM or PVW input during an AUTO.
 pub const REFUSE_PATCH_DURING_AUTO: &str =
     "on-air-protected: the patch targets the Program or Preview input while an AUTO is in flight";
@@ -106,6 +103,18 @@ pub fn is_rendered_transition(descriptor: &TransitionDescriptor) -> bool {
 }
 
 impl SwitcherVerb {
+    fn mutates_buses(&self) -> bool {
+        match self {
+            Self::Bound(bound) => bound.verb.mutates_buses(),
+            Self::SelectPreview(_)
+            | Self::SelectProgram(_)
+            | Self::Cut
+            | Self::Auto(_)
+            | Self::AutoExpecting { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Is this an AUTO, bound to a selection or not?
     #[must_use]
     pub fn is_auto(&self) -> bool {
@@ -125,8 +134,7 @@ pub const REFUSE_UNKNOWN_INPUT: &str = "unknown-slot: the input is not declared 
 /// authorized. Either a queued select, re-patch or stored-layout body edit
 /// landed in between (#307 review A1), or an AUTO's transition selection
 /// changed between its admission and the tick (ADR-0112 §5, review SA-2).
-pub const REFUSE_SELECTION_CHANGED: &str =
-    "selection-changed: the Preview, input or transition selection changed after this operation was authorized; re-plan";
+pub const REFUSE_SELECTION_CHANGED: &str = "selection-changed: the Preview, input or transition selection changed after this operation was authorized; re-plan";
 
 /// What a command was authorized against (#307 review A1), checked at the
 /// tick it is applied (and again when a held take is replayed). `None`
@@ -340,6 +348,8 @@ struct ArmedSet {
 pub struct SwitcherCommand {
     /// Stable operation identifier returned by the 202 response.
     pub operation_id: String,
+    /// Durable intent generation; `None` preserves volatile legacy commands.
+    pub generation: Option<u64>,
     /// The scene generation validated at API admission. Rechecked at the tick.
     pub scene_version: u64,
     /// The operator action.
@@ -348,16 +358,32 @@ pub struct SwitcherCommand {
     pub expect: Option<SelectionGuard>,
 }
 
+/// Private bounded-mailbox envelope; durable terminal ownership never clones
+/// with the public operation command.
+#[derive(Debug)]
+struct SwitcherEnvelope {
+    command: SwitcherCommand,
+    terminal: Option<tokio::sync::oneshot::Sender<SwitcherOutcome>>,
+}
+
 impl SwitcherCommand {
     /// An unguarded command (`expect: None`).
     #[must_use]
     pub fn new(operation_id: impl Into<String>, scene_version: u64, verb: SwitcherVerb) -> Self {
         Self {
             operation_id: operation_id.into(),
+            generation: None,
             scene_version,
             verb,
             expect: None,
         }
+    }
+
+    /// Attach the durable generation assigned before mailbox admission.
+    #[must_use]
+    pub fn with_generation(mut self, generation: u64) -> Self {
+        self.generation = Some(generation);
+        self
     }
 }
 
@@ -402,6 +428,10 @@ pub struct SwitcherSnapshot {
 pub struct SwitcherOutcome {
     /// Operation identifier correlated with the accepted 202.
     pub operation_id: String,
+    /// Durable intent generation, when the command was restart-persisted.
+    pub generation: Option<u64>,
+    /// Exact bus pair owned by the driver at the terminal outcome tick.
+    pub buses: Option<(SourceRef, SourceRef)>,
     /// Exact tick on which the engine applied or rejected the command.
     pub tick: u64,
     /// `true` means the operation reached its terminal applied frame, not merely armed.
@@ -413,9 +443,11 @@ pub struct SwitcherOutcome {
 /// A cloneable control-plane handle; it cannot mutate the machine directly.
 #[derive(Debug, Clone)]
 pub struct SwitcherControl {
-    tx: mpsc::Sender<SwitcherCommand>,
+    tx: mpsc::Sender<SwitcherEnvelope>,
     /// Queue slots reserved by durable admission before disk commit.
     admission: Arc<AdmissionSlots>,
+    durable_only: Arc<std::sync::atomic::AtomicBool>,
+    durable_generation: Arc<std::sync::atomic::AtomicU64>,
     snapshots: LatestState<SwitcherSnapshot>,
     outcomes: EventStream<SwitcherOutcome>,
     scenes: LatestState<ScenePair>,
@@ -516,6 +548,8 @@ impl SwitcherControl {
             admission: Arc::new(AdmissionSlots {
                 state: std::sync::Mutex::new(AdmissionState::default()),
             }),
+            durable_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            durable_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             snapshots,
             outcomes,
             scenes: LatestState::new(),
@@ -536,6 +570,9 @@ impl SwitcherControl {
             machine,
             snapshots: handle.snapshots.clone(),
             outcomes: handle.outcomes.clone(),
+            terminal_senders: HashMap::new(),
+            last_generation: 0,
+            generation_seeded: false,
             scenes: handle.scenes.clone(),
             readiness: handle.readiness.clone(),
             applied_tick: Arc::clone(&handle.applied_tick),
@@ -595,9 +632,18 @@ impl SwitcherControl {
         if occupied.saturating_add(state.reserved.len()) >= SWITCHER_ADMISSION_CAPACITY {
             return Err(command);
         }
+        if command.generation.is_some()
+            || (self.durable_only.load(std::sync::atomic::Ordering::Acquire)
+                && command.verb.mutates_buses())
+        {
+            return Err(command);
+        }
         self.tx
-            .try_send(command)
-            .map_err(tokio::sync::mpsc::error::TrySendError::into_inner)
+            .try_send(SwitcherEnvelope {
+                command,
+                terminal: None,
+            })
+            .map_err(|error| error.into_inner().command)
     }
 
     /// Reserve a queue slot before durable storage work. This method is
@@ -620,6 +666,37 @@ impl SwitcherControl {
         })
     }
 
+    /// Require generation-bearing commands for any subsequent mutation.
+    /// Configured once before publishing this handle to external routes.
+    /// Seed the bus-pair generation restored before output startup. Call once
+    /// before exposing this handle to routes; later durable submissions must
+    /// strictly advance the generation.
+    pub fn seed_durable_generation(&self, generation: u64) -> Result<(), ()> {
+        if self.durable_only.load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .durable_generation
+                .compare_exchange(
+                    0,
+                    generation,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+        {
+            return Err(());
+        }
+        self.durable_only
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// Enable durable-mode mutation guards when no persisted generation
+    /// exists yet (fresh store startup).
+    pub fn require_durable_commands(&self) {
+        self.durable_only
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Submit with a pre-reserved durable slot so concurrent admissions cannot
     /// consume capacity promised to a durable command.
     #[allow(clippy::result_large_err)]
@@ -628,7 +705,12 @@ impl SwitcherControl {
         permit: SwitcherPermit,
         command: SwitcherCommand,
     ) -> Result<(), SwitcherCommand> {
-        if permit.operation_id != command.operation_id {
+        if !Arc::ptr_eq(&permit.slots, &self.admission)
+            || command.generation.is_some()
+            || (self.durable_only.load(std::sync::atomic::Ordering::Acquire)
+                && command.verb.mutates_buses())
+            || permit.operation_id != command.operation_id
+        {
             return Err(command);
         }
         let mut state = match self.admission.state.lock() {
@@ -638,7 +720,10 @@ impl SwitcherControl {
         if !state.reserved.remove(&permit.operation_id) {
             return Err(command);
         }
-        match self.tx.try_send(command) {
+        match self.tx.try_send(SwitcherEnvelope {
+            command,
+            terminal: None,
+        }) {
             Ok(()) => {
                 drop(state);
                 drop(permit);
@@ -647,7 +732,57 @@ impl SwitcherControl {
             Err(error) => {
                 state.reserved.insert(permit.operation_id.clone());
                 drop(state);
-                Err(error.into_inner())
+                Err(error.into_inner().command)
+            }
+        }
+    }
+
+    /// Durable-only reserved submission. Missing terminal delivery capability
+    /// is refused before consuming the permit or touching the mailbox.
+    pub fn try_send_durable_reserved(
+        &self,
+        permit: SwitcherPermit,
+        command: SwitcherCommand,
+    ) -> Result<tokio::sync::oneshot::Receiver<SwitcherOutcome>, SwitcherCommand> {
+        if !Arc::ptr_eq(&permit.slots, &self.admission)
+            || command.generation.is_none()
+            || !command.verb.mutates_buses()
+            || !self.durable_only.load(std::sync::atomic::Ordering::Acquire)
+            || permit.operation_id != command.operation_id
+        {
+            return Err(command);
+        }
+        let generation = command.generation.unwrap_or_default();
+        let mut state = match self.admission.state.lock() {
+            Ok(state) => state,
+            Err(_) => return Err(command),
+        };
+        if !state.reserved.remove(&permit.operation_id) {
+            return Err(command);
+        }
+        let last_generation = self
+            .durable_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if generation <= last_generation {
+            state.reserved.insert(permit.operation_id.clone());
+            return Err(command);
+        }
+        let (terminal, receiver) = tokio::sync::oneshot::channel();
+        match self.tx.try_send(SwitcherEnvelope {
+            command,
+            terminal: Some(terminal),
+        }) {
+            Ok(()) => {
+                self.durable_generation
+                    .store(generation, std::sync::atomic::Ordering::Release);
+                drop(state);
+                drop(permit);
+                Ok(receiver)
+            }
+            Err(error) => {
+                state.reserved.insert(permit.operation_id.clone());
+                drop(state);
+                Err(error.into_inner().command)
             }
         }
     }
@@ -872,10 +1007,13 @@ impl SwitcherControl {
 /// Sole output-clock owner of the M/E state; do not share with REST handlers.
 #[derive(Debug)]
 pub struct SwitcherTickDriver {
-    rx: mpsc::Receiver<SwitcherCommand>,
+    rx: mpsc::Receiver<SwitcherEnvelope>,
     machine: SwitcherState,
     snapshots: LatestState<SwitcherSnapshot>,
     outcomes: EventStream<SwitcherOutcome>,
+    terminal_senders: HashMap<(String, u64), tokio::sync::oneshot::Sender<SwitcherOutcome>>,
+    last_generation: u64,
+    generation_seeded: bool,
     scenes: LatestState<ScenePair>,
     active_auto: Option<String>,
     active_auto_scenes: Option<Arc<ScenePair>>,
@@ -953,6 +1091,17 @@ struct Staged {
 }
 
 impl SwitcherTickDriver {
+    /// Seed the output-clock driver's stale-generation floor before its first
+    /// drain. This mutates only the driver, never shared tick state.
+    pub fn seed_durable_generation(&mut self, generation: u64) -> Result<(), ()> {
+        if self.generation_seeded || self.last_tick != 0 {
+            return Err(());
+        }
+        self.last_generation = generation;
+        self.generation_seeded = true;
+        Ok(())
+    }
+
     /// Install the admitted downstream keyers before the clock starts (like
     /// [`Self::set_inputs`]). Build them with [`crate::keyer::admit`].
     pub fn set_keyers(&mut self, mut keyers: KeyerRuntime) {
@@ -1791,9 +1940,37 @@ impl SwitcherTickDriver {
             }
         }
         for _ in 0..MAX_COMMANDS_PER_TICK {
-            let Ok(command) = self.rx.try_recv() else {
+            let Ok(envelope) = self.rx.try_recv() else {
                 break;
             };
+            let command = envelope.command;
+            if let Some(sender) = envelope.terminal {
+                if let Some(generation) = command.generation {
+                    if generation <= self.last_generation {
+                        self.terminal_senders
+                            .insert((command.operation_id.clone(), generation), sender);
+                        self.publish_outcome(
+                            command.operation_id.clone(),
+                            tick.index,
+                            false,
+                            Some("stale-generation".into()),
+                        );
+                        continue;
+                    }
+                    self.last_generation = generation;
+                    self.generation_seeded = true;
+                    self.terminal_senders
+                        .insert((command.operation_id.clone(), generation), sender);
+                } else {
+                    self.publish_outcome(
+                        command.operation_id.clone(),
+                        tick.index,
+                        false,
+                        Some("durable-generation-missing".into()),
+                    );
+                    continue;
+                }
+            }
             // Review AUTHZ-1/-2: a bound verb is applied only against the
             // arm set and keyer definitions it was authorized for.
             self.drain_bound = Bound::default();
@@ -1828,6 +2005,7 @@ impl SwitcherTickDriver {
                     self.drain_bound = versions;
                     SwitcherCommand {
                         operation_id: command.operation_id,
+                        generation: command.generation,
                         scene_version: command.scene_version,
                         verb,
                         // The selection guard (#307) rides the outer
@@ -2501,18 +2679,32 @@ impl SwitcherTickDriver {
     }
 
     fn publish_outcome(
-        &self,
+        &mut self,
         operation_id: String,
         tick: u64,
         completed: bool,
         error: Option<String>,
     ) {
-        self.outcomes.publish(SwitcherOutcome {
+        let generation = self
+            .terminal_senders
+            .keys()
+            .find(|(id, _)| id == &operation_id)
+            .map(|(_, generation)| *generation);
+        let sender =
+            generation.and_then(|g| self.terminal_senders.remove(&(operation_id.clone(), g)));
+        let (program, preview) = self.machine.buses();
+        let outcome = SwitcherOutcome {
             operation_id,
+            generation,
+            buses: Some((program.clone(), preview.clone())),
             tick,
             completed,
             error,
-        });
+        };
+        if let Some(sender) = sender {
+            let _ = sender.send(outcome.clone());
+        }
+        self.outcomes.publish(outcome);
     }
 }
 
@@ -2575,6 +2767,9 @@ mod tests {
 
     impl Rig {
         fn new(inputs: bool) -> Self {
+            Self::seeded(inputs, None)
+        }
+        fn seeded(inputs: bool, baseline: Option<u64>) -> Self {
             let (program, preview) = if inputs {
                 (SourceRef::input(1), SourceRef::input(2))
             } else {
@@ -2582,6 +2777,10 @@ mod tests {
             };
             let (handle, mut driver) =
                 SwitcherControl::new(SwitcherState::new(program, preview, vec![]));
+            if let Some(floor) = baseline {
+                driver.seed_durable_generation(floor).unwrap();
+                handle.seed_durable_generation(floor).unwrap();
+            }
             driver.set_prime_stores(
                 ["a", "b", "secret"]
                     .into_iter()
@@ -2622,6 +2821,7 @@ mod tests {
             self.handle
                 .try_send(SwitcherCommand {
                     operation_id: op.to_owned(),
+                    generation: None,
                     scene_version: 1,
                     verb,
                     expect,
@@ -2682,7 +2882,11 @@ mod tests {
             vec![],
         ));
         let permits: Vec<_> = (0..COMMAND_CAPACITY)
-            .map(|n| handle.reserve(&format!("durable-{n}")).expect("bounded permit"))
+            .map(|n| {
+                handle
+                    .reserve(&format!("durable-{n}"))
+                    .expect("bounded permit")
+            })
             .collect();
         assert!(handle.reserve("overflow").is_err());
         let unsent = SwitcherCommand::new("legacy", 1, SwitcherVerb::Cut);
@@ -2702,6 +2906,66 @@ mod tests {
         let command = SwitcherCommand::new("durable-1", 1, SwitcherVerb::Cut);
         handle.try_send_reserved(permit, command).unwrap();
         assert!(handle.reserve("durable-1").is_ok());
+    }
+
+    #[test]
+    fn durable_terminal_is_one_shot_and_reports_machine_buses() {
+        let mut rig = Rig::seeded(false, Some(40));
+        let permit = rig.handle.reserve("stale").unwrap();
+        let old = SwitcherCommand::new("stale", 1, SwitcherVerb::Cut).with_generation(40);
+        assert!(rig.handle.try_send_durable_reserved(permit, old).is_err());
+        let permit = rig.handle.reserve("durable-cut").unwrap();
+        let command = SwitcherCommand::new("durable-cut", 1, SwitcherVerb::Cut).with_generation(41);
+        let mut terminal = rig
+            .handle
+            .try_send_durable_reserved(permit, command)
+            .unwrap();
+        rig.tick();
+        let outcome = terminal.try_recv().unwrap();
+        assert_eq!(outcome.generation, Some(41));
+        assert_eq!(
+            outcome
+                .buses
+                .as_ref()
+                .map(|(p, v)| (p.as_str(), v.as_str())),
+            Some(("b", "a"))
+        );
+        assert!(outcome.completed);
+    }
+
+    #[test]
+    fn durable_bus_mutations_cannot_bypass_terminal_reservation() {
+        let (handle, _driver) = SwitcherControl::new(SwitcherState::new(
+            SourceRef::new("a"),
+            SourceRef::new("b"),
+            vec![],
+        ));
+        handle.require_durable_commands();
+        assert!(handle
+            .try_send(SwitcherCommand::new("volatile-cut", 1, SwitcherVerb::Cut))
+            .is_err());
+        assert!(handle
+            .try_send(SwitcherCommand::new(
+                "keyer",
+                1,
+                SwitcherVerb::KeyerCut { keyer: 0, on: true }
+            ))
+            .is_ok());
+    }
+
+    #[test]
+    fn dropped_durable_receiver_does_not_block_tick_or_retain_sender() {
+        let mut rig = Rig::seeded(false, Some(7));
+        let permit = rig.handle.reserve("dropped").unwrap();
+        let command = SwitcherCommand::new("dropped", 1, SwitcherVerb::Cut).with_generation(8);
+        drop(
+            rig.handle
+                .try_send_durable_reserved(permit, command)
+                .unwrap(),
+        );
+        rig.tick();
+        assert_eq!(rig.program(), "b");
+        assert!(rig.driver.terminal_senders.is_empty());
     }
 
     #[test]

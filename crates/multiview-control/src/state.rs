@@ -795,6 +795,9 @@ pub struct AppState {
     /// Real M/E frame-boundary handle; absent until dual-bus pipeline is wired.
     /// Routes fail closed rather than pretending that an unwired switcher applied.
     pub switcher: Option<multiview_engine::switcher_control::SwitcherControl>,
+    /// Per-process one-in-flight gate for durable switcher commands. When
+    /// absent, legacy/test routes retain their existing volatile behavior.
+    pub switcher_restart: Option<Arc<crate::switcher_restart::SwitcherRestartCoordinator>>,
     /// Output feed routing (ADR-0108 slice 1); `None` until the binary installs
     /// the engine seam (routes answer 409 `routing-unavailable`).
     pub output_routing: Option<Arc<crate::output_routing::OutputRoutingControl>>,
@@ -1174,6 +1177,7 @@ impl AppState {
             config_versions: Arc::new(InMemoryConfigVersionStore::new()),
             idempotency: Arc::new(IdempotencyStore::new()),
             switcher: None,
+            switcher_restart: None,
             output_routing: None,
             me_layouts: None,
             cast_engine: None,
@@ -1600,6 +1604,16 @@ impl AppState {
         switcher: multiview_engine::switcher_control::SwitcherControl,
     ) -> Self {
         self.switcher = Some(switcher);
+        self
+    }
+
+    /// Enable serialized durable switcher admissions and one-flight fencing.
+    #[must_use]
+    pub fn with_switcher_restart(
+        mut self,
+        coordinator: Arc<crate::switcher_restart::SwitcherRestartCoordinator>,
+    ) -> Self {
+        self.switcher_restart = Some(coordinator);
         self
     }
 

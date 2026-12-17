@@ -1005,6 +1005,7 @@ pub(crate) async fn take_patch(
     };
     let command = SwitcherCommand {
         operation_id: op.to_string(),
+        generation: None,
         scene_version,
         verb: multiview_engine::switcher_control::SwitcherVerb::Patch(PatchSet {
             members: checked

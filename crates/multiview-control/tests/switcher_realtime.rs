@@ -96,6 +96,7 @@ async fn terminal_only_corr_and_dual_scope_survive_bounded_relay() {
     control
         .try_send(SwitcherCommand {
             operation_id: "op1".into(),
+            generation: None,
             scene_version: 1,
             verb: SwitcherVerb::Auto(FrameCount::try_from(3).unwrap()),
             expect: None,
