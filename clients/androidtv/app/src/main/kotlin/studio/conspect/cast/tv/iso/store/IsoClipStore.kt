@@ -27,7 +27,8 @@ class IsoClipStore(
         COMPLETE("complete.mp4"), INTERRUPTED("interrupted.mp4"), LOW_SPACE("low-space.mp4"),
         RECOVERED("recovered.mp4"), UNKNOWN("clip.mp4")
     }
-    data class Clip(val id: String, val bytes: Long, val modifiedAtMillis: Long, val status: Status = Status.UNKNOWN)
+    data class Clip(val id: String, val bytes: Long, val modifiedAtMillis: Long,
+        val status: Status = Status.UNKNOWN, val microphone: Boolean? = null)
 
     private val root = File(noBackupFilesDir.canonicalFile, "iso-clips")
 
@@ -57,9 +58,8 @@ class IsoClipStore(
     /** Call only after recorder release. Same-directory rename commits the entire take at once. */
     fun publish(id: String, status: Status = Status.COMPLETE): Clip? {
         val dir = directory(id)
-        val final = File(dir, status.filename)
         val incomplete = File(dir, INCOMPLETE)
-        if (Status.values().any { File(dir, it.filename).exists() } || incomplete.exists()) return null
+        if (dir.publishedNames().isNotEmpty() || incomplete.exists()) return null
         val mic = File(dir, MIC)
         val silent = File(dir, SILENT)
         val source = when {
@@ -68,6 +68,7 @@ class IsoClipStore(
             else -> return null
         }
         val valid = source.length() > 0 && validator(source, source == mic)
+        val final = File(dir, publishedName(status, source == mic))
         val target = if (valid) final else incomplete
         if (target.exists() || !source.renameTo(target)) throw IOException("Cannot finalize ISO take")
         return if (valid) final.clip() else null
@@ -113,10 +114,24 @@ class IsoClipStore(
     }
 
     private fun File.regular() = isFile && canonicalFile == this
-    private fun File.published() = Status.values().map { File(this, it.filename) }.singleOrNull { it.regular() }
-    private fun File.clip() = Clip(parentFile!!.name, length(), lastModified(), Status.values().single { it.filename == name })
+    private fun File.publishedNames(): List<String> {
+        if (!exists()) return emptyList()
+        return (list() ?: throw IOException("Cannot inspect ISO directory")).filter { it in PROFILES }
+    }
+    private fun File.published() = publishedNames().singleOrNull()?.let { File(this, it) }?.takeIf { it.regular() }
+    private fun File.clip(): Clip {
+        val (status, mic) = PROFILES.getValue(name)
+        return Clip(parentFile!!.name, length(), lastModified(), status, mic)
+    }
 
     private companion object {
+        fun publishedName(status: Status, mic: Boolean) = (if (mic) "mic-" else "silent-") + status.filename
+        val PROFILES = buildMap<String, Pair<Status, Boolean?>> {
+            for (status in Status.values()) {
+                put(status.filename, status to null) // Already published without an audio marker.
+                for (mic in listOf(false, true)) put(publishedName(status, mic), status to mic)
+            }
+        }
         val ID = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
         const val MIC = "pending-mic.mp4"
         const val SILENT = "pending-silent.mp4"

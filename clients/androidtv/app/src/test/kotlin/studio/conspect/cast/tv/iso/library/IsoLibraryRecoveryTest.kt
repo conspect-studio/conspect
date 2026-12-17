@@ -28,6 +28,17 @@ class IsoLibraryRecoveryTest {
         assertEquals(clip, store.list().single())
     }
 
+    @Test fun unexpectedAudioIsNotPlayableOrExportableEvenIfOtherwiseValid() {
+        val clip = take(IsoClipStore.Status.COMPLETE)
+        val unexpected = info.copy(hasAudio = true)
+        val page = store.page(clip.id) { unexpected }
+        assertNull(page.rows.single().clip)
+        assertTrue(page.previews.isEmpty())
+        assertThrows(IllegalStateException::class.java) {
+            store.exportVerified(clip, true, { _, _ -> unexpected }) { throw AssertionError("opened destination") }
+        }
+    }
+
     @Test fun exportRechecksIdentityStatusAndStructureBeforeOpeningDestination() {
         val clip = take(IsoClipStore.Status.RECOVERED)
         var opens = 0

@@ -83,6 +83,23 @@ class IsoClipStoreTest {
         }
     }
 
+    @Test fun publicationRetainsOriginalAudioChoiceButLegacyFilesDoNotInventOne() {
+        val old = store()
+        for (mic in listOf(false, true)) {
+            val pending = old.reserve(mic, 1)
+            pending.file.writeText(if (mic) "audio" else "silent")
+            val recovered = store().recover().single()
+            assertEquals(mic, recovered.microphone)
+            assertEquals(mic, store().list().single().microphone)
+            val published = old.playbackFile(recovered.id)
+            assertTrue(published.renameTo(File(published.parentFile, "clip.mp4")))
+            val legacy = store().list().single()
+            assertNull(legacy.microphone)
+            assertEquals(IsoClipStore.Status.UNKNOWN, legacy.status)
+            assertTrue(old.delete(legacy.id))
+        }
+    }
+
     @Test fun invalidCloseIsQuarantinedAndNeverRevalidated() {
         val library = store()
         val take = library.reserve(true, 10)

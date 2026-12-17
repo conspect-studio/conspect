@@ -36,7 +36,7 @@ internal fun IsoClipStore.page(anchor: String?, inspect: (File) -> IsoClipInfo? 
         if (row.clip == null) continue
         val file = playbackFile(row.id)
         val info = inspect(file)
-        if (info == null) {
+        if (info == null || (row.clip.microphone != null && info.hasAudio != row.clip.microphone)) {
             rows[index] = LibraryRow(row.id, null)
             continue
         }
@@ -62,7 +62,8 @@ internal fun IsoClipStore.exportVerified(
     open: () -> OutputStream,
 ) {
     check(expected.bytes > 0 && list().singleOrNull { it.id == expected.id } == expected)
-    check(inspect(playbackFile(expected.id), audio) != null)
+    check(expected.microphone == null || expected.microphone == audio)
+    check(inspect(playbackFile(expected.id), audio)?.hasAudio == audio)
     open().use { check(export(expected.id, it) == expected.bytes) }
 }
 

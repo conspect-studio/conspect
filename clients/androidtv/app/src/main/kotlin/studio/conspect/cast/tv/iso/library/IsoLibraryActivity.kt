@@ -338,6 +338,7 @@ class IsoLibraryActivity : Activity() {
             putLong("bytes", clip.bytes)
             putLong("modified", clip.modifiedAtMillis)
             putString("status", clip.status.name)
+            clip.microphone?.let { putBoolean("microphone", it) }
             putBoolean("audio", audio)
         }
         try {
@@ -366,7 +367,8 @@ class IsoLibraryActivity : Activity() {
         val resolver = applicationContext.contentResolver
         controller.library({ store ->
             val expected = IsoClipStore.Clip(id, snapshot.getLong("bytes"), snapshot.getLong("modified"),
-                IsoClipStore.Status.valueOf(checkNotNull(snapshot.getString("status"))))
+                IsoClipStore.Status.valueOf(checkNotNull(snapshot.getString("status"))),
+                if (snapshot.containsKey("microphone")) snapshot.getBoolean("microphone") else null)
             store.exportVerified(expected, snapshot.getBoolean("audio")) {
                 checkNotNull(resolver.openOutputStream(uri, "wt"))
             }
