@@ -153,7 +153,7 @@ fn keys() -> ApiKeyStore {
 #[derive(Default)]
 struct FakeState {
     return_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
-    landing: [u64; 3],
+    landing: [u64; 4],
     takes: Vec<OutputTakeRequest>,
     reformats: Vec<multiview_control::output_routing::OutputReformatRequest>,
     /// When set, the fake engine's reset mailbox is full (review X2).
@@ -212,7 +212,7 @@ use multiview_control::output_routing::{
 struct TestOffer(
     LayoutBody,
     Option<Arc<std::sync::atomic::AtomicUsize>>,
-    [u64; 3],
+    [u64; 4],
 );
 struct TestLease;
 impl ReturnControl for TestLease {
@@ -224,7 +224,7 @@ impl ReturnControl for TestLease {
     }
 }
 impl ReturnOffer for TestOffer {
-    fn landing(&self) -> [u64; 3] {
+    fn landing(&self) -> [u64; 4] {
         self.2
     }
     fn submission_enabled(&self) -> bool {
@@ -1915,7 +1915,7 @@ async fn temporary_return_requires_review_global_operator_and_replays_once() {
         StatusCode::PRECONDITION_FAILED
     );
     assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
-    for landing in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+    for landing in [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]] {
         rig.fake.state.lock().unwrap().landing = landing;
         assert_eq!(
             send(&rig.router, apply(OPERATOR_TOKEN, review))
@@ -1926,7 +1926,7 @@ async fn temporary_return_requires_review_global_operator_and_replays_once() {
         );
         assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
-    rig.fake.state.lock().unwrap().landing = [0; 3];
+    rig.fake.state.lock().unwrap().landing = [0; 4];
     let reply = send(&rig.router, apply(OPERATOR_TOKEN, review)).await;
     let status = reply.status();
     let body = body_json(reply).await;

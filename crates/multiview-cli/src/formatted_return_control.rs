@@ -21,7 +21,7 @@ impl Run {
 }
 
 struct Offer {
-    landing: [u64; 3],
+    landing: [u64; 4],
     run: Run,
     snapshot: Arc<RoutingSnapshot>,
     request: ReturnRequest,
@@ -52,7 +52,7 @@ impl ReturnControl for Lease {
 }
 
 impl ReturnOffer for Offer {
-    fn landing(&self) -> [u64; 3] {
+    fn landing(&self) -> [u64; 4] {
         self.landing
     }
     fn submission_enabled(&self) -> bool {
@@ -169,7 +169,12 @@ pub(super) fn plan(
     }
     let end = sample.tick.checked_add(u64::from(request.duration))?;
     Some(Box::new(Offer {
-        landing: [h.run_id, src.since_tick, dst.since_tick],
+        landing: [
+            h.run_id,
+            src.since_tick,
+            dst.since_tick,
+            dst.work_slot.review_generation()?,
+        ],
         run: Run {
             slot: slot.clone(),
             handle: Arc::downgrade(&h),

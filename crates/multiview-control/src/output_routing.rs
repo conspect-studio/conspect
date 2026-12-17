@@ -723,9 +723,9 @@ pub struct ReturnRequest {
 /// Snapshot-bound offer. Inspect and authorize the actual layout closure
 /// before enqueueing. Dropping an offer does not reserve any history.
 pub trait ReturnOffer: Send {
-    /// Process-local run identity and the two landing ticks, in upstream then
-    /// destination order. Stable as samples advance; never expose raw in HTTP.
-    fn landing(&self) -> [u64; 3];
+    /// Process-local run, upstream and destination landing ticks, and wall
+    /// slot generation. Stable as samples advance; never expose raw in HTTP.
+    fn landing(&self) -> [u64; 4];
     /// Whether this engine explicitly enables HTTP submission, not just planning.
     fn submission_enabled(&self) -> bool {
         false

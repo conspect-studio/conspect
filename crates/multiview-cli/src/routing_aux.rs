@@ -432,6 +432,9 @@ impl HistoryMeter {
 /// A picture bus's wait-free slot: the newest composed frame.
 #[derive(Debug, Default)]
 pub struct PictureBusSlot {
+    // Assigned only by off-clock return planning. The clock never reads or
+    // initializes this cell, even when it rotates the publication slot.
+    review_generation: std::sync::OnceLock<u64>,
     /// The newest frame (read by the bake consumer without waiting).
     pub latest: SwapCell<Option<Arc<AuxFrame>>>,
     /// Frames published into this slot.
@@ -450,6 +453,13 @@ pub struct PictureBusSlot {
 }
 
 impl PictureBusSlot {
+    pub(crate) fn review_generation(&self) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self
+            .review_generation
+            .get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
     /// Sample only on request; never republish routing state on every tick.
     #[must_use]
     pub fn work(&self) -> Option<multiview_control::output_routing::PictureWork> {

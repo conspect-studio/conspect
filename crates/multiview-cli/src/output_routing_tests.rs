@@ -7344,6 +7344,17 @@ fn formatted_control_offer_is_bound_to_the_reviewed_run_wall_and_history_cost() 
     assert_eq!(offer.bytes(), 64 * 32 * 3 / 2 * 4);
     assert_eq!(offer.end(), t + 30);
     assert_eq!(offer.sample().tick, t);
+    let prior = offer.landing();
+    assert_eq!(adapter.plan_return(req.clone()).unwrap().landing(), prior);
+    // The same-wall take path refreshes the feed slot even when neither
+    // landing tick nor any serialized layout value changes.
+    let replacement = LayoutRef::new(Arc::new((*wall.body).clone()));
+    assert!(x.r.refresh_layout_body(&replacement, t));
+    x.r.publish_snapshot_at(t);
+    let fresh = adapter.plan_return(req.clone()).unwrap();
+    assert_ne!(fresh.landing(), prior);
+    assert_eq!(fresh.wall().0.revision, offer.wall().0.revision);
+    let bus = PictureBus::Layout(replacement);
     slot.store(None);
     let (_keys, epoch) = return_authority();
     assert!(offer.enqueue(epoch.clone()).is_none());

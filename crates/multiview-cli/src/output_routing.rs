@@ -457,6 +457,10 @@ impl PartialEq for WorkSlot {
 impl Eq for WorkSlot {}
 
 impl WorkSlot {
+    pub(crate) fn review_generation(&self) -> Option<u64> {
+        Some(self.0.upgrade()?.review_generation())
+    }
+
     pub(crate) fn sample(&self) -> Option<multiview_control::output_routing::PictureWork> {
         self.0.upgrade()?.work()
     }
