@@ -328,13 +328,19 @@ pub(crate) struct Intent {
     pub target: BusPair,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AdmissionError {
+    DurabilityUncertain,
+    NotEnqueued,
+}
+
 impl SwitcherRestartCoordinator {
     pub(crate) async fn submit<F>(
         self: Arc<Self>,
         gate: tokio::sync::OwnedMutexGuard<()>,
         intent: Intent,
         enqueue: F,
-    ) -> Result<(), ()>
+    ) -> Result<(), AdmissionError>
     where
         F: FnOnce(
                 u64,
@@ -384,11 +390,14 @@ impl SwitcherRestartCoordinator {
                 if let Some(record) = record {
                     flight.settled = self.compensate(record).await.is_ok();
                 }
+                if flight.settled {
+                    let _ = reply.send(Err(AdmissionError::NotEnqueued));
+                }
                 return;
             };
             self.enqueued
                 .store(generation, std::sync::atomic::Ordering::Release);
-            let _ = reply.send(());
+            let _ = reply.send(Ok(()));
             let Ok(outcome) = terminal.await else {
                 return;
             };
@@ -407,7 +416,9 @@ impl SwitcherRestartCoordinator {
                 .await
                 .is_ok();
         });
-        response.await.map_err(|_| ())
+        response
+            .await
+            .unwrap_or(Err(AdmissionError::DurabilityUncertain))
     }
 }
 
@@ -491,14 +502,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uncertain_pending_is_never_acknowledged_or_queued() {
+        use crate::switcher_restart_store::StoreFailpoint;
+        let (_dir, owner, intent) = ready().await;
+        owner
+            .store
+            .set_test_failpoint(StoreFailpoint::DirectorySync);
+        let gate = owner.try_gate().unwrap();
+        let (sent, mut observed) = tokio::sync::oneshot::channel();
+        let result = owner
+            .clone()
+            .submit(gate, intent, move |_| {
+                let _ = sent.send(());
+                Err(())
+            })
+            .await;
+        assert_eq!(result, Err(AdmissionError::DurabilityUncertain));
+        drop(owner.gate.lock().await);
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        let record = owner.state.lock().unwrap().clone();
+        assert_eq!(record.status, OperationStatus::Interrupted);
+        assert_eq!(record.completed.program, "left");
+        assert_eq!(owner.store.validate_visible_exact(&record).unwrap(), record);
+        assert!(owner.lookup("key1", "hash1").is_err());
+    }
+
+    #[tokio::test]
     async fn enqueue_failure_interrupts_exact_record_without_advancing_program() {
         let (_dir, owner, intent) = ready().await;
         let gate = owner.try_gate().unwrap();
-        assert!(owner
-            .clone()
-            .submit(gate, intent, |_| Err(()))
-            .await
-            .is_err());
+        assert_eq!(
+            owner.clone().submit(gate, intent, |_| Err(())).await,
+            Err(AdmissionError::NotEnqueued)
+        );
         let _guard = owner.gate.lock().await;
         assert!(!owner.is_uncertain());
         assert_eq!(owner.completed().program, "left");

@@ -377,7 +377,7 @@ pub struct SwitcherRestartStore {
 
 #[cfg(test)]
 #[derive(Clone, Copy)]
-enum StoreFailpoint {
+pub(crate) enum StoreFailpoint {
     BeforeRename = 1,
     DirectorySync = 2,
 }
@@ -400,7 +400,7 @@ impl SwitcherRestartStore {
     }
 
     #[cfg(test)]
-    fn set_test_failpoint(&self, point: StoreFailpoint) {
+    pub(crate) fn set_test_failpoint(&self, point: StoreFailpoint) {
         let code = match point {
             StoreFailpoint::BeforeRename => 1,
             StoreFailpoint::DirectorySync => 2,

@@ -253,9 +253,12 @@ pub async fn attach_run(
     pipeline: &mut Pipeline,
     demand: Option<SharedSourceDemand>,
 ) -> Result<Option<FirstSliceSwitcher>, PipelineError> {
-    let (Some(me), Some(dir)) = (pipeline.switcher_me(), pipeline.switcher_state_dir()) else {
-        return attach_first_slice(pipeline, demand);
+    let Some(me) = pipeline.switcher_me() else {
+        return Ok(None);
     };
+    let dir = pipeline.switcher_state_dir().ok_or_else(|| {
+        PipelineError::Engine("switcher restart requires an installed state directory".into())
+    })?;
     let restart = Arc::new(SwitcherRestartCoordinator::new(
         SwitcherRestartStore::new(dir),
         me.id.clone(),

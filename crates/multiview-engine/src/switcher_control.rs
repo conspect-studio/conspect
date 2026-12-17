@@ -2975,6 +2975,19 @@ mod tests {
             );
             assert_eq!(rig.program(), "a");
         }
+        let permit = rig.handle.reserve("after-refusals").unwrap();
+        let mut terminal = rig
+            .handle
+            .try_send_durable_reserved(
+                permit,
+                SwitcherCommand::new("after-refusals", 1, SwitcherVerb::Cut),
+                12,
+                (SourceRef::new("a"), SourceRef::new("b")),
+            )
+            .unwrap();
+        rig.tick();
+        assert!(terminal.try_recv().unwrap().completed);
+        assert_eq!(rig.program(), "b");
     }
 
     #[test]

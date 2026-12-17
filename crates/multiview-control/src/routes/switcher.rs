@@ -1170,12 +1170,26 @@ pub(crate) async fn submit_switcher(
                     kind: kind.clone(),
                     target: pair,
                 };
-                coordinator
+                if let Err(error) = coordinator
                     .submit(gate, intent, move |generation| {
                         submit(Some((generation, expected)))?.ok_or(())
                     })
                     .await
-                    .is_ok()
+                {
+                    use crate::switcher_restart::AdmissionError;
+                    let (code, title) = match error {
+                        AdmissionError::NotEnqueued => (
+                            "intent-accepted-apply-pending",
+                            "Durable switcher intent interrupted before enqueue",
+                        ),
+                        AdmissionError::DurabilityUncertain => (
+                            "intent-durability-uncertain",
+                            "Switcher intent durability could not be confirmed",
+                        ),
+                    };
+                    return Ok(crate::problem::Problem::new(503, code, title).into_response());
+                }
+                true
             } else {
                 submit(None).is_ok()
             };
