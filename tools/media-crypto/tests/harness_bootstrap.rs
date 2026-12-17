@@ -35,8 +35,11 @@ fn fixture_profile_defaults_and_validation() {
     assert!(FixtureProfile::parse(&valid(1, 10000, 5000, "1", "10")).is_err());
     assert!(FixtureProfile::parse(&valid(7, 5000, 5000, "1", "7")).is_ok());
     assert!(FixtureProfile::parse(&valid(1, 10000, 5000, "2", "10")).is_err());
+    // Portal creditString accepts leading zeroes and BigInt normalizes them.
+    assert!(FixtureProfile::parse(&valid(7, 5000, 5000, "01", "07")).is_ok());
     assert!(FixtureProfile::parse(&json!({"name":"funded-expiry","rateMicroPerMinute":1,"bookingDurationMs":10000,"extraDurationMs":5000})).is_err());
     assert!(FixtureProfile::parse(&json!({"name":"funded-expiry","rateMicroPerMinute":600000,"bookingDurationMs":10000,"extraDurationMs":10000})).is_err());
+    assert!(FixtureProfile::parse(&json!({"name":"funded-expiry","bookingDurationMs":10000,"extraDurationMs":5000,"extensionDueAfterBookingMs":3001,"rateMicroPerMinute":600000})).is_err());
 
     for invalid in [
         json!({"name":"unknown"}),
@@ -51,7 +54,6 @@ fn fixture_profile_defaults_and_validation() {
         valid(1, 60000, 5000, "1", "1"),
         valid(1, 50000, 10001, "1", "1"),
         valid(9007199254740992u64, 5000, 5000, "1", "9007199254740991"),
-        valid(1, 10000, 5000, "01", "10"),
         valid(1, 10000, 5000, "1", "9007199254740992"),
         valid(1, 10000, 5000, "1", "-1"),
         valid(1, 10000, 5000, "1", "9"),
@@ -62,8 +64,8 @@ fn fixture_profile_defaults_and_validation() {
 
     // The largest supported rate still uses widened product arithmetic.
     let max_rate = 9_007_199_254_740_991u64;
-    let initial = (u128::from(max_rate) * 5000 + 59_999) / 60_000;
-    let extended = (u128::from(max_rate) * 10000 + 59_999) / 60_000;
+    let initial = (u128::from(max_rate) * 5000).div_ceil(60_000);
+    let extended = (u128::from(max_rate) * 10000).div_ceil(60_000);
     let boundary = valid(
         max_rate,
         5000,
@@ -85,6 +87,7 @@ fn fixture_profile_defaults_and_validation() {
         FixtureProfile::parse(&json!({"name":"standard","expectedExtensionAddedMicro":"invented"}))
             .unwrap();
     assert!(!standard.funded_expiry());
+    // The engine's historical mock uses this exact default funded profile.
     assert!(FixtureProfile::parse(&json!({"name":"funded-expiry"})).is_ok());
 }
 

@@ -252,7 +252,8 @@ impl FixtureProfile {
             // One explicitly supported pre-funding profile: the original
             // default 10s + 5s / 600000 rate handoff omitted both credits.
             // Do not extend that exception to custom windows or rates.
-            (None, None) if duration == 10000 && extra == 5000 && rate == 600000 => {}
+            (None, None) if duration == 10000 && extra == 5000 && due == 3000 && rate == 600000 => {
+            }
             (Some(a), Some(b)) => {
                 if u128::from(a) != initial || u128::from(b) < b_window {
                     return Err("profile funding rejected");
@@ -288,10 +289,7 @@ fn decimal_credit(value: Option<&Value>) -> Result<Option<u64>> {
     let text = value
         .as_str()
         .ok_or("profile funding must be decimal text")?;
-    if text.is_empty()
-        || !text.bytes().all(|byte| byte.is_ascii_digit())
-        || (text.len() > 1 && text.starts_with('0'))
-    {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("profile funding rejected");
     }
     let credit = text
@@ -305,7 +303,7 @@ fn decimal_credit(value: Option<&Value>) -> Result<Option<u64>> {
 
 /// Ceil(rate microcredits/minute × duration milliseconds / 60000), widened before multiply.
 fn reserve_micro(rate: u64, duration_ms: u64) -> u128 {
-    (u128::from(rate) * u128::from(duration_ms) + 59_999) / 60_000
+    (u128::from(rate) * u128::from(duration_ms)).div_ceil(60_000)
 }
 
 /// No Debug: this owns bearer credentials and the in-process canonical lease.
