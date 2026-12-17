@@ -47,7 +47,7 @@ impl Default for Provider {
     }
 }
 
-fn map_cleanup_error(error: std::io::Error) -> ControlError {
+fn map_cleanup_error(error: &std::io::Error) -> ControlError {
     match error.kind() {
         std::io::ErrorKind::InvalidInput => {
             ControlError::Validation("invalid cleanup limit".into())
@@ -644,6 +644,10 @@ impl Provider {
     }
 
     /// Report or explicitly clean disposable preview artifacts for an authorized fill.
+    ///
+    /// # Errors
+    /// Returns an error if authorization or validation fails, or if the cleanup
+    /// service is busy or reports an uncertain outcome.
     pub fn cleanup_disposable(
         &self,
         p: &Principal,
@@ -672,7 +676,7 @@ impl Provider {
                 executed: report.executed,
                 uncertain: report.uncertain,
             })
-            .map_err(map_cleanup_error)
+            .map_err(|error| map_cleanup_error(&error))
     }
 
     /// Cancel an actor-owned, authorized job under an idempotency key. Blocking.
@@ -936,15 +940,15 @@ mod cadence_tests {
             Err(ControlError::Validation(_))
         ));
         assert!(matches!(
-            super::map_cleanup_error(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+            super::map_cleanup_error(&std::io::Error::from(std::io::ErrorKind::StorageFull)),
             ControlError::EngineBusy
         ));
         assert!(matches!(
-            super::map_cleanup_error(std::io::Error::other("cleanup changed state")),
+            super::map_cleanup_error(&std::io::Error::other("cleanup changed state")),
             ControlError::CaptureOutcomeUncertain
         ));
         assert!(matches!(
-            super::map_cleanup_error(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            super::map_cleanup_error(&std::io::Error::from(std::io::ErrorKind::WouldBlock)),
             ControlError::EngineBusy
         ));
     }

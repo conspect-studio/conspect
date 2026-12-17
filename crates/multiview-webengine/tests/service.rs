@@ -1879,7 +1879,7 @@ fn explicit_disposable_cleanup_respects_pin_reference_and_ambiguous_evidence() {
         .install_reclaim_protection(move || {
             Ok(multiview_webengine::service::ReclaimProtection {
                 artifacts: captured.lock().unwrap().clone(),
-                pending: Default::default(),
+                pending: std::collections::BTreeMap::default(),
             })
         })
         .unwrap();
@@ -1897,11 +1897,13 @@ fn explicit_disposable_cleanup_respects_pin_reference_and_ambiguous_evidence() {
     let report = service.cleanup_disposable("o", "f", 8, true).unwrap();
     assert_eq!(report.candidates, vec![ids[2].as_str().to_owned()]);
     drop(lease);
-    assert!(service
-        .cleanup_disposable("other", "f", 8, true)
-        .unwrap()
-        .candidates
-        .is_empty());
+    assert_eq!(
+        service
+            .cleanup_disposable("other", "f", 8, true)
+            .unwrap()
+            .candidates,
+        Vec::<String>::new()
+    );
     service.shutdown();
 }
 

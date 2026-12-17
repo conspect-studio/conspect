@@ -1194,6 +1194,10 @@ impl Service {
 
     /// Report quota and optionally remove up to `limit` safe disposable artifacts.
     /// This operation shares worker serialization with pins and captures.
+    ///
+    /// # Errors
+    /// Returns an error for invalid bounds, unavailable service capacity, a
+    /// deadline, or any mutation whose outcome is uncertain.
     pub fn cleanup_disposable(
         &self,
         owner: &str,
@@ -1290,7 +1294,9 @@ fn next_work(inner: &Inner) -> Work {
             .front()
             .is_some_and(|c| c.deadline <= Instant::now())
         {
-            let command = shared.cleanups.pop_front().expect("front checked");
+            let Some(command) = shared.cleanups.pop_front() else {
+                continue;
+            };
             let _ = command
                 .reply
                 .send(Err(io::Error::from(io::ErrorKind::TimedOut)));
@@ -1505,6 +1511,7 @@ fn reconcile(store: &ArtifactStore, provenance: &Provenance, error: io::Error) -
     }
 }
 
+#[allow(clippy::too_many_lines)] // Keep eligibility, journaling, and deletion safety auditable together.
 fn cleanup_disposable(
     inner: &Inner,
     store: &mut ArtifactStore,
@@ -1645,7 +1652,9 @@ fn cleanup_disposable(
 }
 
 fn cleanup_uncertain(error: io::Error) -> io::Error {
-    io::Error::other(format!("disposable cleanup outcome uncertain: {error}"))
+    let message = error.to_string();
+    drop(error);
+    io::Error::other(format!("disposable cleanup outcome uncertain: {message}"))
 }
 
 /// Retire the oldest unpinned, superseded scheduled captures of this exact

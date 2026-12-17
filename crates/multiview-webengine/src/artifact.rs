@@ -399,6 +399,7 @@ impl ArtifactStore {
     }
 
     /// Current physical store use and configured ceilings, including reservations.
+    #[must_use]
     pub fn quota(&self) -> (u64, usize, Limits) {
         (self.used, self.count, self.limits)
     }
