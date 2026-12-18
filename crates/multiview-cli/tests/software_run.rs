@@ -538,6 +538,7 @@ async fn stored_layout_apply_storm_swaps_live_and_never_falters() {
     use std::sync::Mutex;
 
     const TICKS: u64 = 120;
+    const CAPACITY: usize = 64;
 
     let cfg = small_config();
     let mut engine = SoftwareEngine::build(&cfg).expect("build software engine");
@@ -561,22 +562,39 @@ async fn stored_layout_apply_storm_swaps_live_and_never_falters() {
         multiview_control::ResolvedLayout::new(solved, document)
     };
 
-    let (tx, rx) = command_bus(64);
+    // Manual time can run all 120 ticks before a new OS thread is scheduled.
+    // Require a full batch from the real flooder before starting the clock;
+    // the frame-boundary hook itself never waits for the producer (#897).
+    let (tx, rx) = command_bus(CAPACITY);
+    let (ready, primed) = tokio::sync::oneshot::channel();
     // Background flooder: keep the bus saturated with stored-layout applies for
     // the whole run (each drained at a frame boundary; a full bus just sheds).
     let stop_flood = Arc::new(AtomicBool::new(false));
     let flooder = {
         let stop_flood = Arc::clone(&stop_flood);
         std::thread::spawn(move || {
-            while !stop_flood.load(Ordering::Relaxed) {
-                let _ = tx.try_submit(Command::ApplyLayout {
+            let submit = || {
+                tx.try_submit(Command::ApplyLayout {
                     op: OperationId::new(),
                     layout: "wall-x".to_owned(),
                     document: Some(Box::new(stored())),
-                });
+                })
+            };
+            for _ in 0..CAPACITY {
+                submit().expect("admit initial stored-layout batch");
+            }
+            if ready.send(()).is_err() {
+                return;
+            }
+            while !stop_flood.load(Ordering::Relaxed) && !tx.is_closed() {
+                let _ = submit();
             }
         })
     };
+    tokio::time::timeout(Duration::from_secs(5), primed)
+        .await
+        .expect("layout flooder did not prime the bus")
+        .expect("layout flooder exited before the first tick");
 
     let publisher = Arc::new(EnginePublisher::<EngineStateSnapshot, Event>::new(8));
     let mut drain = CommandDrain::new(rx, cfg.clone(), Arc::clone(&publisher));
@@ -595,11 +613,11 @@ async fn stored_layout_apply_storm_swaps_live_and_never_falters() {
     let time = Arc::new(ManualTimeSource::new());
     let report = engine
         .run_for_with_control(Arc::clone(&time), CooperativePacer, TICKS, hook)
-        .await
-        .expect("software run under a stored-layout apply storm succeeds");
+        .await;
 
     stop_flood.store(true, Ordering::Relaxed);
-    let _ = flooder.join();
+    flooder.join().expect("stored-layout flooder panicked");
+    let report = report.expect("software run under a stored-layout apply storm succeeds");
 
     assert_eq!(
         report.frames, TICKS,
