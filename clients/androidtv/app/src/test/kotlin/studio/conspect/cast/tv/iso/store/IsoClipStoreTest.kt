@@ -65,6 +65,30 @@ class IsoClipStoreTest {
         assertEquals(listOf(empty.id), library.incompleteIds())
     }
 
+    @Test fun oneTransientStorageFailureDoesNotHideEarlierOrOtherRecoverableTakes() {
+        val old = store()
+        val earlier = old.reserve(false, 1)
+        earlier.file.writeText("silent")
+        assertNotNull(old.publish(earlier.id))
+        val blocked = old.reserve(true, 1)
+        blocked.file.writeText("audio")
+        val other = old.reserve(false, 1)
+        other.file.writeText("silent")
+        val recovering = IsoClipStore(temp.root) { file, mic ->
+            if (file == blocked.file) throw IOException("transient read failure")
+            !mic && file.readText() == "silent"
+        }
+        assertEquals(other.id, recovering.recover().single().id)
+        assertEquals(setOf(earlier.id, other.id), recovering.list().map { it.id }.toSet())
+        assertTrue(recovering.incompleteIds().isEmpty())
+        assertEquals("audio", blocked.file.readText())
+        assertThrows(IOException::class.java) { recovering.publish(blocked.id) }
+        val retried = store().recover().single()
+        assertEquals(blocked.id, retried.id)
+        assertEquals(true, retried.microphone)
+        assertEquals(IsoClipStore.Status.RECOVERED, retried.status)
+    }
+
     @Test fun interruptedTakesRetainStatusAndMediaAcrossRestarts() {
         val old = store()
         for (status in IsoClipStore.Status.values()) {
@@ -118,6 +142,24 @@ class IsoClipStoreTest {
         take.file.writeText("replacement")
         assertTrue(IsoClipStore(temp.root) { _, _ -> true }.recover().isEmpty())
         assertEquals("silent", library.playbackFile(take.id).readText())
+    }
+
+    @Test fun deletionCannotResurrectAConflictingPendingTakeOnRestart() {
+        for (published in listOf(true, false)) for (staleMic in listOf(true, false)) {
+            val library = store()
+            val take = library.reserve(false, 10)
+            take.file.writeText(if (published) "silent" else "invalid")
+            assertEquals(published, library.publish(take.id) != null)
+            val stale = File(take.file.parentFile, if (staleMic) "pending-mic.mp4" else "pending-silent.mp4")
+            stale.writeText(if (staleMic) "audio" else "silent")
+            assertThrows(IOException::class.java) { library.delete(take.id) }
+            assertTrue(stale.isFile)
+            assertTrue(store().recover().isEmpty())
+            if (published) assertEquals("silent", store().playbackFile(take.id).readText())
+            else assertTrue(take.id in store().incompleteIds())
+            assertTrue(stale.delete())
+            assertTrue(library.delete(take.id))
+        }
     }
 
     @Test fun rejectsPathsAndDoesNotFollowLinks() {

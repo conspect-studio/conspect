@@ -67,7 +67,7 @@ internal class IsoController(
             return IsoController(
                 openStore = {
                     IsoClipStore(app.noBackupFilesDir, reserveBytes = IsoCapacity.RESERVE) { file, mic ->
-                        IsoClipProbe.inspect(file, mic) != null
+                        IsoClipProbe.inspectForPublication(file, mic) != null
                     }
                 },
                 usableBytes = { app.noBackupFilesDir.usableSpace },

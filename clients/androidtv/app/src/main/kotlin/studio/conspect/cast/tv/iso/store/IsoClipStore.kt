@@ -74,8 +74,15 @@ class IsoClipStore(
         return if (valid) final.clip() else null
     }
 
-    /** Only newly recovered clips. Already published and quarantined takes stay untouched. */
-    fun recover(): List<Clip> = directories().mapNotNull { publish(it.name, Status.RECOVERED) }
+    /** Root enumeration must succeed. A single failed read or rename leaves that pending
+     * take for the next startup without blocking access to unrelated recordings. */
+    fun recover(): List<Clip> = directories().mapNotNull { dir ->
+        try {
+            publish(dir.name, Status.RECOVERED)
+        } catch (_: IOException) {
+            null
+        }
+    }
 
     fun list(): List<Clip> = directories().mapNotNull { dir ->
         dir.published()?.clip()
@@ -108,6 +115,10 @@ class IsoClipStore(
         val dir = directory(id)
         val file = dir.published() ?: File(dir, INCOMPLETE).takeIf { it.regular() }
             ?: return false
+        // Removing the terminal name would let startup recovery publish stale bytes under
+        // this same ID, possibly with a different microphone choice. Preserve both on conflict.
+        val names = dir.list() ?: throw IOException("Cannot inspect ISO directory")
+        if (MIC in names || SILENT in names) throw IOException("Conflicting pending ISO take")
         for (name in listOf(TimingRecord.NAME, TimingRecord.TEMP)) {
             val record = File(dir, name)
             if (record.exists() && (!record.regular() || !record.delete())) throw IOException("Cannot delete timing record")

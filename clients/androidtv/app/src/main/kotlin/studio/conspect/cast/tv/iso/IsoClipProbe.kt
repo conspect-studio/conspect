@@ -66,15 +66,26 @@ internal fun assessIso(tracks: List<IsoTrack>, microphone: Boolean): IsoClipInfo
 
 internal object IsoClipProbe {
     /** Run off the UI thread after recorder release. A structural check, not a full decode or continuity test. */
-    fun inspect(file: File, microphone: Boolean): IsoClipInfo? {
-        if (!file.isFile || file.length() == 0L) return null
+    fun inspect(file: File, microphone: Boolean): IsoClipInfo? = try {
+        if (file.isFile) inspectForPublication(file, microphone) else null
+    } catch (_: IOException) {
+        null
+    }
+
+    /** A failed file open or box read isn't proof of malformed media. Let the store retry. */
+    fun inspectForPublication(file: File, microphone: Boolean): IsoClipInfo? {
         return try {
             file.inputStream().use { input ->
                 if (!completeIsoContainer(input.channel)) return null
                 val extractor = MediaExtractor()
                 try {
                     // Only a local descriptor is accepted. Never interpret a filename as a URL.
-                    extractor.setDataSource(input.fd)
+                    try {
+                        extractor.setDataSource(input.fd)
+                    } catch (_: IOException) {
+                        // MediaExtractor also reports unsupported or malformed containers this way.
+                        return null
+                    }
                     if (extractor.trackCount != (if (microphone) 2 else 1)) return null
                     val sample = ByteBuffer.allocateDirect(4 * 1024 * 1024)
                     val tracks = List(extractor.trackCount) { index ->
@@ -98,8 +109,6 @@ internal object IsoClipProbe {
                     extractor.release()
                 }
             }
-        } catch (_: IOException) {
-            null
         } catch (_: RuntimeException) {
             // An interrupted take can have missing metadata or corrupt samples. Never publish it as ready.
             null
