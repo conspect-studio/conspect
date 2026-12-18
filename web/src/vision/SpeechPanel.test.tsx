@@ -13,7 +13,9 @@ async function open() {
   const view = renderWithProviders(<SpeechPanel source="cam1" />);
   expect(post).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText('Speech to text'));
-  await waitFor(() => { expect(post).toHaveBeenCalled(); });
+  // A POST invocation precedes the status response and React's render commit.
+  await screen.findByRole('searchbox', { name: 'Search recent speech by speaker or text' });
+  expect(post).toHaveBeenCalled();
   return view;
 }
 function wav(frames = 80000) {
