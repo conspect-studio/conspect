@@ -2731,6 +2731,8 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicUsize;
 
+    type StartGate = Arc<(Mutex<bool>, std::sync::Condvar, Arc<AtomicBool>)>;
+
     /// Counts every rail change and models a source's frames by hand.
     #[derive(Default)]
     struct Fake {
@@ -2751,6 +2753,8 @@ mod tests {
         publish_on_start: AtomicBool,
         /// Sources whose start blocks until removed from this set (a wedged open).
         wedged: Mutex<HashSet<String>>,
+        /// Hold the start after entry into `transition`, until the test releases it.
+        start_gate: Option<StartGate>,
         /// Transition threads blocked in a wedged open right now, and the peak.
         blocked: AtomicUsize,
         blocked_peak: AtomicUsize,
@@ -2798,6 +2802,18 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 self.blocked.fetch_sub(1, Ordering::SeqCst);
+            }
+            if to.video && !from.video {
+                if let Some(gate) = &self.start_gate {
+                    let (released, cv, entered) = &**gate;
+                    entered.store(true, Ordering::Release);
+                    let mut released = lock(released);
+                    let (guard, result) = cv
+                        .wait_timeout_while(released, Duration::from_secs(2), |released| !*released)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    released = guard;
+                    assert!(*released, "test start gate timed out: {result:?}");
+                }
             }
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
@@ -4371,8 +4387,19 @@ mod tests {
             assert!(manager
                 .touch("cam", Rails::VIDEO, tag("jpeg"), Duration::from_secs(60))
                 .is_some());
+            let started_deadline = Instant::now() + Duration::from_secs(10);
             wait("started", || {
-                fake.video_starts.load(Ordering::SeqCst) == round
+                let observed = fake.video_starts.load(Ordering::SeqCst);
+                let status = manager.status("cam");
+                assert!(
+                    observed <= round,
+                    "round {round}: duplicate start count {observed}; status={status:?}"
+                );
+                assert!(
+                    Instant::now() < started_deadline || observed >= round,
+                    "timed out waiting for started: round {round}, observed start count {observed}, status={status:?}"
+                );
+                observed == round
             });
             manager.remove_source("cam");
             wait("nothing left", || manager.active_len() == 0);
@@ -4384,6 +4411,56 @@ mod tests {
         );
         assert_eq!(lock(&manager.inner.book).pins.len(), 0);
         assert_eq!(lock(&manager.inner.book).timed.len(), 0);
+        manager.shutdown();
+    }
+
+    #[test]
+    fn remove_during_start_cannot_inherit_timed_or_manual_leases() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let gate: StartGate = Arc::new((
+            Mutex::new(false),
+            std::sync::Condvar::new(),
+            Arc::clone(&entered),
+        ));
+        let fake = Arc::new(Fake {
+            start_gate: Some(Arc::clone(&gate)),
+            ..Fake::default()
+        });
+        let driver: Arc<dyn RailDriver<u8>> = fake.clone();
+        let mut cfg = config(0);
+        // The fake deliberately blocks after entering transition; keep that
+        // pause separate from the real start-timeout policy under test.
+        cfg.start_timeout = Duration::from_secs(5);
+        let manager = DemandManager::new(SourceRegistry::new(), driver, cfg);
+        manager.start();
+        manager.start_source("cam");
+        manager
+            .touch("cam", Rails::VIDEO, tag("jpeg"), Duration::from_secs(60))
+            .unwrap();
+        wait("start entered", || entered.load(Ordering::Acquire));
+        manager.remove_source("cam");
+        {
+            let (released, cv, _) = &*gate;
+            *lock(released) = true;
+            cv.notify_all();
+        }
+        wait("removed start retired", || manager.active_len() == 0);
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.video_stops.load(Ordering::SeqCst), 1);
+        assert_eq!(lock(&manager.inner.book).timed.len(), 0);
+        assert!(lock(&manager.inner.book).pins.is_empty());
+        let clean = manager.acquire("cam", Rails::VIDEO, tag("new"), None);
+        // This is a fresh record, with no Start or timed holder inherited.
+        assert_eq!(manager.status("cam").consumers.len(), 1);
+        wait("fresh generation starts", || {
+            fake.video_starts.load(Ordering::SeqCst) == 2
+        });
+        assert_eq!(
+            fake.video_starts.load(Ordering::SeqCst),
+            2,
+            "one fresh start"
+        );
+        drop(clean);
         manager.shutdown();
     }
 
