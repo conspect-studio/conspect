@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 use multiview_config::{DownstreamKeyerConfig, MixEffectsConfig};
 use multiview_control::source_demand::{SwitcherPreviewLease, SwitcherPreviewLeases};
+use multiview_control::switcher_restart::SwitcherRestartCoordinator;
+use multiview_control::switcher_restart_store::{BusPair, StoreError, SwitcherRestartStore};
 use multiview_control::SharedSourceDemand;
 use multiview_core::switcher::SourceRef;
 use multiview_engine::switcher::SwitcherState;
@@ -39,6 +41,8 @@ pub struct FirstSliceSwitcher {
     /// Frame-boundary command handle; installed into the control plane only
     /// after this run's real provider starts publishing.
     pub control: SwitcherControl,
+    /// The same coordinator that validated and installed the boot pair.
+    pub restart: Option<Arc<SwitcherRestartCoordinator>>,
     /// Bounded sustained PVW lease owner shared with the REST routes, so a
     /// replacement lease is held before the previous PVW lease is released.
     pub leases: Arc<SwitcherPreviewLeases>,
@@ -219,22 +223,133 @@ pub fn attach_first_slice(
     pipeline: &mut Pipeline,
     demand: Option<SharedSourceDemand>,
 ) -> Result<Option<FirstSliceSwitcher>, PipelineError> {
+    attach_prepared(pipeline, demand, None)
+}
+
+struct Prepared {
+    restart: Arc<SwitcherRestartCoordinator>,
+    leases: Arc<SwitcherPreviewLeases>,
+    pair: BusPair,
+    resolved: BusPair,
+}
+
+fn defaults(me: &MixEffectsConfig) -> BusPair {
+    match (me.program_input, me.preview_input) {
+        (Some(p), Some(v)) if !me.inputs.is_empty() => BusPair {
+            program: SourceRef::input(p).as_str().into(),
+            preview: SourceRef::input(v).as_str().into(),
+        },
+        _ => BusPair {
+            program: me.program_source.clone(),
+            preview: me.preview_source.clone(),
+        },
+    }
+}
+
+/// Prepare the run's durable buses and demand leases before any output tick.
+/// # Errors
+/// Refuse startup if a persisted bus cannot be safely resolved and installed.
+pub async fn attach_run(
+    pipeline: &mut Pipeline,
+    demand: Option<SharedSourceDemand>,
+) -> Result<Option<FirstSliceSwitcher>, PipelineError> {
+    let Some(me) = pipeline.switcher_me() else {
+        return Ok(None);
+    };
+    let dir = pipeline.switcher_state_dir().ok_or_else(|| {
+        PipelineError::Engine("switcher restart requires an installed state directory".into())
+    })?;
+    let restart = Arc::new(SwitcherRestartCoordinator::new(
+        SwitcherRestartStore::new(dir),
+        me.id.clone(),
+    ));
+    let inputs = mixer_inputs(me).map_err(PipelineError::Engine)?;
+    let configured = defaults(me);
+    let stores = pipeline.preview_stores();
+    let service = demand.clone();
+    let (pair, resolved, leases) = restart
+        .stage_checked(configured, move |pair| {
+            let resolve = |id: &str| {
+                let reference = SourceRef::new(id);
+                let source = match &inputs {
+                    Some(table) => {
+                        let number = reference.as_input().ok_or(StoreError::InvalidRecord)?;
+                        if SourceRef::input(number) != reference {
+                            return Err(StoreError::InvalidRecord);
+                        }
+                        table
+                            .source(number)
+                            .ok_or(StoreError::InvalidRecord)?
+                            .as_str()
+                    }
+                    None => id,
+                };
+                if let Some(layout) = source.strip_prefix("layout:") {
+                    if service.is_none() || layout.is_empty() {
+                        return Err(StoreError::InvalidRecord);
+                    }
+                } else if !stores.contains_key(source) {
+                    return Err(StoreError::InvalidRecord);
+                }
+                Ok(source.to_owned())
+            };
+            let resolved = BusPair {
+                program: resolve(&pair.program)?,
+                preview: resolve(&pair.preview)?,
+            };
+            let leases = Arc::new(SwitcherPreviewLeases::default());
+            let layouts = [&resolved.program, &resolved.preview]
+                .into_iter()
+                .filter_map(|s| s.strip_prefix("layout:").map(str::to_owned))
+                .collect();
+            if let Some(service) = service {
+                let acquire = |source: &str, label: &str| {
+                    service
+                        .switcher_preview_lease(source, label)
+                        .map(SwitcherPreviewLease::new)
+                        .ok_or(StoreError::InvalidRecord)
+                };
+                if !resolved.program.starts_with("layout:") {
+                    leases.seed_program(
+                        resolved.program.clone(),
+                        acquire(&resolved.program, "switcher:me1:pgm:boot")?,
+                    );
+                }
+                if !resolved.preview.starts_with("layout:") {
+                    leases.seed(acquire(&resolved.preview, "switcher:me1:pvw:boot")?);
+                }
+            }
+            Ok(((pair.clone(), resolved, leases), layouts))
+        })
+        .await
+        .map_err(|e| PipelineError::Engine(format!("switcher restart: {e}")))?;
+    attach_prepared(
+        pipeline,
+        demand,
+        Some(Prepared {
+            restart,
+            leases,
+            pair,
+            resolved,
+        }),
+    )
+}
+
+fn attach_prepared(
+    pipeline: &mut Pipeline,
+    demand: Option<SharedSourceDemand>,
+    prepared: Option<Prepared>,
+) -> Result<Option<FirstSliceSwitcher>, PipelineError> {
     let Some(me) = pipeline.switcher_me().cloned() else {
-        // No declared M/E: the legacy one-canvas run path stays byte-identical.
         return Ok(None);
     };
     let preview_slot = crate::preview::program_slot();
     let inputs = mixer_inputs(&me).map_err(PipelineError::Engine)?;
-    let (program, preview) = match (&inputs, me.program_input, me.preview_input) {
-        // Numbered inputs (ADR-0110 §12.2): the machine selects input refs.
-        (Some(_), Some(program), Some(preview)) => {
-            (SourceRef::input(program), SourceRef::input(preview))
-        }
-        _ => (
-            SourceRef::new(&me.program_source),
-            SourceRef::new(&me.preview_source),
-        ),
-    };
+    let pair = prepared
+        .as_ref()
+        .map_or_else(|| defaults(&me), |p| p.pair.clone());
+    let program = SourceRef::new(pair.program);
+    let preview = SourceRef::new(pair.preview);
     let (control, mut driver) = SwitcherControl::new(boot_machine(&me, program, preview)?);
     // Shares the already-allocated stores; the driver only samples `is_primed`.
     driver.set_prime_stores(pipeline.preview_stores());
@@ -265,11 +380,32 @@ pub fn attach_first_slice(
     control
         .set_scenes(ScenePair {
             version: FIRST_SLICE_SCENE_VERSION,
-            program: pipeline.switcher_program_layout(),
-            preview: pipeline.switcher_preview_layout(&me.preview_source),
+            program: match &prepared {
+                Some(p) if p.resolved.program != me.program_source => {
+                    pipeline.switcher_preview_layout(&p.resolved.program)
+                }
+                _ => pipeline.switcher_program_layout(),
+            },
+            preview: pipeline.switcher_preview_layout(
+                prepared
+                    .as_ref()
+                    .map_or(&me.preview_source, |p| &p.resolved.preview),
+            ),
         })
         .map_err(PipelineError::Engine)?;
-    let leases = Arc::new(SwitcherPreviewLeases::default());
+    let (restart, leases, demand) = match prepared {
+        Some(p) => {
+            let floor = p.restart.completed_generation();
+            driver
+                .seed_durable_generation(floor)
+                .and_then(|()| control.seed_durable_generation(floor))
+                .map_err(|_| {
+                    PipelineError::Engine("switcher generation already initialized".into())
+                })?;
+            (Some(p.restart), p.leases, None)
+        }
+        None => (None, Arc::new(SwitcherPreviewLeases::default()), demand),
+    };
     let boot_warning = match demand {
         Some(demand) => {
             match demand.switcher_preview_lease(&me.preview_source, "switcher:me1:pvw:boot") {
@@ -296,6 +432,7 @@ pub fn attach_first_slice(
     }
     Ok(Some(FirstSliceSwitcher {
         control,
+        restart,
         leases,
         preview_slot,
         me_id: me.id.clone(),

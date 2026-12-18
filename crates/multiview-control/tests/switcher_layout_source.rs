@@ -813,6 +813,68 @@ impl multiview_control::SourceDemandProvider for CountingDemand {
     }
 }
 
+#[tokio::test]
+async fn layout_restart_requires_current_admissible_body_and_leases_before_interrupt() {
+    use multiview_control::switcher_restart::SwitcherRestartCoordinator;
+    use multiview_control::switcher_restart_store::{
+        BootState, BusPair, OperationStatus, PendingOperation, SwitcherRestartRecord,
+        SwitcherRestartStore,
+    };
+    for id in ["missing", "nested", "glass", "wall"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SwitcherRestartStore::new(dir.path());
+        let pair = BusPair {
+            program: format!("layout:{id}"),
+            preview: "a".into(),
+        };
+        let record = SwitcherRestartRecord::first_boot("me1", pair.clone())
+            .with_pending(PendingOperation {
+                generation: 1,
+                operation_id: "cut-op".into(),
+                request_hash: "hash".into(),
+                idempotency_key: "key".into(),
+                target: BusPair {
+                    program: pair.preview.clone(),
+                    preview: pair.program.clone(),
+                },
+                kind: "cut".into(),
+            })
+            .unwrap();
+        store.commit(&record).unwrap();
+        let owner = SwitcherRestartCoordinator::new(store.clone(), "me1");
+        owner
+            .stage_checked(pair, move |_| Ok(((), vec![id.to_owned()])))
+            .await
+            .unwrap();
+        assert_eq!(store.validate_visible_exact(&record).unwrap(), record);
+        let rig = Rig::new(false);
+        let counting = CountingDemand::default();
+        let live = counting.live.clone();
+        let state = rig.state.with_source_demand(Arc::new(counting));
+        let result = owner.finish_layout_boot(&state).await;
+        if id == "wall" {
+            result.unwrap();
+            assert_eq!(rig.sources.registered(), ["wall"]);
+            assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 2);
+            let BootState::Existing {
+                record: restored,
+                had_pending,
+            } = store.load("me1").unwrap()
+            else {
+                panic!("missing state")
+            };
+            assert!(!had_pending);
+            assert_eq!(restored.status, OperationStatus::Interrupted);
+            assert_eq!(restored.completed, record.completed);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(store.validate_visible_exact(&record).unwrap(), record);
+            assert_eq!(rig.sources.registered(), Vec::<String>::new());
+            assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+}
+
 /// An engine side whose `unregister` parks on a barrier pair once armed:
 /// `entered` (the removal is inside the adapter) then `release`.
 struct BlockingSources {

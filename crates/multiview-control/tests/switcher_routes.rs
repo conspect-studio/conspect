@@ -4,6 +4,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use multiview_compositor::pipeline::Nv12Image;
 use multiview_control::routes::switcher::{authorize_refs, SwitcherRequest};
+use multiview_control::switcher_restart::SwitcherRestartCoordinator;
+use multiview_control::switcher_restart_store::{BootState, BusPair, SwitcherRestartStore};
 use multiview_control::{
     EngineStateSnapshot, SharedSourceDemand, SourceDemandLease, SourceDemandPhase,
     SourceDemandProvider, SourceDemandView,
@@ -91,16 +93,26 @@ fn runtime() -> (
     SwitcherControl,
     multiview_engine::switcher_control::SwitcherTickDriver,
 ) {
+    runtime_on("a", "b")
+}
+
+fn runtime_on(
+    program: &str,
+    preview: &str,
+) -> (
+    SwitcherControl,
+    multiview_engine::switcher_control::SwitcherTickDriver,
+) {
     let (handle, driver) = SwitcherControl::new(SwitcherState::new(
-        SourceRef::new("a"),
-        SourceRef::new("b"),
+        SourceRef::new(program),
+        SourceRef::new(preview),
         vec![],
     ));
     handle
         .set_scenes(ScenePair {
             version: 1,
-            program: scene("a"),
-            preview: scene("b"),
+            program: scene(program),
+            preview: scene(preview),
         })
         .unwrap();
     // Only a real frame publisher may make the REST capability live. Tests
@@ -204,6 +216,218 @@ async fn real_handle_returns_202_then_tick_exact_correlated_completion() {
         events.try_recv().is_err(),
         "idempotent replay never queues a second cut"
     );
+}
+
+async fn durable_runtime(
+    store: SwitcherRestartStore,
+) -> (
+    Arc<SwitcherRestartCoordinator>,
+    SwitcherControl,
+    multiview_engine::switcher_control::SwitcherTickDriver,
+) {
+    let owner = Arc::new(SwitcherRestartCoordinator::new(store, "me1"));
+    let (handle, mut driver) = owner
+        .initialize_checked(
+            BusPair {
+                program: "a".into(),
+                preview: "b".into(),
+            },
+            |pair| Ok(runtime_on(&pair.program, &pair.preview)),
+        )
+        .await
+        .unwrap();
+    handle
+        .seed_durable_generation(owner.completed_generation())
+        .unwrap();
+    driver
+        .seed_durable_generation(owner.completed_generation())
+        .unwrap();
+    (owner, handle, driver)
+}
+
+fn durable_cut(key: &str) -> Request<Body> {
+    post_with_key(
+        "/api/v1/switcher/commands/cut",
+        OPERATOR_TOKEN,
+        request("cut", None),
+        key,
+    )
+}
+
+#[tokio::test]
+async fn durable_refusals_leave_completed_floor_unchanged_then_cut_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SwitcherRestartStore::new(dir.path());
+    let (owner, handle, mut driver) = durable_runtime(store.clone()).await;
+    let h = harness_with(|state| {
+        state
+            .with_sources_store(configured_sources(&["a", "b"]))
+            .with_switcher(handle.clone())
+            .with_switcher_restart(owner.clone())
+    });
+    for index in 1..=3 {
+        let before = owner.generation_floor();
+        assert_eq!(
+            send(&h.router, durable_cut(&format!("cut-{index}")))
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        if index < 3 {
+            handle
+                .set_scenes(ScenePair {
+                    version: index + 1,
+                    program: scene("a"),
+                    preview: scene("b"),
+                })
+                .unwrap();
+            driver.publish_provider_status(multiview_engine::switcher_control::ProviderStatus {
+                scene_version: index + 1,
+                last_tick: index,
+                width: 64,
+                height: 64,
+                fps_num: 25,
+                fps_den: 1,
+            });
+        }
+        let tick = Tick {
+            index,
+            pts: MediaTime::ZERO,
+        };
+        driver.drain_at_tick(tick);
+        driver.commit_composed_tick(tick);
+        until("refusal or application persisted", || {
+            owner.generation_floor() == before + 2
+        })
+        .await;
+        let BootState::Existing {
+            record,
+            had_pending,
+        } = store.load("me1").unwrap()
+        else {
+            panic!("missing journal")
+        };
+        assert!(!had_pending);
+        assert_eq!(
+            record.completed_generation,
+            if index < 3 { 0 } else { before + 1 }
+        );
+        assert_eq!(record.completed.program, if index < 3 { "a" } else { "b" });
+    }
+}
+
+#[tokio::test]
+async fn durable_api_cut_writes_before_tick_and_replays_after_restart() {
+    use multiview_control::audit::{AuditRepository, InMemoryAuditLog};
+    let audit = Arc::new(InMemoryAuditLog::new());
+    let dir = tempfile::tempdir().unwrap();
+    let store = SwitcherRestartStore::new(dir.path());
+    let op = {
+        let (owner, handle, mut driver) = durable_runtime(store.clone()).await;
+        let h = harness_with(|mut state| {
+            state.audit = audit.clone();
+            state
+                .with_sources_store(configured_sources(&["a", "b"]))
+                .with_switcher(handle)
+                .with_switcher_restart(owner.clone())
+        });
+        let response = send(&h.router, durable_cut("original")).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let op = body_json(response).await["operation_id"].clone();
+        let BootState::Existing {
+            record,
+            had_pending,
+        } = store.load("me1").unwrap()
+        else {
+            panic!("missing pending record")
+        };
+        assert!(had_pending);
+        assert_eq!(record.completed.program, "a");
+        assert_eq!(record.pending.unwrap().operation_id, op.as_str().unwrap());
+        assert_eq!(
+            send(&h.router, durable_cut("other")).await.status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            body_json(send(&h.router, durable_cut("original")).await).await["operation_id"],
+            op
+        );
+        let entries = audit.list(Some("me1")).unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "conflicts and replays must not be audited as admissions"
+        );
+        assert_eq!(
+            entries.first().unwrap().detail.as_ref().unwrap()["operation_id"],
+            op
+        );
+        let tick = Tick {
+            index: 1,
+            pts: MediaTime::ZERO,
+        };
+        driver.drain_at_tick(tick);
+        driver.commit_composed_tick(tick);
+        until("durable CUT completion", || {
+            owner.completed().program == "b"
+        })
+        .await;
+        op
+    };
+    let (owner, handle, mut driver) = durable_runtime(store).await;
+    let floor = owner.generation_floor();
+    let h = harness_with(|state| {
+        state
+            .with_sources_store(configured_sources(&["a", "b"]))
+            .with_switcher(handle.clone())
+            .with_switcher_restart(owner.clone())
+    });
+    let replay = send(&h.router, durable_cut("original")).await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(body_json(replay).await["operation_id"], op);
+    let tick = Tick {
+        index: 0,
+        pts: MediaTime::ZERO,
+    };
+    driver.drain_at_tick(tick);
+    driver.commit_composed_tick(tick);
+    let snapshot = handle.snapshot().unwrap();
+    assert_eq!(snapshot.program.as_str(), "b");
+    assert_eq!(snapshot.preview.as_str(), "a");
+    assert_eq!(owner.generation_floor(), floor);
+}
+
+#[tokio::test]
+async fn unavailable_restart_directory_refuses_cut_before_enqueue() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    let store = SwitcherRestartStore::new(&state_dir);
+    let (owner, handle, mut driver) = durable_runtime(store).await;
+    let h = harness_with(|state| {
+        state
+            .with_sources_store(configured_sources(&["a", "b"]))
+            .with_switcher(handle.clone())
+            .with_switcher_restart(owner.clone())
+    });
+    // A regular file in place of the directory also fails for privileged CI users.
+    assert_eq!(
+        state_dir.canonicalize().unwrap().parent(),
+        Some(dir.path().canonicalize().unwrap().as_path())
+    );
+    std::fs::rename(&state_dir, dir.path().join("offline")).unwrap();
+    std::fs::write(&state_dir, b"offline").unwrap();
+    assert_eq!(
+        send(&h.router, durable_cut("storage-down")).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let tick = Tick {
+        index: 1,
+        pts: MediaTime::ZERO,
+    };
+    driver.drain_at_tick(tick);
+    driver.commit_composed_tick(tick);
+    assert_eq!(handle.snapshot().unwrap().program.as_str(), "a");
+    assert_eq!(owner.completed().program, "a");
 }
 
 #[tokio::test]

@@ -889,14 +889,71 @@ pub(crate) async fn submit_switcher(
     // request. `peek` never reserves; a fresh key still passes every check
     // below before `reserve`. The key is scoped per principal and path, so
     // this never answers another principal's operation.
-    if let Some(op) = idem
-        .0
-        .as_deref()
-        .filter(|key| !key.trim().is_empty())
-        .and_then(|key| state.idempotency.peek(key))
+    let Some(key) = idem.0.as_deref().filter(|key| !key.trim().is_empty()) else {
+        return Err(ControlError::Validation(
+            "Idempotency-Key is required".into(),
+        ));
+    };
+    let durable = if let Some(coordinator) = state
+        .switcher_restart
+        .as_ref()
+        .filter(|_| kind != "set_transition")
     {
-        return Ok(accepted(&op, kind));
-    }
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(&req)
+            .map_err(|error| ControlError::Repository(error.to_string()))?;
+        let digest = |input: &[u8]| {
+            use std::fmt::Write;
+            let mut hex = String::with_capacity(64);
+            for byte in Sha256::digest(input) {
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            hex
+        };
+        let hash = digest(&bytes);
+        let scoped = serde_json::to_vec(&(&principal.key_id, key))
+            .map_err(|error| ControlError::Repository(error.to_string()))?;
+        let durable_key = digest(&scoped);
+        let lookup = || {
+            coordinator.lookup(&durable_key, &hash).map_err(|()| {
+                ControlError::Conflict(
+                    "switcher idempotency conflict or interrupted operation".into(),
+                )
+            })
+        };
+        if coordinator.is_uncertain() {
+            return Err(ControlError::EngineBusy);
+        }
+        if let Some(id) = lookup()? {
+            return Ok(accepted(
+                &crate::command::OperationId::from_string(id),
+                kind,
+            ));
+        }
+        let Ok(gate) = coordinator.try_gate() else {
+            if coordinator.is_uncertain() {
+                return Err(ControlError::EngineBusy);
+            }
+            return Ok(crate::problem::Problem::new(
+                409,
+                "switcher-operation-in-flight",
+                "Switcher operation in flight",
+            )
+            .into_response());
+        };
+        if let Some(id) = lookup()? {
+            return Ok(accepted(
+                &crate::command::OperationId::from_string(id),
+                kind,
+            ));
+        }
+        Some((coordinator.clone(), gate, durable_key, hash))
+    } else {
+        if let Some(op) = state.idempotency.peek(key) {
+            return Ok(accepted(&op, kind));
+        }
+        None
+    };
     // SA-2: a fresh AUTO authorizes the transition selection it will render
     // (a stinger's player, a dip or border fill source) and binds it into
     // the command; the engine refuses it if the selection changes before
@@ -948,12 +1005,14 @@ pub(crate) async fn submit_switcher(
     // The request's lease is acquired only on the Fresh reservation arm below;
     // a replay never changes PVW demand. Keep the old lease through admission.
     let demand = state.source_demand.clone();
-    let Some(key) = idem.0.as_deref().filter(|key| !key.trim().is_empty()) else {
-        return Err(ControlError::Validation(
-            "Idempotency-Key is required".into(),
-        ));
+    // The journal owns durable replay. A volatile reservation could otherwise
+    // publish a 202 before enqueue, or outlive a cancelled HTTP request.
+    let volatile_key = durable.is_none().then_some(key);
+    let operation = if durable.is_some() {
+        Reservation::Fresh(crate::command::OperationId::new())
+    } else {
+        state.idempotency.reserve(volatile_key)
     };
-    let operation = state.idempotency.reserve(Some(key));
     let op = match operation {
         Reservation::Capacity => return Err(ControlError::IdempotencyCapacity),
         Reservation::Replay(op) => op,
@@ -967,7 +1026,7 @@ pub(crate) async fn submit_switcher(
                 if let Err(error) =
                     registry.ensure(body, demand.as_ref(), std::time::Instant::now())
                 {
-                    state.idempotency.release(Some(key), &op);
+                    state.idempotency.release(volatile_key, &op);
                     return Ok(crate::problem::Problem::new(
                         409,
                         error.kind(),
@@ -982,7 +1041,7 @@ pub(crate) async fn submit_switcher(
                 // The command is drained after the frame hook adopted the
                 // store (bounded wait, off the clock), so PVW shows it at once.
                 if !registry.adopted_within(ME_LAYOUT_ADOPT_WAIT).await {
-                    state.idempotency.release(Some(key), &op);
+                    state.idempotency.release(volatile_key, &op);
                     return Err(ControlError::EngineBusy);
                 }
             }
@@ -1004,7 +1063,7 @@ pub(crate) async fn submit_switcher(
                         // A select that can never show a picture is refused
                         // with its reason (the source was authorized above).
                         if let Some(reason) = demand.select_refusal(source) {
-                            state.idempotency.release(Some(key), &op);
+                            state.idempotency.release(volatile_key, &op);
                             return Ok(crate::problem::Problem::new(
                                 409,
                                 "source-unavailable",
@@ -1014,7 +1073,7 @@ pub(crate) async fn submit_switcher(
                             .into_response());
                         }
                         let Some(lease) = demand.switcher_preview_lease(source, label) else {
-                            state.idempotency.release(Some(key), &op);
+                            state.idempotency.release(volatile_key, &op);
                             return Ok(crate::problem::Problem::new(
                                 409,
                                 "source-unavailable",
@@ -1034,12 +1093,18 @@ pub(crate) async fn submit_switcher(
                     }
                     (None, _) => None,
                     (_, None) => {
-                        state.idempotency.release(Some(key), &op);
+                        state.idempotency.release(volatile_key, &op);
                         return Err(ControlError::Validation("preview source required".into()));
                     }
                 }
             } else {
                 None
+            };
+            // Stage demand before mailbox admission. A saturated mailbox
+            // releases this request's lease without disturbing live demand.
+            let Ok(permit) = handle.reserve(&op.to_string()) else {
+                state.idempotency.release(volatile_key, &op);
+                return Err(ControlError::EngineBusy);
             };
             let command = SwitcherCommand {
                 operation_id: op.to_string(),
@@ -1047,39 +1112,108 @@ pub(crate) async fn submit_switcher(
                 verb,
                 expect: expect.take(),
             };
-            let admitted = if let Some((target, lease)) = lease {
+            let owner = state.switcher_preview_lease.clone();
+            let control = handle.clone();
+            let id = op.to_string();
+            // Admission outlives a disconnected HTTP client. Keep the audit
+            // and Running-changed notification with the enqueue owner.
+            let audit_state = state.clone();
+            let audit_detail = serde_json::json!({
+                "command": kind,
+                "operation_id": id,
+                "source": target.as_ref().map(|t| &t.source),
+            });
+            let submit = move |admission: Option<(u64, crate::switcher_restart_store::BusPair)>| {
+                let mut terminal = None;
                 let enqueue = || {
-                    handle.try_send(command).map_err(|_| ())?;
-                    Ok(handle.composed_count())
+                    if let Some((generation, expected)) = admission {
+                        terminal = Some(
+                            control
+                                .try_send_durable_reserved(
+                                    permit,
+                                    command,
+                                    generation,
+                                    (
+                                        SourceRef::new(expected.program),
+                                        SourceRef::new(expected.preview),
+                                    ),
+                                )
+                                .map_err(|_| ())?,
+                        );
+                    } else {
+                        control.try_send_reserved(permit, command).map_err(|_| ())?;
+                    }
+                    Ok(control.composed_count())
                 };
-                let owner = &state.switcher_preview_lease;
-                if program_bus {
-                    owner.admit_program(op.to_string(), target, lease, handle, enqueue)
+                if let Some((source, lease)) = lease {
+                    if program_bus {
+                        owner
+                            .admit_program(id, source, lease, &control, enqueue)
+                            .map_err(|_| ())?;
+                    } else {
+                        owner
+                            .admit(id, source, lease, &control, enqueue)
+                            .map_err(|_| ())?;
+                    }
                 } else {
-                    owner.admit(op.to_string(), target, lease, handle, enqueue)
+                    enqueue()?;
                 }
-                .is_ok()
+                audit_state.audit(
+                    &principal.key_id,
+                    crate::audit::AuditAction::Command,
+                    "switcher",
+                    &req.me,
+                    Some(audit_detail),
+                );
+                Ok::<_, ()>(terminal)
+            };
+            let admitted = if let Some((coordinator, gate, durable_key, hash)) = durable {
+                let expected = coordinator.completed();
+                let mut pair = expected.clone();
+                if let Some(selected) = &target {
+                    let bus = if program_bus {
+                        &mut pair.program
+                    } else {
+                        &mut pair.preview
+                    };
+                    selected.engine_ref.as_str().clone_into(bus);
+                } else {
+                    std::mem::swap(&mut pair.program, &mut pair.preview);
+                }
+                let intent = crate::switcher_restart::Intent {
+                    operation_id: op.to_string(),
+                    key: durable_key,
+                    hash,
+                    kind: kind.clone(),
+                    target: pair,
+                };
+                if let Err(error) = coordinator
+                    .submit(gate, intent, move |generation| {
+                        submit(Some((generation, expected)))?.ok_or(())
+                    })
+                    .await
+                {
+                    use crate::switcher_restart::AdmissionError;
+                    let (code, title) = match error {
+                        AdmissionError::NotEnqueued => (
+                            "intent-accepted-apply-pending",
+                            "Durable switcher intent interrupted before enqueue",
+                        ),
+                        AdmissionError::DurabilityUncertain => (
+                            "intent-durability-uncertain",
+                            "Switcher intent durability could not be confirmed",
+                        ),
+                    };
+                    return Ok(crate::problem::Problem::new(503, code, title).into_response());
+                }
+                true
             } else {
-                handle.try_send(command).is_ok()
+                submit(None).is_ok()
             };
             if !admitted {
-                state.idempotency.release(Some(key), &op);
+                state.idempotency.release(volatile_key, &op);
                 return Err(ControlError::EngineBusy);
             }
-            // Audit the accepted request (who selected what); the engine's
-            // outcome follows on the realtime stream. A replay is not audited
-            // again. The source id was authorized above.
-            state.audit(
-                &principal.key_id,
-                crate::audit::AuditAction::Command,
-                "switcher",
-                &req.me,
-                Some(serde_json::json!({
-                    "command": kind,
-                    "operation_id": op.to_string(),
-                    "source": target.as_ref().map(|t| t.source.clone()),
-                })),
-            );
             op
         }
     };

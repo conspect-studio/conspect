@@ -2717,6 +2717,7 @@ pub struct Pipeline {
     /// Live control handle published only when the paired bus provider starts.
     switcher_control: Option<multiview_engine::switcher_control::SwitcherControl>,
     switcher_driver: Option<multiview_engine::switcher_control::SwitcherTickDriver>,
+    switcher_state_dir: Option<PathBuf>,
     /// Stored layouts registered as M/E sources (#307): one registry per
     /// pipeline, shared by every run (the frame hook adopts its engine set,
     /// the routing-aux thread composes its compose set).
@@ -4371,6 +4372,7 @@ impl Pipeline {
             switcher_cell_id,
             switcher_control: None,
             switcher_driver: None,
+            switcher_state_dir: None,
             me_layouts,
             switcher_preview: None,
             stores,
@@ -5799,6 +5801,13 @@ impl Pipeline {
         self.switcher_control.clone()
     }
 
+    /// The state directory used by switcher restart persistence, when the run
+    /// path installed one before attaching the switcher.
+    #[must_use]
+    pub fn switcher_state_dir(&self) -> Option<&Path> {
+        self.switcher_state_dir.as_deref()
+    }
+
     /// Install a real first-slice M/E command handle and separate PVW tap. An
     /// absent `[switcher]` block remains the unchanged legacy one-canvas path.
     /// The caller must attach this pair BEFORE running or serving control.
@@ -6051,6 +6060,7 @@ impl Pipeline {
     /// configured `dir` writes to `<state dir>/cast/<id>`. Call before the
     /// run starts (nothing is created here).
     pub fn set_state_dir(&mut self, state_dir: &Path) {
+        self.switcher_state_dir = Some(state_dir.to_path_buf());
         for output in &mut self.outputs {
             if let RunnableOutput::Cast {
                 id,

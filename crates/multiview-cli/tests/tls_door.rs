@@ -168,6 +168,7 @@ async fn start(network: &str) -> Door {
         None,
         None,
         None,
+        None,
         multiview_control::LiveApplyCaps::default(),
         multiview_control::LiveSourceCapability::synthetic_only(),
         None,
