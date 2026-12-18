@@ -150,9 +150,10 @@ impl Coordinator {
                         // one-second cadence keeps actual renewal requests within five seconds.
                         due = Instant::now() + Duration::from_secs(1);
                         if lease.renew(&*transport).is_err() {
+                            crate::failure::record_control("lease renewal");
                             if let Ok(l) = lease.publisher_lease() {
                                 let (cause, status) = l.last_failure();
-                                eprintln!(
+                                diagnostic!(
                                     "lease renew failed at {}: {cause}; last lease HTTP status {status}",
                                     crate::wall_ms()
                                 );
@@ -170,7 +171,7 @@ impl Coordinator {
                         if shared.is_none() {
                             // Renew succeeded but the local permit is closed: the
                             // answer's notBeforeMs/leaseExpiresAtMs bound sealing.
-                            eprintln!(
+                            diagnostic!(
                                 "lease renew ok at {} but the local permit is closed (notBefore/expiry bound)",
                                 crate::wall_ms()
                             );
@@ -195,7 +196,12 @@ impl Coordinator {
                     if Instant::now() >= due && active[i].load(Ordering::Acquire) {
                         due += Duration::from_secs(20);
                         sequence += 1;
-                        if booking.extend_booking(&*transport, i, sequence).is_err() {
+                        if let Err(reason) = booking.extend_booking(&*transport, i, sequence) {
+                            crate::failure::record_control(if i == 0 {
+                                reason
+                            } else {
+                                "extension B"
+                            });
                             denied.store(true, Ordering::Release);
                         }
                         if i == 0 && booking.funded_expiry() {
@@ -261,6 +267,9 @@ impl Coordinator {
                                     .refresh(&key, &grant, crate::wall_ms(), 0, output)
                                     .is_err()
                                 {
+                                    if i == 1 {
+                                        crate::failure::record_b("refresh");
+                                    }
                                     let _ = receiver.deny(output);
                                     gates[i].shut();
                                 }
@@ -283,7 +292,10 @@ impl Coordinator {
                             // The gate closed during an admission wait (the caller
                             // quiesced this worker): no request was sent; stop.
                             Err(_) if !gates[i].is_open() => {}
-                            Err(_) => {
+                            Err(reason) => {
+                                if i == 1 {
+                                    crate::failure::record_b(reason);
+                                }
                                 let mut slot = slot.lock().unwrap();
                                 let (receiver, output) = &mut *slot;
                                 let _ = receiver.deny(output);
@@ -303,7 +315,8 @@ impl Coordinator {
                     if deadline.lock().unwrap().is_none_or(|d| Instant::now() >= d)
                         && !denied.swap(true, Ordering::AcqRel)
                     {
-                        eprintln!(
+                        crate::failure::record_control("permit");
+                        diagnostic!(
                             "local seal permit closed at {} (lease deadline passed or permit withheld)",
                             crate::wall_ms()
                         );
@@ -322,7 +335,7 @@ impl Coordinator {
                         }
                     }
                     if fail && !flushed {
-                        eprintln!(
+                        diagnostic!(
                             "control fence denied; native receiver queues flushed at {}",
                             crate::wall_ms()
                         );

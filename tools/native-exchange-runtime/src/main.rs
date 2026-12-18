@@ -1,4 +1,8 @@
 //! Private connected authority/CPU decoder proof. Not a QUIC/device proof.
+// Machine mode never emits timing, status sequences, or free-form diagnostics.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => { if !crate::failure::enabled() { eprintln!($($arg)*); } };
+}
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use bytes::Bytes;
 use conspect_media_crypto::{
@@ -12,6 +16,7 @@ use conspect_media_crypto::{
     spool::ReceiptSpool,
 };
 use conspect_native_exchange_runtime::{
+    failure,
     media::{decode, fixture, Output},
     publish, ReceiverRuntime,
 };
@@ -297,6 +302,14 @@ fn copy(tx: &mut TcpStream, rx: &mut TcpStream, b: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 fn main() {
+    if std::env::var_os("CONSPECT_NATIVE_FAILURE_V1").is_some() {
+        failure::install();
+        if let Some(code) = failure::outcome(std::panic::catch_unwind(run)) {
+            let _ = writeln!(std::io::stderr().lock(), "native_failure_v1={code}");
+            std::process::exit(1);
+        }
+        return;
+    }
     conspect_media_crypto::authority_http::status_log_start();
     if let Err(e) = run() {
         eprintln!("{e}");
@@ -415,7 +428,7 @@ fn connected(
         // Never fabricate media for it: if the window is (nearly) over, say so.
         let expiry = state.booking_expiry()?;
         if now().saturating_add(2000) >= expiry {
-            eprintln!(
+            diagnostic!(
                 "credit-cutoff: booking A paid window ends at {expiry}; fragment handoff took {} ms after the marker, leaving {} ms",
                 now().saturating_sub(marker_at),
                 expiry.saturating_sub(now())
@@ -1016,7 +1029,7 @@ fn connected(
     );
     if let Err(e) = decode_evidence(scenario, &intervals, &b_at_expiry) {
         // Counts only (no ids, keys or media): why the evidence is missing.
-        eprintln!(
+        diagnostic!(
             "decode evidence: intervals A={:?} B={:?} B_at_expiry={b_at_expiry:?} empty={empty_decode_skips:?} late_drops={late_drops} ranges_cut={sealing_skipped} B_parked={} B_stale={} B_drained={} B_overflow={}",
             intervals[0], intervals[1], parked[1].parked_total, parked[1].stale, parked[1].drained, parked[1].dropped
         );
