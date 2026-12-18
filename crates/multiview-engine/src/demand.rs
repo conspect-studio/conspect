@@ -813,6 +813,43 @@ impl<T> Book<T> {
         }
         Some(entry)
     }
+
+    /// Detach all owner pins and timed leases for a deleted source. Removes
+    /// lease records atomically with the holder rows; returned handles must be
+    /// dropped after releasing the book lock.
+    fn detach_source_holders(&mut self, id: &str) -> (Vec<Vec<DemandLease<T>>>, Vec<Timed<T>>) {
+        let keys: Vec<(String, PinKind)> = self
+            .pins
+            .range((id.to_owned(), PinKind::Standing)..=(id.to_owned(), PinKind::Manual))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let pins: Vec<_> = keys
+            .iter()
+            .filter_map(|key| self.pins.remove(key))
+            .collect();
+        let timed_keys: Vec<_> = self
+            .timed
+            .keys()
+            .filter(|(source, _)| &**source == id)
+            .cloned()
+            .collect();
+        let timed: Vec<_> = timed_keys
+            .iter()
+            .filter_map(|key| self.timed.remove(key))
+            .collect();
+
+        for lease in pins.iter().flatten() {
+            if let Some(entry) = self.entries.get_mut(&lease.id) {
+                entry.leases.remove(&lease.lease_id);
+            }
+        }
+        for timed in &timed {
+            if let Some(entry) = self.entries.get_mut(&timed.lease.id) {
+                entry.leases.remove(&timed.lease.lease_id);
+            }
+        }
+        (pins, timed)
+    }
 }
 
 /// Which of an owner's standing lease sets a pin belongs to. Each kind is
@@ -1363,44 +1400,35 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
         self.inner.wake();
     }
 
-    /// Source `id` was deleted (review DMD-05): drop every pin it owns (its
-    /// standing set and an operator Start) and every timed lease on it, then
-    /// reconcile so its rails stop. Leases other consumers still hold cannot
-    /// start it: a deleted source resolves to no rails.
+    /// Source `id` was deleted (review DMD-05): atomically detach every pin it
+    /// owns and every timed lease on it from the book, then drop the handles
+    /// outside the lock. This prevents a worker pass from observing a partially
+    /// removed set and reopening a source between two handle drops. Remaining
+    /// leases held by other consumers remain intact; `RailDriver::resolve` is
+    /// authoritative for whether a deleted or otherwise unavailable source can
+    /// satisfy that independent demand.
     pub fn remove_source(&self, id: &str) {
         let (pins, timed) = {
             let mut book = lock(&self.inner.book);
             lock(&self.inner.warm_sources).remove(id);
             book.source_priorities.remove(id);
-            let keys: Vec<(String, PinKind)> = book
-                .pins
-                .range((id.to_owned(), PinKind::Standing)..=(id.to_owned(), PinKind::Manual))
-                .map(|(key, _)| key.clone())
-                .collect();
-            let pins: Vec<_> = keys
-                .iter()
-                .filter_map(|key| book.pins.remove(key))
-                .collect();
-            let timed_keys: Vec<_> = book
-                .timed
-                .keys()
-                .filter(|(source, _)| &**source == id)
-                .cloned()
-                .collect();
-            let timed: Vec<_> = timed_keys
-                .iter()
-                .filter_map(|key| book.timed.remove(key))
-                .collect();
+            let (pins, timed) = book.detach_source_holders(id);
             if let Some(entry) = book.entries.get_mut(id) {
                 entry.close_now = true;
                 entry.surplus_since = None;
                 entry.warmed = Rails::NONE;
+                // Install the stop intent before releasing this lock: a later
+                // replacement lease must not be affected by a delayed restart.
+                entry.restart = true;
+                entry.not_before = None;
+                entry.failures = 0;
+                entry.gave_up = false;
             }
             (pins, timed)
         };
         drop(pins);
         drop(timed);
-        self.restart(id);
+        self.inner.wake();
     }
 
     /// Record rails the run started itself before the worker existed.
@@ -2049,7 +2077,12 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 |id, rails| self.driver.resolve(id, rails),
                 |id, entry| {
                     let asked = entry.wanted();
-                    let desired = if entry.close_now {
+                    // A pending stop with nothing currently running is already
+                    // satisfied; clear it before computing wanted so independent
+                    // remaining consumers are admitted in this same pass.
+                    let desired = if entry.close_now
+                        && !(entry.running.is_empty() && (entry.restart || entry.stale))
+                    {
                         Rails::NONE
                     } else if warm_sources.contains(id.as_ref()) {
                         asked.union(entry.warmed)
@@ -2731,6 +2764,8 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::AtomicUsize;
 
+    type StartGate = Arc<(Mutex<bool>, std::sync::Condvar, Arc<AtomicBool>)>;
+
     /// Counts every rail change and models a source's frames by hand.
     #[derive(Default)]
     struct Fake {
@@ -2751,6 +2786,8 @@ mod tests {
         publish_on_start: AtomicBool,
         /// Sources whose start blocks until removed from this set (a wedged open).
         wedged: Mutex<HashSet<String>>,
+        /// Hold the start after entry into `transition`, until the test releases it.
+        start_gate: Option<StartGate>,
         /// Transition threads blocked in a wedged open right now, and the peak.
         blocked: AtomicUsize,
         blocked_peak: AtomicUsize,
@@ -2798,6 +2835,18 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 self.blocked.fetch_sub(1, Ordering::SeqCst);
+            }
+            if to.video && !from.video {
+                if let Some(gate) = &self.start_gate {
+                    let (released, cv, entered) = &**gate;
+                    entered.store(true, Ordering::Release);
+                    let mut released = lock(released);
+                    let (guard, result) = cv
+                        .wait_timeout_while(released, Duration::from_secs(2), |released| !*released)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    released = guard;
+                    assert!(*released, "test start gate timed out: {result:?}");
+                }
             }
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
@@ -4371,9 +4420,24 @@ mod tests {
             assert!(manager
                 .touch("cam", Rails::VIDEO, tag("jpeg"), Duration::from_secs(60))
                 .is_some());
-            wait("started", || {
-                fake.video_starts.load(Ordering::SeqCst) == round
-            });
+            let started_deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let observed = fake.video_starts.load(Ordering::SeqCst);
+                assert!(
+                    observed <= round,
+                    "round {round}: duplicate start count {observed}; status={:?}",
+                    manager.status("cam")
+                );
+                if observed == round {
+                    break;
+                }
+                assert!(
+                    Instant::now() < started_deadline,
+                    "timed out waiting for started: round {round}, observed start count {observed}, status={:?}",
+                    manager.status("cam")
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
             manager.remove_source("cam");
             wait("nothing left", || manager.active_len() == 0);
         }
@@ -4384,6 +4448,111 @@ mod tests {
         );
         assert_eq!(lock(&manager.inner.book).pins.len(), 0);
         assert_eq!(lock(&manager.inner.book).timed.len(), 0);
+        manager.shutdown();
+    }
+
+    #[test]
+    fn remove_during_start_cannot_inherit_timed_or_manual_leases() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let gate: StartGate = Arc::new((
+            Mutex::new(false),
+            std::sync::Condvar::new(),
+            Arc::clone(&entered),
+        ));
+        let fake = Arc::new(Fake {
+            start_gate: Some(Arc::clone(&gate)),
+            ..Fake::default()
+        });
+        let driver: Arc<dyn RailDriver<u8>> = fake.clone();
+        let mut cfg = config(0);
+        // The fake deliberately blocks after entering transition; keep that
+        // pause separate from the real start-timeout policy under test.
+        cfg.start_timeout = Duration::from_secs(5);
+        let manager = DemandManager::new(SourceRegistry::new(), driver, cfg);
+        manager.start();
+        manager.start_source("cam");
+        manager
+            .touch("cam", Rails::VIDEO, tag("jpeg"), Duration::from_secs(60))
+            .unwrap();
+        wait("start entered", || entered.load(Ordering::Acquire));
+        manager.remove_source("cam");
+        {
+            let (released, cv, _) = &*gate;
+            *lock(released) = true;
+            cv.notify_all();
+        }
+        wait("removed start retired", || manager.active_len() == 0);
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.video_stops.load(Ordering::SeqCst), 1);
+        assert_eq!(lock(&manager.inner.book).timed.len(), 0);
+        assert!(lock(&manager.inner.book).pins.is_empty());
+        let clean = manager.acquire("cam", Rails::VIDEO, tag("new"), None);
+        assert_eq!(manager.status("cam").consumers.len(), 1);
+        wait("fresh generation starts", || {
+            fake.video_starts.load(Ordering::SeqCst) == 2
+        });
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), 2);
+        drop(clean);
+        manager.shutdown();
+    }
+
+    #[test]
+    fn removing_source_detaches_only_its_owners_across_sources() {
+        let fake = Arc::new(Fake::default());
+        let driver: Arc<dyn RailDriver<u8>> = Arc::<Fake>::clone(&fake);
+        let manager = DemandManager::new(SourceRegistry::new(), driver, config(0));
+        let external = manager.acquire("A", Rails::VIDEO, tag("external-a"), None);
+        let independent = manager.acquire("B", Rails::VIDEO, tag("external-b"), None);
+        manager.start_source("A");
+        assert!(manager
+            .touch("A", Rails::VIDEO, tag("timed-a"), Duration::from_secs(60))
+            .is_some());
+        let owner_a = ConsumerTag::new(ConsumerClass::Preview, "owner-a");
+        let owner_b = ConsumerTag::new(ConsumerClass::Preview, "owner-b");
+        manager.set_pins("A", vec![("B".into(), Rails::VIDEO, owner_a.clone())]);
+        manager.set_pins("B", vec![("B".into(), Rails::VIDEO, owner_b.clone())]);
+        let start_count = fake.video_starts.load(Ordering::SeqCst);
+        // Exercise atomic detachment of an owner's cross-source pin. Assert
+        // records after unlocking so a failed assertion cannot drop leases
+        // while holding the book mutex.
+        let (pins, timed, remaining) = {
+            let mut book = lock(&manager.inner.book);
+            let detached = book.detach_source_holders("A");
+            let remaining = (
+                book.pins.contains_key(&("A".into(), PinKind::Standing)),
+                book.pins
+                    .get(&("B".into(), PinKind::Standing))
+                    .map(Vec::len),
+                book.entries["B"].leases.len(),
+                book.entries["A"].leases.len(),
+            );
+            (detached.0, detached.1, remaining)
+        };
+        assert_eq!(remaining, (false, Some(1), 2, 1));
+        drop(pins);
+        drop(timed);
+        // Restore A's owned pin so the public removal path is exercised too.
+        manager.set_pins("A", vec![("B".into(), Rails::VIDEO, owner_a)]);
+        manager.remove_source("A");
+        let close_restart = {
+            let book = lock(&manager.inner.book);
+            let entry = &book.entries["A"];
+            (entry.close_now, entry.restart)
+        };
+        assert_eq!(close_restart, (true, true));
+        manager.start();
+        wait("independent A and B demand served", || {
+            let running = lock(&fake.running);
+            running.get("A") == Some(&Rails::VIDEO) && running.get("B") == Some(&Rails::VIDEO)
+        });
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), start_count + 2);
+        assert_eq!(manager.status("A").consumers, vec![tag("external-a")]);
+        assert_eq!(
+            manager.status("B").consumers,
+            vec![tag("external-b"), owner_b]
+        );
+        drop(external);
+        drop(independent);
         manager.shutdown();
     }
 
