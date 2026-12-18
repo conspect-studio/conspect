@@ -66,6 +66,65 @@ async fn vision_fails_closed_before_sampling_or_retrieval() {
     );
 }
 
+#[tokio::test]
+async fn monitor_rejects_scoped_access_and_untrusted_options() {
+    let h = harness();
+    let path = "/api/v1/vision/cam-a";
+    for op in ["fast", "monitor_start", "monitor_stop", "monitor_status"] {
+        let request = match op {
+            "fast" | "monitor_start" => json!({"op":op,"profile":"live"}),
+            _ => json!({"op":op}),
+        };
+        assert_eq!(
+            send(&h.router, post_json(path, SCOPED_TOKEN, &request))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for denied in [
+        json!({"op":"monitor_status"}),
+        json!({"op":"monitor_start","profile":"live"}),
+        json!({"op":"monitor_save","epoch":"x","pts_ns":"1"}),
+    ] {
+        assert_eq!(
+            send(&h.router, post_json(path, VIEWER_TOKEN, &denied))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for (request, expected) in [
+        (
+            json!({"op":"fast","profile":"bogus"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"op":"monitor_start","profile":"describe"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"op":"monitor_stop","profile":"live"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"op":"monitor_save","epoch":"e","pts_ns":"1","latest":{"alert":true}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"op":"monitor_start","profile":"people","phrase":"x","token":"fake"}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            send(&h.router, post_json(path, OPERATOR_TOKEN, &request))
+                .await
+                .status(),
+            expected
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[allow(clippy::unwrap_used)]
@@ -157,6 +216,108 @@ mod progressive {
         fn vision_picture(&self, _: &str) -> Option<(Vec<u8>, i64, Option<u64>)> {
             Some((JPEG.to_vec(), 123, Some(7)))
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn server_monitor_preserves_sample_and_rejects_stale_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let fast = tokio::net::UnixListener::bind(dir.path().join("fast.sock")).unwrap();
+        let deep = tokio::net::UnixListener::bind(dir.path().join("worker.sock")).unwrap();
+        let h = support::harness_with(|s| {
+            s.sources
+                .create(
+                    "cam-a",
+                    multiview_control::resource_store::ResourceInput {
+                        name: "camera".into(),
+                        body: json!({"private":"not public"}),
+                    },
+                )
+                .unwrap();
+            s.with_vision_socket(dir.path().join("worker.sock"))
+                .with_preview(Arc::new(Picture))
+        });
+        let post = |body| post_json(ROUTE, OPERATOR_TOKEN, &body);
+        let start = send(
+            &h.router,
+            post(json!({"op":"monitor_start","profile":"news"})),
+        )
+        .await;
+        assert_eq!(start.status(), StatusCode::OK);
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), fast.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut metadata = vec![0; usize::try_from(socket.read_u32().await.unwrap()).unwrap()];
+        let mut jpeg = vec![0; usize::try_from(socket.read_u32().await.unwrap()).unwrap()];
+        socket.read_exact(&mut metadata).await.unwrap();
+        socket.read_exact(&mut jpeg).await.unwrap();
+        assert_eq!(jpeg, JPEG);
+        let payload: serde_json::Value = serde_json::from_slice(&metadata).unwrap();
+        assert_eq!(payload["options"]["monitor"], true);
+        assert_eq!(payload["pts_ns"], "123");
+        let latest = json!({"pts_ns":"123","epoch":payload["epoch"],"utc_ms":payload["utc_ms"],"objects":[],"text":[],"events":[],"alert":true});
+        let reply = serde_json::to_vec(&json!({"source":"cam-a","latest":latest})).unwrap();
+        socket
+            .write_u32(u32::try_from(reply.len()).unwrap())
+            .await
+            .unwrap();
+        socket.write_all(&reply).await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let res = send(&h.router, post(json!({"op":"monitor_status"}))).await;
+                let value: serde_json::Value =
+                    serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                assert!(!value.to_string().contains("not public"));
+                if value.get("latest").is_some() {
+                    break value;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(status["latest"], latest);
+        assert_eq!(
+            status["jpeg"],
+            base64::engine::general_purpose::STANDARD.encode(JPEG)
+        );
+        let save = |pts| post(json!({"op":"monitor_save","epoch":payload["epoch"],"pts_ns":pts}));
+        assert_eq!(
+            send(&h.router, save("122")).await.status(),
+            StatusCode::CONFLICT
+        );
+        let request = save("123");
+        let router = h.router.clone();
+        let job = tokio::spawn(async move { send(&router, request).await });
+        let (mut worker, _) = tokio::time::timeout(Duration::from_secs(3), deep.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = vec![0; usize::try_from(worker.read_u32().await.unwrap()).unwrap()];
+        assert_eq!(worker.read_u32().await.unwrap(), 0);
+        worker.read_exact(&mut buf).await.unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(saved["options"]["latest"], latest);
+        assert_eq!(saved["options"]["op"], "save_fast");
+        let success = br#"{"source":"cam-a","id":3}"#;
+        worker
+            .write_u32(u32::try_from(success.len()).unwrap())
+            .await
+            .unwrap();
+        worker.write_all(success).await.unwrap();
+        assert_eq!(job.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            send(&h.router, post(json!({"op":"monitor_stop"})))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&h.router, save("123")).await.status(),
+            StatusCode::CONFLICT
+        );
     }
 
     #[tokio::test]

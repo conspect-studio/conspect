@@ -1381,12 +1381,17 @@ msgstr ""
 msgid "Alarms matching the current filter."
 msgstr ""
 
+#: src/vision/FastMonitor.tsx
+msgid "Alert"
+msgstr ""
+
 #. placeholder {0}: date(a.utc)
 #. placeholder {1}: a.message
 #: src/vision/Inspector.tsx
 msgid "Alert · {0} UTC · {1} detected"
 msgstr ""
 
+#: src/vision/FastMonitor.tsx
 #: src/vision/Inspector.tsx
 msgid "Alert phrase (optional)"
 msgstr ""
@@ -4227,6 +4232,10 @@ msgstr ""
 msgid "Could not save location"
 msgstr ""
 
+#: src/vision/FastMonitor.tsx
+msgid "Could not save monitor metadata."
+msgstr ""
+
 #: src/pages/SalvosPage.tsx
 msgid "Could not save salvo"
 msgstr ""
@@ -6013,8 +6022,20 @@ msgstr ""
 msgid "Fallback — still preview (~1 fps)"
 msgstr ""
 
+#: src/vision/VisionPanel.tsx
+msgid "Fast inspection and server monitor"
+msgstr ""
+
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Fast production LAN"
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "Fast vision · server monitor"
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "Fast vision request failed. Retry when the source is available."
 msgstr ""
 
 #: src/docs/registry.ts
@@ -7232,6 +7253,10 @@ msgstr ""
 
 #: src/vision/Inspector.tsx
 msgid "Inspect frame"
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "Inspect now"
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx
@@ -8821,6 +8846,10 @@ msgstr ""
 msgid "Model"
 msgstr ""
 
+#: src/vision/FastMonitor.tsx
+msgid "Model diagnostics"
+msgstr ""
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Model forecast"
 msgstr ""
@@ -9315,6 +9344,10 @@ msgstr ""
 
 #: src/layout/components/SourcePalette.tsx
 msgid "No drop target."
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "No events"
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -10180,6 +10213,10 @@ msgstr ""
 
 #: src/pages/approved/BusInspector.tsx
 msgid "One writer for all delayed cells. Counts restart when the writer changes. Missing reads include startup and skipped ticks."
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "One-shot inspection"
 msgstr ""
 
 #: src/devices/DeviceStateBadge.tsx
@@ -11210,6 +11247,10 @@ msgstr ""
 msgid "Products"
 msgstr ""
 
+#: src/vision/FastMonitor.tsx
+msgid "Profile"
+msgstr ""
+
 #: src/pages/TallyPage.tsx
 msgid "Profile deleted"
 msgstr ""
@@ -11325,6 +11366,10 @@ msgstr ""
 msgid "Program-output timing is designed to remain independent of this device: if it fails, bound sources ride the tile ladder and outputs ride their failover policy. Continuity is a design objective, not an uptime warranty."
 msgstr ""
 
+#: src/vision/FastMonitor.tsx
+msgid "Progressive detections and continuous server-side monitoring. This is separate from browser Watch."
+msgstr ""
+
 #: src/pages/CastPage.tsx
 msgid "Promote this ephemeral session to a permanent managed Cast device."
 msgstr ""
@@ -11433,6 +11478,14 @@ msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Queued. Waiting for the routing boundary."
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "Quick caption · GPU VLM"
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "Quick caption runs as a one-shot GPU VLM request."
 msgstr ""
 
 #: src/pages/WindyRecording.tsx
@@ -12072,6 +12125,10 @@ msgstr ""
 msgid "Requested upstream URLs, one per line"
 msgstr ""
 
+#: src/vision/FastMonitor.tsx
+msgid "Requesting latest vision result…"
+msgstr ""
+
 #: src/pages/SettingsPage.tsx
 msgid "Requests will be unauthenticated."
 msgstr ""
@@ -12195,6 +12252,7 @@ msgstr ""
 #: src/cast/CastButton.tsx
 #: src/pages/approved/SourcesSurface.tsx
 #: src/resources/SourceDeleteAudio.tsx
+#: src/vision/FastMonitor.tsx
 #: src/vision/Inspector.tsx
 msgid "Retry"
 msgstr ""
@@ -12673,6 +12731,10 @@ msgstr ""
 msgid "Save metadata"
 msgstr ""
 
+#: src/vision/FastMonitor.tsx
+msgid "Save monitor metadata"
+msgstr ""
+
 #: src/events/AutomationPanel.tsx
 msgid "Save rule"
 msgstr ""
@@ -12737,6 +12799,10 @@ msgstr ""
 #. placeholder {0}: pendingOperation.assetId
 #: src/components/broadcast/library/VTReferenceSummary.tsx
 msgid "Saved asset {0}"
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "Saved for semantic search"
 msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
@@ -13153,6 +13219,10 @@ msgstr ""
 
 #: src/pages/IptvPage.tsx
 msgid "Serve the playlist and guide"
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "Server monitor active"
 msgstr ""
 
 #: src/vision/SearchMetadata.tsx
@@ -13644,6 +13714,7 @@ msgid "Stale — last successful poll; the status poll is failing."
 msgstr ""
 
 #: src/components/broadcast/ProductionDesk.tsx
+#: src/vision/FastMonitor.tsx
 msgid "Stale frame"
 msgstr ""
 
@@ -13675,6 +13746,10 @@ msgstr ""
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Start new capture"
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "Start server monitor"
 msgstr ""
 
 #. placeholder {0}: String(count)
@@ -13895,6 +13970,10 @@ msgstr ""
 #. placeholder {0}: schedule.player
 #: src/pages/FillRefreshStatus.tsx
 msgid "Stop scheduled updates on {0}? This does not stop playback."
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "Stop server monitor"
 msgstr ""
 
 #: src/pages/CastPage.tsx
@@ -15412,6 +15491,10 @@ msgstr ""
 msgid "This format is not supported on this output kind."
 msgstr ""
 
+#: src/vision/FastMonitor.tsx
+msgid "This frame is no longer available. No metadata was saved."
+msgstr ""
+
 #: src/pages/LayoutEditorPage.tsx
 msgid "This grid layout's body could not be parsed (its track or area lists are malformed). Fix the stored document via the API."
 msgstr ""
@@ -16188,6 +16271,10 @@ msgstr ""
 msgid "Update schedule…"
 msgstr ""
 
+#: src/vision/FastMonitor.tsx
+msgid "Updated"
+msgstr ""
+
 #: src/pages/AudioPage.tsx
 msgid "Updated outputs:"
 msgstr ""
@@ -16458,6 +16545,10 @@ msgstr ""
 msgid "Vision input"
 msgstr ""
 
+#: src/vision/FastMonitor.tsx
+msgid "Vision model is unavailable or not configured."
+msgstr ""
+
 #: src/vision/VisualRouting.tsx
 msgid "Visual routing"
 msgstr ""
@@ -16564,6 +16655,10 @@ msgstr ""
 
 #: src/cast/StatsForNerds.tsx
 msgid "Waiting for the engine to describe this stream…"
+msgstr ""
+
+#: src/vision/FastMonitor.tsx
+msgid "Waiting for the first frame"
 msgstr ""
 
 #: src/pages/SystemPage.tsx

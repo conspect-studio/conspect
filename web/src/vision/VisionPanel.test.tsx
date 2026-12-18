@@ -17,7 +17,7 @@ it('offers one inspection action, sends one request, and announces progress befo
   fireEvent.click(action);
   expect(action).toBeDisabled();
   expect(action).toHaveTextContent('Inspecting…');
-  expect(screen.getByText(/Analysing the frozen frame/)).toBeTruthy();
+  expect(screen.getByRole('status')).toHaveTextContent('Analysing');
   fireEvent.click(action);
   expect(inspect).toHaveBeenCalledTimes(1);
   expect(inspect).toHaveBeenCalledWith('au-abc-news', [], false, expect.any(AbortSignal), false, 'en', expect.any(Function), false);

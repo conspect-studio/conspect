@@ -47,8 +47,8 @@ const fastProfile = z.enum(['live', 'news', 'sport', 'people', 'compliance', 'de
 const fastResult = z.object({
   source: z.string(),
   active: z.boolean(),
-  profile: fastProfile,
-  phrase: z.string(),
+  profile: fastProfile.default('live'),
+  phrase: z.string().nullish().transform(s => s ?? ''),
   latest: z.object({
     pts_ns: z.string().regex(/^-?\d+$/u),
     epoch: z.string(),
@@ -63,18 +63,16 @@ const fastResult = z.object({
   diagnostics: z.object({
     model: z.string(), provider: z.string(), device: z.string(), vram_mb: z.number().optional(),
     p50_ms: z.number(), p95_ms: z.number(), fps: z.number(), dropped: z.number(), warm: z.boolean(), fallback: z.boolean(),
-  }).optional(),
-    jpeg: z.union([z.string(), z.instanceof(Blob)]).optional(),
+  }).partial().optional(),
+  jpeg: z.union([z.string(), z.instanceof(Blob)]).optional(),
 });
 export type FastProfile = z.infer<typeof fastProfile>;
 export type FastResult = z.infer<typeof fastResult>;
-type FastRequest = { op: 'fast' | 'monitor_start'; profile: FastProfile; phrase?: string } | { op: 'monitor_stop' | 'monitor_status' } | { op: 'monitor_save'; epoch: string; pts_ns: string };
-
-async function fastRequest(source: string, body: FastRequest, signal: AbortSignal, onFrame: (jpeg: Blob) => void = () => undefined): Promise<FastResult> {
-  const response: Response = await globalThis.fetch(`/api/v1/vision/${encodeURIComponent(source)}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: `${inspectionFormat}, application/json` },
-    body: JSON.stringify(body), signal, cache: 'no-store',
+async function fastRequest(source: string, body: components['schemas']['VisionRequest'], signal: AbortSignal, onFrame: (jpeg: Blob) => void = () => undefined): Promise<FastResult> {
+  const { response } = await createApiClient().POST('/api/v1/vision/{id}', {
+    params: { path: { id: source } }, body, signal, cache: 'no-store',
+    headers: { Accept: body.op === 'fast' ? inspectionFormat : 'application/json' },
+    parseAs: 'stream',
   });
   if (!response.ok) throw new VisionError(response.status);
   const expected = fastResult.extend({ source: z.literal(source) });
@@ -83,6 +81,7 @@ async function fastRequest(source: string, body: FastRequest, signal: AbortSigna
   if (type !== inspectionFormat || !response.body) throw new VisionError(503);
   const { jpeg, result } = await readInspection(response.body, onFrame);
   if (!result || typeof result !== 'object') throw new VisionError(503);
+  if ('status' in result && typeof result.status === 'number') throw new VisionError(result.status);
   return expected.parse({ ...result, jpeg });
 }
 
@@ -111,30 +110,11 @@ export class VisionError extends Error {
 
 async function request(
   source: string,
-  body: components['schemas']['VisionRequest'] | FastRequest,
+  body: components['schemas']['VisionRequest'],
   signal: AbortSignal,
 ): Promise<unknown> {
-  if ('op' in body && ['fast', 'monitor_start', 'monitor_stop', 'monitor_status', 'monitor_save'].includes(body.op)) {
-    const { data, response } = await createApiClient().POST('/api/v1/vision/{id}', {
-      params: { path: { id: source } },
-      // Fast/monitor operations exist on the server but not in the published OpenAPI yet.
-      // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-      body: body as components['schemas']['VisionRequest'],
-      signal,
-      cache: 'no-store',
-    });
-    if (!response.ok) throw new VisionError(response.status);
-    z.object({ source: z.literal(source) }).parse(data);
-    return data;
-  }
-  if (!('op' in body) || !['inspect', 'save', 'search', 'get', 'clear', 'segment'].includes(body.op)) {
-    throw new VisionError(400);
-  }
   const { data, response } = await createApiClient().POST('/api/v1/vision/{id}', {
-    params: { path: { id: source } },
-    // The runtime guard above proves this operation belongs to the generated enum.
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-    body: body as components['schemas']['VisionRequest'], signal, cache: 'no-store',
+    params: { path: { id: source } }, body, signal, cache: 'no-store',
   });
   if (!response.ok) throw new VisionError(response.status);
   z.object({ source: z.literal(source) }).parse(data);

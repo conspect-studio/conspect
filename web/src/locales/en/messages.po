@@ -1381,12 +1381,17 @@ msgstr "Alarms are raised by content-aware fault probes attached to a tile. Prob
 msgid "Alarms matching the current filter."
 msgstr "Alarms matching the current filter."
 
+#: src/vision/FastMonitor.tsx
+msgid "Alert"
+msgstr "Alert"
+
 #. placeholder {0}: date(a.utc)
 #. placeholder {1}: a.message
 #: src/vision/Inspector.tsx
 msgid "Alert · {0} UTC · {1} detected"
 msgstr "Alert · {0} UTC · {1} detected"
 
+#: src/vision/FastMonitor.tsx
 #: src/vision/Inspector.tsx
 msgid "Alert phrase (optional)"
 msgstr "Alert phrase (optional)"
@@ -4227,6 +4232,10 @@ msgstr "Could not save layout"
 msgid "Could not save location"
 msgstr "Could not save location"
 
+#: src/vision/FastMonitor.tsx
+msgid "Could not save monitor metadata."
+msgstr "Could not save monitor metadata."
+
 #: src/pages/SalvosPage.tsx
 msgid "Could not save salvo"
 msgstr "Could not save salvo"
@@ -6013,9 +6022,21 @@ msgstr "Failures use RFC 9457 problem documents (<0>application/problem+json</0>
 msgid "Fallback — still preview (~1 fps)"
 msgstr "Fallback — still preview (~1 fps)"
 
+#: src/vision/VisionPanel.tsx
+msgid "Fast inspection and server monitor"
+msgstr "Fast inspection and server monitor"
+
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Fast production LAN"
 msgstr "Fast production LAN"
+
+#: src/vision/FastMonitor.tsx
+msgid "Fast vision · server monitor"
+msgstr "Fast vision · server monitor"
+
+#: src/vision/FastMonitor.tsx
+msgid "Fast vision request failed. Retry when the source is available."
+msgstr "Fast vision request failed. Retry when the source is available."
 
 #: src/docs/registry.ts
 #: src/pages/docs/FeaturesPage.tsx
@@ -7233,6 +7254,10 @@ msgstr "Inspect bus connections"
 #: src/vision/Inspector.tsx
 msgid "Inspect frame"
 msgstr "Inspect frame"
+
+#: src/vision/FastMonitor.tsx
+msgid "Inspect now"
+msgstr "Inspect now"
 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Inspect the cached elementary-stream inventory of a configured input (read-only). A bindable stream above becomes an input id once you bind it as a source."
@@ -8821,6 +8846,10 @@ msgstr "Mode change accepted"
 msgid "Model"
 msgstr "Model"
 
+#: src/vision/FastMonitor.tsx
+msgid "Model diagnostics"
+msgstr "Model diagnostics"
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Model forecast"
 msgstr "Model forecast"
@@ -9316,6 +9345,10 @@ msgstr "No devices adopted."
 #: src/layout/components/SourcePalette.tsx
 msgid "No drop target."
 msgstr "No drop target."
+
+#: src/vision/FastMonitor.tsx
+msgid "No events"
+msgstr "No events"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "No existing refresh schedule."
@@ -10181,6 +10214,10 @@ msgstr "One accumulated total. This recording holds the same weather interval."
 #: src/pages/approved/BusInspector.tsx
 msgid "One writer for all delayed cells. Counts restart when the writer changes. Missing reads include startup and skipped ticks."
 msgstr "One writer for all delayed cells. Counts restart when the writer changes. Missing reads include startup and skipped ticks."
+
+#: src/vision/FastMonitor.tsx
+msgid "One-shot inspection"
+msgstr "One-shot inspection"
 
 #: src/devices/DeviceStateBadge.tsx
 msgid "Online"
@@ -11210,6 +11247,10 @@ msgstr "Production desk"
 msgid "Products"
 msgstr "Products"
 
+#: src/vision/FastMonitor.tsx
+msgid "Profile"
+msgstr "Profile"
+
 #: src/pages/TallyPage.tsx
 msgid "Profile deleted"
 msgstr "Profile deleted"
@@ -11325,6 +11366,10 @@ msgstr "Program timecode"
 msgid "Program-output timing is designed to remain independent of this device: if it fails, bound sources ride the tile ladder and outputs ride their failover policy. Continuity is a design objective, not an uptime warranty."
 msgstr "Program-output timing is designed to remain independent of this device: if it fails, bound sources ride the tile ladder and outputs ride their failover policy. Continuity is a design objective, not an uptime warranty."
 
+#: src/vision/FastMonitor.tsx
+msgid "Progressive detections and continuous server-side monitoring. This is separate from browser Watch."
+msgstr "Progressive detections and continuous server-side monitoring. This is separate from browser Watch."
+
 #: src/pages/CastPage.tsx
 msgid "Promote this ephemeral session to a permanent managed Cast device."
 msgstr "Promote this ephemeral session to a permanent managed Cast device."
@@ -11434,6 +11479,14 @@ msgstr "Queued remote actions you can cancel locally, and the immutable account 
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Queued. Waiting for the routing boundary."
 msgstr "Queued. Waiting for the routing boundary."
+
+#: src/vision/FastMonitor.tsx
+msgid "Quick caption · GPU VLM"
+msgstr "Quick caption · GPU VLM"
+
+#: src/vision/FastMonitor.tsx
+msgid "Quick caption runs as a one-shot GPU VLM request."
+msgstr "Quick caption runs as a one-shot GPU VLM request."
 
 #: src/pages/WindyRecording.tsx
 msgid "Radar"
@@ -12072,6 +12125,10 @@ msgstr "Requested transport"
 msgid "Requested upstream URLs, one per line"
 msgstr "Requested upstream URLs, one per line"
 
+#: src/vision/FastMonitor.tsx
+msgid "Requesting latest vision result…"
+msgstr "Requesting latest vision result…"
+
 #: src/pages/SettingsPage.tsx
 msgid "Requests will be unauthenticated."
 msgstr "Requests will be unauthenticated."
@@ -12195,6 +12252,7 @@ msgstr "Results: {0}"
 #: src/cast/CastButton.tsx
 #: src/pages/approved/SourcesSurface.tsx
 #: src/resources/SourceDeleteAudio.tsx
+#: src/vision/FastMonitor.tsx
 #: src/vision/Inspector.tsx
 msgid "Retry"
 msgstr "Retry"
@@ -12673,6 +12731,10 @@ msgstr "Save location"
 msgid "Save metadata"
 msgstr "Save metadata"
 
+#: src/vision/FastMonitor.tsx
+msgid "Save monitor metadata"
+msgstr "Save monitor metadata"
+
 #: src/events/AutomationPanel.tsx
 msgid "Save rule"
 msgstr "Save rule"
@@ -12738,6 +12800,10 @@ msgstr "Saved as device"
 #: src/components/broadcast/library/VTReferenceSummary.tsx
 msgid "Saved asset {0}"
 msgstr "Saved asset {0}"
+
+#: src/vision/FastMonitor.tsx
+msgid "Saved for semantic search"
+msgstr "Saved for semantic search"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Saved sessions"
@@ -13154,6 +13220,10 @@ msgstr "Serial {0}, valid to {1}."
 #: src/pages/IptvPage.tsx
 msgid "Serve the playlist and guide"
 msgstr "Serve the playlist and guide"
+
+#: src/vision/FastMonitor.tsx
+msgid "Server monitor active"
+msgstr "Server monitor active"
 
 #: src/vision/SearchMetadata.tsx
 msgid "Server-wide · Oldest metadata expires at 2,048 entries or 64 MiB · No frames saved"
@@ -13644,6 +13714,7 @@ msgid "Stale — last successful poll; the status poll is failing."
 msgstr "Stale — last successful poll; the status poll is failing."
 
 #: src/components/broadcast/ProductionDesk.tsx
+#: src/vision/FastMonitor.tsx
 msgid "Stale frame"
 msgstr "Stale frame"
 
@@ -13676,6 +13747,10 @@ msgstr "Start cast"
 #: src/pages/WindyFillDialog.tsx
 msgid "Start new capture"
 msgstr "Start new capture"
+
+#: src/vision/FastMonitor.tsx
+msgid "Start server monitor"
+msgstr "Start server monitor"
 
 #. placeholder {0}: String(count)
 #. placeholder {0}: String(selected.size)
@@ -13896,6 +13971,10 @@ msgstr "Stop schedule"
 #: src/pages/FillRefreshStatus.tsx
 msgid "Stop scheduled updates on {0}? This does not stop playback."
 msgstr "Stop scheduled updates on {0}? This does not stop playback."
+
+#: src/vision/FastMonitor.tsx
+msgid "Stop server monitor"
+msgstr "Stop server monitor"
 
 #: src/pages/CastPage.tsx
 msgid "Stop session"
@@ -15412,6 +15491,10 @@ msgstr "This format does not match this output's medium."
 msgid "This format is not supported on this output kind."
 msgstr "This format is not supported on this output kind."
 
+#: src/vision/FastMonitor.tsx
+msgid "This frame is no longer available. No metadata was saved."
+msgstr "This frame is no longer available. No metadata was saved."
+
 #: src/pages/LayoutEditorPage.tsx
 msgid "This grid layout's body could not be parsed (its track or area lists are malformed). Fix the stored document via the API."
 msgstr "This grid layout's body could not be parsed (its track or area lists are malformed). Fix the stored document via the API."
@@ -16188,6 +16271,10 @@ msgstr "Update credentials"
 msgid "Update schedule…"
 msgstr "Update schedule…"
 
+#: src/vision/FastMonitor.tsx
+msgid "Updated"
+msgstr "Updated"
+
 #: src/pages/AudioPage.tsx
 msgid "Updated outputs:"
 msgstr "Updated outputs:"
@@ -16458,6 +16545,10 @@ msgstr "Vision · Inspect and search"
 msgid "Vision input"
 msgstr "Vision input"
 
+#: src/vision/FastMonitor.tsx
+msgid "Vision model is unavailable or not configured."
+msgstr "Vision model is unavailable or not configured."
+
 #: src/vision/VisualRouting.tsx
 msgid "Visual routing"
 msgstr "Visual routing"
@@ -16565,6 +16656,10 @@ msgstr "Waiting for player status. Verify the destination before you load a clip
 #: src/cast/StatsForNerds.tsx
 msgid "Waiting for the engine to describe this stream…"
 msgstr "Waiting for the engine to describe this stream…"
+
+#: src/vision/FastMonitor.tsx
+msgid "Waiting for the first frame"
+msgstr "Waiting for the first frame"
 
 #: src/pages/SystemPage.tsx
 msgid "Waiting for the first metrics sample…"

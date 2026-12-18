@@ -65,9 +65,9 @@ def _load_runtime(model_dir: Path, device: int | None):
         available = ort.get_available_providers()
         if "CUDAExecutionProvider" not in available:
             raise ModelError("CUDA requested but CUDAExecutionProvider is unavailable")
-        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        providers = ["CUDAExecutionProvider"]
         provider_options = [{"device_id": int(device), "gpu_mem_limit": 768 * 1024**2,
-                             "arena_extend_strategy": "kSameAsRequested", "cudnn_conv_algo_search": "HEURISTIC"}, {}]
+                             "arena_extend_strategy": "kSameAsRequested", "cudnn_conv_algo_search": "HEURISTIC"}]
     kwargs = {"providers": providers}
     if provider_options is not None:
         kwargs["provider_options"] = provider_options
@@ -87,10 +87,7 @@ def _load_runtime(model_dir: Path, device: int | None):
         sessions[name].disable_fallback()
         if device is not None and sessions[name].get_providers()[0] != "CUDAExecutionProvider":
             raise ModelError(f"{name} session failed to initialize on CUDA")
-    used = "CUDAExecutionProvider" if device is not None else "CPUExecutionProvider"
-    if device is not None and any("CUDAExecutionProvider" not in session.get_providers()
-                                  for session in sessions.values()):
-        raise ModelError("CUDA session did not initialize on CUDAExecutionProvider")
+    used = sessions['decoder'].get_providers()[0]
     return config, tokenizer, preprocessor, sessions, Image, used
 
 

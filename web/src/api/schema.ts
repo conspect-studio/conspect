@@ -11460,7 +11460,7 @@ export interface components {
             zoom: number;
         };
         /** @enum {string} */
-        VisionOp: "inspect" | "save" | "search" | "get" | "clear" | "segment";
+        VisionOp: "inspect" | "fast" | "monitor_start" | "monitor_stop" | "monitor_status" | "monitor_save" | "save" | "search" | "get" | "clear" | "segment";
         VisionRequest: {
             /** Format: int64 */
             end_ms?: number | null;
@@ -11473,6 +11473,9 @@ export interface components {
             labels?: string[];
             language?: string | null;
             op: components["schemas"]["VisionOp"];
+            phrase?: string | null;
+            profile?: string | null;
+            pts_ns?: string | null;
             query?: string;
             save?: boolean;
             semantic?: boolean;

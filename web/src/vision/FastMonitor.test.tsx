@@ -10,8 +10,8 @@ vi.mock('./api', () => ({ fastInspect: vi.fn(), monitorSave: vi.fn(), monitorSta
 const reply: FastResult = {
   source: 'cam1', active: false, profile: 'live', phrase: '',
   latest: { pts_ns: '42', epoch: 'opaque-epoch', utc_ms: 1_700_000_000_000,
-    objects: [{ label: 'person', score: 0.91, box: [100, 200, 400, 800], track_id: 9 }],
-    text: [{ text: 'EXIT', score: 0.8, box: [10, 10, 100, 40] }], events: ['person entered'], alert: true, description: 'A person walks past an exit.' },
+    objects: [{ label: 'person', score: 0.91, box: [.1, .2, .4, .8], track_id: 9 }],
+    text: [{ text: 'EXIT', score: 0.8, box: [.01, .01, .1, .04] }], events: ['person entered'], alert: true, description: 'A person walks past an exit.' },
   diagnostics: { model: 'fast-yolo', provider: 'local', device: 'cuda', p50_ms: 20, p95_ms: 45, fps: 12, dropped: 0, warm: true, fallback: false },
   jpeg: 'YQ==',
 };
@@ -26,6 +26,7 @@ describe('FastMonitor', () => {
     vi.mocked(monitorStop).mockResolvedValue({ ...reply, active: false });
   });
   it('sends the selected profile and phrase, then renders aligned frame, caption, detections and diagnostics', async () => {
+    vi.mocked(monitorStatus).mockResolvedValue({ ...reply, active: false, latest: undefined });
     const view = renderWithProviders(<FastMonitor source="cam1" />);
     await act(async () => { fireEvent.change(screen.getByLabelText('Profile'), { target: { value: 'describe' } }); await Promise.resolve(); });
     view.rerender(<FastMonitor source="cam1" />);

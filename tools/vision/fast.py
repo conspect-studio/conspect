@@ -163,7 +163,7 @@ class Fast:
                            device=self.device, p50_ms=round(samples[math.ceil(.5*len(samples))-1], 2),
                            p95_ms=round(samples[math.ceil(.95*len(samples))-1], 2),
                             fps=round(fps, 2), dropped=self.dropped, warm=True, reused=reused,
-                           fallback=not any('CUDA' in p for p in providers))
+                            fallback=any(p != 'CUDAExecutionProvider' for p in providers))
         if memory is not None:
             diagnostics['vram_mb'] = memory
         return dict(source=data['source'], profile=profile, phrase=phrase, active=False,
@@ -194,7 +194,10 @@ def warmup(service):
     if not service.caption and not any('BREAKING NEWS' in s['text'].upper() for s in result['latest']['text']):
         raise RuntimeError('Vision GPU failed the banner check')
     if not service.caption:
-        service.specialists.masks(decode(fixture(2)))
+        data['options']['profile'] = 'people'
+        people = service.handle(data, fixture(2))
+        if 'error' in people or people['diagnostics']['fallback'] or 'people_masks' not in people['latest']:
+            raise RuntimeError('Vision GPU failed the People check')
     service.latencies.clear()
 
 
