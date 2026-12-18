@@ -8,6 +8,21 @@ import emulator_smoke as es
 
 
 class IsoPhoneTests(unittest.TestCase):
+    def test_offline_key_requires_verified_bytes_deletion_and_one_clean_result(self):
+        result = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: offline_key='
+                  'b721d8a9,software,opaque,verified,changed-rejected,deleted,stale-rejected\n'
+                  'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.return_value = result
+        self.assertEqual(iso.instrument_key(device)['security_level'], 'software')
+        self.assertNotIn('grant', device.shell.call_args.args)
+        for value in ('software', 'opaque', 'verified', 'changed-rejected', 'deleted', 'stale-rejected',
+                      'b721d8a9', 'OK (1 test)', 'CODE: 0'):
+            device.shell.return_value = result.replace(value, 'sensitive')
+            with self.assertRaises(es.Fail) as failure:
+                iso.instrument_key(device)
+            self.assertNotIn('sensitive', str(failure.exception))
+
     def test_screen_off_requires_finalization_before_wake_and_no_restart(self):
         stages = ['shell', 'setup', 'preview', 'record', 'sleep', 'noninteractive', 'interrupted', 'wake', 'unchanged']
         good = ('INSTRUMENTATION_STATUS_CODE: 1\n' + ''.join(
