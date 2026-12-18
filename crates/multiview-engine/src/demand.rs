@@ -4388,19 +4388,23 @@ mod tests {
                 .touch("cam", Rails::VIDEO, tag("jpeg"), Duration::from_secs(60))
                 .is_some());
             let started_deadline = Instant::now() + Duration::from_secs(10);
-            wait("started", || {
+            loop {
                 let observed = fake.video_starts.load(Ordering::SeqCst);
-                let status = manager.status("cam");
                 assert!(
                     observed <= round,
-                    "round {round}: duplicate start count {observed}; status={status:?}"
+                    "round {round}: duplicate start count {observed}; status={:?}",
+                    manager.status("cam")
                 );
+                if observed == round {
+                    break;
+                }
                 assert!(
-                    Instant::now() < started_deadline || observed >= round,
-                    "timed out waiting for started: round {round}, observed start count {observed}, status={status:?}"
+                    Instant::now() < started_deadline,
+                    "timed out waiting for started: round {round}, observed start count {observed}, status={:?}",
+                    manager.status("cam")
                 );
-                observed == round
-            });
+                std::thread::sleep(Duration::from_millis(2));
+            }
             manager.remove_source("cam");
             wait("nothing left", || manager.active_len() == 0);
         }
