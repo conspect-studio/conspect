@@ -813,6 +813,43 @@ impl<T> Book<T> {
         }
         Some(entry)
     }
+
+    /// Detach all owner pins and timed leases for a deleted source. Removes
+    /// lease records atomically with the holder rows; returned handles must be
+    /// dropped after releasing the book lock.
+    fn detach_source_holders(&mut self, id: &str) -> (Vec<Vec<DemandLease<T>>>, Vec<Timed<T>>) {
+        let keys: Vec<(String, PinKind)> = self
+            .pins
+            .range((id.to_owned(), PinKind::Standing)..=(id.to_owned(), PinKind::Manual))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let pins: Vec<_> = keys
+            .iter()
+            .filter_map(|key| self.pins.remove(key))
+            .collect();
+        let timed_keys: Vec<_> = self
+            .timed
+            .keys()
+            .filter(|(source, _)| &**source == id)
+            .cloned()
+            .collect();
+        let timed: Vec<_> = timed_keys
+            .iter()
+            .filter_map(|key| self.timed.remove(key))
+            .collect();
+
+        for lease in pins.iter().flatten() {
+            if let Some(entry) = self.entries.get_mut(&lease.id) {
+                entry.leases.remove(&lease.lease_id);
+            }
+        }
+        for timed in &timed {
+            if let Some(entry) = self.entries.get_mut(&timed.lease.id) {
+                entry.leases.remove(&timed.lease.lease_id);
+            }
+        }
+        (pins, timed)
+    }
 }
 
 /// Which of an owner's standing lease sets a pin belongs to. Each kind is
@@ -1363,44 +1400,35 @@ impl<T: Send + Sync + 'static> DemandManager<T> {
         self.inner.wake();
     }
 
-    /// Source `id` was deleted (review DMD-05): drop every pin it owns (its
-    /// standing set and an operator Start) and every timed lease on it, then
-    /// reconcile so its rails stop. Leases other consumers still hold cannot
-    /// start it: a deleted source resolves to no rails.
+    /// Source `id` was deleted (review DMD-05): atomically detach every pin it
+    /// owns and every timed lease on it from the book, then drop the handles
+    /// outside the lock. This prevents a worker pass from observing a partially
+    /// removed set and reopening a source between two handle drops. Remaining
+    /// leases held by other consumers remain intact; `RailDriver::resolve` is
+    /// authoritative for whether a deleted or otherwise unavailable source can
+    /// satisfy that independent demand.
     pub fn remove_source(&self, id: &str) {
         let (pins, timed) = {
             let mut book = lock(&self.inner.book);
             lock(&self.inner.warm_sources).remove(id);
             book.source_priorities.remove(id);
-            let keys: Vec<(String, PinKind)> = book
-                .pins
-                .range((id.to_owned(), PinKind::Standing)..=(id.to_owned(), PinKind::Manual))
-                .map(|(key, _)| key.clone())
-                .collect();
-            let pins: Vec<_> = keys
-                .iter()
-                .filter_map(|key| book.pins.remove(key))
-                .collect();
-            let timed_keys: Vec<_> = book
-                .timed
-                .keys()
-                .filter(|(source, _)| &**source == id)
-                .cloned()
-                .collect();
-            let timed: Vec<_> = timed_keys
-                .iter()
-                .filter_map(|key| book.timed.remove(key))
-                .collect();
+            let (pins, timed) = book.detach_source_holders(id);
             if let Some(entry) = book.entries.get_mut(id) {
                 entry.close_now = true;
                 entry.surplus_since = None;
                 entry.warmed = Rails::NONE;
+                // Install the stop intent before releasing this lock: a later
+                // replacement lease must not be affected by a delayed restart.
+                entry.restart = true;
+                entry.not_before = None;
+                entry.failures = 0;
+                entry.gave_up = false;
             }
             (pins, timed)
         };
         drop(pins);
         drop(timed);
-        self.restart(id);
+        self.inner.wake();
     }
 
     /// Record rails the run started itself before the worker existed.
@@ -2049,7 +2077,12 @@ impl<T: Send + Sync + 'static> Inner<T> {
                 |id, rails| self.driver.resolve(id, rails),
                 |id, entry| {
                     let asked = entry.wanted();
-                    let desired = if entry.close_now {
+                    // A pending stop with nothing currently running is already
+                    // satisfied; clear it before computing wanted so independent
+                    // remaining consumers are admitted in this same pass.
+                    let desired = if entry.close_now
+                        && !(entry.running.is_empty() && (entry.restart || entry.stale))
+                    {
                         Rails::NONE
                     } else if warm_sources.contains(id.as_ref()) {
                         asked.union(entry.warmed)
@@ -2740,6 +2773,8 @@ mod tests {
         running: Mutex<HashMap<String, Rails>>,
         start_order: Mutex<Vec<String>>,
         video_starts: AtomicUsize,
+        source_a_starts: AtomicUsize,
+        source_b_starts: AtomicUsize,
         audio_starts: AtomicUsize,
         video_stops: AtomicUsize,
         retired: AtomicUsize,
@@ -2823,6 +2858,11 @@ mod tests {
             self.active.fetch_sub(1, Ordering::SeqCst);
             if to.video && !from.video {
                 self.video_starts.fetch_add(1, Ordering::SeqCst);
+                if id == "A" {
+                    self.source_a_starts.fetch_add(1, Ordering::SeqCst);
+                } else if id == "B" {
+                    self.source_b_starts.fetch_add(1, Ordering::SeqCst);
+                }
                 if self.publish_on_start.load(Ordering::SeqCst) {
                     self.progress.fetch_add(1, Ordering::SeqCst);
                 }
@@ -4465,6 +4505,55 @@ mod tests {
             "one fresh start"
         );
         drop(clean);
+        manager.shutdown();
+    }
+
+    #[test]
+    fn removing_source_detaches_only_its_owners_across_sources() {
+        let fake = Arc::new(Fake::default());
+        let manager = manager(&fake, 0);
+        let owner_a = ConsumerTag::new(ConsumerClass::Preview, "owner-a");
+        let owner_b = ConsumerTag::new(ConsumerClass::Preview, "owner-b");
+        let external = ConsumerTag::new(ConsumerClass::VideoRoute, "external-a");
+        manager.set_pins("A", vec![("B".into(), Rails::VIDEO, owner_a.clone())]);
+        manager.set_pins("B", vec![("B".into(), Rails::VIDEO, owner_b.clone())]);
+        let external_a = manager.acquire("A", Rails::VIDEO, external.clone(), None);
+
+        // Exercise the exact atomic detachment primitive. Handles remain owned
+        // by the test and are dropped only after the book lock is released.
+        let (pins, timed) = {
+            let mut book = lock(&manager.inner.book);
+            let detached = book.detach_source_holders("A");
+            assert!(!book.pins.contains_key(&("A".into(), PinKind::Standing)));
+            assert_eq!(
+                book.pins
+                    .get(&("B".into(), PinKind::Standing))
+                    .map(Vec::len),
+                Some(1)
+            );
+            assert_eq!(book.entries["B"].leases.len(), 1, "owner B retains B lease");
+            assert_eq!(
+                book.entries["A"].leases.len(),
+                1,
+                "external A lease remains"
+            );
+            detached
+        };
+        drop(pins);
+        drop(timed);
+        manager.remove_source("A");
+        wait("external A served", || {
+            fake.source_a_starts.load(Ordering::SeqCst) == 1
+        });
+        wait("owner B served", || {
+            fake.source_b_starts.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), 2);
+        assert_eq!(manager.status("A").consumers.len(), 1);
+        assert!(manager.status("A").consumers.contains(&external));
+        assert_eq!(manager.status("B").consumers.len(), 1);
+        assert!(manager.status("B").consumers.contains(&owner_b));
+        drop(external_a);
         manager.shutdown();
     }
 
