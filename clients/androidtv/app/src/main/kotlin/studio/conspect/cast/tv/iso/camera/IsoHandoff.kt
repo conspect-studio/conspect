@@ -1,5 +1,29 @@
 package studio.conspect.cast.tv.iso.camera
 
+/** Launch must either accept the job once or throw before starting it. In the latter
+ * case prefer synchronous cleanup over abandoning an open recorder and microphone. */
+internal fun finalizeRecorder(
+    launch: (() -> Unit) -> Unit,
+    stop: () -> Unit,
+    release: () -> Unit,
+    dispatch: (() -> Unit) -> Unit,
+    completed: (Boolean, Boolean) -> Unit,
+) {
+    val job = {
+        val stopped = runCatching(stop).isSuccess
+        val released = runCatching(release).isSuccess
+        dispatch { completed(stopped, released) }
+    }
+    try {
+        launch(job)
+    } catch (_: RuntimeException) {
+        job()
+    } catch (_: OutOfMemoryError) {
+        // Android may reject native thread creation when out of thread resources.
+        job()
+    }
+}
+
 /** Camera worker only. Once replacement starts, no callback may re-submit the recorder. */
 internal class IsoHandoff(
     private val submit: () -> Int,

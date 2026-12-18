@@ -5,6 +5,31 @@ import org.junit.Test
 
 class IsoHandoffTest {
     private val events = mutableListOf<String>()
+
+    @Test fun slowNativeStopNeverDelaysCameraCloseAndReportsOnlyAfterRelease() {
+        val pending = ArrayDeque<() -> Unit>()
+        val callbacks = ArrayDeque<() -> Unit>()
+        val barrier = IsoFinishBarrier { reason, saved -> events += "$reason:$saved" }
+        barrier.start()
+        finalizeRecorder(launch = { pending.add(it) }, stop = { events += "stop" },
+            release = { events += "release" }, dispatch = { callbacks.add(it) }) { stopped, released ->
+            barrier.saved(stopped, released)
+        }
+        barrier.closed(IsoReason.FOREGROUND_LOST, true)
+        assertTrue(events.isEmpty())
+        pending.removeFirst().invoke()
+        assertEquals(listOf("stop", "release"), events)
+        callbacks.removeFirst().invoke()
+        assertEquals(listOf("stop", "release", "FOREGROUND_LOST:true"), events)
+    }
+
+    @Test fun rejectedFinalizerLaunchStillReleasesExactlyOnceAndReportsStopFailure() {
+        finalizeRecorder(launch = { throw java.util.concurrent.RejectedExecutionException() },
+            stop = { events += "stop"; error("storage") }, release = { events += "release" },
+            dispatch = { it() }) { stopped, released -> events += "$stopped:$released" }
+        assertEquals(listOf("stop", "release", "false:true"), events)
+    }
+
     private val handoff = IsoHandoff(
         submit = { events += "live-only"; 9 },
         drained = { events += "finalize" },

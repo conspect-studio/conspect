@@ -487,15 +487,16 @@ private class CameraRun(
             recorder = null
             take.recorderTransferred()
             barrier.start()
-            Thread({
-                val stopped = runCatching { media.stop() }.isSuccess
-                val released = runCatching { media.release() }.isSuccess
-                worker.post {
-                    take.recorderFinished(released)
-                    barrier.saved(stopped, released, requested.get() ?: IsoReason.STOPPED,
-                        stopAll = { request(IsoReason.ERROR) }, report = ::reportIso)
-                }
-            }, "iso-finalize").start()
+            finalizeRecorder(
+                launch = { job -> Thread(job, "iso-finalize").start() },
+                stop = media::stop,
+                release = media::release,
+                dispatch = { job -> check(worker.post(job)) },
+            ) { stopped, released ->
+                take.recorderFinished(released)
+                barrier.saved(stopped, released, requested.get() ?: IsoReason.STOPPED,
+                    stopAll = { request(IsoReason.ERROR) }, report = ::reportIso)
+            }
         }
 
         fun finishLive() {
@@ -513,9 +514,9 @@ private class CameraRun(
             if (repeating) session?.stopRepeating()
         }
 
-        override fun stop() {
-            if (isoRequested) finalizeOffWorker() else recorder?.stop()
-        }
+        // Ordinary local stops can stall on storage too. The same ownership barrier
+        // keeps the file private and the process gate closed until release completes.
+        override fun stop() = finalizeOffWorker()
 
         override fun release() {
             meter.stop()
