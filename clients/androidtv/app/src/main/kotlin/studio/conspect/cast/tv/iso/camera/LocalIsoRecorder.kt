@@ -48,7 +48,7 @@ class LocalIsoPreview private constructor(private val camera: CameraRun) {
             onFinished: (IsoReason) -> Unit,
         ): LocalIsoPreview = LocalIsoPreview(
             CameraRun(context.applicationContext, cameraId, null, isForeground, false, preview, null, onStarted) {
-                reason, _, _ -> onFinished(reason)
+                reason, _, _, _ -> onFinished(reason)
             }.apply { begin() },
         )
     }
@@ -90,7 +90,7 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
             onFinished: (IsoResult) -> Unit,
         ): LocalIsoRecorder = LocalIsoRecorder(
             CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, null, onStarted) {
-                reason, finalized, timing -> onFinished(IsoResult(output, reason, finalized).apply { clock = timing })
+                reason, finalized, timing, released -> onFinished(IsoResult(output, reason, finalized, released).apply { clock = timing })
             }.apply { begin() },
         )
 
@@ -109,7 +109,7 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
             live.claim()
             return LocalIsoRecorder(
                 CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, live, onStarted) {
-                    reason, finalized, timing -> onFinished(IsoResult(output, reason, finalized).apply { clock = timing })
+                    reason, finalized, timing, released -> onFinished(IsoResult(output, reason, finalized, released).apply { clock = timing })
                 }.apply { begin() },
             )
         }
@@ -167,7 +167,7 @@ private class CameraRun(
     private val preview: Surface?,
     private val live: LocalLiveVideo?,
     onStarted: () -> Unit,
-    onFinished: (IsoReason, Boolean, SensorClock?) -> Unit,
+    onFinished: (IsoReason, Boolean, SensorClock?, Boolean) -> Unit,
 ) {
     fun begin() {
         // Do not redeem a background or denied action if access changes before dispatch.
@@ -195,12 +195,17 @@ private class CameraRun(
         reportIso(reason, finalized)
         thread.quitSafely()
         val timing = samples.snapshot
-        main.post { onFinished(reason, finalized, timing) }
+        val released = releaseConfirmed()
+        main.post { onFinished(reason, finalized, timing, released) }
     }
+
+    private fun releaseConfirmed(): Boolean = take.releaseConfirmed
 
     private fun reportIso(reason: IsoReason, finalized: Boolean) {
         val callback = isoCallback.getAndSet(null) ?: return
-        val result = IsoResult(checkNotNull(output), reason, finalized).apply { clock = samples.snapshot }
+        val result = IsoResult(checkNotNull(output), reason, finalized, releaseConfirmed()).apply {
+            clock = samples.snapshot
+        }
         main.post { callback(result) }
     }
 

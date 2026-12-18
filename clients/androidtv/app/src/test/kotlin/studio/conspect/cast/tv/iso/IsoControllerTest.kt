@@ -178,6 +178,37 @@ class IsoControllerTest {
         assertNull(sessions.last().request)
     }
 
+    @Test fun uncertainReleaseNeverPublishesOrDeletesEvenWhenNativeStopSucceeded() {
+        start()
+        drain()
+        val session = sessions.single()
+        val file = session.options.output
+        file.writeText("media")
+        session.finished(IsoResult(file, IsoReason.ERROR, true, releaseConfirmed = false))
+        drain()
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertNull(controller.state.clipId)
+        assertTrue(store.list().isEmpty())
+        assertTrue(store.incompleteIds().isEmpty())
+        assertEquals("media", file.readText())
+        // Simulate a new process, after the previous process no longer owns the descriptor.
+        assertEquals(IsoClipStore.Status.RECOVERED, store.recover().single().status)
+    }
+
+    @Test fun explicitDiscardStillUnlinksPendingNameWhenReleaseIsUncertain() {
+        start()
+        drain()
+        val session = sessions.single()
+        val file = session.options.output
+        file.writeText("media")
+        controller.cancel()
+        session.finished(IsoResult(file, IsoReason.ERROR, true, releaseConfirmed = false))
+        drain()
+        assertEquals(IsoOutcome.CANCELLED, controller.state.outcome)
+        assertFalse(file.exists())
+        assertTrue(store.recover().isEmpty())
+    }
+
     @Test fun invalidMediaNeverReportsSavedAndUnfinalizedValidMediaIsInterrupted() {
         start()
         drain()

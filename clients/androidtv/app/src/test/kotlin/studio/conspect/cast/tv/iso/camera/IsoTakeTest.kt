@@ -141,6 +141,7 @@ class IsoTakeTest {
         take.end(IsoReason.STOPPED)
         take.closed()
         assertEquals(listOf("release", "close", "ERROR:true"), events.takeLast(3))
+        assertFalse(take.releaseConfirmed)
         assertFalse(gate.acquire(Any()))
     }
 
@@ -149,8 +150,10 @@ class IsoTakeTest {
         take.recorderTransferred()
         take.end(IsoReason.FOREGROUND_LOST)
         take.closed()
+        assertFalse(take.releaseConfirmed)
         assertFalse(gate.acquire(Any()))
         take.recorderFinished(released = true)
+        assertTrue(take.releaseConfirmed)
         assertTrue(gate.acquire(Any()))
     }
 
@@ -170,6 +173,7 @@ class IsoTakeTest {
         take.end(IsoReason.ERROR)
         take.closed()
         take.recorderFinished(released = false)
+        assertFalse(take.releaseConfirmed)
         assertFalse(gate.acquire(Any()))
     }
 

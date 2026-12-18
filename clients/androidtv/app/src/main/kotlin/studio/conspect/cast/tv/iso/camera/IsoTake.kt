@@ -6,7 +6,9 @@ import java.util.concurrent.atomic.AtomicReference
 enum class IsoReason { STOPPED, CANCELLED, FOREGROUND_LOST, PERMISSION_LOST, ERROR }
 
 /** finalized means MediaRecorder.stop succeeded, not that the store has validated the tracks. */
-data class IsoResult(val output: File, val reason: IsoReason, val finalized: Boolean) {
+data class IsoResult @JvmOverloads constructor(
+    val output: File, val reason: IsoReason, val finalized: Boolean, val releaseConfirmed: Boolean = true,
+) {
     internal var clock: SensorClock? = null
 }
 
@@ -52,6 +54,7 @@ internal class IsoTake(
     private var cameraReleased = false
     private var recorderPending = false
     private var releaseFailed = false
+    val releaseConfirmed: Boolean get() = !recorderPending && !releaseFailed
 
     // A recorder can still own the microphone after the camera has closed. Only the
     // camera worker updates this join; a failed release quarantines the process gate.
@@ -68,7 +71,7 @@ internal class IsoTake(
     }
 
     private fun releaseIfSafe() {
-        if (cameraReleased && !recorderPending && !releaseFailed) gate.release(token)
+        if (cameraReleased && releaseConfirmed) gate.release(token)
     }
 
     fun checkAccess() {

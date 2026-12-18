@@ -252,8 +252,14 @@ internal class IsoController(
         val cancelled = current.requested == IsoReason.CANCELLED || result?.reason == IsoReason.CANCELLED
         io({ clips ->
             val file = reservation.file
+            // Stop success does not establish descriptor release. Leave the pending file
+            // untouched for next-process recovery, unless the user explicitly discarded it.
+            if (!cancelled && result?.releaseConfirmed == false) {
+                return@io failure("Could not finalize local recording")
+            }
             if (cancelled || result == null || file.length() == 0L) {
-                // Only this coordinator owns this exact pending path, and capture is closed.
+                // Only this coordinator owns this exact pending path. Unlinking a cancelled
+                // output prevents its recovery even if a native descriptor is still open.
                 // Never publish a cancelled take, even transiently, before deleting it.
                 check(file.delete() || !file.exists())
                 file.parentFile?.delete()
