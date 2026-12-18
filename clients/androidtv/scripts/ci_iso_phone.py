@@ -100,6 +100,19 @@ def parse_ui_results(output: str) -> dict:
     return dict(stages=stages, take=take, timing=timing)
 
 
+def instrument_key(device: cs.OwnedDevice) -> dict:
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', es.APP_ID + '.link.OfflineKeyProof',
+                          '-e', 'offlineKey', 'b721d8a9', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                          timeout=90)
+    parse_takes(output, False, [], 1)
+    records = re.findall(r'^INSTRUMENTATION_STATUS: offline_key=([^\r\n]*)', output, re.M)
+    match = re.fullmatch(r'b721d8a9,(software|tee|strongbox|unknown),opaque,verified,changed-rejected,deleted,stale-rejected',
+                         records[0]) if len(records) == 1 else None
+    if not match:
+        raise cc.fail('invalid offline key evidence')
+    return dict(security_level=match[1], proof=records[0])
+
+
 def instrument_screen_off(device: cs.OwnedDevice) -> dict:
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'screen-off',
@@ -281,12 +294,15 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
                         profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                         limits='Synthetic phone camera to silent private MP4 and local YUV; dual mode discards secondary AVC. '
                                'No network, receiver, microphone, preview, physical device or live sharing proof.')
+        # Separate instrumentation invocation before any camera or microphone permission grant.
+        key = instrument_key(device) if not audio else None
         result = dict(takes=instrument(device, audio), debug_sha256=debug_sha, test_sha256=test_sha,
                       profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                       limits='Debug app, synthetic emulator camera, host audio disabled. Silent UI uses button listeners '
                              'and pre-granted camera permission; mic mode is backend only. Not touch delivery, physical '
                              'sensors, audible sound, permission prompts, live sharing or full clip decode.')
         if not audio:
+            result['offline_key'] = key
             result['ui'] = instrument_ui(device)
             result['screen_off'] = instrument_screen_off(device)
         return result
