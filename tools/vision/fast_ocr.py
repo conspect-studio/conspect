@@ -40,7 +40,6 @@ def _session_options():
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     # Keep ORT's CPU arena from retaining unbounded allocations across frames.
     options.enable_cpu_mem_arena = False
-    options.add_session_config_entry("arena_extend_strategy", "kSameAsRequested")
     return options
 
 
@@ -59,6 +58,7 @@ class Reader:
             if "CUDAExecutionProvider" not in available:
                 raise RuntimeError("CUDAExecutionProvider unavailable; refusing CPU fallback")
             providers = [("CUDAExecutionProvider", {"device_id": int(device), "gpu_mem_limit": 768 * 1024 * 1024,
+                                                     "arena_extend_strategy": "kSameAsRequested",
                                                      "cudnn_conv_algo_search": "HEURISTIC"})]
             self.provider = "CUDAExecutionProvider"
         det = self.model_dir / "det.onnx"
@@ -73,9 +73,11 @@ class Reader:
         self.recognizer = ort.InferenceSession(str(rec), sess_options=options, providers=providers)
         for session in (self.detector, self.recognizer):
             active = session.get_providers()
-            if not active or active[0] != self.provider or (device is not None and active != ["CUDAExecutionProvider"]):
-                raise RuntimeError(f"requested provider did not activate exclusively: {active}")
-        # PP-OCR CTC labels insert the space class immediately after blank.
+            # ORT also registers CPU for host shape operations on CUDA sessions.
+            if not active or active[0] != self.provider:
+                raise RuntimeError(f"requested provider did not activate: {active}")
+            session.disable_fallback()
+        # PP-OCR appends the space class after the dictionary.
         self.keys = ["blank"] + dictionary.read_text(encoding="utf-8").splitlines() + [" "]
         self._det_input = self.detector.get_inputs()[0].name
         self._rec_input = self.recognizer.get_inputs()[0].name
@@ -127,7 +129,7 @@ class Reader:
                           min(iw, x1 * dw / probability.shape[1]), min(ih, y1 * dh / probability.shape[0])))
         boxes.sort(key=lambda b: (b[1], b[0]))
         results = []
-        for box in boxes[:128]:
+        for box in boxes[:32]:
             x1, y1, x2, y2 = box
             pad_x, pad_y = (x2 - x1) * 0.12, (y2 - y1) * 0.45
             x1, y1 = max(0, int(x1 - pad_x)), max(0, int(y1 - pad_y))

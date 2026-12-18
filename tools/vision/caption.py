@@ -66,11 +66,14 @@ def _load_runtime(model_dir: Path, device: int | None):
         if "CUDAExecutionProvider" not in available:
             raise ModelError("CUDA requested but CUDAExecutionProvider is unavailable")
         providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        provider_options = [{"device_id": int(device)}, {}]
-    kwargs = {"providers": providers, "disable_fallback": True}
+        provider_options = [{"device_id": int(device), "gpu_mem_limit": 768 * 1024**2,
+                             "arena_extend_strategy": "kSameAsRequested", "cudnn_conv_algo_search": "HEURISTIC"}, {}]
+    kwargs = {"providers": providers}
     if provider_options is not None:
         kwargs["provider_options"] = provider_options
     ort_options = ort.SessionOptions()
+    ort_options.intra_op_num_threads = 1
+    ort_options.inter_op_num_threads = 1
     ort_options.enable_cpu_mem_arena = True
     kwargs["sess_options"] = ort_options
 
@@ -81,6 +84,7 @@ def _load_runtime(model_dir: Path, device: int | None):
     for name, artifact in (("vision", "vision_encoder.onnx"), ("embed", "embed_tokens.onnx"),
                            ("decoder", "decoder_model_merged_q4.onnx")):
         sessions[name] = ort.InferenceSession(str(model_dir / artifact), **kwargs)
+        sessions[name].disable_fallback()
         if device is not None and sessions[name].get_providers()[0] != "CUDAExecutionProvider":
             raise ModelError(f"{name} session failed to initialize on CUDA")
     used = "CUDAExecutionProvider" if device is not None else "CPUExecutionProvider"
@@ -117,8 +121,8 @@ class Captioner:
         pixel_mask = np.ones((1, 1, 512, 512), dtype=np.bool_)
         image_token = self._config["image_token_id"]
         prompt_ids = self._tokenizer.encode(
-            f"<|im_start|>User:<fake_token_around_image><image><fake_token_around_image>{prompt}"
-            "<end_of_utterance>\n<|im_start|>Assistant:").ids
+            f"<|im_start|>User:<fake_token_around_image><global-img><image><fake_token_around_image>{prompt}"
+            "<end_of_utterance>\nAssistant:").ids
         # Fixed single image contributes 64 image embeddings inside image markers.
         image_positions = [index for index, item in enumerate(prompt_ids) if item == image_token]
         if len(image_positions) == 1:
@@ -148,9 +152,9 @@ class Captioner:
             logits, present = outputs[0], outputs[1:]
             token = np.argmax(logits[:, -1, :], axis=-1, keepdims=True).astype(np.int64)
             generated.append(int(token[0, 0]))
-            if generated[-1] == tc["eos_token_id"]:
+            if generated[-1] in (tc["eos_token_id"], self._tokenizer.token_to_id('<end_of_utterance>')):
                 break
-            input_ids, attention = token, np.ones_like(token)
+            input_ids, attention = token, np.concatenate((attention, np.ones_like(token)), axis=1)
             position = position[:, -1:] + 1
             for i, key in enumerate(past):
                 past[key] = present[i]
