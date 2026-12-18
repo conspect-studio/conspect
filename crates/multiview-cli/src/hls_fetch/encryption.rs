@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use url::Url;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(PartialEq)]
 pub(super) struct Key {
@@ -164,15 +164,21 @@ impl Key {
         }
         let iv = self.iv.unwrap_or(u128::from(seq)).to_be_bytes();
         let context = DecryptionContext::Iv128(iv.into());
-        let plain = UnboundCipherKey::new(&AES_128, key.as_ref())
+        let result = UnboundCipherKey::new(&AES_128, key.as_ref())
             .and_then(PaddedBlockDecryptingKey::cbc_pkcs7)
             .and_then(|cipher| cipher.decrypt(bytes, context))
-            .map_err(|_| "encrypted segment invalid")?;
-        let len = plain.len();
-        if len == 0 {
-            return Err("empty segment");
+            .map(|plain| plain.len());
+        let Ok(len) = result else {
+            bytes.zeroize();
+            return Err("encrypted segment invalid");
+        };
+        if let Some(tail) = bytes.get_mut(len..) {
+            tail.zeroize();
         }
         bytes.truncate(len);
+        if bytes.is_empty() {
+            return Err("empty segment");
+        }
         Ok(())
     }
 }

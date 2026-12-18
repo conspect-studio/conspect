@@ -2754,13 +2754,13 @@ mod tests {
             seen.lock().unwrap().push(path.to_owned());
             let body: &[u8] = match path {
                 "/live" => return reply("HTTP/1.1 302 Found\r\nLocation: /media/index", &[]),
-                "/media/index" => b"#EXTM3U\n#EXT-X-TARGETDURATION:30\n#EXT-X-MEDIA-SEQUENCE:41\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/a?x=a,b\"\n#EXTINF:30,\na.ts\n#EXTINF:30,\nb.ts\n#EXT-X-KEY:KEYFORMAT=\"identity\",URI=\"../k\",IV=0x2B,METHOD=AES-128\n#EXTINF:30,\nc.ts\n",
+                "/media/index" => b"#EXTM3U\n#EXT-X-TARGETDURATION:30\n#EXT-X-MEDIA-SEQUENCE:41\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/a?x=a,b\"\n#EXTINF:30,\na.ts\n#EXTINF:30,\nb.ts\n#EXT-X-KEY:KEYFORMAT=\"identity\",URI=\"../k\",IV=0xBEEF,METHOD=AES-128\n#EXTINF:30,\nc.ts\n",
                 "/media/keys/a?x=a,b" => &1u128.to_be_bytes(),
                 "/k" => &2u128.to_be_bytes(),
-                // Independent OpenSSL CBC vectors, keys 1/1/2, IVs 41/42/43.
+                // Independent OpenSSL CBC vectors, keys 1/1/2, IVs 41/42/48879.
                 "/media/a.ts" => &[197,20,162,228,11,229,141,171,156,53,220,218,71,127,21,218,178,167,162,152,28,10,184,13,63,236,17,121,202,8,1,44],
-                "/media/b.ts" => &[160,26,176,245,82,7,190,28,249,40,70,74,151,137,231,64,88,238,42,245,33,70,107,86,158,21,21,127,71,136,4,251],
-                "/media/c.ts" => &[69,157,158,63,26,175,18,192,39,92,189,241,158,60,80,0,150,5,3,249,61,254,12,131,113,161,6,8,199,120,154,181],
+                "/media/b.ts" => &[160,26,176,245,82,7,190,28,249,40,70,74,151,137,231,64,236,10,252,51,116,159,249,251,102,224,85,4,244,162,98,134,254,112,130,111,81,207,71,37,182,150,0,9,252,251,192,86],
+                "/media/c.ts" => &[248,42,133,32,169,220,116,147,172,30,202,55,120,140,212,149,16,194,64,219,15,78,229,122,125,4,144,236,96,80,55,123,177,120,128,21,98,224,80,204,177,13,89,163,174,0,211,83],
                 _ => return reply("HTTP/1.1 404 Not Found", &[]),
             };
             reply("HTTP/1.1 200 OK", body)
@@ -2797,7 +2797,11 @@ mod tests {
             assert!(!list.contains("KEY") && !list.contains("keys/a"));
             let paths: Vec<_> = list.lines().filter(|line| !line.starts_with('#')).collect();
             assert_eq!(paths.len(), 3);
-            for path in paths {
+            for (path, expected) in paths.into_iter().zip([
+                "synthetic MPEG transport frame!",
+                "synthetic MPEG transport frame 42!",
+                "synthetic MPEG transport frame 43!",
+            ]) {
                 let url = url::Url::parse(local).unwrap().join(path).unwrap();
                 let bytes = agent
                     .get(url.as_str())
@@ -2806,7 +2810,7 @@ mod tests {
                     .into_body()
                     .read_to_vec()
                     .unwrap();
-                assert_eq!(bytes, b"synthetic MPEG transport frame!");
+                assert_eq!(bytes, expected.as_bytes());
             }
         }
         let hits = requests.lock().unwrap();
