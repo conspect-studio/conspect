@@ -318,11 +318,14 @@ async fn durable_refusals_leave_completed_floor_unchanged_then_cut_succeeds() {
 
 #[tokio::test]
 async fn durable_api_cut_writes_before_tick_and_replays_after_restart() {
+    use multiview_control::audit::{AuditRepository, InMemoryAuditLog};
+    let audit = Arc::new(InMemoryAuditLog::new());
     let dir = tempfile::tempdir().unwrap();
     let store = SwitcherRestartStore::new(dir.path());
     let op = {
         let (owner, handle, mut driver) = durable_runtime(store.clone()).await;
-        let h = harness_with(|state| {
+        let h = harness_with(|mut state| {
+            state.audit = audit.clone();
             state
                 .with_sources_store(configured_sources(&["a", "b"]))
                 .with_switcher(handle)
@@ -347,6 +350,16 @@ async fn durable_api_cut_writes_before_tick_and_replays_after_restart() {
         );
         assert_eq!(
             body_json(send(&h.router, durable_cut("original")).await).await["operation_id"],
+            op
+        );
+        let entries = audit.list(Some("me1")).unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "conflicts and replays must not be audited as admissions"
+        );
+        assert_eq!(
+            entries.first().unwrap().detail.as_ref().unwrap()["operation_id"],
             op
         );
         let tick = Tick {

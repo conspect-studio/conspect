@@ -1113,6 +1113,14 @@ pub(crate) async fn submit_switcher(
             let owner = state.switcher_preview_lease.clone();
             let control = handle.clone();
             let id = op.to_string();
+            // Admission outlives a disconnected HTTP client. Keep the audit
+            // and Running-changed notification with the enqueue owner.
+            let audit_state = state.clone();
+            let audit_detail = serde_json::json!({
+                "command": kind,
+                "operation_id": id,
+                "source": target.as_ref().map(|t| &t.source),
+            });
             let submit = move |admission: Option<(u64, crate::switcher_restart_store::BusPair)>| {
                 let mut terminal = None;
                 let enqueue = || {
@@ -1148,6 +1156,13 @@ pub(crate) async fn submit_switcher(
                 } else {
                     enqueue()?;
                 }
+                audit_state.audit(
+                    &principal.key_id,
+                    crate::audit::AuditAction::Command,
+                    "switcher",
+                    &req.me,
+                    Some(audit_detail),
+                );
                 Ok::<_, ()>(terminal)
             };
             let admitted = if let Some((coordinator, gate, durable_key, hash)) = durable {
@@ -1197,20 +1212,6 @@ pub(crate) async fn submit_switcher(
                 state.idempotency.release(volatile_key, &op);
                 return Err(ControlError::EngineBusy);
             }
-            // Audit the accepted request (who selected what); the engine's
-            // outcome follows on the realtime stream. A replay is not audited
-            // again. The source id was authorized above.
-            state.audit(
-                &principal.key_id,
-                crate::audit::AuditAction::Command,
-                "switcher",
-                &req.me,
-                Some(serde_json::json!({
-                    "command": kind,
-                    "operation_id": op.to_string(),
-                    "source": target.as_ref().map(|t| t.source.clone()),
-                })),
-            );
             op
         }
     };
