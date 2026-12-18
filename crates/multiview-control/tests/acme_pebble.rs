@@ -59,7 +59,7 @@ fn unique(prefix: &str) -> String {
 }
 
 struct Harness {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     state_dir: PathBuf,
     cf: SharedCf,
     cf_port: u16,
@@ -84,7 +84,7 @@ async fn harness(auth: CfAuth) -> Harness {
     ));
     let resolver = Arc::new(ChallengeResolver::new(source.clone()));
     Harness {
-        _tmp: tmp,
+        tmp,
         state_dir,
         cf,
         cf_port: addr.port(),
@@ -664,26 +664,87 @@ async fn failed_renewal_keeps_the_current_certificate() {
     );
 }
 
+/// Give the client an unissued nonce on each HEAD. Only the directory and
+/// newNonce are fixture routes: all signed requests still go to Pebble. Its
+/// real badNonce response supplies the valid replacement for the retry.
 #[tokio::test]
 #[ignore = "needs Pebble; run by the acme-pebble CI job"]
 async fn nonce_rejections_are_retried() {
+    use axum::{routing::get, routing::head, Json, Router};
+    use multiview_control::acme::egress::{
+        EgressClient, EgressPolicy, EgressTimeouts, ACME_BODY_CAP,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let h = harness(CfAuth::Token("tok".into())).await;
+    let root = PathBuf::from(env("PEBBLE_ROOT"));
+    let client = EgressClient::new(
+        EgressPolicy::directory(true),
+        Some(&root),
+        EgressTimeouts::default(),
+        ACME_BODY_CAP,
+    )
+    .unwrap();
+    let mut request = reqwest::Request::new(
+        reqwest::Method::GET,
+        env("PEBBLE_NONCE_DIRECTORY").parse().unwrap(),
+    );
+    request.headers_mut().insert(
+        reqwest::header::USER_AGENT,
+        "conspect-pebble-test".parse().unwrap(),
+    );
+    let response = client.send(request).await.unwrap();
+    assert!(response.status.is_success());
+    let directory: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert!(directory["newNonce"].is_string());
+    let issued = Arc::new(AtomicUsize::new(0));
+    let count = issued.clone();
+    let routes = Router::new()
+        .route(
+            "/dir",
+            get(move |headers: axum::http::HeaderMap| async move {
+                let mut directory = directory;
+                directory["newNonce"] =
+                    format!("https://{}/nonce", headers["host"].to_str().unwrap()).into();
+                Json(directory)
+            }),
+        )
+        .route(
+            "/nonce",
+            head(move || async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                [("replay-nonce", uuid::Uuid::new_v4().simple().to_string())]
+            }),
+        );
+    let pki = fixture_pki();
+    let addr = serve_https(routes, &pki).await;
+    let bundle = h.tmp.path().join("nonce-roots.pem");
+    std::fs::write(
+        &bundle,
+        format!(
+            "{}\n{}",
+            pki.root_pem,
+            std::fs::read_to_string(root).unwrap()
+        ),
+    )
+    .unwrap();
     let name = format!("{}.{ZONE}", unique("nonce"));
-    let cfg = config(
-        &env("PEBBLE_NONCE_DIRECTORY"),
+    let mut cfg = config(
+        &format!("https://{addr}/dir"),
         &h.state_dir,
         AcmeChallenge::Dns01,
         std::slice::from_ref(&name),
     );
+    cfg.trust_anchor = Some(bundle);
     let e = engine(&h, cfg, Some(h.token_provider()));
-    let mut ok = false;
-    for _ in 0..5 {
-        if e.issue_once(None).await.is_ok() {
-            ok = true;
-            break;
-        }
-    }
-    assert!(ok, "issued within 5 attempts despite 40% nonce rejection");
+    e.issue_once(None)
+        .await
+        .expect("recover from badNonce in a single issuance");
+    assert!(
+        issued.load(Ordering::SeqCst) > 0,
+        "nonce fixture was bypassed"
+    );
+    assert_eq!(leaf_sans(&h), vec![name]);
     assert_eq!(h.records(), 0);
 }
 
