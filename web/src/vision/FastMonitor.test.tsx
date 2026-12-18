@@ -27,17 +27,30 @@ describe('FastMonitor', () => {
   });
   it('sends the selected profile and phrase, then renders aligned frame, caption, detections and diagnostics', async () => {
     vi.mocked(monitorStatus).mockResolvedValue({ ...reply, active: false, latest: undefined });
-    const view = renderWithProviders(<FastMonitor source="cam1" />);
-    await act(async () => { fireEvent.change(screen.getByLabelText('Profile'), { target: { value: 'describe' } }); await Promise.resolve(); });
-    view.rerender(<FastMonitor source="cam1" />);
-    await act(async () => { fireEvent.change(screen.getByLabelText('Profile'), { target: { value: 'describe' } }); fireEvent.change(screen.getByLabelText('Alert phrase (optional)'), { target: { value: 'exit' } }); await Promise.resolve(); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Inspect now' })); await Promise.resolve(); });
-    expect(fastInspect).toHaveBeenCalledWith('cam1', 'describe', 'exit', expect.any(AbortSignal), expect.any(Function));
+    renderWithProviders(<FastMonitor source="cam1" />);
+    await act(async () => { fireEvent.change(screen.getByLabelText('Profile'), { target: { value: 'news' } }); fireEvent.change(screen.getByLabelText('Alert phrase (optional)'), { target: { value: 'exit' } }); await Promise.resolve(); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Inspect frame' })); await Promise.resolve(); });
+    expect(fastInspect).toHaveBeenCalledWith('cam1', 'news', 'exit', expect.any(AbortSignal), expect.any(Function));
     expect(screen.getByAltText('Live vision frame')).toBeTruthy();
     expect(screen.getByText('A person walks past an exit.')).toBeTruthy();
     expect(screen.getByText(/person · 91%/)).toBeTruthy();
     fireEvent.click(screen.getByText('Model diagnostics'));
     expect(screen.getByText('fast-yolo')).toBeTruthy();
+  });
+  it('shows a separate one-shot GPU caption without replacing an active monitor or its save target', async () => {
+    if (!reply.latest) throw new Error('Missing test snapshot');
+    vi.mocked(fastInspect).mockResolvedValueOnce({ ...reply, profile: 'describe', latest: { ...reply.latest, pts_ns: '100', description: 'A separate snapshot.' } });
+    renderWithProviders(<FastMonitor source="cam1" />);
+    await screen.findByRole('button', { name: 'Stop server monitor' });
+    fireEvent.click(screen.getByRole('button', { name: 'Quick caption · GPU' }));
+    expect(await screen.findByText('A separate snapshot.')).toBeVisible();
+    expect(fastInspect).toHaveBeenCalledWith('cam1', 'describe', '', expect.any(AbortSignal), expect.any(Function));
+    expect(screen.getByLabelText('Profile')).toHaveValue('live');
+    expect(screen.getByText('A person walks past an exit.')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Save monitor metadata' }));
+    expect(monitorSave).toHaveBeenCalledWith('cam1', 'opaque-epoch', '42', expect.any(AbortSignal));
+    expect(monitorStop).not.toHaveBeenCalled();
+    await screen.findByText(/Saved for semantic search/);
   });
   it('starts server monitoring and keeps it conceptually separate from browser Watch', async () => {
     renderWithProviders(<FastMonitor source="cam1" />);
@@ -60,11 +73,20 @@ describe('FastMonitor', () => {
     expect(monitorSave).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('alert').textContent).toContain('This frame is no longer available');
   });
+  it('keeps the monitor controls when the server denies a stop', async () => {
+    vi.mocked(monitorStop).mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+    renderWithProviders(<FastMonitor source="cam1" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop server monitor' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('403');
+    expect(screen.getByRole('button', { name: 'Stop server monitor' })).toBeEnabled();
+    expect(screen.queryByRole('button', { name: 'Start server monitor' })).toBeNull();
+    expect(fastInspect).not.toHaveBeenCalled();
+  });
   it('clears stale images on service failure and explains missing model configuration', async () => {
     vi.mocked(fastInspect).mockRejectedValueOnce(Object.assign(new Error('unavailable'), { status: 503 }));
     vi.mocked(monitorStatus).mockResolvedValue({ ...reply, active: false, latest: undefined });
     renderWithProviders(<FastMonitor source="cam1" />);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Inspect now' })); await Promise.resolve(); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Inspect frame' })); await Promise.resolve(); });
     expect(screen.getByRole('alert').textContent).toContain('Vision model is unavailable or not configured');
     expect(screen.queryByAltText('Live vision frame')).toBeNull();
   });

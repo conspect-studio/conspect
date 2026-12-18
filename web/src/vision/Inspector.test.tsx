@@ -32,7 +32,7 @@ describe('Inspector', () => {
   it('requests a frozen transient frame and saves metadata only explicitly', async () => {
     renderWithProviders(<Inspector source="cam1" onLock={vi.fn()} />);
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Inspect frame' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Inspect in depth · slow' }));
       await Promise.resolve();
     });
     expect(inspect).toHaveBeenCalledWith('cam1', [], false, expect.any(AbortSignal), false, 'en', expect.any(Function), false);
@@ -73,7 +73,7 @@ describe('Inspector', () => {
     vi.mocked(inspect).mockRejectedValueOnce(new Error('unavailable'));
     renderWithProviders(<Inspector source="cam1" onLock={vi.fn()} />);
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Inspect frame' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Inspect in depth · slow' }));
       await Promise.resolve();
     });
     expect(screen.getByRole('alert')).toBeTruthy();
@@ -92,7 +92,7 @@ it('renders one early picture, keeps manual work across tab switches and revokes
       show?.(blob);return new Promise(resolve=>{finish=resolve;});
     });
     const view=renderWithProviders(<Inspector source="cam1" onLock={vi.fn()} />);
-    fireEvent.click(screen.getByRole('button',{name:'Inspect frame'}));
+    fireEvent.click(screen.getByRole('button',{name:'Inspect in depth · slow'}));
     const img=screen.getByAltText('Frozen inspection frame');
     expect(img).toHaveAttribute('src','blob:picture');
     expect(screen.queryByRole('button',{name:'Save metadata'})).toBeNull();
@@ -111,7 +111,7 @@ it('unlocks a stalled inspection and never displays a late result',async()=>{
     let finish!: (result:Inspection)=>void;
     vi.mocked(inspect).mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve;}));
     renderWithProviders(<Inspector source="cam1" onLock={vi.fn()} />);
-    fireEvent.click(screen.getByRole('button',{name:'Inspect frame'}));
+    fireEvent.click(screen.getByRole('button',{name:'Inspect in depth · slow'}));
     await act(async()=>{await vi.advanceTimersByTimeAsync(60000);});
     expect(screen.getByRole('button',{name:'Retry'})).toBeEnabled();
     await act(async()=>{finish(frame);await Promise.resolve();});
@@ -123,7 +123,7 @@ it('opts out of OCR for a manual frame only, never for Watch',async()=>{
   vi.mocked(inspect).mockResolvedValue(frame);
   const view=renderWithProviders(<Inspector source="cam1" onLock={vi.fn()} />);
   fireEvent.click(screen.getByLabelText('Skip text for faster manual inspection'));
-  await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Inspect frame'}));await Promise.resolve();});
+  await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Inspect in depth · slow'}));await Promise.resolve();});
   expect(inspect).toHaveBeenLastCalledWith('cam1',[],false,expect.any(AbortSignal),false,'en',expect.any(Function),true);
   await act(async()=>{fireEvent.click(screen.getByRole('button',{name:'Start watch'}));await Promise.resolve();});
   expect(inspect).toHaveBeenLastCalledWith('cam1',[],true,expect.any(AbortSignal),false,'en',expect.any(Function),false);
