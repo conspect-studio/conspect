@@ -1212,6 +1212,10 @@ impl Schedule {
     fn absorb(&mut self, playlist: OriginPlaylist) -> Option<u64> {
         // Start three segments from the live edge (RFC 8216 §6.3.3).
         let segments = playlist.segments;
+        // Validate the ordered window before retiring any queued segments.
+        if let Some(last) = segments.last() {
+            last.seq.checked_add(1)?;
+        }
         let start = *self.next_seq.get_or_insert_with(|| {
             let edge = segments.len().saturating_sub(3);
             segments.get(edge).map_or(0, |s| s.seq)
@@ -1245,7 +1249,7 @@ impl Schedule {
         self.gap |= lost > 0;
         let from = self.next_seq.unwrap_or(start);
         for s in segments.into_iter().filter(|s| s.seq >= from) {
-            self.next_seq = Some(s.seq + 1);
+            self.next_seq = Some(s.seq.checked_add(1)?);
             self.order.push_back(s.clone());
             self.queued.push_back(s);
         }
@@ -2440,6 +2444,12 @@ mod tests {
             schedule.absorb(parse_media_playlist(&high).unwrap()),
             Some(0)
         );
+        assert_eq!(schedule.queued.len(), 1);
+        // Even a synthetic playlist bypassing the parser cannot wrap the cursor.
+        let mut terminal = parse_media_playlist(&high).unwrap();
+        terminal.segments[0].seq = u64::MAX;
+        assert_eq!(schedule.absorb(terminal), None);
+        assert_eq!(schedule.next_seq, Some(u64::MAX));
         assert_eq!(schedule.queued.len(), 1);
     }
 
