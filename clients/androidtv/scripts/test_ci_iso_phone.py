@@ -8,6 +8,22 @@ import emulator_smoke as es
 
 
 class IsoPhoneTests(unittest.TestCase):
+    def test_screen_off_requires_finalization_before_wake_and_no_restart(self):
+        stages = ['shell', 'setup', 'preview', 'record', 'sleep', 'noninteractive', 'interrupted', 'wake', 'unchanged']
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\n' + ''.join(
+            f'INSTRUMENTATION_STATUS: iso_stage={s}\nINSTRUMENTATION_STATUS_CODE: 2\n' for s in stages)
+            + 'INSTRUMENTATION_STATUS: iso_result=SCREEN_OFF,false,4123000,720x1280\n'
+              'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.return_value = good
+        self.assertEqual(iso.instrument_screen_off(device)['take']['duration_us'], 4123000)
+        self.assertIn('screen-off', device.shell.call_args.args)
+        for old, new in [('noninteractive', 'interactive'), ('interrupted', 'wake'), ('unchanged', 'restarted'),
+                         ('false', 'true'), ('SCREEN_OFF', 'STOPPED'), ('4123000', '0000001')]:
+            device.shell.return_value = good.replace(old, new)
+            with self.assertRaises(es.Fail):
+                iso.instrument_screen_off(device)
+
     def test_reverse_silent_only_no_grants_for_invalid_combinations(self):
         for kwargs in [{'audio': True}, {'audio': False, 'dual': True}, {'audio': False, 'review': 'phone'}]:
             with self.assertRaises(es.Fail):

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.graphics.Rect
 import android.media.MediaMetadataRetriever
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.TextureView
 import android.view.View
@@ -27,6 +28,8 @@ import studio.conspect.cast.tv.iso.store.IsoClipStore
 import studio.conspect.cast.tv.iso.ui.IsoActivity
 import studio.conspect.cast.tv.link.ShellActivity
 import java.io.File
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.util.concurrent.FutureTask
 
 /** Synthetic AVD only. Exercise the real system picker. No media or private names leave the AVD. */
@@ -37,7 +40,7 @@ internal class IsoUiJourney {
     private val context = instrumentation.targetContext
     private val monitor = ActivityLifecycleMonitorRegistry.getInstance()
 
-    fun run(camera: String, decode: (File) -> String): String {
+    fun run(camera: String, screenOff: Boolean, shell: (String) -> String, decode: (File) -> String): String {
         stage("shell")
         val store = IsoClipStore(context.noBackupFilesDir) { file, mic -> IsoClipProbe.inspect(file, mic) != null }
         check(store.list().isEmpty() && store.incompleteIds().isEmpty())
@@ -64,8 +67,9 @@ internal class IsoUiJourney {
                     val timer = view.text.toString()
                     view.parent === label.parent && view.getGlobalVisibleRect(Rect()) &&
                         timer.matches(Regex("00:00:[0-5][0-9]")) && timer.takeLast(2).toInt() >= 4
-                } && views.clickLabel("Stop recording")
+                } && (screenOff || views.clickLabel("Stop recording"))
             }
+            if (screenOff) return interruptBySleep(store, shell, decode)
             stage("save")
             await(IsoActivity::class.java) { _, views -> views.has("Recording saved") }
             stage("decode")
@@ -167,6 +171,51 @@ internal class IsoUiJourney {
             // The exported copy lives only on the disposable AVD until teardown.
             return decoded
         }
+    }
+
+    private fun interruptBySleep(store: IsoClipStore, shell: (String) -> String, decode: (File) -> String): String {
+        val power = checkNotNull(context.getSystemService(PowerManager::class.java))
+        check(power.isInteractive && store.list().isEmpty())
+        stage("sleep")
+        val (clip, beforeWake) = try {
+            shell("input keyevent KEYCODE_SLEEP")
+            val deadline = SystemClock.elapsedRealtime() + 15_000
+            while (power.isInteractive && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(50)
+            check(!power.isInteractive)
+            stage("noninteractive")
+            while (store.list().isEmpty() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
+            val interrupted = store.list().single()
+            check(interrupted.status == IsoClipStore.Status.INTERRUPTED && interrupted.microphone == false)
+            val digest = fingerprint(store.playbackFile(interrupted.id))
+            check(!power.isInteractive && store.incompleteIds().isEmpty())
+            stage("interrupted")
+            interrupted to digest
+        } finally {
+            shell("input keyevent KEYCODE_WAKEUP")
+            shell("wm dismiss-keyguard") // disposable CI AVD with no credential only
+        }
+        stage("wake")
+        fun stopped() = await(IsoActivity::class.java) { _, views ->
+            power.isInteractive && views.has("Recording stopped") && views.none { it is TextureView } &&
+                !IsoController.get(context.applicationContext).state.active
+        }
+        stopped()
+        val file = store.playbackFile(clip.id)
+        val decoded = decode(file)
+        SystemClock.sleep(2000)
+        stopped()
+        check(store.list() == listOf(clip) && store.incompleteIds().isEmpty() && beforeWake.contentEquals(fingerprint(file)))
+        stage("unchanged")
+        return decoded
+    }
+
+    private fun fingerprint(file: File): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        DigestInputStream(file.inputStream(), digest).use { input ->
+            val buffer = ByteArray(32 * 1024)
+            while (input.read(buffer) != -1) Unit
+        }
+        return digest.digest()
     }
 
     // Only fixed stage names and successful aggregate proof leave the device.
