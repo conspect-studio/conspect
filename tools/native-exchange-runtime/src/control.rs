@@ -190,25 +190,25 @@ impl Coordinator {
                 booking.clone(),
             );
             workers.push(thread::spawn(move || {
-                let mut due = booking.extension_due(i).unwrap_or_else(|_| Instant::now());
-                let mut sequence = 0;
-                while !stop.load(Ordering::Acquire) && !denied.load(Ordering::Acquire) {
-                    if Instant::now() >= due && active[i].load(Ordering::Acquire) {
-                        due += Duration::from_secs(20);
-                        sequence += 1;
-                        if let Err(reason) = booking.extend_booking(&*transport, i, sequence) {
-                            crate::failure::record_control(if i == 0 {
-                                reason
-                            } else {
-                                "extension B"
-                            });
-                            denied.store(true, Ordering::Release);
+                let run = || -> Result<(), &'static str> {
+                    let mut sequence = 0;
+                    let mut due = booking.extension_due(i)?;
+                    while !stop.load(Ordering::Acquire) && !denied.load(Ordering::Acquire) {
+                        if Instant::now() >= due && active[i].load(Ordering::Acquire) {
+                            sequence += 1;
+                            booking.extend_booking(&*transport, i, sequence)?;
+                            if i == 0 && booking.funded_expiry() {
+                                break;
+                            }
+                            due = booking.extension_due(i)?;
                         }
-                        if i == 0 && booking.funded_expiry() {
-                            break;
-                        }
+                        thread::park_timeout(Duration::from_millis(10));
                     }
-                    thread::park_timeout(Duration::from_millis(10));
+                    Ok(())
+                };
+                if let Err(reason) = run() {
+                    crate::failure::record_control(if i == 0 { reason } else { "extension B" });
+                    denied.store(true, Ordering::Release);
                 }
             }));
         }

@@ -306,6 +306,57 @@ fn reserve_micro(rate: u64, duration_ms: u64) -> u128 {
     (u128::from(rate) * u128::from(duration_ms)).div_ceil(60_000)
 }
 
+const EXTENSION_MS: u64 = 20_000;
+
+#[derive(Clone, Copy)]
+struct BookingWindow {
+    expiry: u64,
+    acknowledged: Instant,
+}
+
+impl BookingWindow {
+    fn due(self, wall: u64, current: Instant) -> Result<Instant> {
+        // The authority caps remaining time at 60s. Leave one second of
+        // margin and never catch up from a stale scheduled deadline.
+        let due = self.acknowledged + Duration::from_millis(EXTENSION_MS + 1000);
+        let wait = due.saturating_duration_since(current);
+        if wait >= Duration::from_millis(self.expiry.saturating_sub(wall)) {
+            return Err("booking renewal outside window");
+        }
+        Ok(due)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn renewal_spacing_survives_delayed_workers_and_responses() {
+    let start = Instant::now();
+    let mut window = BookingWindow {
+        expiry: 60_000,
+        acknowledged: start,
+    };
+    for (ready, delay, expected) in [
+        (0, 300, 21_000),
+        (27_000, 2000, 42_300),
+        (66_000, 100, 65_300),
+        (70_000, 0, 87_100),
+    ] {
+        let due = window
+            .due(ready, start + Duration::from_millis(ready))
+            .unwrap();
+        assert_eq!(due, start + Duration::from_millis(expected));
+        let sent = ready.max(expected);
+        assert!(sent < window.expiry);
+        window.expiry += EXTENSION_MS;
+        assert!(window.expiry <= sent + 60_000);
+        window.acknowledged = start + Duration::from_millis(sent + delay);
+    }
+    assert!(window.due(window.expiry, window.acknowledged).is_err());
+    assert!(window
+        .due(window.expiry - 21_000, window.acknowledged)
+        .is_err());
+}
+
 /// No Debug: this owns bearer credentials and the in-process canonical lease.
 #[derive(Clone)]
 pub struct Bootstrap {
@@ -326,7 +377,7 @@ pub struct Bootstrap {
     /// Wall ms at which the expected credit refusal was observed (funded-expiry only).
     expected_extension: Arc<std::sync::Mutex<Option<u64>>>,
     bookings: Option<[String; 2]>,
-    booking_expiries: Arc<std::sync::Mutex<Option<[u64; 2]>>>,
+    booking_expiries: Arc<std::sync::Mutex<Option<[BookingWindow; 2]>>>,
     admission_clock: Arc<dyn EpochAdmissionClock>,
     expected_validated: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -406,7 +457,7 @@ impl Bootstrap {
             .map_err(|_| "booking lock")?
             .as_ref()
             .and_then(|e| e.get(i))
-            .is_some_and(|expiry| *expiry > wall)
+            .is_some_and(|window| window.expiry > wall)
         {
             Ok(())
         } else {
@@ -426,10 +477,13 @@ impl Bootstrap {
             .as_mut()
             .and_then(|e| e.get_mut(i))
             .ok_or("no booking")?;
-        if expiry < *current {
+        if expiry < current.expiry {
             return Err("booking expiry rejected");
         }
-        *current = expiry;
+        *current = BookingWindow {
+            expiry,
+            acknowledged: Instant::now(),
+        };
         Ok(())
     }
     fn grant_request(
@@ -638,7 +692,10 @@ impl Bootstrap {
             if i == 0 {
                 self.booked_at = Some(sent);
             }
-            expiries.push(expiry);
+            expiries.push(BookingWindow {
+                expiry,
+                acknowledged: Instant::now(),
+            });
             bookings.push(booking);
         }
         if bookings[0] == bookings[1] {
@@ -752,7 +809,7 @@ impl Bootstrap {
         self.booking_expiries
             .lock()
             .map_err(|_| "booking lock")?
-            .map(|e| e[0])
+            .map(|e| e[0].expiry)
             .ok_or("booking expiry absent")
     }
     pub fn extension_observed(&self) -> bool {
@@ -766,7 +823,13 @@ impl Bootstrap {
         if i == 0 && self.profile.funded {
             Ok(self.booked_at.ok_or("not booked")? + Duration::from_millis(self.profile.due))
         } else {
-            Ok(Instant::now() + Duration::from_secs(15))
+            self.booking_expiries
+                .lock()
+                .map_err(|_| "booking lock")?
+                .as_ref()
+                .and_then(|windows| windows.get(i))
+                .ok_or("no booking")?
+                .due(now()?, Instant::now())
         }
     }
     /// Extend only active bookings. References are unique across control rounds.
@@ -809,12 +872,13 @@ impl Bootstrap {
             *observed = Some(now()?);
             return Ok(());
         }
+        self.booking_live(i, now()?)?;
         let row = Self::call(
             t,
             &self.takers[i],
             self.booking_action(i, b, "extend")?,
             Some(
-                json!({"reference":format!("native-extend-{}-{seq}-{i}",self.nonce),"extraDurationMs":20000}),
+                json!({"reference":format!("native-extend-{}-{seq}-{i}",self.nonce),"extraDurationMs":EXTENSION_MS}),
             ),
             201,
         )?;
