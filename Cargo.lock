@@ -3919,6 +3919,7 @@ version = "0.1.4"
 dependencies = [
  "allocation-counter",
  "anyhow",
+ "aws-lc-rs",
  "axum 0.8.9",
  "base64 0.23.1",
  "bytes",
@@ -3976,6 +3977,7 @@ dependencies = [
  "url",
  "web-transport-trait",
  "wgpu",
+ "zeroize",
 ]
 
 [[package]]
