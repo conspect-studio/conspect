@@ -49,6 +49,27 @@ internal class IsoTake(
     private var finalized = false
     private var startAttempted = false
     private val token = Any()
+    private var cameraReleased = false
+    private var recorderPending = false
+    private var releaseFailed = false
+
+    // A recorder can still own the microphone after the camera has closed. Only the
+    // camera worker updates this join; a failed release quarantines the process gate.
+    fun recorderTransferred() {
+        check(!recorderPending && (state == State.RECORDING || state == State.CLOSING))
+        recorderPending = true
+    }
+
+    fun recorderFinished(released: Boolean) {
+        check(recorderPending)
+        recorderPending = false
+        if (!released) releaseFailed = true
+        releaseIfSafe()
+    }
+
+    private fun releaseIfSafe() {
+        if (cameraReleased && !recorderPending && !releaseFailed) gate.release(token)
+    }
 
     fun checkAccess() {
         if (reason == null) denied()?.let(::end)
@@ -116,7 +137,12 @@ internal class IsoTake(
                     capture.stop()
                     finalized = true
                 }
-                cleanup { capture.release() }
+                try {
+                    capture.release()
+                } catch (_: Exception) {
+                    releaseFailed = true
+                    reason = IsoReason.ERROR
+                }
                 schedule(2_000) { if (state == State.CLOSING) quarantine() }
                 try {
                     capture.closeCamera()
@@ -147,7 +173,8 @@ internal class IsoTake(
 
     private fun complete(confirmed: Boolean = true) {
         state = State.DONE
-        if (confirmed) gate.release(token)
+        cameraReleased = confirmed
+        releaseIfSafe()
         finished(checkNotNull(reason), finalized)
     }
 }

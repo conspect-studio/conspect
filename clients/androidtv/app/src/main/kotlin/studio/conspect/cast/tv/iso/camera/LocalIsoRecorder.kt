@@ -485,11 +485,13 @@ private class CameraRun(
             val media = recorder ?: return
             meter.stop()
             recorder = null
+            take.recorderTransferred()
             barrier.start()
             Thread({
                 val stopped = runCatching { media.stop() }.isSuccess
                 val released = runCatching { media.release() }.isSuccess
                 worker.post {
+                    take.recorderFinished(released)
                     barrier.saved(stopped, released, requested.get() ?: IsoReason.STOPPED,
                         stopAll = { request(IsoReason.ERROR) }, report = ::reportIso)
                 }
