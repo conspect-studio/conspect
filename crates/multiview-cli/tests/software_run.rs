@@ -663,12 +663,9 @@ codec = "h264"
 /// generator thread, so its `TileStore` content **changes across a real second
 /// boundary** (one bake/sec) instead of holding a single static placeholder.
 ///
-/// Content-aware (the same shape as `synth::analog_clock_renders_and_animates`):
-/// build the engine, spawn the generators, read the clock store's y-plane, sleep
-/// ~1.1s of REAL wall time (the generator is wall-clock based), read again, and
-/// assert the y-plane differs — the second hand moved. The generator publishes
-/// into the lock-free store the engine only samples (inv #10); the read never
-/// blocks.
+/// Compare the first two observed bakes, not two samples taken a fixed sleep
+/// apart. The generator republishes the same Arc until the second changes.
+/// A new allocation with identical pixels must still fail (#346).
 #[cfg(feature = "overlay")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clock_source_generator_animates_the_tile_store() {
@@ -683,34 +680,41 @@ async fn clock_source_generator_animates_the_tile_store() {
     // Read latched far in the future so HoldForever always hands back the latest
     // published frame (we assert content change, not the freshness ladder).
     let far = MediaTime::from_nanos(60 * 1_000_000_000);
-    let plane_now = |s: &std::sync::Arc<
-        multiview_framestore::TileStore<multiview_compositor::pipeline::Nv12Image>,
-    >|
-     -> Option<Vec<u8>> { s.read(far).frame().map(|f| f.y_plane().to_vec()) };
-
+    let frame_now = || clock.read(far).frame().cloned();
     let generators = engine.spawn_generators();
 
-    // Wait until the generator has published its first frame (bounded), so the
-    // baseline is a real clock bake rather than an empty store.
-    let mut first: Option<Vec<u8>> = None;
-    for _ in 0..40 {
-        if let Some(p) = plane_now(&clock) {
-            first = Some(p);
+    // Keep the original 40 startup observations and share the unused part
+    // of that budget with the old 1,100 ms animation window (22 more polls).
+    let mut polls = 0..(40 + 22);
+    let mut first = None;
+    for _ in polls.by_ref().take(40) {
+        first = frame_now();
+        if first.is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let first = first.expect("the clock generator published a first frame");
-
-    // Cross a real second boundary: the displayed second changes, so the clock
-    // re-bakes and the store's content differs.
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    let second = plane_now(&clock).expect("the clock store still holds a frame");
-
+    let mut second = None;
+    if let Some(baseline) = &first {
+        for _ in polls {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let current = frame_now().expect("the clock store still holds a frame");
+            if !std::sync::Arc::ptr_eq(baseline, &current) {
+                second = Some(current);
+                break;
+            }
+        }
+    }
     generators.shutdown();
 
-    assert_ne!(
-        first, second,
+    let first = first.expect("the clock generator published a first frame");
+    assert!(
+        clock.sequence() >= 2,
+        "the clock generator stopped publishing"
+    );
+    let second = second.expect("the clock generator never re-baked the cached frame");
+    assert!(
+        first.y_plane() != second.y_plane(),
         "an animated clock source must change its tile-store content across a second boundary"
     );
 }
