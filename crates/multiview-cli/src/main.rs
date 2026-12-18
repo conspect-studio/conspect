@@ -639,6 +639,7 @@ struct ControlPlaneWiring {
     mesh: Option<Arc<multiview_mesh::MeshState>>,
     /// Read-only source event snapshots from the running ingest pipeline.
     source_events: Option<multiview_cli::source_event_runtime::RuntimeReader>,
+    speech_audio: Option<Arc<dyn multiview_control::speech::SpeechAudio>>,
     /// The shared WHIP publisher rendezvous (ADR-T014): the pipeline's registry,
     /// so the control plane's `WhipProvider` rendezvous a `POST`ed publisher to
     /// the matching webrtc source's `drive_webrtc` loop. Only under
@@ -799,6 +800,7 @@ async fn serve_control_plane(
         licence,
         mesh,
         source_events,
+        speech_audio,
         #[cfg(feature = "webrtc-native")]
         webrtc_registry,
         #[cfg(feature = "webrtc-native")]
@@ -962,6 +964,7 @@ async fn serve_control_plane(
         live_capability,
         Some(Arc::clone(&boot_model)),
         source_events,
+        speech_audio,
         #[cfg(feature = "moq-output")]
         moq,
         #[cfg(feature = "moq-output")]
@@ -1294,6 +1297,9 @@ async fn run_pipeline_until_ctrl_c(
                 ),
                 mesh: Some(Arc::clone(&plane.mesh)),
                 source_events: Some(pipeline.source_event_reader()),
+                speech_audio: Some(multiview_cli::audio::speech_audio(
+                    pipeline.audio_route_slot(),
+                )),
                 #[cfg(feature = "webrtc-native")]
                 webrtc_registry: pipeline.webrtc_registry(),
                 #[cfg(feature = "webrtc-native")]
@@ -1847,6 +1853,7 @@ async fn run_software_until_ctrl_c(
                 ),
                 mesh: Some(Arc::clone(&plane.mesh)),
                 source_events: None,
+                speech_audio: None,
                 // The software run path has no ingest pipeline, so no webrtc
                 // source drive loop reads this registry — an empty one keeps
                 // the WhipProvider present (publishes ride NO_SIGNAL on a

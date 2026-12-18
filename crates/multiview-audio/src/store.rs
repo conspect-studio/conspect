@@ -751,6 +751,41 @@ impl AudioStore {
         self.window.load().samples.as_ptr() as usize
     }
 
+    /// Copy at most `max_frames` of the newest interleaved PCM and its exclusive
+    /// end frame from ONE snapshot without touching the playback cursor. This
+    /// is an off-clock observation of decoded samples, not a playback read:
+    /// the decoder may have published ahead, and an idle decoder has a stable end.
+    /// Stop at the last hole larger than `max_gap_frames`; shorter holes retain
+    /// the ring's zero fill (e.g. rounding between adjacent packet timestamps).
+    /// No padding before the oldest retained sample or beyond the newest one.
+    #[must_use]
+    pub fn latest_pcm(&self, max_frames: usize, max_gap_frames: usize) -> Option<(i64, Vec<f32>)> {
+        let channels = self.format.channel_count();
+        if channels == 0 || max_frames == 0 {
+            return None;
+        }
+        let snapshot = self.window.load();
+        let (&(mut start, end), earlier) = snapshot.covered.split_last()?;
+        let limit = end
+            .saturating_sub(i64::try_from(max_frames.min(self.capacity_frames)).ok()?)
+            .max(snapshot.base_frame);
+        for &(lo, hi) in earlier.iter().rev() {
+            if start <= limit || usize::try_from(start.checked_sub(hi)?).ok()? > max_gap_frames {
+                break;
+            }
+            start = lo;
+        }
+        let offset = |frame: i64| {
+            usize::try_from(frame.checked_sub(snapshot.base_frame)?)
+                .ok()?
+                .checked_mul(channels)
+        };
+        let samples = snapshot
+            .samples
+            .get(offset(start.max(limit))?..offset(end)?)?;
+        (!samples.is_empty()).then(|| (end, samples.to_vec()))
+    }
+
     /// Measure a bounded span of published PCM without moving the read cursor.
     /// A partly covered span is unknown, even if its zero-filled gaps look silent.
     /// Spans larger than the store's capacity are unknown rather than costly.
@@ -2291,6 +2326,24 @@ mod resync_tests {
     use crate::format::{AudioFormat, ChannelLayout};
 
     const TICK: usize = 1_600;
+
+    #[test]
+    fn latest_pcm_respects_coverage_reordering_eviction_and_playback() {
+        let (format, store) = live_store();
+        let block = AudioBlock::from_interleaved(format, vec![0.5; 8]).unwrap();
+        assert!(store.latest_pcm(100, 0).is_none());
+        store.publish_at(200_010, &block).unwrap();
+        store.publish_at(200_005, &block).unwrap();
+        assert_eq!(store.latest_pcm(100, 0), Some((200_014, vec![0.5; 8])));
+        let (_, samples) = store.latest_pcm(100, 1).unwrap();
+        assert_eq!(samples.len(), 18);
+        assert_eq!(samples.get(8..10), Some([0.0, 0.0].as_slice()));
+        assert_eq!(store.latest_pcm(2, 0), Some((200_014, vec![0.5; 4])));
+        assert!(store.latest_pcm(0, 0).is_none());
+        assert_eq!(store.read_cursor(), 0);
+        store.publish_window(210_000, &[]).unwrap();
+        assert!(store.latest_pcm(10, 1).is_none());
+    }
 
     fn live_store() -> (AudioFormat, AudioStore) {
         let format = AudioFormat::new(48_000, ChannelLayout::Stereo);

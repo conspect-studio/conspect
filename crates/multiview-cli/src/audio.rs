@@ -963,6 +963,9 @@ impl AudioControlHandle {
     }
 }
 
+mod speech;
+pub use speech::speech_audio;
+
 /// The control plane's audio-routing live-apply capability for a run whose
 /// program bus publishes its [`AudioControlHandle`] into `slot` at drive start.
 ///

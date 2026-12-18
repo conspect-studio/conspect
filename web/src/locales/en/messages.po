@@ -1590,6 +1590,10 @@ msgstr "and install the signed lease by hand."
 msgid "Anonymised daily product analytics. Opt-in, off by default, and revocable at any time. Separate from the licensing heartbeat — a different pipe, different consent, different data."
 msgstr "Anonymised daily product analytics. Opt-in, off by default, and revocable at any time. Separate from the licensing heartbeat — a different pipe, different consent, different data."
 
+#: src/vision/SpeechPanel.tsx
+msgid "Anonymous"
+msgstr "Anonymous"
+
 #: src/vision/Inspector.tsx
 msgid "Another analysis is running. Retry shortly."
 msgstr "Another analysis is running. Retry shortly."
@@ -2394,6 +2398,10 @@ msgstr "Browser storage unavailable. Draft not saved."
 msgid "Browser viewers POST an SDP offer here. With no token, viewing needs a control-plane API key with View scope — never anonymous. Relative to the control plane origin."
 msgstr "Browser viewers POST an SDP offer here. With no token, viewing needs a control-plane API key with View scope — never anonymous. Relative to the control plane origin."
 
+#: src/vision/Inspector.tsx
+msgid "Browser Watch · slow CPU"
+msgstr "Browser Watch · slow CPU"
+
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Browser-direct; TURN for hard NATs"
 msgstr "Browser-direct; TURN for hard NATs"
@@ -2512,6 +2520,7 @@ msgstr "Can take."
 #: src/pages/WindyFillDialog.tsx
 #: src/resources/CrudPage.tsx
 #: src/vision/SearchMetadata.tsx
+#: src/vision/SpeechPanel.tsx
 msgid "Cancel"
 msgstr "Cancel"
 
@@ -3004,6 +3013,10 @@ msgstr "Checking existing refresh schedule…"
 msgid "Checking permission…"
 msgstr "Checking permission…"
 
+#: src/vision/SpeechPanel.tsx
+msgid "Checking speech status…"
+msgstr "Checking speech status…"
+
 #: src/pages/SwitcherPage.tsx
 msgid "Checking switcher engine…"
 msgstr "Checking switcher engine…"
@@ -3083,6 +3096,10 @@ msgstr "Choose an item…"
 #: src/pages/IptvPage.tsx
 msgid "Choose an output or source…"
 msgstr "Choose an output or source…"
+
+#: src/vision/SpeechPanel.tsx
+msgid "Choose an uncompressed mono or stereo PCM WAV, 5–15 seconds, up to 12 MB."
+msgstr "Choose an uncompressed mono or stereo PCM WAV, 5–15 seconds, up to 12 MB."
 
 #: src/vision/Inspector.tsx
 msgid "Choose at most eight short class names, up to 48 bytes each."
@@ -3473,6 +3490,10 @@ msgstr "Compiled features"
 msgid "Complete token count: {0}"
 msgstr "Complete token count: {0}"
 
+#: src/vision/FastMonitor.tsx
+msgid "Compliance"
+msgstr "Compliance"
+
 #: src/pages/ProbesPage.tsx
 msgid "Compliance standard"
 msgstr "Compliance standard"
@@ -3613,6 +3634,10 @@ msgstr "Confirm a take on a Program output?"
 #: src/pages/WindyFillDialog.tsx
 msgid "Confirm delete"
 msgstr "Confirm delete"
+
+#: src/vision/SpeechPanel.tsx
+msgid "Confirm forgetting {person}"
+msgstr "Confirm forgetting {person}"
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Confirm load & cue"
@@ -3931,6 +3956,10 @@ msgstr "Could not bind the source"
 msgid "Could not cancel the action"
 msgstr "Could not cancel the action"
 
+#: src/vision/FastMonitor.tsx
+msgid "Could not caption this snapshot. Check the input and GPU worker, then try again."
+msgstr "Could not caption this snapshot. Check the input and GPU worker, then try again."
+
 #: src/cast/castLoad.ts
 msgid "Could not cast to this device."
 msgstr "Could not cast to this device."
@@ -3946,6 +3975,10 @@ msgstr "Could not compose the bundle"
 #: src/resources/SourceDeleteAudio.tsx
 msgid "Could not confirm reassignment. Check the current route. Reopen this dialog before deletion."
 msgstr "Could not confirm reassignment. Check the current route. Reopen this dialog before deletion."
+
+#: src/vision/FastMonitor.tsx
+msgid "Could not confirm that the monitor stopped. Check its status."
+msgstr "Could not confirm that the monitor stopped. Check its status."
 
 #: src/iptv/NetworkDialog.tsx
 msgid "Could not copy"
@@ -4698,6 +4731,10 @@ msgstr "Decoding compressed video and recompressing it into a different codec, r
 msgid "decoding stalled (device-reported) — program output is unaffected"
 msgstr "decoding stalled (device-reported) — program output is unaffected"
 
+#: src/vision/VisionPanel.tsx
+msgid "Deep inspection · slow CPU"
+msgstr "Deep inspection · slow CPU"
+
 #: src/devices/InputStreamsInspector.tsx
 msgid "default"
 msgstr "default"
@@ -4879,6 +4916,10 @@ msgstr "Derived clip"
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Derived from"
 msgstr "Derived from"
+
+#: src/vision/FastMonitor.tsx
+msgid "Describing a separate snapshot…"
+msgstr "Describing a separate snapshot…"
 
 #: src/pages/SupportPage.tsx
 msgid "Description"
@@ -5129,6 +5170,10 @@ msgstr "Discrete-track channel count (optional)"
 msgid "Dismiss"
 msgstr "Dismiss"
 
+#: src/vision/FastMonitor.tsx
+msgid "Dismiss caption"
+msgstr "Dismiss caption"
+
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Dismiss operation"
 msgstr "Dismiss operation"
@@ -5313,6 +5358,11 @@ msgstr "Dropped onto the layout."
 #: src/layout/components/SourcePalette.tsx
 msgid "Dropped outside any target; nothing changed."
 msgstr "Dropped outside any target; nothing changed."
+
+#. placeholder {0}: data.dropped
+#: src/vision/SpeechPanel.tsx
+msgid "Dropped: {0}"
+msgstr "Dropped: {0}"
 
 #: src/pages/SourcesPage.tsx
 msgid "DST-correct, preferred over a fixed offset (e.g. Australia/Sydney, UTC). Leave blank to use a fixed offset instead."
@@ -5698,6 +5748,14 @@ msgstr "ENGINE TICK"
 msgid "Engine-confirmed bus"
 msgstr "Engine-confirmed bus"
 
+#: src/vision/SpeechPanel.tsx
+msgid "Enroll speaker"
+msgstr "Enroll speaker"
+
+#: src/vision/SpeechPanel.tsx
+msgid "Enrolled match"
+msgstr "Enrolled match"
+
 #: src/docs/registry.ts
 #: src/pages/docs/DisplayNodesHelpPage.tsx
 msgid "Enrollment"
@@ -6022,17 +6080,17 @@ msgstr "Failures use RFC 9457 problem documents (<0>application/problem+json</0>
 msgid "Fallback — still preview (~1 fps)"
 msgstr "Fallback — still preview (~1 fps)"
 
-#: src/vision/VisionPanel.tsx
-msgid "Fast inspection and server monitor"
-msgstr "Fast inspection and server monitor"
-
 #: src/pages/docs/concepts/TransportsPage.tsx
 msgid "Fast production LAN"
 msgstr "Fast production LAN"
 
 #: src/vision/FastMonitor.tsx
-msgid "Fast vision · server monitor"
-msgstr "Fast vision · server monitor"
+msgid "Fast vision"
+msgstr "Fast vision"
+
+#: src/vision/FastMonitor.tsx
+msgid "Fast vision · GPU"
+msgstr "Fast vision · GPU"
 
 #: src/vision/FastMonitor.tsx
 msgid "Fast vision request failed. Retry when the source is available."
@@ -6294,6 +6352,14 @@ msgstr "Forecast model"
 #: src/pages/graphics/DataView.tsx
 msgid "Forecast product"
 msgstr "Forecast product"
+
+#: src/vision/SpeechPanel.tsx
+msgid "Forget"
+msgstr "Forget"
+
+#: src/vision/SpeechPanel.tsx
+msgid "Forget {person}"
+msgstr "Forget {person}"
 
 #: src/pages/OutputFormatFields.tsx
 msgid "Format"
@@ -6998,6 +7064,10 @@ msgstr "HTTP(S) management endpoint. Wrap IPv6 literals in brackets."
 msgid "I accept the"
 msgstr "I accept the"
 
+#: src/vision/SpeechPanel.tsx
+msgid "I am authorized to upload this recording. The speaker gave informed consent to storing a voice profile and identifying their speech."
+msgstr "I am authorized to upload this recording. The speaker gave informed consent to storing a voice profile and identifying their speech."
+
 #: src/docs/registry.ts
 #: src/pages/docs/concepts/GlossaryPage.tsx
 msgid "ICE (Interactive Connectivity Establishment)"
@@ -7179,6 +7249,10 @@ msgstr "Index"
 msgid "Index→cell rules"
 msgstr "Index→cell rules"
 
+#: src/vision/SpeechPanel.tsx
+msgid "Inference: {latency} ms"
+msgstr "Inference: {latency} ms"
+
 #: src/components/broadcast/AssetDurationLabel.tsx
 msgid "inherited from source"
 msgstr "inherited from source"
@@ -7251,25 +7325,25 @@ msgstr "Inside a production network that already speaks it: NDI."
 msgid "Inspect bus connections"
 msgstr "Inspect bus connections"
 
-#: src/vision/Inspector.tsx
+#: src/vision/FastMonitor.tsx
 msgid "Inspect frame"
 msgstr "Inspect frame"
 
-#: src/vision/FastMonitor.tsx
-msgid "Inspect now"
-msgstr "Inspect now"
+#: src/vision/Inspector.tsx
+msgid "Inspect in depth · slow"
+msgstr "Inspect in depth · slow"
 
 #: src/pages/DeviceDetailPage.tsx
 msgid "Inspect the cached elementary-stream inventory of a configured input (read-only). A bindable stream above becomes an input id once you bind it as a source."
 msgstr "Inspect the cached elementary-stream inventory of a configured input (read-only). A bindable stream above becomes an input id once you bind it as a source."
 
+#: src/vision/Inspector.tsx
+msgid "Inspecting in depth…"
+msgstr "Inspecting in depth…"
+
 #: src/iptv/NetworkDialog.tsx
 msgid "Inspecting the network path…"
 msgstr "Inspecting the network path…"
-
-#: src/vision/Inspector.tsx
-msgid "Inspecting…"
-msgstr "Inspecting…"
 
 #: src/vision/Inspector.tsx
 msgid "Inspection failed. No stale frame is shown."
@@ -7946,6 +8020,7 @@ msgstr "live"
 #: src/components/TileStateBadge.tsx
 #: src/iptv/Badges.tsx
 #: src/pages/approved/PatchMatrix.tsx
+#: src/vision/FastMonitor.tsx
 msgid "Live"
 msgstr "Live"
 
@@ -7962,6 +8037,10 @@ msgstr "LIVE / STALE / NO SIGNAL and BLACK / FROZEN / NO AUDIO badges."
 #: src/pages/docs/ApiPage.tsx
 msgid "Live API playground"
 msgstr "Live API playground"
+
+#: src/vision/FastMonitor.tsx
+msgid "Live detects objects. People adds masks. News, Sport, Compliance and phrase alerts also read text and can take longer."
+msgstr "Live detects objects. People adds masks. News, Sport, Compliance and phrase alerts also read text and can take longer."
 
 #: src/pages/LayoutsPage.tsx
 msgid "Live edit. Routed outputs and switcher sources may change immediately. Audio following a replaced source moves with it or becomes silent when cleared."
@@ -8031,6 +8110,10 @@ msgstr "Live tiles from the engine stream."
 #: src/preview/PreviewSurface.tsx
 msgid "Live video in use by another viewer — showing stills"
 msgstr "Live video in use by another viewer — showing stills"
+
+#: src/vision/FastMonitor.tsx
+msgid "Live vision frame"
+msgstr "Live vision frame"
 
 #: src/pages/WelcomePage.tsx
 msgid "Live-media production, routing, and monitoring. Start by licensing this machine."
@@ -8242,6 +8325,10 @@ msgstr "Loading source events…"
 msgid "Loading sources…"
 msgstr "Loading sources…"
 
+#: src/vision/VisionPanel.tsx
+msgid "Loading speech tools…"
+msgstr "Loading speech tools…"
+
 #: src/pages/SupportPage.tsx
 msgid "Loading support options…"
 msgstr "Loading support options…"
@@ -8306,8 +8393,8 @@ msgid "Local (this city)"
 msgstr "Local (this city)"
 
 #: src/vision/VisionPanel.tsx
-msgid "Local AI predictions · Metadata only. No recording or Program changes."
-msgstr "Local AI predictions · Metadata only. No recording or Program changes."
+msgid "Local AI predictions · Check results before use. No Program changes."
+msgstr "Local AI predictions · Check results before use. No Program changes."
 
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "Local audition — not a program path"
@@ -9188,6 +9275,10 @@ msgstr "New source"
 msgid "New sync group"
 msgstr "New sync group"
 
+#: src/vision/FastMonitor.tsx
+msgid "News"
+msgstr "News"
+
 #: src/pages/approved/PatchMatrix.tsx
 #: src/pages/FillRefreshStatus.tsx
 msgid "Next"
@@ -9325,6 +9416,10 @@ msgstr "No confirmed frame"
 #: src/pages/approved/RoutingSurface.tsx
 msgid "No crosspoint grid: it needs both configured sources and known destinations (layout cells, audio discrete tracks). Use the typed selectors below."
 msgstr "No crosspoint grid: it needs both configured sources and known destinations (layout cells, audio discrete tracks). Use the typed selectors below."
+
+#: src/vision/SpeechPanel.tsx
+msgid "No current speech response. Check the connection and refresh."
+msgstr "No current speech response. Check the connection and refresh."
 
 #: src/layout/WallPatch.tsx
 msgid "No current still"
@@ -9494,6 +9589,10 @@ msgstr "No matching buses."
 msgid "No matching place."
 msgstr "No matching place."
 
+#: src/vision/SpeechPanel.tsx
+msgid "No matching speech."
+msgstr "No matching speech."
+
 #: src/pages/WindyWeather.tsx
 msgid "No matching weather layers."
 msgstr "No matching weather layers."
@@ -9577,6 +9676,10 @@ msgstr "No published source has an upstream EPG."
 #: src/pages/approved/PatchMatrix.tsx
 msgid "No readback tick is visible to your role, so the engine cannot be confirmed live. Crosspoints show as unknown; takes stay enabled."
 msgstr "No readback tick is visible to your role, so the engine cannot be confirmed live. Crosspoints show as unknown; takes stay enabled."
+
+#: src/vision/SpeechPanel.tsx
+msgid "No recent speech."
+msgstr "No recent speech."
 
 #: src/pages/WindyRecording.tsx
 msgid "No recording details for this account. Older clips have no metadata."
@@ -10227,6 +10330,10 @@ msgstr "Online"
 msgid "ONLINE / DEGRADED"
 msgstr "ONLINE / DEGRADED"
 
+#: src/vision/SpeechPanel.tsx
+msgid "Only admins can enroll or forget speakers. Use a clean recording of one consenting speaker. Enrolling sends the audio to this server to create a voice profile. Matches are estimates, not proof of identity."
+msgstr "Only admins can enroll or forget speakers. Use a clean recording of one consenting speaker. Enrolling sends the audio to this server to create a voice profile. Matches are estimates, not proof of identity."
+
 #: src/pages/SettingsPage.tsx
 msgid "Only an administrator can view or change the Windy account."
 msgstr "Only an administrator can view or change the Windy account."
@@ -10234,6 +10341,10 @@ msgstr "Only an administrator can view or change the Windy account."
 #: src/pages/SourcesPage.tsx
 msgid "Only CEA-608 fields cc1, cc2, cc3 and cc4 decode. CEA-708 services are not supported."
 msgstr "Only CEA-608 fields cc1, cc2, cc3 and cc4 decode. CEA-708 services are not supported."
+
+#: src/vision/FastMonitor.tsx
+msgid "Only the monitor owner or an administrator can stop it."
+msgstr "Only the monitor owner or an administrator can stop it."
 
 #: src/pages/approved/BusInspector.tsx
 msgid "Only visible connections are listed. Saved layout bindings are included even when the layout is off air. Selecting a bus here does not change routing."
@@ -10699,6 +10810,7 @@ msgstr "pending ({0} of 50 ticks)"
 msgid "Pending actions"
 msgstr "Pending actions"
 
+#: src/vision/FastMonitor.tsx
 #: src/vision/RecordView.tsx
 msgid "People"
 msgstr "People"
@@ -11366,10 +11478,6 @@ msgstr "Program timecode"
 msgid "Program-output timing is designed to remain independent of this device: if it fails, bound sources ride the tile ladder and outputs ride their failover policy. Continuity is a design objective, not an uptime warranty."
 msgstr "Program-output timing is designed to remain independent of this device: if it fails, bound sources ride the tile ladder and outputs ride their failover policy. Continuity is a design objective, not an uptime warranty."
 
-#: src/vision/FastMonitor.tsx
-msgid "Progressive detections and continuous server-side monitoring. This is separate from browser Watch."
-msgstr "Progressive detections and continuous server-side monitoring. This is separate from browser Watch."
-
 #: src/pages/CastPage.tsx
 msgid "Promote this ephemeral session to a permanent managed Cast device."
 msgstr "Promote this ephemeral session to a permanent managed Cast device."
@@ -11481,12 +11589,8 @@ msgid "Queued. Waiting for the routing boundary."
 msgstr "Queued. Waiting for the routing boundary."
 
 #: src/vision/FastMonitor.tsx
-msgid "Quick caption · GPU VLM"
-msgstr "Quick caption · GPU VLM"
-
-#: src/vision/FastMonitor.tsx
-msgid "Quick caption runs as a one-shot GPU VLM request."
-msgstr "Quick caption runs as a one-shot GPU VLM request."
+msgid "Quick caption · GPU"
+msgstr "Quick caption · GPU"
 
 #: src/pages/WindyRecording.tsx
 msgid "Radar"
@@ -11681,6 +11785,10 @@ msgstr "Receiver build"
 msgid "Receiver: Conspect ({0})"
 msgstr "Receiver: Conspect ({0})"
 
+#: src/vision/SpeechPanel.tsx
+msgid "Recent speech, newest first"
+msgstr "Recent speech, newest first"
+
 #: src/cast/BrowserCastSection.tsx
 msgid "Recent:"
 msgstr "Recent:"
@@ -11817,6 +11925,10 @@ msgstr "Refresh relay status"
 #: src/pages/WindyFillDialog.tsx
 msgid "Refresh schedule"
 msgstr "Refresh schedule"
+
+#: src/vision/SpeechPanel.tsx
+msgid "Refresh speech"
+msgstr "Refresh speech"
 
 #. placeholder {0}: status.minutes
 #: src/pages/FillRefreshStatus.tsx
@@ -12960,6 +13072,10 @@ msgstr "Search locations"
 msgid "Search metadata"
 msgstr "Search metadata"
 
+#: src/vision/SpeechPanel.tsx
+msgid "Search recent speech by speaker or text"
+msgstr "Search recent speech by speaker or text"
+
 #: src/pages/docs/DocsSearch.tsx
 msgid "Search results"
 msgstr "Search results"
@@ -13457,6 +13573,10 @@ msgstr "Silent (gated)"
 msgid "Since"
 msgstr "Since"
 
+#: src/vision/SpeechPanel.tsx
+msgid "Single-speaker WAV (5–15 seconds)"
+msgstr "Single-speaker WAV (5–15 seconds)"
+
 #: src/components/broadcast/library/MetadataInspector.tsx
 msgid "Size"
 msgstr "Size"
@@ -13489,6 +13609,10 @@ msgstr "Snap to grid"
 #: src/pages/DataPage.tsx
 msgid "Snapshot {0} assembled."
 msgstr "Snapshot {0} assembled."
+
+#: src/vision/FastMonitor.tsx
+msgid "Snapshot caption · verify before use"
+msgstr "Snapshot caption · verify before use"
 
 #: src/cast/StatsForNerds.tsx
 msgid "soft"
@@ -13642,6 +13766,14 @@ msgstr "Sources → Layouts → Outputs. The accessible editor offers a form-bas
 msgid "Sources help"
 msgstr "Sources help"
 
+#: src/vision/SpeechPanel.tsx
+msgid "Speaker enrollment"
+msgstr "Speaker enrollment"
+
+#: src/vision/SpeechPanel.tsx
+msgid "Speaker name"
+msgstr "Speaker name"
+
 #: src/pages/SourcesPage.tsx
 msgid "Specific date & time"
 msgstr "Specific date & time"
@@ -13650,6 +13782,30 @@ msgstr "Specific date & time"
 #: src/components/broadcast/library/AssetAuditionControls.tsx
 msgid "Spectrogram frequency bins (Hz): {0} · magnitude (dBFS)"
 msgstr "Spectrogram frequency bins (Hz): {0} · magnitude (dBFS)"
+
+#: src/vision/VisionPanel.tsx
+msgid "Speech"
+msgstr "Speech"
+
+#: src/vision/SpeechPanel.tsx
+msgid "Speech access denied. Check your sign-in and permissions."
+msgstr "Speech access denied. Check your sign-in and permissions."
+
+#: src/vision/SpeechPanel.tsx
+msgid "Speech is busy or unavailable. Try again."
+msgstr "Speech is busy or unavailable. Try again."
+
+#: src/vision/SpeechPanel.tsx
+msgid "Speech request failed. Check the source and request."
+msgstr "Speech request failed. Check the source and request."
+
+#: src/vision/SpeechPanel.tsx
+msgid "Speech source or permissions changed. Refresh to check access."
+msgstr "Speech source or permissions changed. Refresh to check access."
+
+#: src/vision/SpeechPanel.tsx
+msgid "Speech to text"
+msgstr "Speech to text"
 
 #: src/pages/docs/concepts/LatencyPage.tsx
 msgid "Spend buffer where the network is bad (the internet leg), not where it is good (the facility LAN)."
@@ -13662,6 +13818,10 @@ msgstr "Splice (UTC)"
 #: src/events/JournalPanel.tsx
 msgid "Splice PTS"
 msgstr "Splice PTS"
+
+#: src/vision/FastMonitor.tsx
+msgid "Sport"
+msgstr "Sport"
 
 #: src/vision/Inspector.tsx
 msgid "Sports, Studio, Graphic"
@@ -13763,6 +13923,10 @@ msgstr "Start the {0} selected source(s)"
 msgid "Start the offline exchange"
 msgstr "Start the offline exchange"
 
+#: src/vision/SpeechPanel.tsx
+msgid "Start transcription"
+msgstr "Start transcription"
+
 #: src/vision/Inspector.tsx
 msgid "Start watch"
 msgstr "Start watch"
@@ -13832,6 +13996,10 @@ msgstr "Stats for nerds"
 #: src/pages/RelayManagementPage.tsx
 msgid "Status"
 msgstr "Status"
+
+#: src/vision/SpeechPanel.tsx
+msgid "Status unavailable"
+msgstr "Status unavailable"
 
 #: src/pages/approved/SourcesSurface.tsx
 msgid "Status unknown"
@@ -13984,12 +14152,17 @@ msgstr "Stop session"
 msgid "Stop this cast session?"
 msgstr "Stop this cast session?"
 
+#: src/vision/SpeechPanel.tsx
+msgid "Stop transcription"
+msgstr "Stop transcription"
+
 #: src/vision/Inspector.tsx
 msgid "Stop watch"
 msgstr "Stop watch"
 
 #: src/components/broadcast/ProducerStatus.tsx
 #: src/pages/MediaPlayersPage.tsx
+#: src/vision/SpeechPanel.tsx
 msgid "Stopped"
 msgstr "Stopped"
 
@@ -15226,6 +15399,10 @@ msgstr "The selected bus is no longer visible."
 msgid "The selected model does not cover this location."
 msgstr "The selected model does not cover this location."
 
+#: src/vision/FastMonitor.tsx
+msgid "The server monitor continues after you close this tab. Stop it here when finished."
+msgstr "The server monitor continues after you close this tab. Stop it here when finished."
+
 #: src/api/keyers.ts
 msgid "The server returned an invalid keyer operation id"
 msgstr "The server returned an invalid keyer operation id"
@@ -15876,6 +16053,10 @@ msgstr "Transcoding"
 msgid "Transcoding is decoding compressed video back to raw pictures and recompressing it — usually into a different codec, size, or bitrate. Every transcode costs three things: <0>quality</0> (each recompression is a new lossy generation), <1>latency</1> (decoding and re-encoding both buffer frames), and <2>compute</2> (encoding is by far the most expensive step in a video pipeline). Good systems therefore transcode only when they must, and exactly once."
 msgstr "Transcoding is decoding compressed video back to raw pictures and recompressing it — usually into a different codec, size, or bitrate. Every transcode costs three things: <0>quality</0> (each recompression is a new lossy generation), <1>latency</1> (decoding and re-encoding both buffer frames), and <2>compute</2> (encoding is by far the most expensive step in a video pipeline). Good systems therefore transcode only when they must, and exactly once."
 
+#: src/vision/SpeechPanel.tsx
+msgid "Transcribing"
+msgstr "Transcribing"
+
 #: src/components/broadcast/library/TranscriptRangeEditor.tsx
 msgid "Transcript"
 msgstr "Transcript"
@@ -15899,6 +16080,10 @@ msgstr "Transcript processing"
 #: src/components/broadcast/library/TranscriptRangeEditor.tsx
 msgid "Transcript words"
 msgstr "Transcript words"
+
+#: src/vision/SpeechPanel.tsx
+msgid "Transcription runs on the server until stopped, even after you close this page. Start only for authorized audio."
+msgstr "Transcription runs on the server until stopped, even after you close this page. Start only for authorized audio."
 
 #: src/pages/SourcesPage.tsx
 msgid "Transfer"
@@ -16343,6 +16528,10 @@ msgstr "Usage"
 msgid "Usage — slots currently referencing this asset."
 msgstr "Usage — slots currently referencing this asset."
 
+#: src/vision/SpeechPanel.tsx
+msgid "Use a name of 1–64 UTF-8 bytes without control characters."
+msgstr "Use a name of 1–64 UTF-8 bytes without control characters."
+
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Use a positive whole delay and allow at least two more ticks for duration, up to 9000."
 msgstr "Use a positive whole delay and allow at least two more ticks for duration, up to 9000."
@@ -16354,6 +16543,10 @@ msgstr "Use a whole number from 1 to 65535, or clear the field."
 #: src/devices/FromDevice.tsx
 msgid "Use decode target"
 msgstr "Use decode target"
+
+#: src/vision/VisionPanel.tsx
+msgid "Use for detailed descriptions, custom classes, field extraction or browser Watch. Each frame can take several seconds."
+msgstr "Use for detailed descriptions, custom classes, field extraction or browser Watch. Each frame can take several seconds."
 
 #: src/pages/WindyFillDialog.tsx
 msgid "Use Premium authenticated capture"
@@ -16711,10 +16904,6 @@ msgstr "Warm (keep used streams ready)"
 #: src/pages/ProbesPage.tsx
 msgid "Warning"
 msgstr "Warning"
-
-#: src/vision/Inspector.tsx
-msgid "Watch"
-msgstr "Watch"
 
 #: src/pages/SourcesPage.tsx
 msgid "Watch / live / channel URL"

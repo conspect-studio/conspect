@@ -152,6 +152,7 @@ where
         live_sources,
         boot_model,
         source_events,
+        None,
         #[cfg(feature = "moq-output")]
         None,
         #[cfg(feature = "moq-output")]
@@ -201,6 +202,7 @@ pub async fn bind_and_serve_with_moq<F>(
     // Read-only source event snapshots from the running pipeline. `None` keeps
     // the default unavailable provider for run paths without an event runtime.
     source_events: Option<crate::source_event_runtime::RuntimeReader>,
+    speech_audio: Option<Arc<dyn multiview_control::speech::SpeechAudio>>,
     #[cfg(feature = "moq-output")] moq: Option<Arc<multiview_control::moq::MoqRegistry>>,
     #[cfg(feature = "moq-output")] moq_slot: Option<
         crate::output_window_registry::WindowSubscriptionSlot,
@@ -463,6 +465,9 @@ where
     #[cfg(feature = "ffmpeg")]
     {
         state.player_load = crate::player::runtime_provider();
+    }
+    if let Some(audio) = speech_audio {
+        state = state.with_speech_audio(audio);
     }
     if let Some(reader) = source_events {
         let reader = Arc::new(reader);

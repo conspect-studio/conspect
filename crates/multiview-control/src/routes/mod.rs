@@ -1774,6 +1774,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/preview/switcher/{me}/preview.jpg", get(preview::switcher_preview_jpeg))
         .route("/preview/inputs", get(preview::list_input_ids))
         .route("/vision/{id}", post(vision::request))
+        .route("/speech/{id}", post(crate::speech::request))
         .route("/preview/wall", get(preview::wall_geometry))
         .route("/preview/inputs/{id}", get(preview::input_jpeg))
         // Read-only change audit log.

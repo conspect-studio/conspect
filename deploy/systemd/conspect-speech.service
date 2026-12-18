@@ -1,0 +1,49 @@
+[Unit]
+Description=Conspect offline GPU speech and voice profiles
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+User=operations
+Group=operations
+WorkingDirectory=/opt/conspect-speech/current
+Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+EnvironmentFile=/etc/conspect-speech/gpu.conf
+RuntimeDirectory=conspect-speech
+RuntimeDirectoryMode=0700
+StateDirectory=conspect-speech
+StateDirectoryMode=0700
+ExecStart=/opt/conspect-speech/current/venv/bin/python -B -s tools/speech/worker.py --models /opt/conspect-speech/current/models --state /var/lib/conspect-speech --socket /run/conspect-speech/worker.sock
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=5
+Nice=15
+CPUWeight=10
+CPUQuota=100%
+MemoryHigh=2G
+MemoryMax=3G
+TasksMax=64
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia-uvm rw
+# Allow exactly one GPU node in the installation drop-in.
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+LockPersonality=yes
+InaccessiblePaths=-/etc/conspect -/var/lib/conspect-vision -/run/conspect-vision
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

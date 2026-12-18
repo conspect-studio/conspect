@@ -855,6 +855,7 @@ pub struct AppState {
     pub preview: crate::preview::SharedPreview,
     /// Optional local inference broker, isolated from the output loop.
     pub(crate) vision: Option<Arc<crate::routes::vision::Broker>>,
+    pub(crate) speech: Option<Arc<crate::speech::Broker>>,
     /// Optional read-only source-event adapter; absent until wired by the binary.
     pub source_events: Option<crate::source_events::SharedSourceEvents>,
     /// Source demand status and preview leases. `None` on run paths with no
@@ -1197,6 +1198,7 @@ impl AppState {
             ack_clock: Arc::new(system_ack_clock),
             preview: crate::preview::no_preview(),
             vision: crate::routes::vision::Broker::configured(),
+            speech: None,
             source_events: None,
             source_demand: None,
             event_journal: None,
@@ -1731,6 +1733,26 @@ impl AppState {
     #[must_use]
     pub fn with_vision_socket(mut self, socket: std::path::PathBuf) -> Self {
         self.vision = crate::routes::vision::Broker::at(socket);
+        self
+    }
+
+    /// Install a read-only tap only when an operator configured a local speech socket.
+    #[must_use]
+    pub fn with_speech_audio(self, audio: Arc<dyn crate::speech::SpeechAudio>) -> Self {
+        match std::env::var_os("CONSPECT_SPEECH_SOCKET") {
+            Some(path) => self.with_speech_worker(audio, path.into()),
+            None => self,
+        }
+    }
+
+    /// Bind a trusted local speech endpoint and its read-only audio provider.
+    #[must_use]
+    pub fn with_speech_worker(
+        mut self,
+        audio: Arc<dyn crate::speech::SpeechAudio>,
+        path: std::path::PathBuf,
+    ) -> Self {
+        self.speech = crate::speech::Broker::new(audio, path);
         self
     }
 

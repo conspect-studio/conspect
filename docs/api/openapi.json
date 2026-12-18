@@ -13126,6 +13126,66 @@
         }
       }
     },
+    "/api/v1/speech/{id}": {
+      "post": {
+        "tags": [
+          "speech"
+        ],
+        "summary": "Start or inspect a private rolling transcript, or manage consented per-source speaker profiles.",
+        "operationId": "speech_request",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Source ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpeechRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Current rolling transcript or speaker inventory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid sample"
+          },
+          "403": {
+            "description": "Not authorized"
+          },
+          "404": {
+            "description": "Unknown source"
+          },
+          "409": {
+            "description": "Source changed or speaker conflict"
+          },
+          "429": {
+            "description": "Speech busy"
+          },
+          "503": {
+            "description": "Speech unavailable"
+          }
+        }
+      }
+    },
     "/api/v1/support/bundle": {
       "post": {
         "tags": [
@@ -29104,6 +29164,48 @@
             "description": "`use` (rebase when Trusted) or `discard` (reclock-to-house)."
           }
         }
+      },
+      "SpeechOp": {
+        "type": "string",
+        "enum": [
+          "start",
+          "stop",
+          "status",
+          "list",
+          "enroll",
+          "forget"
+        ]
+      },
+      "SpeechRequest": {
+        "type": "object",
+        "required": [
+          "op"
+        ],
+        "properties": {
+          "consent": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "op": {
+            "$ref": "#/components/schemas/SpeechOp"
+          },
+          "pcm": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Enrollment only. Standard base64, mono 16 kHz signed PCM16 little endian, 5–15 seconds."
+          }
+        },
+        "additionalProperties": false
       },
       "StabilityTierDoc": {
         "type": "string",
