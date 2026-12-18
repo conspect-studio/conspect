@@ -101,6 +101,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 # `ffmpeg-next`), both already in the workspace lock.
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"], optional = true }
 url = { version = "2", optional = true }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"], optional = true }
+zeroize = { version = "1", optional = true }
 anyhow = "1.0.102"
 clap = { version = "4.6.1", features = ["derive"] }
 thiserror = { workspace = true }
@@ -558,6 +560,8 @@ ffmpeg = [
     "dep:tempfile",
     "dep:ureq",
     "dep:url",
+    "dep:aws-lc-rs",
+    "dep:zeroize",
     # `test-fixtures` (⊇ `multiview-ffmpeg/ffmpeg`) exposes the libav-built `dvbsub`
     # MPEG-TS fixture generator the DVB-sub end-to-end test needs (the FFmpeg CLI
     # cannot transcode text → bitmap subtitle). It is forwarded via the `ffmpeg`

@@ -24,6 +24,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+mod encryption;
+
 /// Set (to anything) to disable the fetcher: live HLS opens the origin with
 /// libav directly, as before. An operator escape hatch.
 pub const DISABLE_ENV: &str = "MULTIVIEW_DISABLE_HLS_FETCH";
@@ -127,8 +129,10 @@ const DEAD_ORIGIN: Duration = Duration::from_secs(30);
 const FIRST_SEGMENT_DEADLINE: Duration = Duration::from_secs(40);
 
 /// One media segment listed by the origin playlist.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct OriginSegment {
+    base: Option<Arc<url::Url>>,
+    key: Option<Arc<encryption::Key>>,
     /// Media sequence number.
     pub seq: u64,
     /// `#EXTINF` duration in seconds.
@@ -140,7 +144,7 @@ pub(crate) struct OriginSegment {
 }
 
 /// The parts of a live media playlist the fetcher needs.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct OriginPlaylist {
     /// `#EXT-X-TARGETDURATION` in seconds.
     pub target_duration: f64,
@@ -148,8 +152,16 @@ pub(crate) struct OriginPlaylist {
     pub segments: Vec<OriginSegment>,
     /// Bounded original manifest evidence; never inferred splice boundaries.
     pub cue_metadata: multiview_input::hls::PlaylistCueMetadata,
-    /// The playlist text, for the event journal.
+    /// Playlist timeline for the journal, without key or media URLs.
     pub text: Arc<str>,
+}
+
+impl std::fmt::Debug for OriginPlaylist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OriginPlaylist")
+            .field("segments", &self.segments.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why a playlist cannot be fetched this way (the caller lets libav open the
@@ -166,8 +178,13 @@ pub(crate) enum Unsupported {
     Feature(&'static str),
 }
 
-/// Parse a live media playlist.
+/// Without an effective origin, only clear playlists are safe to accept.
+#[cfg(test)]
 pub(crate) fn parse_media_playlist(text: &str) -> Result<OriginPlaylist, Unsupported> {
+    parse_at(text, None)
+}
+
+fn parse_at(text: &str, base: Option<&url::Url>) -> Result<OriginPlaylist, Unsupported> {
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     if lines.next() != Some("#EXTM3U") {
         return Err(Unsupported::NotAPlaylist);
@@ -179,9 +196,21 @@ pub(crate) fn parse_media_playlist(text: &str) -> Result<OriginPlaylist, Unsuppo
     let mut pending_segment = false;
     let mut discontinuity = false;
     let mut segments = Vec::new();
+    let base = base.cloned().map(Arc::new);
+    let mut key = None;
+    let mut key_tags = 0_usize;
+    let mut journal = String::from("#EXTM3U\n");
     for line in lines {
         // Match complete tag names, not future extensions with the same prefix.
         let tag = line.split([':', ' ', '\t']).next().unwrap_or_default();
+        if tag != "#EXT-X-KEY" {
+            journal.push_str(if line.starts_with('#') {
+                line
+            } else {
+                "segment.ts"
+            });
+            journal.push('\n');
+        }
         if let Some(v) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
             target_duration = v.trim().parse().unwrap_or(0.0);
         } else if tag == "#EXT-X-MEDIA-SEQUENCE" {
@@ -220,14 +249,17 @@ pub(crate) fn parse_media_playlist(text: &str) -> Result<OriginPlaylist, Unsuppo
         } else if line.starts_with("#EXT-X-BYTERANGE") {
             return Err(Unsupported::Feature("EXT-X-BYTERANGE"));
         } else if tag == "#EXT-X-KEY" {
-            // RFC 8216 §4.3.2.4 forbids other attributes for METHOD=NONE.
-            // A key URI containing this substring does not mean clear media.
-            if line != "#EXT-X-KEY:METHOD=NONE" {
-                return Err(Unsupported::Feature("EXT-X-KEY"));
+            // Bound expanded relative key URLs even with a long redirect base.
+            key_tags += 1;
+            if key_tags > 512 {
+                return Err(Unsupported::Feature("too many EXT-X-KEY tags"));
             }
+            key = encryption::parse(line, base.as_deref())?;
         } else if !line.starts_with('#') {
             pending_segment = false;
             segments.push(OriginSegment {
+                base: base.clone(),
+                key: key.clone(),
                 seq,
                 duration: duration.take().unwrap_or(target_duration),
                 discontinuity: std::mem::take(&mut discontinuity),
@@ -254,7 +286,7 @@ pub(crate) fn parse_media_playlist(text: &str) -> Result<OriginPlaylist, Unsuppo
                 ..Default::default()
             },
         ),
-        text: Arc::from(text),
+        text: Arc::from(journal),
     })
 }
 
@@ -555,6 +587,7 @@ struct LocalSegment {
 
 /// State shared by the coordinator and the loopback server.
 struct Shared {
+    prefix: String,
     window: Mutex<Window>,
     ready: Condvar,
     stop: AtomicBool,
@@ -605,7 +638,11 @@ impl Shared {
             if s.discontinuity {
                 out.push_str("#EXT-X-DISCONTINUITY\n");
             }
-            let _ = write!(out, "#EXTINF:{:.6},\n/s/{}.ts\n", s.duration, s.local_seq);
+            let _ = write!(
+                out,
+                "#EXTINF:{:.6},\n{}/s/{}.ts\n",
+                s.duration, self.prefix, s.local_seq
+            );
         }
         Some(out)
     }
@@ -752,11 +789,13 @@ impl HlsFetcher {
         let agent = agent_with(headers);
         // Probe the playlist once synchronously so an unsupported one falls back
         // before any thread starts.
-        let (first, final_url) = fetch_playlist(&agent, base.as_str(), &st.throttle)?;
-        // Segment URIs resolve against the playlist's final URL (RFC 8216 §4.1),
-        // which differs from the request URL after a redirect.
-        let segment_base = url::Url::parse(&final_url).unwrap_or_else(|_| base.clone());
+        let (first, _) = fetch_playlist(&agent, base.as_str(), &st.throttle)?;
+        // A playlist can switch to encrypted media on any reload. Require a
+        // fresh unguessable path for both the manifest and its clear segments.
+        let mut nonce = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut nonce).map_err(|_| "loopback path unavailable")?;
         let shared = Arc::new(Shared {
+            prefix: format!("/{:032x}", u128::from_be_bytes(nonce)),
             window: Mutex::new(Window {
                 target_duration: first.target_duration,
                 segments: VecDeque::new(),
@@ -768,7 +807,7 @@ impl HlsFetcher {
         });
         let listener = TcpListener::bind("[::1]:0").map_err(|e| format!("loopback bind: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let local_url = format!("http://[::1]:{port}/live.m3u8");
+        let local_url = format!("http://[::1]:{port}{}/live.m3u8", shared.prefix);
         spawn_server(source_id, listener, Arc::clone(&shared))?;
         let coord_shared = Arc::clone(&shared);
         let id = source_id.to_owned();
@@ -787,7 +826,6 @@ impl HlsFetcher {
                     id: &id,
                     agent: &agent,
                     playlist: &base,
-                    segments: &segment_base,
                     segment_mode,
                     journal: has_observer.then(crate::event_journal::feed).flatten(),
                 };
@@ -979,7 +1017,8 @@ fn fetch_playlist(
                     .limit(4 * 1024 * 1024)
                     .read_to_string()
                     .map_err(|e| e.to_string())?;
-                let parsed = parse_media_playlist(&body)
+                let base = url::Url::parse(&final_url).map_err(|_| "invalid playlist base")?;
+                let parsed = parse_at(&body, Some(&base))
                     .map_err(|u| format!("unsupported playlist: {u:?}"))?;
                 return Ok((parsed, final_url));
             }
@@ -994,7 +1033,7 @@ fn fetch_playlist(
                 }
                 last = failure.message;
             }
-            Err(e) => last = format!("playlist: {e}"),
+            Err(_) => "playlist transport failed".clone_into(&mut last),
         }
     }
     Err(last)
@@ -1044,7 +1083,9 @@ fn get(
     if let Some((a, b)) = range {
         req = req.header("Range", &format!("bytes={a}-{b}"));
     }
-    let resp = req.call().map_err(|e| e.to_string())?;
+    let resp = req
+        .call()
+        .map_err(|_| "segment transport failed".to_owned())?;
     let status = resp.status().as_u16();
     if matches!(status, 429 | 503) {
         throttle.penalize(header_retry_after(&resp));
@@ -1185,8 +1226,6 @@ struct Origin<'a> {
     agent: &'a ureq::Agent,
     /// The playlist as requested (reloads start here).
     playlist: &'a url::Url,
-    /// The playlist's final URL (segment URIs resolve against it).
-    segments: &'a url::Url,
     segment_mode: SegmentMode,
 }
 
@@ -1352,10 +1391,12 @@ fn coordinate(
             let Some(seg) = sched.queued.pop_front() else {
                 break;
             };
-            let Ok(url) = origin.segments.join(&seg.uri) else {
+            // Resolve against this snapshot's redirect target, not a later
+            // reload. Keep a shared base rather than expanding every URI.
+            let Some(url) = seg.base.as_ref().and_then(|base| base.join(&seg.uri).ok()) else {
                 sched
                     .done
-                    .insert(seg.seq, Err(format!("bad segment uri {}", seg.uri)));
+                    .insert(seg.seq, Err("bad segment URI".to_owned()));
                 continue;
             };
             let agent = origin.agent.clone();
@@ -1379,7 +1420,19 @@ fn coordinate(
                         &stats.throttle,
                         mode,
                     )
-                    .map(|(b, ranged)| (b, ranged, t0.elapsed()));
+                    .and_then(|(mut bytes, ranged)| {
+                        if let Some(key) = seg.key {
+                            key.open(
+                                &agent,
+                                seq,
+                                &mut bytes,
+                                deadline,
+                                &shared.stop,
+                                &stats.throttle,
+                            )?;
+                        }
+                        Ok((bytes, ranged, t0.elapsed()))
+                    });
                     let _ = tx.send((seq, r));
                 });
             if spawned.is_err() {
@@ -1693,7 +1746,8 @@ fn serve_connection(stream: TcpStream, shared: &Shared) {
             }
         }
         let path = request_line.split_whitespace().nth(1).unwrap_or("");
-        let body: Option<(Arc<Vec<u8>>, &str)> = if path.starts_with("/live.m3u8") {
+        let path = path.strip_prefix(&shared.prefix).unwrap_or_default();
+        let body: Option<(Arc<Vec<u8>>, &str)> = if path == "/live.m3u8" {
             shared
                 .playlist()
                 .map(|p| (Arc::new(p.into_bytes()), "application/vnd.apple.mpegurl"))
@@ -1783,6 +1837,7 @@ mod tests {
 
     fn loopback_shared() -> Arc<Shared> {
         Arc::new(Shared {
+            prefix: String::new(),
             window: Mutex::new(Window {
                 target_duration: 6.0,
                 segments: VecDeque::new(),
@@ -2319,6 +2374,7 @@ mod tests {
             if drop_fetcher {
                 let fetcher = HlsFetcher {
                     shared: Arc::new(Shared {
+                        prefix: String::new(),
                         window: Mutex::new(Window {
                             target_duration: 6.0,
                             segments: VecDeque::new(),
@@ -2475,6 +2531,8 @@ mod tests {
             text: Arc::from(""),
             segments: seqs
                 .map(|seq| OriginSegment {
+                    base: None,
+                    key: None,
                     seq,
                     duration: 5.6,
                     discontinuity: false,
@@ -2542,6 +2600,12 @@ mod tests {
     /// A one-route origin answering every request with `respond(n)` (the
     /// request number), counting requests.
     fn scripted(respond: impl Fn(u64) -> Vec<u8> + Send + Sync + 'static) -> (u16, Arc<AtomicU64>) {
+        scripted_path(move |n, _| respond(n))
+    }
+
+    fn scripted_path(
+        respond: impl Fn(u64, &str) -> Vec<u8> + Send + Sync + 'static,
+    ) -> (u16, Arc<AtomicU64>) {
         let listener = TcpListener::bind("[::1]:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let hits = Arc::new(AtomicU64::new(0));
@@ -2571,7 +2635,13 @@ mod tests {
                             }
                         }
                         let n = count.fetch_add(1, Ordering::SeqCst);
-                        if out.write_all(&respond(n)).is_err() {
+                        if out
+                            .write_all(&respond(
+                                n,
+                                line.split_whitespace().nth(1).unwrap_or_default(),
+                            ))
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -2585,6 +2655,168 @@ mod tests {
         let mut v = format!("{head}\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
         v.extend_from_slice(body);
         v
+    }
+
+    #[test]
+    fn encrypted_tags_use_strict_identity_attributes_and_reset_on_none() {
+        let base = url::Url::parse("https://media.example/live/list?private-base").unwrap();
+        let valid = "METHOD=AES-128,URI=\"key?private-key\"";
+        let parse = |attrs: &str| {
+            parse_at(&format!("#EXTM3U\n#EXT-X-KEY:{attrs}\n#EXTINF:1,\na.ts?private-media\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:1,\nb.ts\n"), Some(&base))
+        };
+        let playlist = parse(valid).unwrap();
+        assert!(playlist.segments[0].key.is_some());
+        assert!(playlist.segments[1].key.is_none());
+        assert!(!playlist.text.contains("private") && !playlist.text.contains("EXT-X-KEY"));
+        assert!(!format!("{playlist:?} {:?}", playlist.segments[0].key).contains("private"));
+        for attrs in [
+            "URI=\"k\"",
+            "METHOD=AES-128",
+            "METHOD=NONE,URI=\"k\"",
+            "METHOD=AES-128,URI=k",
+            "METHOD=AES-128,URI=\"k",
+            "METHOD=AES-128,URI=\"\"",
+            "METHOD=AES-128,URI=\"//other.example/key\"",
+            "METHOD=AES-128,URI=\"http://media.example/k\"",
+            "METHOD=AES-128,URI=\"data:text/plain,test\"",
+            "METHOD=AES-128,URI=\"k\"trailing",
+            "METHOD=SAMPLE-AES,URI=\"key?METHOD=NONE\"",
+        ] {
+            assert_eq!(parse(attrs), Err(Unsupported::Feature("EXT-X-KEY")));
+        }
+        for extra in [
+            "",
+            "IV=0x",
+            "IV=0x+1",
+            "IV=\"0x01\"",
+            "IV=0x123456789012345678901234567890123",
+            "IV=0x01,IV=0x01",
+            "URI=\"k\"",
+            "METHOD=AES-128",
+            "KEYFORMAT=\"unsupported\"",
+            "KEYFORMATVERSIONS=\"2\"",
+            "UNKNOWN=x",
+        ] {
+            assert_eq!(
+                parse(&format!("{valid},{extra}")),
+                Err(Unsupported::Feature("EXT-X-KEY"))
+            );
+        }
+    }
+
+    #[test]
+    fn key_errors_and_invalid_ciphertext_never_publish_a_segment() {
+        let (port, hits) = scripted_path(|_, path| match path {
+            "/short" => reply("HTTP/1.1 200 OK", &[0; 15]),
+            "/long" => reply("HTTP/1.1 200 OK", &[0; 17]),
+            "/redirect" => reply("HTTP/1.1 302 Found\r\nLocation: /key", &[]),
+            "/key" => reply("HTTP/1.1 200 OK", &1u128.to_be_bytes()),
+            _ => reply("HTTP/1.1 403 Forbidden", b"private-canary"),
+        });
+        let base = url::Url::parse(&format!("http://[::1]:{port}/")).unwrap();
+        let agent = agent();
+        let open = |path: &str, mut bytes: Vec<u8>| {
+            let key = encryption::parse(
+                &format!("#EXT-X-KEY:METHOD=AES-128,URI=\"{path}\""),
+                Some(&base),
+            )
+            .unwrap()
+            .unwrap();
+            key.open(
+                &agent,
+                41,
+                &mut bytes,
+                Instant::now() + Duration::from_secs(3),
+                &AtomicBool::new(false),
+                &Throttle::default(),
+            )
+        };
+        for path in ["short", "long", "redirect", "forbidden?private-canary"] {
+            let err = open(path, vec![0; 16]).unwrap_err();
+            assert!(err.starts_with("key ") && !err.contains("private"));
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            4,
+            "no key redirects or retries"
+        );
+        assert_eq!(open("key", vec![0; 16]), Err("encrypted segment invalid"));
+        assert!(open("key", vec![0; 15]).is_err());
+        assert!(open("key", vec![]).is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn encrypted_origin_feeds_two_readers_from_one_clear_window() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let (port, _) = scripted_path(move |_, path| {
+            seen.lock().unwrap().push(path.to_owned());
+            let body: &[u8] = match path {
+                "/live" => return reply("HTTP/1.1 302 Found\r\nLocation: /media/index", &[]),
+                "/media/index" => b"#EXTM3U\n#EXT-X-TARGETDURATION:30\n#EXT-X-MEDIA-SEQUENCE:41\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/a?x=a,b\"\n#EXTINF:30,\na.ts\n#EXTINF:30,\nb.ts\n#EXT-X-KEY:KEYFORMAT=\"identity\",URI=\"../k\",IV=0xBEEF,METHOD=AES-128\n#EXTINF:30,\nc.ts\n",
+                "/media/keys/a?x=a,b" => &1u128.to_be_bytes(),
+                "/k" => &2u128.to_be_bytes(),
+                // Independent OpenSSL CBC vectors, keys 1/1/2, IVs 41/42/48879.
+                "/media/a.ts" => &[197,20,162,228,11,229,141,171,156,53,220,218,71,127,21,218,178,167,162,152,28,10,184,13,63,236,17,121,202,8,1,44],
+                "/media/b.ts" => &[160,26,176,245,82,7,190,28,249,40,70,74,151,137,231,64,236,10,252,51,116,159,249,251,102,224,85,4,244,162,98,134,254,112,130,111,81,207,71,37,182,150,0,9,252,251,192,86],
+                "/media/c.ts" => &[248,42,133,32,169,220,116,147,172,30,202,55,120,140,212,149,16,194,64,219,15,78,229,122,125,4,144,236,96,80,55,123,177,120,128,21,98,224,80,204,177,13,89,163,174,0,211,83],
+                _ => return reply("HTTP/1.1 404 Not Found", &[]),
+            };
+            reply("HTTP/1.1 200 OK", body)
+        });
+        let id = "encrypted-origin-fixture";
+        let generation = begin_generation(id);
+        let fetcher = HlsFetcher::start(
+            id,
+            &format!("http://[::1]:{port}/live"),
+            &RequestHeaders::default(),
+            &AtomicBool::new(false),
+            generation,
+        )
+        .expect("encrypted live playlist");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fetcher.shared.segment(2).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let audio = shared_url(id, generation).unwrap();
+        assert_eq!(audio, fetcher.local_url());
+        for path in ["/live.m3u8", "/s/0.ts"] {
+            let public = url::Url::parse(&audio).unwrap().join(path).unwrap();
+            assert_eq!(agent().get(public.as_str()).call().unwrap().status(), 404);
+        }
+        for local in [audio.as_str(), fetcher.local_url()] {
+            let agent = agent();
+            let list = agent
+                .get(local)
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap();
+            assert!(!list.contains("KEY") && !list.contains("keys/a"));
+            let paths: Vec<_> = list.lines().filter(|line| !line.starts_with('#')).collect();
+            assert_eq!(paths.len(), 3);
+            for (path, expected) in paths.into_iter().zip([
+                "synthetic MPEG transport frame!",
+                "synthetic MPEG transport frame 42!",
+                "synthetic MPEG transport frame 43!",
+            ]) {
+                let url = url::Url::parse(local).unwrap().join(path).unwrap();
+                let bytes = agent
+                    .get(url.as_str())
+                    .call()
+                    .unwrap()
+                    .into_body()
+                    .read_to_vec()
+                    .unwrap();
+                assert_eq!(bytes, expected.as_bytes());
+            }
+        }
+        let hits = requests.lock().unwrap();
+        for path in ["/media/a.ts", "/media/b.ts", "/media/c.ts", "/k"] {
+            assert_eq!(hits.iter().filter(|s| *s == path).count(), 1);
+        }
     }
 
     /// bbc-news gzips its playlists even to clients that did not ask.
@@ -2694,6 +2926,7 @@ mod tests {
     #[test]
     fn shared_url_requires_exact_lifecycle_and_old_drop_cannot_erase_new() {
         let shared = Arc::new(Shared {
+            prefix: String::new(),
             window: Mutex::new(Window {
                 target_duration: 6.0,
                 segments: VecDeque::new(),
@@ -2891,6 +3124,7 @@ mod tests {
     #[test]
     fn the_local_server_serves_the_window_with_ranges() {
         let shared = Arc::new(Shared {
+            prefix: String::new(),
             window: Mutex::new(Window {
                 target_duration: 5.6,
                 segments: VecDeque::new(),

@@ -107,6 +107,14 @@ no subprocess, published per tick into the same per-tile store — see
   Separate multiple IDs with commas. Restart the service to apply an environment change.
   The relay still overlaps consecutive downloads and shares the result between audio and video.
   Unlisted sources keep the default range strategy.
+- **Encrypted live relay:** For authorised HLS `METHOD=AES-128` with identity keys, the relay
+  decrypts each complete segment once before audio and video read it. It requests a 16-byte key
+  per segment from the effective playlist's HTTPS origin, without key redirects or a persistent
+  key cache. Local IPv6 loopback fixtures can use HTTP. A key declaration applies until the
+  next declaration; the IV defaults to the media sequence. `METHOD=NONE` returns to clear media.
+  Unsupported playlists (including cross-origin keys and SAMPLE-AES) follow the existing fallback
+  policy. Key or padding errors skip the segment, not pass ciphertext to the decoder. CBC padding
+  is not authentication; use trusted HTTPS sources. Treat the per-session loopback URL as private.
 - **Resilient pull:** `hls.reconnect`, `hls.reconnect_at_eof`, `hls.reconnect_streamed`,
   `hls.http_persistent` (keep-alive). `http.headers` / `http.user_agent` for CDN gating (values may
   reference `${secret:ref}`).
