@@ -1927,12 +1927,28 @@ msgstr ""
 msgid "Audio program / tracks"
 msgstr ""
 
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Audio reassigned live."
+msgstr ""
+
 #: src/components/SourceDemandBadge.tsx
 msgid "audio route"
 msgstr ""
 
 #: src/pages/AudioPage.tsx
 msgid "Audio routing changed on the server. Your draft is preserved; review the latest version before saving again."
+msgstr ""
+
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Audio saved but not fully live. Reconfigure the output to apply discrete tracks."
+msgstr ""
+
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Audio saved. A restart is required."
+msgstr ""
+
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Audio saved. Live status is unknown."
 msgstr ""
 
 #: src/pages/ProbesPage.tsx
@@ -2569,6 +2585,10 @@ msgstr ""
 msgid "Cannot verify"
 msgstr ""
 
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Cannot verify audio routing."
+msgstr ""
+
 #: src/pages/approved/PatchMatrix.tsx
 msgid "Cannot verify route permission"
 msgstr ""
@@ -2967,6 +2987,10 @@ msgstr ""
 msgid "Checked from this server."
 msgstr ""
 
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Checking audio routing…"
+msgstr ""
+
 #: src/pages/WindyFillDialog.tsx
 msgid "Checking existing refresh schedule…"
 msgstr ""
@@ -3010,6 +3034,7 @@ msgstr ""
 
 #: src/components/switcher/KeyerPanel.tsx
 #: src/pages/SwitcherPage.tsx
+#: src/resources/SourceDeleteAudio.tsx
 msgid "Choose a source"
 msgstr ""
 
@@ -3911,6 +3936,10 @@ msgstr ""
 
 #: src/pages/SupportPage.tsx
 msgid "Could not compose the bundle"
+msgstr ""
+
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Could not confirm reassignment. Check the current route. Reopen this dialog before deletion."
 msgstr ""
 
 #: src/iptv/NetworkDialog.tsx
@@ -4828,6 +4857,10 @@ msgstr ""
 #. placeholder {0}: String(count)
 #: src/vision/SearchMetadata.tsx
 msgid "Deleted {0} metadata entries for {source}."
+msgstr ""
+
+#: src/resources/CrudPage.tsx
+msgid "Deleting this source permanently removes it from the engine."
 msgstr ""
 
 #: src/components/broadcast/library/MetadataInspector.tsx
@@ -11542,6 +11575,14 @@ msgstr ""
 msgid "Reasons"
 msgstr ""
 
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Reassign audio"
+msgstr ""
+
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Reassignment saves immediately. It stays in effect if you cancel or if another dependency, such as a layout, blocks deletion."
+msgstr ""
+
 #: src/pages/DeviceDetailPage.tsx
 msgid "Reboot"
 msgstr ""
@@ -11959,6 +12000,10 @@ msgstr ""
 msgid "Replacement"
 msgstr ""
 
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Replacement audio source"
+msgstr ""
+
 #: src/events/AutomationPanel.tsx
 msgid "Replacement is another source id, or \"bars\" / \"bars_tone\". Bars uses your first configured Bars source; \"bars_tone\" also routes its 1 kHz line-up tone onto this source's program audio. Add a Bars source on the Sources page first if you have none."
 msgstr ""
@@ -12149,6 +12194,7 @@ msgstr ""
 
 #: src/cast/CastButton.tsx
 #: src/pages/approved/SourcesSurface.tsx
+#: src/resources/SourceDeleteAudio.tsx
 #: src/vision/Inspector.tsx
 msgid "Retry"
 msgstr ""
@@ -12255,6 +12301,10 @@ msgstr ""
 
 #: src/pages/approved/ReturnPanel.tsx
 msgid "Review return"
+msgstr ""
+
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Review routes in Audio"
 msgstr ""
 
 #: src/pages/approved/PatchMatrix.tsx
@@ -15281,6 +15331,10 @@ msgstr ""
 msgid "These cells reference areas that are no longer in the grid. Move each to a live area (its source binding is kept) or remove it."
 msgstr ""
 
+#: src/resources/SourceDeleteAudio.tsx
+msgid "This also changes Program audio."
+msgstr ""
+
 #: src/layout/components/GridLayoutEditor.tsx
 msgid "This area has no cell yet."
 msgstr ""
@@ -15499,6 +15553,10 @@ msgstr ""
 msgid "This slot is on air — take another source or stop first."
 msgstr ""
 
+#: src/resources/SourceDeleteAudio.tsx
+msgid "This source feeds audio. Reassign its input before deletion. The track and output slots stay in place."
+msgstr ""
+
 #: src/events/SourceEventsButton.tsx
 msgid "This source has never been active; connect it before injecting a test event."
 msgstr ""
@@ -15697,6 +15755,11 @@ msgstr ""
 
 #: src/pages/AudioPage.tsx
 msgid "Track title (route {row})"
+msgstr ""
+
+#. placeholder {0}: route.target_track
+#: src/resources/SourceDeleteAudio.tsx
+msgid "Track: <0>{0}</0>"
 msgstr ""
 
 #: src/pages/OutputAudioRow.tsx
