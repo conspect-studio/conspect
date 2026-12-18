@@ -250,20 +250,36 @@ async fn handler_ignoring_close_is_dropped_after_the_grace() {
         .await
         .unwrap()
         .unwrap();
-    drop(session);
     // The client closes the session.
     stream
         .send_data(Bytes::from(multiview_h3::capsule::encode_close(3, "bye")))
         .await
         .unwrap();
-    stream.finish().await.unwrap();
+    // Once the server reads CLOSE it may stop receiving before our FIN
+    // arrives (#414). Only accept that clean stop, and prove the server
+    // actually received the capsule rather than treating EOF as CLOSE.
+    if let Err(err) = stream.finish().await {
+        assert!(
+            matches!(&err, h3::error::StreamError::RemoteTerminate { code }
+                if *code == h3::error::Code::H3_NO_ERROR),
+            "unexpected CONNECT finish error: {err:?}"
+        );
+    }
     let closed_at = Instant::now();
+    let deadline = closed_at + Duration::from_millis(150) + TIMEOUT;
+    let close = tokio::time::timeout(TIMEOUT, session.closed())
+        .await
+        .expect("server did not observe CLOSE");
+    assert!(
+        matches!(&close, multiview_h3::WtError::SessionClosed { code: 3, reason } if reason == "bye"),
+        "unexpected session close: {close:?}"
+    );
+    drop(session);
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
         !dropped.load(Ordering::SeqCst),
         "dropped before the grace ran out"
     );
-    let deadline = Instant::now() + TIMEOUT;
     while !dropped.load(Ordering::SeqCst) {
         assert!(Instant::now() < deadline, "the handler was never dropped");
         tokio::time::sleep(Duration::from_millis(20)).await;
