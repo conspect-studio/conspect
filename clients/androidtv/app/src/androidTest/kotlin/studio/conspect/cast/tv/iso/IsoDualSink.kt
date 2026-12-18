@@ -95,7 +95,9 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
         stage(if (reverse == null) "dual-frames" else "reverse-both")
         val initial = accepted.get()
         val deadline = SystemClock.elapsedRealtime() + 15_000
-        while (accepted.get() - initial < 10 || (reverse == null && checkNotNull(encoder).frames < 5)) {
+        while (accepted.get() - initial < 10 || (reverse == null && checkNotNull(encoder).run {
+                frames < 5 || decodedFrames < 3 || decodedSpanUs < 100_000
+            })) {
             check(!failed.get() && live.acceptingFrames && SystemClock.elapsedRealtime() < deadline)
             SystemClock.sleep(50)
         }
@@ -171,7 +173,9 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
                 check(lastUs <= clip.durationUs)
                 checkQuiet()
                 instrumentation.sendStatus(2, Bundle().apply {
-                    putString("iso_dual", "$acceptedAtDrain,$drained,${raw.get()},$detachUs,$count,$lastUs,${checkNotNull(encoder).frames}")
+                    val probe = checkNotNull(encoder)
+                    putString("iso_dual", listOf(acceptedAtDrain, drained, raw.get(), detachUs, count, lastUs,
+                        probe.frames, probe.decodedFrames, probe.decodedSpanUs).joinToString(","))
                 })
             } finally {
                 decoder.release()

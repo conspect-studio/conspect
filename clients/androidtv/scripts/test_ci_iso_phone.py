@@ -75,13 +75,18 @@ class IsoPhoneTests(unittest.TestCase):
             return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
         stages = ['dual-open', 'dual-frames', 'dual-avc', 'dual-detach', 'dual-quiet', 'dual-stop', 'dual-probe', 'dual-decode']
         prefix = 'INSTRUMENTATION_STATUS_CODE: 1\n' + ''.join(event('iso_stage', stage) for stage in stages)
-        counts = '31,32,32,2100000,10,3540000,19'
+        counts = '31,32,32,2100000,10,3540000,19,14,310000'
         good = (prefix + event('iso_dual', counts) + event('iso_result', 'DUAL_DETACHED,false,6100000,1280x720')
                 + 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         proof = iso.parse_dual_results(good)
         self.assertEqual(proof['stages'], stages)
         self.assertEqual(proof['decoded_after_detach'], 10)
         self.assertEqual(proof['secondary_avc_frames'], 19)
+        self.assertEqual(proof['secondary_decoded_frames'], 14)
+        self.assertEqual(proof['secondary_span_us'], 310000)
+        for invalid in ['19,2,310000', '19,20,310000', '19,14,0', '19,14,99999999', '19']:
+            with self.assertRaises(es.Fail):
+                iso.parse_dual_results(good.replace('19,14,310000', invalid))
         for old, new in [('31,32,32', '0,32,32'), ('31,32,32', '31,30,30'), ('31,32,32', '31,32,33'),
                          ('2100000', '5000000'), ('10,3540000', '1,3540000'), ('3540000', '7000000'),
                          ('6100000', '3000000'), ('false', 'true'), ('DUAL_DETACHED', 'STOPPED'),
