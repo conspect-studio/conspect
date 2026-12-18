@@ -87,6 +87,18 @@ class IsoClipStore(
     fun playbackFile(id: String): File = directory(id).published()
         ?: throw IOException("ISO clip unavailable")
 
+    internal fun saveTiming(clip: Clip, timing: IsoTiming) {
+        val dir = directory(clip.id)
+        check(dir.published()?.clip() == clip)
+        TimingRecord.write(dir, clip, timing)
+    }
+
+    internal fun timing(id: String): IsoTiming? {
+        val dir = directory(id)
+        val clip = dir.published()?.clip() ?: return null
+        return try { TimingRecord.read(dir, clip) } catch (_: Exception) { null }
+    }
+
     /** The caller supplies and closes the explicitly selected destination. */
     fun export(id: String, destination: OutputStream): Long =
         playbackFile(id).inputStream().use { it.copyTo(destination) }
@@ -96,6 +108,10 @@ class IsoClipStore(
         val dir = directory(id)
         val file = dir.published() ?: File(dir, INCOMPLETE).takeIf { it.regular() }
             ?: return false
+        for (name in listOf(TimingRecord.NAME, TimingRecord.TEMP)) {
+            val record = File(dir, name)
+            if (record.exists() && (!record.regular() || !record.delete())) throw IOException("Cannot delete timing record")
+        }
         if (!file.delete()) throw IOException("Cannot delete ISO take")
         dir.delete() // Best effort; never recursively delete unexpected entries.
         return true

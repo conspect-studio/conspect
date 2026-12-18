@@ -22,6 +22,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Range
 import android.util.Size
 import android.view.Surface
@@ -47,7 +48,7 @@ class LocalIsoPreview private constructor(private val camera: CameraRun) {
             onFinished: (IsoReason) -> Unit,
         ): LocalIsoPreview = LocalIsoPreview(
             CameraRun(context.applicationContext, cameraId, null, isForeground, false, preview, null, onStarted) {
-                reason, _ -> onFinished(reason)
+                reason, _, _ -> onFinished(reason)
             }.apply { begin() },
         )
     }
@@ -89,7 +90,7 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
             onFinished: (IsoResult) -> Unit,
         ): LocalIsoRecorder = LocalIsoRecorder(
             CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, null, onStarted) {
-                reason, finalized -> onFinished(IsoResult(output, reason, finalized))
+                reason, finalized, timing -> onFinished(IsoResult(output, reason, finalized).apply { clock = timing })
             }.apply { begin() },
         )
 
@@ -108,7 +109,7 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
             live.claim()
             return LocalIsoRecorder(
                 CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, live, onStarted) {
-                    reason, finalized -> onFinished(IsoResult(output, reason, finalized))
+                    reason, finalized, timing -> onFinished(IsoResult(output, reason, finalized).apply { clock = timing })
                 }.apply { begin() },
             )
         }
@@ -166,7 +167,7 @@ private class CameraRun(
     private val preview: Surface?,
     private val live: LocalLiveVideo?,
     onStarted: () -> Unit,
-    onFinished: (IsoReason, Boolean) -> Unit,
+    onFinished: (IsoReason, Boolean, SensorClock?) -> Unit,
 ) {
     fun begin() {
         // Do not redeem a background or denied action if access changes before dispatch.
@@ -186,18 +187,21 @@ private class CameraRun(
     private val relay = DeviceRelay(worker)
     private val requested = AtomicReference<IsoReason?>(null)
     private val meter = RecorderPeak(microphone && output != null)
+    private val samples = SensorSamples()
     fun latestPeak() = if (requested.get() == null) meter.latest(android.os.SystemClock.elapsedRealtime()) else null
     private val capture = PlatformCapture()
     private val isoCallback = AtomicReference<((IsoResult) -> Unit)?>(null)
     private val barrier = IsoFinishBarrier { reason, finalized ->
         reportIso(reason, finalized)
         thread.quitSafely()
-        main.post { onFinished(reason, finalized) }
+        val timing = samples.snapshot
+        main.post { onFinished(reason, finalized, timing) }
     }
 
     private fun reportIso(reason: IsoReason, finalized: Boolean) {
         val callback = isoCallback.getAndSet(null) ?: return
-        main.post { callback(IsoResult(checkNotNull(output), reason, finalized)) }
+        val result = IsoResult(checkNotNull(output), reason, finalized).apply { clock = samples.snapshot }
+        main.post { callback(result) }
     }
 
     @Synchronized fun stopIsoKeepingLive(callback: (IsoResult) -> Unit): Boolean {
@@ -265,6 +269,7 @@ private class CameraRun(
         private var surface: Surface? = null
         private var targets = emptyList<Surface>()
         private var orientation = 0
+        private var realtime = false
         private val size = Size(1280, 720)
         private val fps = Range(30, 30)
 
@@ -311,6 +316,8 @@ private class CameraRun(
             }
             val manager = checkNotNull(context.getSystemService(CameraManager::class.java))
             val info = manager.getCameraCharacteristics(cameraId)
+            realtime = info[CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE] ==
+                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
             val map = checkNotNull(info[CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP])
             if (output != null) require(map.getOutputSizes(MediaRecorder::class.java)?.contains(size) == true)
             if (preview != null) require(map.getOutputSizes(SurfaceTexture::class.java)?.contains(size) == true)
@@ -377,7 +384,14 @@ private class CameraRun(
             return media.surface.also { surface = it }
         }
 
-        private val liveCallback = object : CameraCaptureSession.CaptureCallback() {
+        private open inner class RecordingCallback : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureStarted(s: CameraCaptureSession, r: CaptureRequest, timestamp: Long, frameNumber: Long) {
+                if (s === session && r.tag === samples) samples.observe(timestamp)
+            }
+        }
+
+        private val recordingCallback = RecordingCallback()
+        private val liveCallback = object : RecordingCallback() {
             override fun onCaptureSequenceCompleted(s: CameraCaptureSession, id: Int, frameNumber: Long) = ended(s, id)
             override fun onCaptureSequenceAborted(s: CameraCaptureSession, id: Int) {
                 if (session !== s) return
@@ -398,15 +412,22 @@ private class CameraRun(
 
         private fun repeatTo(outputs: List<Surface>): Int {
             val template = if (output == null) CameraDevice.TEMPLATE_PREVIEW else CameraDevice.TEMPLATE_RECORD
+            val withRecorder = surface in outputs
             val request = device.createCaptureRequest(template).apply {
+                if (withRecorder) setTag(samples)
                 outputs.forEach { addTarget(it) }
                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
             }.build()
             check(denied() == null)
             val withLive = live != null && live.surface in outputs
             if (withLive) check(!live.revoked && live.surface.isValid)
-            val id = checkNotNull(session).setRepeatingRequest(request, if (withLive) liveCallback else null, worker)
-            if (withLive && surface in outputs) combinedSequence = id
+            val callback = when {
+                withLive -> liveCallback
+                withRecorder -> recordingCallback
+                else -> null
+            }
+            val id = checkNotNull(session).setRepeatingRequest(request, callback, worker)
+            if (withLive && withRecorder) combinedSequence = id
             repeating = true
             return id
         }
@@ -416,7 +437,9 @@ private class CameraRun(
             if (route == null) repeatTo(targets) else route.start()
             check(denied() == null)
             if (output != null) {
+                val startNs = SystemClock.elapsedRealtimeNanos()
                 checkNotNull(recorder).start()
+                samples.start(realtime, startNs)
                 meter.start()
             }
             live?.activate()
@@ -450,6 +473,7 @@ private class CameraRun(
                 fail = { request(IsoReason.ERROR) },
             )
             handoff = transition
+            samples.stop(SystemClock.elapsedRealtimeNanos())
             transition.begin(sequence)
             worker.postDelayed({ transition.timeout() }, 2_000)
         }
@@ -482,6 +506,7 @@ private class CameraRun(
         }
 
         override fun stopRepeating() {
+            samples.stop(SystemClock.elapsedRealtimeNanos())
             meter.stop()
             live?.retire()
             if (repeating) session?.stopRepeating()

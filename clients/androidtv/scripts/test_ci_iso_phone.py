@@ -89,15 +89,26 @@ class IsoPhoneTests(unittest.TestCase):
         start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
         def event(field, value):
             return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
-        stages = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'library', 'detail', 'play', 'render',
+        stages = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'timing', 'library', 'detail', 'play', 'render',
                   'progress', 'pause', 'destination', 'export', 'picker', 'cancel', 'retry', 'save-copy', 'verify-copy',
-                  'decode-copy', 'delete', 'confirm', 'empty', 'retained-copy']
+                  'decode-copy', 'delete', 'confirm', 'empty', 'timing-deleted', 'retained-copy']
         body = ''.join(event('iso_stage', stage) for stage in stages)
         result = event('iso_result', 'UI_DELETED,false,3456000,720x1280')
         end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
-        good = start + body + result + end
+        counts = '100,3450000,2,0,98,3420000,3,0'
+        timing = event('iso_timing', counts)
+        good = start + body + timing + result + end
         self.assertEqual(iso.parse_ui_results(good)['stages'], stages)
-        for name in ('detail', 'play', 'render', 'progress', 'pause', 'picker', 'cancel', 'save-copy',
+        self.assertEqual(iso.parse_ui_results(good)['timing'], dict(sensor_frames=100, sensor_span_us=3450000,
+                         sensor_gaps=2, sensor_regressions=0, media_frames=98, media_span_us=3420000,
+                         media_gaps=3, media_regressions=0))
+        for bad in (good.replace(timing, ''), good.replace(timing, timing * 2), good.replace(counts, counts + ',sensitive'),
+                    good.replace('100,', '1,'), good.replace('98,', '0,'), good.replace('3450000', '1'),
+                    good.replace('3420000', '9900000'), good.replace('2,0,', '2,1,'), good.replace('3,0\n', '3,1\n')):
+            with self.assertRaises(es.Fail) as failure:
+                iso.parse_ui_results(bad)
+            self.assertNotIn('sensitive', str(failure.exception))
+        for name in ('timing', 'timing-deleted', 'detail', 'play', 'render', 'progress', 'pause', 'picker', 'cancel', 'save-copy',
                      'verify-copy', 'decode-copy', 'delete', 'confirm', 'retained-copy'):
             with self.assertRaises(es.Fail):
                 iso.parse_ui_results(good.replace(event('iso_stage', name), ''))
