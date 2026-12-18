@@ -3533,8 +3533,15 @@ mod tests {
     fn a_never_live_store_publishes_nothing() {
         let store = Arc::new(TileStore::<Nv12Image>::with_defaults("cam"));
         let lookup_store = Arc::clone(&store);
-        let stores: StoreLookup =
-            Arc::new(move |id: &str| (id == "cam").then(|| Arc::clone(&lookup_store)));
+        let reads = Arc::new(AtomicU64::new(0));
+        let lookups = Arc::clone(&reads);
+        let stores: StoreLookup = Arc::new(move |id: &str| {
+            (id == "cam").then(|| {
+                let sample = Arc::clone(&lookup_store);
+                lookups.fetch_add(1, Ordering::Release);
+                sample
+            })
+        });
         let feed = AuxFeed::new(PictureBus::Source("cam".to_owned()));
         let slot = Arc::clone(&feed.slot);
         let missing = AuxFeed::new(PictureBus::Source("absent".to_owned()));
@@ -3542,10 +3549,19 @@ mod tests {
         let (tx, handle) = spawn_with(stores, vec![feed, missing]);
         for i in 0..3 {
             tx.offer(tick(i));
+            // The channel drops on full. Wait for this lookup and for read_at
+            // to release its temporary store (only fixture + lookup own it).
+            assert!(wait_for(
+                || reads.load(Ordering::Acquire) == i + 1 && Arc::strong_count(&store) == 2
+            ));
+            assert_eq!(slot.composed.load(Ordering::Relaxed), 0);
+            assert!(slot.latest.load().is_none());
         }
         // Then a live frame lands: the thread really is running and publishing.
         store.publish(gradient(1920, 1080, canvas().color), tick(3).pts);
         tx.offer(tick(3));
+        assert_eq!(tx.dropped_counter().load(Ordering::Relaxed), 0);
+        assert_eq!(tx.sent_counter().load(Ordering::Relaxed), 4);
         assert!(wait_for(|| slot.composed.load(Ordering::Relaxed) == 1));
         assert_eq!(slot.latest.load().unwrap().tick, 3);
         assert_eq!(missing_slot.composed.load(Ordering::Relaxed), 0);
