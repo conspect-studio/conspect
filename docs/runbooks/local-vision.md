@@ -58,6 +58,48 @@ Full analysis remains the default. **Skip text for faster manual inspection** ex
 
 Clients can request `Accept: application/vnd.conspect.inspection.v1` for `op:inspect`. The no-store response contains a big-endian u32 size, the exact JPEG (1–4194304 bytes), then another big-endian u32 size and UTF-8 JSON (1–2097152 bytes). TCP boundaries are irrelevant. The second record is either the original source-scoped result without `jpeg` or `{"status":503}` (example of a late failure). Check it even on HTTP 200. Reject truncated or extra bytes. Pre-capture errors keep their HTTP problem responses. The default JSON API retains base64 JPEGs. The new UI accepts old JSON for normal requests. Deploy the worker, server and UI together before using `skip_ocr`; old servers reject unknown options. Do not buffer this route at a reverse proxy.
 
+## Optional GPU workers (#876)
+
+Use the same merged revision for control, UI, the deep worker above (including its new internal monitor save operation) and both GPU workers. There is no change to the engine build features. Keep the deep worker private and GPU-free. Use Linux x86-64, Python 3.13, a CUDA 12 compatible NVIDIA device with headroom and an existing driver. Do not upgrade the host driver for this service. Record the previous symlinks, unit files, UUID selection and service states for rollback.
+
+Provision from the repository as an unprivileged installer in a fresh directory. Review model and runtime terms for your installation. No model belongs in the source tree. The GPU environment is separate from the Cactus environment.
+
+```sh
+set -eu
+ROOT=/opt/conspect-vision-gpu
+R=$ROOT/$(git rev-parse HEAD)
+sudo install -d -m 0755 "$ROOT"
+test ! -e "$R"
+sudo install -d -o "$(id -un)" -g "$(id -gn)" "$R"
+mkdir -p "$R/tools/vision" "$R/models"
+cp tools/vision/*.py tools/vision/*.lock "$R/tools/vision/"
+uv venv --python /usr/bin/python3 "$R/venv"
+P=$R/venv/bin/python
+uv pip install --python "$P" --only-binary :all: --require-hashes -r tools/vision/gpu.lock -r tools/vision/caption.resolved.lock
+uv pip check --python "$P"
+for m in detect ocr caption; do "$P" "tools/vision/provision_$m.py" "$R/models"; done
+ZOO=https://media.githubusercontent.com/media/opencv/opencv_zoo/f12e12798e8314f7c074a6656816c048dcc95b7a/models
+curl -fLsS "$ZOO/face_detection_yunet/face_detection_yunet_2023mar.onnx" -o "$R/yunet.onnx"
+"$P" tools/vision/provision_specialist.py "$R/yunet.onnx" "$R/models"
+SEG=human_segmentation_pphumanseg_2023mar.onnx
+curl -fLsS "$ZOO/human_segmentation_pphumanseg/$SEG" -o "$R/models/$SEG"
+echo "552d8a984054e59b5d773d24b9b12022b22046ceb2bbc4c9aaeaceb36a9ddf24  $R/models/$SEG" | sha256sum -c -
+sudo chown -R root:root "$R"
+sudo chmod -R a+rX "$R"
+```
+
+Before release, provision any approved logo reference images under `models/logos/` with descriptive, non-sensitive filenames. No built-in brand catalogue is implied. These references use CPU feature matching, not a face identity model. Keep the catalogue small; test its worst-case cost. The People overlay is a combined foreground silhouette, not an assignment of pixels to individuals.
+
+Use `nvidia-smi --query-gpu=index,uuid,name,memory.free --format=csv` to select the device. Confirm its minor number with `nvidia-smi -q -i GPU-...`. Install `deploy/systemd/conspect-vision@.service` into `/etc/systemd/system/`. Create a root-owned `/etc/systemd/system/conspect-vision@.service.d/device.conf` with `[Service]` and `DeviceAllow=/dev/nvidiaN rw` using the selected minor number for N. Create root-owned `/etc/conspect-vision-gpu/fast.conf` and `caption.conf`, each with `CUDA_VISIBLE_DEVICES=GPU-...` using the same full UUID. Add `WORKER_OPTIONS=` for fast, `WORKER_OPTIONS=--caption` for caption. Do not grant all devices. Ensure the existing service owns the private runtime directory and the driver has created the UVM nodes. Do not put any token in the GPU unit.
+
+Check `current` is absent or a symlink. Stage a new symlink to `$R` in `$ROOT`, then atomically replace `current` in that directory. Run `sudo systemctl daemon-reload`, then `sudo systemctl enable --now conspect-vision@fast conspect-vision@caption`. Restart already-active instances after a switch. Verify both sockets appear under `/run/conspect-vision` after kernel warm-up. Check `nvidia-smi` process placement, free memory and journals, not only the advertised provider list. CUDA initialisation failure must not silently fall back to CPU. The workers reject work below 1536 MiB free or at 82 °C. GPU memory in diagnostics is device-wide. Latency percentiles cover the recent worker calls, not network or capture time.
+
+Before opening operator traffic, use `"$P" tools/vision/benchmark_fast.py /run/conspect-vision/fast.sock --streams 8 --rounds 10` as the worker account. Test `--profile news` separately and use `caption.sock --profile describe` for captions. This measures synthetic 720p socket round trips, not end-to-end source delivery. Compare actual Program ticks, misses, repeats, temperatures, VRAM and source health before, during and after each ramp. Stop on regression. Do not run probes against active operator sessions.
+
+Use Live for objects; News adds text, faces and logo references; Sport includes text, ball detections and references; People adds face boxes and silhouettes; Compliance checks visible text and reference marks. A phrase requests OCR even in Live. Use Describe for an advisory caption, never for a broadcast decision. Deep inspect retains detailed structured analysis. Server monitors survive tab closure, not service restarts. Each authorised operator can see the shared source result. Stop a monitor explicitly. Save only the displayed frame; if the sample changes first, obtain another result. Automatic routing remains a separate, explicitly armed feature. Do not interpret model predictions as confirmed facts.
+
+For rollback, stop both GPU units first; disable them if they were absent before release. Restore the prior service configuration and release symlinks, reload systemd, then restart only previously active workers. Do not delete the metadata store. Follow the [engine rollback procedure](production-deploy-and-rollback.md) for engine/UI regression. Verify Program, the deep inspection socket, and saved record searches independently.
+
 ## ISO handoff
 
 `POST /api/v1/vision/{id}` uses the existing authenticated source scope. Operator: `inspect` and `save`. Read: `search`, `get`, `segment`. Administrator: `clear`. For segment lookup use JSON such as `{"op":"segment","epoch":"source:<run-uuid>:<generation>","first_pts_ns":"3000000000","end_pts_ns":"5000000000"}`. Use the exact epoch of the saved record and a shared source clock. `pts_ns` and `offset_ns` are decimal strings; the end is exclusive. Split requests on 413 (maximum 32 observations and 2 MiB per reply). A `producer:` epoch cannot be attached to a recording. Capture UTC is server sample time, not a seek timestamp. A new input open, seek, loop, backwards PTS or observed event-clock mapping change starts a separate epoch. The ISO writer must retain this exact timeline identity and normalized ingest time (or decoded file PTS), not assume that raw packet PTS matches; this service neither records nor reconstructs missing frames. Do not join on wall time alone.

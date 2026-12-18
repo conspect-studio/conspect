@@ -89,6 +89,18 @@ class FastTests(unittest.TestCase):
         self.assertEqual(self.send(profile='describe', monitor=False)['latest']['description'], 'A presenter')
         self.assertEqual(self.send(monitor=True), {'error':'invalid'})
 
+    def test_identical_live_frame_reuses_only_visual_work(self):
+        from unittest.mock import Mock
+        self.model.detect = Mock(wraps=self.model.detect)
+        self.send(profile='live', phrase='')
+        repeat = self.send(2)
+        self.assertTrue(repeat['diagnostics']['reused'])
+        self.assertEqual(repeat['latest']['pts_ns'], '2')
+        self.model.detect.assert_called_once()
+        self.jpeg = picture('ivory')
+        self.assertFalse(self.send(3)['diagnostics']['reused'])
+        self.assertEqual(self.model.detect.call_count, 2)
+
     def test_pressure_sheds_before_decode(self):
         self.service.pressure = lambda: (True, 6000)
         self.assertEqual(self.service.handle(dict(self.data, pts_ns='99'), b'bad'), {'error':'busy'})

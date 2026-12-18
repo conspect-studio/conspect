@@ -1,6 +1,7 @@
 """Resident fast Vision worker. No HTTP, database access or engine credentials."""
 import argparse
 from collections import OrderedDict, deque
+import hashlib
 import io
 import math
 import os
@@ -91,6 +92,10 @@ class Fast:
             return {'error': 'expired'}
         if previous and (start - previous['time'] > 3 or pts - previous['pts'] > 3_000_000_000):
             previous = None
+        # Skip only exact repeats on the same timeline. Never extrapolate boxes
+        # onto a different image or suppress OCR/phrase evaluation.
+        digest = hashlib.sha256(jpeg).digest() if monitor else None
+        reused = previous is not None and digest == previous['digest']
         rgb = decode(jpeg)
         # A tiny luminance signature is sufficient for change detection. Never retain the JPEG.
         signature = cv2.cvtColor(cv2.resize(rgb, (32, 18), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
@@ -110,7 +115,11 @@ class Fast:
             latest['description'] = self.caption.describe(rgb)[:2048]
         else:
             models.append(self.detector)
-            objects = self.detector.detect(rgb)[:64]
+            if reused:
+                detections = previous['detections']
+            else:
+                detections = self.detector.detect(rgb)[:64]
+            objects = [obj.copy() for obj in detections]
             if profile == 'people':
                 objects = [o for o in objects if o['label'] == 'person']
                 latest['people_masks'] = self.specialists.masks(rgb)
@@ -138,6 +147,7 @@ class Fast:
             if len(times) > 1:
                 fps = (len(times)-1) / max(.001, start-times[0])
             self.history[key] = dict(pts=pts, time=start, signature=signature, match=match,
+                                      digest=digest, detections=detections,
                                      last_change=previous['last_change'] if previous and change < .5 else start,
                                      objects=objects, next_id=next_id, times=times)
             self.history.move_to_end(key)
@@ -152,7 +162,7 @@ class Fast:
         diagnostics = dict(model=', '.join(names), provider=', '.join(providers),
                            device=self.device, p50_ms=round(samples[math.ceil(.5*len(samples))-1], 2),
                            p95_ms=round(samples[math.ceil(.95*len(samples))-1], 2),
-                           fps=round(fps, 2), dropped=self.dropped, warm=True,
+                            fps=round(fps, 2), dropped=self.dropped, warm=True, reused=reused,
                            fallback=not any('CUDA' in p for p in providers))
         if memory is not None:
             diagnostics['vram_mb'] = memory
