@@ -42,6 +42,31 @@ A's one-shot extension replaces its normal worker, including during the expected
 
 `cargo test --manifest-path tools/native-exchange-runtime/Cargo.toml --test authority_scenario -- --test-threads=1` invokes the complete binary against a synthetic authority over real TLS in all three scenarios. It does not merely parse arguments. The mock independently supplies identities and signs binary MG02 grants. Native all-target clippy passes with `-D warnings`.
 
+### Read the synthetic CI evidence (#205)
+
+In the **native exchange client** job, read the summary only for a successful
+run at the commit under review. The release and credit-cutoff results come
+from separate executions of the real native CLI against a **local mock**.
+The release result is a pass marker, not a latency sample. For credit cutoff:
+
+- The refusal lead is the time from the credit-specific 409 to A's expiry.
+- The observation delay is the time from expiry to the sample **after** the
+  expired-grant check and **before** durable denial and queue verification.
+  It includes polling and the authority round trip. It does not measure the
+  last displayed frame, the queue flush duration, or an operator Stop.
+- Accepted receipt counts are not decoded frame counts or charges. B must
+  advance on all six tracks after the expiry check. The CLI must also verify
+  A's empty queue and its six-track evidence before the test can pass.
+
+To reproduce, set `CONSPECT_EXCHANGE_EVIDENCE_DIR` to a fresh, empty private
+directory for the serial test command above. Read `release.txt` and
+`credit-cutoff.txt` only after a zero exit. Never reuse a directory across
+runs. Without this variable, the tests do not export files. The job does not
+upload the CLI, fixture inputs, or captured process streams.
+
+This is not proof against the Web authority, a physical decoder, or MoQ/QUIC.
+It does not authorize billing or establish a restream worker lifecycle (#211).
+
 ## Review concerns / not yet live-ready
 
 - No remote harness call has occurred. The captain must confirm the root/receipt contract and supply private files and forwarding.

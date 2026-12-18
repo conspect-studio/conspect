@@ -2152,7 +2152,34 @@ jobs:
         run: cargo test --locked --manifest-path tools/media-crypto/Cargo.toml
       - name: test native-exchange-runtime
         # Wall-clock TLS scenarios with real 5 s epochs: one at a time.
-        run: cargo test --locked --manifest-path tools/native-exchange-runtime/Cargo.toml -- --test-threads=1
+        shell: bash
+        run: |
+          export CONSPECT_EXCHANGE_EVIDENCE_DIR
+          CONSPECT_EXCHANGE_EVIDENCE_DIR=$(mktemp -d)
+          cargo test --locked --manifest-path tools/native-exchange-runtime/Cargo.toml -- --test-threads=1
+          # Publish only the two allowlisted records, never captured child output.
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          root = Path(os.environ['CONSPECT_EXCHANGE_EVIDENCE_DIR'])
+          def record(name, pattern):
+              with (root / name).open('rb') as stream:
+                  data = stream.read(257)
+              if not re.fullmatch(pattern + rb'\n', data):
+                  raise SystemExit(f'Malformed synthetic evidence: {name}')
+              return data.decode('ascii').rstrip()
+
+          release = record('release.txt', rb'release-v1 takers=2 native_passed=1')
+          credit = record('credit-cutoff.txt', (
+              rb'credit-cutoff-v1 refusal_lead_ms=[1-9][0-9]{0,19} observation_delay_ms=[0-9]{1,20} '
+              rb'receipts_a=[1-9][0-9]{0,19} receipts_b=[1-9][0-9]{0,19} b_advanced=1'))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              print('### Native exchange — synthetic TLS authority (not Web or device proof)', file=summary)
+              for line in (release, credit):
+                  print(f'- `{line}`', file=summary)
+                  print(f'Synthetic authority: {line}')
+          PY
 
   # ── Android TV Cast Connect receiver (ADR-0114 slice 6, app half) ────────────
   # Debug-signed only: no signing key and no secrets (the release key is operator step 8).
