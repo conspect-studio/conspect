@@ -102,9 +102,7 @@ fn parse_credit_cutoff_report(stdout: &str) -> Result<String, &'static str> {
     if observed - expiry != delay {
         return Err("inconsistent credit-cutoff delay");
     }
-    if fields[8] != "receipts_accepted"
-        || fields[11] != "B_tracks_advanced_after_cutoff=yes"
-    {
+    if fields[8] != "receipts_accepted" || fields[11] != "B_tracks_advanced_after_cutoff=yes" {
         return Err("unexpected credit-cutoff report fields");
     }
     let a = parse_report_value(fields[9], "A=")?;
@@ -130,9 +128,12 @@ fn parse_report_value(field: &str, prefix: &str) -> Result<u64, &'static str> {
 }
 
 fn export_evidence(name: &str, line: &str) -> Result<(), &'static str> {
-    let Ok(dir) = std::env::var("CONSPECT_EXCHANGE_EVIDENCE_DIR") else {
+    let Some(dir) = std::env::var_os("CONSPECT_EXCHANGE_EVIDENCE_DIR") else {
         return Ok(());
     };
+    if dir.is_empty() {
+        return Err("missing evidence output directory");
+    }
     let path = std::path::Path::new(&dir).join(name);
     let mut file = OpenOptions::new()
         .write(true)
@@ -160,7 +161,10 @@ fn credit_cutoff_report_parser_rejects_untrusted_shapes() {
         good.replace("extension_409_at=25000", "extension_409_at=30000"),
         good.replace("cutoff_observed_at=32000", "cutoff_observed_at=29000"),
         good.replace("(+2000 ms)", "(+2001 ms)"),
-        good.replace("B_tracks_advanced_after_cutoff=yes", "B_tracks_advanced_after_cutoff=no"),
+        good.replace(
+            "B_tracks_advanced_after_cutoff=yes",
+            "B_tracks_advanced_after_cutoff=no",
+        ),
         good.replace("bookingA", "bookingA synthetic-secret"),
         format!("prefix {good}"),
     ] {
@@ -168,7 +172,6 @@ fn credit_cutoff_report_parser_rejects_untrusted_shapes() {
     }
     assert!(parse_credit_cutoff_report(&format!("{good}\n{good}")).is_err());
 }
-
 
 #[test]
 fn credit_cutoff_uses_early_credit_refusal_and_paid_boundary() {
@@ -892,16 +895,16 @@ fn scenario(scenario: &'static str, slow: bool, deny_renew: bool, variant: &'sta
             "withdraw must prove the terminal lease cutoff"
         );
     }
-    if scenario == "credit-cutoff" && variant.is_empty() && !slow && !deny_renew {
-        let report = parse_credit_cutoff_report(&String::from_utf8_lossy(&output.stdout))
-            .unwrap_or_else(|reason| panic!("invalid native credit-cutoff report: {reason}"));
-        export_evidence("credit-cutoff.txt", &report).unwrap();
-    }
-    if scenario == "release" && variant.is_empty() && !slow && !deny_renew {
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout).lines().last(),
-            Some("connected HTTPS authority / HEVC + five AAC / two takers / TCP CPU observer passed; not QUIC/device")
-        );
-        export_evidence("release.txt", "release-v1 takers=2 native_passed=1\n").unwrap();
+    if matches!(scenario, "credit-cutoff" | "release") && variant.is_empty() && !slow && !deny_renew
+    {
+        let stdout = std::str::from_utf8(&output.stdout).expect("non-UTF8 native report");
+        assert!(stdout.lines().last() == Some("connected HTTPS authority / HEVC + five AAC / two takers / TCP CPU observer passed; not QUIC/device"), "missing terminal native success marker");
+        if scenario == "credit-cutoff" {
+            let report = parse_credit_cutoff_report(stdout)
+                .unwrap_or_else(|reason| panic!("invalid native credit-cutoff report: {reason}"));
+            export_evidence("credit-cutoff.txt", &report).unwrap();
+        } else {
+            export_evidence("release.txt", "release-v1 takers=2 native_passed=1\n").unwrap();
+        }
     }
 }
