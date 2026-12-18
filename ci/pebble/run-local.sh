@@ -43,8 +43,6 @@ start() {
     -defaultIPv4 127.0.0.1 -defaultIPv6 ::1 >"$work/challtestsrv.log" 2>&1 &
   echo $! >>"$pids"
   for name in standard eab nonce; do
-    reject=0
-    [[ "$name" == nonce ]] && reject=40
     sed -e "s/:14000\"/:$(p 14000)\"/; s/:14001\"/:$(p 14001)\"/; s/:14002\"/:$(p 14002)\"/" \
       -e "s/:15000\"/:$(p 15000)\"/; s/:15001\"/:$(p 15001)\"/; s/:15002\"/:$(p 15002)\"/" \
       -e "s/\"tlsPort\": 5001/\"tlsPort\": $tls_port/" \
@@ -53,7 +51,9 @@ start() {
     # sed cannot add; finish the httpPort arithmetic here.
     http=$(grep -o '"httpPort": [0-9]*' "$here/pebble-$name.json" | grep -o '[0-9]*$')
     sed -i "s/\"httpPort\": [0-9]*+[0-9]*/\"httpPort\": $(p "$http")/" "$work/pebble-$name.json"
-    PEBBLE_VA_NOSLEEP=1 PEBBLE_AUTHZREUSE=0 PEBBLE_WFE_NONCEREJECT=$reject \
+    # nonce_rejections_are_retried supplies unissued nonces. Pebble must
+    # reject those, but never randomly reject a valid replacement (#376).
+    PEBBLE_VA_NOSLEEP=1 PEBBLE_AUTHZREUSE=0 PEBBLE_WFE_NONCEREJECT=0 \
       "$PEBBLE_BIN" -config "$work/pebble-$name.json" -dnsserver "127.0.0.1:$dns_port" \
       >"$work/pebble-$name.log" 2>&1 &
     echo $! >>"$pids"
