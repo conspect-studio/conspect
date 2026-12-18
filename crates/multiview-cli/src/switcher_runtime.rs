@@ -268,7 +268,7 @@ pub async fn attach_run(
     let stores = pipeline.preview_stores();
     let service = demand.clone();
     let (pair, resolved, leases) = restart
-        .initialize_checked(configured, move |pair| {
+        .stage_checked(configured, move |pair| {
             let resolve = |id: &str| {
                 let reference = SourceRef::new(id);
                 let source = match &inputs {
@@ -284,8 +284,11 @@ pub async fn attach_run(
                     }
                     None => id,
                 };
-                // Layout bindings cannot be inferred from a bare id at boot.
-                if source.starts_with("layout:") || !stores.contains_key(source) {
+                if let Some(layout) = source.strip_prefix("layout:") {
+                    if service.is_none() || layout.is_empty() {
+                        return Err(StoreError::InvalidRecord);
+                    }
+                } else if !stores.contains_key(source) {
                     return Err(StoreError::InvalidRecord);
                 }
                 Ok(source.to_owned())
@@ -295,6 +298,10 @@ pub async fn attach_run(
                 preview: resolve(&pair.preview)?,
             };
             let leases = Arc::new(SwitcherPreviewLeases::default());
+            let layouts = [&resolved.program, &resolved.preview]
+                .into_iter()
+                .filter_map(|s| s.strip_prefix("layout:").map(str::to_owned))
+                .collect();
             if let Some(service) = service {
                 let acquire = |source: &str, label: &str| {
                     service
@@ -302,13 +309,17 @@ pub async fn attach_run(
                         .map(SwitcherPreviewLease::new)
                         .ok_or(StoreError::InvalidRecord)
                 };
-                leases.seed_program(
-                    resolved.program.clone(),
-                    acquire(&resolved.program, "switcher:me1:pgm:boot")?,
-                );
-                leases.seed(acquire(&resolved.preview, "switcher:me1:pvw:boot")?);
+                if !resolved.program.starts_with("layout:") {
+                    leases.seed_program(
+                        resolved.program.clone(),
+                        acquire(&resolved.program, "switcher:me1:pgm:boot")?,
+                    );
+                }
+                if !resolved.preview.starts_with("layout:") {
+                    leases.seed(acquire(&resolved.preview, "switcher:me1:pvw:boot")?);
+                }
             }
-            Ok((pair.clone(), resolved, leases))
+            Ok(((pair.clone(), resolved, leases), layouts))
         })
         .await
         .map_err(|e| PipelineError::Engine(format!("switcher restart: {e}")))?;

@@ -1245,8 +1245,8 @@ async fn run_pipeline_until_ctrl_c(
         )));
         // The declared first-slice M/E is attached HERE, after the demand
         // provider is installed, so its boot lease warms the configured PVW
-        // source through the manager this run actually serves. A lease refusal
-        // is a warning, never a startup failure: Program keeps composing.
+        // source through the manager this run actually serves. A durable
+        // restore must acquire both buses before output can start.
         if let Some(attached) = attach_run_switcher(
             &mut pipeline,
             multiview_cli::source_demand::installed_control_demand(),

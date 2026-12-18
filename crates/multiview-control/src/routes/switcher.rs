@@ -1017,10 +1017,6 @@ pub(crate) async fn submit_switcher(
         Reservation::Capacity => return Err(ControlError::IdempotencyCapacity),
         Reservation::Replay(op) => op,
         Reservation::Fresh(op) => {
-            let Ok(permit) = handle.reserve(&op.to_string()) else {
-                state.idempotency.release(volatile_key, &op);
-                return Err(ControlError::EngineBusy);
-            };
             // A layout select registers the layout as an M/E source first
             // (the registry leases its bound sources; no per-select lease).
             if let (Some(body), Some(registry)) = (layout_body, registry) {
@@ -1103,6 +1099,12 @@ pub(crate) async fn submit_switcher(
                 }
             } else {
                 None
+            };
+            // Stage demand before mailbox admission. A saturated mailbox
+            // releases this request's lease without disturbing live demand.
+            let Ok(permit) = handle.reserve(&op.to_string()) else {
+                state.idempotency.release(volatile_key, &op);
+                return Err(ControlError::EngineBusy);
             };
             let command = SwitcherCommand {
                 operation_id: op.to_string(),

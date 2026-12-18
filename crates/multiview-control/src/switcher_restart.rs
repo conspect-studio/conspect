@@ -17,6 +17,7 @@ pub struct SwitcherRestartCoordinator {
     state: Mutex<SwitcherRestartRecord>,
     gate: Arc<tokio::sync::Mutex<()>>,
     initialized: std::sync::atomic::AtomicBool,
+    boot_layouts: Mutex<Option<Vec<String>>>,
     // Process-only proof of actual enqueue; never inferred from a journal load.
     enqueued: std::sync::atomic::AtomicU64,
     uncertain: std::sync::atomic::AtomicBool,
@@ -39,6 +40,7 @@ impl SwitcherRestartCoordinator {
             )),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             initialized: std::sync::atomic::AtomicBool::new(false),
+            boot_layouts: Mutex::new(None),
             enqueued: std::sync::atomic::AtomicU64::new(0),
             uncertain: std::sync::atomic::AtomicBool::new(false),
         }
@@ -60,14 +62,41 @@ impl SwitcherRestartCoordinator {
             + Send
             + 'static,
     {
+        self.stage_checked(defaults, move |pair| {
+            prepare(pair).map(|value| (value, Vec::new()))
+        })
+        .await
+    }
+
+    /// Stage resolved layout ids until the authoritative library is installed.
+    /// The caller must finish layout admission before serving or starting output.
+    /// # Errors
+    /// Rejects repeated startup, invalid storage or failed resource admission.
+    pub async fn stage_checked<T, F>(
+        &self,
+        defaults: BusPair,
+        prepare: F,
+    ) -> Result<T, crate::switcher_restart_store::StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&BusPair) -> Result<(T, Vec<String>), crate::switcher_restart_store::StoreError>
+            + Send
+            + 'static,
+    {
         use crate::switcher_restart_store::{BootState, StoreError};
         let _guard = self.gate.lock().await;
-        if self.initialized.load(std::sync::atomic::Ordering::Acquire) {
+        if self.initialized.load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .boot_layouts
+                .lock()
+                .map_err(|_| StoreError::InvalidRecord)?
+                .is_some()
+        {
             return Err(StoreError::BusyOrStaleGeneration);
         }
         let store = self.store.clone();
         let me_id = self.me_id.clone();
-        let (record, prepared) = tokio::task::spawn_blocking(move || {
+        let (record, prepared, layouts) = tokio::task::spawn_blocking(move || {
             let (mut record, write) = match store.load(&me_id)? {
                 BootState::MissingEstablished => return Err(StoreError::InvalidRecord),
                 BootState::FirstBoot => (SwitcherRestartRecord::first_boot(&me_id, defaults), true),
@@ -77,21 +106,103 @@ impl SwitcherRestartCoordinator {
                 } => (*record, had_pending),
             };
             record.validate(&me_id)?;
-            let prepared = prepare(&record.completed)?;
+            let (prepared, layouts) = prepare(&record.completed)?;
+            if !layouts.is_empty() {
+                // A first boot must not establish a journal from a dynamic
+                // reference before the library exists.
+                if write && record.pending.is_none() {
+                    return Err(StoreError::InvalidRecord);
+                }
+                return Ok((record, prepared, layouts));
+            }
             if record.pending.is_some() {
                 record = record.interrupted()?;
             }
             if write && store.commit(&record)? != CommitState::Durable {
                 return Err(StoreError::VisibleMismatch);
             }
-            Ok((record, prepared))
+            Ok((record, prepared, layouts))
         })
         .await
         .map_err(|_| StoreError::InvalidRecord)??;
         *self.state.lock().map_err(|_| StoreError::InvalidRecord)? = record;
+        if !layouts.is_empty() {
+            *self
+                .boot_layouts
+                .lock()
+                .map_err(|_| StoreError::InvalidRecord)? = Some(layouts);
+            return Ok(prepared);
+        }
         self.initialized
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(prepared)
+    }
+
+    /// Bind the current authoritative layout bodies and their source leases
+    /// before either the HTTP router or output clock can observe this run.
+    /// # Errors
+    /// Missing, inadmissible or unavailable layouts abort the entire startup.
+    pub async fn finish_layout_boot(
+        &self,
+        state: &crate::AppState,
+    ) -> Result<(), crate::switcher_restart_store::StoreError> {
+        use crate::switcher_restart_store::StoreError;
+        let _guard = self.gate.lock().await;
+        if self.initialized.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        let layouts = self
+            .boot_layouts
+            .lock()
+            .map_err(|_| StoreError::InvalidRecord)?
+            .clone()
+            .ok_or(StoreError::InvalidRecord)?;
+        let registry = state.me_layouts.as_ref().ok_or(StoreError::InvalidRecord)?;
+        let demand = state
+            .source_demand
+            .as_ref()
+            .ok_or(StoreError::InvalidRecord)?;
+        for id in layouts {
+            let read = crate::routes::output_routing::read_layout(state, &id)
+                .await
+                .map_err(|_| StoreError::InvalidRecord)?;
+            let body = crate::routes::output_routing::resolve_me_layout_body(
+                state,
+                &id,
+                &read.body.ok_or(StoreError::InvalidRecord)?,
+            )
+            .map_err(|_| StoreError::InvalidRecord)?;
+            let revision = body.0.revision;
+            if registry
+                .ensure(body, Some(demand), std::time::Instant::now())
+                .map_err(|_| StoreError::InvalidRecord)?
+                != revision
+            {
+                return Err(StoreError::InvalidRecord);
+            }
+        }
+        if !registry
+            .adopted_within(std::time::Duration::from_secs(3))
+            .await
+        {
+            return Err(StoreError::InvalidRecord);
+        }
+        let record = self
+            .state
+            .lock()
+            .map_err(|_| StoreError::InvalidRecord)?
+            .clone();
+        if record.pending.is_some() {
+            self.compensate(record).await?;
+        } else {
+            let store = self.store.clone();
+            tokio::task::spawn_blocking(move || store.validate_visible_exact(&record))
+                .await
+                .map_err(|_| StoreError::InvalidRecord)??;
+        }
+        self.initialized
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     #[cfg(test)]

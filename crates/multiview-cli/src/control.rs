@@ -580,6 +580,12 @@ where
     if let Some(boot_model) = boot_model {
         state = state.with_boot_model(boot_model);
     }
+    if let Some(restart) = &state.switcher_restart {
+        restart
+            .finish_layout_boot(&state)
+            .await
+            .map_err(std::io::Error::other)?;
+    }
     // Serve the process log-tail ring the capture layer feeds (ADR-0060): the
     // same `Arc` `init_tracing` installed, so `GET /api/v1/logs` returns live
     // captured, resource-attributed records. If logging was not initialized
