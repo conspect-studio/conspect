@@ -1,6 +1,7 @@
 package studio.conspect.cast.tv.iso
 
 import android.graphics.ImageFormat
+import android.media.Image
 import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
@@ -11,6 +12,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
+import studio.conspect.cast.tv.iso.camera.FrameHandoff
 import studio.conspect.cast.tv.iso.camera.LocalLiveVideo
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -18,12 +20,16 @@ import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Test-only consumer. Never retain, copy, display, or transmit camera images. */
+/** Test-only local borrower. No copies, persistent images, display or transmission. */
 internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val reader = ImageReader.newInstance(1280, 720, ImageFormat.YUV_420_888, 3)
     private val thread = HandlerThread("iso-yuv-drain").apply { start() }
     private val handler = Handler(thread.looper)
+    private val consumer = HandlerThread("iso-yuv-consumer").apply { start() }
+    private val downstream = Handler(consumer.looper)
+    private val stalled = CountDownLatch(1)
+    private val drainedWhileStalled = CountDownLatch(10)
     private val raw = AtomicInteger()
     private val accepted = AtomicInteger()
     private val failed = AtomicBoolean()
@@ -38,6 +44,22 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
     private var detachUs = 0L
     private var drained = 0
     private var acceptedAtDrain = 0
+    private val handoff = FrameHandoff<Image>(live, { downstream.post(it) }) { image ->
+        if (reverse == null && stalled.count != 0L) {
+            // Hold a real image until ten more arrive. An inline consumer would deadlock.
+            stalled.countDown()
+            if (!drainedWhileStalled.await(5, SECONDS)) failed.set(true)
+        }
+        if (live.acceptingFrames) {
+            try {
+                reverse?.accept(image)
+            } catch (failure: RuntimeException) {
+                failed.set(true)
+                throw failure
+            }
+            accepted.incrementAndGet()
+        }
+    }
 
     private fun stage(value: String) = instrumentation.sendStatus(2, Bundle().apply { putString("iso_stage", value) })
 
@@ -46,12 +68,13 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
         reader.setOnImageAvailableListener({ source ->
             try {
                 // Count all deliveries, even queued buffers after stop. Only the open gate counts as live.
-                source.acquireNextImage()?.use { image ->
+                source.acquireNextImage()?.let { image ->
                     raw.incrementAndGet()
-                    if (image.width != 1280 || image.height != 720 || image.format != ImageFormat.YUV_420_888) failed.set(true)
-                    if (live.acceptingFrames) {
-                        accepted.incrementAndGet()
-                        reverse?.accept(image)
+                    if (stalled.count == 0L) drainedWhileStalled.countDown()
+                    try {
+                        if (image.width != 1280 || image.height != 720 || image.format != ImageFormat.YUV_420_888) failed.set(true)
+                    } finally {
+                        handoff.offer(image)
                     }
                 }
             } catch (_: RuntimeException) {
@@ -70,6 +93,7 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
             check(!failed.get() && live.acceptingFrames && SystemClock.elapsedRealtime() < deadline)
             SystemClock.sleep(50)
         }
+        if (reverse == null) check(drainedWhileStalled.count == 0L && !failed.get())
     }
 
     fun detach() {
@@ -88,7 +112,8 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
 
     private fun barrier() {
         val done = CountDownLatch(1)
-        check(handler.post(done::countDown) && done.await(5, SECONDS) && !failed.get())
+        check(handler.post { if (!downstream.post(done::countDown)) failed.set(true) })
+        check(done.await(5, SECONDS) && !failed.get())
     }
 
     private fun checkQuiet() {
@@ -195,10 +220,14 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
     }
 
     override fun close() {
+        live.stop()
         reader.setOnImageAvailableListener(null, null)
         thread.quitSafely()
         thread.join(5000)
+        consumer.quitSafely()
+        consumer.join(6000)
+        check(!thread.isAlive && !consumer.isAlive)
         reader.close()
-        check(!thread.isAlive && !failed.get())
+        check(!failed.get())
     }
 }
