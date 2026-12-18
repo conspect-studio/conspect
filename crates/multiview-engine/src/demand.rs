@@ -4542,7 +4542,8 @@ mod tests {
         assert_eq!(close_restart, (true, true));
         manager.start();
         wait("independent A and B demand served", || {
-            fake.video_starts.load(Ordering::SeqCst) >= start_count + 2
+            let running = lock(&fake.running);
+            running.get("A") == Some(&Rails::VIDEO) && running.get("B") == Some(&Rails::VIDEO)
         });
         assert_eq!(fake.video_starts.load(Ordering::SeqCst), start_count + 2);
         assert_eq!(manager.status("A").consumers, vec![tag("external-a")]);
@@ -4550,10 +4551,6 @@ mod tests {
             manager.status("B").consumers,
             vec![tag("external-b"), owner_b]
         );
-        let running = lock(&fake.running);
-        assert_eq!(running.get("A"), Some(&Rails::VIDEO));
-        assert_eq!(running.get("B"), Some(&Rails::VIDEO));
-        drop(running);
         drop(external);
         drop(independent);
         manager.shutdown();
