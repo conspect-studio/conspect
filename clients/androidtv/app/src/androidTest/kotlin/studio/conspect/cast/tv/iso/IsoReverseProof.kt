@@ -24,7 +24,7 @@ internal class IsoReverseProof {
     private lateinit var decoded: String
     @Volatile private var measuring = false
 
-    // The drain thread alone writes these fields. Publish one immutable observation through the latch.
+    // The consumer thread alone writes these fields. Publish one immutable observation through the latch.
     private var count = 0
     private var firstSensor = 0L
     private var firstWall = 0L
