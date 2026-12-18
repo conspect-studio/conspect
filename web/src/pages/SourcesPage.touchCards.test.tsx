@@ -107,6 +107,9 @@ describe('Sources touch cards', () => {
 
   it('deletes through the original resource mutation after confirmation', async () => {
     let deleted = false;
+    server.use(http.get('*/api/v1/audio-routing', () => HttpResponse.json({
+      configured: false, routing: null, selectable_tracks: ['prog'],
+    }, { headers: { ETag: '"1"' } })));
     server.use(http.delete('*/api/v1/sources/camera', ({ request }) => {
       expect(request.headers.get('If-Match')).toBe('"7"');
       deleted = true;
@@ -118,6 +121,7 @@ describe('Sources touch cards', () => {
     await userEvent.click(within(card).getByRole('button', { name: 'Delete source: Studio camera' }));
     expect(deleted).toBe(false);
     const dialog = await screen.findByRole('dialog', { name: 'Delete this resource?' });
+    await waitFor(() => { expect(within(dialog).getByRole('button', { name: 'Delete' })).toBeEnabled(); });
     await userEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
     await waitFor(() => { expect(deleted).toBe(true); });
   });
