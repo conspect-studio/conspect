@@ -20,10 +20,20 @@ Codes describe the observed failure, not an inferred cause. In particular
 is distinct from a local refresh failure. Worker detail refines coordinator
 or B denials only. No paid-window, authority or delivery proof follows from a code.
 
+At the decoded-frame callback, `decoded_a_expired` and `decoded_b_expired`
+mean grant fence expiry (wall or monotonic), not necessarily booking expiry.
+`decoded_capacity` means a track name or count limit. A denial can also mean
+clock rollback or unhealthy state. For B denial only, if exactly one of the
+control or B workers has reported a failure at the callback, its existing
+code identifies that observation, not proven causality. Otherwise the code
+identifies only the denied receiver. `decoded_callback` covers other errors.
+Older consumers must treat unfamiliar codes as unclassified failures.
+
 ```text
 b_after_expiry b_continuity b_extension b_grant_denied b_metadata b_refresh
 b_refused b_root beyond_paid_boundary booking booking_expired booking_window
 bootstrap control_denied deadline decode_advancement decode_input decode_metadata
+decoded_a_denied decoded_a_expired decoded_b_denied decoded_b_expired decoded_capacity
 decoded_callback decrypt decrypt_denied denial_failed durable_deny epoch_admission
 epoch_grant epoch_journal exhaustion expiry_denial extension extension_json
 extension_late extension_rejected extension_status extension_transport ffmpeg_failed

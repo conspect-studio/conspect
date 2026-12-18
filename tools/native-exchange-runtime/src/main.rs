@@ -853,7 +853,7 @@ fn connected(
                     last_media[i][track] = Some(captured + pts);
                     if let Some((start, end)) = receiver
                         .decoded(&f.name, captured + pts, now(), output)
-                        .map_err(|_| "decoded callback")?
+                        .map_err(|error| failure::decoded_failure(i, &error))?
                     {
                         if scenario == "credit-cutoff" && i == 0 && end > state.booking_expiry()? {
                             return Err("decoded media beyond paid boundary");
