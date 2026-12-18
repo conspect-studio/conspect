@@ -221,10 +221,10 @@ PY
     ''|*[!0-9]*) kill -KILL "${pid}" 2>/dev/null || true
              echo "  FAIL: observer produced no measurement (${took})"; return 1 ;;
   esac
-  set +e
-  wait "${pid}"
-  rc=$?
-  set -e
+  # Capture the expected nonzero child status without changing the caller's
+  # errexit setting. Otherwise a later return 3 exits before the retry (#902).
+  rc=0
+  wait "${pid}" || rc=$?
   local want=$([ "${mode}" = stop ] && echo 0 || echo 1)
   # #350: the watchdog's own monotonic clock, read inside the binary:
   # decision (first arm) -> deadline fired. This is the bound the design

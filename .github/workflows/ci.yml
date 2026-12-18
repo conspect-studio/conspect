@@ -1588,6 +1588,7 @@ jobs:
           CHAOS_MAX_WAKE_LATE_MS: "200"
         run: |
           set -euo pipefail
+          python3 scripts/test_chaos_bounded_exit.py
           cargo build --locked --release -p multiview-cli --features apple,_chaos-test-seams
           bash scripts/chaos-bounded-exit.sh target/release/multiview 10 both
       - name: Release bundle check (apple preset, deploy/macos-bundle.sh, ad-hoc signed)
