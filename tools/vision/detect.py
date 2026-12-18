@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from pathlib import Path
 import time
 from typing import Any
@@ -44,7 +45,7 @@ def _letterbox(rgb: np.ndarray) -> tuple[np.ndarray, float, tuple[int, int]]:
     if not h or not w:
         raise ValueError("rgb dimensions must be nonzero")
     scale = min(INPUT_SIZE / h, INPUT_SIZE / w)
-    nw, nh = int(w * scale), int(h * scale)
+    nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
     resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
     canvas = np.full((INPUT_SIZE, INPUT_SIZE, 3), 114, dtype=np.uint8)
     canvas[:nh, :nw] = resized
@@ -125,8 +126,11 @@ class Detector:
         model = Path(model_dir) / MODEL_FILENAME
         if not model.is_file():
             raise FileNotFoundError(f"missing {model}; run tools/vision/provision_detect.py")
+        with model.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != MODEL_SHA256:
+                raise ValueError('Unexpected YOLOX weights')
         options = ort.SessionOptions()
-        options.intra_op_num_threads = 2
+        options.intra_op_num_threads = 1
         options.inter_op_num_threads = 1
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         options.enable_mem_pattern = True
@@ -138,13 +142,15 @@ class Detector:
             preload = getattr(ort, "preload_dlls", None)
             if preload:
                 preload()
-            providers = [("CUDAExecutionProvider", {"device_id": device}), "CPUExecutionProvider"]
+            providers = [("CUDAExecutionProvider", {"device_id": device, "gpu_mem_limit": 512 * 1024**2,
+                                                     "cudnn_conv_algo_search": "HEURISTIC"}), "CPUExecutionProvider"]
         self._session = ort.InferenceSession(str(model), sess_options=options, providers=providers)
         active = self._session.get_providers()
         if device is not None and (not active or active[0] != "CUDAExecutionProvider"):
             raise RuntimeError("CUDAExecutionProvider requested but session did not activate CUDA")
         if device is None and (not active or active[0] != "CPUExecutionProvider"):
             raise RuntimeError("CPUExecutionProvider requested but session did not activate CPU")
+        self._session.disable_fallback()
         self.provider = active[0]
         self.model = f"YOLOX-Tiny ONNX ({MODEL_REVISION})"
         self._input_name = self._session.get_inputs()[0].name

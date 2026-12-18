@@ -43,6 +43,23 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.ask('get', source='other', id=saved)['error'], 'missing')
         self.assertEqual(self.ask('search', query='grass', semantic=True)['hits'][0]['id'], saved)
 
+    def test_monitor_save_is_frame_bound_and_searchable(self):
+        latest = dict(epoch='source:run:2', pts_ns='23', utc_ms=123, events=['motion'],
+                      objects=[dict(label='person', track_id=7, score=.89, box=[.1,.2,.7,.8])],
+                      text=[dict(text='Breaking news', score=.92, box=[0,.7,1,.9])])
+        data = dict(actor='a', source='cam', epoch=latest['epoch'], pts_ns='22', utc_ms=123,
+                    options=dict(op='save_fast', profile='news', latest=latest))
+        self.assertEqual(self.service.handle(data, b''), {'error':'expired'})
+        data['pts_ns'] = '23'
+        saved = self.service.handle(data, b'')['id']
+        self.assertEqual(self.service.handle(data, b''), {'error':'expired'})
+        self.assertEqual(self.ask('search', query='breaking')['hits'][0]['id'], saved)
+        self.assertEqual(self.ask('search', query='person', semantic=True)['hits'][0]['id'], saved)
+        self.assertFalse(self.ask('search', source='other')['hits'])
+        record = self.ask('get', id=saved)['record']
+        self.assertEqual(record['objects'][0]['bbox'], [100,200,700,800])
+        self.assertEqual(record['scene']['profile'], 'news')
+
     def test_segment_boundaries_and_clear(self):
         self.ask('inspect', save=True, pts='10')
         self.ask('inspect', save=True, pts='20')

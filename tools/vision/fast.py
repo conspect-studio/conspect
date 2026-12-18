@@ -126,7 +126,7 @@ class Fast:
             if profile == 'sport' and any(o['label'] == 'sports ball' for o in objects):
                 events.append('ball_visible')
         match = bool(phrase and normalized(phrase) in normalized(' '.join(t['text'] for t in text)))
-        latest.update(objects=objects, text=text, events=events,
+        latest.update(objects=objects, text=text, events=events, ocr_skipped=self.reader not in models,
                       alert=match and not (previous and previous['match'] or False))
         fps = 0.0
         if monitor:

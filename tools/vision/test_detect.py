@@ -94,6 +94,7 @@ class DetectorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _decode(np.zeros((1, 12, 85)), 416, 416, 1, 416, 416, 0.25, 0.45)
 
+    @patch("tools.vision.detect.MODEL_SHA256", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
     @patch("tools.vision.detect.ort")
     def test_requested_cuda_fails_closed_if_session_did_not_use_cuda(self, ort):
         ort.get_available_providers.return_value = ["CUDAExecutionProvider", "CPUExecutionProvider"]
