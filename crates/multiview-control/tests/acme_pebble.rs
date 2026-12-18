@@ -59,7 +59,7 @@ fn unique(prefix: &str) -> String {
 }
 
 struct Harness {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     state_dir: PathBuf,
     cf: SharedCf,
     cf_port: u16,
@@ -84,7 +84,7 @@ async fn harness(auth: CfAuth) -> Harness {
     ));
     let resolver = Arc::new(ChallengeResolver::new(source.clone()));
     Harness {
-        _tmp: tmp,
+        tmp,
         state_dir,
         cf,
         cf_port: addr.port(),
@@ -671,7 +671,9 @@ async fn failed_renewal_keeps_the_current_certificate() {
 #[ignore = "needs Pebble; run by the acme-pebble CI job"]
 async fn nonce_rejections_are_retried() {
     use axum::{routing::get, routing::head, Json, Router};
-    use multiview_control::acme::egress::{EgressClient, EgressPolicy, ACME_BODY_CAP};
+    use multiview_control::acme::egress::{
+        EgressClient, EgressPolicy, EgressTimeouts, ACME_BODY_CAP,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let h = harness(CfAuth::Token("tok".into())).await;
@@ -679,7 +681,7 @@ async fn nonce_rejections_are_retried() {
     let client = EgressClient::new(
         EgressPolicy::directory(true),
         Some(&root),
-        Default::default(),
+        EgressTimeouts::default(),
         ACME_BODY_CAP,
     )
     .unwrap();
@@ -716,7 +718,7 @@ async fn nonce_rejections_are_retried() {
         );
     let pki = fixture_pki();
     let addr = serve_https(routes, &pki).await;
-    let bundle = h._tmp.path().join("nonce-roots.pem");
+    let bundle = h.tmp.path().join("nonce-roots.pem");
     std::fs::write(
         &bundle,
         format!(
