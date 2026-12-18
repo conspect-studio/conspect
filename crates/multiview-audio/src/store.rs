@@ -2327,6 +2327,16 @@ mod resync_tests {
 
     const TICK: usize = 1_600;
 
+    // Construct inside the scope body: the worker must see stop before scope
+    // joins it, even when a prefetch or ordering assertion unwinds (#222).
+    struct StopOnExit<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Drop for StopOnExit<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     #[test]
     fn latest_pcm_respects_coverage_reordering_eviction_and_playback() {
         let (format, store) = live_store();
@@ -2483,6 +2493,7 @@ mod resync_tests {
                     Duration::from_secs(20),
                 );
             });
+            let stop_on_exit = StopOnExit(&stop);
             // Delay the consumer while the off-clock writer reaches its bounded lead.
             std::thread::sleep(Duration::from_millis(700));
             let start = std::time::Instant::now();
@@ -2522,7 +2533,7 @@ mod resync_tests {
                     std::thread::sleep(d);
                 }
             }
-            stop.store(true, Ordering::Release);
+            drop(stop_on_exit);
             assert!(
                 audible_ticks >= 98,
                 "must drain the full four-second file, got {audible_ticks} ticks"
@@ -2593,12 +2604,13 @@ mod resync_tests {
             let worker = scope.spawn(|| {
                 paced_publish_loop(next, &store, &stop, Duration::ZERO, Duration::from_secs(20));
             });
+            let stop_on_exit = StopOnExit(&stop);
             let deadline = Instant::now() + Duration::from_secs(2);
             while store.buffered_frames() < capacity && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert_eq!(store.buffered_frames(), capacity);
-            stop.store(true, Ordering::Release);
+            drop(stop_on_exit);
             worker
                 .join()
                 .expect("stop must release paced worker promptly");
@@ -2639,6 +2651,7 @@ mod resync_tests {
                     Duration::from_secs(20),
                 );
             });
+            let stop_on_exit = StopOnExit(&stop);
             // Prime one segment beyond the live cushion before going on-air.
             // The 800 ms fetch remains longer than the 500 ms pacing lead.
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -2664,7 +2677,7 @@ mod resync_tests {
                     gaps += 1;
                 }
             }
-            stop.store(true, Ordering::Release);
+            drop(stop_on_exit);
             assert!(started, "audio never started");
             assert_eq!(gaps, 0, "silent ticks after audio started");
         });
