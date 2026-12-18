@@ -11,6 +11,53 @@ static PANICKED: AtomicBool = AtomicBool::new(false);
 static CONTROL: OnceLock<&'static str> = OnceLock::new();
 
 static B_DENIAL: OnceLock<&'static str> = OnceLock::new();
+static CALLBACK: OnceLock<&'static str> = OnceLock::new();
+
+// Freeze the detail at the failing callback, before teardown can add a
+// different control failure. Never turn a failed fence into a dropped frame.
+pub fn decoded_failure(index: usize, error: &conspect_media_crypto::Error) -> &'static str {
+    if enabled() {
+        let _ = CALLBACK.set(callback_code(
+            index,
+            error,
+            CONTROL.get().copied(),
+            B_DENIAL.get().copied(),
+        ));
+    }
+    "decoded callback"
+}
+
+fn callback_code(
+    index: usize,
+    error: &conspect_media_crypto::Error,
+    control: Option<&str>,
+    b: Option<&str>,
+) -> &'static str {
+    use conspect_media_crypto::Error::{Capacity, Denied, Expired};
+    match (index, error) {
+        (0, Expired) => "decoded_a_expired",
+        (1, Expired) => "decoded_b_expired",
+        (0, Denied) => "decoded_a_denied",
+        (1, Denied) => match (control, b) {
+            (Some(_), None) => classify("control coordinator denied", control),
+            (None, Some(reason)) => b_denial(reason),
+            // Neither worker or both workers reported: don't infer a cause.
+            _ => "decoded_b_denied",
+        },
+        (_, Capacity) => "decoded_capacity",
+        _ => "decoded_callback",
+    }
+}
+
+fn b_denial(reason: &str) -> &'static str {
+    match reason {
+        "refresh" => "b_refresh",
+        "canonical root rejected" => "b_root",
+        "grant metadata rejected" | "grant JSON" | "grant expiry" => "b_metadata",
+        "grant denied" => "b_refused",
+        _ => "b_grant_denied",
+    }
+}
 
 pub(crate) fn record_b(reason: &'static str) {
     if enabled() {
@@ -38,15 +85,12 @@ pub fn outcome(result: std::thread::Result<Result<(), &'static str>>) -> Option<
         return Some("panic");
     }
     let reason = result.ok()?.err()?;
+    if reason == "decoded callback" {
+        return Some(CALLBACK.get().copied().unwrap_or("decoded_callback"));
+    }
     if reason == "receiver B grant denied" {
         if let Some(cause) = B_DENIAL.get() {
-            return Some(match *cause {
-                "refresh" => "b_refresh",
-                "canonical root rejected" => "b_root",
-                "grant metadata rejected" | "grant JSON" | "grant expiry" => "b_metadata",
-                "grant denied" => "b_refused",
-                _ => "b_grant_denied",
-            });
+            return Some(b_denial(cause));
         }
     }
     Some(classify(reason, CONTROL.get().copied()))
@@ -145,6 +189,44 @@ fn classify(reason: &str, control: Option<&str>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_keeps_receiver_and_fence_failure_distinct() {
+        use conspect_media_crypto::Error::{Capacity, Denied, Expired, Invalid};
+        for (i, error, control, b, expected) in [
+            (0, Expired, None, None, "decoded_a_expired"),
+            (
+                1,
+                Expired,
+                Some("permit"),
+                Some("refresh"),
+                "decoded_b_expired",
+            ),
+            (0, Denied, None, Some("refresh"), "decoded_a_denied"),
+            (1, Denied, None, None, "decoded_b_denied"),
+            (1, Denied, None, Some("grant denied"), "b_refused"),
+            (1, Denied, None, Some("refresh"), "b_refresh"),
+            (1, Denied, Some("permit"), None, "permit_closed"),
+            (1, Denied, Some("extension B"), None, "b_extension"),
+            (
+                1,
+                Denied,
+                Some("permit"),
+                Some("refresh"),
+                "decoded_b_denied",
+            ),
+            (0, Capacity, None, None, "decoded_capacity"),
+            (1, Invalid, None, None, "decoded_callback"),
+        ] {
+            let code = callback_code(i, &error, control, b);
+            assert_eq!(code, expected);
+            assert!(include_str!("../FAILURE-V1.md")
+                .split_whitespace()
+                .any(|s| s == code));
+            assert!(format!("native_failure_v1={code}\n").len() <= 64);
+        }
+    }
+
     #[test]
     fn closed_codes_do_not_interpolate_inputs() {
         for (reason, expected) in [

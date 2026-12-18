@@ -1,6 +1,37 @@
 use std::process::Command;
 
 #[test]
+fn callback_failure_detail_is_opt_in_and_scoped_to_the_original_error() {
+    use conspect_media_crypto::Error;
+    use conspect_native_exchange_runtime::failure;
+    if std::env::var_os("NATIVE_TEST_CALLBACK_CHILD").is_some() {
+        let legacy = failure::decoded_failure(0, &Error::Expired);
+        assert_eq!(legacy, "decoded callback");
+        assert_eq!(failure::outcome(Ok(Err(legacy))), Some("decoded_callback"));
+        failure::install();
+        let reason = failure::decoded_failure(1, &Error::Expired);
+        assert_eq!(failure::outcome(Ok(Err(reason))), Some("decoded_b_expired"));
+        assert_eq!(failure::outcome(Ok(Err("private-canary"))), Some("unknown"));
+        assert_eq!(failure::outcome(Ok(Ok(()))), None);
+        return;
+    }
+    let child = Command::new(std::env::current_exe().unwrap())
+        .env("NATIVE_TEST_CALLBACK_CHILD", "1")
+        .args([
+            "--exact",
+            "callback_failure_detail_is_opt_in_and_scoped_to_the_original_error",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(child.status.success());
+    assert!(child.stderr.is_empty());
+    let output = String::from_utf8_lossy(&child.stdout);
+    assert!(output.contains("1 passed"));
+    assert!(!output.contains("private-canary"));
+}
+
+#[test]
 fn closed_failure_line_instead_of_legacy_diagnostics() {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_conspect-native-exchange-runtime"));
     cmd.env("CONSPECT_NATIVE_FAILURE_V1", "1");
