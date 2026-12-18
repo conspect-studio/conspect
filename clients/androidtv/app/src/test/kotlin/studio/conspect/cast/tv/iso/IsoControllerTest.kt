@@ -15,6 +15,7 @@ class IsoControllerTest {
     private val main = ArrayDeque<Runnable>()
     private val timers = ArrayDeque<Runnable>()
     private var free = 200L * 1024 * 1024
+    private var readFails = false
     private var clock = 42L
     private var allowed = true
     private var visible = true
@@ -29,7 +30,7 @@ class IsoControllerTest {
         }
     }
     private val controller by lazy {
-        IsoController({ store }, { free }, { allowed }, { clock }, { disk.add(it) }, { main.add(it) },
+        IsoController({ store }, { check(!readFails); free }, { allowed }, { clock }, { disk.add(it) }, { main.add(it) },
             { timers.add(it) }) { options, started, finished ->
             val session = Session(options, started, finished)
             sessions.add(session)
@@ -193,6 +194,82 @@ class IsoControllerTest {
         drain()
         assertEquals(IsoOutcome.INTERRUPTED, controller.state.outcome)
         assertEquals(store.list().single().id, controller.state.clipId)
+    }
+
+    @Test fun stalledCapacityReadStopsCaptureWithoutQueuingMoreReadsOrClaimingLowSpace() {
+        start()
+        drain()
+        val session = sessions.single()
+        session.started()
+        timers.remove().run()
+        assertEquals(1, disk.size)
+        repeat(2) {
+            clock += 1000
+            assertEquals(1, timers.size)
+            timers.remove().run()
+            assertNull(session.request)
+            assertEquals(1, disk.size)
+        }
+        clock += 1000
+        timers.remove().run()
+        assertEquals(IsoReason.STOPPED, session.request)
+        assertFalse(session.options.isForeground())
+        assertTrue(timers.isEmpty())
+        session.finish()
+        assertTrue(controller.busy)
+        drain()
+        assertEquals(IsoOutcome.INTERRUPTED, controller.state.outcome)
+        assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single().status)
+        assertTrue(timers.isEmpty())
+    }
+
+    @Test fun lateCapacityReplyCannotRenewWatchOrTurnAnInterruptionIntoSuccess() {
+        start()
+        drain()
+        val session = sessions.single()
+        session.started()
+        timers.remove().run()
+        clock += 4000
+        drain()
+        assertEquals(IsoReason.STOPPED, session.request)
+        session.finish()
+        drain()
+        start()
+        drain()
+        timers.remove().run() // expired callback from the prior take
+        assertNull(sessions.last().request)
+        assertTrue(disk.isEmpty())
+        assertEquals(1, timers.size)
+        assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single().status)
+    }
+
+    @Test fun unreadableCapacityDoesNotInventLowSpace() {
+        start()
+        drain()
+        val session = sessions.single()
+        session.started()
+        readFails = true
+        timers.remove().run()
+        drain()
+        assertEquals(IsoReason.STOPPED, session.request)
+        session.finish()
+        drain()
+        assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single().status)
+    }
+
+    @Test fun manualStopWinsAgainstOverdueCapacityRead() {
+        start()
+        drain()
+        val session = sessions.single()
+        session.started()
+        timers.remove().run()
+        controller.stop()
+        clock += 4000
+        timers.remove().run()
+        session.finish()
+        drain()
+        assertTrue(timers.isEmpty())
+        assertEquals(IsoClipStore.Status.COMPLETE, store.list().single().status)
     }
 
     @Test fun spaceMonitorStopsAboveReserveAndReleasesGateAfterFailedReservation() {
