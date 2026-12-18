@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-/** Test-only local borrower. No copies, persistent images, display or transmission. */
+/** Test-only local borrower. Codec inputs stay in memory; no display, persistence or transmission. */
 internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val reader = ImageReader.newInstance(1280, 720, ImageFormat.YUV_420_888, 3)
@@ -44,6 +44,7 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
     private var detachUs = 0L
     private var drained = 0
     private var acceptedAtDrain = 0
+    private var encoder: SecondaryAvcProof? = null
     private val handoff = FrameHandoff<Image>(live, { downstream.post(it) }) { image ->
         if (reverse == null && stalled.count != 0L) {
             // Hold a real image until ten more arrive. An inline consumer would deadlock.
@@ -53,6 +54,7 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
         if (live.acceptingFrames) {
             try {
                 reverse?.accept(image)
+                encoder?.offer(image) { live.acceptingFrames }
             } catch (failure: RuntimeException) {
                 failed.set(true)
                 throw failure
@@ -65,6 +67,10 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
 
     fun begin(): LocalLiveVideo {
         stage(if (reverse == null) "dual-open" else "reverse-open")
+        if (reverse == null) {
+            encoder = SecondaryAvcProof()
+            checkNotNull(encoder).start()
+        }
         reader.setOnImageAvailableListener({ source ->
             try {
                 // Count all deliveries, even queued buffers after stop. Only the open gate counts as live.
@@ -89,11 +95,14 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
         stage(if (reverse == null) "dual-frames" else "reverse-both")
         val initial = accepted.get()
         val deadline = SystemClock.elapsedRealtime() + 15_000
-        while (accepted.get() - initial < 10) {
+        while (accepted.get() - initial < 10 || (reverse == null && checkNotNull(encoder).frames < 5)) {
             check(!failed.get() && live.acceptingFrames && SystemClock.elapsedRealtime() < deadline)
             SystemClock.sleep(50)
         }
-        if (reverse == null) check(drainedWhileStalled.count == 0L && !failed.get())
+        if (reverse == null) {
+            check(drainedWhileStalled.count == 0L && !failed.get())
+            stage("dual-avc")
+        }
     }
 
     fun detach() {
@@ -162,7 +171,7 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
                 check(lastUs <= clip.durationUs)
                 checkQuiet()
                 instrumentation.sendStatus(2, Bundle().apply {
-                    putString("iso_dual", "$acceptedAtDrain,$drained,${raw.get()},$detachUs,$count,$lastUs")
+                    putString("iso_dual", "$acceptedAtDrain,$drained,${raw.get()},$detachUs,$count,$lastUs,${checkNotNull(encoder).frames}")
                 })
             } finally {
                 decoder.release()
@@ -227,7 +236,7 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
         consumer.quitSafely()
         consumer.join(6000)
         check(!thread.isAlive && !consumer.isAlive)
-        reader.close()
+        try { encoder?.close() } finally { reader.close() }
         check(!failed.get())
     }
 }
