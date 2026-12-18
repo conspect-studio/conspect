@@ -174,15 +174,32 @@ pub(crate) fn parse_media_playlist(text: &str) -> Result<OriginPlaylist, Unsuppo
     }
     let mut target_duration = 0.0_f64;
     let mut seq = 0_u64;
+    let mut sequence_seen = false;
     let mut duration: Option<f64> = None;
     let mut pending_segment = false;
     let mut discontinuity = false;
     let mut segments = Vec::new();
     for line in lines {
+        // Match complete tag names, not future extensions with the same prefix.
+        let tag = line.split([':', ' ', '\t']).next().unwrap_or_default();
         if let Some(v) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
             target_duration = v.trim().parse().unwrap_or(0.0);
-        } else if let Some(v) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
-            seq = v.trim().parse().unwrap_or(0);
+        } else if tag == "#EXT-X-MEDIA-SEQUENCE" {
+            // Only an omitted tag defaults to zero. Never alias an invalid
+            // sequence to an earlier segment (also the implicit IV in HLS).
+            let invalid = Unsupported::Feature("EXT-X-MEDIA-SEQUENCE");
+            let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") else {
+                return Err(invalid);
+            };
+            if sequence_seen
+                || !segments.is_empty()
+                || value.len() > 20
+                || !value.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(invalid);
+            }
+            seq = value.parse().map_err(|_| invalid)?;
+            sequence_seen = true;
         } else if let Some(v) = line.strip_prefix("#EXTINF:") {
             if pending_segment {
                 return Err(Unsupported::Feature("incomplete media snapshot"));
@@ -202,8 +219,10 @@ pub(crate) fn parse_media_playlist(text: &str) -> Result<OriginPlaylist, Unsuppo
             return Err(Unsupported::Feature("EXT-X-MAP"));
         } else if line.starts_with("#EXT-X-BYTERANGE") {
             return Err(Unsupported::Feature("EXT-X-BYTERANGE"));
-        } else if let Some(attrs) = line.strip_prefix("#EXT-X-KEY:") {
-            if !attrs.contains("METHOD=NONE") {
+        } else if tag == "#EXT-X-KEY" {
+            // RFC 8216 §4.3.2.4 forbids other attributes for METHOD=NONE.
+            // A key URI containing this substring does not mean clear media.
+            if line != "#EXT-X-KEY:METHOD=NONE" {
                 return Err(Unsupported::Feature("EXT-X-KEY"));
             }
         } else if !line.starts_with('#') {
@@ -214,7 +233,10 @@ pub(crate) fn parse_media_playlist(text: &str) -> Result<OriginPlaylist, Unsuppo
                 discontinuity: std::mem::take(&mut discontinuity),
                 uri: line.to_owned(),
             });
-            seq = seq.saturating_add(1);
+            // Schedule must be able to represent the next unseen sequence.
+            seq = seq
+                .checked_add(1)
+                .ok_or(Unsupported::Feature("EXT-X-MEDIA-SEQUENCE"))?;
         }
     }
     if segments.is_empty() || pending_segment {
@@ -1195,7 +1217,10 @@ impl Schedule {
             segments.get(edge).map_or(0, |s| s.seq)
         });
         let window = u64::try_from(WINDOW).unwrap_or(u64::MAX);
-        if segments.last().is_some_and(|s| s.seq + window < start) {
+        if segments
+            .last()
+            .is_some_and(|s| s.seq.saturating_add(window) < start)
+        {
             return None;
         }
         let mut lost = 0;
@@ -2347,6 +2372,75 @@ mod tests {
             parse_media_playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8\n"),
             Err(Unsupported::Master)
         );
+    }
+
+    #[test]
+    fn only_a_standalone_none_key_declares_clear_media() {
+        for tag in [
+            "#EXT-X-KEY",
+            "#EXT-X-KEY :METHOD=NONE",
+            "#EXT-X-KEY:",
+            "#EXT-X-KEY:METHOD=NONEOTHER",
+            "#EXT-X-KEY:NOTMETHOD=NONE",
+            "#EXT-X-KEY:METHOD=\"NONE\"",
+            "#EXT-X-KEY:METHOD=NONE,METHOD=NONE",
+            "#EXT-X-KEY:METHOD=AES-128,METHOD=NONE",
+            "#EXT-X-KEY:METHOD=NONE,IV=0x01",
+            "#EXT-X-KEY:METHOD=NONE,KEYFORMAT=\"identity\"",
+            "#EXT-X-KEY:METHOD=NONE,URI=\"broken",
+            "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key?METHOD=NONE\"",
+            "#EXT-X-KEY:URI=\"key,METHOD=NONE\"",
+        ] {
+            let text = format!("#EXTM3U\n#EXTINF:1,\na.ts\n{tag}\n#EXTINF:1,\nb.ts\n");
+            assert_eq!(
+                parse_media_playlist(&text),
+                Err(Unsupported::Feature("EXT-X-KEY")),
+                "{tag}"
+            );
+        }
+        let clear = "#EXTM3U\r\n#EXT-X-KEY:METHOD=NONE\r\n#EXTINF:1,\r\na.ts\r\n";
+        assert_eq!(parse_media_playlist(clear).unwrap().segments.len(), 1);
+        assert!(parse_media_playlist(
+            "#EXTM3U\n#EXT-X-KEY-INFO:vendor\n#EXT-X-MEDIA-SEQUENCE-INFO:vendor\na.ts\n"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn sequence_is_unambiguous_and_has_a_representable_successor() {
+        let field = "#EXT-X-MEDIA-SEQUENCE:";
+        for value in [
+            "",
+            "-1",
+            "+1",
+            "1.0",
+            "000000000000000000001",
+            "18446744073709551616",
+            "18446744073709551615",
+            "1\n#EXT-X-MEDIA-SEQUENCE:2",
+            "1\na.ts\n#EXT-X-MEDIA-SEQUENCE:2",
+        ] {
+            let text = format!("#EXTM3U\n{field}{value}\n#EXTINF:1,\nb.ts\n");
+            assert_eq!(
+                parse_media_playlist(&text),
+                Err(Unsupported::Feature("EXT-X-MEDIA-SEQUENCE"))
+            );
+        }
+        let late = format!("#EXTM3U\na.ts\n{field}1\nb.ts\n");
+        assert!(parse_media_playlist(&late).is_err());
+        let high = format!("#EXTM3U\n{field}{}\na.ts\n", u64::MAX - 1);
+        assert!(parse_media_playlist(&format!("{high}b.ts\n")).is_err());
+        let mut schedule = Schedule::default();
+        assert_eq!(
+            schedule.absorb(parse_media_playlist(&high).unwrap()),
+            Some(0)
+        );
+        assert_eq!(schedule.next_seq, Some(u64::MAX));
+        assert_eq!(
+            schedule.absorb(parse_media_playlist(&high).unwrap()),
+            Some(0)
+        );
+        assert_eq!(schedule.queued.len(), 1);
     }
 
     #[test]
