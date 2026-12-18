@@ -8,13 +8,21 @@ import android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
 import android.media.MediaFormat
 import studio.conspect.cast.tv.iso.camera.copyPlane
 
-/** Synthetic AVD capacity probe, not a negotiated sender. Discard every encoded buffer. */
+/** Synthetic AVD capacity probe, not a negotiated sender. Decode locally, never transmit. */
 internal class SecondaryAvcProof : AutoCloseable {
     private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
     private val info = MediaCodec.BufferInfo()
     private var originNs: Long? = null
     private var previousUs = -1L
     private var key = false
+    private var decoder: MediaCodec? = null
+    private val decodedInfo = MediaCodec.BufferInfo()
+    private val pending = java.util.ArrayDeque<Long>()
+    private var firstDecoded = -1L
+    @Volatile var decodedSpanUs = 0L
+        private set
+    @Volatile var decodedFrames = 0
+        private set
     @Volatile var frames = 0
         private set
 
@@ -30,9 +38,9 @@ internal class SecondaryAvcProof : AutoCloseable {
         codec.start()
     }
 
-    // Consumer thread only. No waits for input or output; the camera drain stays independent.
+    // Consumer thread only. Encoder input and output never wait; the camera drain stays independent.
     fun offer(image: Image, active: () -> Boolean) {
-        drain()
+        drain(active)
         val index = codec.dequeueInputBuffer(0)
         if (index < 0) return
         val target = checkNotNull(codec.getInputImage(index))
@@ -51,24 +59,45 @@ internal class SecondaryAvcProof : AutoCloseable {
         val first = originNs ?: image.timestamp.also { originNs = it }
         // If stopped, release the held input with the codec at shutdown, never enqueue it.
         if (active()) codec.queueInputBuffer(index, 0, 1280 * 720 * 3 / 2, (image.timestamp - first) / 1000, 0)
-        drain()
+        drain(active)
     }
 
-    private fun drain() {
+    private fun drain(active: () -> Boolean) {
+        decoder?.let(::receive)
         repeat(16) {
             val index = codec.dequeueOutputBuffer(info, 0)
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                check(codec.outputFormat.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_VIDEO_AVC)
+                val format = codec.outputFormat
+                check(format.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_VIDEO_AVC && decoder == null)
+                format.setInteger(MediaFormat.KEY_COLOR_FORMAT, COLOR_FormatYUV420Flexible)
+                val receiver = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                decoder = receiver
+                receiver.configure(format, null, null, 0)
+                receiver.start()
                 return@repeat
             }
             if (index < 0) return
             try {
                 if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
-                    check(checkNotNull(codec.getOutputBuffer(index)).remaining() >= info.size)
+                    val bytes = checkNotNull(codec.getOutputBuffer(index))
+                    check(bytes.remaining() == info.size)
                     if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0) key = true
                     check(key && info.presentationTimeUs > previousUs)
                     previousUs = info.presentationTimeUs
                     frames++
+                    if (!active()) return
+                    val receiver = checkNotNull(decoder)
+                    receive(receiver)
+                    // Do not queue unbounded data or drop reference frames to make the proof pass.
+                    check(pending.size < 32)
+                    // Allow bounded decoder startup on the test consumer, never on the camera drain.
+                    val slot = receiver.dequeueInputBuffer(100_000)
+                    check(slot >= 0)
+                    checkNotNull(receiver.getInputBuffer(slot)).put(bytes)
+                    if (!active()) return
+                    receiver.queueInputBuffer(slot, 0, info.size, previousUs, 0)
+                    pending.addLast(previousUs)
+                    receive(receiver)
                 }
             } finally {
                 codec.releaseOutputBuffer(index, false)
@@ -76,5 +105,35 @@ internal class SecondaryAvcProof : AutoCloseable {
         }
     }
 
-    override fun close() = codec.release()
+    private fun receive(receiver: MediaCodec) {
+        repeat(16) {
+            val index = receiver.dequeueOutputBuffer(decodedInfo, 0)
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) return@repeat
+            if (index < 0) return
+            try {
+                if (decodedInfo.size == 0) return@repeat
+                val pts = decodedInfo.presentationTimeUs
+                check(pts == pending.removeFirst()) // no B-frames in this local probe
+                checkNotNull(receiver.getOutputImage(index)).use { picture ->
+                    val crop = picture.cropRect
+                    check(crop.width() == 1280 && crop.height() == 720)
+                    val y = picture.planes.first()
+                    val data = y.buffer
+                    check((1..7).any { row -> (1..7).any { col ->
+                        val at = (crop.top + row * 90) * y.rowStride + (crop.left + col * 160) * y.pixelStride
+                        (data.get(data.position() + at).toInt() and 255) > 32
+                    } })
+                }
+                if (firstDecoded < 0) firstDecoded = pts
+                decodedSpanUs = pts - firstDecoded
+                decodedFrames++
+            } finally {
+                receiver.releaseOutputBuffer(index, false)
+            }
+        }
+    }
+
+    override fun close() {
+        try { decoder?.release() } finally { codec.release() }
+    }
 }

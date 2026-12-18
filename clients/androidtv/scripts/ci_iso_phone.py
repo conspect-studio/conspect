@@ -130,17 +130,19 @@ def parse_dual_results(output: str) -> dict:
             raise cc.fail('missing or out-of-order dual steps')
         take, = parse_takes(output, False, ['DUAL_DETACHED'], len(stages) + 1)
         records = re.findall(r'^INSTRUMENTATION_STATUS: iso_dual=([^\r\n]*)', output, re.M)
-        if len(records) != 1 or not re.fullmatch(r'[0-9]{1,10}(?:,[0-9]{1,10}){6}', records[0]):
+        if len(records) != 1 or not re.fullmatch(r'[0-9]{1,10}(?:,[0-9]{1,10}){8}', records[0]):
             raise cc.fail('missing dual counters')
-        accepted, drained, final, detach_us, decoded, late_us, avc = map(int, records[0].split(','))
+        accepted, drained, final, detach_us, decoded, late_us, avc, pictures, span = map(int, records[0].split(','))
         if not (5 <= avc <= accepted and 10 <= accepted <= drained == final and decoded >= 2 and detach_us > 0
+                and 3 <= pictures <= avc and 100_000 <= span <= detach_us
                 and detach_us + 1_000_000 <= late_us <= take['duration_us']):
             raise cc.fail('unconfirmed local continuation or live stop')
     except es.Fail as exc:
         last = next((stage for stage in reversed(stages) if stage in DUAL_STAGES), 'preflight')
         raise cc.fail(f'ISO dual failed at {last}: {exc}') from None
     return dict(stages=stages, take=take, accepted_frames=accepted, drained_frames=drained, final_frames=final,
-                detach_bound_us=detach_us, decoded_after_detach=decoded, last_decoded_us=late_us, secondary_avc_frames=avc)
+                detach_bound_us=detach_us, decoded_after_detach=decoded, last_decoded_us=late_us, secondary_avc_frames=avc,
+                secondary_decoded_frames=pictures, secondary_span_us=span)
 
 
 REVERSE_STAGES = ['reverse-open', 'reverse-both', 'reverse-finalize', 'reverse-decode', 'reverse-live',
@@ -279,7 +281,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
             proof = {'dual': instrument_dual(device)} if dual else {'reverse': instrument_reverse(device)}
             return dict(**proof, debug_sha256=debug_sha, test_sha256=test_sha,
                         profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
-                        limits='Synthetic phone camera to silent private MP4 and local YUV; dual mode discards secondary AVC. '
+                        limits='Synthetic phone camera to silent private MP4 and local YUV; dual mode decodes AVC in memory. '
                                'No network, receiver, microphone, preview, physical device or live sharing proof.')
         result = dict(takes=instrument(device, audio), debug_sha256=debug_sha, test_sha256=test_sha,
                       profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
