@@ -173,6 +173,7 @@ async fn start(network: &str) -> Door {
         multiview_control::LiveSourceCapability::synthetic_only(),
         None,
         None,
+        None,
         #[cfg(feature = "moq-output")]
         None,
         #[cfg(feature = "moq-output")]

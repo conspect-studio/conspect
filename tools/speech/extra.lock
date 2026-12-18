@@ -1,0 +1,2 @@
+# Linux x86-64, CPython 3.13. Install alongside ../vision/gpu.lock.
+kaldi-native-fbank==1.24.0 --hash=sha256:b25170a262ef8ad7b44becad69d0f7971894f18e2fc56774a6a47e014b3a6ba8

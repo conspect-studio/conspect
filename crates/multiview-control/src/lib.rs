@@ -108,6 +108,7 @@ pub mod salvo_store;
 /// guard across an HTTP/1 upgrade (so a live WebSocket keeps its population-cap slot)
 /// and drains the connection when serve shuts down.
 mod serve_stream;
+pub mod speech;
 pub mod state;
 pub mod support_bundle;
 pub mod support_store;

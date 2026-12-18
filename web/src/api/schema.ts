@@ -3366,6 +3366,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/speech/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start or inspect a private rolling transcript, or manage consented per-source speaker profiles. */
+        post: operations["speech_request"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/support/bundle": {
         parameters: {
             query?: never;
@@ -10357,6 +10374,15 @@ export interface components {
         SourceWallClockDoc: {
             /** @description `use` (rebase when Trusted) or `discard` (reclock-to-house). */
             use?: components["schemas"]["WallClockUseDoc"];
+        };
+        /** @enum {string} */
+        SpeechOp: "start" | "stop" | "status" | "list" | "enroll" | "forget";
+        SpeechRequest: {
+            consent?: boolean | null;
+            name?: string | null;
+            op: components["schemas"]["SpeechOp"];
+            /** @description Enrollment only. Standard base64, mono 16 kHz signed PCM16 little endian, 5–15 seconds. */
+            pcm?: string | null;
         };
         /**
          * @description `OpenAPI` mirror of [`multiview_core::stream::StabilityTier`].
@@ -22357,6 +22383,75 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Problem"];
                 };
+            };
+        };
+    };
+    speech_request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Source ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpeechRequest"];
+            };
+        };
+        responses: {
+            /** @description Current rolling transcript or speaker inventory */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": Record<string, never>;
+                };
+            };
+            /** @description Invalid sample */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not authorized */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown source */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Source changed or speaker conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Speech busy */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Speech unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

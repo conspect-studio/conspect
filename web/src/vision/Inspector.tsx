@@ -281,7 +281,7 @@ export function Inspector({
           }}
           disabled={locked || !validLabels}
         >
-          {busy && !watching ? <Trans>Inspecting…</Trans> : <Trans>Inspect frame</Trans>}
+          {busy && !watching ? <Trans>Inspecting in depth…</Trans> : <Trans>Inspect in depth · slow</Trans>}
         </Button>
         {frame && (
           <Button
@@ -441,7 +441,7 @@ export function Inspector({
       <section className="rounded-lg border bg-card p-4">
         <div className="space-y-3">
           <h2 className="text-lg font-semibold">
-            <Trans>Watch</Trans> · <bdi>{source}</bdi>
+            <Trans>Browser Watch · slow CPU</Trans> · <bdi>{source}</bdi>
           </h2>
           {watching ? (
             <span><Trans>Alert phrase (optional)</Trans>: <bdi>{phrase || "—"}</bdi></span>
