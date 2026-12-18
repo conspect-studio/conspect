@@ -58,7 +58,7 @@ fn classify(reason: &str, control: Option<&str>) -> &'static str {
         "private parent rejected" | "private file boundary rejected" | "private file unavailable" | "private JSON invalid" => "private_input",
         "private workdir" | "private workdir mode" | "durable state directory" | "private durable state required" => "private_state",
         "CA" | "TLS CA" => "tls_ca",
-        "credential rejected" | "bootstrap schema rejected" | "required text missing" | "opaque id rejected" | "origin rejected" | "random unavailable" | "clock invalid" => "bootstrap",
+        "storyId" | "credential rejected" | "bootstrap schema rejected" | "required text missing" | "opaque id rejected" | "origin rejected" | "random unavailable" | "clock invalid" => "bootstrap",
         "profile cause rejected" | "profile detail rejected" | "profile extension reserve rejected" | "profile funding must be decimal text" | "profile funding pair rejected" | "profile funding rejected" | "profile integer rejected" | "profile name rejected" | "profile window rejected" | "credit-cutoff requires funded-expiry profile exclusively" => "profile",
         "HTTP transport rejected" => "http_transport",
         "HTTP status rejected" => "http_status",
@@ -175,6 +175,7 @@ mod tests {
             "b_extension"
         );
         assert_eq!(outcome(Err(Box::new("private panic"))), Some("panic"));
+        assert_eq!(outcome(Ok(Err("storyId"))), Some("bootstrap"));
         assert_eq!(outcome(Ok(Ok(()))), None);
     }
 }
