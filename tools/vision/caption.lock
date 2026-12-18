@@ -1,0 +1,9 @@
+# Use pip's --require-hashes mode only after a platform-specific lock update.
+# This source list freezes direct versions; wheel hashes are required before use.
+numpy==2.2.6
+Pillow==12.2.0
+opencv-python-headless==4.12.0.88
+onnxruntime-gpu==1.23.2
+tokenizers==0.22.1
+safetensors==0.7.0
+huggingface-hub==0.36.0

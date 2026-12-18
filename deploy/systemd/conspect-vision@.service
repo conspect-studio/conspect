@@ -1,0 +1,50 @@
+[Unit]
+Description=Conspect Vision GPU worker (%i)
+After=conspect-vision.service
+Requires=conspect-vision.service
+PartOf=conspect-vision.service
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=operations
+Group=operations
+WorkingDirectory=/opt/conspect-vision-gpu/current
+Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+EnvironmentFile=/etc/conspect-vision-gpu/%i.conf
+ExecStart=/opt/conspect-vision-gpu/current/venv/bin/python -B -s tools/vision/fast.py --models /opt/conspect-vision-gpu/current/models --socket /run/conspect-vision/%i.sock $WORKER_OPTIONS
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=5
+Nice=15
+CPUWeight=10
+CPUQuota=180%
+MemoryHigh=3G
+MemoryMax=4G
+TasksMax=64
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+DevicePolicy=closed
+DeviceAllow=/dev/nvidiactl rw
+DeviceAllow=/dev/nvidia-uvm rw
+# Add only the chosen GPU device node in the installation drop-in.
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/conspect-vision
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+LockPersonality=yes
+InaccessiblePaths=-/etc/conspect -/var/lib/conspect-vision
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

@@ -31463,6 +31463,11 @@
         "type": "string",
         "enum": [
           "inspect",
+          "fast",
+          "monitor_start",
+          "monitor_stop",
+          "monitor_status",
+          "monitor_save",
           "save",
           "search",
           "get",
@@ -31516,6 +31521,24 @@
           },
           "op": {
             "$ref": "#/components/schemas/VisionOp"
+          },
+          "phrase": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pts_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "query": {
             "type": "string"

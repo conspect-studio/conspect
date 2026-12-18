@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { createApiClient } from '../api/client';
 import type { components } from '../api/types';
 
-const coord = z.number().min(0).max(1000);
+const coord = z.number().min(0).max(1);
 const box = z.array(coord).length(4);
 const strings = z.record(z.string(), z.string());
 const record = z.object({
@@ -43,6 +43,65 @@ export type Hit = z.infer<typeof hit>;
 export type Detail = z.infer<typeof detail>;
 export type Moment = z.infer<typeof moment>;
 
+const fastProfile = z.enum(['live', 'news', 'sport', 'people', 'compliance', 'describe']);
+const fastResult = z.object({
+  source: z.string(),
+  active: z.boolean(),
+  profile: fastProfile.default('live'),
+  phrase: z.string().nullish().transform(s => s ?? ''),
+  latest: z.object({
+    pts_ns: z.string().regex(/^-?\d+$/u),
+    epoch: z.string(),
+    utc_ms: z.int(),
+    objects: z.array(z.object({ label: z.string(), score: z.number(), box: z.tuple([coord, coord, coord, coord]), track_id: z.number().optional() })),
+    people_masks: z.array(z.array(coord)).optional(),
+    text: z.array(z.object({ text: z.string(), score: z.number(), box: z.tuple([coord, coord, coord, coord]) })),
+    events: z.array(z.string()),
+    alert: z.boolean(),
+    description: z.string().optional(),
+  }).optional(),
+  diagnostics: z.object({
+    model: z.string(), provider: z.string(), device: z.string(), vram_mb: z.number().optional(),
+    p50_ms: z.number(), p95_ms: z.number(), fps: z.number(), dropped: z.number(), warm: z.boolean(), fallback: z.boolean(),
+  }).partial().optional(),
+  jpeg: z.union([z.string(), z.instanceof(Blob)]).optional(),
+});
+export type FastProfile = z.infer<typeof fastProfile>;
+export type FastResult = z.infer<typeof fastResult>;
+async function fastRequest(source: string, body: components['schemas']['VisionRequest'], signal: AbortSignal, onFrame: (jpeg: Blob) => void = () => undefined): Promise<FastResult> {
+  const { response } = await createApiClient().POST('/api/v1/vision/{id}', {
+    params: { path: { id: source } }, body, signal, cache: 'no-store',
+    headers: { Accept: body.op === 'fast' ? inspectionFormat : 'application/json' },
+    parseAs: 'stream',
+  });
+  if (!response.ok) throw new VisionError(response.status);
+  const expected = fastResult.extend({ source: z.literal(source) });
+  const type = response.headers.get('content-type')?.split(';')[0];
+  if (type === 'application/json') return expected.parse(await response.json());
+  if (type !== inspectionFormat || !response.body) throw new VisionError(503);
+  const { jpeg, result } = await readInspection(response.body, onFrame);
+  if (!result || typeof result !== 'object') throw new VisionError(503);
+  if ('status' in result && typeof result.status === 'number') throw new VisionError(result.status);
+  return expected.parse({ ...result, jpeg });
+}
+
+export function fastInspect(source: string, profile: FastProfile, phrase: string, signal: AbortSignal, onFrame?: (jpeg: Blob) => void): Promise<FastResult> {
+  return fastRequest(source, { op: 'fast', profile, ...(phrase.trim() ? { phrase: phrase.trim() } : {}) }, signal, onFrame);
+}
+
+export function monitorStart(source: string, profile: FastProfile, phrase: string, signal: AbortSignal): Promise<FastResult> {
+  return fastRequest(source, { op: 'monitor_start', profile, ...(phrase.trim() ? { phrase: phrase.trim() } : {}) }, signal);
+}
+export function monitorStop(source: string, signal: AbortSignal): Promise<FastResult> {
+  return fastRequest(source, { op: 'monitor_stop' }, signal);
+}
+export function monitorStatus(source: string, signal: AbortSignal): Promise<FastResult> {
+  return fastRequest(source, { op: 'monitor_status' }, signal);
+}
+export async function monitorSave(source: string, epoch: string, pts_ns: string, signal: AbortSignal): Promise<number> {
+  return z.object({ source: z.literal(source), id: z.int() }).parse(await request(source, { op: 'monitor_save', epoch, pts_ns }, signal)).id;
+}
+
 export class VisionError extends Error {
   constructor(readonly status: number) {
     super(`Vision: ${String(status)}`);
@@ -55,10 +114,7 @@ async function request(
   signal: AbortSignal,
 ): Promise<unknown> {
   const { data, response } = await createApiClient().POST('/api/v1/vision/{id}', {
-    params: { path: { id: source } },
-    body,
-    signal,
-    cache: 'no-store',
+    params: { path: { id: source } }, body, signal, cache: 'no-store',
   });
   if (!response.ok) throw new VisionError(response.status);
   z.object({ source: z.literal(source) }).parse(data);

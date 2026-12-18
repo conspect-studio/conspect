@@ -18,6 +18,22 @@ else:
     from store import Store
 
 
+def monitor_record(profile, latest):
+    """Use the existing searchable observation schema, not a second history database."""
+    def geometry(entry):
+        return dict(score=entry['score'], bbox=[round(x * 1000) for x in entry['box']])
+
+    objects = [dict(id=i, name=obj['label'], mask=[], attributes={'track': str(obj['track_id'])},
+                    **geometry(obj)) for i, obj in enumerate(latest['objects'], 1)]
+    text = [dict(string=line['text'], **geometry(line)) for line in latest['text']]
+    events = latest['events']
+    summary = '; '.join([f'Live monitor: {profile}', *events, *(s['string'] for s in text),
+                        *(o['name'] for o in objects)])
+    return dict(scene={'profile': profile}, events=events, objects=objects, text=text,
+                classification=None, relations=[], summary=summary[:4000],
+                ocr_skipped=latest.get('ocr_skipped', False))
+
+
 class Service:
     def __init__(self, models, store):
         self.models = models
@@ -73,6 +89,13 @@ class Service:
                 self.pending.popitem(last=False)
             self.pending[token] = (time.monotonic() + 300, actor, item)
             return dict(item, token=token, id=None)
+        if op == 'save_fast':
+            latest = options['latest']
+            if (jpeg or any(latest[k] != data[k] for k in ('epoch', 'pts_ns', 'utc_ms')) or
+                    self.store.contains(source, data['epoch'], data['pts_ns'])):
+                return {'error': 'expired'}
+            record = monitor_record(options['profile'], latest)
+            return dict(source=source, id=self.save(dict(data, record=record), actor))
         if op == 'save':
             token = options['token']
             found = self.pending.get(token)
@@ -122,9 +145,11 @@ class Handler(socketserver.StreamRequestHandler):
         signal.alarm(45)
         try:
             n, size = struct.unpack('!II', self.rfile.read(8))
-            if n > 16384 or size > 4 * 1024 * 1024:
+            if n > 131072 or size > 4 * 1024 * 1024:
                 return
             metadata = json.loads(self.rfile.read(n))
+            if n > 16384 and (size or metadata['options']['op'] != 'save_fast'):
+                return
             image = self.rfile.read(size)
             if len(image) != size:
                 return
