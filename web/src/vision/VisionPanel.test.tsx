@@ -4,7 +4,7 @@ import { renderWithProviders } from '../test/render';
 import { VisionPanel } from './VisionPanel';
 import { inspect } from './api';
 
-vi.mock('./api', () => ({ inspect: vi.fn(), saveInspection: vi.fn(), searchMetadata: vi.fn(), getMetadata: vi.fn(), clearMetadata: vi.fn() }));
+vi.mock('./api', () => ({ inspect: vi.fn(), saveInspection: vi.fn(), searchMetadata: vi.fn(), getMetadata: vi.fn(), clearMetadata: vi.fn(), fastInspect: vi.fn(), monitorSave: vi.fn(), monitorStart: vi.fn(), monitorStatus: vi.fn().mockResolvedValue({ source: 'au-abc-news', active: false, profile: 'live', phrase: '' }), monitorStop: vi.fn() }));
 
 it('offers one inspection action, sends one request, and announces progress before the result', async () => {
   let fail: (reason: Error) => void = () => { throw new Error('Request not started'); };
@@ -17,7 +17,7 @@ it('offers one inspection action, sends one request, and announces progress befo
   fireEvent.click(action);
   expect(action).toBeDisabled();
   expect(action).toHaveTextContent('Inspecting…');
-  expect(screen.getByRole('status')).toHaveTextContent('Analysing');
+  expect(screen.getByText(/Analysing the frozen frame/)).toBeTruthy();
   fireEvent.click(action);
   expect(inspect).toHaveBeenCalledTimes(1);
   expect(inspect).toHaveBeenCalledWith('au-abc-news', [], false, expect.any(AbortSignal), false, 'en', expect.any(Function), false);

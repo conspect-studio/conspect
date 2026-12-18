@@ -7,6 +7,7 @@ import { Button } from '../components/ui/button';
 
 const Inspector = lazy(async () => ({ default: (await import('./Inspector')).Inspector }));
 const Search = lazy(async () => ({ default: (await import('./SearchMetadata')).SearchMetadata }));
+const FastMonitor = lazy(async () => ({ default: (await import('./FastMonitor')).FastMonitor }));
 
 /** Unmount on close, navigation or credential changes. Never start a background watch. */
 export function VisionPanel({ inputs }: { inputs: readonly string[] }): JSX.Element {
@@ -103,7 +104,13 @@ function Workspace({ inputs }: { inputs: readonly string[] }): JSX.Element {
           {search ? (
             <Search key={source} source={source} />
           ) : (
-            <Inspector key={source} source={source} onLock={setLocked} />
+            <div className="space-y-4">
+              <details className="rounded-lg border p-3">
+                <summary className="cursor-pointer font-semibold"><Trans>Fast inspection and server monitor</Trans></summary>
+                <div className="mt-3"><FastMonitor key={`fast-${source}`} source={source} /></div>
+              </details>
+              <Inspector key={source} source={source} onLock={setLocked} />
+            </div>
           )}
         </Suspense>
       )}
