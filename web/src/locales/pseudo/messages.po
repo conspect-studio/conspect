@@ -3939,7 +3939,7 @@ msgid "Could not compose the bundle"
 msgstr ""
 
 #: src/resources/SourceDeleteAudio.tsx
-msgid "Could not confirm reassignment. Check the current route before retrying."
+msgid "Could not confirm reassignment. Check the current route. Reopen this dialog before deletion."
 msgstr ""
 
 #: src/iptv/NetworkDialog.tsx
@@ -11580,7 +11580,7 @@ msgid "Reassign audio"
 msgstr ""
 
 #: src/resources/SourceDeleteAudio.tsx
-msgid "Reassignment saves immediately, even if you cancel deletion."
+msgid "Reassignment saves immediately. It stays in effect if you cancel or if another dependency, such as a layout, blocks deletion."
 msgstr ""
 
 #: src/pages/DeviceDetailPage.tsx

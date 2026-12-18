@@ -20,7 +20,7 @@ export function SourceDeleteAudio({ id, sources, actions }: Props): JSX.Element 
   const route = document?.routes.find((item) => item.input_id === id);
   const available = sources.filter((source) => !document?.routes.some((item) => item.input_id === source.id));
   const selected = choice && choice.etag === etag && available.some((item) => item.id === choice.id) ? choice.id : '';
-  const unavailable = audio.isError || !audio.data || audio.isFetching;
+  const unavailable = !audio.isSuccess || audio.fetchStatus !== 'idle';
   const reassign = (): void => {
     if (!document || !route || !etag || !selected || unavailable || save.isPending) return;
     const routes = document.routes.map((item) => item === route ? { ...item, input_id: selected } : item);
@@ -50,20 +50,20 @@ export function SourceDeleteAudio({ id, sources, actions }: Props): JSX.Element 
                   {available.map((item) => <option key={item.id} value={item.id}>{item.name} ({item.id})</option>)}
                 </select>
               </label>
-              <p><Trans>Reassignment saves immediately, even if you cancel deletion.</Trans></p>
+              <p><Trans>Reassignment saves immediately. It stays in effect if you cancel or if another dependency, such as a layout, blocks deletion.</Trans></p>
               <Button disabled={!selected || unavailable || save.isPending} onClick={reassign}><Trans>Reassign audio</Trans></Button>
             </>
           ) : <a className="underline" href="/audio"><Trans>Review routes in Audio</Trans></a>}
         </div>
       )}
-      {save.isError && <p role="alert"><Trans>Could not confirm reassignment. Check the current route before retrying.</Trans> {save.error.message}</p>}
+      {save.isError && <p role="alert"><Trans>Could not confirm reassignment. Check the current route. Reopen this dialog before deletion.</Trans> {save.error.message}</p>}
       {save.isSuccess && <p role="status">
         {save.data.apply === 'live' ? <Trans>Audio reassigned live.</Trans>
           : save.data.apply === 'partial' ? <Trans>Audio saved but not fully live. Reconfigure the output to apply discrete tracks.</Trans>
           : save.data.apply === 'restart' ? <Trans>Audio saved. A restart is required.</Trans>
           : <Trans>Audio saved. Live status is unknown.</Trans>}
       </p>}
-      {actions(unavailable || route !== undefined || save.isPending, save.isPending)}
+      {actions(unavailable || route !== undefined || save.isPending || save.isError, save.isPending)}
     </>
   );
 }

@@ -55,7 +55,7 @@ describe('CrudPage optional item renderer', () => {
     expect(await screen.findByRole('dialog', { name: 'Delete this resource?' })).toBeInTheDocument();
   });
 
-  it.each([200, 412])('requires a separate delete after audio reassignment (%i)', async (status) => {
+  it.each([200, 412, 503])('requires a separate delete after audio reassignment (%i)', async (status) => {
     const route = { input_id: row.id, target_track: 'us-fox', channels: { kind: 'stereo' },
       gain_db: -3, mute: false, include_in_program_bus: false };
     const other = { ...route, input_id: 'busy', target_track: 'news' };
@@ -63,6 +63,7 @@ describe('CrudPage optional item renderer', () => {
     let current = routing;
     const puts: RequestInit[] = [];
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      if (status === 503 && puts.length > 0) return new Response(null, { status });
       if (init.method === 'PUT') {
         puts.push(init);
         if (status === 412) return Response.json({ status, title: 'Stale route' }, { status });
@@ -86,7 +87,10 @@ describe('CrudPage optional item renderer', () => {
     expect(new Headers(puts[0]?.headers).get('If-Match')).toBe('"7"');
     expect(await new Response(puts[0]?.body).json()).toEqual({ ...routing, routes: [other, { ...route, input_id: 'backup' }] });
     expect(removeSource).not.toHaveBeenCalled();
-    if (status === 412) {
+    if (status === 503) {
+      expect(await dialog.findByText(/Cannot verify audio routing/)).toBeInTheDocument();
+      expect(del).toBeDisabled();
+    } else if (status === 412) {
       expect(await dialog.findByRole('alert')).toBeInTheDocument();
       expect(del).toBeDisabled();
     } else {
