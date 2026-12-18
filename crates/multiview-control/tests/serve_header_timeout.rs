@@ -103,7 +103,7 @@ async fn a_complete_request_is_served_within_the_header_read_timeout() {
 /// A slow-header client that sends a partial request head and then stalls — never
 /// terminating its header block — must have its connection dropped by the server
 /// once the header-read deadline elapses, not held open forever.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_slow_header_client_is_dropped_when_it_stalls_past_the_deadline() {
     let (addr, shutdown_tx, server) = serve_with_short_timeout().await;
 
@@ -121,7 +121,9 @@ async fn a_slow_header_client_is_dropped_when_it_stalls_past_the_deadline() {
     // reject-every-connection bug (too early), an unrelated eventual termination (too
     // late), or a completed exchange.
     let mut buf = Vec::new();
-    let start = std::time::Instant::now();
+    // Hyper's TokioTimer uses this same clock. A descheduled observer must not
+    // count host starvation as extra time on the server's timer (#327).
+    let start = tokio::time::Instant::now();
     let closed = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf)).await;
     let elapsed = start.elapsed();
 
@@ -135,16 +137,16 @@ async fn a_slow_header_client_is_dropped_when_it_stalls_past_the_deadline() {
     );
     // (2) The close lands NEAR the deadline: not well before it (which would mean the
     // server rejects connections outright, trivially satisfying (1)) and not well
-    // after it (an eventual termination, not the guard). A generous [0.5x, 3x] window
-    // absorbs scheduler/CI jitter while still pinning the drop to the timeout.
+    // after it (an eventual termination, not the guard). Allow only timer-wheel
+    // rounding, not the old half-to-three-times wall-clock window.
     assert!(
-        elapsed >= TEST_HEADER_READ_TIMEOUT / 2,
+        elapsed >= TEST_HEADER_READ_TIMEOUT,
         "the connection was dropped in {elapsed:?}, well before the {TEST_HEADER_READ_TIMEOUT:?} \
          header-read deadline — not attributable to the timeout (is the server closing every \
          connection?)"
     );
     assert!(
-        elapsed <= TEST_HEADER_READ_TIMEOUT * 3,
+        elapsed <= TEST_HEADER_READ_TIMEOUT + Duration::from_millis(2),
         "the connection survived {elapsed:?}, far past the {TEST_HEADER_READ_TIMEOUT:?} header-read \
          deadline — the drop is an eventual termination, not the header-read timeout firing"
     );
