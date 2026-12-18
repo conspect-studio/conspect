@@ -31,6 +31,9 @@ class Model:
     def faces(self, rgb):
         return [dict(label='face', score=.9, box=[.2,.2,.3,.3])]
 
+    def masks(self, rgb):
+        return [[0,0,1,0,1,1]]
+
     def logos(self, rgb):
         return []
 
@@ -73,6 +76,7 @@ class FastTests(unittest.TestCase):
         result = self.send(profile='people', phrase='')['latest']
         self.assertEqual([o['label'] for o in result['objects']], ['person','face'])
         self.assertFalse(result['text'])
+        self.assertEqual(result['people_masks'], [[0,0,1,0,1,1]])
         self.assertEqual(self.send(2, profile='other'), {'error':'invalid'})
         for i in range(40):
             self.send(i+3, profile='live', generation=str(i))

@@ -40,8 +40,6 @@ def test_cpu_yunet_fixture_and_normalized_boxes(tmp_path: Path):
     fixture = Path(os.environ.get("VISION_TEST_IMAGE", Path(__file__).parent / "fixture_lena.jpg"))
     if not fixture.is_file():
         pytest.skip("provide the pinned Lena CPU fixture through VISION_TEST_IMAGE")
-    if not fixture.is_file():
-        pytest.skip("provide the pinned Lena CPU fixture through VISION_TEST_IMAGE")
     assert hashlib.sha256(fixture.read_bytes()).hexdigest() == FIXTURE_SHA256
     import cv2
 
@@ -63,6 +61,16 @@ def test_cpu_yunet_fixture_and_normalized_boxes(tmp_path: Path):
         x1, y1, x2, y2 = item["box"]
         assert 0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1
     assert detector.logos(rgb) == []
+
+
+def test_person_contours_are_bounded_and_normalized():
+    mask = np.zeros((192, 192), dtype=np.uint8)
+    mask[48:144, 48:144] = 1
+    polygons = Specialists.contours(mask)
+    assert len(polygons) == 1
+    assert len(polygons[0]) == 8
+    assert min(polygons[0]) == .25
+    assert .74 < max(polygons[0]) <= .75
 
 
 def test_logo_reference_match_with_perspective_and_input_validation(tmp_path: Path):

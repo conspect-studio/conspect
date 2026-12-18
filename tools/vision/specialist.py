@@ -1,4 +1,4 @@
-"""Offline face and reference-logo localization using CPU ONNX Runtime."""
+"""Offline YuNet face detection and CPU reference-logo localization."""
 from __future__ import annotations
 
 import hashlib
@@ -32,18 +32,31 @@ class Specialists:
         if device == 0:
             if "CUDAExecutionProvider" not in ort.get_available_providers():
                 raise RuntimeError("CUDAExecutionProvider requested but unavailable")
-            providers = [("CUDAExecutionProvider", {"device_id": 0, "gpu_mem_limit": 268435456, "arena_extend_strategy": "kSameAsRequested"})]
+            providers = [("CUDAExecutionProvider", {"device_id": 0, "gpu_mem_limit": 268435456,
+                          "cudnn_conv_algo_search": "HEURISTIC", "arena_extend_strategy": "kSameAsRequested"})]
             self.provider = "CUDAExecutionProvider"
         else:
             if "CPUExecutionProvider" not in ort.get_available_providers():
                 raise RuntimeError("CPUExecutionProvider is unavailable")
             providers = ["CPUExecutionProvider"]
             self.provider = "CPUExecutionProvider"
-        self._session = ort.InferenceSession(str(model), providers=providers, sess_options=ort.SessionOptions())
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        self._session = ort.InferenceSession(str(model), providers=providers, sess_options=options)
         if self._session.get_providers()[0] != self.provider:
             raise RuntimeError(f"provider selection failed: expected {self.provider}, got {self._session.get_providers()}")
         self._session.disable_fallback()
         self.model = "YuNet"
+        self._segment = None
+        # OpenCV Zoo, revision f12e12798e8314f7c074a6656816c048dcc95b7a (Apache-2.0).
+        segment = self.model_dir / 'human_segmentation_pphumanseg_2023mar.onnx'
+        if segment.exists():
+            if self._sha256(segment) != '552d8a984054e59b5d773d24b9b12022b22046ceb2bbc4c9aaeaceb36a9ddf24':
+                raise ValueError('Unexpected person segmentation weights')
+            self._segment = ort.InferenceSession(str(segment), providers=providers, sess_options=options)
+            self._segment.disable_fallback()
+            if self._segment.get_providers()[0] != self.provider:
+                raise RuntimeError('Person segmentation provider unavailable')
         self._input_name = self._session.get_inputs()[0].name
         self._output_names = [item.name for item in self._session.get_outputs()]
         self._strides = (8, 16, 32)
@@ -62,6 +75,26 @@ class Specialists:
                 points, descriptors = self._orb.detectAndCompute(image, None)
                 if descriptors is not None and len(points) >= 8:
                     self._logos.append((path.stem, descriptors, np.float32([p.pt for p in points]), (image.shape[1], image.shape[0])))
+
+    @staticmethod
+    def contours(mask):
+        outlines, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        polygons = []
+        for outline in sorted(outlines, key=cv2.contourArea, reverse=True)[:12]:
+            if cv2.contourArea(outline) < 36:
+                break
+            points = cv2.approxPolyDP(outline, 1.2, True)
+            if 3 <= len(points) <= 128:
+                polygons.append((points.reshape(-1) / 192).round(5).tolist())
+        return polygons
+
+    def masks(self, rgb):
+        if self._segment is None:
+            raise RuntimeError('PP-HumanSeg is not installed')
+        image = cv2.resize(self._image(rgb), (192, 192), interpolation=cv2.INTER_LINEAR)
+        tensor = (image.astype(np.float32) / 127.5 - 1).transpose(2, 0, 1)[None]
+        scores = self._segment.run(None, {'x': tensor})[0][0]
+        return self.contours((scores[1] > scores[0]).astype(np.uint8))
 
     @staticmethod
     def _sha256(path: Path) -> str:

@@ -113,6 +113,7 @@ class Fast:
             objects = self.detector.detect(rgb)[:64]
             if profile == 'people':
                 objects = [o for o in objects if o['label'] == 'person']
+                latest['people_masks'] = self.specialists.masks(rgb)
             if profile in ('people', 'news'):
                 objects.extend(self.specialists.faces(rgb)[:24])
                 models.append(self.specialists)
@@ -145,7 +146,10 @@ class Fast:
         self.latencies.append((time.monotonic() - start) * 1000)
         samples = sorted(self.latencies)
         providers = list(dict.fromkeys(m.provider for m in models))
-        diagnostics = dict(model=', '.join(m.model for m in models), provider=', '.join(providers),
+        names = [m.model for m in models]
+        if profile == 'people':
+            names.append('PP-HumanSeg')
+        diagnostics = dict(model=', '.join(names), provider=', '.join(providers),
                            device=self.device, p50_ms=round(samples[math.ceil(.5*len(samples))-1], 2),
                            p95_ms=round(samples[math.ceil(.95*len(samples))-1], 2),
                            fps=round(fps, 2), dropped=self.dropped, warm=True,
@@ -167,6 +171,21 @@ def gpu_budget(uuid):
         return (mem.free < 1536 * 1024**2 or temp >= 82, mem.used // 1024**2)
 
     return nv.nvmlDeviceGetName(handle), pressure
+
+
+def warmup(service):
+    # Exercise real kernels (including recognition) before accepting any requests.
+    from benchmark_fast import fixture
+    data = dict(source='warmup', actor='internal', pts_ns='0', utc_ms=0, epoch='synthetic',
+                options=dict(op='fast', profile='describe' if service.caption else 'news'))
+    result = service.handle(data, fixture(1))
+    if 'error' in result or result['diagnostics']['fallback']:
+        raise RuntimeError('Vision GPU warm-up failed')
+    if not service.caption and not any('BREAKING NEWS' in s['text'].upper() for s in result['latest']['text']):
+        raise RuntimeError('Vision GPU failed the banner check')
+    if not service.caption:
+        service.specialists.masks(decode(fixture(2)))
+    service.latencies.clear()
 
 
 def main():
@@ -197,6 +216,7 @@ def main():
         from specialist import Specialists
         service = Fast(Detector(args.models, 0), Reader(args.models, 0), Specialists(args.models, 0),
                        device=name, pressure=pressure)
+    warmup(service)
     if args.socket.is_socket():
         with socket.socket(socket.AF_UNIX) as probe:
             probe.settimeout(1)
