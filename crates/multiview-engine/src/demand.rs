@@ -2773,8 +2773,6 @@ mod tests {
         running: Mutex<HashMap<String, Rails>>,
         start_order: Mutex<Vec<String>>,
         video_starts: AtomicUsize,
-        source_a_starts: AtomicUsize,
-        source_b_starts: AtomicUsize,
         audio_starts: AtomicUsize,
         video_stops: AtomicUsize,
         retired: AtomicUsize,
@@ -2858,11 +2856,6 @@ mod tests {
             self.active.fetch_sub(1, Ordering::SeqCst);
             if to.video && !from.video {
                 self.video_starts.fetch_add(1, Ordering::SeqCst);
-                if id == "A" {
-                    self.source_a_starts.fetch_add(1, Ordering::SeqCst);
-                } else if id == "B" {
-                    self.source_b_starts.fetch_add(1, Ordering::SeqCst);
-                }
                 if self.publish_on_start.load(Ordering::SeqCst) {
                     self.progress.fetch_add(1, Ordering::SeqCst);
                 }
@@ -4494,16 +4487,11 @@ mod tests {
         assert_eq!(lock(&manager.inner.book).timed.len(), 0);
         assert!(lock(&manager.inner.book).pins.is_empty());
         let clean = manager.acquire("cam", Rails::VIDEO, tag("new"), None);
-        // This is a fresh record, with no Start or timed holder inherited.
         assert_eq!(manager.status("cam").consumers.len(), 1);
         wait("fresh generation starts", || {
             fake.video_starts.load(Ordering::SeqCst) == 2
         });
-        assert_eq!(
-            fake.video_starts.load(Ordering::SeqCst),
-            2,
-            "one fresh start"
-        );
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), 2);
         drop(clean);
         manager.shutdown();
     }
@@ -4511,49 +4499,63 @@ mod tests {
     #[test]
     fn removing_source_detaches_only_its_owners_across_sources() {
         let fake = Arc::new(Fake::default());
-        let manager = manager(&fake, 0);
+        let driver: Arc<dyn RailDriver<u8>> = Arc::<Fake>::clone(&fake);
+        let manager = DemandManager::new(SourceRegistry::new(), driver, config(0));
+        let external = manager.acquire("A", Rails::VIDEO, tag("external-a"), None);
+        let independent = manager.acquire("B", Rails::VIDEO, tag("external-b"), None);
+        manager.start_source("A");
+        assert!(manager
+            .touch("A", Rails::VIDEO, tag("timed-a"), Duration::from_secs(60))
+            .is_some());
         let owner_a = ConsumerTag::new(ConsumerClass::Preview, "owner-a");
         let owner_b = ConsumerTag::new(ConsumerClass::Preview, "owner-b");
-        let external = ConsumerTag::new(ConsumerClass::VideoRoute, "external-a");
         manager.set_pins("A", vec![("B".into(), Rails::VIDEO, owner_a.clone())]);
         manager.set_pins("B", vec![("B".into(), Rails::VIDEO, owner_b.clone())]);
-        let external_a = manager.acquire("A", Rails::VIDEO, external.clone(), None);
-
-        // Exercise the exact atomic detachment primitive. Handles remain owned
-        // by the test and are dropped only after the book lock is released.
-        let (pins, timed) = {
+        let start_count = fake.video_starts.load(Ordering::SeqCst);
+        // Exercise atomic detachment of an owner's cross-source pin. Assert
+        // records after unlocking so a failed assertion cannot drop leases
+        // while holding the book mutex.
+        let (pins, timed, remaining) = {
             let mut book = lock(&manager.inner.book);
             let detached = book.detach_source_holders("A");
-            assert!(!book.pins.contains_key(&("A".into(), PinKind::Standing)));
-            assert_eq!(
+            let remaining = (
+                book.pins.contains_key(&("A".into(), PinKind::Standing)),
                 book.pins
                     .get(&("B".into(), PinKind::Standing))
                     .map(Vec::len),
-                Some(1)
-            );
-            assert_eq!(book.entries["B"].leases.len(), 1, "owner B retains B lease");
-            assert_eq!(
+                book.entries["B"].leases.len(),
                 book.entries["A"].leases.len(),
-                1,
-                "external A lease remains"
             );
-            detached
+            (detached.0, detached.1, remaining)
         };
+        assert_eq!(remaining, (false, Some(1), 2, 1));
         drop(pins);
         drop(timed);
+        // Restore A's owned pin so the public removal path is exercised too.
+        manager.set_pins("A", vec![("B".into(), Rails::VIDEO, owner_a)]);
         manager.remove_source("A");
-        wait("external A served", || {
-            fake.source_a_starts.load(Ordering::SeqCst) == 1
+        let close_restart = {
+            let book = lock(&manager.inner.book);
+            let entry = &book.entries["A"];
+            (entry.close_now, entry.restart)
+        };
+        assert_eq!(close_restart, (true, true));
+        manager.start();
+        wait("independent A and B demand served", || {
+            fake.video_starts.load(Ordering::SeqCst) >= start_count + 2
         });
-        wait("owner B served", || {
-            fake.source_b_starts.load(Ordering::SeqCst) == 1
-        });
-        assert_eq!(fake.video_starts.load(Ordering::SeqCst), 2);
-        assert_eq!(manager.status("A").consumers.len(), 1);
-        assert!(manager.status("A").consumers.contains(&external));
-        assert_eq!(manager.status("B").consumers.len(), 1);
-        assert!(manager.status("B").consumers.contains(&owner_b));
-        drop(external_a);
+        assert_eq!(fake.video_starts.load(Ordering::SeqCst), start_count + 2);
+        assert_eq!(manager.status("A").consumers, vec![tag("external-a")]);
+        assert_eq!(
+            manager.status("B").consumers,
+            vec![tag("external-b"), owner_b]
+        );
+        let running = lock(&fake.running);
+        assert_eq!(running.get("A"), Some(&Rails::VIDEO));
+        assert_eq!(running.get("B"), Some(&Rails::VIDEO));
+        drop(running);
+        drop(external);
+        drop(independent);
         manager.shutdown();
     }
 
