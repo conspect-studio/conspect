@@ -1,6 +1,10 @@
 //! Protected native MoQ seam. Run these adapters on the egress/receiver workers, never
 //! the output clock. No authority route or paid-delivery flag is enabled by this crate.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => { if !crate::failure::enabled() { eprintln!($($arg)*); } };
+}
 pub mod control;
+pub mod failure;
 pub mod media;
 pub fn wall_ms() -> u64 {
     std::time::SystemTime::now()

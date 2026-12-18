@@ -205,6 +205,10 @@ fn credit_cutoff_late_mapping_answer_still_probes_the_paid_boundary() {
     scenario("credit-cutoff", false, false, "late-mapping-grant");
 }
 #[test]
+fn closed_mapping_refusal_reports_only_the_machine_code() {
+    run_scenario("credit-cutoff", false, false, "mapping-refusal", true);
+}
+#[test]
 fn credit_cutoff_mapping_refusal_is_not_retried() {
     scenario("credit-cutoff", false, false, "mapping-refusal");
 }
@@ -227,6 +231,15 @@ impl Drop for InFlight {
     }
 }
 fn scenario(scenario: &'static str, slow: bool, deny_renew: bool, variant: &'static str) {
+    run_scenario(scenario, slow, deny_renew, variant, false);
+}
+fn run_scenario(
+    scenario: &'static str,
+    slow: bool,
+    deny_renew: bool,
+    variant: &'static str,
+    closed: bool,
+) {
     // Admit one six-stream FFmpeg/TLS fixture at a time. These wall-clock
     // integration scenarios have real five-second grants; eight concurrent
     // encoders/decoders can miss their epoch under host contention. This bounds
@@ -766,6 +779,9 @@ fn scenario(scenario: &'static str, slow: bool, deny_renew: bool, variant: &'sta
             ),
         );
     }
+    if closed {
+        command.env("CONSPECT_NATIVE_FAILURE_V1", "1");
+    }
     let output = command
         .args([
             "--bootstrap",
@@ -787,6 +803,11 @@ fn scenario(scenario: &'static str, slow: bool, deny_renew: bool, variant: &'sta
         String::from_utf8_lossy(&output.stderr)
     );
     server_result.unwrap();
+    if closed {
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"native_failure_v1=mapping_rejected\n");
+        return;
+    }
     if variant == "mapping-refusal" {
         assert!(!output.status.success(), "refused mapping must fail closed");
         assert!(String::from_utf8_lossy(&output.stderr).contains("mapping grant rejected"));
