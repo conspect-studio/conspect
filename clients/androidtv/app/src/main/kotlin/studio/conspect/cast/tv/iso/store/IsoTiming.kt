@@ -45,6 +45,30 @@ internal class MediaTimeline {
     }
 }
 
+/** Verify presentation order across an explicit copy. A matching sidecar prefix alone
+ * cannot establish equality; compare each sample without retaining the full timeline. */
+internal class PresentationAudit {
+    private val timeline = MediaTimeline()
+    private var previous = -1L
+    var minDeltaUs = Long.MAX_VALUE
+        private set
+    var maxDeltaUs = Long.MIN_VALUE
+        private set
+
+    fun compare(originalUs: Long, copyUs: Long) {
+        check(originalUs == copyUs && originalUs >= 0)
+        if (previous >= 0) {
+            val delta = originalUs - previous
+            minDeltaUs = minOf(minDeltaUs, delta)
+            maxDeltaUs = maxOf(maxDeltaUs, delta)
+        }
+        timeline.sample(originalUs)
+        previous = originalUs
+    }
+
+    fun snapshot() = timeline.snapshot().also { check(it.frames >= 2) }
+}
+
 /** Keep only intervals. Neither device clock origin nor a clock-domain claim belongs on disk. */
 internal data class SensorSummary(
     val spanNs: Long, val workerDurationNs: Long, val frames: Long, val gaps: Long, val regressions: Long,

@@ -83,16 +83,32 @@ def parse_ui_results(output: str) -> dict:
             raise cc.fail('missing or out-of-order UI steps')
         take, = parse_takes(output, False, ['UI_DELETED'], len(stages) + 1)
         records = re.findall(r'^INSTRUMENTATION_STATUS: iso_timing=([^\r\n]*)', output, re.M)
-        if len(records) != 1 or not re.fullmatch(r'[0-9]{1,10}(?:,[0-9]{1,10}){7}', records[0]):
+        if len(records) != 1 or not re.fullmatch(r'[0-9]{1,10}(?:,[0-9]{1,10}){10}', records[0]):
             raise cc.fail('missing or malformed timing summary')
         values = iter(map(int, records[0].split(',')))
         timing = {}
         for clock in ('sensor', 'media'):
             frames, span, gaps, regressions = (next(values) for _ in range(4))
-            if frames < 2 or span < 1_000_000 or abs(span - take['duration_us']) > 1_000_000 or regressions:
+            if (frames < 2 or span < 1_000_000 or abs(span - take['duration_us']) > 1_000_000
+                    or regressions or gaps >= frames):
                 raise cc.fail('implausible timing summary')
             timing.update({f'{clock}_frames': frames, f'{clock}_span_us': span,
                            f'{clock}_gaps': gaps, f'{clock}_regressions': regressions})
+        exported, shortest, longest = values
+        intervals = timing['media_frames'] - 1
+        gaps = timing['media_gaps']
+        normal = intervals - gaps
+        # Count both extrema once, then constrain remaining intervals by their gap class.
+        minimum = longest + (intervals - 1) * shortest
+        maximum = shortest + (intervals - 1) * longest
+        if gaps and normal:
+            minimum += (gaps - 1) * (50_001 - shortest)
+            maximum -= (normal - 1) * (longest - 50_000)
+        if (exported != intervals + 1 or not 0 < shortest <= longest or (longest > 50_000) != bool(gaps)
+                or (shortest <= 50_000) != bool(normal) or not minimum <= timing['media_span_us'] <= maximum):
+            raise cc.fail('inconsistent export timing evidence')
+        timing.update(export_samples=exported, min_delta_us=shortest, max_delta_us=longest,
+                      nominal_span_seconds=f'{intervals}/30')
     except es.Fail as exc:
         # Never echo a stack trace, screen content, private filename or arbitrary status text.
         last = next((stage for stage in reversed(stages) if stage in UI_STAGES), 'preflight')
