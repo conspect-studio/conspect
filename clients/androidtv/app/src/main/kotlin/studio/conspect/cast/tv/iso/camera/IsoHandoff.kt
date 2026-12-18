@@ -38,22 +38,35 @@ internal class IsoHandoff(
     }
 }
 
-/** Camera worker only. Close camera independently of a potentially slow recorder stop, but
- * do not publish the terminal file result until both native owners have finished. */
+/** Camera worker transitions. Report the file independently, but join both native owners
+ * before reporting the whole session. Only the microphone access query crosses threads. */
 internal class IsoFinishBarrier(private val finish: (IsoReason, Boolean) -> Unit) {
     private var pending = false
     private var reason: IsoReason? = null
     private var finalized: Boolean? = null
     private var error = false
     private var done = false
+    @Volatile private var recorderReleased = false
 
-    fun start() { pending = true }
-    fun saved(stopped: Boolean, released: Boolean) {
+    // Access checks also run on main. The continuing surface carries video only.
+    fun requiresMicrophone(optedIn: Boolean) = optedIn && !recorderReleased
+
+    /** A failed file stop is local after the recorder is released. Uncertain microphone
+     * ownership still requires stopping everything. Deliver the file result before joining. */
+    fun saved(
+        stopped: Boolean, released: Boolean, cause: IsoReason = IsoReason.STOPPED,
+        stopAll: () -> Unit = {}, report: (IsoReason, Boolean) -> Unit = { _, _ -> },
+    ) {
+        check(pending)
+        recorderReleased = released
+        if (!released) stopAll()
         pending = false
         finalized = stopped
         error = !stopped || !released
+        report(if (error) IsoReason.ERROR else cause, stopped)
         checkDone()
     }
+    fun start() { pending = true }
     fun closed(cause: IsoReason, saved: Boolean) {
         reason = cause
         if (finalized == null) finalized = saved

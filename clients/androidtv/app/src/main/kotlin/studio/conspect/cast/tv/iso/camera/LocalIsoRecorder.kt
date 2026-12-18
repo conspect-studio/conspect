@@ -228,7 +228,7 @@ private class CameraRun(
     private val watch = object : Runnable {
         override fun run() {
             take.checkAccess()
-            if (microphone) capture.pollPeak()
+            if (barrier.requiresMicrophone(microphone)) capture.pollPeak()
             if (live != null && !live.surface.isValid) live.stop()
             if (requested.get() == null) worker.postDelayed(this, 250)
         }
@@ -245,12 +245,13 @@ private class CameraRun(
     }
 
     private fun denied(): IsoReason? = requested.get() ?: try {
+        val needsAudio = barrier.requiresMicrophone(microphone)
         if (preview?.isValid == false) IsoReason.ERROR else blocked(
             isForeground() && context.getSystemService(PowerManager::class.java)?.isInteractive == true &&
                 context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false,
             context.checkSelfPermission(CAMERA) == PERMISSION_GRANTED,
-            microphone,
-            microphone && context.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED,
+            needsAudio,
+            needsAudio && context.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED,
         )
     } catch (_: Exception) {
         IsoReason.ERROR
@@ -489,10 +490,8 @@ private class CameraRun(
                 val stopped = runCatching { media.stop() }.isSuccess
                 val released = runCatching { media.release() }.isSuccess
                 worker.post {
-                    val cause = if (stopped && released) IsoReason.STOPPED else IsoReason.ERROR
-                    if (cause == IsoReason.ERROR) request(cause)
-                    reportIso(requested.get() ?: cause, stopped)
-                    barrier.saved(stopped, released)
+                    barrier.saved(stopped, released, requested.get() ?: IsoReason.STOPPED,
+                        stopAll = { request(IsoReason.ERROR) }, report = ::reportIso)
                 }
             }, "iso-finalize").start()
         }
