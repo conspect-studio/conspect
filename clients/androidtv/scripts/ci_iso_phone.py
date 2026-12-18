@@ -100,6 +100,19 @@ def parse_ui_results(output: str) -> dict:
     return dict(stages=stages, take=take, timing=timing)
 
 
+def instrument_screen_off(device: cs.OwnedDevice) -> dict:
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'screen-off',
+                          f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=240)
+    stages = re.findall(r'^INSTRUMENTATION_STATUS: iso_stage=([^\r\n]*)', output, re.M)
+    expected = ['shell', 'setup', 'preview', 'record', 'sleep', 'noninteractive', 'interrupted', 'wake', 'unchanged']
+    if stages != expected:
+        last = next((s for s in reversed(stages) if s in expected), 'preflight')
+        raise cc.fail(f'ISO screen-off proof incomplete at {last}')
+    take, = parse_takes(output, False, ['SCREEN_OFF'], len(stages))
+    return dict(stages=stages, take=take)
+
+
 def instrument_ui(device: cs.OwnedDevice) -> dict:
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'record-play-delete',
@@ -275,6 +288,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
                              'sensors, audible sound, permission prompts, live sharing or full clip decode.')
         if not audio:
             result['ui'] = instrument_ui(device)
+            result['screen_off'] = instrument_screen_off(device)
         return result
     finally:
         cs.stop_owned(emulator, server)

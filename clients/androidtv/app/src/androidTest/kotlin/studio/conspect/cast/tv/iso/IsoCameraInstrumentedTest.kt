@@ -66,9 +66,14 @@ class IsoCameraInstrumentedTest {
             return
         }
         if (args.containsKey("isoUi")) {
-            check(!audio && args.getString("isoUi") == "record-play-delete" && manager.cameraIdList.size == 1)
-            val decoded = IsoUiJourney().run(camera) { decode(it, false) }
-            report("UI_DELETED", false, decoded)
+            check(!audio && manager.cameraIdList.size == 1)
+            val screenOff = when (args.getString("isoUi")) {
+                "record-play-delete" -> false
+                "screen-off" -> true
+                else -> error("unknown UI journey")
+            }
+            val decoded = IsoUiJourney().run(camera, screenOff, ::shell) { decode(it, false) }
+            report(if (screenOff) "SCREEN_OFF" else "UI_DELETED", false, decoded)
             return
         }
         take(camera, audio, IsoReason.STOPPED)
