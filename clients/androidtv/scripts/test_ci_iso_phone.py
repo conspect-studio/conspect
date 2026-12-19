@@ -219,6 +219,24 @@ class IsoPhoneTests(unittest.TestCase):
                 with self.assertRaises(es.Fail):
                     iso.instrument_active_restart(device, revoke=permission)
 
+    def test_video_only_requires_clean_detach_and_no_file_or_audio(self):
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_source=15,12,6,200000,no-file,no-mic,closed\n'
+                'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.return_value = good
+        self.assertEqual(iso.instrument_video_only(device)['decoded'], 6)
+        args = device.shell.call_args.args
+        self.assertEqual(args[args.index('isoDual') + 1], 'video-only')
+        self.assertEqual(args[args.index('isoAudio') + 1], 'off')
+        for bad in ('1,12,6', '15,12,13', '15,12,0', '15,2,2'):
+            device.shell.return_value = good.replace('15,12,6', bad)
+            with self.assertRaises(es.Fail):
+                iso.instrument_video_only(device)
+        for token in ['no-file', 'no-mic', 'closed', 'OK (1 test)', '200000']:
+            device.shell.return_value = good.replace(token, '0')
+            with self.assertRaises(es.Fail):
+                iso.instrument_video_only(device)
+
     def test_ui_is_a_separate_silent_invocation_with_all_guards(self):
         device = Mock()
         with patch.object(iso, 'parse_ui_results'):

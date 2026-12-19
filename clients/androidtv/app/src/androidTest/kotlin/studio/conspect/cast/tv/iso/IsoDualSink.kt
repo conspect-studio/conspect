@@ -21,7 +21,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Test-only local borrower. Codec inputs stay in memory; no display, persistence or transmission. */
-internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLoss: Boolean = false) : AutoCloseable {
+internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLoss: Boolean = false,
+                          private val videoOnly: Boolean = false) : AutoCloseable {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val reader = ImageReader.newInstance(1280, 720, ImageFormat.YUV_420_888, 3)
     private val thread = HandlerThread("iso-yuv-drain").apply { start() }
@@ -71,7 +72,16 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLos
         }
     }
 
-    private fun stage(value: String) = instrumentation.sendStatus(2, Bundle().apply { putString("iso_stage", value) })
+    private fun stage(value: String) {
+        if (!videoOnly) instrumentation.sendStatus(2, Bundle().apply { putString("iso_stage", value) })
+    }
+
+    fun sourceCounters(): String {
+        check(videoOnly)
+        checkQuiet()
+        val probe = checkNotNull(encoder)
+        return "$acceptedAtDrain,${probe.frames},${probe.decodedFrames},${probe.decodedSpanUs}"
+    }
 
     fun begin(): LocalLiveVideo {
         stage(if (reverse == null) "dual-open" else "reverse-open")

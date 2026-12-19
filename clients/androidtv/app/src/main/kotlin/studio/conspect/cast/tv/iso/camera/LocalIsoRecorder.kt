@@ -29,8 +29,32 @@ import android.view.Surface
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 
-internal fun <T : Any> captureTargets(preview: T?, output: File?, prepare: (File) -> T): List<T> =
-    if (output == null) listOf(requireNotNull(preview)) else listOfNotNull(prepare(output), preview)
+internal fun <T : Any> captureTargets(preview: T?, output: File?, videoOnly: T? = null, prepare: (File) -> T): List<T> {
+    if (videoOnly != null) {
+        require(preview == null && output == null)
+        return listOf(videoOnly)
+    }
+    return if (output == null) listOf(requireNotNull(preview)) else listOfNotNull(prepare(output), preview)
+}
+
+/** Explicit local video-only source. No recorder, file, microphone, transport or auto-restart.
+ * Keep draining the caller-owned sink until closure; losing the only sink ends the camera. */
+internal class LocalVideoSource private constructor(private val camera: CameraRun) {
+    companion object {
+        fun startFromLocalAction(
+            context: Context, cameraId: String, isForeground: () -> Boolean, sink: LocalLiveVideo,
+            onStarted: () -> Unit, onFinished: (IsoReason) -> Unit,
+        ): LocalVideoSource {
+            sink.claim()
+            return LocalVideoSource(CameraRun(context.applicationContext, cameraId, null, isForeground,
+                false, null, sink, onStarted) { reason, _, _, _ -> onFinished(reason) }.apply { begin() })
+        }
+    }
+
+    fun stop() = camera.stop()
+    fun foregroundLost() = camera.foregroundLost()
+    fun permissionsChanged() = camera.permissionsChanged()
+}
 
 /**
  * Explicit foreground preview only. No recording consent, file or audio source. Caller owns
@@ -172,7 +196,7 @@ private class CameraRun(
     fun begin() {
         // Do not redeem a background or denied action if access changes before dispatch.
         val initial = denied() ?: if (live?.revoked == true) IsoReason.ERROR else null
-        live?.bind { worker.post { capture.detachLive() } }
+        live?.bind { if (output == null) stop() else worker.post { capture.detachLive() } }
         worker.post {
             if (initial != null) take.end(initial) else {
                 worker.postDelayed(watch, 250)
@@ -336,8 +360,9 @@ private class CameraRun(
 
         @Suppress("DEPRECATION") // Camera2 list/Handler and MediaRecorder() for API 23.
         override fun configure() {
-            targets = captureTargets(preview, output, ::prepareRecorder)
-            if (live != null) {
+            val sourceOnly = if (output == null) live?.surface else null
+            targets = captureTargets(preview, output, sourceOnly, ::prepareRecorder)
+            if (live != null && output != null) {
                 require(!live.revoked && live.surface.isValid)
                 liveRoute = LiveRoute(targets, live.surface, ::repeatTo) { drained ->
                     live.retire()
@@ -408,6 +433,7 @@ private class CameraRun(
             private fun ended(s: CameraCaptureSession, id: Int) {
                 if (session !== s || requested.get() != null) return
                 handoff?.let { it.ended(id); return }
+                if (output == null) return request(IsoReason.ERROR)
                 live?.retire()
                 liveRoute?.sequenceEnded(id)
                 if (!detaching) detachLive()
@@ -510,7 +536,10 @@ private class CameraRun(
             val sink = live ?: return
             sink.retire()
             val route = liveRoute
-            if (route == null) main.post { sink.onDetached(true) }
+            if (route == null) {
+                val drained = !repeating || deviceClosed
+                main.post { sink.onDetached(drained) }
+            }
             else if (deviceClosed) route.closed() else route.timeout()
         }
 

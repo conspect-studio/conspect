@@ -250,6 +250,17 @@ class IsoTakeTest {
         assertEquals("STOPPED:true", events.last())
     }
 
+    @Test fun videoOnlyHasExactlyOneSurfaceAndNeverPreparesRecorder() {
+        val targets = captureTargets(null, null, videoOnly = "consumer") { error("no recorder") }
+        assertEquals(listOf("consumer"), targets)
+        for (file in listOf(null, java.io.File("reserved.mp4"))) {
+            val failure = runCatching {
+                captureTargets(if (file == null) "preview" else null, file, videoOnly = "consumer") { error("no recorder") }
+            }.exceptionOrNull()
+            assertEquals(IllegalArgumentException::class.java, failure?.javaClass)
+        }
+    }
+
     @Test fun recordingCanAddPreviewWithoutReplacingRecorder() {
         val file = java.io.File("reserved.mp4")
         assertEquals(listOf("encoder", "texture"), captureTargets("texture", file) { "encoder" })
