@@ -465,8 +465,9 @@ impl Bootstrap {
         }
     }
     fn update_booking_expiry(&self, i: usize, row: &Value) -> Result<()> {
+        // Web returns an extension DTO, not the initial snake_case booking row.
         let expiry = row
-            .get("expires_at")
+            .get("expiresAt")
             .and_then(Value::as_u64)
             .ok_or("booking expiry missing")?;
         if expiry > 9_007_199_254_740_991 || expiry <= now()? {
