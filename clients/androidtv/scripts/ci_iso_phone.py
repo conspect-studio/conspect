@@ -75,7 +75,8 @@ def parse_takes(output: str, audio: bool, reasons: list[str], extra_statuses: in
             if not (48_000 <= frames and abs(frames - packets * 1024) <= 4096 and gaps < packets
                     and min(input_us, output_us) >= 950_000 and abs(input_us - output_us) <= 100_000
                     and abs(pcm_us - output_us) <= 100_000 and abs(pcm_us - take['duration_us']) <= 500_000):
-                raise cc.fail('incomplete virtual microphone decode')
+                raise cc.fail(f'incomplete virtual microphone decode: packets={packets} frames={frames} '
+                              f'input_us={input_us} output_us={output_us} gaps={gaps} video_us={match[1]}')
             take.update(rate_hz=48000, channels=channels, aac_packets=packets, pcm_frames=frames,
                         aac_span_us=input_us, pcm_span_us=output_us, aac_gaps=gaps, decoder_eos=True)
         results.append(take)
