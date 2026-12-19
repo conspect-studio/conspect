@@ -1,0 +1,45 @@
+package studio.conspect.cast.tv.iso
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class AudioCoverageTest {
+    private fun observed(first: Long, count: Int, span: Long, videoLast: Long = 4_743_400L): Boolean {
+        val coverage = AudioCoverage()
+        coverage.video(0)
+        coverage.video(videoLast)
+        repeat(count) { coverage.audio(first + it * span / (count - 1)) }
+        return coverage.covered()
+    }
+
+    @Test fun rejectsMeasuredLateStartAndShortTailTogether() {
+        assertFalse(observed(450_000, 198, 4_213_333))
+        assertFalse(observed(0, 130, 2_757_333, 4_089_167))
+        assertTrue(observed(0, 202, 4_293_333, 4_528_900))
+    }
+
+    @Test fun longInteriorGapIsNotMaskedByAnEarlyStartOrLaterAudio() {
+        val coverage = AudioCoverage()
+        coverage.video(1_000_000)
+        coverage.video(3_000_000)
+        repeat(200) { if (it !in 60..95) coverage.audio(it * 21_333L) }
+        assertFalse(coverage.covered())
+    }
+
+    @Test fun partialShortTakesAndBoundaryOffsets() {
+        assertFalse(observed(250_000, 12, 234_667, 400_000))
+        assertTrue(observed(500_000, 100, 2_112_000, 2_500_000))
+        assertFalse(observed(500_001, 100, 2_112_000, 2_500_000))
+    }
+
+    @Test fun rejectMissingSamplesAndRegressingAudio() {
+        val coverage = AudioCoverage()
+        coverage.video(0)
+        coverage.video(80_000)
+        assertFalse(coverage.covered())
+        coverage.audio(0)
+        coverage.audio(21_333)
+        coverage.audio(0)
+        assertFalse(coverage.covered())
+    }
+}

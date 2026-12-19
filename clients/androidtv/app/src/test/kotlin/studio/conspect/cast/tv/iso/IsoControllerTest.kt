@@ -20,6 +20,7 @@ class IsoControllerTest {
     private var allowed = true
     private var visible = true
     private var valid = true
+    private var covered: () -> Boolean = { true }
     private val store by lazy { IsoClipStore(folder.root, usableBytes = { free }) { _, mic -> valid && mic } }
     private val sessions = mutableListOf<Session>()
     private class Session(val options: IsoStart, val started: () -> Unit, val finished: (IsoResult) -> Unit) {
@@ -31,7 +32,7 @@ class IsoControllerTest {
     }
     private val controller by lazy {
         IsoController({ store }, { check(!readFails); free }, { allowed }, { clock }, { disk.add(it) }, { main.add(it) },
-            { timers.add(it) }) { options, started, finished ->
+            { timers.add(it) }, audioCovered = { covered() }) { options, started, finished ->
             val session = Session(options, started, finished)
             sessions.add(session)
             object : IsoStop {
@@ -322,6 +323,21 @@ class IsoControllerTest {
         assertTrue(disk.isEmpty())
         assertEquals(1, timers.size)
         assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single().status)
+    }
+
+    @Test fun missingOrUnverifiableAudioIsPlayableButNotComplete() {
+        for (fail in listOf(false, true)) {
+            covered = { if (fail) throw java.io.IOException() else false }
+            start()
+            drain()
+            sessions.last().finish()
+            drain()
+            assertEquals(IsoOutcome.INTERRUPTED, controller.state.outcome)
+            val id = checkNotNull(controller.state.clipId)
+            assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single { it.id == id }.status)
+            assertEquals("media", store.playbackFile(id).readText())
+        }
+        assertTrue(store.incompleteIds().isEmpty())
     }
 
     @Test fun unreadableCapacityDoesNotInventLowSpace() {
