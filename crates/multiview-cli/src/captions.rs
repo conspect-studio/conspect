@@ -1068,9 +1068,8 @@ const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 
 /// The per-source caption reader loop, run on a dedicated ingest thread.
 ///
-/// Opens the resolved rendition `m3u8`, finds its subtitle stream, builds a
-/// `WebVTT` [`CaptionDecoder`], pumps packets, and publishes each decoded cue
-/// into the per-source [`CueStore`].
+/// Reads the resolved rendition `m3u8`, maps its `WebVTT` segments through the
+/// video clock and publishes cues into the per-source [`CueStore`].
 ///
 /// A **live** rendition (an HLS source) is **supervised-reconnected** on
 /// EOF/error, mirroring the video [`ingest_loop`](crate::pipeline) bracket: a
@@ -1133,6 +1132,18 @@ pub fn caption_loop(plan: &CaptionPlan, stop: &AtomicBool) {
 /// refuses a local one). Cues are mapped only through a video anchor on their
 /// own clock ([`ClockMatch`]): a splice restarts the cue clock.
 fn read_captions(plan: &CaptionPlan, stop: &AtomicBool) -> Result<(), String> {
+    let mut pending = PendingCues::default();
+    let result = read_rendition(plan, stop, &mut pending);
+    // Include the tail of the last throttled interval on end, stop or error.
+    pending.report_drops(&plan.id, true);
+    result
+}
+
+fn read_rendition(
+    plan: &CaptionPlan,
+    stop: &AtomicBool,
+    pending: &mut PendingCues,
+) -> Result<(), String> {
     // A bare local path (a local master) becomes a `file://` URL once, so
     // relative segment URIs resolve and fetch in the same form.
     let rendition_url = if has_scheme(&plan.rendition_url) {
@@ -1143,7 +1154,6 @@ fn read_captions(plan: &CaptionPlan, stop: &AtomicBool) -> Result<(), String> {
     let allowed = rendition_protocols(&rendition_url)?;
     let mut clock = ClockMatch::default();
     let mut next_seq: Option<u64> = None;
-    let mut pending = PendingCues::default();
     loop {
         if stop.load(Ordering::Acquire) || plan.store.generation() != plan.generation {
             return Ok(());
@@ -1189,11 +1199,9 @@ fn read_captions(plan: &CaptionPlan, stop: &AtomicBool) -> Result<(), String> {
             // epoch (see [`ClockMatch`]).
             let anchor = match clock.segment(plan, segment, cues.first(), stop) {
                 SegmentMapping::Map(anchor) => anchor,
-                SegmentMapping::Skip => {
-                    pending.dropped = pending
-                        .dropped
-                        .saturating_add(u64::try_from(cues.len()).unwrap_or(u64::MAX));
-                    pending.report_drops(&plan.id);
+                SegmentMapping::Skip(reason) => {
+                    pending.record(reason, cues.len());
+                    pending.report_drops(&plan.id, false);
                     clock.advance(segment, None);
                     continue;
                 }
@@ -1201,6 +1209,11 @@ fn read_captions(plan: &CaptionPlan, stop: &AtomicBool) -> Result<(), String> {
             };
             let mapped: Vec<CaptionCue> =
                 cues.iter().filter_map(|cue| map_cue(anchor, cue)).collect();
+            pending.record(
+                Discard::InvalidMapping,
+                cues.len().saturating_sub(mapped.len()),
+            );
+            pending.report_drops(&plan.id, false);
             let latest_start = mapped.iter().map(CaptionCue::start).max();
             let earliest_end = mapped.iter().map(CaptionCue::end).min();
             clock.advance(segment, latest_start.zip(earliest_end));
@@ -1210,7 +1223,7 @@ fn read_captions(plan: &CaptionPlan, stop: &AtomicBool) -> Result<(), String> {
             let mut mapped = mapped.into_iter().peekable();
             while mapped.peek().is_some() {
                 let chunk: Vec<CaptionCue> = mapped.by_ref().take(PENDING_CUE_CAP / 2).collect();
-                publish_cues(plan, &mut pending, chunk, stop);
+                publish_cues(plan, pending, chunk, stop);
             }
         }
         if playlist.ended {
@@ -1301,7 +1314,7 @@ const RENDITION_FETCH_BUDGET: std::time::Duration = std::time::Duration::from_se
 /// With no position estimate (a reader's first segment, or after a sequence
 /// gap), a cue maps through the video's current mapping when that puts it
 /// within this distance of the shown picture.
-const SAME_CLOCK_NS: i64 = 60_000_000_000;
+const SAME_CLOCK_NS: u64 = 60_000_000_000;
 /// The longest a segment waits for the video to resolve its mapping
 /// ([`ClockMatch`]): a reader runs a live window (a few segments) ahead.
 const CLOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
@@ -1383,7 +1396,7 @@ enum SegmentMapping {
     /// Map its cues through this mapping.
     Map(CueAnchor),
     /// Skip its cues (stale, or unresolvable within the bound).
-    Skip,
+    Skip(Discard),
     /// Stop reading (stop raised or a newer generation).
     Stop,
 }
@@ -1400,13 +1413,16 @@ impl ClockMatch {
     ) -> SegmentMapping {
         self.continuity(segment);
         let Some(first) = first else {
-            return SegmentMapping::Skip;
+            // An empty segment contributes zero discards.
+            return SegmentMapping::Skip(Discard::StaleEpoch);
         };
         match self.mapped {
             Some((epoch, anchor)) if epoch == segment.discontinuity => {
                 return SegmentMapping::Map(anchor)
             }
-            Some((epoch, _)) if segment.discontinuity < epoch => return SegmentMapping::Skip,
+            Some((epoch, _)) if segment.discontinuity < epoch => {
+                return SegmentMapping::Skip(Discard::StaleEpoch)
+            }
             _ => {}
         }
         // When the segment opens a new epoch after a mapped one: its start
@@ -1430,11 +1446,11 @@ impl ClockMatch {
                     self.mapped = Some((segment.discontinuity, anchor));
                     return SegmentMapping::Map(anchor);
                 }
-                Look::Stale => return SegmentMapping::Skip,
+                Look::Stale => return SegmentMapping::Skip(Discard::StaleEpoch),
                 Look::Wait => {}
             }
             if started.elapsed() >= CLOCK_WAIT {
-                return SegmentMapping::Skip;
+                return SegmentMapping::Skip(Discard::ClockTimeout);
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1513,7 +1529,7 @@ impl ClockMatch {
             };
         }
         let at = crate::vtt_rendition::project_raw(first.raw_start, raw0, anchor.pts0);
-        if at.as_nanos().saturating_sub(shown).abs() <= SAME_CLOCK_NS {
+        if at.as_nanos().abs_diff(shown) <= SAME_CLOCK_NS {
             Look::Take(current)
         } else {
             Look::Wait
@@ -1587,7 +1603,7 @@ fn same_mapping(a: CueAnchor, b: CueAnchor) -> bool {
             },
         ) => {
             let at = crate::vtt_rendition::project_raw(raw1, raw0, pts0);
-            at.as_nanos().saturating_sub(pts1.as_nanos()).abs() <= 1_000_000
+            at.as_nanos().abs_diff(pts1.as_nanos()) <= 1_000_000
         }
         _ => false,
     }
@@ -1612,11 +1628,38 @@ const PENDING_BYTES_CAP: usize = 256 * 1024;
 const CUE_AHEAD_NS: i64 = 2_000_000_000;
 const CUE_FUTURE_NS: i64 = 120_000_000_000;
 
+/// Count parsed cue occurrences, not distinct lines. HLS may repeat a cue
+/// across segments, so an expired occurrence alone does not prove viewer loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Discard {
+    StaleEpoch,
+    ClockTimeout,
+    InvalidMapping,
+    Oversized,
+    TooFar,
+    ExpiredOnArrival,
+    Evicted,
+    ExpiredInQueue,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Discards {
+    stale_epoch: u64,
+    clock_timeout: u64,
+    invalid_mapping: u64,
+    oversized: u64,
+    too_far: u64,
+    expired_on_arrival: u64,
+    evicted: u64,
+    expired_in_queue: u64,
+}
+
 #[derive(Default)]
 struct PendingCues {
     cues: Vec<CaptionCue>,
     bytes: usize,
     dropped: u64,
+    reasons: Discards,
     reported_at: Option<std::time::Instant>,
 }
 
@@ -1632,13 +1675,38 @@ fn cue_bytes(cue: &CaptionCue) -> usize {
 }
 
 impl PendingCues {
+    fn record(&mut self, why: Discard, count: usize) {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        let bucket = match why {
+            Discard::StaleEpoch => &mut self.reasons.stale_epoch,
+            Discard::ClockTimeout => &mut self.reasons.clock_timeout,
+            Discard::InvalidMapping => &mut self.reasons.invalid_mapping,
+            Discard::Oversized => &mut self.reasons.oversized,
+            Discard::TooFar => &mut self.reasons.too_far,
+            Discard::ExpiredOnArrival => &mut self.reasons.expired_on_arrival,
+            Discard::Evicted => &mut self.reasons.evicted,
+            Discard::ExpiredInQueue => &mut self.reasons.expired_in_queue,
+        };
+        *bucket = bucket.saturating_add(count);
+        self.dropped = self.dropped.saturating_add(count);
+    }
+
     fn push(&mut self, cue: CaptionCue, cursor: Option<MediaTime>) {
         let size = cue_bytes(&cue);
         let too_far = cursor
             .is_some_and(|at| cue.start().as_nanos() > at.as_nanos().saturating_add(CUE_FUTURE_NS));
         let stale = cursor.is_some_and(|at| cue.end() <= at);
         if size > PENDING_BYTES_CAP || too_far || stale {
-            self.dropped = self.dropped.saturating_add(1);
+            self.record(
+                if size > PENDING_BYTES_CAP {
+                    Discard::Oversized
+                } else if too_far {
+                    Discard::TooFar
+                } else {
+                    Discard::ExpiredOnArrival
+                },
+                1,
+            );
             return;
         }
         let pos = self
@@ -1651,7 +1719,7 @@ impl PendingCues {
             // many future cues. Drop farthest-future first.
             if let Some(removed) = self.cues.pop() {
                 self.bytes = self.bytes.saturating_sub(cue_bytes(&removed));
-                self.dropped = self.dropped.saturating_add(1);
+                self.record(Discard::Evicted, 1);
             }
         }
     }
@@ -1672,7 +1740,7 @@ impl PendingCues {
             let cue = self.cues.remove(0);
             self.bytes = self.bytes.saturating_sub(cue_bytes(&cue));
             if cue.end() <= displayed.pts {
-                self.dropped = self.dropped.saturating_add(1);
+                self.record(Discard::ExpiredInQueue, 1);
             } else {
                 plan.store
                     .publish_for_generation(plan.generation, cue.start(), cue.end(), cue);
@@ -1680,16 +1748,22 @@ impl PendingCues {
         }
     }
 
-    fn report_drops(&mut self, id: &str) {
-        if self.dropped > 0
-            && self
-                .reported_at
-                .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5))
+    fn report_drops(&mut self, id: &str, final_interval: bool) {
+        if self.dropped == 0
+            || (!final_interval
+                && self
+                    .reported_at
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)))
         {
-            tracing::warn!(source = %id, dropped = self.dropped, "caption cues discarded by bounded reader window");
-            self.dropped = 0;
-            self.reported_at = Some(std::time::Instant::now());
+            return;
         }
+        let r = std::mem::take(&mut self.reasons);
+        let dropped = std::mem::take(&mut self.dropped);
+        tracing::warn!(source = %id, dropped, stale_epoch=r.stale_epoch, clock_timeout=r.clock_timeout,
+            invalid_mapping=r.invalid_mapping, oversized=r.oversized, too_far=r.too_far,
+            expired_on_arrival=r.expired_on_arrival, evicted=r.evicted, expired_in_queue=r.expired_in_queue,
+            final_interval, "caption cues discarded by bounded reader window");
+        self.reported_at = Some(std::time::Instant::now());
     }
 }
 
@@ -1713,12 +1787,13 @@ fn publish_cues(
         pending.push(cue, cursor);
     }
     pending.flush(plan);
-    pending.report_drops(&plan.id);
+    pending.report_drops(&plan.id, false);
     while !stop.load(Ordering::Acquire)
         && plan.store.generation() == plan.generation
         && !pending.cues.is_empty()
     {
         pending.flush(plan);
+        pending.report_drops(&plan.id, false);
         if pending.cues.is_empty() {
             break;
         }
@@ -2560,6 +2635,121 @@ input_id = "cam_b"
                 event_clock: None,
             },
         )));
+    }
+
+    #[test]
+    fn thirty_minutes_of_repeated_expired_cues_do_not_imply_missing_lines() {
+        let plan = reader_plan();
+        let mut pending = PendingCues::default();
+        let make = |second: i64| {
+            CaptionCue::try_text(
+                MediaTime::from_nanos(second * 1_000_000_000),
+                MediaTime::from_nanos((second + 1) * 1_000_000_000),
+                vec![format!("line {second}")],
+                None,
+            )
+            .unwrap()
+        };
+        for second in 0..1800 {
+            show_at(&plan, second);
+            let at = MediaTime::from_nanos(second * 1_000_000_000);
+            if second > 0 && second % 20 == 0 {
+                pending.push(make(second - 1), Some(at));
+            }
+            pending.push(make(second), Some(at));
+            pending.flush(&plan);
+            assert!(plan.store.active_at(at).is_some());
+        }
+        assert_eq!(pending.dropped, 89);
+        assert_eq!(
+            pending.reasons,
+            Discards {
+                expired_on_arrival: 89,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn reader_reports_late_arrival_separately_from_queue_loss() {
+        let plan = reader_plan();
+        let mut pending = PendingCues::default();
+        let cue = |s: i64| {
+            CaptionCue::try_text(
+                MediaTime::from_nanos(s * 1_000_000_000),
+                MediaTime::from_nanos((s + 1) * 1_000_000_000),
+                vec!["x".into()],
+                None,
+            )
+            .unwrap()
+        };
+        let at = Some(MediaTime::from_nanos(1_000_000_000));
+        pending.push(cue(0), at);
+        pending.push(cue(122), at);
+        for s in 1..=17 {
+            pending.push(cue(s), at);
+        }
+        show_at(&plan, 3);
+        pending.flush(&plan);
+        assert_eq!(pending.dropped, 5);
+        assert_eq!(
+            pending.reasons,
+            Discards {
+                expired_on_arrival: 1,
+                too_far: 1,
+                evicted: 1,
+                expired_in_queue: 2,
+                ..Default::default()
+            }
+        );
+        pending.report_drops("test", false);
+        assert_eq!(pending.reasons, Discards::default());
+        pending.record(Discard::ClockTimeout, 3);
+        pending.record(Discard::StaleEpoch, 2);
+        pending.record(Discard::InvalidMapping, 1);
+        pending.report_drops("test", false);
+        assert_eq!(pending.dropped, 6);
+        assert_eq!(
+            pending.reasons,
+            Discards {
+                clock_timeout: 3,
+                stale_epoch: 2,
+                invalid_mapping: 1,
+                ..Default::default()
+            }
+        );
+        pending.report_drops("test", true);
+        assert_eq!(pending.dropped, 0);
+        assert_eq!(pending.reasons, Discards::default());
+    }
+
+    #[test]
+    fn startup_rejects_extreme_distance_even_after_a_clock_reset() {
+        let plan = reader_plan();
+        show_at(&plan, 0);
+        plan.video_anchor
+            .store(Some(Arc::new(crate::pipeline::LiveAnchor {
+                generation: 1,
+                out0: MediaTime::ZERO,
+                pts0: MediaTime::from_nanos(i64::MIN),
+                raw_pts0_ns: Some(0),
+            })));
+        let cues = vtt_cues("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nx\n");
+        assert_eq!(
+            ClockMatch::look(&plan, cues.first().unwrap(), None, 1_000_000_000),
+            Look::Wait
+        );
+    }
+
+    #[test]
+    fn extreme_mapping_distances_are_not_close() {
+        let anchor = |n| CueAnchor::Raw {
+            raw0: 0,
+            pts0: MediaTime::from_nanos(n),
+        };
+        assert!(!same_mapping(anchor(i64::MIN), anchor(0)));
+        assert!(same_mapping(anchor(0), anchor(1_000_000)));
+        assert!(!same_mapping(anchor(0), anchor(1_000_001)));
     }
 
     /// #526: a cue on the MPEG-TS clock maps through the video anchor; with
