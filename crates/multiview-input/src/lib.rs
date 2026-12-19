@@ -112,6 +112,7 @@ pub mod reconnect;
 pub mod rtp_audio;
 pub mod sap;
 pub mod scte;
+pub mod sdp;
 pub mod source;
 pub mod source_events;
 pub mod srt;
