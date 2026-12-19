@@ -325,6 +325,63 @@ struct Escrow {
     bound: Option<([u8; 16], u64, crate::spool::ReceiptSpool)>,
 }
 
+// Funding responses include current balances. Do not overlap their HTTP
+// with a receipt, but never queue a renewal behind a stream of receipts.
+#[derive(Default)]
+struct BookingGate {
+    ledger: std::sync::Mutex<Escrow>,
+    renewing: std::sync::atomic::AtomicBool,
+}
+
+impl BookingGate {
+    fn enter(&self, renewal: bool) -> Result<std::sync::MutexGuard<'_, Escrow>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if renewal && self.renewing.swap(true, SeqCst) {
+            return Err("booking lock");
+        }
+        // One bounded 3s HTTP request plus a second for local persistence.
+        let until = Instant::now() + Duration::from_secs(4);
+        let result = loop {
+            if Instant::now() >= until {
+                break Err("booking lock");
+            }
+            if renewal || !self.renewing.load(SeqCst) {
+                match self.ledger.try_lock() {
+                    Ok(guard) if renewal || !self.renewing.load(SeqCst) => break Ok(guard),
+                    Err(std::sync::TryLockError::Poisoned(_)) => break Err("booking lock"),
+                    _ => (),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        if renewal {
+            self.renewing.store(false, SeqCst);
+        }
+        result
+    }
+}
+
+#[test]
+fn pending_renewal_precedes_a_second_receipt() {
+    let gate = BookingGate::default();
+    let first = gate.enter(false).unwrap();
+    std::thread::scope(|scope| {
+        let renewal = scope.spawn(|| {
+            let mut ledger = gate.enter(true).unwrap();
+            ledger.funded = 800_000;
+        });
+        let until = Instant::now() + Duration::from_secs(2);
+        while !gate.renewing.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert!(gate.enter(true).is_err());
+        drop(first);
+        assert_eq!(gate.enter(false).unwrap().funded, 800_000);
+        renewal.join().unwrap();
+    });
+}
+
 #[derive(Clone, Copy)]
 struct BookingWindow {
     expiry: u64,
@@ -396,7 +453,7 @@ pub struct Bootstrap {
     bookings: Option<[String; 2]>,
     // One control transaction at a time per booking, including HTTP and
     // durable ACK. Never acquired by grant, lease or receiver paths.
-    escrow: Arc<[std::sync::Mutex<Escrow>; 2]>,
+    escrow: Arc<[BookingGate; 2]>,
     booking_expiries: Arc<std::sync::Mutex<Option<[BookingWindow; 2]>>>,
     admission_clock: Arc<dyn EpochAdmissionClock>,
     expected_validated: Arc<std::sync::atomic::AtomicBool>,
@@ -758,12 +815,15 @@ impl Bootstrap {
                 return Err("reserved balance");
             }
             // Clones made before booking must never share another booking's ledger.
-            ledgers.push(std::sync::Mutex::new(Escrow {
-                funded,
-                rate,
-                created,
-                bound: None,
-            }));
+            ledgers.push(BookingGate {
+                ledger: std::sync::Mutex::new(Escrow {
+                    funded,
+                    rate,
+                    created,
+                    bound: None,
+                }),
+                ..Default::default()
+            });
             expiries.push(BookingWindow {
                 expiry,
                 acknowledged: Instant::now(),
@@ -854,7 +914,7 @@ impl Bootstrap {
                         continue;
                     }
                     let b = &self.bookings.as_ref().ok_or("no bookings")?[i];
-                    let mut escrow = self.escrow[i].lock().map_err(|_| "booking lock")?;
+                    let mut escrow = self.escrow[i].enter(true)?;
                     let row = Self::call(
                         t,
                         &self.takers[i],
@@ -914,7 +974,7 @@ impl Bootstrap {
             .as_ref()
             .and_then(|b| b.get(i))
             .ok_or("no booking")?;
-        let mut escrow = self.escrow[i].lock().map_err(|_| "booking lock")?;
+        // A's expected 409 never adds escrow and must not wait on a receipt.
         if i == 0 && self.profile.funded {
             let mut observed = self
                 .expected_extension
@@ -948,6 +1008,7 @@ impl Bootstrap {
             *observed = Some(now()?);
             return Ok(());
         }
+        let mut escrow = self.escrow[i].enter(true)?;
         self.booking_live(i, now()?)?;
         let row = Self::call(
             t,
@@ -1181,7 +1242,7 @@ impl Bootstrap {
                 &expected[if i == 0 { "bookingA" } else { "bookingB" }],
                 "booking",
             )?;
-            let mut escrow = self.escrow[i].lock().map_err(|_| "booking lock")?;
+            let mut escrow = self.escrow[i].enter(false)?;
             if escrow.bound.is_some() {
                 return Err("receipt spool");
             }
@@ -1205,7 +1266,7 @@ impl Bootstrap {
             .as_ref()
             .and_then(|v| v.get(i))
             .ok_or("no bookings")?;
-        let mut escrow = self.escrow[i].lock().map_err(|_| "booking lock")?;
+        let mut escrow = self.escrow[i].enter(false)?;
         let funded = escrow.funded;
         let (booking, run, spool) = escrow.bound.as_mut().ok_or("receipt spool")?;
         if receipt.run_generation != *run

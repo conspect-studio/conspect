@@ -19,7 +19,7 @@ Release and exhaustion deny receiver A while receiver B continues. Story withdra
 
 ### Receipt and extension ordering (#205)
 
-Web reports **remaining** escrow, not the original reservation. A receipt can observe a concurrent extension even if its POST began earlier. The proof therefore serializes those two operations per booking from before HTTP through durable acknowledgement. Neither the other booking nor the grant, lease or watchdog workers take that gate. No receiver lock spans either HTTP request.
+Web reports **remaining** escrow, not the original reservation. A receipt can observe a concurrent extension even if its POST began earlier. The proof therefore serializes receipts and funding extensions per booking from before HTTP through durable acknowledgement. A pending renewal takes priority over further receipts; gate admission fails closed after four seconds (one three-second transport timeout plus local persistence margin). Funded A's expected refusal never adds escrow and runs independently, even during receipt HTTP. Neither the other booking nor the grant, lease or watchdog workers take that gate. No receiver lock spans either HTTP request.
 
 Fresh bookings start at zero charged and `reserved_micro` equal to the rounded cumulative price at `rate_micro_per_minute`. Before media, bind the validated booking and lease generation to this balance, including any confirmed handoff extensions. Only a fresh 201 for the same booking, exact duration and expiry step may increase escrow. Verify `addedReservedMicro` against the difference of rounded cumulative prices and `reservedMicro` against the previous remaining amount plus that increment. Persist the new balance in RS05 before publishing the extended window. A replay 200 is not funding.
 

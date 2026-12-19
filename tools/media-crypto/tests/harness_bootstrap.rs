@@ -337,6 +337,15 @@ fn rejects_stale_active_lease_and_untrusted_origin() {
 }
 #[test]
 fn actual_tls_acquire_two_bookings_renew_marker_release() {
+    tls_bookings(false);
+}
+
+#[test]
+fn credit_refusal_completes_while_receipt_http_is_parked() {
+    tls_bookings(true);
+}
+
+fn tls_bookings(funded: bool) {
     let mut p = CertificateParams::new(vec![]).unwrap();
     p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let key = KeyPair::generate().unwrap();
@@ -416,10 +425,11 @@ fn actual_tls_acquire_two_bookings_renew_marker_release() {
                     let org = if step == 1 { "org_a" } else { "org_b" };
                     assert!(header
                         .starts_with(&format!("POST /v0/organisations/{org}/exchange/bookings ")));
-                    assert_eq!(body["durationMs"], 60000);
+                    let duration = if funded && step == 1 { 10000 } else { 60000 };
+                    assert_eq!(body["durationMs"], duration);
                     (
                         201,
-                        json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+60000,"rate_micro_per_minute":600000,"charged_micro":0,"reserved_micro":600000}),
+                        json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+duration,"rate_micro_per_minute":600000,"charged_micro":0,"reserved_micro":duration*10}),
                     )
                 }
                 3 => {
@@ -450,8 +460,11 @@ fn actual_tls_acquire_two_bookings_renew_marker_release() {
         }
     });
     let transport = VerifiedHttpsTransport::from_trusted_ca_pem(ca.pem().as_bytes()).unwrap();
-    let mut client =
-        harness::Bootstrap::parse(&manifest(&format!("https://[::1]:{port}/"))).unwrap();
+    let mut m = manifest(&format!("https://[::1]:{port}/"));
+    if funded {
+        m["scenario"]["fixtureProfile"] = json!({"name":"funded-expiry"});
+    }
+    let mut client = harness::Bootstrap::parse(&m).unwrap();
     client.acquire(Arc::new(transport.clone())).unwrap();
     client.book(&transport).unwrap();
     client.renew(&transport).unwrap();
@@ -512,6 +525,7 @@ fn ordered_escrow(client: &harness::Bootstrap, expected: &Value, dir: &std::path
     use std::sync::{mpsc, Mutex};
     use std::time::Duration;
     struct Mock {
+        funded: bool,
         entered: mpsc::Sender<()>,
         release: Mutex<mpsc::Receiver<()>>,
         expiry: u64,
@@ -534,7 +548,7 @@ fn ordered_escrow(client: &harness::Bootstrap, expected: &Value, dir: &std::path
                         .unwrap();
                     (
                         200,
-                        json!({"sequence":1,"chargedMicro":10000,"chargedMicroTotal":10000,"reservedMicro":590000}),
+                        json!({"sequence":1,"chargedMicro":10000,"chargedMicroTotal":10000,"reservedMicro":if self.funded {90000} else {590000}}),
                     )
                 } else {
                     (
@@ -544,6 +558,10 @@ fn ordered_escrow(client: &harness::Bootstrap, expected: &Value, dir: &std::path
                 }
             } else {
                 assert!(r.url.ends_with("/extend"));
+                if self.funded {
+                    assert_eq!(body["extraDurationMs"], 5000);
+                    return Ok(AuthorityHttpResponse { status:409,body:serde_json::to_vec(&json!({"status":409,"title":"Conflict","type":"about:blank","detail":"prepaid exchange balance cannot cover"})).unwrap() });
+                }
                 assert!(ReceiptSpool::open(&self.path)
                     .unwrap()
                     .pending([21; 16], 793)
@@ -590,6 +608,7 @@ fn ordered_escrow(client: &harness::Bootstrap, expected: &Value, dir: &std::path
     let (entered, wait) = mpsc::channel();
     let (release, rx) = mpsc::channel();
     let t = &Mock {
+        funded: client.funded_expiry(),
         entered,
         release: Mutex::new(rx),
         expiry: client.booking_expiry().unwrap(),
@@ -602,6 +621,14 @@ fn ordered_escrow(client: &harness::Bootstrap, expected: &Value, dir: &std::path
         wait.recv_timeout(Duration::from_secs(5)).unwrap();
         // B must not wait on A and must reject the wrong pending identity.
         assert!(worker.receipt(t, 1, make(1)).is_err());
+        if t.funded {
+            worker.extend_booking(t, 0, 1).unwrap();
+            assert!(worker.extension_refused_at().is_some());
+            assert!(!handle.is_finished());
+            release.send(()).unwrap();
+            handle.join().unwrap().unwrap();
+            return;
+        }
         let (start, ready) = mpsc::channel();
         let extension = scope.spawn(move || {
             start.send(()).unwrap();
@@ -612,6 +639,9 @@ fn ordered_escrow(client: &harness::Bootstrap, expected: &Value, dir: &std::path
         handle.join().unwrap().unwrap();
         extension.join().unwrap().unwrap();
     });
+    if t.funded {
+        return;
+    }
     spool.record_and_queue([21; 16], make(2)).unwrap();
     client.receipt(t, 0, make(2)).unwrap();
     assert!(client.receipt(t, 0, make(1)).is_err());
