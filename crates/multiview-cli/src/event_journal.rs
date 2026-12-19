@@ -60,7 +60,7 @@ pub enum Observation {
         /// Payload kind.
         kind: PacketKind,
         /// Exact payload bytes.
-        bytes: Vec<u8>,
+        bytes: Arc<[u8]>,
         /// Transport PID.
         pid: Option<u16>,
         /// Packet time on the 90 kHz clock, masked to 33 bits.
@@ -137,6 +137,79 @@ impl JournalFeed {
     }
     fn count_drop(&self) {
         self.counters.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Borrowed evidence. Neither queue can prevent an offer to the other (#778).
+#[cfg(any(feature = "ffmpeg", test))]
+pub(crate) struct DemuxPacket<'a> {
+    pub source: &'a str,
+    pub kind: crate::source_event_packet::MetadataKind,
+    pub bytes: &'a [u8],
+    pub pid: Option<u16>,
+    pub pts: Option<i64>,
+    pub time_base_num: i32,
+    pub time_base_den: i32,
+    pub video_fence: u64,
+}
+
+#[cfg(any(feature = "ffmpeg", test))]
+impl<'a> DemuxPacket<'a> {
+    /// True only if live accepted the packet. Journal loss is counted separately.
+    #[must_use]
+    pub(crate) fn offer(
+        self,
+        journal: Option<&JournalFeed>,
+        live: &SyncSender<crate::source_event_packet::MetadataPacket>,
+    ) -> bool {
+        self.offer_with(journal, live, Arc::from)
+    }
+
+    fn offer_with(
+        self,
+        journal: Option<&JournalFeed>,
+        live: &SyncSender<crate::source_event_packet::MetadataPacket>,
+        own: impl FnOnce(&'a [u8]) -> Arc<[u8]>,
+    ) -> bool {
+        use crate::source_event_packet::{MetadataKind, MetadataPacket};
+        let live_size_ok = self.bytes.len() <= 4096;
+        let journal = journal.filter(|feed| {
+            let allowed = self.bytes.len() <= MAX_PAYLOAD_BYTES;
+            if !allowed {
+                feed.count_drop();
+            }
+            allowed
+        });
+        if !live_size_ok && journal.is_none() {
+            return false;
+        }
+        let bytes = own(self.bytes);
+        if let Some(feed) = journal {
+            feed.offer(Observation::Packet {
+                source: self.source.to_owned(),
+                kind: match self.kind {
+                    MetadataKind::Scte35 => PacketKind::Scte35,
+                    MetadataKind::Id3 => PacketKind::Id3,
+                },
+                bytes: Arc::clone(&bytes),
+                pid: self.pid,
+                pts_90k: self
+                    .pts
+                    .and_then(|pts| to_90k(pts, self.time_base_num, self.time_base_den)),
+                received_ns: wall_now_ns(),
+            });
+        }
+        live_size_ok
+            && live
+                .try_send(MetadataPacket {
+                    kind: self.kind,
+                    bytes,
+                    pts: self.pts,
+                    time_base_num: self.time_base_num,
+                    time_base_den: self.time_base_den,
+                    video_fence: self.video_fence,
+                })
+                .is_ok()
     }
 }
 
@@ -1201,7 +1274,7 @@ mod tests {
         Observation::Packet {
             source: "cnn".into(),
             kind,
-            bytes,
+            bytes: bytes.into(),
             pid: Some(0x1E3),
             pts_90k: Some(pts),
             received_ns,
@@ -1330,7 +1403,7 @@ mod tests {
         w.handle(Observation::Packet {
             source: "cnn".into(),
             kind: PacketKind::Scte35,
-            bytes: vec![0xFC],
+            bytes: Arc::from([0xFC]),
             pid: Some(0),
             pts_90k: Some(SPLICE - 450_000),
             received_ns: utc,
@@ -1369,6 +1442,144 @@ mod tests {
         assert_eq!(summary.markers[0].name, "HLS Cue Out");
         assert_eq!(summary.markers[0].start_at, None);
         assert_eq!(summary.markers[0].duration_ms, Some(30_000));
+    }
+
+    fn demux_sample(bytes: &[u8], video_fence: u64) -> DemuxPacket<'_> {
+        DemuxPacket {
+            source: "sample",
+            kind: crate::source_event_packet::MetadataKind::Scte35,
+            bytes,
+            pid: Some(71),
+            pts: Some(100),
+            time_base_num: 1,
+            time_base_den: 1000,
+            video_fence,
+        }
+    }
+
+    #[test]
+    fn demux_payload_ownership_and_independent_limits() {
+        for enabled in [false, true] {
+            for size in [4096, 4097, 65536, 65537, 8 * 1024 * 1024] {
+                let (tx, rx) = sync_channel(1);
+                let feed = JournalFeed {
+                    tx,
+                    counters: Arc::default(),
+                };
+                let (live, packets) = sync_channel(1);
+                let bytes = vec![71; size];
+                let mut copied = 0;
+                let accepted =
+                    demux_sample(&bytes, 22).offer_with(enabled.then_some(&feed), &live, |slice| {
+                        copied += slice.len();
+                        Arc::from(slice)
+                    });
+                let journal_ok = enabled && size <= 65536;
+                let live_ok = size <= 4096;
+                assert_eq!(accepted, live_ok);
+                assert_eq!(
+                    feed.counters.snapshot().dropped,
+                    u64::from(enabled && !journal_ok)
+                );
+                assert_eq!(copied, if journal_ok || live_ok { size } else { 0 });
+                let packet = packets.try_recv().ok();
+                assert_eq!(packet.is_some(), live_ok);
+                let observation = rx.try_recv().ok();
+                assert_eq!(observation.is_some(), journal_ok);
+                if let Some(observation) = observation {
+                    let Observation::Packet {
+                        bytes: raw,
+                        kind: PacketKind::Scte35,
+                        pid: Some(71),
+                        pts_90k: Some(9000),
+                        ..
+                    } = observation
+                    else {
+                        panic!("wrong journal provenance")
+                    };
+                    assert_eq!(&*raw, &bytes[..]);
+                    if let Some(p) = packet {
+                        assert_eq!(p.bytes.as_ptr(), raw.as_ptr());
+                        assert_eq!(
+                            (p.video_fence, p.pts, p.time_base_num, p.time_base_den),
+                            (22, Some(100), 1, 1000)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn journal_pressure_preserves_live_brackets_while_reducing_payload_copies() {
+        use crate::source_event_packet::{MetadataKind, PacketGate};
+        let (tx, _stalled) = sync_channel(1);
+        let feed = JournalFeed {
+            tx,
+            counters: Arc::default(),
+        };
+        let (live, packets) = sync_channel(32);
+        let bytes = vec![0x35; 65537];
+        let mut gate = PacketGate::default();
+        let mut copied = 0;
+        let mut prior = 0;
+        gate.submitted(1, Some(0));
+        assert!(gate.decoded(Some(0), Some(1), 1, 1000).is_empty());
+        for fence in 1..=1024_u64 {
+            let pts = i64::try_from(fence).unwrap() * 2;
+            for size in [4096, 4097, 65536, 65537] {
+                // Baseline: journal to_vec unconditionally, live to_vec up to 4096.
+                prior += size + if size <= 4096 { size } else { 0 };
+                let mut packet = demux_sample(&bytes[..size], fence);
+                packet.pts = Some(pts - 1);
+                packet.kind = MetadataKind::Id3;
+                assert_eq!(
+                    packet.offer_with(Some(&feed), &live, |slice| {
+                        copied += slice.len();
+                        Arc::from(slice)
+                    }),
+                    size <= 4096
+                );
+            }
+            let packet = packets.try_recv().unwrap();
+            assert_eq!(packet.kind, MetadataKind::Id3);
+            assert_eq!(packet.video_fence, fence);
+            assert!(gate.push(packet).is_none());
+            gate.submitted(fence + 1, Some(pts));
+            let ready = gate.decoded(Some(pts), Some(1), 1, 1000);
+            assert_eq!(ready.len(), 1);
+            assert!(ready[0].trusted);
+            assert_eq!(ready[0].packet.pts, Some(pts - 1));
+        }
+        assert_eq!(feed.counters.snapshot().dropped, 4095);
+        assert_eq!(prior - copied, 1024 * (4096 + 65537));
+        println!("paired payload bytes: baseline={prior} admitted={copied}");
+    }
+
+    #[test]
+    fn demux_saturation_keeps_first_fence_and_recovers_independently() {
+        let (tx, rx) = sync_channel(1);
+        let feed = JournalFeed {
+            tx,
+            counters: Arc::default(),
+        };
+        let (live, packets) = sync_channel(1);
+        let send = |n| demux_sample(&[1], n).offer(Some(&feed), &live);
+        assert!(send(1));
+        for n in 2..=100_001 {
+            assert!(!send(n));
+        }
+        assert_eq!(feed.counters.snapshot().dropped, 100_000);
+        assert_eq!(packets.try_recv().unwrap().video_fence, 1);
+        assert!(send(100_002)); // journal full, live drained
+        assert!(rx.try_recv().is_ok());
+        assert!(!send(100_003)); // journal drained, live full
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(packets.try_recv().unwrap().video_fence, 100_002);
+        assert_eq!(feed.counters.snapshot().dropped, 100_001);
+        drop(rx);
+        assert!(send(100_004));
+        assert_eq!(feed.counters.snapshot().dropped, 100_002);
     }
 
     #[test]
