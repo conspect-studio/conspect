@@ -20,7 +20,7 @@ pub struct MetadataPacket {
     /// Explicit demux codec.
     pub kind: MetadataKind,
     /// Original bytes, including when timing cannot be trusted.
-    pub bytes: Vec<u8>,
+    pub bytes: std::sync::Arc<[u8]>,
     /// Packet PTS, NOT a splice announcement's PTS.
     pub pts: Option<i64>,
     /// Packet timestamp timebase numerator.
@@ -208,7 +208,7 @@ mod tests {
     fn packet(pts: Option<i64>, fence: u64) -> MetadataPacket {
         MetadataPacket {
             kind: MetadataKind::Scte35,
-            bytes: vec![1],
+            bytes: std::sync::Arc::from([1]),
             pts,
             time_base_num: 1,
             time_base_den: 90_000,
@@ -243,7 +243,7 @@ mod tests {
         let mut g = PacketGate::default();
         frame(&mut g, 1, 900_000, 0);
         let mut p = packet(Some(901_000), 1);
-        p.bytes = 90_000_000_i64.to_be_bytes().to_vec();
+        p.bytes = 90_000_000_i64.to_be_bytes().into();
         g.push(p);
         let result = frame(&mut g, 2, 903_600, 0);
         assert!(result[0].trusted);
@@ -269,7 +269,7 @@ mod tests {
         g.push(packet(None, 1));
         let result = frame(&mut g, 2, 903_600, 0);
         assert!(!result[0].trusted);
-        assert_eq!(result[0].packet.bytes, vec![1]);
+        assert_eq!(&*result[0].packet.bytes, &[1]);
     }
     #[test]
     fn delayed_output_uses_matching_packet_not_latest_submitted() {

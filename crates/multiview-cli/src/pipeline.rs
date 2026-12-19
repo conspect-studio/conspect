@@ -7191,12 +7191,16 @@ impl Pipeline {
                     tick_index: frame.tick.index,
                 });
             }
-            let events = source_event_reader.sample_matching(&frame.source_times, |id| {
-                frame
-                    .source_states
-                    .get(id)
-                    .is_some_and(|state| state.is_live())
-            });
+            let events = source_event_reader.sample_matching(
+                &frame.source_times,
+                |id| {
+                    frame
+                        .source_states
+                        .get(id)
+                        .is_some_and(|state| state.is_live())
+                },
+                cfg!(feature = "overlay"),
+            );
             #[cfg(not(feature = "overlay"))]
             let _ = events;
             let item = StreamItem {
@@ -22238,44 +22242,17 @@ fn open_and_stream(
             Ok(()) => {
                 if let Some(&(kind, tb, pid)) = metadata_streams.get(&packet.stream()) {
                     if let Some(bytes) = packet.data() {
-                        if let Some(journal) = &event_journal {
-                            journal.offer(crate::event_journal::Observation::Packet {
-                                source: journal_source.clone(),
-                                kind: match kind {
-                                    crate::source_event_packet::MetadataKind::Scte35 => {
-                                        crate::event_journal::PacketKind::Scte35
-                                    }
-                                    crate::source_event_packet::MetadataKind::Id3 => {
-                                        crate::event_journal::PacketKind::Id3
-                                    }
-                                },
-                                bytes: bytes.to_vec(),
-                                pid,
-                                pts_90k: packet.pts().and_then(|pts| {
-                                    crate::event_journal::to_90k(
-                                        pts,
-                                        tb.numerator(),
-                                        tb.denominator(),
-                                    )
-                                }),
-                                received_ns: crate::event_journal::wall_now_ns(),
-                            });
-                        }
-                        if bytes.len() <= 4096 {
-                            if metadata_tx
-                                .try_send(crate::source_event_packet::MetadataPacket {
-                                    kind,
-                                    bytes: bytes.to_vec(),
-                                    pts: packet.pts(),
-                                    time_base_num: tb.numerator(),
-                                    time_base_den: tb.denominator(),
-                                    video_fence,
-                                })
-                                .is_err()
-                            {
-                                demux_overflow.store(true, Ordering::Release);
-                            }
-                        } else {
+                        let evidence = crate::event_journal::DemuxPacket {
+                            source: &journal_source,
+                            kind,
+                            bytes,
+                            pid,
+                            pts: packet.pts(),
+                            time_base_num: tb.numerator(),
+                            time_base_den: tb.denominator(),
+                            video_fence,
+                        };
+                        if !evidence.offer(event_journal.as_ref(), &metadata_tx) {
                             demux_overflow.store(true, Ordering::Release);
                         }
                     }

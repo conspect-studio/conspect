@@ -115,14 +115,16 @@ impl RuntimeReader {
         &self,
         selected: &HashMap<String, SourceFrameTime>,
     ) -> HashMap<String, EventOverlay> {
-        self.sample_matching(selected, |_| true)
+        self.sample_matching(selected, |_| true, true)
     }
 
     /// Apply the live-state gate without copying selected frame metadata.
+    /// API freshness and automation remain active without a visual sink.
     pub(crate) fn sample_matching(
         &self,
         selected: &HashMap<String, SourceFrameTime>,
         live: impl Fn(&str) -> bool,
+        project_visuals: bool,
     ) -> HashMap<String, EventOverlay> {
         let contexts = self.contexts.load();
         // Retain bounded historical projections, but never call an omitted source fresh.
@@ -143,38 +145,43 @@ impl RuntimeReader {
             if read.degraded || !context.matches(&read, frame) || !self.registry.is_current(&read) {
                 continue;
             }
-            let clock = PresentationClock::Fresh {
-                source_id: id.clone(),
-                epoch: read.epoch,
-                position_ns: frame.pts.as_nanos(),
+            let overlay = if project_visuals {
+                let clock = PresentationClock::Fresh {
+                    source_id: id.clone(),
+                    epoch: read.epoch,
+                    position_ns: frame.pts.as_nanos(),
+                };
+                let binding = EventOverlayBinding {
+                    source_id: id.clone(),
+                    event_id: None,
+                    origin: None,
+                    policy: EventOverlayPolicy {
+                        warning_lead_ns: u64::MAX,
+                        terminal_hold_ns: 0,
+                        uncertain_hold_ns: 0,
+                    },
+                };
+                // Rank borrowed events with scalar keys, then allocate one visual row.
+                read.events
+                    .iter()
+                    .filter_map(|event| {
+                        event_priority(event, &clock).map(|priority| (priority, event))
+                    })
+                    .min_by(|(a, ea), (b, eb)| a.cmp(b).then_with(|| ea.key.cmp(&eb.key)))
+                    .and_then(|(_, event)| {
+                        project_event_overlay(
+                            event,
+                            &clock,
+                            &binding,
+                            OverlayObservationTime {
+                                now_ns: 0,
+                                lifecycle_since_ns: 0,
+                            },
+                        )
+                    })
+            } else {
+                None
             };
-            let binding = EventOverlayBinding {
-                source_id: id.clone(),
-                event_id: None,
-                origin: None,
-                policy: EventOverlayPolicy {
-                    warning_lead_ns: u64::MAX,
-                    terminal_hold_ns: 0,
-                    uncertain_hold_ns: 0,
-                },
-            };
-            // Rank borrowed events with scalar keys, then allocate one visual row.
-            let overlay = read
-                .events
-                .iter()
-                .filter_map(|event| event_priority(event, &clock).map(|priority| (priority, event)))
-                .min_by(|(a, ea), (b, eb)| a.cmp(b).then_with(|| ea.key.cmp(&eb.key)))
-                .and_then(|(_, event)| {
-                    project_event_overlay(
-                        event,
-                        &clock,
-                        &binding,
-                        OverlayObservationTime {
-                            now_ns: 0,
-                            lifecycle_since_ns: 0,
-                        },
-                    )
-                });
             if !context.matches(&read, frame) || !self.registry.is_current(&read) {
                 continue;
             }
@@ -885,7 +892,7 @@ mod tests {
         assert!(gate
             .push(MetadataPacket {
                 kind: MetadataKind::Scte35,
-                bytes: cue(),
+                bytes: cue().into(),
                 pts: None,
                 time_base_num: 1,
                 time_base_den: 90_000,
@@ -1204,10 +1211,23 @@ mod tests {
         assert_eq!(timer.nanoseconds, "500000000");
         let api = serde_json::to_value(reader.source_events("s").expect("known")).expect("json");
         assert_eq!(api["events"][0]["timer"]["nanoseconds"], "500000000");
+        // Without a visual sink, keep publishing fresh selected-picture
+        // evidence for API/automation but never build a visual row.
+        selected.get_mut("s").expect("frame").pts = MediaTime::from_nanos(600_000_000);
+        assert!(reader
+            .sample_matching(&selected, |_| true, false)
+            .is_empty());
+        let api = serde_json::to_value(reader.source_events("s").expect("known")).expect("json");
+        assert_eq!(api["events"][0]["timer"]["nanoseconds"], "400000000");
+        selected.get_mut("s").expect("frame").pts = MediaTime::from_nanos(500_000_000);
         // Held source time remains available to captions, but is not a live
         // event clock. Filtering it must match omitting the picture entirely.
-        assert!(reader.sample_matching(&selected, |_| false).is_empty());
-        assert!(!reader.sample_matching(&selected, |id| id == "s").is_empty());
+        assert!(reader
+            .sample_matching(&selected, |_| false, true)
+            .is_empty());
+        assert!(!reader
+            .sample_matching(&selected, |id| id == "s", true)
+            .is_empty());
         selected.get_mut("s").expect("frame").pts = MediaTime::from_nanos(2_000_000_000);
         let overlays = reader.sample(&selected);
         assert_eq!(
