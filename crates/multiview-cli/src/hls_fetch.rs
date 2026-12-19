@@ -309,9 +309,77 @@ pub(crate) fn split_ranges(start: u64, total: u64, parts: u64) -> Vec<(u64, u64)
     out
 }
 
-/// Parse the total from `Content-Range: bytes a-b/total`.
+/// A 206 is evidence about one specific interval, not just a length.
+fn content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (unit, bounds) = value.trim().split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = bounds.split_once('/')?;
+    let (a, b) = range.split_once('-')?;
+    let number = |n: &str| {
+        n.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| n.parse::<u64>().ok())
+            .flatten()
+    };
+    let (a, b, total) = (number(a)?, number(b)?, number(total)?);
+    (a <= b && b < total).then_some((a, b, total))
+}
+
+#[cfg(test)]
 fn content_range_total(value: &str) -> Option<u64> {
-    value.rsplit('/').next()?.trim().parse().ok()
+    content_range(value).map(|(_, _, total)| total)
+}
+
+// Keep a single source's normal three-segment fanout, while bounding
+// additional range workers across fetchers. Segment lanes never wait for one.
+const HOST_RANGE_WORKERS: usize = 96;
+const SOURCE_RANGE_WORKERS: usize = IN_FLIGHT * RANGE_PARTS_USIZE;
+static HOST_RANGES: AtomicUsize = AtomicUsize::new(0);
+const HOST_ASSEMBLY_BYTES: usize = 512 * 1024 * 1024;
+const SOURCE_ASSEMBLY_BYTES: usize = IN_FLIGHT * 64 * 1024 * 1024;
+static HOST_ASSEMBLY: AtomicUsize = AtomicUsize::new(0);
+struct RangePermit<'a> {
+    host: &'a AtomicUsize,
+    source: &'a AtomicUsize,
+    amount: usize,
+}
+impl<'a> RangePermit<'a> {
+    fn acquire(
+        host: &'a AtomicUsize,
+        host_limit: usize,
+        source: &'a AtomicUsize,
+        source_limit: usize,
+        amount: usize,
+    ) -> Option<Self> {
+        #[allow(deprecated)] // try_update postdates the 1.85 MSRV.
+        let take = |counter: &AtomicUsize, limit| {
+            counter
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    n.checked_add(amount).filter(|&sum| sum <= limit)
+                })
+                .is_ok()
+        };
+        if !take(source, source_limit) {
+            return None;
+        }
+        if !take(host, host_limit) {
+            source.fetch_sub(amount, Ordering::Relaxed);
+            return None;
+        }
+        Some(Self {
+            host,
+            source,
+            amount,
+        })
+    }
+}
+impl Drop for RangePermit<'_> {
+    fn drop(&mut self) {
+        self.host.fetch_sub(self.amount, Ordering::Relaxed);
+        self.source.fetch_sub(self.amount, Ordering::Relaxed);
+    }
 }
 
 /// Per-source politeness toward the origin. A 429 or 503 pauses every request
@@ -326,6 +394,12 @@ pub struct Throttle {
     until: Mutex<Option<Instant>>,
     /// 429/503 responses seen.
     pub limited: AtomicU64,
+    active_ranges: AtomicUsize,
+    assembly_bytes: AtomicUsize,
+    /// Ranged segments delayed by process or source assembly pressure.
+    pub assembly_pressure: AtomicU64,
+    /// Parts run on the segment lane due to local admission or spawn pressure.
+    pub range_inline: AtomicU64,
 }
 
 impl Throttle {
@@ -1071,31 +1145,60 @@ fn header_retry_after(resp: &ureq::http::Response<ureq::Body>) -> Option<Duratio
         .and_then(retry_after)
 }
 
-/// One HTTP GET, optionally ranged, after any rate-limit pause. Returns
-/// `(status, content-range total, body)`.
-fn get(
+/// Do not buffer error bodies (or a whole object returned for a continuation).
+fn segment_response(
     agent: &ureq::Agent,
     url: &str,
     range: Option<(u64, u64)>,
     throttle: &Throttle,
-) -> Result<(u16, Option<u64>, Vec<u8>), String> {
+) -> Result<ureq::http::Response<ureq::Body>, Failure> {
     let mut req = agent.get(url).header("Accept-Encoding", "identity");
     if let Some((a, b)) = range {
         req = req.header("Range", &format!("bytes={a}-{b}"));
     }
     let resp = req
         .call()
-        .map_err(|_| "segment transport failed".to_owned())?;
-    let status = resp.status().as_u16();
-    if matches!(status, 429 | 503) {
+        .map_err(|_| Failure::retry("segment transport failed".to_owned()))?;
+    if matches!(resp.status().as_u16(), 429 | 503) {
         throttle.penalize(header_retry_after(&resp));
     }
-    let total = resp
+    Ok(resp)
+}
+
+fn interval(response: &ureq::http::Response<ureq::Body>) -> Result<(u64, u64, u64), Failure> {
+    let mut headers = response.headers().get_all("content-range").iter();
+    let parsed = headers
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(content_range);
+    parsed
+        .filter(|_| headers.next().is_none())
+        .ok_or_else(|| Failure::retry("invalid segment Content-Range".to_owned()))
+}
+
+fn read_part(mut input: impl std::io::Read, dst: &mut [u8]) -> Result<(), Failure> {
+    if input.read_exact(dst).is_err() || !matches!(input.read(&mut [0]), Ok(0)) {
+        return Err(Failure::retry("range body length mismatch".to_owned()));
+    }
+    Ok(())
+}
+
+/// Loopback client for server tests, including non-success status assertions.
+#[cfg(test)]
+fn get(
+    agent: &ureq::Agent,
+    url: &str,
+    range: Option<(u64, u64)>,
+    throttle: &Throttle,
+) -> Result<(u16, Option<u64>, Vec<u8>), String> {
+    let response = segment_response(agent, url, range, throttle).map_err(|e| e.message)?;
+    let status = response.status().as_u16();
+    let total = response
         .headers()
         .get("content-range")
         .and_then(|v| v.to_str().ok())
         .and_then(content_range_total);
-    let body = resp
+    let body = response
         .into_body()
         .with_config()
         .limit(MAX_SEGMENT_BYTES)
@@ -1149,73 +1252,151 @@ fn fetch_segment(
     throttle: &Throttle,
     mode: SegmentMode,
 ) -> Result<(Vec<u8>, bool), String> {
-    if mode == SegmentMode::Whole || throttle.parts() == 1 {
-        return with_retries(u32::MAX, deadline, stop, throttle, || {
-            match get(agent, url, None, throttle).map_err(Failure::retry)? {
-                (200, _, body) => Ok((body, false)),
-                (s, _, _) => Err(Failure::status("segment", s)),
+    let probe =
+        (mode != SegmentMode::Whole && throttle.parts() != 1).then_some((0, PROBE_BYTES - 1));
+    // A newly listed segment can briefly 404. Keep retrying to the deadline.
+    let (mut out, total) = with_retries(u32::MAX, deadline, stop, throttle, || {
+        let response = segment_response(agent, url, probe, throttle)?;
+        match response.status().as_u16() {
+            200 => {
+                let body = response
+                    .into_body()
+                    .with_config()
+                    .limit(MAX_SEGMENT_BYTES)
+                    .read_to_vec()
+                    .map_err(|e| Failure::retry(e.to_string()))?;
+                Ok((body, None))
             }
-        });
-    }
-    // The newest listed segment can 404 briefly: keep asking until the deadline
-    // rather than skip real media.
-    let (status, total, probe) = with_retries(u32::MAX, deadline, stop, throttle, || {
-        let r = get(agent, url, Some((0, PROBE_BYTES - 1)), throttle).map_err(Failure::retry)?;
-        match r.0 {
-            200 | 206 => Ok(r),
-            s => Err(Failure::status("segment", s)),
+            206 if probe.is_some() => {
+                // Invalid probe metadata is not a lagging segment. Do not
+                // retry it for the entire first-segment deadline.
+                let (a, b, total) = interval(&response).map_err(|mut err| {
+                    err.fatal = true;
+                    err
+                })?;
+                if a != 0 || b >= PROBE_BYTES || total > MAX_SEGMENT_BYTES {
+                    return Err(Failure {
+                        fatal: true,
+                        message: "invalid or oversized segment probe".to_owned(),
+                    });
+                }
+                let mut prefix = vec![0; usize::try_from(b + 1).unwrap_or_default()];
+                read_part(response.into_body().into_reader(), &mut prefix)?;
+                Ok((prefix, Some(total)))
+            }
+            status => Err(Failure::status("segment", status)),
         }
     })?;
-    if status == 200 {
-        return Ok((probe, false));
-    }
-    let total = match total {
-        Some(t) if t <= MAX_SEGMENT_BYTES => t,
-        Some(t) => return Err(format!("segment too large: {t}")),
-        None => return Err("206 without a Content-Range total".to_owned()),
+    let Some(total) = total else {
+        return Ok((out, false));
     };
-    let have = u64::try_from(probe.len()).unwrap_or(0);
-    if have >= total {
-        return Ok((probe, true));
+    let have = out.len();
+    let len = usize::try_from(total).map_err(|_| "segment size overflow")?;
+    if have == len {
+        return Ok((out, true));
     }
-    let ranges = split_ranges(have, total, throttle.parts());
-    let parts: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = ranges
-            .iter()
-            .map(|&(a, b)| {
-                scope.spawn(move || {
-                    with_retries(RANGE_ATTEMPTS, deadline, stop, throttle, || {
-                        let (s, _, body) =
-                            get(agent, url, Some((a, b)), throttle).map_err(Failure::retry)?;
-                        let want = usize::try_from(b - a + 1).unwrap_or(usize::MAX);
-                        if s == 206 && body.len() == want {
-                            Ok(body)
-                        } else if s == 206 {
-                            Err(Failure::retry(format!(
-                                "range {a}-{b}: {} bytes",
-                                body.len()
-                            )))
-                        } else {
-                            Err(Failure::status("range", s))
-                        }
-                    })
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err("range thread panicked".to_owned()))
-            })
-            .collect()
-    });
-    let mut out = probe;
-    out.reserve(usize::try_from(total - have).unwrap_or(0));
-    for part in parts {
-        out.extend_from_slice(&part?);
-    }
+    // Charge only active assembly, not the later coordinator/window ownership.
+    let mut delayed = false;
+    let _bytes = loop {
+        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return Err("range assembly admission stopped or expired".to_owned());
+        }
+        if let Some(permit) = RangePermit::acquire(
+            &HOST_ASSEMBLY,
+            HOST_ASSEMBLY_BYTES,
+            &throttle.assembly_bytes,
+            SOURCE_ASSEMBLY_BYTES,
+            len,
+        ) {
+            break permit;
+        }
+        if !delayed {
+            throttle.assembly_pressure.fetch_add(1, Ordering::Relaxed);
+            delayed = true;
+        }
+        std::thread::sleep(IO_POLL);
+    };
+    out.try_reserve_exact(len - have)
+        .map_err(|_| "segment assembly allocation refused")?;
+    out.resize(len, 0);
+    let ranges = split_ranges(
+        u64::try_from(have).map_err(|_| "probe size overflow")?,
+        total,
+        throttle.parts(),
+    );
+    let fill = |a, b, dst: &mut [u8]| {
+        with_retries(RANGE_ATTEMPTS, deadline, stop, throttle, || {
+            let response = segment_response(agent, url, Some((a, b)), throttle)?;
+            if response.status().as_u16() != 206 {
+                return Err(Failure::status("range", response.status().as_u16()));
+            }
+            if interval(&response)? != (a, b, total) {
+                return Err(Failure::retry(
+                    "range did not match segment plan".to_owned(),
+                ));
+            }
+            read_part(response.into_body().into_reader(), dst)
+        })
+    };
+    assemble_parts(&mut out, have, &ranges, throttle, &fill)?;
     Ok((out, true))
+}
+
+fn assemble_parts(
+    out: &mut [u8],
+    have: usize,
+    ranges: &[(u64, u64)],
+    throttle: &Throttle,
+    fill: &(impl Fn(u64, u64, &mut [u8]) -> Result<(), String> + Sync),
+) -> Result<(), String> {
+    let mut inline = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut tail = out.get_mut(have..).ok_or("invalid probe length")?;
+        for &(a, b) in ranges {
+            let size = usize::try_from(b - a + 1).map_err(|_| "range size overflow")?;
+            let (part, rest) = tail
+                .split_at_mut_checked(size)
+                .ok_or("invalid segment partition")?;
+            tail = rest;
+            if let Some(permit) = RangePermit::acquire(
+                &HOST_RANGES,
+                HOST_RANGE_WORKERS,
+                &throttle.active_ranges,
+                SOURCE_RANGE_WORKERS,
+                1,
+            ) {
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _permit = permit;
+                    fill(a, b, part)
+                }) {
+                    handles.push(handle);
+                    continue;
+                }
+            }
+            inline.push((a, b));
+        }
+        let mut result = Ok(());
+        for handle in handles {
+            result = result.and(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("range thread panicked".to_owned())),
+            );
+        }
+        result
+    })?;
+    for (a, b) in inline {
+        throttle.range_inline.fetch_add(1, Ordering::Relaxed);
+        let start = usize::try_from(a).map_err(|_| "range start overflow")?;
+        let end = usize::try_from(b).map_err(|_| "range end overflow")?;
+        fill(
+            a,
+            b,
+            out.get_mut(start..=end).ok_or("invalid inline interval")?,
+        )?;
+    }
+    Ok(())
 }
 
 /// The origin URLs one coordinator works against.
@@ -3243,6 +3424,165 @@ mod tests {
 
     fn body(n: usize) -> Vec<u8> {
         (0..n).map(|i| u8::try_from(i % 251).unwrap_or(0)).collect()
+    }
+
+    #[test]
+    fn assembly_writes_directly_into_one_maximum_segment() {
+        let throttle = Throttle::default();
+        let mut out = vec![0; usize::try_from(MAX_SEGMENT_BYTES).expect("max")];
+        let base = out.as_ptr().addr();
+        let written = AtomicUsize::new(0);
+        let ranges = split_ranges(PROBE_BYTES, MAX_SEGMENT_BYTES, RANGE_PARTS);
+        let have = usize::try_from(PROBE_BYTES).expect("prefix");
+        assemble_parts(&mut out, have, &ranges, &throttle, &|a, b, dst| {
+            assert_eq!(
+                dst.as_ptr().addr(),
+                base + usize::try_from(a).expect("offset")
+            );
+            assert_eq!(dst.len(), usize::try_from(b - a + 1).expect("length"));
+            dst.fill(0x47);
+            written.fetch_add(dst.len(), Ordering::Relaxed);
+            Ok(())
+        })
+        .expect("assemble");
+        assert_eq!(written.load(Ordering::Relaxed), out.len() - have);
+        assert!(out.iter().take(have).all(|&b| b == 0));
+        assert!(out.iter().skip(have).all(|&b| b == 0x47));
+        assert_eq!(throttle.active_ranges.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn duplicate_or_oversized_probe_range_does_not_start_workers() {
+        for headers in [
+            "Content-Range: bytes 0-0/2\r\nContent-Range: bytes 0-0/2",
+            "Content-Range: bytes 0-0/67108865",
+            "Content-Range: bytes 2-2/3",
+        ] {
+            let (port, hits) = scripted(move |_| {
+                reply(&format!("HTTP/1.1 206 Partial Content\r\n{headers}"), b"a")
+            });
+            let result = fetch_segment(
+                &agent(),
+                &format!("http://[::1]:{port}/s.ts"),
+                Instant::now() + Duration::from_secs(5),
+                &AtomicBool::new(false),
+                &Throttle::default(),
+                SegmentMode::Parallel,
+            );
+            assert!(result.is_err());
+            assert_eq!(hits.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn exact_intervals_and_bodies_are_required() {
+        assert_eq!(content_range("BYTES 1-2/3"), Some((1, 2, 3)));
+        for malformed in [
+            "items 0-1/2",
+            "bytes 1-0/2",
+            "bytes 0-2/2",
+            "bytes 0-1/*",
+            "bytes +0-1/2",
+            "bytes 0-1/2, bytes 0-1/2",
+            "bytes 0-1/18446744073709551616",
+        ] {
+            assert_eq!(content_range(malformed), None);
+        }
+        let mut bytes = [0; 2];
+        assert!(read_part(&b"a"[..], &mut bytes).is_err());
+        let mut excess = std::io::Cursor::new(vec![0; 1_000_000]);
+        assert!(read_part(&mut excess, &mut bytes).is_err());
+        assert_eq!(excess.position(), 3);
+        read_part(&b"ok"[..], &mut bytes).expect("exact");
+        assert_eq!(&bytes, b"ok");
+    }
+
+    #[test]
+    fn permit_pressure_rolls_back_and_recovers_for_sixteen_sources() {
+        let host = AtomicUsize::new(0);
+        let sources: [AtomicUsize; 16] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let max = usize::try_from(MAX_SEGMENT_BYTES).expect("size");
+        for _ in 0..1000 {
+            let take =
+                |s| RangePermit::acquire(&host, HOST_ASSEMBLY_BYTES, s, SOURCE_ASSEMBLY_BYTES, max);
+            let mut held = Vec::new();
+            for _ in 0..IN_FLIGHT {
+                held.push(take(&sources[0]).expect("source quota"));
+            }
+            assert!(take(&sources[0]).is_none());
+            for source in sources.iter().skip(1) {
+                if let Some(permit) = take(source) {
+                    held.push(permit);
+                } else {
+                    assert_eq!(source.load(Ordering::Relaxed), 0);
+                }
+            }
+            assert_eq!(host.load(Ordering::Relaxed), HOST_ASSEMBLY_BYTES);
+            drop(held);
+            assert_eq!(host.load(Ordering::Relaxed), 0);
+            assert!(sources.iter().all(|s| s.load(Ordering::Relaxed) == 0));
+        }
+    }
+
+    #[test]
+    fn saturated_workers_retry_changed_total_and_refusal_inline_without_splicing() {
+        let (port, hits) = scripted(|n| match n {
+            0 => reply(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2",
+                b"a",
+            ),
+            1 => reply(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-1/3",
+                b"x",
+            ),
+            2 => reply("HTTP/1.1 200 OK", b"xy"),
+            _ => reply(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-1/2",
+                b"b",
+            ),
+        });
+        let throttle = Throttle::default();
+        throttle
+            .active_ranges
+            .store(SOURCE_RANGE_WORKERS, Ordering::Relaxed);
+        let (bytes, ranged) = fetch_segment(
+            &agent(),
+            &format!("http://[::1]:{port}/s.ts"),
+            Instant::now() + Duration::from_secs(10),
+            &AtomicBool::new(false),
+            &throttle,
+            SegmentMode::Parallel,
+        )
+        .expect("inline");
+        assert!(ranged);
+        assert_eq!(bytes, b"ab");
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
+        assert_eq!(throttle.range_inline.load(Ordering::Relaxed), 1);
+        assert_eq!(throttle.limited.load(Ordering::Relaxed), 0);
+        assert_eq!(throttle.assembly_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_repeated_prefix_is_not_a_valid_continuation() {
+        let (port, hits) = scripted(|_| {
+            reply(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/2",
+                b"a",
+            )
+        });
+        let result = fetch_segment(
+            &agent(),
+            &format!("http://[::1]:{port}/s.ts"),
+            Instant::now() + Duration::from_secs(5),
+            &AtomicBool::new(false),
+            &Throttle::default(),
+            SegmentMode::Parallel,
+        );
+        assert!(
+            result.is_err(),
+            "repeated byte accepted as a complete segment: {result:?}"
+        );
+        assert!(hits.load(Ordering::SeqCst) <= 1 + u64::from(RANGE_ATTEMPTS));
     }
 
     /// The mda001 condition: one flow at ~40 KB/s takes ~20 s for a 780 KB
