@@ -72,6 +72,11 @@ const IO_POLL: Duration = Duration::from_millis(100);
 /// Concurrent loopback connections per source. libav holds a playlist and a
 /// segment connection per rail, so this leaves room for reconnect overlap.
 const MAX_CONNECTIONS: usize = 16;
+const PROCESS_CONNECTIONS: usize = 256;
+static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+const READER_BYTES: usize = 256 * 1024 * 1024;
+const PROCESS_READER_BYTES: usize = 1024 * 1024 * 1024;
+static ACTIVE_READER_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// How long a response may go with no byte accepted by the socket. A paced
 /// demuxer legitimately stops reading for a while, so this is not tight.
 const WRITE_STALL: Duration = if cfg!(test) {
@@ -662,6 +667,7 @@ struct LocalSegment {
 /// State shared by the coordinator and the loopback server.
 struct Shared {
     prefix: String,
+    reader_bytes: AtomicUsize,
     window: Mutex<Window>,
     ready: Condvar,
     stop: AtomicBool,
@@ -727,6 +733,28 @@ impl Shared {
         self.ready.notify_all();
     }
 
+    /// Admit while still holding the window reference. The socket writer
+    /// takes only this lease, never the window lock, across the response.
+    fn lease(&self, local_seq: u64) -> Result<Option<ReaderLease<'_>>, ()> {
+        let w = self.lock();
+        let Some(segment) = w.segments.iter().find(|s| s.local_seq == local_seq) else {
+            return Ok(None);
+        };
+        let permit = RangePermit::acquire(
+            &ACTIVE_READER_BYTES,
+            PROCESS_READER_BYTES,
+            &self.reader_bytes,
+            READER_BYTES,
+            segment.bytes.capacity(),
+        )
+        .ok_or(())?;
+        Ok(Some(ReaderLease {
+            bytes: Arc::clone(&segment.bytes),
+            _permit: permit,
+        }))
+    }
+
+    #[cfg(test)]
     fn segment(&self, local_seq: u64) -> Option<Arc<Vec<u8>>> {
         self.lock()
             .segments
@@ -734,6 +762,11 @@ impl Shared {
             .find(|s| s.local_seq == local_seq)
             .map(|s| Arc::clone(&s.bytes))
     }
+}
+
+struct ReaderLease<'a> {
+    bytes: Arc<Vec<u8>>,
+    _permit: RangePermit<'a>,
 }
 
 /// A running fetcher for one live media playlist. Dropping it stops the
@@ -870,6 +903,7 @@ impl HlsFetcher {
         aws_lc_rs::rand::fill(&mut nonce).map_err(|_| "loopback path unavailable")?;
         let shared = Arc::new(Shared {
             prefix: format!("/{:032x}", u128::from_be_bytes(nonce)),
+            reader_bytes: AtomicUsize::new(0),
             window: Mutex::new(Window {
                 target_duration: first.target_duration,
                 segments: VecDeque::new(),
@@ -905,7 +939,11 @@ impl HlsFetcher {
                 };
                 coordinate(&origin, first, &coord_shared, &st, &observation_active);
             })
-            .map_err(|e| format!("spawn hls coordinator: {e}"))?;
+            .map_err(|e| {
+                // No fetcher guard exists yet to stop the listener on failure.
+                shared.stop.store(true, Ordering::Release);
+                format!("spawn hls coordinator: {e}")
+            })?;
         let fetcher = Self {
             shared,
             source_id: source_id.to_owned(),
@@ -1417,6 +1455,8 @@ type SegmentResult = Result<(Vec<u8>, bool, Duration), String>;
 #[derive(Default)]
 struct Schedule {
     next_seq: Option<u64>,
+    /// Origin sequence expected at publication, independent of playlist reloads.
+    expected: Option<u64>,
     /// Every segment not yet published or skipped, in order.
     order: VecDeque<OriginSegment>,
     /// The subset of `order` not yet dispatched.
@@ -1452,34 +1492,43 @@ impl Schedule {
             // Undispatched segments that left the playlist are gone: asking for
             // them only costs time the next segment needs. Dispatched ones stay
             // in `order`: they may well still complete.
-            let expired: Vec<u64> = self
-                .queued
-                .iter()
-                .map(|s| s.seq)
-                .filter(|&seq| seq < oldest)
-                .collect();
-            self.queued.retain(|s| s.seq >= oldest);
-            self.order.retain(|s| !expired.contains(&s.seq));
-            lost += u64::try_from(expired.len()).unwrap_or(0);
+            // Dispatch is FIFO: queued is the suffix of order. Drain only
+            // its expired prefix, even on a large jump after a stalled head.
+            let dispatched = self.order.len() - self.queued.len();
+            let expired = self.queued.iter().take_while(|s| s.seq < oldest).count();
+            self.queued.drain(..expired);
+            self.order.drain(dispatched..dispatched + expired);
+            lost += u64::try_from(expired).unwrap_or(0);
             if oldest > start {
                 lost += oldest - start;
                 self.next_seq = Some(oldest);
             }
         }
-        self.gap |= lost > 0;
+        let expected = *self.expected.get_or_insert(start);
         let from = self.next_seq.unwrap_or(start);
         for s in segments.into_iter().filter(|s| s.seq >= from) {
             self.next_seq = Some(s.seq.checked_add(1)?);
             self.order.push_back(s.clone());
             self.queued.push_back(s);
         }
+        self.gap |= self.order.front().is_some_and(|s| s.seq != expected);
         Some(lost)
+    }
+
+    /// A completion queued behind a slower head still owns a slot. Include
+    /// channel entries via `in_flight` until received by this coordinator.
+    fn can_dispatch(&self, in_flight: usize, limit: usize) -> bool {
+        in_flight < limit && in_flight.saturating_add(self.done.len()) < IN_FLIGHT
     }
 
     /// The next segment that can be published or skipped, with its result.
     fn pop_ready(&mut self) -> Option<(OriginSegment, SegmentResult)> {
         let result = self.done.remove(&self.order.front()?.seq)?;
-        Some((self.order.pop_front()?, result))
+        let mut segment = self.order.pop_front()?;
+        segment.discontinuity |= self.gap || self.expected.is_some_and(|seq| seq != segment.seq);
+        self.expected = segment.seq.checked_add(1);
+        self.gap = result.is_err();
+        Some((segment, result))
     }
 }
 
@@ -1568,7 +1617,7 @@ fn coordinate(
             next_reload = Instant::now() + Duration::from_secs_f64((target / 2.0).max(1.0));
         }
         // (2) Keep segments in flight.
-        while in_flight < stats.throttle.in_flight() {
+        while sched.can_dispatch(in_flight, stats.throttle.in_flight()) {
             let Some(seg) = sched.queued.pop_front() else {
                 break;
             };
@@ -1650,14 +1699,12 @@ fn coordinate(
                             pids: multiview_input::hls_journal::metadata_pids(&bytes),
                         });
                     }
-                    let gap = std::mem::take(&mut sched.gap);
-                    shared.publish(seg.duration, seg.discontinuity || gap, bytes);
+                    shared.publish(seg.duration, seg.discontinuity, bytes);
                     last_progress = Instant::now();
                 }
                 Err(e) => {
                     stats.segments_skipped.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(source = %id, seq = seg.seq, error = %e, "hls fetch: segment skipped");
-                    sched.gap = true;
                 }
             }
         }
@@ -1711,19 +1758,28 @@ fn spawn_server(source_id: &str, listener: TcpListener, shared: Arc<Shared>) -> 
 }
 
 /// One admitted connection, released when its thread ends.
-struct ConnectionSlot(Arc<AtomicUsize>);
+struct ConnectionSlot<'a>(Arc<AtomicUsize>, &'a AtomicUsize);
 
-impl ConnectionSlot {
+impl<'a> ConnectionSlot<'a> {
     fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
-        // Count first: the slot's Drop undoes this on the refused path too.
-        let slot = Self(Arc::clone(active));
-        (active.fetch_add(1, Ordering::AcqRel) < MAX_CONNECTIONS).then_some(slot)
+        Self::acquire_with(active, &ACTIVE_CONNECTIONS)
+    }
+
+    fn acquire_with(active: &Arc<AtomicUsize>, host: &'a AtomicUsize) -> Option<Self> {
+        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        // Drop undoes both increments even on process-wide refusal.
+        let slot = Self(Arc::clone(active), host);
+        (host.fetch_add(1, Ordering::AcqRel) < PROCESS_CONNECTIONS).then_some(slot)
     }
 }
 
-impl Drop for ConnectionSlot {
+impl Drop for ConnectionSlot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+        self.1.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1928,21 +1984,29 @@ fn serve_connection(stream: TcpStream, shared: &Shared) {
         }
         let path = request_line.split_whitespace().nth(1).unwrap_or("");
         let path = path.strip_prefix(&shared.prefix).unwrap_or_default();
-        let body: Option<(Arc<Vec<u8>>, &str)> = if path == "/live.m3u8" {
-            shared
-                .playlist()
-                .map(|p| (Arc::new(p.into_bytes()), "application/vnd.apple.mpegurl"))
-        } else {
-            path.strip_prefix("/s/")
-                .and_then(|p| p.strip_suffix(".ts"))
-                .and_then(|n| n.parse().ok())
-                .and_then(|n| shared.segment(n))
-                .map(|b| (b, "video/mp2t"))
-        };
         let deadline = Instant::now() + RESPONSE_DEADLINE;
+        let playlist;
+        let lease;
+        let body = if path == "/live.m3u8" {
+            playlist = shared.playlist();
+            playlist
+                .as_ref()
+                .map(|p| (p.as_bytes(), "application/vnd.apple.mpegurl"))
+        } else {
+            let seq = path
+                .strip_prefix("/s/")
+                .and_then(|p| p.strip_suffix(".ts"))
+                .and_then(|n| n.parse().ok());
+            let Ok(admitted) = seq.map_or(Ok(None), |n| shared.lease(n)) else {
+                let _ = write_bounded(&mut writer, TOO_MANY_CONNECTIONS, &shared.stop, deadline);
+                return;
+            };
+            lease = admitted;
+            lease.as_ref().map(|l| (l.bytes.as_slice(), "video/mp2t"))
+        };
         let ok = match body {
             Some((bytes, ctype)) => {
-                write_body(&mut writer, &bytes, ctype, range, &shared.stop, deadline)
+                write_body(&mut writer, bytes, ctype, range, &shared.stop, deadline)
             }
             None => write_bounded(
                 &mut writer,
@@ -2019,6 +2083,7 @@ mod tests {
     fn loopback_shared() -> Arc<Shared> {
         Arc::new(Shared {
             prefix: String::new(),
+            reader_bytes: AtomicUsize::new(0),
             window: Mutex::new(Window {
                 target_duration: 6.0,
                 segments: VecDeque::new(),
@@ -2235,6 +2300,74 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn process_connection_saturation_releases_both_slots() {
+        let host = AtomicUsize::new(0);
+        let sources: Vec<_> = (0..17).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        for _ in 0..100 {
+            let mut slots = Vec::new();
+            for source in sources.iter().take(16) {
+                for _ in 0..MAX_CONNECTIONS {
+                    slots.push(ConnectionSlot::acquire_with(source, &host).expect("within budget"));
+                }
+                assert!(ConnectionSlot::acquire_with(source, &host).is_none());
+            }
+            assert_eq!(host.load(Ordering::Relaxed), PROCESS_CONNECTIONS);
+            assert!(ConnectionSlot::acquire_with(&sources[16], &host).is_none());
+            assert_eq!(sources[16].load(Ordering::Relaxed), 0);
+            slots.pop();
+            assert!(ConnectionSlot::acquire_with(&sources[16], &host).is_some());
+            drop(slots);
+            assert_eq!(host.load(Ordering::Relaxed), 0);
+            assert!(sources.iter().all(|s| s.load(Ordering::Relaxed) == 0));
+        }
+    }
+
+    #[test]
+    fn reader_pressure_refuses_new_pins_but_not_playlist_or_peer() {
+        let shared = loopback_shared();
+        let mut body = Vec::with_capacity(4096);
+        body.extend_from_slice(b"test");
+        let charge = body.capacity();
+        shared.publish(6.0, false, body);
+        let held = RangePermit::acquire(
+            &ACTIVE_READER_BYTES,
+            PROCESS_READER_BYTES,
+            &shared.reader_bytes,
+            READER_BYTES,
+            READER_BYTES - charge,
+        )
+        .expect("reserve");
+        let lease = shared.lease(0).expect("admit").expect("stored");
+        assert_eq!(shared.reader_bytes.load(Ordering::Relaxed), READER_BYTES);
+        let request = |s: &Arc<Shared>, path: &str| {
+            let mut client = loopback_client(s);
+            write!(
+                client,
+                "GET {path} HTTP/1.1\r\nRange: bytes=0-0\r\nConnection: close\r\n\r\n"
+            )
+            .expect("request");
+            response_of(&mut client)
+        };
+        assert!(request(&shared, "/s/0.ts").starts_with("HTTP/1.1 503"));
+        assert!(request(&shared, "/s/5.ts").starts_with("HTTP/1.1 404"));
+        assert!(request(&shared, "/live.m3u8").starts_with("HTTP/1.1 206"));
+        let peer = loopback_shared();
+        peer.publish(6.0, false, vec![42]);
+        assert!(request(&peer, "/s/0.ts").ends_with('*'));
+        for _ in 0..WINDOW {
+            shared.publish(6.0, false, vec![42]);
+        }
+        assert_eq!(lease.bytes.as_slice(), b"test");
+        assert_eq!(shared.reader_bytes.load(Ordering::Relaxed), READER_BYTES);
+        drop(lease);
+        drop(held);
+        assert_eq!(shared.reader_bytes.load(Ordering::Relaxed), 0);
+        assert!(request(&shared, "/s/1.ts").ends_with('*'));
+        shared.stop.store(true, Ordering::Release);
+        peer.stop.store(true, Ordering::Release);
     }
 
     #[test]
@@ -2556,6 +2689,7 @@ mod tests {
                 let fetcher = HlsFetcher {
                     shared: Arc::new(Shared {
                         prefix: String::new(),
+                        reader_bytes: AtomicUsize::new(0),
                         window: Mutex::new(Window {
                             target_duration: 6.0,
                             segments: VecDeque::new(),
@@ -2744,6 +2878,57 @@ mod tests {
         assert!(sched.gap);
         assert_eq!(sched.queued.front().map(|s| s.seq), Some(3));
         assert_eq!(sched.order.front().map(|s| s.seq), Some(3));
+    }
+
+    #[test]
+    fn a_stalled_head_cannot_accumulate_completed_segments() {
+        let mut sched = Schedule::default();
+        sched.absorb(listing(0..3));
+        for in_flight in 0..IN_FLIGHT {
+            assert!(sched.can_dispatch(in_flight, IN_FLIGHT));
+            sched.queued.pop_front();
+        }
+        for seq in [1, 2] {
+            sched.done.insert(seq, Ok((vec![1], false, Duration::ZERO)));
+        }
+        for start in 1..=10_000 {
+            sched.absorb(listing(start..start + 3));
+            assert!(!sched.can_dispatch(1, IN_FLIGHT));
+            assert_eq!(sched.done.len(), 2);
+            assert!(sched.pop_ready().is_none());
+        }
+        sched.done.insert(0, Ok((vec![0], false, Duration::ZERO)));
+        for expected in 0..3 {
+            let (segment, _) = sched.pop_ready().expect("delayed prefix");
+            assert_eq!(segment.seq, expected);
+            assert!(!segment.discontinuity);
+        }
+        assert!(sched.can_dispatch(0, 1));
+        assert!(!sched.can_dispatch(1, 1));
+        for seq in 10_000..10_003 {
+            assert_eq!(sched.queued.pop_front().expect("remaining").seq, seq);
+            sched.done.insert(seq, Ok((vec![1], false, Duration::ZERO)));
+            let (segment, _) = sched.pop_ready().expect("live");
+            assert_eq!(segment.discontinuity, seq == 10_000);
+        }
+    }
+
+    #[test]
+    fn expiry_after_a_dispatched_head_marks_the_successor_not_the_head() {
+        let mut sched = Schedule::default();
+        sched.absorb(listing(0..3));
+        sched.queued.pop_front();
+        assert_eq!(sched.absorb(listing(2..6)), Some(1));
+        sched.done.insert(0, Ok((vec![0], false, Duration::ZERO)));
+        let (head, _) = sched.pop_ready().expect("oldest completes");
+        assert!(
+            !head.discontinuity && !sched.gap,
+            "the gap is AFTER the dispatched head"
+        );
+        sched.queued.pop_front();
+        sched.done.insert(2, Ok((vec![2], false, Duration::ZERO)));
+        let (next, _) = sched.pop_ready().expect("successor");
+        assert!(next.discontinuity);
     }
 
     #[test]
@@ -3306,6 +3491,7 @@ mod tests {
     fn shared_url_requires_exact_lifecycle_and_old_drop_cannot_erase_new() {
         let shared = Arc::new(Shared {
             prefix: String::new(),
+            reader_bytes: AtomicUsize::new(0),
             window: Mutex::new(Window {
                 target_duration: 6.0,
                 segments: VecDeque::new(),
@@ -3663,6 +3849,7 @@ mod tests {
     fn the_local_server_serves_the_window_with_ranges() {
         let shared = Arc::new(Shared {
             prefix: String::new(),
+            reader_bytes: AtomicUsize::new(0),
             window: Mutex::new(Window {
                 target_duration: 5.6,
                 segments: VecDeque::new(),
