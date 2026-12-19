@@ -53,6 +53,15 @@ class IsoCameraInstrumentedTest {
         val camera = manager.cameraIdList.single { id ->
             manager.getCameraCharacteristics(id)[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_BACK
         }
+        if (args.containsKey("isoCapacity")) {
+            check(!audio && manager.cameraIdList.size == 1 && args.getString("isoCapacity") == "threshold-and-stall")
+            check(listOf("isoReverse", "isoDual", "isoUi", "isoRecovery").none(args::containsKey))
+            for (stall in listOf(false, true)) {
+                val decoded = IsoCapacityProof(stall).run(camera) { decode(it, false) }
+                report(if (stall) "STALLED_READ" else "LOW_SPACE", false, decoded)
+            }
+            return
+        }
         if (args.containsKey("isoRecovery")) {
             check(!audio && manager.cameraIdList.size == 1)
             check(listOf("isoReverse", "isoDual", "isoUi").none(args::containsKey))

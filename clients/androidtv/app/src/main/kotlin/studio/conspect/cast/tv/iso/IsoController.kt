@@ -108,7 +108,7 @@ internal class IsoController(
         var requested: IsoReason? = null
         var lowSpace = false
         var storageUnavailable = false
-        var checkingSince: Long? = null
+        var checking = false
         var freeBytes: Long? = null
         var observedAt = 0L
         var disposing = false
@@ -127,7 +127,7 @@ internal class IsoController(
     } else null
 
     fun freshFreeBytes(): Long? = session?.takeIf {
-        state.recording && now() - it.observedAt in 0 until STORAGE_TIMEOUT_MS
+        state.recording && storageFresh(it, now())
     }?.freeBytes
 
     fun observe(listener: (IsoState) -> Unit): () -> Unit {
@@ -164,13 +164,18 @@ internal class IsoController(
         val current = Session(take)
         session = current
         state = IsoState(busy = true, active = true, microphone = microphone, message = "Starting…")
-        io({ it.reserve(microphone, IsoCapacity.HEADROOM * 2) }) { result ->
-            val reservation = result.getOrNull()
-            if (reservation == null) {
+        io({ store ->
+            val checkedAt = now()
+            checkedAt to store.reserve(microphone, IsoCapacity.HEADROOM * 2)
+        }) { result ->
+            val reserved = result.getOrNull()
+            if (reserved == null) {
                 complete(current, failure("Cannot start: check free space and local storage"))
                 return@io
             }
-            if (!take.enabled() || !isForeground() || !permitted(microphone)) {
+            val (checkedAt, reservation) = reserved
+            current.observedAt = checkedAt
+            if (!take.enabled() || !isForeground() || !permitted(microphone) || !storageFresh(current, now())) {
                 dispose(current, reservation, null)
                 return@io
             }
@@ -211,25 +216,26 @@ internal class IsoController(
         stop()
     }
 
-    // Keep one main-thread tick independent of the disk queue. Never queue a second
-    // capacity probe behind a stalled one or use its eventual reply to restart capture.
+    // A queued probe isn't a fresh observation. Include the gap before it and main-thread
+    // callback latency, not just time spent on disk. Stop at the first opportunity after expiry.
+    private fun storageFresh(current: Session, at: Long) = at - current.observedAt in 0 until STORAGE_TIMEOUT_MS
+
     private fun watch(current: Session) {
         later.execute {
             if (!current.take.enabled()) return@execute
             val observedAt = now()
-            val pending = current.checkingSince
-            if (pending != null) {
-                if (observedAt - pending >= STORAGE_TIMEOUT_MS) storageUnavailable(current)
-                else watch(current)
+            if (!storageFresh(current, observedAt)) {
+                storageUnavailable(current)
                 return@execute
             }
-            current.checkingSince = observedAt
             watch(current)
+            if (current.checking) return@execute
+            current.checking = true
             io({ usableBytes() }) { result ->
                 if (!current.take.enabled()) return@io
-                current.checkingSince = null
+                current.checking = false
                 val available = result.getOrNull()
-                if (available == null || now() - observedAt >= STORAGE_TIMEOUT_MS) {
+                if (available == null || !storageFresh(current, now())) {
                     storageUnavailable(current)
                     return@io
                 }

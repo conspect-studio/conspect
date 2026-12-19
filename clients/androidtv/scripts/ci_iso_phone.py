@@ -142,6 +142,14 @@ def instrument_screen_off(device: cs.OwnedDevice) -> dict:
     return dict(stages=stages, take=take)
 
 
+def instrument_capacity(device: cs.OwnedDevice) -> list[dict]:
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off',
+                          '-e', 'isoCapacity', 'threshold-and-stall', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                          timeout=240)
+    return parse_takes(output, False, ['LOW_SPACE', 'STALLED_READ'])
+
+
 def instrument_recovery(device: cs.OwnedDevice) -> dict:
     def run(phase: str, reason: str) -> dict:
         output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
@@ -348,6 +356,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
         if not audio:
             result['offline_key'] = key
             result['restart_recovery'] = instrument_recovery(device)
+            result['injected_capacity'] = instrument_capacity(device)
             result['ui'] = instrument_ui(device)
             result['screen_off'] = instrument_screen_off(device)
         else:
