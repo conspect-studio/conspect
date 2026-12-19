@@ -76,6 +76,7 @@ pub mod health;
 pub mod log_capture;
 pub mod metrics;
 pub mod placement;
+pub mod recording_disk;
 pub mod retention;
 pub mod rist;
 #[cfg(feature = "snmp")]

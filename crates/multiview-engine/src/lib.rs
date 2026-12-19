@@ -114,6 +114,7 @@ pub mod program;
 pub mod program_latch;
 pub mod programset;
 pub mod ptp;
+pub mod recording_disk;
 pub mod registry;
 pub mod route;
 pub mod routing_aux;

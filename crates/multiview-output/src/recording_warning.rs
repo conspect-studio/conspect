@@ -69,8 +69,8 @@ fn copy_for(code: WarningCode) -> Option<Copy> {
             remediation: "Check that the recording volume is mounted and writable.",
         }),
         WarningCode::RecordingDisarmed => Some(Copy {
-            message: "Recording disarmed (latched): paused on disk pressure or a write error",
-            remediation: "Resolve the disk pressure or write error, then re-arm recording.",
+            message: "Recording disarmed: storage capacity could not be verified, disk pressure is high, or a write failed",
+            remediation: "Check the storage mount, capacity and write access, then re-arm recording.",
         }),
         WarningCode::RecordingDropping => Some(Copy {
             message: "Recording is dropping data: the drop-oldest ring overflowed because \
