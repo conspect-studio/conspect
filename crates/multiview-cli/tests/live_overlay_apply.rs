@@ -566,43 +566,52 @@ async fn overlay_commands_without_a_seam_are_held_without_panicking() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_overlay_churn_flood_never_falters_the_output_clock() {
     use multiview_engine::{CooperativePacer, ManualTimeSource};
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     const TICKS: u64 = 240;
+    const CAPACITY: usize = 64;
 
     let cfg = two_cell_config();
     let mut engine = SoftwareEngine::build(&cfg).expect("build software engine");
-    let (tx, rx) = command_bus(64);
+    let (tx, rx) = command_bus(CAPACITY);
     let slot = overlay_apply_slot(cfg.overlays.clone());
 
     // Background flooder: live overlay churn at full speed for the whole run.
     // A full bus just sheds the submit (inv #10).
-    let stop_flood = Arc::new(AtomicBool::new(false));
-    let flooder = {
-        let stop_flood = Arc::clone(&stop_flood);
-        std::thread::spawn(move || {
-            let mut n: i64 = 0;
-            while !stop_flood.load(Ordering::Relaxed) {
-                let id = format!("churn{}", n % 4);
-                let _ = tx.try_submit(Command::UpsertOverlay {
-                    op: OperationId::new(),
-                    overlay: Box::new(
-                        serde_json::from_value(serde_json::json!({
-                            "id": id, "kind": "clock", "target": "canvas",
-                            "face": "analog", "x": 8 + (n % 48), "y": 8 + (n % 48),
-                            "radius": 8
-                        }))
-                        .expect("valid churn overlay"),
-                    ),
-                });
-                let _ = tx.try_submit(Command::RemoveOverlay {
-                    op: OperationId::new(),
-                    id,
-                });
-                n = n.wrapping_add(1);
+    // Dropping the receiver stops the flooder even on timeout or unwind.
+    let (ready, mut started) = tokio::sync::mpsc::channel(1);
+    let flooder = std::thread::spawn(move || {
+        let mut n: i64 = 0;
+        let mut initial = 0;
+        while !ready.is_closed() {
+            let id = format!("churn{}", n % 4);
+            let upsert = tx.try_submit(Command::UpsertOverlay {
+                op: OperationId::new(),
+                overlay: Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": id, "kind": "clock", "target": "canvas",
+                        "face": "analog", "x": 8 + (n % 48), "y": 8 + (n % 48),
+                        "radius": 8
+                    }))
+                    .expect("valid churn overlay"),
+                ),
+            });
+            let remove = tx.try_submit(Command::RemoveOverlay {
+                op: OperationId::new(),
+                id,
+            });
+            // The consumer has not started yet. Witness a full bus of
+            // real churn, then keep flooding with normal load shedding.
+            if initial < CAPACITY {
+                upsert.expect("initial churn upsert");
+                remove.expect("initial churn remove");
+                initial += 2;
+                if initial == CAPACITY && ready.try_send(()).is_err() {
+                    return;
+                }
             }
-        })
-    };
+            n = n.wrapping_add(1);
+        }
+    });
 
     let publisher = Arc::new(EnginePublisher::<EngineStateSnapshot, Event>::new(8));
     let drain = command_drain_with_live_overlays(
@@ -617,16 +626,27 @@ async fn live_overlay_churn_flood_never_falters_the_output_clock() {
     // this jumped-clock bounded run (the ADR-T018 cadence-hold `skip_to` vs
     // `max_ticks` desync that hung CI ~37 min) fails FAST here instead of hanging.
     // The honest sleep-free run finishes in well under a second.
-    let report = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    tokio::time::timeout_at(deadline, started.recv())
+        .await
+        .expect("overlay flooder startup stalled")
+        .expect("overlay flooder did not fill the command bus");
+    assert_eq!(
+        slot.load().generation(),
+        0,
+        "only the engine may apply churn"
+    );
+    let run = tokio::time::timeout_at(
+        deadline,
         engine.run_for_with_control(Arc::clone(&time), CooperativePacer, TICKS, drain),
     )
-    .await
-    .expect("output clock stalled under live-overlay churn (bounded run never completed)")
-    .expect("software run under live-overlay churn");
+    .await;
 
-    stop_flood.store(true, Ordering::Relaxed);
-    let _ = flooder.join();
+    drop(started);
+    flooder.join().expect("overlay flooder panicked");
+    let report = run
+        .expect("output clock stalled under live-overlay churn (bounded run never completed)")
+        .expect("software run under live-overlay churn");
 
     assert_eq!(
         report.frames, TICKS,
