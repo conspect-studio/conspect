@@ -295,6 +295,7 @@ fn run_scenario(
         let mut denied = false;
         let mut receipts = 0;
         let mut charged_totals = [0u64; 2];
+        let mut balances = [0u64; 2];
         let mut roots = 0;
         let mut renewals = Vec::new();
         let mut extensions = [Vec::new(), Vec::new()];
@@ -433,7 +434,8 @@ fn run_scenario(
                         write();
                     }
                 }
-                json!({"id":id,"created_at":created,"expires_at":expiry[i]})
+                balances[i] = 10 * body["durationMs"].as_u64().unwrap();
+                json!({"id":id,"created_at":created,"expires_at":expiry[i],"rate_micro_per_minute":600000,"charged_micro":0,"reserved_micro":balances[i]})
             } else if path.contains("/current-epoch?") {
                 // No seal may follow a withdrawal: the engine must stop at once.
                 assert!(
@@ -524,7 +526,8 @@ fn run_scenario(
                 } else {
                     assert_eq!(body["extraDurationMs"], 20000);
                     expiry[i] += 20000;
-                    json!({"bookingId":books[i],"extraDurationMs":20000,"expiresAt":expiry[i]})
+                    balances[i] += 200000;
+                    json!({"bookingId":books[i],"extraDurationMs":20000,"expiresAt":expiry[i],"addedReservedMicro":200000,"reservedMicro":balances[i]})
                 }
             } else if path.ends_with("/receipts") {
                 assert_eq!(body["quality"]["width"], 64);
@@ -552,7 +555,8 @@ fn run_scenario(
                 }
                 let i = usize::from(path.contains("org_b/"));
                 charged_totals[i] += 1;
-                json!({"sequence":body["sequence"],"chargedMicro":1,"chargedMicroTotal":charged_totals[i],"reservedMicro":10000,"stopReason":if scenario=="exhaustion"&&path.contains("org_a/"){Some("reservation_exhausted")}else{None}})
+                balances[i] -= 1;
+                json!({"sequence":body["sequence"],"chargedMicro":1,"chargedMicroTotal":charged_totals[i],"reservedMicro":balances[i],"stopReason":if scenario=="exhaustion"&&path.contains("org_a/"){Some("reservation_exhausted")}else{None}})
             } else if path.ends_with("/withdraw") {
                 assert_eq!(
                     roots_in_flight.load(Ordering::SeqCst),
