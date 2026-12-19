@@ -33457,7 +33457,43 @@ loop_default = true
         audio_store: Arc<multiview_audio::store::AudioStore>,
     }
 
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            // A failed assertion must not leave both rails running in later
+            // tests. Never join here: a fault hook may still hold a barrier.
+            self.audio_stop.store(true, Ordering::Release);
+            self.stop.store(true, Ordering::Release);
+        }
+    }
+
     impl Rig {
+        fn cue_and_adopt_a(&self, path: &std::path::Path) -> crate::player::Generation {
+            let generation = self
+                .runtime
+                .opener
+                .request(ClipSpec::new(path, LoadThen::Cue))
+                .unwrap();
+            assert!(generation.0 >= 1);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let slot = &self.runtime.audio_commit;
+            loop {
+                let committed = self.handle.control_bus.load().clip_epoch;
+                if committed == generation && slot.has_adopted(generation) {
+                    return generation;
+                }
+                let opener = self.runtime.opener.status();
+                if let Some(failure) = opener.last_failure.filter(|f| f.generation == generation) {
+                    panic!("A opener failed: {:?}", failure.reason);
+                }
+                assert!(Instant::now() < deadline,
+                    "hang deadline: A committed and adopted; requested={generation:?} opening={:?} staged={:?} finished={:?} parked={:?} prepared={} closed={} committed={committed:?} adopted={} fault={:?} video_exited={} audio_exited={}",
+                    opener.open_in_progress, opener.staged, opener.finished, slot.pending_generation(),
+                    slot.is_prepared(generation), slot.is_closed(), slot.has_adopted(generation), self.runtime.status.load().fault,
+                    self.worker.as_ref().unwrap().is_finished(), self.audio_worker.as_ref().unwrap().is_finished());
+                std::thread::yield_now();
+            }
+        }
+
         fn start(config: &MultiviewConfig, state: Option<&std::path::Path>) -> Option<Self> {
             Self::start_observed(config, state, None, None)
         }
@@ -34454,6 +34490,25 @@ loop_default = true
         drop(silent);
     }
 
+    #[test]
+    fn failed_a_setup_reports_opener_refusal_and_stops_both_rails() {
+        let _budget = crate::player::budget_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let rig = Rig::start(&plain_config(), None).unwrap();
+        let video = Arc::clone(&rig.stop);
+        let audio = Arc::clone(&rig.audio_stop);
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            rig.cue_and_adopt_a(&dir.path().join("missing-a.mov"));
+        }))
+        .expect_err("a missing clip cannot be adopted");
+        assert_eq!(
+            failure.downcast_ref::<String>().map(String::as_str),
+            Some("A opener failed: NotFound")
+        );
+        assert!(video.load(Ordering::Acquire));
+        assert!(audio.load(Ordering::Acquire));
+    }
+
     /// Causal joint-A/V barrier: B's deck is parked and the audio rail has not
     /// acknowledged PREPARE, so video stays on A. The rail then closes after
     /// `put` and before adoption: B fails terminally, A's video/control/binding
@@ -34466,18 +34521,7 @@ loop_default = true
         let a = clip(dir.path(), "a.mov", 30, Some(0.25));
         let b = clip(dir.path(), "b.mov", 140, Some(0.25));
         let rig = Rig::start(&plain_config(), None).unwrap();
-        rig.runtime
-            .opener
-            .request(ClipSpec::new(&a, LoadThen::Cue))
-            .unwrap();
-        wait("A committed and adopted", &|| {
-            rig.handle.control_bus.load().clip_epoch.0 >= 1
-                && rig
-                    .runtime
-                    .audio_commit
-                    .has_adopted(rig.handle.control_bus.load().clip_epoch)
-        });
-        let a_epoch = rig.handle.control_bus.load().clip_epoch;
+        let a_epoch = rig.cue_and_adopt_a(&a);
         let anchor = rig.handle.control_bus.load().start_anchor.unwrap();
         let a_center = center(&rig.store, anchor);
         rig.runtime.audio_commit.hold_prepare_for_test(true);
@@ -34530,18 +34574,7 @@ loop_default = true
         let a = clip(dir.path(), "a.mov", 30, Some(0.25));
         let b = clip(dir.path(), "b.mov", 140, Some(0.25));
         let rig = Rig::start(&plain_config(), None).unwrap();
-        rig.runtime
-            .opener
-            .request(ClipSpec::new(&a, LoadThen::Cue))
-            .unwrap();
-        wait("A committed and adopted", &|| {
-            rig.handle.control_bus.load().clip_epoch.0 >= 1
-                && rig
-                    .runtime
-                    .audio_commit
-                    .has_adopted(rig.handle.control_bus.load().clip_epoch)
-        });
-        let a_epoch = rig.handle.control_bus.load().clip_epoch;
+        let a_epoch = rig.cue_and_adopt_a(&a);
         let anchor = rig.handle.control_bus.load().start_anchor.unwrap();
         let a_center = center(&rig.store, anchor);
         let slot = Arc::clone(&rig.runtime.audio_commit);
@@ -34595,18 +34628,7 @@ loop_default = true
         let a = clip(dir.path(), "a.mov", 30, Some(0.25));
         let b = clip(dir.path(), "b.mov", 140, Some(0.25));
         let rig = Rig::start(&plain_config(), None).unwrap();
-        rig.runtime
-            .opener
-            .request(ClipSpec::new(&a, LoadThen::Cue))
-            .unwrap();
-        wait("A committed and adopted", &|| {
-            rig.handle.control_bus.load().clip_epoch.0 >= 1
-                && rig
-                    .runtime
-                    .audio_commit
-                    .has_adopted(rig.handle.control_bus.load().clip_epoch)
-        });
-        let a_epoch = rig.handle.control_bus.load().clip_epoch;
+        let a_epoch = rig.cue_and_adopt_a(&a);
         let anchor = rig.handle.control_bus.load().start_anchor.unwrap();
         let a_center = center(&rig.store, anchor);
         let gate = rig.runtime.audio_commit.hold_gate_for_test();
