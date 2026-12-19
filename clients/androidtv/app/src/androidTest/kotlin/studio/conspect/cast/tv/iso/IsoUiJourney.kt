@@ -237,6 +237,7 @@ internal class IsoUiJourney {
         stopped()
         check(store.list() == listOf(clip) && store.incompleteIds().isEmpty() && beforeWake.contentEquals(fingerprint(file)))
         stage("unchanged")
+        check(store.delete(clip.id)) // Leave the disposable library empty for permission-loss testing.
         return decoded
     }
 

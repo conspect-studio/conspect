@@ -200,6 +200,25 @@ class IsoPhoneTests(unittest.TestCase):
                 iso.instrument_active_restart(device)
             self.assertNotIn('private', str(failure.exception))
 
+    def test_revoke_requires_exact_permission_and_denied_restart(self):
+        dead = 'INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0'
+        for permission, audio in [('camera', 'off'), ('mic', 'virtual-mic')]:
+            verified = (f'INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_active={permission},denied,recovered,1234,9000\n'
+                        'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+            device = Mock()
+            device.shell.side_effect = [dead, verified]
+            result = iso.instrument_active_restart(device, revoke=permission)
+            self.assertEqual(result['revoked'], permission)
+            self.assertEqual(result['outcome'], 'recovered')
+            for call, phase in zip(device.shell.call_args_list, ['revoke-', 'verify-revoke-']):
+                self.assertEqual(call.args[call.args.index('isoRecovery') + 1], phase + permission)
+                self.assertEqual(call.args[call.args.index('isoAudio') + 1], audio)
+            for bad in [verified.replace('denied', 'granted'), verified.replace(permission, 'other'),
+                        verified.replace(permission + ',denied,', '')]:
+                device.shell.side_effect = [dead, bad]
+                with self.assertRaises(es.Fail):
+                    iso.instrument_active_restart(device, revoke=permission)
+
     def test_ui_is_a_separate_silent_invocation_with_all_guards(self):
         device = Mock()
         with patch.object(iso, 'parse_ui_results'):

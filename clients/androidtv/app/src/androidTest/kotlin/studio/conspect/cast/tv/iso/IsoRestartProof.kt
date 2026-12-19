@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicReference
 
 /** Disposable AVD only. Separate post-release staging and active process-death cases. */
-internal class IsoRestartProof {
+internal class IsoRestartProof(private val revoke: String? = null) {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     private val marker = File(context.noBackupFilesDir, "test-restart-proof")
@@ -22,7 +22,7 @@ internal class IsoRestartProof {
 
     fun reserveWriter(): File = library { store ->
         check(!writer.exists() && store.list().isEmpty() && store.incompleteIds().isEmpty())
-        val reservation = store.reserve(false, 16L * 1024 * 1024)
+        val reservation = store.reserve(revoke == "mic", 16L * 1024 * 1024)
         writerId = reservation.id
         reservation.file
     }
@@ -36,6 +36,7 @@ internal class IsoRestartProof {
         writer.outputStream().use { stream ->
             val out = java.io.DataOutputStream(stream)
             out.writeInt(Process.myPid())
+            out.writeUTF(revoke ?: "kill")
             out.writeUTF(writerId)
             out.writeLong(first)
             out.writeLong(growing)
@@ -43,13 +44,23 @@ internal class IsoRestartProof {
             stream.fd.sync()
         }
         check(active())
-        Process.killProcess(Process.myPid())
-        error("writer survived self-termination")
+        if (revoke == null) Process.killProcess(Process.myPid()) else {
+            val permission = when (revoke) {
+                "camera" -> android.Manifest.permission.CAMERA
+                "mic" -> android.Manifest.permission.RECORD_AUDIO
+                else -> error("unexpected permission")
+            }
+            instrumentation.uiAutomation.executeShellCommand("pm revoke ${context.packageName} $permission").use {
+                finished.await(10, SECONDS)
+            }
+        }
+        error("writer process survived interruption")
     }
 
     fun verifyWriter(decode: (File) -> String): String = library { store ->
         java.io.DataInputStream(writer.inputStream()).use { input ->
             check(input.readInt() != Process.myPid())
+            check(input.readUTF() == (revoke ?: "kill"))
             val id = input.readUTF()
             val first = input.readLong()
             val growing = input.readLong()
@@ -62,7 +73,7 @@ internal class IsoRestartProof {
                 "quarantined"
             } else {
                 val clip = clips.single()
-                check(clip.id == id && clip.status == Status.RECOVERED && clip.microphone == false)
+                check(clip.id == id && clip.status == Status.RECOVERED && clip.microphone == (revoke == "mic"))
                 check(store.incompleteIds().isEmpty())
                 val file = store.playbackFile(id)
                 check(file.length() >= growing)

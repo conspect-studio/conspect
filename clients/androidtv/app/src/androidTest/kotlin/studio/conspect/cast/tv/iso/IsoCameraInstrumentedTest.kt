@@ -47,6 +47,16 @@ class IsoCameraInstrumentedTest {
         check(Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64")
         check(shell("getprop ro.boot.qemu") == "1")
         check(shell("settings get global conspect_iso_test") == "synthetic-ci-avd")
+        val phase = args.getString("isoRecovery")
+        val permission = if (audio) "mic" else "camera"
+        if (phase == "verify-revoke-$permission") {
+            check(listOf("isoReverse", "isoDual", "isoUi", "isoCapacity").none(args::containsKey))
+            check((context.checkSelfPermission(CAMERA) == PERMISSION_GRANTED) == audio)
+            check(context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED)
+            val verified = IsoRestartProof(permission).verifyWriter { decode(it, audio) }
+            instrumentation.sendStatus(2, Bundle().apply { putString("iso_active", "$permission,denied,$verified") })
+            return
+        }
         check(context.checkSelfPermission(CAMERA) == PERMISSION_GRANTED)
         check((context.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED) == audio)
         val manager = checkNotNull(context.getSystemService(CameraManager::class.java))
@@ -63,8 +73,13 @@ class IsoCameraInstrumentedTest {
             return
         }
         if (args.containsKey("isoRecovery")) {
-            check(!audio && manager.cameraIdList.size == 1)
+            check(manager.cameraIdList.size == 1)
             check(listOf("isoReverse", "isoDual", "isoUi").none(args::containsKey))
+            if (phase == "revoke-$permission") {
+                take(camera, audio, IsoReason.STOPPED, active = IsoRestartProof(permission))
+                return
+            }
+            check(!audio)
             val proof = IsoRestartProof()
             when (args.getString("isoRecovery")) {
                 "prepare" -> take(camera, false, IsoReason.STOPPED, recovery = proof)
