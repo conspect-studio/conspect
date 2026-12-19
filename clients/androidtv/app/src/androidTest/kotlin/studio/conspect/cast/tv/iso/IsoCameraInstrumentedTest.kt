@@ -194,7 +194,8 @@ class IsoCameraInstrumentedTest {
             val frame = checkNotNull(decoder.getFrameAtTime(info.durationUs / 2, MediaMetadataRetriever.OPTION_CLOSEST))
             try {
                 check(setOf(frame.width, frame.height) == setOf(720, 1280))
-                return "${info.durationUs},${frame.width}x${frame.height}"
+                val audioProof = if (audio) ",${decodeVirtualMic(file)}" else ""
+                return "${info.durationUs},${frame.width}x${frame.height}$audioProof"
             } finally {
                 frame.recycle()
             }

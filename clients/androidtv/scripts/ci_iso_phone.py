@@ -63,10 +63,22 @@ def parse_takes(output: str, audio: bool, reasons: list[str], extra_statuses: in
         raise cc.fail('wrong number of camera results')
     results = []
     for reason, record in zip(reasons, records):
-        match = re.fullmatch(rf'{reason},{str(audio).lower()},([0-9]{{7,12}}),(720x1280|1280x720)', record)
+        suffix = r',48000,([12]),([0-9]{1,6}),([0-9]{1,8}),([0-9]{1,9}),([0-9]{1,9}),([0-9]{1,6}),eos' if audio else ''
+        match = re.fullmatch(rf'{reason},{str(audio).lower()},([0-9]{{7,12}}),(720x1280|1280x720)' + suffix, record)
         if not match or int(match[1]) < 1_000_000:
             raise cc.fail(f'missing valid decoded {reason} take')
-        results.append(dict(reason=reason, aac=audio, duration_us=int(match[1]), decoded_frame=match[2]))
+        take = dict(reason=reason, aac=audio, duration_us=int(match[1]), decoded_frame=match[2])
+        if audio:
+            channels, packets, frames, input_us, output_us, gaps = map(int, match.groups()[2:])
+            # Short synthetic takes only. Allow codec priming and trimming, but not a token audio prefix.
+            pcm_us = frames * 1_000_000 // 48_000
+            if not (48_000 <= frames and abs(frames - packets * 1024) <= 4096 and gaps < packets
+                    and min(input_us, output_us) >= 950_000 and abs(input_us - output_us) <= 100_000
+                    and abs(pcm_us - output_us) <= 100_000 and abs(pcm_us - take['duration_us']) <= 500_000):
+                raise cc.fail('incomplete virtual microphone decode')
+            take.update(rate_hz=48000, channels=channels, aac_packets=packets, pcm_frames=frames,
+                        aac_span_us=input_us, pcm_span_us=output_us, aac_gaps=gaps, decoder_eos=True)
+        results.append(take)
     return results
 
 

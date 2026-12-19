@@ -73,6 +73,7 @@ class IsoPhoneTests(unittest.TestCase):
                 + 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         self.assertEqual(iso.parse_reverse_results(good)['live_only_frames'], 81)
         mic = good.replace('ISO_FIRST,false', 'ISO_MIC_FIRST,true').replace(
+            '1280x720', '1280x720,48000,1,192,196608,4074667,4074667,0,eos').replace(
             event('iso_stage', 'reverse-finalize'), event('iso_stage', 'reverse-mic-active') + event('iso_stage', 'reverse-finalize')).replace(
             event('iso_stage', 'reverse-live'), event('iso_stage', 'reverse-mic-idle') + event('iso_stage', 'reverse-live'))
         self.assertTrue(iso.parse_reverse_results(mic, iso_mic=True)['take']['aac'])
@@ -297,9 +298,19 @@ class IsoPhoneTests(unittest.TestCase):
         start = 'INSTRUMENTATION_STATUS_CODE: 1\n'
         end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
         silent = start + case('STOPPED', 'false') + case('FOREGROUND_LOST', 'false') + end
-        mic = start + case('STOPPED', 'true') + end
+        metadata = ',48000,1,162,165888,3434667,3434667,0,eos'
+        mic = start + case('STOPPED', 'true').replace('720x1280', '720x1280' + metadata) + end
         self.assertEqual(len(iso.parse_results(silent, False)), 2)
         self.assertEqual(len(iso.parse_results(mic, True)), 1)
+        self.assertEqual(iso.parse_results(mic, True)[0]['pcm_frames'], 165888)
+        for old, new in [(metadata, ''), ('48000', '44100'), (',1,162', ',0,162'), ('165888', '100'),
+                         ('165888', '999999'), (',162,', ',2,'), ('3434667', '0'), ('0,eos', '162,eos'),
+                         ('eos', 'sensitive'), ('3456000', '9000000')]:
+            with self.assertRaises(es.Fail) as failure:
+                iso.parse_results(mic.replace(old, new), True)
+            self.assertNotIn('sensitive', str(failure.exception))
+        with self.assertRaises(es.Fail):
+            iso.parse_results(silent.replace('720x1280', '720x1280' + metadata), False)
         for bad in (mic, start + end, silent.replace('720x1280', ''), silent.replace('3456000', '0'),
                     silent.replace('FOREGROUND_LOST', 'STOPPED'), silent.replace('OK (1 test)', 'OK (0 tests)'),
                     silent.replace('CODE: 0', 'CODE: -3'), silent + '\nFAILURES!!!', silent + '\n' + silent):
