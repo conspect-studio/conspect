@@ -69,6 +69,10 @@ class IsoCameraInstrumentedTest {
             when (args.getString("isoRecovery")) {
                 "prepare" -> take(camera, false, IsoReason.STOPPED, recovery = proof)
                 "verify" -> report("RECOVERED", false, proof.verify { decode(it, false) })
+                "kill-writing" -> take(camera, false, IsoReason.STOPPED, active = proof)
+                "verify-writing" -> instrumentation.sendStatus(2, Bundle().apply {
+                    putString("iso_active", proof.verifyWriter { decode(it, false) })
+                })
                 else -> error("unknown recovery phase")
             }
             return
@@ -111,8 +115,8 @@ class IsoCameraInstrumentedTest {
     ).bufferedReader().use { it.readText().trim() }
 
     private fun take(camera: String, audio: Boolean, expected: IsoReason, dual: IsoDualSink? = null,
-                     recovery: IsoRestartProof? = null) {
-        val file = File.createTempFile("iso-test-", ".mp4", context.noBackupFilesDir)
+                     recovery: IsoRestartProof? = null, active: IsoRestartProof? = null) {
+        val file = active?.reserveWriter() ?: File.createTempFile("iso-test-", ".mp4", context.noBackupFilesDir)
         try {
             ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
                 val resumed = AtomicBoolean(false)
@@ -146,6 +150,7 @@ class IsoCameraInstrumentedTest {
                         }
                     }
                     check(started.await(30, SECONDS) && result.get() == null) { "start: ${result.get()?.reason}" }
+                    active?.killWriter(file, finished) { resumed.get() && result.get() == null }
                     dual?.awaitFrames()
                     if (dual?.reverse == null) dual?.detach()
                     check(!finished.await(4, SECONDS)) { "premature stop: ${result.get()?.reason}" }

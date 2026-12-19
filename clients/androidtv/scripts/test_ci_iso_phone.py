@@ -181,6 +181,25 @@ class IsoPhoneTests(unittest.TestCase):
                 iso.instrument_recovery(device)
             self.assertNotIn('sensitive', str(failure.exception))
 
+    def test_active_restart_needs_growth_death_and_fresh_verification(self):
+        dead = 'INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0'
+        verified = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_active=quarantined,65536,256000\n'
+                    'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.side_effect = [dead, verified]
+        self.assertEqual(iso.instrument_active_restart(device),
+                         dict(outcome='quarantined', first_bytes=65536, growing_bytes=256000))
+        for call, phase in zip(device.shell.call_args_list, ['kill-writing', 'verify-writing']):
+            self.assertEqual(call.args[call.args.index('isoRecovery') + 1], phase)
+            self.assertEqual(call.args[call.args.index('isoAudio') + 1], 'off')
+        for bad in ([verified, verified], [dead, verified.replace('256000', '65536')],
+                    [dead, verified.replace('65536', '0')], [dead, verified.replace('quarantined', 'complete')],
+                    [dead, verified.replace('OK (1 test)', 'private')], [dead, dead]):
+            device.shell.side_effect = bad
+            with self.assertRaises(es.Fail) as failure:
+                iso.instrument_active_restart(device)
+            self.assertNotIn('private', str(failure.exception))
+
     def test_ui_is_a_separate_silent_invocation_with_all_guards(self):
         device = Mock()
         with patch.object(iso, 'parse_ui_results'):
