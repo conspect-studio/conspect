@@ -64,7 +64,8 @@ internal fun muxSharedTake(video: File, audio: File, videoNs: Long, audioNs: Lon
                 } finally { mux.release() }
             }
         }
-        check(IsoClipProbe.inspect(output, true) != null && audioCovered(output))
+        check(IsoClipProbe.inspect(output, true) != null)
+        check(audioCovered(output))
         success = true
         return output
     } finally {

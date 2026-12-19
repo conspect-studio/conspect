@@ -307,7 +307,9 @@ def instrument_mux(device: cs.OwnedDevice) -> dict:
     expected = ['open', 'camera', 'both', 'continued', 'released', 'muxed']
     if stages != expected:
         last = next((stage for stage in reversed(stages) if stage in expected), 'preflight')
-        raise cc.fail(f'incomplete shared mux after {last}')
+        diagnostic = re.search(r'^INSTRUMENTATION_STATUS: iso_mux_fault=((?:[0-9]{1,10},){4}-?[0-9]{1,10})\r?$', output, re.M)
+        detail = f' line,video_us,samples,packets,offset_us={diagnostic[1]}' if diagnostic else ''
+        raise cc.fail(f'incomplete shared mux after {last}{detail}')
     take, = parse_takes(output, True, ['SHARED_MUX'], extra_statuses=len(stages))
     rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_mux=([^\r\n]*)', output, re.M)
     if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){8}-?[0-9]{1,9}', rows[0]):

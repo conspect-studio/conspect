@@ -131,7 +131,16 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
         val videoNs = checkNotNull(result.clock).startElapsedNs
         val audioNs = checkNotNull(mic).startElapsedNs
         stage("released")
-        val output = muxSharedTake(video, audio, videoNs, audioNs)
+        val output = try {
+            muxSharedTake(video, audio, videoNs, audioNs)
+        } catch (failure: Exception) {
+            val line = failure.stackTrace.firstOrNull { it.fileName == "SharedMux.kt" }?.lineNumber ?: 0
+            val duration = IsoClipProbe.inspect(video, false)?.durationUs ?: 0
+            ins.sendStatus(2, Bundle().apply {
+                putString("iso_mux_fault", "$line,$duration,$total,$packets,${(audioNs - videoNs) / 1000}")
+            })
+            throw failure
+        }
         stage("muxed")
         val decoded = decode(output)
         check(IsoClipProbe.inspect(video, false) != null && audio.length() > 0)
