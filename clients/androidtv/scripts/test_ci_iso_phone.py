@@ -142,6 +142,27 @@ class IsoPhoneTests(unittest.TestCase):
         self.assertIn('dual-decode', str(failure.exception))
         self.assertNotIn('untrusted', str(failure.exception))
 
+    def test_recovery_requires_matching_silent_takes_across_force_stop(self):
+        def case(reason):
+            return ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_result=' + reason +
+                    ',false,4123456,720x1280\nINSTRUMENTATION_STATUS_CODE: 2\n'
+                    'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        seed, verify = case('PENDING'), case('RECOVERED')
+        device = Mock()
+        device.shell.side_effect = [seed, '', verify]
+        self.assertEqual(iso.instrument_recovery(device)['duration_us'], 4123456)
+        first, stop, last = [c.args for c in device.shell.call_args_list]
+        self.assertEqual(stop, ('am', 'force-stop', es.APP_ID))
+        for args, phase in [(first, 'prepare'), (last, 'verify')]:
+            self.assertEqual(args[args.index('isoRecovery') + 1], phase)
+            self.assertEqual(args[args.index('isoAudio') + 1], 'off')
+        for bad in (seed, verify.replace('false', 'true'), verify.replace('4123456', '4123457'),
+                    verify.replace('720x1280', '1280x720'), verify + 'sensitive'):
+            device.shell.side_effect = [seed, '', bad]
+            with self.assertRaises(es.Fail) as failure:
+                iso.instrument_recovery(device)
+            self.assertNotIn('sensitive', str(failure.exception))
+
     def test_ui_is_a_separate_silent_invocation_with_all_guards(self):
         device = Mock()
         with patch.object(iso, 'parse_ui_results'):

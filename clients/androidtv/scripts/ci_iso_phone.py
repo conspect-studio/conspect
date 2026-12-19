@@ -142,6 +142,23 @@ def instrument_screen_off(device: cs.OwnedDevice) -> dict:
     return dict(stages=stages, take=take)
 
 
+def instrument_recovery(device: cs.OwnedDevice) -> dict:
+    def run(phase: str, reason: str) -> dict:
+        output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                              '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off',
+                              '-e', 'isoRecovery', phase, f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                              timeout=240)
+        take, = parse_takes(output, False, [reason])
+        return take
+
+    pending = run('prepare', 'PENDING')
+    device.shell('am', 'force-stop', es.APP_ID)
+    recovered = run('verify', 'RECOVERED')
+    if recovered != dict(pending, reason='RECOVERED'):
+        raise cc.fail('recovered clip does not match pending take')
+    return recovered
+
+
 def instrument_ui(device: cs.OwnedDevice) -> dict:
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'record-play-delete',
@@ -330,6 +347,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
                              'sensors, audible sound, permission prompts, live sharing or full clip decode.')
         if not audio:
             result['offline_key'] = key
+            result['restart_recovery'] = instrument_recovery(device)
             result['ui'] = instrument_ui(device)
             result['screen_off'] = instrument_screen_off(device)
         else:
