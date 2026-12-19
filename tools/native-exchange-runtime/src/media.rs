@@ -270,7 +270,15 @@ pub fn decode(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    if times.len() < 3 || !times.windows(2).all(|w| w[1].pts_ms > w[0].pts_ms) {
+    let first_nonadvancing = times
+        .windows(2)
+        .position(|w| w[1].pts_ms <= w[0].pts_ms)
+        .map(|i| i + 1);
+    if times.len() < 3 || first_nonadvancing.is_some() {
+        diagnostic!(
+            "decode advancement: frames={} first_nonadvancing={first_nonadvancing:?}",
+            times.len()
+        );
         return Err("insufficient advancing decoded frames");
     }
     Ok(times)
