@@ -167,6 +167,28 @@ def instrument_recovery(device: cs.OwnedDevice) -> dict:
     return recovered
 
 
+def instrument_active_restart(device: cs.OwnedDevice) -> dict:
+    def run(phase: str) -> str:
+        return device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                            '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off',
+                            '-e', 'isoRecovery', phase, f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                            timeout=180)
+
+    # Death alone is not success: the second process must establish growth and disposition.
+    death = run('kill-writing').strip().splitlines()
+    if ('INSTRUMENTATION_RESULT: shortMsg=Process crashed.' not in death or
+            death[-1:] != ['INSTRUMENTATION_CODE: 0']):
+        raise cc.fail('expected active writer process death')
+    output = run('verify-writing')
+    parse_takes(output, False, [], extra_statuses=1)
+    prefix = 'INSTRUMENTATION_STATUS: iso_active='
+    records = [line[len(prefix):] for line in output.splitlines() if line.startswith(prefix)]
+    match = re.fullmatch(r'(quarantined|recovered),([1-9][0-9]{0,9}),([1-9][0-9]{0,9})', records[0]) if len(records) == 1 else None
+    if not match or int(match[2]) >= int(match[3]):
+        raise cc.fail('missing active recording growth or disposition')
+    return dict(outcome=match[1], first_bytes=int(match[2]), growing_bytes=int(match[3]))
+
+
 def instrument_ui(device: cs.OwnedDevice) -> dict:
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'record-play-delete',
@@ -356,6 +378,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
         if not audio:
             result['offline_key'] = key
             result['restart_recovery'] = instrument_recovery(device)
+            result['active_restart'] = instrument_active_restart(device)
             result['injected_capacity'] = instrument_capacity(device)
             result['ui'] = instrument_ui(device)
             result['screen_off'] = instrument_screen_off(device)

@@ -12,11 +12,68 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicReference
 
-/** Disposable AVD only. Stage the post-release/pre-publication window, not a kill during native writing. */
+/** Disposable AVD only. Separate post-release staging and active process-death cases. */
 internal class IsoRestartProof {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context = instrumentation.targetContext
     private val marker = File(context.noBackupFilesDir, "test-restart-proof")
+    private val writer = File(context.noBackupFilesDir, "test-active-writer")
+    private lateinit var writerId: String
+
+    fun reserveWriter(): File = library { store ->
+        check(!writer.exists() && store.list().isEmpty() && store.incompleteIds().isEmpty())
+        val reservation = store.reserve(false, 16L * 1024 * 1024)
+        writerId = reservation.id
+        reservation.file
+    }
+
+    fun killWriter(file: File, finished: CountDownLatch, active: () -> Boolean): Nothing {
+        check(!finished.await(3, SECONDS) && active())
+        val first = file.length()
+        check(!finished.await(3, SECONDS) && active())
+        val growing = file.length()
+        check(first > 0 && growing > first)
+        writer.outputStream().use { stream ->
+            val out = java.io.DataOutputStream(stream)
+            out.writeInt(Process.myPid())
+            out.writeUTF(writerId)
+            out.writeLong(first)
+            out.writeLong(growing)
+            out.flush()
+            stream.fd.sync()
+        }
+        check(active())
+        Process.killProcess(Process.myPid())
+        error("writer survived self-termination")
+    }
+
+    fun verifyWriter(decode: (File) -> String): String = library { store ->
+        java.io.DataInputStream(writer.inputStream()).use { input ->
+            check(input.readInt() != Process.myPid())
+            val id = input.readUTF()
+            val first = input.readLong()
+            val growing = input.readLong()
+            check(first > 0 && growing > first && input.read() == -1)
+            val clips = store.list()
+            // A surviving media service may still finish the container on binder death.
+            val outcome = if (clips.isEmpty()) {
+                check(store.incompleteIds() == listOf(id))
+                check(runCatching { store.playbackFile(id) }.exceptionOrNull() is IOException)
+                "quarantined"
+            } else {
+                val clip = clips.single()
+                check(clip.id == id && clip.status == Status.RECOVERED && clip.microphone == false)
+                check(store.incompleteIds().isEmpty())
+                val file = store.playbackFile(id)
+                check(file.length() >= growing)
+                decode(file)
+                "recovered"
+            }
+            check(store.timing(id) == null && store.delete(id))
+            check(store.list().isEmpty() && store.incompleteIds().isEmpty())
+            "$outcome,$first,$growing"
+        }.also { check(writer.delete()) }
+    }
 
     fun prepare(source: File) {
         check(!marker.exists() && source.length() > 1)
