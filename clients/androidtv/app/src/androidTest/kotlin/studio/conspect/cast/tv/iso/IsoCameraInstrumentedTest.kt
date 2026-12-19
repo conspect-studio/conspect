@@ -22,6 +22,7 @@ import org.junit.runner.RunWith
 import studio.conspect.cast.tv.iso.camera.IsoReason
 import studio.conspect.cast.tv.iso.camera.IsoResult
 import studio.conspect.cast.tv.iso.camera.LocalIsoRecorder
+import studio.conspect.cast.tv.iso.camera.LocalVideoSource
 import studio.conspect.cast.tv.link.ShellActivity
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -100,6 +101,7 @@ class IsoCameraInstrumentedTest {
         }
         if (args.containsKey("isoDual")) {
             check(!audio && !args.containsKey("isoUi") && manager.cameraIdList.size == 1)
+            if (args.getString("isoDual") == "video-only") return videoOnly(camera)
             val loss = when (args.getString("isoDual")) {
                 "drained-yuv" -> false
                 "consumer-loss" -> true
@@ -123,6 +125,49 @@ class IsoCameraInstrumentedTest {
         take(camera, audio, IsoReason.STOPPED)
         // Reopen the same camera after shutdown; pause the actual Activity during the second take.
         if (!audio) take(camera, false, IsoReason.FOREGROUND_LOST)
+    }
+
+    private fun videoOnly(camera: String) {
+        fun noMedia() = listOf(context.noBackupFilesDir, context.filesDir).all { dir ->
+            dir.walkTopDown().none { it.extension == "mp4" }
+        }
+        check(noMedia())
+        val counters = IsoDualSink(videoOnly = true).use { sink ->
+            ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
+                val resumed = AtomicBoolean(false)
+                val started = CountDownLatch(1)
+                val closed = CountDownLatch(1)
+                val reason = AtomicReference<IsoReason>()
+                var source: LocalVideoSource? = null
+                val monitor = ActivityLifecycleMonitorRegistry.getInstance()
+                val callback = ActivityLifecycleCallback { activity, stage ->
+                    if (activity is ShellActivity && stage == Stage.PAUSED) {
+                        resumed.set(false)
+                        source?.foregroundLost()
+                    }
+                }
+                monitor.addLifecycleCallback(callback)
+                try {
+                    scenario.onActivity {
+                        check(monitor.getLifecycleStageOf(it) == Stage.RESUMED)
+                        resumed.set(true)
+                        source = LocalVideoSource.startFromLocalAction(context, camera, resumed::get, sink.begin(),
+                            started::countDown) { result -> reason.set(result); closed.countDown() }
+                    }
+                    check(started.await(30, SECONDS))
+                    sink.awaitFrames()
+                    check(noMedia() && reason.get() == null)
+                    sink.detach()
+                    check(closed.await(10, SECONDS) && reason.get() == IsoReason.STOPPED)
+                    check(noMedia() && context.checkSelfPermission(RECORD_AUDIO) != PERMISSION_GRANTED)
+                    sink.sourceCounters()
+                } finally {
+                    monitor.removeLifecycleCallback(callback)
+                    source?.let { it.stop(); check(closed.await(10, SECONDS)) }
+                }
+            }
+        }
+        instrumentation.sendStatus(2, Bundle().apply { putString("iso_source", "$counters,no-file,no-mic,closed") })
     }
 
     private fun shell(command: String): String = ParcelFileDescriptor.AutoCloseInputStream(
