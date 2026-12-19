@@ -19,6 +19,7 @@ pub mod pixel;
 pub mod presentation;
 pub mod redact;
 pub mod source_event;
+pub mod source_event_index;
 pub mod stream;
 pub mod switcher;
 pub mod tally;

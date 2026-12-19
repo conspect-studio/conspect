@@ -20,6 +20,7 @@ utoipa = { version = "6.0.0", optional = true }
 openapi = ["dep:utoipa"]
 
 [dev-dependencies]
+allocation-counter = "0.8"
 proptest = "1.11.0"
 serde_json = { workspace = true }
 
