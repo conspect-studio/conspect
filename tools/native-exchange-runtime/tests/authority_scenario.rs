@@ -860,12 +860,20 @@ PATH="$ORIGINAL_PATH" exec ffmpeg "${{args[@]}}"
         } else {
             let err = String::from_utf8_lossy(&output.stderr);
             assert!(err.contains("insufficient advancing decoded frames"));
-            assert!(err.contains("decode batch: receiver=0 track=0 phase=0 objects=5 expected=5"));
-            assert!(err.contains(if variant == "short-decode" {
-                "frames=2 first_nonadvancing=None"
+            // Each accepted video object contains one packet. Independently
+            // probe the fixture's planned first half, not a fixed encoder count.
+            let probe_dir = tempfile::tempdir().unwrap();
+            let video =
+                conspect_native_exchange_runtime::media::fixture(probe_dir.path(), None).unwrap();
+            let half = video.packets.len() / 2;
+            assert!(err.contains(&format!(
+                "decode batch: receiver=0 track=0 phase=0 objects={half} expected={half} "
+            )));
+            if variant == "short-decode" {
+                assert!(err.contains("frames=2 first_nonadvancing=None"));
             } else {
-                "first_nonadvancing=Some(1)"
-            }));
+                assert!(err.contains(&format!("frames={half} first_nonadvancing=Some(1)")));
+            }
         }
         return;
     }
