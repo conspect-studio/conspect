@@ -17,6 +17,68 @@ use ed25519_dalek::SigningKey;
 use std::sync::Arc;
 
 const ORG: [u8; 16] = [0x77; 16];
+
+#[path = "../examples/vectors/generate.rs"]
+mod public_vectors;
+
+#[test]
+fn public_interop_document_matches_pinned_wires_and_receiver_outcomes() {
+    let doc = public_vectors::document();
+    assert_eq!(
+        format!("{doc:#}\n"),
+        include_str!("../test-vectors/mg02-mc02-v2.json")
+    );
+    assert_eq!(doc["mg02"]["wire_hex"], MG02_WIRE_HEX);
+    assert_eq!(doc["mc02"]["wire_hex"], MC02_WIRE_HEX);
+    let object = &doc["mc02"];
+    let component = |name: &str| object[name].as_str().unwrap();
+    assert_eq!(
+        component("ciphertext_hex").len(),
+        VECTOR_PLAINTEXT.len() * 2
+    );
+    assert_eq!(component("tag_hex").len(), 16 * 2);
+    assert_eq!(
+        [
+            component("aad_hex"),
+            component("ciphertext_hex"),
+            component("tag_hex")
+        ]
+        .concat(),
+        MC02_WIRE_HEX
+    );
+    let outcomes = |name: &str| {
+        doc[name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["observed"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let expired = "Err(Expired)";
+    assert_eq!(
+        outcomes("mg02_clock_probes"),
+        [
+            "Ok", expired, "Ok", expired, expired, "Ok", expired, expired, expired, expired, "Ok",
+            expired, "Ok", expired
+        ]
+    );
+    assert_eq!(
+        outcomes("mc02_clock_probes"),
+        [
+            "Ok",
+            expired,
+            "Ok",
+            expired,
+            "Ok",
+            "Err(Replay)",
+            "Ok",
+            "Err(Denied)",
+            "Err(Crypto)",
+            "Err(Crypto)",
+            "Err(Crypto)"
+        ]
+    );
+}
 const MACHINE: [u8; 16] = [0x88; 16];
 
 /// The published t44 vector constants, reused so byte preservation is checked
