@@ -235,6 +235,91 @@ fn revisions_do_not_mutate_retained_generations() {
 }
 
 #[test]
+fn empty_and_padded_tree_handle_extreme_boundaries() {
+    let mut tracker = SourceEventTracker::new(TrackerLimits::default());
+    let build = |t: &SourceEventTracker| {
+        SourceEventIndex::build(t, "s", 1, IndexLimits::default()).unwrap()
+    };
+    assert!(build(&tracker).select("s", 1, 0).is_none());
+    for (id, start) in [("c", i64::MIN), ("a", i64::MAX), ("b", 0)] {
+        assert_eq!(
+            tracker.observe(observation(
+                key("s", 1, EventOrigin::External, id),
+                EventBoundary::Start {
+                    pts_ns: Some(start),
+                    duration_ns: None
+                },
+                1
+            )),
+            ObservationOutcome::Applied
+        );
+    }
+    let index = build(&tracker);
+    for (position, id) in [(i64::MIN, "c"), (-1, "c"), (0, "b"), (i64::MAX, "a")] {
+        assert_eq!(index.select("s", 1, position).unwrap().key().event_id, id);
+    }
+}
+
+#[test]
+fn dense_boundaries_do_not_allocate_a_clock_per_position() {
+    let build = |stride: i64| {
+        let mut tracker = SourceEventTracker::new(TrackerLimits::default());
+        for n in 0..256 {
+            let id = key("s", 1, EventOrigin::External, &format!("{:03}", 255 - n));
+            let start = (n - 128) * stride;
+            assert_eq!(
+                tracker.observe(observation(
+                    id.clone(),
+                    EventBoundary::Start {
+                        pts_ns: Some(start),
+                        duration_ns: Some(2)
+                    },
+                    1
+                )),
+                ObservationOutcome::Applied
+            );
+            assert_eq!(
+                tracker.observe(observation(
+                    id,
+                    EventBoundary::End {
+                        pts_ns: Some(start + 3)
+                    },
+                    1
+                )),
+                ObservationOutcome::Applied
+            );
+        }
+        let now = std::time::Instant::now();
+        let mut built = None;
+        let allocs = allocation_counter::measure(|| {
+            built =
+                Some(SourceEventIndex::build(&tracker, "s", 1, IndexLimits::default()).unwrap());
+        });
+        eprintln!(
+            "stride {stride}: {:?}, {} allocations",
+            now.elapsed(),
+            allocs.count_total
+        );
+        let index = built.unwrap();
+        for t in (-520..=520).rev().chain([i64::MIN, i64::MAX]) {
+            let c = clock("s", 1, t);
+            let winner = tracker
+                .events()
+                .filter_map(|e| winner_priority(e, &c).map(|p| (p, &e.key)))
+                .min();
+            assert_eq!(
+                index.select("s", 1, t).map(|s| s.key()),
+                winner.map(|(_, k)| k)
+            );
+        }
+        allocs.count_total
+    };
+    let coincident = build(0);
+    assert_eq!(build(4), coincident);
+    assert_eq!(build(1), coincident);
+}
+
+#[test]
 fn each_limit_rejects_before_copying_events_and_lookup_never_allocates() {
     let mut tracker = SourceEventTracker::new(TrackerLimits::default());
     for n in 0..128 {
