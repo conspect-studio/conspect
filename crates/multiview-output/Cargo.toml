@@ -78,7 +78,8 @@ multiview-ndi-sys = { workspace = true, optional = true }
 # (`all-features = false`) never scans it.
 multiview-rist-sys = { workspace = true, optional = true }
 multiview-telemetry = { workspace = true, optional = true }
-multiview-events = { workspace = true, optional = true }
+# Shared wire types for recorder warnings and the optional RIST stats bridge.
+multiview-events = { workspace = true }
 
 # Off-by-default `rtsp-server` path ONLY (OUT-2 / ADR-0006): the in-process RTSP
 # server. These are the SAFE Rust bindings over GStreamer/GLib; this crate writes
@@ -236,7 +237,6 @@ srt-libsrt = ["ffmpeg", "dep:multiview-srt-sys"]
     "dep:multiview-rist-sys",
     "multiview-rist-sys/session",
     "dep:multiview-telemetry",
-    "dep:multiview-events",
 ]
 
 [lints]

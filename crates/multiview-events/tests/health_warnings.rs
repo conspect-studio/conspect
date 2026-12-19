@@ -166,3 +166,48 @@ fn config_file_apply_incomplete_code_round_trips_kebab_case() {
     let back: WarningCode = serde_json::from_value(v).unwrap();
     assert_eq!(back, code);
 }
+
+/// REC-11 (#70): the recording/disk-pressure catalog codes the recorder emit
+/// seam raises are wire-stable kebab-case strings, exactly like the SA-0
+/// compositor code. The seam keys its raise/clear coalescing on
+/// [`WarningCode::as_str`], so this pin is the contract the store and the UI
+/// dedupe on.
+#[test]
+fn recording_warning_codes_round_trip_kebab_case() {
+    let catalog = [
+        (WarningCode::IsoDiskPressure, "iso-disk-pressure"),
+        (WarningCode::ProgramDiskPressure, "program-disk-pressure"),
+        (
+            WarningCode::RecordingWriteFailing,
+            "recording-write-failing",
+        ),
+        (WarningCode::RecordingDisarmed, "recording-disarmed"),
+        (WarningCode::RecordingDropping, "recording-dropping"),
+    ];
+    for (code, wire) in catalog {
+        assert_eq!(code.as_str(), wire, "as_str must match the wire string");
+        let v = serde_json::to_value(code).unwrap();
+        assert_eq!(v, json!(wire), "{wire} must serialise kebab-case");
+        let back: WarningCode = serde_json::from_value(v).unwrap();
+        assert_eq!(back, code, "{wire} must round-trip");
+    }
+}
+
+/// REC-11 (#70): each recording code is a *distinct* dedupe key — the seam
+/// coalesces per code, so two different codes must never share a key.
+#[test]
+fn recording_warning_codes_have_distinct_keys() {
+    let codes = [
+        WarningCode::IsoDiskPressure,
+        WarningCode::ProgramDiskPressure,
+        WarningCode::RecordingWriteFailing,
+        WarningCode::RecordingDisarmed,
+        WarningCode::RecordingDropping,
+        WarningCode::GpuPresentNoVulkanAdapter,
+    ];
+    for (i, a) in codes.iter().enumerate() {
+        for b in codes.iter().skip(i + 1) {
+            assert_ne!(a.as_str(), b.as_str(), "catalog keys must be distinct");
+        }
+    }
+}
