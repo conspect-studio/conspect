@@ -221,6 +221,7 @@ impl CaptionDecoder {
     /// * [`FfmpegError::CodecNotFound`] — the named decoder is absent from the
     ///   linked build.
     /// * [`FfmpegError::OpenDecoder`] — the context could not be built/opened.
+    /// * [`FfmpegError::Rational`] — the text stream time-base does not fit libav.
     pub fn from_parameters(
         source: CaptionSource,
         parameters: Parameters,
@@ -228,7 +229,20 @@ impl CaptionDecoder {
     ) -> Result<Self> {
         ensure_initialized()?;
         let ctx = Context::from_parameters(parameters).map_err(FfmpegError::OpenDecoder)?;
-        Self::open(source, ctx, time_base)
+        let mut decoder = ctx.decoder();
+        // Stream parameters do not include pkt_timebase. Without it libav
+        // cannot turn packet durations into subtitle end_display_time (#452).
+        // Leave bitmap, teletext and embedded caption timing untouched.
+        if matches!(
+            source,
+            CaptionSource::SubRip
+                | CaptionSource::WebVtt
+                | CaptionSource::MovText
+                | CaptionSource::Ass
+        ) {
+            decoder.set_packet_time_base(crate::convert::to_ff_rational(time_base)?);
+        }
+        Self::open(source, decoder, time_base)
     }
 
     /// Build a decoder with no demuxed stream behind it — a fresh context for the
@@ -245,12 +259,16 @@ impl CaptionDecoder {
             .or_else(|| ffmpeg::codec::decoder::find(source.codec_id()))
             .ok_or(FfmpegError::CodecNotFound(decoder_static_name(&source)))?;
         let ctx = Context::new_with_codec(codec);
-        Self::open(source, ctx, time_base)
+        Self::open(source, ctx.decoder(), time_base)
     }
 
     /// Shared open path: apply the decoder options, open by the source's named
     /// decoder, and take the subtitle decoder.
-    fn open(source: CaptionSource, ctx: Context, time_base: Rational) -> Result<Self> {
+    fn open(
+        source: CaptionSource,
+        decoder: ffmpeg::decoder::Decoder,
+        time_base: Rational,
+    ) -> Result<Self> {
         // Refuse a caption channel the linked decoder cannot decode to text up
         // front, so we never hand back a decoder that silently emits no cues. The
         // linked `cc_dec` decodes EIA-608 (fields CC1–CC4) but discards CEA-708
@@ -272,8 +290,7 @@ impl CaptionDecoder {
             opts.set(k, &v);
         }
 
-        let opened = ctx
-            .decoder()
+        let opened = decoder
             .open_as_with(codec, opts)
             .map_err(FfmpegError::OpenDecoder)?;
         let decoder = opened.subtitle().map_err(FfmpegError::OpenDecoder)?;

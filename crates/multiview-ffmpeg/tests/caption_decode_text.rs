@@ -5,7 +5,7 @@
 //! lines plus a cue window whose start is rebased onto the nanosecond timeline
 //! through the configured stream time-base (invariant #3).
 //!
-//! No network, no muxing: the `SubRip` / `WebVTT` / `mov_text` decoders consume
+//! No network: the `SubRip` / `WebVTT` / `mov_text` decoders consume
 //! the cue **body** as packet payload and take timing from the packet PTS, so a
 //! fixed byte sequence is a complete, deterministic fixture (captions.md §9 —
 //! "TDD on controlled inputs, never live broadcast"). The DVB-sub (bitmap) path
@@ -46,6 +46,87 @@ fn one_text(cues: &[CaptionCue]) -> (Vec<String>, i64, i64) {
             (text.lines.clone(), start.as_nanos(), end.as_nanos())
         }
         other => panic!("expected a text cue, got {other:?}"),
+    }
+}
+
+#[test]
+fn demuxed_subrip_preserves_sparse_and_dense_cue_ends() {
+    ffmpeg_next::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // The pinned build includes Matroska and the SubRip decoder, but not a
+    // standalone SRT demuxer. Exercise the same container path as #452.
+    let path = dir.path().join("timed.mkv");
+    {
+        let mut out = ffmpeg_next::format::output(&path).unwrap();
+        let codec = ffmpeg_next::decoder::find_by_name("subrip").unwrap();
+        let ctx = ffmpeg_next::codec::context::Context::new_with_codec(codec);
+        let mut track = out.add_stream(codec).unwrap();
+        track.set_parameters(ctx.decoder());
+        track.set_time_base((1, 1000));
+        out.write_header().unwrap();
+        assert_eq!(
+            out.stream(0).unwrap().time_base(),
+            ffmpeg_next::Rational(1, 1000)
+        );
+        for (body, pts, duration) in [
+            ("SPARSE", 1000, 1000),
+            ("DENSE", 9000, 1500),
+            ("LONG", 11000, 5250),
+        ] {
+            let mut packet = ffmpeg_next::Packet::copy(body.as_bytes());
+            packet.set_stream(0);
+            packet.set_pts(Some(pts));
+            packet.set_dts(Some(pts));
+            packet.set_duration(duration);
+            packet.write_interleaved(&mut out).unwrap();
+        }
+        out.write_trailer().unwrap();
+    }
+    let mut input = ffmpeg_next::format::input(&path).unwrap();
+    let stream = input.stream(0).unwrap();
+    assert_eq!(stream.time_base(), ffmpeg_next::Rational(1, 1000));
+    let mut decoder =
+        CaptionDecoder::from_parameters(CaptionSource::SubRip, stream.parameters(), ms_time_base())
+            .unwrap();
+    let windows: Vec<_> = input
+        .packets()
+        .map(|(_, packet)| one_text(&decoder.decode(&packet).unwrap()))
+        .collect();
+    assert_eq!(
+        windows,
+        vec![
+            (vec!["SPARSE".to_owned()], 1_000_000_000, 2_000_000_000),
+            (vec!["DENSE".to_owned()], 9_000_000_000, 10_500_000_000),
+            (vec!["LONG".to_owned()], 11_000_000_000, 16_250_000_000),
+        ]
+    );
+}
+
+#[test]
+fn stream_duration_uses_packet_ticks_and_missing_duration_still_has_a_bound() {
+    ffmpeg_next::init().unwrap();
+    for (source, data) in [
+        (CaptionSource::SubRip, b"TEXT".as_slice()),
+        (CaptionSource::WebVtt, b"TEXT".as_slice()),
+        (CaptionSource::MovText, b"\x00\x04TEXT".as_slice()),
+        (CaptionSource::Ass, b"0,0,Default,,0,0,0,,TEXT".as_slice()),
+    ] {
+        let codec = ffmpeg_next::decoder::find_by_name(source.decoder_name()).unwrap();
+        let ctx = ffmpeg_next::codec::context::Context::new_with_codec(codec);
+        let mut decoder = CaptionDecoder::from_parameters(
+            source,
+            ffmpeg_next::codec::Parameters::from(ctx.decoder()),
+            Rational::new(1, 90_000),
+        )
+        .unwrap();
+        for (duration, expected) in [(112_500, 1_250_000_000), (0, DEFAULT_HOLD_NS)] {
+            let cues = decoder
+                .decode_bytes_for_window(data, Some(180_000), duration)
+                .unwrap();
+            let (_, start, end) = one_text(&cues);
+            assert_eq!(start, 2_000_000_000);
+            assert_eq!(end - start, expected, "{:?}", decoder.source());
+        }
     }
 }
 
