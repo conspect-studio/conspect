@@ -145,6 +145,8 @@ pub mod guarded;
 #[cfg(feature = "ndi")]
 pub mod ndi;
 
+pub mod recording_warning;
+
 /// RIST link statistics (ADR-0095 Tier-1 / RIST-5): the bridge that drives a
 /// direct-librist sender egress link, drains its stats callback, and lowers each
 /// sample into the telemetry metric series + a `rist.link.stats` wire event +

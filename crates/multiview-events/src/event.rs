@@ -439,6 +439,16 @@ pub enum WarningCode {
     /// The control-plane health route reports one entry per authorized source;
     /// it clears on recovery or intentional idle without affecting liveness.
     SourceFailed,
+    /// An ISO recorder stopped for lack of disk space.
+    IsoDiskPressure,
+    /// A program recorder stopped for lack of disk space.
+    ProgramDiskPressure,
+    /// A recorder paused after a write failure.
+    RecordingWriteFailing,
+    /// An operator must re-arm a recorder after a fault.
+    RecordingDisarmed,
+    /// A recorder queue overflowed and dropped data.
+    RecordingDropping,
 }
 
 /// Which end of a RIST link a [`RistLinkStats`] sample describes.
@@ -576,6 +586,11 @@ impl WarningCode {
             Self::TlsCertificate => "tls-certificate",
             Self::ConfigFileRemovedAccepted => "config-file-removed-accepted",
             Self::SourceFailed => "source-failed",
+            Self::IsoDiskPressure => "iso-disk-pressure",
+            Self::ProgramDiskPressure => "program-disk-pressure",
+            Self::RecordingWriteFailing => "recording-write-failing",
+            Self::RecordingDisarmed => "recording-disarmed",
+            Self::RecordingDropping => "recording-dropping",
         }
     }
 }

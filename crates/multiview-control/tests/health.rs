@@ -463,3 +463,146 @@ async fn ack_waits_for_its_clear_behind_a_queued_raise() {
     );
     assert!(!boot_fallback_marker_path(&boot_path).exists());
 }
+
+/// The five recorder/disk-pressure codes of REC-11 (#70), with the kebab-case
+/// wire spelling the API must expose.
+const RECORDING_CODES: [(WarningCode, &str); 5] = [
+    (WarningCode::IsoDiskPressure, "iso-disk-pressure"),
+    (WarningCode::ProgramDiskPressure, "program-disk-pressure"),
+    (
+        WarningCode::RecordingWriteFailing,
+        "recording-write-failing",
+    ),
+    (WarningCode::RecordingDisarmed, "recording-disarmed"),
+    (WarningCode::RecordingDropping, "recording-dropping"),
+];
+
+/// A recorder warning in the shape the output emit seam produces (the seam
+/// itself lives in `multiview-output`, which the management plane must not
+/// depend on, so the wire shape is rebuilt here).
+fn recording_warning(code: WarningCode, wire: &str, active: bool) -> HealthWarning {
+    HealthWarning {
+        code,
+        severity: WarningSeverity::Warning,
+        subsystem: "recording".to_owned(),
+        message: format!("recorder entered a bad state ({wire})"),
+        remediation: format!("operator remediation for {wire}"),
+        since: 1_700_000_000_000_000_000,
+        active,
+    }
+}
+
+#[tokio::test]
+async fn every_recording_warning_code_raises_and_clears_at_the_health_endpoint() {
+    // Acceptance (#70): each code raises and clears, coalesced by key, and
+    // surfaces at `GET /api/v1/health` with its remediation. The codes ride the
+    // same ingest the capability warnings use (ADR-0035 SA-0).
+    let h = harness();
+    let mut sub = h.engine.subscribe();
+
+    for (code, wire) in RECORDING_CODES {
+        // Raise: exactly one event, keyed on the code, with remediation.
+        let seq = h
+            .engine
+            .publish_event(Event::HealthWarningRaised(recording_warning(
+                code, wire, true,
+            )));
+        assert!(
+            seq > 0,
+            "{wire} must publish through the drop-oldest stream"
+        );
+        assert_eq!(
+            warning_ingest_step(&mut sub, h.warnings.as_ref()).await,
+            WarningIngestStep::Applied
+        );
+
+        // A repeat raise of the same key must not duplicate the active entry.
+        h.engine
+            .publish_event(Event::HealthWarningRaised(recording_warning(
+                code, wire, true,
+            )));
+        assert_eq!(
+            warning_ingest_step(&mut sub, h.warnings.as_ref()).await,
+            WarningIngestStep::Applied
+        );
+
+        let resp = send(&h.router, get("/api/v1/health", VIEWER_TOKEN)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let arr = body_json(resp).await;
+        let arr = arr.as_array().unwrap();
+        let entry = arr
+            .iter()
+            .find(|e| e["code"] == wire)
+            .unwrap_or_else(|| panic!("{wire} must be listed at GET /api/v1/health: {arr:?}"));
+        assert_eq!(entry["active"], true, "{wire} must be latched while active");
+        assert_eq!(entry["severity"], "warning");
+        assert_eq!(entry["subsystem"], "recording");
+        assert!(
+            entry["remediation"].as_str().is_some_and(|r| !r.is_empty()),
+            "{wire} must carry operator remediation"
+        );
+        assert_eq!(
+            arr.iter().filter(|e| e["code"] == wire).count(),
+            1,
+            "{wire} must be coalesced by key (one entry, not one per observation)"
+        );
+
+        // Clear (auto-resume): the code leaves the active list.
+        h.engine
+            .publish_event(Event::HealthWarningCleared(recording_warning(
+                code, wire, false,
+            )));
+        assert_eq!(
+            warning_ingest_step(&mut sub, h.warnings.as_ref()).await,
+            WarningIngestStep::Applied
+        );
+        let resp = send(&h.router, get("/api/v1/health", VIEWER_TOKEN)).await;
+        let arr = body_json(resp).await;
+        assert!(
+            arr.as_array().unwrap().iter().all(|e| e["code"] != wire),
+            "{wire} must leave the active list once the recorder is healthy again"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recording_warnings_never_reach_the_liveness_or_readiness_paths() {
+    // Acceptance (#70): the codes surface at `GET /api/v1/health`, NOT at
+    // `/livez`/`/readyz`. Per ADR-R009 / ADR-0035 SA-0 the warning store is a
+    // strictly separate management-plane surface: a capability/capacity warning
+    // must never flip liveness and restart-loop the container, nor block
+    // readiness. The probes are in-process `multiview_telemetry::HealthState`
+    // gates, so the strongest observable assertion is that the HTTP probe paths
+    // are not part of this API at all and keep 404-ing while five recording
+    // warnings are active and listed.
+    let h = harness();
+    let mut sub = h.engine.subscribe();
+
+    for (code, wire) in RECORDING_CODES {
+        h.engine
+            .publish_event(Event::HealthWarningRaised(recording_warning(
+                code, wire, true,
+            )));
+        assert_eq!(
+            warning_ingest_step(&mut sub, h.warnings.as_ref()).await,
+            WarningIngestStep::Applied
+        );
+    }
+
+    // They are all visible on the management-plane warning surface…
+    let resp = send(&h.router, get("/api/v1/health", VIEWER_TOKEN)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let arr = body_json(resp).await;
+    assert_eq!(arr.as_array().unwrap().len(), RECORDING_CODES.len());
+
+    // …and the liveness/readiness probe endpoints are untouched by them: no such
+    // route exists on this router, so a recording warning can never turn one red.
+    for path in ["/livez", "/readyz", "/api/v1/livez", "/api/v1/readyz"] {
+        let resp = send(&h.router, get(path, VIEWER_TOKEN)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "{path} must not exist: warnings are not liveness/readiness signals (ADR-R009)"
+        );
+    }
+}

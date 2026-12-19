@@ -1254,7 +1254,8 @@ fn warning_code_schema() -> Value {
             "`#[non_exhaustive]`: the catalog grows over time, so a client must ",
             "treat an unknown code as a forward-compatible warning, not an error.",
         ),
-        "enum": ["gpu-present-no-vulkan-adapter", "config-file-invalid", "config-file-requires-restart", "config-file-apply-incomplete", "container-no-host-networking", "catalogue-link-attention", "accepted-state-rejected", "tls-certificate", "config-file-removed-accepted", "source-failed"]
+        "enum": ["gpu-present-no-vulkan-adapter", "config-file-invalid", "config-file-requires-restart", "config-file-apply-incomplete", "container-no-host-networking", "catalogue-link-attention", "accepted-state-rejected", "tls-certificate", "config-file-removed-accepted", "source-failed",
+            "iso-disk-pressure", "program-disk-pressure", "recording-write-failing", "recording-disarmed", "recording-dropping"]
     })
 }
 

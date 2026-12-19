@@ -626,6 +626,16 @@ pub enum WarningCodeDoc {
     ConfigFileRemovedAccepted,
     /// A wanted source has failed to produce media; one entry per authorized source.
     SourceFailed,
+    /// An ISO recorder stopped for lack of disk space.
+    IsoDiskPressure,
+    /// A program recorder stopped for lack of disk space.
+    ProgramDiskPressure,
+    /// A recorder paused after a write failure.
+    RecordingWriteFailing,
+    /// An operator must re-arm a recorder after a fault.
+    RecordingDisarmed,
+    /// A recorder queue overflowed and dropped data.
+    RecordingDropping,
 }
 
 /// `OpenAPI` mirror of [`multiview_events::HealthWarning`] (SA-0).

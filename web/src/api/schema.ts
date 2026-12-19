@@ -11593,7 +11593,7 @@ export interface components {
          *     Serde-equivalent: a unit enum rendered as its `kebab-case` variant name.
          * @enum {string}
          */
-        WarningCodeDoc: "gpu-present-no-vulkan-adapter" | "container-no-host-networking" | "catalogue-link-attention" | "accepted-state-rejected" | "tls-certificate" | "config-file-removed-accepted" | "source-failed";
+        WarningCodeDoc: "gpu-present-no-vulkan-adapter" | "container-no-host-networking" | "catalogue-link-attention" | "accepted-state-rejected" | "tls-certificate" | "config-file-removed-accepted" | "source-failed" | "iso-disk-pressure" | "program-disk-pressure" | "recording-write-failing" | "recording-disarmed" | "recording-dropping";
         /**
          * @description `OpenAPI` mirror of [`multiview_events::WarningSeverity`] (SA-0).
          *
