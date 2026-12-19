@@ -24,7 +24,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+mod download_pool;
 mod encryption;
+use download_pool::{Pool, Turns};
 
 /// Set (to anything) to disable the fetcher: live HLS opens the origin with
 /// libav directly, as before. An operator escape hatch.
@@ -1696,6 +1698,8 @@ fn coordinate(
     stats: &Arc<FetchStats>,
     observation_active: &ObservationGate,
 ) {
+    static TURNS: OnceLock<Mutex<Turns>> = OnceLock::new();
+    static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
     let id = origin.id;
     let mut playlist = Some(first);
     let mut sched = Schedule::default();
@@ -1703,6 +1707,7 @@ fn coordinate(
     let mut target = 6.0_f64;
     let mut next_reload = Instant::now();
     let mut last_progress = Instant::now();
+    let mut ticket = None;
     let mut local_pressure = false;
     let (tx, rx) = mpsc::channel::<(u64, SegmentResult)>();
     while !shared.stop.load(Ordering::Acquire) {
@@ -1769,7 +1774,12 @@ fn coordinate(
                     .insert(seg.seq, Err("bad segment URI".to_owned()));
                 continue;
             };
-            let Some(slot) = DownloadSlot::acquire(&DOWNLOADS, stats) else {
+            let admission = TURNS
+                .get_or_init(Mutex::default)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .admit(&DOWNLOADS, stats, &mut ticket, Instant::now());
+            let Some(slot) = admission else {
                 stats.admission_delays.fetch_add(1, Ordering::Relaxed);
                 local_pressure = true;
                 sched.queued.push_front(seg);
@@ -1778,45 +1788,50 @@ fn coordinate(
             let agent = origin.agent.clone();
             let tx = tx.clone();
             let shared = Arc::clone(shared);
-            let stats = Arc::clone(stats);
+            let worker_stats = Arc::clone(stats);
             // A segment older than ~3 target durations has left the playlist.
             let deadline = Instant::now() + Duration::from_secs_f64(target * 3.0);
             let seq = seg.seq;
             let mode = origin.segment_mode;
-            in_flight += 1;
-            let spawned = std::thread::Builder::new()
-                .name(format!("multiview-hls-seg-{id}"))
-                .spawn(move || {
+            let key = seg.key.clone();
+            let submitted = POOL.get_or_init(Arc::default).submit(move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let t0 = Instant::now();
-                    let r = fetch_segment(
+                    fetch_segment(
                         &agent,
                         url.as_str(),
                         deadline,
                         &shared.stop,
-                        &stats.throttle,
+                        &worker_stats.throttle,
                         mode,
                     )
                     .and_then(|(mut bytes, ranged)| {
-                        if let Some(key) = seg.key {
+                        if let Some(key) = key {
                             key.open(
                                 &agent,
                                 seq,
                                 &mut bytes,
                                 deadline,
                                 &shared.stop,
-                                &stats.throttle,
+                                &worker_stats.throttle,
                             )?;
                         }
                         Ok((bytes, ranged, t0.elapsed(), slot))
-                    });
-                    let _ = tx.send((seq, r));
-                });
-            if spawned.is_err() {
-                // Thread exhaustion: skip it rather than wedge `order` forever.
-                in_flight -= 1;
-                sched.done.insert(seq, Err("spawn failed".to_owned()));
+                    })
+                }))
+                .unwrap_or_else(|_| Err("segment worker panicked".to_owned()));
+                let _ = tx.send((seq, r));
+            });
+            if !submitted {
+                stats.admission_delays.fetch_add(1, Ordering::Relaxed);
+                local_pressure = true;
+                sched.queued.push_front(seg);
                 break;
             }
+            in_flight += 1;
+        }
+        if sched.queued.is_empty() {
+            ticket = None;
         }
         // (3) Collect results.
         let wait = next_reload
@@ -2479,6 +2494,33 @@ mod tests {
         let mut over = std::io::repeat(42).take(MAX_SEGMENT_BYTES + 2);
         assert!(read_whole(&mut over, limit).expect_err("excess").fatal);
         assert_eq!(over.limit(), 1);
+    }
+
+    #[test]
+    fn a_hot_coordinator_cannot_retake_a_waiting_peers_turn() {
+        let host = AtomicUsize::new(PROCESS_DOWNLOADS);
+        let mut turns = Turns::default();
+        let now = Instant::now();
+        let mut tickets = vec![None; 32];
+        let sources: Vec<Arc<FetchStats>> = (0..32).map(|_| Arc::default()).collect();
+        for (source, ticket) in sources.iter().zip(&mut tickets) {
+            assert!(turns.admit(&host, source, ticket, now).is_none());
+        }
+        host.fetch_sub(1, Ordering::Relaxed);
+        for i in 0..32 {
+            let hot = (i + 31) % 32;
+            assert!(
+                turns
+                    .admit(&host, &sources[hot], &mut tickets[hot], now)
+                    .is_none(),
+                "later arrival stole a turn"
+            );
+            let slot = turns
+                .admit(&host, &sources[i], &mut tickets[i], now)
+                .expect("next waiter");
+            assert!(tickets[i].is_none());
+            drop(slot);
+        }
     }
 
     #[test]
