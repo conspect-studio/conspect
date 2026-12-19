@@ -26,7 +26,7 @@ internal fun verifyLocalMic() {
     val manager = checkNotNull(context.getSystemService(AudioManager::class.java))
     val monitor = ActivityLifecycleMonitorRegistry.getInstance()
     val samples = ShortArray(960)
-    fun run(pause: Boolean): Long = ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
+    fun run(pause: Boolean, isoFirst: Boolean? = null): String = ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
         val resumed = AtomicBoolean()
         val done = CountDownLatch(1)
         var source: LocalMicSource? = null
@@ -43,16 +43,18 @@ internal fun verifyLocalMic() {
             scenario.onActivity {
                 check(monitor.getLifecycleStageOf(it) == Stage.RESUMED)
                 resumed.set(true)
-                source = LocalMicSource.startFromLocalAction(context, resumed::get) { reason, released ->
+                val finish = { reason: IsoReason, released: Boolean ->
                     if (released) result = reason
                     done.countDown()
                 }
+                source = if (isoFirst == null) LocalMicSource.startFromLocalAction(context, resumed::get, finish)
+                    else LocalMicSource.startBothFromLocalAction(context, resumed::get, finish)
             }
             val mic = checkNotNull(source)
             val deadline = SystemClock.elapsedRealtime() + 15_000
             var count = 0L
             var end = 0L
-            while (count < 48_000) {
+            while (isoFirst == null && count < 48_000) {
                 check(done.count != 0L && SystemClock.elapsedRealtime() < deadline)
                 val chunk = mic.poll(samples)
                 samples.fill(0)
@@ -62,15 +64,19 @@ internal fun verifyLocalMic() {
                     count += chunk.count
                 }
             }
-            check(manager.activeRecordingConfigurations.single().clientAudioSource == MediaRecorder.AudioSource.MIC)
-            if (pause) scenario.moveToState(Lifecycle.State.CREATED) else mic.stop()
+            fun singleMic() = check(manager.activeRecordingConfigurations.single().clientAudioSource == MediaRecorder.AudioSource.MIC)
+            val evidence = if (isoFirst != null) verifySharedMic(mic, isoFirst, ::singleMic) else {
+                singleMic()
+                if (pause) scenario.moveToState(Lifecycle.State.CREATED) else mic.stop()
+                count.toString()
+            }
             check(!mic.allowed() && mic.poll(samples) == null && done.await(10, SECONDS))
             check(result == if (pause) IsoReason.FOREGROUND_LOST else IsoReason.STOPPED)
             if (pause) scenario.moveToState(Lifecycle.State.RESUMED)
             SystemClock.sleep(500)
             check(manager.activeRecordingConfigurations.isEmpty() && mic.poll(samples) == null)
             check(context.checkSelfPermission(CAMERA) != PERMISSION_GRANTED)
-            count
+            evidence
         } finally {
             monitor.removeLifecycleCallback(callback)
             source?.stop()
@@ -79,5 +85,10 @@ internal fun verifyLocalMic() {
     }
     val stopped = run(false)
     val paused = run(true)
-    instrumentation.sendStatus(2, Bundle().apply { putString("iso_mic", "$stopped,$paused,no-camera,idle") })
+    val liveFirst = run(false, isoFirst = false)
+    val isoFirst = run(false, isoFirst = true)
+    instrumentation.sendStatus(2, Bundle().apply {
+        putString("iso_mic", "$stopped,$paused,no-camera,idle")
+        putString("iso_shared", "$liveFirst,$isoFirst")
+    })
 }

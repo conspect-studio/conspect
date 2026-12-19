@@ -285,7 +285,17 @@ def instrument_mic_only(device: cs.OwnedDevice) -> dict:
     stopped, paused = map(int, rows[0].split(',')[:2])
     if not all(48000 <= n < 48960 for n in (stopped, paused)):
         raise cc.fail('invalid local mic-only sample counts')
-    return dict(stopped_samples=stopped, paused_samples=paused, camera_granted=False, idle=True)
+    rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_shared=([^\r\n]*)', output, re.M)
+    if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,7},){7}[0-9]{1,7}', rows[0]):
+        raise cc.fail('missing shared mic counters')
+    counts = list(map(int, rows[0].split(',')))
+    shared = {}
+    for name, (ordered, live, before, packets) in [('live_first', counts[:4]), ('iso_first', counts[4:])]:
+        if not (ordered >= 48000 and live >= 24000 and packets >= before >= 20 and packets * 1024 >= ordered
+                and (ordered >= 96000 and packets >= before + 40 if name == 'live_first' else live >= 72000)):
+            raise cc.fail('insufficient shared mic continuation')
+        shared[name] = dict(iso_samples=ordered, live_samples=live, aac_before=before, aac_total=packets)
+    return dict(stopped_samples=stopped, paused_samples=paused, camera_granted=False, idle=True, **shared)
 
 
 def instrument_video_only(device: cs.OwnedDevice) -> dict:
