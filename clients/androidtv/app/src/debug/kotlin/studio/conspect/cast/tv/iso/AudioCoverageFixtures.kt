@@ -4,19 +4,15 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
-import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.io.InputStream
 import java.nio.ByteBuffer
 
 /** Control and truncated AAC track with identical picture samples. Neither file is played or exported. */
-internal fun checkCoverageFixtures() {
-    val instrumentation = InstrumentationRegistry.getInstrumentation()
-    val cache = instrumentation.targetContext.cacheDir
+internal fun checkCoverageFixtures(cache: File, tone: InputStream) {
     val source = File.createTempFile("coverage-", ".mp4", cache)
     try {
-        instrumentation.context.assets.open("iso/tone.mp4").use { input ->
-            source.outputStream().use { input.copyTo(it) }
-        }
+        source.outputStream().use { tone.copyTo(it) }
         check(IsoClipProbe.inspect(source, true) != null && audioCovered(source))
         val partial = File.createTempFile("coverage-short-", ".mp4", cache)
         try {
