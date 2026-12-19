@@ -100,6 +100,7 @@ class IsoCameraInstrumentedTest {
             report(if (screenOff) "SCREEN_OFF" else "UI_DELETED", false, decoded)
             return
         }
+        if (audio) checkCoverageFixtures()
         take(camera, audio, IsoReason.STOPPED)
         // Reopen the same camera after shutdown; pause the actual Activity during the second take.
         if (!audio) take(camera, false, IsoReason.FOREGROUND_LOST)

@@ -54,6 +54,7 @@ internal class IsoController(
     private val disk: Executor,
     private val main: Executor,
     private val later: Executor,
+    private val audioCovered: (File) -> Boolean = ::audioCovered,
     private val record: (IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop,
 ) {
     companion object {
@@ -275,9 +276,10 @@ internal class IsoController(
                 val status = when {
                     current.lowSpace -> IsoClipStore.Status.LOW_SPACE
                     current.storageUnavailable -> IsoClipStore.Status.INTERRUPTED
-                    result.finalized && result.reason == IsoReason.STOPPED &&
-                        (current.requested == null || current.requested == IsoReason.STOPPED) -> IsoClipStore.Status.COMPLETE
-                    else -> IsoClipStore.Status.INTERRUPTED
+                    !result.finalized || result.reason != IsoReason.STOPPED ||
+                        (current.requested != null && current.requested != IsoReason.STOPPED) -> IsoClipStore.Status.INTERRUPTED
+                    reservation.microphone && !hasCoverage(file) -> IsoClipStore.Status.INTERRUPTED
+                    else -> IsoClipStore.Status.COMPLETE
                 }
                 val clip = clips.publish(reservation.id, status) ?: return@io failure("Clip failed validation")
                 // Timing is supplemental. A failed scan, storage exhaustion or crash must not
@@ -301,6 +303,9 @@ internal class IsoController(
             }
         }) { complete(current, it.getOrElse { failure("Could not finalize local recording") }) }
     }
+
+    // Keep playable bytes on uncertain coverage. The store still validates structure and consent.
+    private fun hasCoverage(file: File) = try { audioCovered(file) } catch (_: Exception) { false }
 
     private fun failure(message: String) = IsoState(message = message, outcome = IsoOutcome.FAILED)
     private fun complete(current: Session, next: IsoState) {
