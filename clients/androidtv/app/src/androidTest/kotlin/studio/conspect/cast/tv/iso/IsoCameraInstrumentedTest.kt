@@ -100,6 +100,11 @@ class IsoCameraInstrumentedTest {
             }
             return
         }
+        if (args.containsKey("sharedMux")) {
+            check(audio && args.getString("sharedMux") == "local-both" && manager.cameraIdList.size == 1)
+            check(!args.containsKey("isoReverse") && !args.containsKey("isoDual") && !args.containsKey("isoUi"))
+            return sharedMuxProof(camera) { decode(it, true) }
+        }
         if (args.containsKey("isoReverse")) {
             check(!args.containsKey("isoUi") && !args.containsKey("isoDual") && manager.cameraIdList.size == 1)
             check(args.getString("isoReverse") == (if (audio) "stop-mic-iso-first" else "stop-iso-first"))

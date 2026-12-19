@@ -237,6 +237,20 @@ class IsoPhoneTests(unittest.TestCase):
             with self.assertRaises(es.Fail):
                 iso.instrument_mic_only(device)
 
+    def test_mux_needs_both_secondary_consumers_and_a_decoded_clip(self):
+        steps = ''.join(f'INSTRUMENTATION_STATUS: iso_mux_stage={s}\nINSTRUMENTATION_STATUS_CODE: 2\n'
+                        for s in ['open', 'camera', 'both', 'continued', 'released', 'muxed'])
+        good = (f'INSTRUMENTATION_STATUS_CODE: 1\n{steps}INSTRUMENTATION_STATUS: iso_result=SHARED_MUX,true,3600000,720x1280\n'
+                'INSTRUMENTATION_STATUS: iso_mux=30,25,22,500000,48000,168000,96100,166,32000\n'
+                'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.return_value = good
+        self.assertEqual(iso.instrument_mux(device)['after_detach'], 96100)
+        for token in ['true', '720x1280', '22', '48000', '96100', '166', 'iso_mux']:
+            device.shell.return_value = good.replace(token, '0')
+            with self.assertRaises(es.Fail):
+                iso.instrument_mux(device)
+
     def test_video_only_requires_clean_detach_and_no_file_or_audio(self):
         good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_source=15,12,6,200000,no-file,no-mic,closed\n'
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')

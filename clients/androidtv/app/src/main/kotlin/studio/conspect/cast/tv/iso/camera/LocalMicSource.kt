@@ -186,6 +186,9 @@ internal class LocalMicSource private constructor(
         }
     }
 
+    @Volatile var startElapsedNs = 0L
+        private set
+
     fun poll(out: ShortArray) = buffer.poll(out)
     fun allowed() = buffer.liveAllowed()
     fun stopLive() = buffer.stopLive()
@@ -212,6 +215,7 @@ internal class LocalMicSource private constructor(
             val audio = AudioRecord(MediaRecorder.AudioSource.MIC, 48_000, channel, encoding, maxOf(minimum, 7680))
             recorder = audio
             check(audio.state == AudioRecord.STATE_INITIALIZED && buffer.start())
+            startElapsedNs = SystemClock.elapsedRealtimeNanos()
             audio.startRecording()
             check(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING)
             var last = SystemClock.elapsedRealtime()

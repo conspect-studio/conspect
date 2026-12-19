@@ -298,6 +298,28 @@ def instrument_mic_only(device: cs.OwnedDevice) -> dict:
     return dict(stopped_samples=stopped, paused_samples=paused, camera_granted=False, idle=True, **shared)
 
 
+def instrument_mux(device: cs.OwnedDevice) -> dict:
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic',
+                          '-e', 'sharedMux', 'local-both', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                          timeout=240)
+    stages = re.findall(r'^INSTRUMENTATION_STATUS: iso_mux_stage=([^\r\n]*)', output, re.M)
+    expected = ['open', 'camera', 'both', 'continued', 'released', 'muxed']
+    if stages != expected:
+        last = next((stage for stage in reversed(stages) if stage in expected), 'preflight')
+        raise cc.fail(f'incomplete shared mux after {last}')
+    take, = parse_takes(output, True, ['SHARED_MUX'], extra_statuses=len(stages))
+    rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_mux=([^\r\n]*)', output, re.M)
+    if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){8}-?[0-9]{1,9}', rows[0]):
+        raise cc.fail('missing shared mux evidence')
+    accepted, encoded, decoded, span, live, ordered, after, packets, offset = map(int, rows[0].split(','))
+    if not (accepted >= 10 and 3 <= decoded <= encoded <= accepted and encoded >= 5 and span >= 100_000
+            and 48000 <= live <= ordered and 96000 <= after <= ordered and packets * 1024 >= ordered):
+        raise cc.fail('insufficient shared mux continuation')
+    return dict(take=take, secondary_decoded=decoded, secondary_span_us=span, live_samples=live,
+                ordered_samples=ordered, after_detach=after, encoded_packets=packets, request_offset_us=offset)
+
+
 def instrument_video_only(device: cs.OwnedDevice) -> dict:
     grant_camera(device)
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
@@ -439,6 +461,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
         else:
             result['mic_only'] = mic_only
             result['mic_iso_first'] = instrument_reverse(device, iso_mic=True)
+            result['shared_mux'] = instrument_mux(device)
         # Last on this disposable AVD. Never restore the revoked permission.
         result['permission_loss'] = instrument_active_restart(device, revoke='mic' if audio else 'camera')
         return result
