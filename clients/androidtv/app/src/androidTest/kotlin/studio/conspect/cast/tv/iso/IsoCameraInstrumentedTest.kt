@@ -53,6 +53,17 @@ class IsoCameraInstrumentedTest {
         val camera = manager.cameraIdList.single { id ->
             manager.getCameraCharacteristics(id)[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_BACK
         }
+        if (args.containsKey("isoRecovery")) {
+            check(!audio && manager.cameraIdList.size == 1)
+            check(listOf("isoReverse", "isoDual", "isoUi").none(args::containsKey))
+            val proof = IsoRestartProof()
+            when (args.getString("isoRecovery")) {
+                "prepare" -> take(camera, false, IsoReason.STOPPED, recovery = proof)
+                "verify" -> report("RECOVERED", false, proof.verify { decode(it, false) })
+                else -> error("unknown recovery phase")
+            }
+            return
+        }
         if (args.containsKey("isoReverse")) {
             check(!args.containsKey("isoUi") && !args.containsKey("isoDual") && manager.cameraIdList.size == 1)
             check(args.getString("isoReverse") == (if (audio) "stop-mic-iso-first" else "stop-iso-first"))
@@ -89,7 +100,8 @@ class IsoCameraInstrumentedTest {
         instrumentation.uiAutomation.executeShellCommand(command),
     ).bufferedReader().use { it.readText().trim() }
 
-    private fun take(camera: String, audio: Boolean, expected: IsoReason, dual: IsoDualSink? = null) {
+    private fun take(camera: String, audio: Boolean, expected: IsoReason, dual: IsoDualSink? = null,
+                     recovery: IsoRestartProof? = null) {
         val file = File.createTempFile("iso-test-", ".mp4", context.noBackupFilesDir)
         try {
             ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
@@ -147,7 +159,11 @@ class IsoCameraInstrumentedTest {
                     recorder?.let { if (result.get() == null) { it.cancel(); finished.await(30, SECONDS) } }
                 }
             }
-            if (dual == null) report(expected.name, audio, decode(file, audio))
+            if (recovery != null) {
+                val decoded = decode(file, false)
+                recovery.prepare(file)
+                report("PENDING", false, decoded)
+            } else if (dual == null) report(expected.name, audio, decode(file, audio))
             else if (dual.reverse != null) report(if (audio) "ISO_MIC_FIRST" else "ISO_FIRST", audio, dual.verifyReverseClosed(file))
             else report(if (dual.consumerLoss) "CONSUMER_LOST" else "DUAL_DETACHED", false, dual.verify(file))
         } finally {
