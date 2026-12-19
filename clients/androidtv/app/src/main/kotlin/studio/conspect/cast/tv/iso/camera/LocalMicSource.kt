@@ -19,8 +19,47 @@ internal val microphoneGate = CameraGate()
 /** Sample index within this run, not a physical timestamp. A gap means local reads were dropped. */
 internal data class MicChunk(val first: Long, val count: Int)
 
-/** One replaceable chunk, mono signed PCM16 at 48 kHz. No consumer callback on the audio thread. */
-internal class MicBuffer(private val denied: () -> IsoReason?) {
+/** Ordered private branch, confined to the MicBuffer monitor. Never overwrite unread ISO audio. */
+private class IsoPcmQueue {
+    private val slots = Array(64) { ShortArray(960) }
+    private val counts = IntArray(slots.size)
+    private var head = 0
+    private var size = 0
+    private var first = 0L
+
+    fun append(input: ShortArray, count: Int): Boolean {
+        if (size == slots.size) return false
+        val tail = (head + size) % slots.size
+        input.copyInto(slots[tail], endIndex = count)
+        counts[tail] = count
+        size++
+        return true
+    }
+
+    fun poll(out: ShortArray): MicChunk? {
+        if (size == 0) return null
+        val chunk = MicChunk(first, counts[head])
+        slots[head].copyInto(out)
+        slots[head].fill(0)
+        first += chunk.count
+        head = (head + 1) % slots.size
+        size--
+        return chunk
+    }
+
+    fun clear() {
+        slots.forEach { it.fill(0) }
+        size = 0
+    }
+}
+
+/** Latest live chunk and optional ordered ISO queue, mono signed PCM16 at 48 kHz.
+ * No downstream callbacks or waiting for queue space on the audio thread. */
+internal class MicBuffer(withIso: Boolean = false, private val denied: () -> IsoReason?) {
+    private var iso = if (withIso) IsoPcmQueue() else null
+    private var live = true
+    @Volatile var isoReason: IsoReason? = null
+        private set
     private val latest = ShortArray(960)
     private var filled = 0
     private var total = 0L
@@ -44,8 +83,40 @@ internal class MicBuffer(private val denied: () -> IsoReason?) {
 
     @Synchronized fun stop(cause: IsoReason) {
         if (reason == null) reason = cause
+        clearLive()
+        clearIso(cause)
+    }
+
+    private fun clearLive() {
+        live = false
         latest.fill(0)
         filled = 0
+    }
+
+    private fun clearIso(cause: IsoReason) {
+        val queue = iso ?: return
+        queue.clear()
+        iso = null
+        isoReason = cause
+    }
+
+    @Synchronized fun stopLive() {
+        clearLive()
+        if (iso == null) stop(IsoReason.STOPPED)
+    }
+
+    @Synchronized fun stopIso() {
+        clearIso(IsoReason.STOPPED)
+        if (!live) stop(IsoReason.STOPPED)
+    }
+
+    fun liveAllowed() = allowed() && synchronized(this) { live }
+    fun isoAllowed() = allowed() && synchronized(this) { iso != null }
+
+    fun pollIso(out: ShortArray): MicChunk? {
+        require(out.size == latest.size)
+        if (!allowed()) return null
+        return synchronized(this) { iso?.poll(out) }
     }
 
     fun offer(input: ShortArray, count: Int): Boolean {
@@ -53,9 +124,18 @@ internal class MicBuffer(private val denied: () -> IsoReason?) {
         return synchronized(this) {
             if (!started || reason != null) return false
             require(count in 1..latest.size)
-            input.copyInto(latest, endIndex = count)
-            latest.fill(0, count)
-            filled = count
+            if (iso?.append(input, count) == false) {
+                clearIso(IsoReason.ERROR)
+                if (!live) {
+                    stop(IsoReason.ERROR)
+                    return false
+                }
+            }
+            if (live) {
+                input.copyInto(latest, endIndex = count)
+                latest.fill(0, count)
+                filled = count
+            }
             total += count
             true
         }
@@ -78,10 +158,10 @@ internal class MicBuffer(private val denied: () -> IsoReason?) {
 /** One explicit local foreground action. No camera, file, network, or automatic retry.
  * Caller signals pause/lock immediately, clears borrowed data and rechecks access before use. */
 internal class LocalMicSource private constructor(
-    private val context: Context, foreground: () -> Boolean,
+    private val context: Context, foreground: () -> Boolean, withIso: Boolean,
     private val finished: (IsoReason, Boolean) -> Unit,
 ) {
-    private val buffer = MicBuffer {
+    private val buffer = MicBuffer(withIso) {
         when {
             !foreground() || context.getSystemService(PowerManager::class.java)?.isInteractive != true ||
                 context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false -> IsoReason.FOREGROUND_LOST
@@ -91,8 +171,15 @@ internal class LocalMicSource private constructor(
     }
 
     companion object {
-        fun startFromLocalAction(context: Context, foreground: () -> Boolean, finished: (IsoReason, Boolean) -> Unit): LocalMicSource {
-            val source = LocalMicSource(context.applicationContext, foreground, finished)
+        fun startFromLocalAction(context: Context, foreground: () -> Boolean, finished: (IsoReason, Boolean) -> Unit) =
+            launch(context, foreground, false, finished)
+
+        /** Only after two explicit microphone choices in the same local action. No late attachment. */
+        fun startBothFromLocalAction(context: Context, foreground: () -> Boolean, finished: (IsoReason, Boolean) -> Unit) =
+            launch(context, foreground, true, finished)
+
+        private fun launch(context: Context, foreground: () -> Boolean, withIso: Boolean, finished: (IsoReason, Boolean) -> Unit): LocalMicSource {
+            val source = LocalMicSource(context.applicationContext, foreground, withIso, finished)
             source.buffer.allowed() // Latch denial even if access changes before worker dispatch.
             Thread(source::run, "local-mic").start()
             return source
@@ -100,7 +187,12 @@ internal class LocalMicSource private constructor(
     }
 
     fun poll(out: ShortArray) = buffer.poll(out)
-    fun allowed() = buffer.allowed()
+    fun allowed() = buffer.liveAllowed()
+    fun stopLive() = buffer.stopLive()
+    fun pollIso(out: ShortArray) = buffer.pollIso(out)
+    fun isoAllowed() = buffer.isoAllowed()
+    val isoReason get() = buffer.isoReason
+    fun stopIso() = buffer.stopIso()
     fun stop() = buffer.stop(IsoReason.STOPPED)
     fun foregroundLost() = buffer.stop(IsoReason.FOREGROUND_LOST)
 
