@@ -121,7 +121,7 @@ fn funded_expiry_books_a_short_and_expects_only_credit_refusal() {
                         .unwrap()
                         .as_millis() as u64;
                     let duration = body["durationMs"].as_u64().unwrap();
-                    // The real 201 DTO: snake_case Unix-ms integers, no camelCase alias.
+                    // Initial booking 201 uses snake_case, unlike extension 201.
                     json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+duration})
                 })
             } else if org == "org_a" {
@@ -136,7 +136,7 @@ fn funded_expiry_books_a_short_and_expects_only_credit_refusal() {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
                     .as_millis() as u64;
-                (201, json!({"expires_at":wall + 80000}))
+                (201, json!({"expiresAt":wall + 80000}))
             };
             Ok(AuthorityHttpResponse {
                 status,
@@ -199,7 +199,7 @@ fn standard_profile_requests_are_bit_for_bit_unchanged() {
             let reply = if r.url.ends_with("/bookings") {
                 json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+60000})
             } else {
-                json!({"expires_at":wall+80000})
+                json!({"expiresAt":wall+80000})
             };
             Ok(AuthorityHttpResponse {
                 status: 201,
