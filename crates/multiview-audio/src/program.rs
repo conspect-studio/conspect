@@ -426,11 +426,16 @@ impl ProgramBus {
     /// vision).
     #[must_use]
     pub fn timeline_source_ids(&self) -> Vec<String> {
+        self.timeline_sources().map(str::to_owned).collect()
+    }
+
+    /// Borrow current timeline membership in route order, including changes
+    /// that preserve strip count. Does not allocate or advance the mix.
+    pub fn timeline_sources(&self) -> impl Iterator<Item = &str> {
         self.routes
             .iter()
             .filter(|(_, store)| store.is_timeline())
-            .filter_map(|(point, _)| self.mixer.input_id(*point).map(str::to_owned))
-            .collect()
+            .filter_map(|(point, _)| self.mixer.input_id(*point))
     }
 
     /// The bus's absolute sample position: the output-timeline frame the next

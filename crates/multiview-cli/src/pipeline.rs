@@ -10820,15 +10820,6 @@ fn consumer_main<D: WindowDelivery>(
     #[cfg(not(feature = "overlay"))]
     let mut input_meters = crate::meter_telemetry::InputMeters::new();
     // On-air A/V offset for live (timeline) sources, measured per tick.
-    let mut av_ids: Vec<String> = audio_bus
-        .as_ref()
-        .map(multiview_audio::program::ProgramBus::timeline_source_ids)
-        .unwrap_or_default();
-    // Sources join and leave the running bus: re-read the metered ids when the
-    // strip count moves (a rare, operator-paced change), never per tick.
-    let mut av_strips = audio_bus
-        .as_ref()
-        .map_or(0, multiview_audio::program::ProgramBus::live_strip_count);
     let mut av_meter = audio_bus
         .as_ref()
         .map(|bus| crate::av_sync::AvMeter::new(bus.cadence(), bus.format().sample_rate()));
@@ -10965,10 +10956,6 @@ fn consumer_main<D: WindowDelivery>(
         // bars represent the same output instant, never the preceding frame.
         #[cfg(feature = "overlay")]
         let early_audio_block = if let Some(bus) = audio_bus.as_mut() {
-            if bus.live_strip_count() != av_strips {
-                av_strips = bus.live_strip_count();
-                av_ids = bus.timeline_source_ids();
-            }
             let tick_frame = bus.position_at(item.tick_index);
             let input_block = drive_selected_audio_for_item(
                 bus,
@@ -10977,7 +10964,7 @@ fn consumer_main<D: WindowDelivery>(
                 &mut last_audio_tick,
             )?;
             if let Some(meter) = av_meter.as_mut() {
-                meter.sample(&av_ids, item.tick_index, tick_frame);
+                meter.sample_routes(bus.timeline_sources(), item.tick_index, tick_frame);
             }
             let samples = baker.sample_input_meters(bus, loudness_epoch.elapsed());
             if let Some(publisher) = loudness_publisher.as_ref() {
@@ -11080,11 +11067,6 @@ fn consumer_main<D: WindowDelivery>(
             // Apply resolved operator commands at this sample boundary before
             // advancing the absolute tick clock. A stalled consumer merely sheds
             // bounded pending commands; it never holds the output clock (#1/#10).
-            #[cfg(not(feature = "overlay"))]
-            if bus.live_strip_count() != av_strips {
-                av_strips = bus.live_strip_count();
-                av_ids = bus.timeline_source_ids();
-            }
             // The bus sample position of THIS tick (before the advance): the
             // output frame whose audio the bus is about to read.
             #[cfg(not(feature = "overlay"))]
@@ -11104,7 +11086,7 @@ fn consumer_main<D: WindowDelivery>(
             })?;
             #[cfg(not(feature = "overlay"))]
             if let Some(meter) = av_meter.as_mut() {
-                meter.sample(&av_ids, item.tick_index, tick_frame);
+                meter.sample_routes(bus.timeline_sources(), item.tick_index, tick_frame);
             }
             // EBU R128 loudness normalisation of the PROGRAM bus (AUD-6), still off
             // the engine hot loop (this bake-consumer thread): a smoothed makeup
@@ -22148,7 +22130,7 @@ fn open_and_stream(
     // The raw-to-output mapping (`at - raw`) at the last anchor publish.
     let mut last_raw_offset: Option<i64> = None;
     // On-air A/V offset probe for this source (see `crate::av_sync`).
-    let av_probe = crate::av_sync::probe(&plan.id);
+    let av_probe = live_measurement_probe(&plan.id, plan.lifecycle);
 
     // MEDIA-PLAYER CHANNEL (ADR-0057 / ADR-0097): when this source is a player,
     // run the transport-driven decode loop instead of the plain pump. It owns
@@ -22409,7 +22391,9 @@ fn open_and_stream(
                             last_raw_offset = Some(at.as_nanos().saturating_sub(raw));
                         }
                     }
-                    crate::av_sync::record_video(&av_probe, at, raw_ns);
+                    if let Some(probe) = &av_probe {
+                        crate::av_sync::record_video(probe, at, raw_ns);
+                    }
                 }
                 continue;
             } else {
@@ -23859,6 +23843,18 @@ pub(crate) fn live_lifecycle(id: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Serialize connection setup with retirement so a late connection cannot
+/// reacquire the replacement's single-writer logs or recreate a removed id.
+pub(crate) fn live_measurement_probe(
+    id: &str,
+    lifecycle: u64,
+) -> Option<Arc<crate::av_sync::AvProbe>> {
+    let tokens = anchor_lifecycle()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (tokens.get(id).copied() == Some(lifecycle)).then(|| crate::av_sync::probe(id))
+}
+
 pub(crate) fn begin_live_lifecycle(id: &str) -> u64 {
     let mut tokens = anchor_lifecycle()
         .lock()
@@ -23877,6 +23873,7 @@ fn advance_live_lifecycle(id: &str, tokens: &mut std::collections::HashMap<Strin
     assert!(next != u64::MAX, "source lifecycle epoch exhausted");
     let token = tokens.entry(id.to_owned()).or_default();
     *token = next;
+    crate::av_sync::retire(id);
     let slot = live_anchor_slot(id);
     let generation = slot
         .load()
