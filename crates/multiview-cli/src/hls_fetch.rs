@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 mod download_pool;
 mod encryption;
+#[cfg(test)]
+mod mixed_origins;
 use download_pool::{Pool, Turns};
 
 /// Set (to anything) to disable the fetcher: live HLS opens the origin with
