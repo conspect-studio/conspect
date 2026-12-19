@@ -2025,7 +2025,8 @@ pub(crate) fn audio_ingest_loop(plan: &AudioIngestPlan, store: &AudioStore, stop
                             None
                         }
                     },
-                    Some(Arc::clone(&crate::av_sync::probe(&plan.id).audio)),
+                    crate::pipeline::live_measurement_probe(&plan.id, plan.lifecycle)
+                        .map(|p| Arc::clone(&p.audio)),
                     &plan.id,
                     &open_headers,
                 );
