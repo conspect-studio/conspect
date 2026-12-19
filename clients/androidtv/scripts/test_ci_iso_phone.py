@@ -119,6 +119,14 @@ class IsoPhoneTests(unittest.TestCase):
         self.assertEqual(proof['secondary_avc_frames'], 19)
         self.assertEqual(proof['secondary_decoded_frames'], 14)
         self.assertEqual(proof['secondary_span_us'], 310000)
+        fault = good.replace('dual-detach', 'dual-consumer-loss').replace('DUAL_DETACHED', 'CONSUMER_LOST')
+        self.assertEqual(iso.parse_dual_results(fault, loss=True)['decoded_after_detach'], 10)
+        with self.assertRaises(es.Fail):
+            iso.parse_dual_results(fault)
+        for bad in [good, fault.replace('CONSUMER_LOST', 'DUAL_DETACHED'), fault.replace('dual-consumer-loss', 'dual-detach'),
+                    fault.replace('31,32,32', '31,32,33'), fault.replace('3540000', '2200000')]:
+            with self.assertRaises(es.Fail):
+                iso.parse_dual_results(bad, loss=True)
         for invalid in ['19,2,310000', '19,20,310000', '19,14,0', '19,14,99999999', '19']:
             with self.assertRaises(es.Fail):
                 iso.parse_dual_results(good.replace('19,14,310000', invalid))

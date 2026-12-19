@@ -152,22 +152,23 @@ def instrument_ui(device: cs.OwnedDevice) -> dict:
 DUAL_STAGES = ['dual-open', 'dual-frames', 'dual-avc', 'dual-detach', 'dual-quiet', 'dual-stop', 'dual-probe', 'dual-decode']
 
 
-def parse_dual_results(output: str) -> dict:
+def parse_dual_results(output: str, *, loss: bool = False) -> dict:
+    expected = [s.replace('dual-detach', 'dual-consumer-loss') for s in DUAL_STAGES] if loss else DUAL_STAGES
     stages = re.findall(r'^INSTRUMENTATION_STATUS: iso_stage=([^\r\n]*)', output, re.M)
     try:
-        if stages != DUAL_STAGES:
+        if stages != expected:
             raise cc.fail('missing or out-of-order dual steps')
-        take, = parse_takes(output, False, ['DUAL_DETACHED'], len(stages) + 1)
+        take, = parse_takes(output, False, ['CONSUMER_LOST' if loss else 'DUAL_DETACHED'], len(stages) + 1)
         records = re.findall(r'^INSTRUMENTATION_STATUS: iso_dual=([^\r\n]*)', output, re.M)
         if len(records) != 1 or not re.fullmatch(r'[0-9]{1,10}(?:,[0-9]{1,10}){8}', records[0]):
             raise cc.fail('missing dual counters')
         accepted, drained, final, detach_us, decoded, late_us, avc, pictures, span = map(int, records[0].split(','))
         if not (5 <= avc <= accepted and 10 <= accepted <= drained == final and decoded >= 2 and detach_us > 0
-                and 3 <= pictures <= avc and 100_000 <= span <= detach_us
+                and (not loss or drained > accepted) and 3 <= pictures <= avc and 100_000 <= span <= detach_us
                 and detach_us + 1_000_000 <= late_us <= take['duration_us']):
             raise cc.fail('unconfirmed local continuation or live stop')
     except es.Fail as exc:
-        last = next((stage for stage in reversed(stages) if stage in DUAL_STAGES), 'preflight')
+        last = next((stage for stage in reversed(stages) if stage in expected), 'preflight')
         raise cc.fail(f'ISO dual failed at {last}: {exc}') from None
     return dict(stages=stages, take=take, accepted_frames=accepted, drained_frames=drained, final_frames=final,
                 detach_bound_us=detach_us, decoded_after_detach=decoded, last_decoded_us=late_us, secondary_avc_frames=avc,
@@ -215,12 +216,13 @@ def grant_camera(device: cs.OwnedDevice) -> None:
     device.shell('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
 
 
-def instrument_dual(device: cs.OwnedDevice) -> dict:
+def instrument_dual(device: cs.OwnedDevice, *, loss: bool = False) -> dict:
     grant_camera(device)
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
-                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoDual', 'drained-yuv',
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off',
+                          '-e', 'isoDual', 'consumer-loss' if loss else 'drained-yuv',
                           f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=240)
-    return parse_dual_results(output)
+    return parse_dual_results(output, loss=loss)
 
 
 def instrument(device: cs.OwnedDevice, audio: bool) -> list[dict]:
@@ -313,6 +315,8 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
                                'Status fixtures, not actual low storage, crash or recording. Export cancelled; no picker or copy.')
         if dual or reverse:
             proof = {'dual': instrument_dual(device)} if dual else {'reverse': instrument_reverse(device)}
+            if dual:
+                proof['consumer_loss'] = instrument_dual(device, loss=True)
             return dict(**proof, debug_sha256=debug_sha, test_sha256=test_sha,
                         profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                         limits='Synthetic phone camera to silent private MP4 and local YUV; dual mode decodes AVC in memory. '

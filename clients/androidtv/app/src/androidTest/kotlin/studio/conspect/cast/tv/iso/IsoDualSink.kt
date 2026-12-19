@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Test-only local borrower. Codec inputs stay in memory; no display, persistence or transmission. */
-internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable {
+internal class IsoDualSink(val reverse: IsoReverseProof? = null, val consumerLoss: Boolean = false) : AutoCloseable {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val reader = ImageReader.newInstance(1280, 720, ImageFormat.YUV_420_888, 3)
     private val thread = HandlerThread("iso-yuv-drain").apply { start() }
@@ -33,6 +33,8 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
     private val raw = AtomicInteger()
     private val accepted = AtomicInteger()
     private val failed = AtomicBoolean()
+    private val inject = AtomicBoolean()
+    private val lostAt = AtomicInteger(-1)
     private val confirmed = AtomicBoolean()
     private val detached = CountDownLatch(1)
     private val live = LocalLiveVideo(reader.surface) { ok ->
@@ -52,6 +54,12 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
             if (!drainedWhileStalled.await(5, SECONDS)) failed.set(true)
         }
         if (live.acceptingFrames) {
+            // A real borrowed image, after confirmed codec output. Only FrameHandoff may handle this loss.
+            if (inject.compareAndSet(true, false)) {
+                lostAt.set(accepted.get())
+                throw IllegalStateException("synthetic consumer loss")
+            }
+            if (lostAt.get() >= 0) failed.set(true)
             try {
                 reverse?.accept(image)
                 encoder?.offer(image) { live.acceptingFrames }
@@ -108,9 +116,15 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
     }
 
     fun detach() {
-        stage("dual-detach")
         check(detached.count == 1L)
-        instrumentation.runOnMainSync { live.stop() }
+        if (consumerLoss) {
+            stage("dual-consumer-loss")
+            inject.set(true)
+            check(detached.await(15, SECONDS) && lostAt.get() >= 10)
+        } else {
+            stage("dual-detach")
+            instrumentation.runOnMainSync { live.stop() }
+        }
         check(!live.acceptingFrames && detached.await(15, SECONDS) && confirmed.get())
         // The first MP4 frame cannot predate begin(). This overestimates the detach offset on the clip timeline.
         detachUs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1000
@@ -119,6 +133,7 @@ internal class IsoDualSink(val reverse: IsoReverseProof? = null) : AutoCloseable
         barrier()
         acceptedAtDrain = accepted.get()
         drained = raw.get()
+        if (consumerLoss) check(acceptedAtDrain == lostAt.get() && drained > acceptedAtDrain)
     }
 
     private fun barrier() {

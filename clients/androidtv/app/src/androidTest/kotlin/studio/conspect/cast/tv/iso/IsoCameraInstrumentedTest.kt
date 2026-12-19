@@ -60,9 +60,13 @@ class IsoCameraInstrumentedTest {
             return
         }
         if (args.containsKey("isoDual")) {
-            check(!audio && !args.containsKey("isoUi") && args.getString("isoDual") == "drained-yuv")
-            check(manager.cameraIdList.size == 1)
-            IsoDualSink().use { take(camera, false, IsoReason.STOPPED, it) }
+            check(!audio && !args.containsKey("isoUi") && manager.cameraIdList.size == 1)
+            val loss = when (args.getString("isoDual")) {
+                "drained-yuv" -> false
+                "consumer-loss" -> true
+                else -> error("unknown dual journey")
+            }
+            IsoDualSink(consumerLoss = loss).use { take(camera, false, IsoReason.STOPPED, it) }
             return
         }
         if (args.containsKey("isoUi")) {
@@ -145,7 +149,7 @@ class IsoCameraInstrumentedTest {
             }
             if (dual == null) report(expected.name, audio, decode(file, audio))
             else if (dual.reverse != null) report(if (audio) "ISO_MIC_FIRST" else "ISO_FIRST", audio, dual.verifyReverseClosed(file))
-            else report("DUAL_DETACHED", false, dual.verify(file))
+            else report(if (dual.consumerLoss) "CONSUMER_LOST" else "DUAL_DETACHED", false, dual.verify(file))
         } finally {
             check(file.delete())
         }
