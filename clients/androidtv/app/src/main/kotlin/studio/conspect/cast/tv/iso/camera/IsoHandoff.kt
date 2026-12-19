@@ -75,6 +75,15 @@ internal class IsoFinishBarrier(private val finish: (IsoReason, Boolean) -> Unit
     // Access checks also run on main. The continuing surface carries video only.
     fun requiresMicrophone(optedIn: Boolean) = optedIn && !recorderReleased
 
+    /** Recorder callbacks run on its creating camera looper. Before transfer the recorder
+     * may still be a Camera2 target; after transfer a file-local error need not retire video.
+     * Remember failures even if an ordinary Stop already won the session request race. */
+    fun recorderFault(serverDied: Boolean = false, stopAll: () -> Unit) {
+        if (done || recorderReleased) return
+        error = true
+        if (!pending || serverDied) stopAll()
+    }
+
     /** A failed file stop is local after the recorder is released. Uncertain microphone
      * ownership still requires stopping everything. Deliver the file result before joining. */
     fun saved(
@@ -86,7 +95,7 @@ internal class IsoFinishBarrier(private val finish: (IsoReason, Boolean) -> Unit
         if (!released) stopAll()
         pending = false
         finalized = stopped
-        error = !stopped || !released
+        error = error || !stopped || !released
         report(if (error) IsoReason.ERROR else cause, stopped)
         checkDone()
     }
