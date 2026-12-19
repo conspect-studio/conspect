@@ -167,26 +167,34 @@ def instrument_recovery(device: cs.OwnedDevice) -> dict:
     return recovered
 
 
-def instrument_active_restart(device: cs.OwnedDevice) -> dict:
+def instrument_active_restart(device: cs.OwnedDevice, *, revoke: str | None = None) -> dict:
+    if revoke not in (None, 'camera', 'mic'):
+        raise cc.fail('unexpected permission')
+
     def run(phase: str) -> str:
         return device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
-                            '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off',
+                            '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic' if revoke == 'mic' else 'off',
                             '-e', 'isoRecovery', phase, f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
                             timeout=180)
 
     # Death alone is not success: the second process must establish growth and disposition.
-    death = run('kill-writing').strip().splitlines()
+    death = run(f'revoke-{revoke}' if revoke else 'kill-writing').strip().splitlines()
     if ('INSTRUMENTATION_RESULT: shortMsg=Process crashed.' not in death or
             death[-1:] != ['INSTRUMENTATION_CODE: 0']):
         raise cc.fail('expected active writer process death')
-    output = run('verify-writing')
+    output = run(f'verify-revoke-{revoke}' if revoke else 'verify-writing')
     parse_takes(output, False, [], extra_statuses=1)
     prefix = 'INSTRUMENTATION_STATUS: iso_active='
     records = [line[len(prefix):] for line in output.splitlines() if line.startswith(prefix)]
-    match = re.fullmatch(r'(quarantined|recovered),([1-9][0-9]{0,9}),([1-9][0-9]{0,9})', records[0]) if len(records) == 1 else None
+    expected = f'{revoke},denied,' if revoke else ''
+    pattern = expected + r'(quarantined|recovered),([1-9][0-9]{0,9}),([1-9][0-9]{0,9})'
+    match = re.fullmatch(pattern, records[0]) if len(records) == 1 else None
     if not match or int(match[2]) >= int(match[3]):
         raise cc.fail('missing active recording growth or disposition')
-    return dict(outcome=match[1], first_bytes=int(match[2]), growing_bytes=int(match[3]))
+    result = dict(outcome=match[1], first_bytes=int(match[2]), growing_bytes=int(match[3]))
+    if revoke:
+        result['revoked'] = revoke
+    return result
 
 
 def instrument_ui(device: cs.OwnedDevice) -> dict:
@@ -384,6 +392,8 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
             result['screen_off'] = instrument_screen_off(device)
         else:
             result['mic_iso_first'] = instrument_reverse(device, iso_mic=True)
+        # Last on this disposable AVD. Never restore the revoked permission.
+        result['permission_loss'] = instrument_active_restart(device, revoke='mic' if audio else 'camera')
         return result
     finally:
         cs.stop_owned(emulator, server)
