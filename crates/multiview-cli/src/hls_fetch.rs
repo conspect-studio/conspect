@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 mod download_pool;
 mod encryption;
+#[cfg(test)]
+mod mixed_origins;
 use download_pool::{Pool, Turns};
 
 /// Set (to anything) to disable the fetcher: live HLS opens the origin with
@@ -1420,6 +1422,7 @@ fn fetch_segment(
     throttle: &Throttle,
     mode: SegmentMode,
 ) -> Result<(Vec<u8>, bool), String> {
+    const ZEROS: &[u8] = &[0; 64 * 1024];
     let probe =
         (mode != SegmentMode::Whole && throttle.parts() != 1).then_some((0, PROBE_BYTES - 1));
     // A newly listed segment can briefly 404. Keep retrying to the deadline.
@@ -1497,7 +1500,12 @@ fn fetch_segment(
     };
     out.try_reserve_exact(len - have)
         .map_err(|_| "segment assembly allocation refused")?;
-    out.resize(len, 0);
+    // Bulk initialization also on unoptimized builds: resize's element loop
+    // otherwise delays dispatch of every continuation behind the full tail.
+    while out.len() < len {
+        let n = (len - out.len()).min(ZEROS.len());
+        out.extend_from_slice(ZEROS.get(..n).ok_or("invalid segment tail")?);
+    }
     let ranges = split_ranges(
         u64::try_from(have).map_err(|_| "probe size overflow")?,
         total,
@@ -1834,9 +1842,13 @@ fn coordinate(
             ticket = None;
         }
         // (3) Collect results.
+        // A reserved turn is not notified by another coordinator's results.
+        // Recheck it promptly instead of leaving a newly free lane idle for
+        // a full 200 ms. Normal and idle sources keep the slower poll.
+        let poll_ms = if ticket.is_some() { 20 } else { 200 };
         let wait = next_reload
             .saturating_duration_since(Instant::now())
-            .clamp(Duration::from_millis(10), Duration::from_millis(200));
+            .clamp(Duration::from_millis(10), Duration::from_millis(poll_ms));
         if let Ok((seq, r)) = rx.recv_timeout(wait) {
             in_flight = in_flight.saturating_sub(1);
             sched.done.insert(seq, r);
