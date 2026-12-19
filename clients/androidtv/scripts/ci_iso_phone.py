@@ -63,22 +63,28 @@ def parse_takes(output: str, audio: bool, reasons: list[str], extra_statuses: in
         raise cc.fail('wrong number of camera results')
     results = []
     for reason, record in zip(reasons, records):
-        suffix = r',48000,([12]),([0-9]{1,6}),([0-9]{1,8}),([0-9]{1,9}),([0-9]{1,9}),([0-9]{1,6}),eos' if audio else ''
+        suffix = (r',48000,([12]),([0-9]{1,6}),([0-9]{1,8}),([0-9]{1,9}),([0-9]{1,9}),([0-9]{1,6}),eos'
+                  r',([0-9]{1,9}),([0-9]{1,9}),([0-9]{1,9}),([0-9]{1,9})') if audio else ''
         match = re.fullmatch(rf'{reason},{str(audio).lower()},([0-9]{{7,12}}),(720x1280|1280x720)' + suffix, record)
         if not match or int(match[1]) < 1_000_000:
             raise cc.fail(f'missing valid decoded {reason} take')
         take = dict(reason=reason, aac=audio, duration_us=int(match[1]), decoded_frame=match[2])
         if audio:
-            channels, packets, frames, input_us, output_us, gaps = map(int, match.groups()[2:])
+            channels, packets, frames, input_us, output_us, gaps, a0, v0, vn, worker = map(int, match.groups()[2:])
+            start_us = a0 - v0
+            last_us = a0 + input_us - vn
             # Short synthetic takes only. Allow codec priming and trimming, but not a token audio prefix.
             pcm_us = frames * 1_000_000 // 48_000
-            if not (48_000 <= frames and abs(frames - packets * 1024) <= 4096 and gaps < packets
+            if not (vn > v0 and worker >= 1_000_000 and 48_000 <= frames and abs(frames - packets * 1024) <= 4096 and gaps < packets
                     and min(input_us, output_us) >= 950_000 and abs(input_us - output_us) <= 100_000
                     and abs(pcm_us - output_us) <= 100_000 and abs(pcm_us - take['duration_us']) <= 500_000):
                 raise cc.fail(f'incomplete virtual microphone decode: packets={packets} frames={frames} '
-                              f'input_us={input_us} output_us={output_us} gaps={gaps} video_us={match[1]}')
+                              f'input_us={input_us} output_us={output_us} gaps={gaps} video_us={match[1]} '
+                              f'start_us={start_us} last_pts_us={last_us} worker_us={worker}')
             take.update(rate_hz=48000, channels=channels, aac_packets=packets, pcm_frames=frames,
-                        aac_span_us=input_us, pcm_span_us=output_us, aac_gaps=gaps, decoder_eos=True)
+                        aac_span_us=input_us, pcm_span_us=output_us, aac_gaps=gaps, decoder_eos=True,
+                        audio_minus_video_start_us=start_us, audio_minus_video_last_pts_us=last_us,
+                        worker_span_us=worker)
         results.append(take)
     return results
 

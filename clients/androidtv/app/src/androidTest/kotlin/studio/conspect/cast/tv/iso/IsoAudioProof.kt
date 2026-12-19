@@ -5,10 +5,18 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.os.SystemClock
+import studio.conspect.cast.tv.iso.camera.IsoResult
+import studio.conspect.cast.tv.iso.store.IsoTiming
 import java.io.File
+
+internal fun IsoResult.workerSpan(): String {
+    val time = checkNotNull(clock)
+    return ",${(time.stopElapsedNs - time.startElapsedNs) / 1000}"
+}
 
 /** Explicit virtual-mic AVD only. Count PCM frames without reading, playing or retaining their contents. */
 internal fun decodeVirtualMic(file: File): String {
+    val video = IsoTiming.scan(file)
     val reader = MediaExtractor()
     try {
         file.inputStream().use { reader.setDataSource(it.fd) }
@@ -23,7 +31,8 @@ internal fun decodeVirtualMic(file: File): String {
         try {
             codec.configure(format, null, null, 0)
             codec.start()
-            return drainAudio(reader, track, codec, channels)
+            // Compare MP4 presentation timestamps only, never device or sensor origins.
+            return drainAudio(reader, track, codec, channels) + ",${video.firstUs},${video.lastUs}"
         } finally {
             codec.release()
         }
@@ -83,7 +92,7 @@ private fun drainAudio(reader: MediaExtractor, track: Int, codec: MediaCodec, ch
             }
             if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
                 check(inputEnded && frames >= 48_000 && packets > 1)
-                return "48000,$channels,$packets,$frames,${lastInput - firstInput},${lastOutput - firstOutput},$gaps,eos"
+                return "48000,$channels,$packets,$frames,${lastInput - firstInput},${lastOutput - firstOutput},$gaps,eos,$firstInput"
             }
         } finally {
             codec.releaseOutputBuffer(index, false)

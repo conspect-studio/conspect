@@ -95,7 +95,7 @@ internal class IsoReverseProof(private val isoMic: Boolean) {
         check(final.reason == IsoReason.STOPPED && final.finalized && final.releaseConfirmed && final.output == file)
         stage("reverse-decode")
         original = digest(file)
-        decoded = decode(file)
+        decoded = decode(file) + if (isoMic) final.workerSpan() else ""
         checkMic(false)
         if (isoMic) stage("reverse-mic-idle")
         stage("reverse-live")

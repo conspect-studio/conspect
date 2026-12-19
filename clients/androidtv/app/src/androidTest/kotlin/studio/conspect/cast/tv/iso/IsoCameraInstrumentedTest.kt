@@ -112,6 +112,7 @@ class IsoCameraInstrumentedTest {
     private fun take(camera: String, audio: Boolean, expected: IsoReason, dual: IsoDualSink? = null,
                      recovery: IsoRestartProof? = null) {
         val file = File.createTempFile("iso-test-", ".mp4", context.noBackupFilesDir)
+        var worker = ""
         try {
             ActivityScenario.launch(ShellActivity::class.java).use { scenario ->
                 val resumed = AtomicBoolean(false)
@@ -162,6 +163,7 @@ class IsoCameraInstrumentedTest {
                     check(finished.await(30, SECONDS)) { "camera did not close" }
                     val final = result.get()
                     check(final.reason == expected && final.finalized && final.releaseConfirmed && final.output == file) { "stop: ${final.reason}" }
+                    if (audio && dual == null) worker = final.workerSpan()
                     if (expected == IsoReason.FOREGROUND_LOST) check(!resumed.get())
                 } finally {
                     monitor.removeLifecycleCallback(callback)
@@ -172,7 +174,7 @@ class IsoCameraInstrumentedTest {
                 val decoded = decode(file, false)
                 recovery.prepare(file)
                 report("PENDING", false, decoded)
-            } else if (dual == null) report(expected.name, audio, decode(file, audio))
+            } else if (dual == null) report(expected.name, audio, decode(file, audio) + worker)
             else if (dual.reverse != null) report(if (audio) "ISO_MIC_FIRST" else "ISO_FIRST", audio, dual.verifyReverseClosed(file))
             else report(if (dual.consumerLoss) "CONSUMER_LOST" else "DUAL_DETACHED", false, dual.verify(file))
         } finally {
