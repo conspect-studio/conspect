@@ -271,6 +271,23 @@ def grant_camera(device: cs.OwnedDevice) -> None:
     device.shell('pm', 'grant', es.APP_ID, 'android.permission.CAMERA')
 
 
+def instrument_mic_only(device: cs.OwnedDevice) -> dict:
+    device.shell('settings', 'put', 'global', 'conspect_iso_test', 'synthetic-ci-avd')
+    device.shell('pm', 'grant', es.APP_ID, 'android.permission.RECORD_AUDIO')
+    output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic',
+                          '-e', 'micOnly', 'local-pcm', f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner',
+                          timeout=180)
+    parse_takes(output, False, [], extra_statuses=1)
+    rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_mic=([^\r\n]*)', output, re.M)
+    if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{5},){2}no-camera,idle', rows[0]):
+        raise cc.fail('invalid local mic-only result')
+    stopped, paused = map(int, rows[0].split(',')[:2])
+    if not all(48000 <= n < 48960 for n in (stopped, paused)):
+        raise cc.fail('invalid local mic-only sample counts')
+    return dict(stopped_samples=stopped, paused_samples=paused, camera_granted=False, idle=True)
+
+
 def instrument_video_only(device: cs.OwnedDevice) -> dict:
     grant_camera(device)
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
@@ -396,6 +413,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
                                'No network, receiver, microphone, preview, physical device or live sharing proof.')
         # Separate instrumentation invocation before any camera or microphone permission grant.
         key = instrument_key(device) if not audio else None
+        mic_only = instrument_mic_only(device) if audio else None
         result = dict(takes=instrument(device, audio), debug_sha256=debug_sha, test_sha256=test_sha,
                       profile=PROFILE['device'], image=PROFILE['image'], test_class=TEST_CLASS,
                       limits='Debug app, synthetic emulator camera, host audio disabled. Silent UI uses button listeners '
@@ -409,6 +427,7 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
             result['ui'] = instrument_ui(device)
             result['screen_off'] = instrument_screen_off(device)
         else:
+            result['mic_only'] = mic_only
             result['mic_iso_first'] = instrument_reverse(device, iso_mic=True)
         # Last on this disposable AVD. Never restore the revoked permission.
         result['permission_loss'] = instrument_active_restart(device, revoke='mic' if audio else 'camera')

@@ -48,6 +48,13 @@ class IsoCameraInstrumentedTest {
         check(Build.HARDWARE == "ranchu" && Build.SUPPORTED_ABIS.first() == "x86_64")
         check(shell("getprop ro.boot.qemu") == "1")
         check(shell("settings get global conspect_iso_test") == "synthetic-ci-avd")
+        if (args.containsKey("micOnly")) {
+            check(audio && args.getString("micOnly") == "local-pcm")
+            check(listOf("isoReverse", "isoDual", "isoUi", "isoCapacity", "isoRecovery").none(args::containsKey))
+            check(context.checkSelfPermission(CAMERA) != PERMISSION_GRANTED)
+            check(context.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED)
+            return verifyLocalMic()
+        }
         val phase = args.getString("isoRecovery")
         val permission = if (audio) "mic" else "camera"
         if (phase == "verify-revoke-$permission") {
