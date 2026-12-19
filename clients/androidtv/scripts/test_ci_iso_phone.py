@@ -219,6 +219,18 @@ class IsoPhoneTests(unittest.TestCase):
                 with self.assertRaises(es.Fail):
                     iso.instrument_active_restart(device, revoke=permission)
 
+    def test_mic_only_never_grants_camera_and_checks_both_stops(self):
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_mic=48000,48320,no-camera,idle\n'
+                'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.return_value = good
+        self.assertEqual(iso.instrument_mic_only(device)['paused_samples'], 48320)
+        self.assertNotIn('android.permission.CAMERA', str(device.shell.call_args_list))
+        for token in ['48000', '48320', 'no-camera', 'idle', 'OK (1 test)']:
+            device.shell.return_value = good.replace(token, '47999')
+            with self.assertRaises(es.Fail):
+                iso.instrument_mic_only(device)
+
     def test_video_only_requires_clean_detach_and_no_file_or_audio(self):
         good = ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_source=15,12,6,200000,no-file,no-mic,closed\n'
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')

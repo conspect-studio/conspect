@@ -287,6 +287,7 @@ private class CameraRun(
     }
 
     private inner class PlatformCapture : Capture {
+        private val micToken = Any()
         private lateinit var device: CameraDevice
         private var session: CameraCaptureSession? = null
         private var repeating = false
@@ -386,6 +387,7 @@ private class CameraRun(
         private fun prepareRecorder(output: File): Surface {
             val media = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
             recorder = media
+            if (microphone) check(microphoneGate.acquire(micToken))
             media.setOnErrorListener { _, what, _ ->
                 barrier.recorderFault(what == MediaRecorder.MEDIA_ERROR_SERVER_DIED) { request(IsoReason.ERROR) }
             }
@@ -526,6 +528,7 @@ private class CameraRun(
                 release = media::release,
                 dispatch = { job -> check(worker.post(job)) },
             ) { stopped, released ->
+                if (microphone && released) microphoneGate.release(micToken)
                 take.recorderFinished(released)
                 barrier.saved(stopped, released, requested.get() ?: IsoReason.STOPPED,
                     stopAll = { request(IsoReason.ERROR) }, report = ::reportIso)
@@ -568,6 +571,7 @@ private class CameraRun(
             } finally {
                 try {
                     media?.release()
+                    if (microphone && media != null) microphoneGate.release(micToken)
                 } finally {
                     encoderSurface?.release()
                 }
