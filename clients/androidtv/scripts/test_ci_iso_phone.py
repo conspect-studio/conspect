@@ -142,6 +142,24 @@ class IsoPhoneTests(unittest.TestCase):
         self.assertIn('dual-decode', str(failure.exception))
         self.assertNotIn('untrusted', str(failure.exception))
 
+    def test_capacity_faults_require_both_silent_stops_in_order(self):
+        def event(reason):
+            return f'INSTRUMENTATION_STATUS: iso_result={reason},false,5312345,720x1280\nINSTRUMENTATION_STATUS_CODE: 2\n'
+        good = ('INSTRUMENTATION_STATUS_CODE: 1\n' + event('LOW_SPACE') + event('STALLED_READ') +
+                'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
+        device = Mock()
+        device.shell.return_value = good
+        self.assertEqual(len(iso.instrument_capacity(device)), 2)
+        device.shell.assert_called_once()
+        args = device.shell.call_args.args
+        self.assertEqual(args[args.index('isoCapacity') + 1], 'threshold-and-stall')
+        self.assertEqual(args[args.index('isoAudio') + 1], 'off')
+        for bad in [good.replace('LOW_SPACE', 'STALLED_READ'), good.replace('false', 'true'),
+                    good.replace(event('STALLED_READ'), ''), good.replace('STALLED_READ', 'STOPPED')]:
+            device.shell.return_value = bad
+            with self.assertRaises(es.Fail):
+                iso.instrument_capacity(device)
+
     def test_recovery_requires_matching_silent_takes_across_force_stop(self):
         def case(reason):
             return ('INSTRUMENTATION_STATUS_CODE: 1\nINSTRUMENTATION_STATUS: iso_result=' + reason +

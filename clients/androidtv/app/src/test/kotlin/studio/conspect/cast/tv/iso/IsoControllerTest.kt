@@ -227,6 +227,56 @@ class IsoControllerTest {
         assertEquals(store.list().single().id, controller.state.clipId)
     }
 
+    @Test fun staleReservationNeverStartsCameraAndReleasesEmptyPendingTake() {
+        start()
+        while (disk.isNotEmpty()) disk.remove().run()
+        clock += 3000
+        drain()
+        assertTrue(sessions.isEmpty())
+        assertFalse(controller.busy)
+        assertEquals(IsoOutcome.FAILED, controller.state.outcome)
+        assertTrue(store.recover().isEmpty() && store.incompleteIds().isEmpty())
+        start()
+        drain()
+        assertEquals(1, sessions.size)
+    }
+
+    @Test fun delayedFirstWatchCannotStartANewDeadline() {
+        start()
+        drain()
+        val session = sessions.single()
+        session.started()
+        clock += 3000
+        timers.remove().run()
+        assertEquals(IsoReason.STOPPED, session.request)
+        assertTrue(disk.isEmpty() && timers.isEmpty())
+        session.finish()
+        drain()
+        assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single().status)
+    }
+
+    @Test fun progressWithoutFreshCapacityCannotExtendDeadline() {
+        start()
+        drain()
+        val session = sessions.single()
+        session.started()
+        clock += 1000
+        timers.remove().run()
+        drain()
+        assertEquals(free, controller.freshFreeBytes())
+        clock += 2000
+        timers.remove().run()
+        assertNull(session.request)
+        disk.remove().run()
+        clock += 1000
+        main.remove().run()
+        assertEquals(IsoReason.STOPPED, session.request)
+        assertNull(controller.freshFreeBytes())
+        session.finish()
+        drain()
+        assertEquals(IsoClipStore.Status.INTERRUPTED, store.list().single().status)
+    }
+
     @Test fun stalledCapacityReadStopsCaptureWithoutQueuingMoreReadsOrClaimingLowSpace() {
         start()
         drain()
