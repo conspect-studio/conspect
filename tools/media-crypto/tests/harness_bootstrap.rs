@@ -99,6 +99,7 @@ fn funded_expiry_books_a_short_and_expects_only_credit_refusal() {
     use std::sync::Mutex;
     struct Mock {
         calls: Mutex<Vec<Value>>,
+        b_expiry: Mutex<u64>,
         wrong: bool,
     }
     impl AuthorityHttpTransport for Mock {
@@ -121,8 +122,11 @@ fn funded_expiry_books_a_short_and_expects_only_credit_refusal() {
                         .unwrap()
                         .as_millis() as u64;
                     let duration = body["durationMs"].as_u64().unwrap();
+                    if org == "org_b" {
+                        *self.b_expiry.lock().unwrap() = wall + duration;
+                    }
                     // Initial booking 201 uses snake_case, unlike extension 201.
-                    json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+duration})
+                    json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+duration,"rate_micro_per_minute":600000,"charged_micro":0,"reserved_micro":10*duration})
                 })
             } else if org == "org_a" {
                 assert_eq!(body["extraDurationMs"], 5000);
@@ -132,11 +136,11 @@ fn funded_expiry_books_a_short_and_expects_only_credit_refusal() {
                 )
             } else {
                 assert_eq!(body["extraDurationMs"], 20000);
-                let wall = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis() as u64;
-                (201, json!({"expiresAt":wall + 80000}))
+                let booking = r.url.split('/').rev().nth(1).unwrap();
+                (
+                    201,
+                    json!({"expiresAt":*self.b_expiry.lock().unwrap()+20000,"bookingId":booking,"extraDurationMs":20000,"addedReservedMicro":200000,"reservedMicro":800000}),
+                )
             };
             Ok(AuthorityHttpResponse {
                 status,
@@ -150,6 +154,7 @@ fn funded_expiry_books_a_short_and_expects_only_credit_refusal() {
         let mut client = harness::Bootstrap::parse(&m).unwrap();
         let t = Mock {
             calls: Mutex::new(Vec::new()),
+            b_expiry: Mutex::new(0),
             wrong,
         };
         let start = std::time::Instant::now();
@@ -177,7 +182,7 @@ fn standard_profile_requests_are_bit_for_bit_unchanged() {
         AuthorityHttpRequest, AuthorityHttpResponse, AuthorityHttpTransport, OrganisationCsk,
     };
     use std::sync::Mutex;
-    struct Mock(Mutex<Vec<(String, Vec<u8>)>>);
+    struct Mock(Mutex<Vec<(String, Vec<u8>)>>, Mutex<[u64; 2]>);
     impl AuthorityHttpTransport for Mock {
         fn send(
             &self,
@@ -196,10 +201,12 @@ fn standard_profile_requests_are_bit_for_bit_unchanged() {
             } else {
                 "org_b"
             };
+            let i = usize::from(org == "org_b");
             let reply = if r.url.ends_with("/bookings") {
-                json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+60000})
+                self.1.lock().unwrap()[i] = wall + 60000;
+                json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+60000,"rate_micro_per_minute":600000,"charged_micro":0,"reserved_micro":600000})
             } else {
-                json!({"expiresAt":wall+80000})
+                json!({"expiresAt":self.1.lock().unwrap()[i]+20000,"bookingId":r.url.split('/').rev().nth(1).unwrap(),"extraDurationMs":20000,"addedReservedMicro":200000,"reservedMicro":800000})
             };
             Ok(AuthorityHttpResponse {
                 status: 201,
@@ -215,11 +222,18 @@ fn standard_profile_requests_are_bit_for_bit_unchanged() {
         }
         let mut client = harness::Bootstrap::parse(&m).unwrap();
         assert!(!client.funded_expiry());
-        let t = Mock(Mutex::new(Vec::new()));
+        let t = Mock(Mutex::new(Vec::new()), Mutex::new([0; 2]));
         client.book(&t).unwrap();
         client.extend_booking(&t, 0, 1).unwrap();
         client.extend_booking(&t, 1, 1).unwrap();
-        assert_extension_response_contract(&client);
+        let booking = t.0.lock().unwrap()[2]
+            .0
+            .split('/')
+            .rev()
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        assert_extension_response_contract(&client, &booking);
         let calls = t.0.into_inner().unwrap();
         // Exact request bytes, with only the per-process random nonce masked.
         let nonce = calls[0].1.clone();
@@ -255,7 +269,7 @@ fn standard_profile_requests_are_bit_for_bit_unchanged() {
     );
 }
 
-fn assert_extension_response_contract(client: &harness::Bootstrap) {
+fn assert_extension_response_contract(client: &harness::Bootstrap, booking: &str) {
     use conspect_media_crypto::authority_http::{
         AuthorityHttpRequest, AuthorityHttpResponse, AuthorityHttpTransport, OrganisationCsk,
     };
@@ -276,7 +290,24 @@ fn assert_extension_response_contract(client: &harness::Bootstrap) {
     let expiry = client.booking_expiry().unwrap();
     let due = client.extension_due(0).unwrap();
     let next = expiry + 20_000;
+    let valid = json!({"bookingId":booking,"expiresAt":next,"extraDurationMs":20000,"addedReservedMicro":200000,"reservedMicro":1000000});
+    for (field, value) in [
+        ("bookingId", json!("other")),
+        ("expiresAt", json!(next + 1)),
+        ("extraDurationMs", json!(19999)),
+        ("addedReservedMicro", json!(200001)),
+        ("reservedMicro", json!(999999)),
+        ("addedReservedMicro", json!("200000")),
+        ("reservedMicro", json!(9_007_199_254_740_992_u64)),
+    ] {
+        let mut bad = valid.clone();
+        bad[field] = value;
+        assert!(client.extend_booking(&Reply(201, bad), 0, 2).is_err());
+        assert_eq!(client.booking_expiry().unwrap(), expiry);
+        assert_eq!(client.extension_due(0).unwrap(), due);
+    }
     for response in [
+        Reply(200, valid.clone()),
         Reply(201, json!({"expires_at":next})),
         Reply(201, json!({"expiresAt":next.to_string()})),
         Reply(201, json!({"expiresAt":9_007_199_254_740_992_u64})),
@@ -289,9 +320,10 @@ fn assert_extension_response_contract(client: &harness::Bootstrap) {
         assert_eq!(client.extension_due(0).unwrap(), due);
     }
     client
-        .extend_booking(&Reply(201, json!({"expiresAt":next})), 0, 2)
+        .extend_booking(&Reply(201, valid.clone()), 0, 2)
         .unwrap();
     assert_eq!(client.booking_expiry().unwrap(), next);
+    assert!(client.extend_booking(&Reply(201, valid), 0, 2).is_err());
 }
 
 #[test]
@@ -387,7 +419,7 @@ fn actual_tls_acquire_two_bookings_renew_marker_release() {
                     assert_eq!(body["durationMs"], 60000);
                     (
                         201,
-                        json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+60000}),
+                        json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+60000,"rate_micro_per_minute":600000,"charged_micro":0,"reserved_micro":600000}),
                     )
                 }
                 3 => {
@@ -460,10 +492,130 @@ fn actual_tls_acquire_two_bookings_renew_marker_release() {
     f["bookingB"]["takerOrg"] = json!(URL_SAFE_NO_PAD.encode([25; 16]));
     f["bookingB"]["receiverMachine"] = json!(URL_SAFE_NO_PAD.encode([26; 16]));
     client.validate_expected(&f).unwrap();
+    ordered_escrow(&client, &f, dir.path());
     f["bookingB"]["booking"] = f["bookingA"]["booking"].clone();
     assert!(client.validate_expected(&f).is_err());
     client.release(&transport).unwrap();
     server.join().unwrap();
+}
+
+// Keep A's receipt in flight while a cloned control worker attempts an
+// extension. The extension must not start HTTP before the durable ACK.
+fn ordered_escrow(client: &harness::Bootstrap, expected: &Value, dir: &std::path::Path) {
+    use conspect_media_crypto::{
+        authority_http::{
+            AuthorityHttpRequest, AuthorityHttpResponse, AuthorityHttpTransport, OrganisationCsk,
+        },
+        receipt::{DecodedObservation, Receipt},
+        spool::ReceiptSpool,
+    };
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+    struct Mock {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        expiry: u64,
+        path: std::path::PathBuf,
+    }
+    impl AuthorityHttpTransport for Mock {
+        fn send(
+            &self,
+            r: AuthorityHttpRequest,
+            _: &OrganisationCsk,
+        ) -> conspect_media_crypto::Result<AuthorityHttpResponse> {
+            let body: Value = serde_json::from_slice(r.body.as_ref().unwrap()).unwrap();
+            let (status, value) = if r.url.ends_with("/receipts") {
+                if body["sequence"] == 1 {
+                    self.entered.send(()).unwrap();
+                    self.release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    (
+                        200,
+                        json!({"sequence":1,"chargedMicro":10000,"chargedMicroTotal":10000,"reservedMicro":590000}),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({"sequence":2,"chargedMicro":10000,"chargedMicroTotal":20000,"reservedMicro":780000}),
+                    )
+                }
+            } else {
+                assert!(r.url.ends_with("/extend"));
+                assert!(ReceiptSpool::open(&self.path)
+                    .unwrap()
+                    .pending([21; 16], 793)
+                    .unwrap()
+                    .is_empty());
+                (
+                    201,
+                    json!({"bookingId":r.url.split('/').rev().nth(1).unwrap(),"expiresAt":self.expiry+20000,"extraDurationMs":20000,"addedReservedMicro":200000,"reservedMicro":790000}),
+                )
+            };
+            Ok(AuthorityHttpResponse {
+                status,
+                body: serde_json::to_vec(&value).unwrap(),
+            })
+        }
+    }
+    let path = dir.join("ordered-a");
+    client
+        .bind_receipt_spools(expected, [&path, &dir.join("ordered-b")])
+        .unwrap();
+    let mut spool = ReceiptSpool::open(&path).unwrap();
+    let make = |n: u8| {
+        let start = u64::from(n) * 1000;
+        Receipt {
+            sequence: n.into(),
+            receipt_id: [n; 16],
+            run_generation: 793,
+            usable: true,
+            observation: DecodedObservation {
+                media_start_ms: start,
+                media_end_ms: start + 1000,
+                observed_at_ms: start + 1000,
+                decoded_fresh_advancing: true,
+                queue_age_ms: None,
+                bitrate_bps: None,
+                width: 64,
+                height: 64,
+                fps_milli: 10000,
+                jitter_ms: None,
+                backpressure: None,
+            },
+        }
+    };
+    let (entered, wait) = mpsc::channel();
+    let (release, rx) = mpsc::channel();
+    let t = &Mock {
+        entered,
+        release: Mutex::new(rx),
+        expiry: client.booking_expiry().unwrap(),
+        path,
+    };
+    spool.record_and_queue([21; 16], make(1)).unwrap();
+    let worker = client.clone();
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| client.receipt(t, 0, make(1)));
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        // B must not wait on A and must reject the wrong pending identity.
+        assert!(worker.receipt(t, 1, make(1)).is_err());
+        let (start, ready) = mpsc::channel();
+        let extension = scope.spawn(move || {
+            start.send(()).unwrap();
+            worker.extend_booking(t, 0, 1)
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+        handle.join().unwrap().unwrap();
+        extension.join().unwrap().unwrap();
+    });
+    spool.record_and_queue([21; 16], make(2)).unwrap();
+    client.receipt(t, 0, make(2)).unwrap();
+    assert!(client.receipt(t, 0, make(1)).is_err());
+    assert!(spool.pending([21; 16], 793).unwrap().is_empty());
 }
 
 #[test]
@@ -699,12 +851,12 @@ mod epoch_admission {
                 if self.wrong_expiry_dto {
                     (
                         201,
-                        json!({"id":id,"created_at":wall,"expiresAt":wall+60000}),
+                        json!({"id":id,"created_at":wall,"expiresAt":wall+60000,"rate_micro_per_minute":600000,"charged_micro":0,"reserved_micro":600000}),
                     )
                 } else {
                     (
                         201,
-                        json!({"id":id,"created_at":wall,"expires_at":wall+60000}),
+                        json!({"id":id,"created_at":wall,"expires_at":wall+60000,"rate_micro_per_minute":600000,"charged_micro":0,"reserved_micro":600000}),
                     )
                 }
             } else {

@@ -20,7 +20,7 @@ use conspect_native_exchange_runtime::{
     media::{decode, fixture, Output},
     publish, ReceiverRuntime,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -422,7 +422,10 @@ fn connected(
     state.write_marker(Path::new(&a[3]))?;
     let marker_at = now();
     let expected = state.wait_expected(t, Path::new(&a[5]))?;
-    state.validate_expected(&expected)?;
+    state.bind_receipt_spools(
+        &expected,
+        [&durable.join("spool-0"), &durable.join("spool-1")],
+    )?;
     if scenario == "credit-cutoff" {
         // A's paid window is short and started before the coordinator handoff.
         // Never fabricate media for it: if the window is (nearly) over, say so.
@@ -901,30 +904,7 @@ fn connected(
                                 .pending(bindings[i].booking, state.generation()? as u64)
                                 .map_err(|_| "pending receipt")?
                             {
-                                let o = receipt.observation;
-                                let ack=state.receipt(t,i,json!({"receiptId":URL_SAFE_NO_PAD.encode(receipt.receipt_id),"sequence":receipt.sequence,"mediaStartMs":o.media_start_ms,"mediaEndMs":o.media_end_ms,"observedAt":o.observed_at_ms,"usable":receipt.usable,"quality":{"width":o.width,"height":o.height,"fps":o.fps_milli as f64/1000.0}}))?;
-                                if ack["sequence"].as_u64() != Some(receipt.sequence)
-                                    || ack["chargedMicro"].as_u64().is_none()
-                                    || ack["chargedMicroTotal"].as_u64().is_none()
-                                    || ack["reservedMicro"].as_u64().is_none()
-                                {
-                                    return Err("receipt acknowledgement identity");
-                                }
-                                let total =
-                                    ack["chargedMicroTotal"].as_u64().ok_or("charged total")?;
-                                let charged =
-                                    ack["chargedMicro"].as_u64().ok_or("charged delta")?;
-                                let reserved =
-                                    ack["reservedMicro"].as_u64().ok_or("reserved balance")?;
-                                spools[i]
-                                    .acknowledge_accounting(
-                                        receipt,
-                                        bindings[i].booking,
-                                        total,
-                                        charged,
-                                        reserved,
-                                    )
-                                    .map_err(|_| "receipt acknowledge")?;
+                                let ack = state.receipt(t, i, receipt)?;
                                 accepted[i] += 1;
                                 if scenario == "exhaustion"
                                     && i == 0

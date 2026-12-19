@@ -11,6 +11,106 @@ const MAGIC: &[u8; 4] = b"RS05";
 const RECORD: usize = 103;
 const CAP: usize = 64;
 const PREFIX: usize = 4 + 16 + 8 + 8 + 8 + 1 + 8 + 8;
+
+#[test]
+fn extension_conserves_funds_across_restart_without_replay_credit() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = dir.path().join("funded");
+    let booking = [1; 16];
+    let mut spool = ReceiptSpool::open(&path).unwrap();
+    let make = |n: u8| {
+        let start = u64::from(n) * 1000;
+        Receipt {
+            receipt_id: [n; 16],
+            sequence: n.into(),
+            run_generation: 8,
+            usable: true,
+            observation: DecodedObservation {
+                media_start_ms: start,
+                media_end_ms: start + 1000,
+                observed_at_ms: start + 1000,
+                decoded_fresh_advancing: true,
+                queue_age_ms: None,
+                bitrate_bps: None,
+                width: 1,
+                height: 1,
+                fps_milli: 1000,
+                jitter_ms: None,
+                backpressure: None,
+            },
+        }
+    };
+    let (a, b, c) = (make(1), make(2), make(3));
+    spool.bind_funding(booking, 8, 600000).unwrap();
+    spool.record_and_queue(booking, a).unwrap();
+    assert!(spool
+        .acknowledge_funded(a, booking, 10000, 1, 590000, 600000)
+        .is_err());
+    spool
+        .acknowledge_funded(a, booking, 10000, 10000, 590000, 600000)
+        .unwrap();
+    spool.record_and_queue(booking, b).unwrap();
+    drop(spool);
+    let mut spool = ReceiptSpool::open(&path).unwrap();
+    // Web D1: a fresh 201 adds 200000 between one-second receipts.
+    assert!(spool
+        .acknowledge_funded(b, booking, 20000, 10000, 780000, 600000)
+        .is_err());
+    assert!(spool
+        .acknowledge_funded(b, booking, 20000, 10000, 780000, 800000)
+        .is_err());
+    assert!(spool
+        .extend_funding(booking, 8, 600000, 200000, 790001)
+        .is_err());
+    assert!(spool
+        .extend_funding(booking, 9, 600000, 200000, 790000)
+        .is_err());
+    spool
+        .extend_funding(booking, 8, 600000, 200000, 790000)
+        .unwrap();
+    drop(spool);
+    let mut spool = ReceiptSpool::open(&path).unwrap();
+    assert!(spool.bind_funding(booking, 8, 600000).is_err());
+    spool.bind_funding(booking, 8, 800000).unwrap();
+    assert!(spool
+        .extend_funding(booking, 8, 600000, 200000, 790000)
+        .is_err());
+    assert!(spool
+        .acknowledge_funded(b, booking, 20000, 10000, 780000, 800001)
+        .is_err());
+    assert!(spool
+        .acknowledge_funded(b, [2; 16], 20000, 10000, 780000, 800000)
+        .is_err());
+    assert_eq!(spool.pending(booking, 8).unwrap(), vec![b]);
+    spool
+        .acknowledge_funded(b, booking, 20000, 10000, 780000, 800000)
+        .unwrap();
+    drop(spool);
+    let mut spool = ReceiptSpool::open(&path).unwrap();
+    spool.record_and_queue(booking, c).unwrap();
+    assert!(spool
+        .acknowledge_funded(a, booking, 20000, 10000, 780000, 800000)
+        .is_err());
+    assert!(spool
+        .acknowledge_funded(c, booking, 30000, 10000, 970000, 800000)
+        .is_err());
+    assert!(spool
+        .acknowledge_funded(c, booking, 30000, 10000, 570000, 600000)
+        .is_err());
+    assert!(spool
+        .acknowledge_funded(c, booking, 30000, 9999, 770000, 800000)
+        .is_err());
+    assert_eq!(spool.pending(booking, 8).unwrap(), vec![c]);
+    spool
+        .acknowledge_funded(c, booking, 30000, 10000, 770000, 800000)
+        .unwrap();
+}
+
 /// Durable booking cursor and pending receipts. One spool per booking/run.
 pub struct ReceiptSpool {
     path: PathBuf,
@@ -110,10 +210,78 @@ impl ReceiptSpool {
         charged: u64,
         reserved: u64,
     ) -> Result<()> {
+        self.commit_ack(receipt, booking, total, charged, reserved, None)
+    }
+
+    /// Bind before any receipts. Reopening may verify, never reset, the durable balance.
+    pub(crate) fn bind_funding(&mut self, booking: [u8; 16], run: u64, funded: u64) -> Result<()> {
+        self.with_locked(booking, run, |state| {
+            match state.accounting {
+                None if state.last_end == 0 && state.items.is_empty() => {
+                    state.accounting = Some((0, funded))
+                }
+                Some((total, remaining)) if total.checked_add(remaining) == Some(funded) => (),
+                _ => return Err(Error::Replay),
+            }
+            Ok(())
+        })
+    }
+
+    /// Only a fresh, ordered extension may raise RS05's durable balance.
+    /// Compare both the previous funded total and the new remaining reserve.
+    pub(crate) fn extend_funding(
+        &mut self,
+        booking: [u8; 16],
+        run: u64,
+        previous: u64,
+        added: u64,
+        remaining: u64,
+    ) -> Result<()> {
+        self.with_locked(booking, run, |state| {
+            let (total, old) = state.accounting.ok_or(Error::Invalid)?;
+            if total.checked_add(old) != Some(previous)
+                || old.checked_add(added) != Some(remaining)
+                || previous.checked_add(added).is_none()
+            {
+                return Err(Error::Replay);
+            }
+            state.accounting = Some((total, remaining));
+            Ok(())
+        })
+    }
+
+    /// A receipt cannot add funds, even if it carries a newer server balance.
+    pub(crate) fn acknowledge_funded(
+        &mut self,
+        receipt: Receipt,
+        booking: [u8; 16],
+        total: u64,
+        charged: u64,
+        reserved: u64,
+        funded: u64,
+    ) -> Result<()> {
+        self.commit_ack(receipt, booking, total, charged, reserved, Some(funded))
+    }
+
+    fn commit_ack(
+        &mut self,
+        receipt: Receipt,
+        booking: [u8; 16],
+        total: u64,
+        charged: u64,
+        reserved: u64,
+        funded: Option<u64>,
+    ) -> Result<()> {
         self.with_locked(booking, receipt.run_generation, |state| {
             if charged > total
+                || funded.is_some_and(|limit| {
+                    total.checked_add(reserved) != Some(limit) || state.accounting.is_none()
+                })
                 || state.accounting.is_some_and(|(old_total, old_reserved)| {
-                    total.checked_sub(old_total) != Some(charged) || reserved > old_reserved
+                    total.checked_sub(old_total) != Some(charged)
+                        || reserved > old_reserved
+                        || funded
+                            .is_some_and(|limit| old_total.checked_add(old_reserved) != Some(limit))
                 })
             {
                 return Err(Error::Replay);

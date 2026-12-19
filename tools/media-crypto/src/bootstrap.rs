@@ -308,6 +308,23 @@ fn reserve_micro(rate: u64, duration_ms: u64) -> u128 {
 
 const EXTENSION_MS: u64 = 20_000;
 
+fn amount(row: &Value, name: &str) -> Result<u64> {
+    row[name]
+        .as_u64()
+        .filter(|n| *n <= 9_007_199_254_740_991)
+        .ok_or("receipt acknowledgement identity")
+}
+
+#[derive(Default)]
+struct Escrow {
+    funded: u64,
+    created: u64,
+    rate: u64,
+    // Absent only during pre-media mapping. No receipt may be sent until
+    // the cumulative initial escrow is bound to the validated crypto ID.
+    bound: Option<([u8; 16], u64, crate::spool::ReceiptSpool)>,
+}
+
 #[derive(Clone, Copy)]
 struct BookingWindow {
     expiry: u64,
@@ -377,6 +394,9 @@ pub struct Bootstrap {
     /// Wall ms at which the expected credit refusal was observed (funded-expiry only).
     expected_extension: Arc<std::sync::Mutex<Option<u64>>>,
     bookings: Option<[String; 2]>,
+    // One control transaction at a time per booking, including HTTP and
+    // durable ACK. Never acquired by grant, lease or receiver paths.
+    escrow: Arc<[std::sync::Mutex<Escrow>; 2]>,
     booking_expiries: Arc<std::sync::Mutex<Option<[BookingWindow; 2]>>>,
     admission_clock: Arc<dyn EpochAdmissionClock>,
     expected_validated: Arc<std::sync::atomic::AtomicBool>,
@@ -440,6 +460,7 @@ impl Bootstrap {
             booked_at: None,
             expected_extension: Default::default(),
             bookings: None,
+            escrow: Default::default(),
             booking_expiries: Default::default(),
             admission_clock: Arc::new(SystemAdmissionClock),
             expected_validated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -464,7 +485,7 @@ impl Bootstrap {
             Err("booking expired")
         }
     }
-    fn update_booking_expiry(&self, i: usize, row: &Value) -> Result<()> {
+    fn update_booking_expiry(&self, i: usize, row: &Value, escrow: &mut Escrow) -> Result<()> {
         // Web returns an extension DTO, not the initial snake_case booking row.
         let expiry = row
             .get("expiresAt")
@@ -473,15 +494,50 @@ impl Bootstrap {
         if expiry > 9_007_199_254_740_991 || expiry <= now()? {
             return Err("booking expiry rejected");
         }
-        let mut guard = self.booking_expiries.lock().map_err(|_| "booking lock")?;
-        let current = guard
-            .as_mut()
-            .and_then(|e| e.get_mut(i))
+        let previous = self
+            .booking_expiries
+            .lock()
+            .map_err(|_| "booking lock")?
+            .as_ref()
+            .and_then(|e| e.get(i))
+            .copied()
             .ok_or("no booking")?;
-        if expiry < current.expiry {
+        if previous.expiry.checked_add(EXTENSION_MS) != Some(expiry)
+            || row["bookingId"] != self.bookings.as_ref().ok_or("no bookings")?[i]
+            || row["extraDurationMs"].as_u64() != Some(EXTENSION_MS)
+        {
             return Err("booking expiry rejected");
         }
-        *current = BookingWindow {
+        let added = amount(row, "addedReservedMicro")?;
+        let remaining = amount(row, "reservedMicro")?;
+        let funded = escrow
+            .funded
+            .checked_add(added)
+            .filter(|v| *v <= 9_007_199_254_740_991)
+            .ok_or("reserved balance")?;
+        // The authority rounds the cumulative duration, not each top-up.
+        if reserve_micro(
+            escrow.rate,
+            expiry
+                .checked_sub(escrow.created)
+                .ok_or("reserved balance")?,
+        ) != u128::from(funded)
+        {
+            return Err("reserved balance");
+        }
+        if let Some((booking, run, spool)) = &mut escrow.bound {
+            spool
+                .extend_funding(*booking, *run, escrow.funded, added, remaining)
+                .map_err(|_| "reserved balance")?;
+        } else if remaining != funded {
+            return Err("reserved balance");
+        }
+        escrow.funded = funded;
+        self.booking_expiries
+            .lock()
+            .map_err(|_| "booking lock")?
+            .as_mut()
+            .ok_or("no booking")?[i] = BookingWindow {
             expiry,
             acknowledged: Instant::now(),
         };
@@ -661,6 +717,7 @@ impl Bootstrap {
         }
         let mut bookings = Vec::new();
         let mut expiries = Vec::new();
+        let mut ledgers = Vec::new();
         for i in 0..2 {
             let sent = Instant::now();
             let r = Self::call(
@@ -693,6 +750,20 @@ impl Bootstrap {
             if i == 0 {
                 self.booked_at = Some(sent);
             }
+            let funded = amount(&r, "reserved_micro")?;
+            let rate = amount(&r, "rate_micro_per_minute")?;
+            if amount(&r, "charged_micro")? != 0
+                || reserve_micro(rate, expiry - created) != u128::from(funded)
+            {
+                return Err("reserved balance");
+            }
+            // Clones made before booking must never share another booking's ledger.
+            ledgers.push(std::sync::Mutex::new(Escrow {
+                funded,
+                rate,
+                created,
+                bound: None,
+            }));
             expiries.push(BookingWindow {
                 expiry,
                 acknowledged: Instant::now(),
@@ -703,8 +774,10 @@ impl Bootstrap {
             return Err("aliased bookings");
         }
         self.bookings = Some(bookings.try_into().map_err(|_| "booking count")?);
-        *self.booking_expiries.lock().map_err(|_| "booking lock")? =
-            Some(expiries.try_into().map_err(|_| "booking count")?);
+        self.escrow = Arc::new(ledgers.try_into().map_err(|_| "booking count")?);
+        self.booking_expiries = Arc::new(std::sync::Mutex::new(Some(
+            expiries.try_into().map_err(|_| "booking count")?,
+        )));
         Ok(())
     }
     /// Mapping mint only: discard all grant bytes without using their identities.
@@ -781,6 +854,7 @@ impl Bootstrap {
                         continue;
                     }
                     let b = &self.bookings.as_ref().ok_or("no bookings")?[i];
+                    let mut escrow = self.escrow[i].lock().map_err(|_| "booking lock")?;
                     let row = Self::call(
                         t,
                         &self.takers[i],
@@ -790,7 +864,7 @@ impl Bootstrap {
                         ),
                         201,
                     )?;
-                    self.update_booking_expiry(i, &row)?;
+                    self.update_booking_expiry(i, &row, &mut escrow)?;
                 }
                 extend = Instant::now() + Duration::from_secs(20);
             }
@@ -840,6 +914,7 @@ impl Bootstrap {
             .as_ref()
             .and_then(|b| b.get(i))
             .ok_or("no booking")?;
+        let mut escrow = self.escrow[i].lock().map_err(|_| "booking lock")?;
         if i == 0 && self.profile.funded {
             let mut observed = self
                 .expected_extension
@@ -883,7 +958,7 @@ impl Bootstrap {
             ),
             201,
         )?;
-        self.update_booking_expiry(i, &row)
+        self.update_booking_expiry(i, &row, &mut escrow)
     }
     pub fn release(&mut self, _t: &dyn AuthorityHttpTransport) -> Result<()> {
         *self.deadline.lock().map_err(|_| "lease lock")? = None;
@@ -1098,14 +1173,72 @@ impl Bootstrap {
         )
         .map(|_| ())
     }
-    pub fn receipt(&self, t: &dyn AuthorityHttpTransport, i: usize, body: Value) -> Result<Value> {
-        let b = &self.bookings.as_ref().ok_or("no bookings")?[i];
-        Self::call(
+    pub fn bind_receipt_spools(&self, expected: &Value, paths: [&Path; 2]) -> Result<()> {
+        self.validate_expected(expected)?;
+        let run = u64::from(self.generation()?);
+        for (i, path) in paths.into_iter().enumerate() {
+            let booking = raw_identity(
+                &expected[if i == 0 { "bookingA" } else { "bookingB" }],
+                "booking",
+            )?;
+            let mut escrow = self.escrow[i].lock().map_err(|_| "booking lock")?;
+            if escrow.bound.is_some() {
+                return Err("receipt spool");
+            }
+            let mut spool = crate::spool::ReceiptSpool::open(path).map_err(|_| "receipt spool")?;
+            spool
+                .bind_funding(booking, run, escrow.funded)
+                .map_err(|_| "receipt acknowledge")?;
+            escrow.bound = Some((booking, run, spool));
+        }
+        Ok(())
+    }
+
+    pub fn receipt(
+        &self,
+        t: &dyn AuthorityHttpTransport,
+        i: usize,
+        receipt: crate::receipt::Receipt,
+    ) -> Result<Value> {
+        let b = self
+            .bookings
+            .as_ref()
+            .and_then(|v| v.get(i))
+            .ok_or("no bookings")?;
+        let mut escrow = self.escrow[i].lock().map_err(|_| "booking lock")?;
+        let funded = escrow.funded;
+        let (booking, run, spool) = escrow.bound.as_mut().ok_or("receipt spool")?;
+        if receipt.run_generation != *run
+            || spool
+                .pending(*booking, *run)
+                .map_err(|_| "pending receipt")?
+                .first()
+                != Some(&receipt)
+        {
+            return Err("receipt acknowledgement identity");
+        }
+        let o = receipt.observation;
+        let body = json!({"receiptId":URL_SAFE_NO_PAD.encode(receipt.receipt_id),"sequence":receipt.sequence,"mediaStartMs":o.media_start_ms,"mediaEndMs":o.media_end_ms,"observedAt":o.observed_at_ms,"usable":receipt.usable,"quality":{"width":o.width,"height":o.height,"fps":o.fps_milli as f64/1000.0}});
+        let ack = Self::call(
             t,
             &self.takers[i],
             self.booking_action(i, b, "receipts")?,
             Some(body),
             200,
-        )
+        )?;
+        if amount(&ack, "sequence")? != receipt.sequence {
+            return Err("receipt acknowledgement identity");
+        }
+        spool
+            .acknowledge_funded(
+                receipt,
+                *booking,
+                amount(&ack, "chargedMicroTotal")?,
+                amount(&ack, "chargedMicro")?,
+                amount(&ack, "reservedMicro")?,
+                funded,
+            )
+            .map_err(|_| "receipt acknowledge")?;
+        Ok(ack)
     }
 }
