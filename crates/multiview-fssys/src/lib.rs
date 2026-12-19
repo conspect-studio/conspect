@@ -8,12 +8,19 @@ pub struct DiskSpace {
     pub total_bytes: u64,
 }
 
+// libc uses different field widths across Unix targets. Preserve the saturated
+// sentinel for unrepresentable values, including negative block counts.
+#[cfg(unix)]
+fn counter(value: impl TryInto<u64>) -> u64 {
+    value.try_into().unwrap_or(u64::MAX)
+}
+
 /// Query filesystem capacity. This syscall may block; call only off-clock.
 ///
 /// # Errors
 /// Returns an I/O error for invalid paths or a failed filesystem query.
 #[cfg(unix)]
-#[allow(unsafe_code, clippy::useless_conversion)] // libc field widths vary by target.
+#[allow(unsafe_code)]
 pub fn statvfs_avail(path: &Path) -> io::Result<DiskSpace> {
     use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
     let path = CString::new(path.as_os_str().as_bytes())
@@ -26,9 +33,9 @@ pub fn statvfs_avail(path: &Path) -> io::Result<DiskSpace> {
     }
     // SAFETY: successful statvfs initialized the entire output structure.
     let result = unsafe { result.assume_init() };
-    let unit = u64::try_from(result.f_frsize).unwrap_or(u64::MAX);
-    let available = u64::try_from(result.f_bavail).unwrap_or(u64::MAX);
-    let total = u64::try_from(result.f_blocks).unwrap_or(u64::MAX);
+    let unit = counter(result.f_frsize);
+    let available = counter(result.f_bavail);
+    let total = counter(result.f_blocks);
     Ok(DiskSpace {
         avail_bytes: available.saturating_mul(unit),
         total_bytes: total.saturating_mul(unit),
@@ -50,6 +57,14 @@ pub fn statvfs_avail(_path: &Path) -> io::Result<DiskSpace> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn platform_counters_preserve_width_and_failure_sentinel() {
+        assert_eq!(counter(u32::MAX), 4_294_967_295);
+        assert_eq!(counter(1_u64 << 40), 1_u64 << 40);
+        assert_eq!(counter(-1_i64), u64::MAX);
+    }
+
     #[test]
     fn known_path_is_plausible_and_missing_path_fails() {
         #[cfg(unix)]
