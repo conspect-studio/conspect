@@ -6,7 +6,9 @@ import java.util.concurrent.atomic.AtomicReference
 enum class IsoReason { STOPPED, CANCELLED, FOREGROUND_LOST, PERMISSION_LOST, ERROR }
 
 /** finalized means MediaRecorder.stop succeeded, not that the store has validated the tracks. */
-data class IsoResult(val output: File, val reason: IsoReason, val finalized: Boolean) {
+data class IsoResult @JvmOverloads constructor(
+    val output: File, val reason: IsoReason, val finalized: Boolean, val releaseConfirmed: Boolean = true,
+) {
     internal var clock: SensorClock? = null
 }
 
@@ -49,6 +51,28 @@ internal class IsoTake(
     private var finalized = false
     private var startAttempted = false
     private val token = Any()
+    private var cameraReleased = false
+    private var recorderPending = false
+    private var releaseFailed = false
+    val releaseConfirmed: Boolean get() = !recorderPending && !releaseFailed
+
+    // A recorder can still own the microphone after the camera has closed. Only the
+    // camera worker updates this join; a failed release quarantines the process gate.
+    fun recorderTransferred() {
+        check(!recorderPending && (state == State.RECORDING || state == State.CLOSING))
+        recorderPending = true
+    }
+
+    fun recorderFinished(released: Boolean) {
+        check(recorderPending)
+        recorderPending = false
+        if (!released) releaseFailed = true
+        releaseIfSafe()
+    }
+
+    private fun releaseIfSafe() {
+        if (cameraReleased && releaseConfirmed) gate.release(token)
+    }
 
     fun checkAccess() {
         if (reason == null) denied()?.let(::end)
@@ -116,7 +140,12 @@ internal class IsoTake(
                     capture.stop()
                     finalized = true
                 }
-                cleanup { capture.release() }
+                try {
+                    capture.release()
+                } catch (_: Exception) {
+                    releaseFailed = true
+                    reason = IsoReason.ERROR
+                }
                 schedule(2_000) { if (state == State.CLOSING) quarantine() }
                 try {
                     capture.closeCamera()
@@ -147,7 +176,8 @@ internal class IsoTake(
 
     private fun complete(confirmed: Boolean = true) {
         state = State.DONE
-        if (confirmed) gate.release(token)
+        cameraReleased = confirmed
+        releaseIfSafe()
         finished(checkNotNull(reason), finalized)
     }
 }

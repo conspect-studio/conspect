@@ -5,6 +5,31 @@ import org.junit.Test
 
 class IsoHandoffTest {
     private val events = mutableListOf<String>()
+
+    @Test fun slowNativeStopNeverDelaysCameraCloseAndReportsOnlyAfterRelease() {
+        val pending = ArrayDeque<() -> Unit>()
+        val callbacks = ArrayDeque<() -> Unit>()
+        val barrier = IsoFinishBarrier { reason, saved -> events += "$reason:$saved" }
+        barrier.start()
+        finalizeRecorder(launch = { pending.add(it) }, stop = { events += "stop" },
+            release = { events += "release" }, dispatch = { callbacks.add(it) }) { stopped, released ->
+            barrier.saved(stopped, released)
+        }
+        barrier.closed(IsoReason.FOREGROUND_LOST, true)
+        assertTrue(events.isEmpty())
+        pending.removeFirst().invoke()
+        assertEquals(listOf("stop", "release"), events)
+        callbacks.removeFirst().invoke()
+        assertEquals(listOf("stop", "release", "FOREGROUND_LOST:true"), events)
+    }
+
+    @Test fun rejectedFinalizerLaunchStillReleasesExactlyOnceAndReportsStopFailure() {
+        finalizeRecorder(launch = { throw java.util.concurrent.RejectedExecutionException() },
+            stop = { events += "stop"; error("storage") }, release = { events += "release" },
+            dispatch = { it() }) { stopped, released -> events += "$stopped:$released" }
+        assertEquals(listOf("stop", "release", "false:true"), events)
+    }
+
     private val handoff = IsoHandoff(
         submit = { events += "live-only"; 9 },
         drained = { events += "finalize" },
@@ -64,5 +89,51 @@ class IsoHandoffTest {
         barrier.closed(IsoReason.STOPPED, true)
         barrier.saved(false, false)
         assertEquals(listOf("ERROR:false"), events)
+    }
+
+    @Test fun failedFileStopAfterHandoffKeepsVideoOnlyWhenRecorderReleased() {
+        for (released in listOf(true, false)) {
+            val terminal = mutableListOf<Pair<IsoReason, Boolean>>()
+            val barrier = IsoFinishBarrier { reason, saved -> terminal += reason to saved }
+            barrier.start()
+            assertTrue(barrier.requiresMicrophone(true))
+            barrier.saved(false, released, stopAll = { events += "stop-all" }) { cause, saved ->
+                events += "$cause:$saved"
+            }
+            assertEquals(!released, barrier.requiresMicrophone(true))
+            assertEquals(if (released) listOf("ERROR:false") else listOf("stop-all", "ERROR:false"), events)
+            events.clear()
+            assertTrue(terminal.isEmpty())
+            barrier.closed(IsoReason.STOPPED, true)
+            assertEquals(listOf(IsoReason.ERROR to false), terminal)
+        }
+    }
+
+    @Test fun releaseFailureAfterSuccessfulStopPreservesFileAndStopsVideo() {
+        val barrier = IsoFinishBarrier { cause, saved -> events += "session:$cause:$saved" }
+        barrier.start()
+        barrier.saved(true, false, stopAll = { events += "stop-all" }) { reason, saved ->
+            events += "file:$reason:$saved"
+        }
+        assertTrue(barrier.requiresMicrophone(true))
+        barrier.closed(IsoReason.STOPPED, false)
+        assertEquals(listOf("stop-all", "file:ERROR:true", "session:ERROR:true"), events)
+    }
+
+    @Test fun onlyConfirmedReleaseEndsIsoMicrophoneChecks() {
+        val barrier = IsoFinishBarrier { cause, saved -> events += "$cause:$saved" }
+        assertTrue(barrier.requiresMicrophone(true))
+        assertEquals(false, barrier.requiresMicrophone(false))
+        barrier.start()
+        barrier.saved(true, true, IsoReason.FOREGROUND_LOST, stopAll = { error("stop") }) { reason, saved ->
+            assertEquals(IsoReason.FOREGROUND_LOST, reason)
+            assertTrue(saved)
+        }
+        assertEquals(false, barrier.requiresMicrophone(true))
+        assertEquals(null, blocked(true, true, barrier.requiresMicrophone(true), false))
+        assertEquals(IsoReason.PERMISSION_LOST, blocked(true, false, barrier.requiresMicrophone(true), false))
+        assertEquals(IsoReason.FOREGROUND_LOST, blocked(false, true, barrier.requiresMicrophone(true), false))
+        barrier.closed(IsoReason.FOREGROUND_LOST, false)
+        assertEquals(listOf("FOREGROUND_LOST:true"), events)
     }
 }

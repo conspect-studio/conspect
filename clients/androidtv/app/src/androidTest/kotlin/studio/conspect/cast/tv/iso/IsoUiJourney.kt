@@ -2,6 +2,8 @@ package studio.conspect.cast.tv.iso
 
 import android.app.Activity
 import android.graphics.Rect
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.os.Bundle
 import android.os.PowerManager
@@ -25,6 +27,7 @@ import studio.conspect.cast.tv.R
 import studio.conspect.cast.tv.iso.library.IsoLibraryActivity
 import studio.conspect.cast.tv.iso.library.duration
 import studio.conspect.cast.tv.iso.store.IsoClipStore
+import studio.conspect.cast.tv.iso.store.PresentationAudit
 import studio.conspect.cast.tv.iso.ui.IsoActivity
 import studio.conspect.cast.tv.link.ShellActivity
 import java.io.File
@@ -142,9 +145,12 @@ internal class IsoUiJourney {
             await(IsoLibraryActivity::class.java) { _, views -> views.has(export) }
             check(store.list().single() == clip)
             val copy = picker.readVerifiedCopy()
+            val audit = PresentationAudit()
             try {
                 stage("decode-copy")
                 check(decode(copy) == decoded)
+                comparePresentation(file, copy, audit)
+                check(audit.snapshot() == media)
             } finally {
                 check(copy.delete())
             }
@@ -166,10 +172,35 @@ internal class IsoUiJourney {
             check(picker.readVerifiedCopy().delete())
             instrumentation.sendStatus(2, Bundle().apply {
                 putString("iso_timing", listOf(sensor.frames, sensorUs, sensor.gaps, sensor.regressions,
-                    media.frames, mediaUs, media.gaps, media.regressions).joinToString(","))
+                    media.frames, mediaUs, media.gaps, media.regressions,
+                    audit.snapshot().frames, audit.minDeltaUs, audit.maxDeltaUs).joinToString(","))
             })
             // The exported copy lives only on the disposable AVD until teardown.
             return decoded
+        }
+    }
+
+    private fun comparePresentation(original: File, copy: File, audit: PresentationAudit) {
+        fun withVideo(file: File, inspect: (MediaExtractor) -> Unit) {
+            val reader = MediaExtractor()
+            try {
+                file.inputStream().use { reader.setDataSource(it.fd) }
+                check(reader.trackCount == 1 && reader.getTrackFormat(0).getString(MediaFormat.KEY_MIME) == "video/avc")
+                reader.selectTrack(0)
+                inspect(reader)
+            } finally {
+                reader.release()
+            }
+        }
+        withVideo(original) { source ->
+            withVideo(copy) { exported ->
+                var more: Boolean
+                do {
+                    audit.compare(source.sampleTime, exported.sampleTime)
+                    more = source.advance()
+                    check(exported.advance() == more)
+                } while (more)
+            }
         }
     }
 

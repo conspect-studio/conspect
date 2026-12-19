@@ -133,16 +133,26 @@ class IsoPhoneTests(unittest.TestCase):
         body = ''.join(event('iso_stage', stage) for stage in stages)
         result = event('iso_result', 'UI_DELETED,false,3456000,720x1280')
         end = 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1'
-        counts = '100,3450000,2,0,98,3420000,3,0'
+        counts = '100,3450000,2,0,98,3420000,3,0,98,30000,100000'
         timing = event('iso_timing', counts)
         good = start + body + timing + result + end
         self.assertEqual(iso.parse_ui_results(good)['stages'], stages)
         self.assertEqual(iso.parse_ui_results(good)['timing'], dict(sensor_frames=100, sensor_span_us=3450000,
                          sensor_gaps=2, sensor_regressions=0, media_frames=98, media_span_us=3420000,
-                         media_gaps=3, media_regressions=0))
+                         media_gaps=3, media_regressions=0, export_samples=98, min_delta_us=30000,
+                         max_delta_us=100000, nominal_span_seconds='97/30'))
+        for media in ('101,3333333,0,0,101,33333,33334', '51,3500000,50,0,51,70000,70000',
+                      '3,3450000,1,0,3,50000,3400000', '2,3450000,1,0,2,3450000,3450000'):
+            valid = good.replace(counts, '100,3450000,2,0,' + media)
+            self.assertEqual(iso.parse_ui_results(valid)['timing']['export_samples'], int(media.split(',')[0]))
+        for invalid in ['97,30000,100000', '98,0,100000', '98,40000,100000', '98,30000,50000',
+                        '98,60000,30000', '98,30000,3000000', '98,30000']:
+            with self.assertRaises(es.Fail):
+                iso.parse_ui_results(good.replace('98,30000,100000', invalid))
         for bad in (good.replace(timing, ''), good.replace(timing, timing * 2), good.replace(counts, counts + ',sensitive'),
                     good.replace('100,', '1,'), good.replace('98,', '0,'), good.replace('3450000', '1'),
-                    good.replace('3420000', '9900000'), good.replace('2,0,', '2,1,'), good.replace('3,0\n', '3,1\n')):
+                    good.replace('3420000', '9900000'), good.replace('2,0,', '2,1,'), good.replace('3,0,', '3,1,'),
+                    good.replace('2,0,', '100,0,'), good.replace('3,0,', '98,0,')):
             with self.assertRaises(es.Fail) as failure:
                 iso.parse_ui_results(bad)
             self.assertNotIn('sensitive', str(failure.exception))

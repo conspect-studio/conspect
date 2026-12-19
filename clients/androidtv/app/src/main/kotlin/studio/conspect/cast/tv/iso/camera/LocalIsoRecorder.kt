@@ -48,7 +48,7 @@ class LocalIsoPreview private constructor(private val camera: CameraRun) {
             onFinished: (IsoReason) -> Unit,
         ): LocalIsoPreview = LocalIsoPreview(
             CameraRun(context.applicationContext, cameraId, null, isForeground, false, preview, null, onStarted) {
-                reason, _, _ -> onFinished(reason)
+                reason, _, _, _ -> onFinished(reason)
             }.apply { begin() },
         )
     }
@@ -90,7 +90,7 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
             onFinished: (IsoResult) -> Unit,
         ): LocalIsoRecorder = LocalIsoRecorder(
             CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, null, onStarted) {
-                reason, finalized, timing -> onFinished(IsoResult(output, reason, finalized).apply { clock = timing })
+                reason, finalized, timing, released -> onFinished(IsoResult(output, reason, finalized, released).apply { clock = timing })
             }.apply { begin() },
         )
 
@@ -109,7 +109,7 @@ class LocalIsoRecorder private constructor(private val camera: CameraRun) {
             live.claim()
             return LocalIsoRecorder(
                 CameraRun(context.applicationContext, cameraId, output, isForeground, microphone, preview, live, onStarted) {
-                    reason, finalized, timing -> onFinished(IsoResult(output, reason, finalized).apply { clock = timing })
+                    reason, finalized, timing, released -> onFinished(IsoResult(output, reason, finalized, released).apply { clock = timing })
                 }.apply { begin() },
             )
         }
@@ -167,7 +167,7 @@ private class CameraRun(
     private val preview: Surface?,
     private val live: LocalLiveVideo?,
     onStarted: () -> Unit,
-    onFinished: (IsoReason, Boolean, SensorClock?) -> Unit,
+    onFinished: (IsoReason, Boolean, SensorClock?, Boolean) -> Unit,
 ) {
     fun begin() {
         // Do not redeem a background or denied action if access changes before dispatch.
@@ -195,12 +195,17 @@ private class CameraRun(
         reportIso(reason, finalized)
         thread.quitSafely()
         val timing = samples.snapshot
-        main.post { onFinished(reason, finalized, timing) }
+        val released = releaseConfirmed()
+        main.post { onFinished(reason, finalized, timing, released) }
     }
+
+    private fun releaseConfirmed(): Boolean = take.releaseConfirmed
 
     private fun reportIso(reason: IsoReason, finalized: Boolean) {
         val callback = isoCallback.getAndSet(null) ?: return
-        val result = IsoResult(checkNotNull(output), reason, finalized).apply { clock = samples.snapshot }
+        val result = IsoResult(checkNotNull(output), reason, finalized, releaseConfirmed()).apply {
+            clock = samples.snapshot
+        }
         main.post { callback(result) }
     }
 
@@ -228,7 +233,7 @@ private class CameraRun(
     private val watch = object : Runnable {
         override fun run() {
             take.checkAccess()
-            if (microphone) capture.pollPeak()
+            if (barrier.requiresMicrophone(microphone)) capture.pollPeak()
             if (live != null && !live.surface.isValid) live.stop()
             if (requested.get() == null) worker.postDelayed(this, 250)
         }
@@ -245,12 +250,13 @@ private class CameraRun(
     }
 
     private fun denied(): IsoReason? = requested.get() ?: try {
+        val needsAudio = barrier.requiresMicrophone(microphone)
         if (preview?.isValid == false) IsoReason.ERROR else blocked(
             isForeground() && context.getSystemService(PowerManager::class.java)?.isInteractive == true &&
                 context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false,
             context.checkSelfPermission(CAMERA) == PERMISSION_GRANTED,
-            microphone,
-            microphone && context.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED,
+            needsAudio,
+            needsAudio && context.checkSelfPermission(RECORD_AUDIO) == PERMISSION_GRANTED,
         )
     } catch (_: Exception) {
         IsoReason.ERROR
@@ -484,17 +490,18 @@ private class CameraRun(
             val media = recorder ?: return
             meter.stop()
             recorder = null
+            take.recorderTransferred()
             barrier.start()
-            Thread({
-                val stopped = runCatching { media.stop() }.isSuccess
-                val released = runCatching { media.release() }.isSuccess
-                worker.post {
-                    val cause = if (stopped && released) IsoReason.STOPPED else IsoReason.ERROR
-                    if (cause == IsoReason.ERROR) request(cause)
-                    reportIso(requested.get() ?: cause, stopped)
-                    barrier.saved(stopped, released)
-                }
-            }, "iso-finalize").start()
+            finalizeRecorder(
+                launch = { job -> Thread(job, "iso-finalize").start() },
+                stop = media::stop,
+                release = media::release,
+                dispatch = { job -> check(worker.post(job)) },
+            ) { stopped, released ->
+                take.recorderFinished(released)
+                barrier.saved(stopped, released, requested.get() ?: IsoReason.STOPPED,
+                    stopAll = { request(IsoReason.ERROR) }, report = ::reportIso)
+            }
         }
 
         fun finishLive() {
@@ -512,9 +519,9 @@ private class CameraRun(
             if (repeating) session?.stopRepeating()
         }
 
-        override fun stop() {
-            if (isoRequested) finalizeOffWorker() else recorder?.stop()
-        }
+        // Ordinary local stops can stall on storage too. The same ownership barrier
+        // keeps the file private and the process gate closed until release completes.
+        override fun stop() = finalizeOffWorker()
 
         override fun release() {
             meter.stop()

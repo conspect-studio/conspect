@@ -57,6 +57,7 @@ internal class IsoController(
     private val record: (IsoStart, () -> Unit, (IsoResult) -> Unit) -> IsoStop,
 ) {
     companion object {
+        private const val STORAGE_TIMEOUT_MS = 3_000L
         private var instance: IsoController? = null
 
         @Synchronized fun get(context: Context): IsoController = instance ?: create(context.applicationContext)
@@ -67,7 +68,7 @@ internal class IsoController(
             return IsoController(
                 openStore = {
                     IsoClipStore(app.noBackupFilesDir, reserveBytes = IsoCapacity.RESERVE) { file, mic ->
-                        IsoClipProbe.inspect(file, mic) != null
+                        IsoClipProbe.inspectForPublication(file, mic) != null
                     }
                 },
                 usableBytes = { app.noBackupFilesDir.usableSpace },
@@ -106,6 +107,8 @@ internal class IsoController(
         var recorder: IsoStop? = null
         var requested: IsoReason? = null
         var lowSpace = false
+        var storageUnavailable = false
+        var checkingSince: Long? = null
         var freeBytes: Long? = null
         var observedAt = 0L
         var disposing = false
@@ -124,7 +127,7 @@ internal class IsoController(
     } else null
 
     fun freshFreeBytes(): Long? = session?.takeIf {
-        state.recording && now() - it.observedAt in 0..3000L
+        state.recording && now() - it.observedAt in 0 until STORAGE_TIMEOUT_MS
     }?.freeBytes
 
     fun observe(listener: (IsoState) -> Unit): () -> Unit {
@@ -203,18 +206,39 @@ internal class IsoController(
         state = state.copy(stopping = true, recording = false, message = "Stopping…")
     }
 
+    private fun storageUnavailable(current: Session) {
+        current.storageUnavailable = true
+        stop()
+    }
+
+    // Keep one main-thread tick independent of the disk queue. Never queue a second
+    // capacity probe behind a stalled one or use its eventual reply to restart capture.
     private fun watch(current: Session) {
         later.execute {
             if (!current.take.enabled()) return@execute
             val observedAt = now()
+            val pending = current.checkingSince
+            if (pending != null) {
+                if (observedAt - pending >= STORAGE_TIMEOUT_MS) storageUnavailable(current)
+                else watch(current)
+                return@execute
+            }
+            current.checkingSince = observedAt
+            watch(current)
             io({ usableBytes() }) { result ->
                 if (!current.take.enabled()) return@io
+                current.checkingSince = null
+                val available = result.getOrNull()
+                if (available == null || now() - observedAt >= STORAGE_TIMEOUT_MS) {
+                    storageUnavailable(current)
+                    return@io
+                }
                 current.observedAt = observedAt
-                current.freeBytes = result.getOrNull()
-                if (result.getOrDefault(0) <= IsoCapacity.STOP_AT) {
+                current.freeBytes = available
+                if (available <= IsoCapacity.STOP_AT) {
                     current.lowSpace = true
                     stop()
-                } else watch(current)
+                }
             }
         }
     }
@@ -228,8 +252,14 @@ internal class IsoController(
         val cancelled = current.requested == IsoReason.CANCELLED || result?.reason == IsoReason.CANCELLED
         io({ clips ->
             val file = reservation.file
+            // Stop success does not establish descriptor release. Leave the pending file
+            // untouched for next-process recovery, unless the user explicitly discarded it.
+            if (!cancelled && result?.releaseConfirmed == false) {
+                return@io failure("Could not finalize local recording")
+            }
             if (cancelled || result == null || file.length() == 0L) {
-                // Only this coordinator owns this exact pending path, and capture is closed.
+                // Only this coordinator owns this exact pending path. Unlinking a cancelled
+                // output prevents its recovery even if a native descriptor is still open.
                 // Never publish a cancelled take, even transiently, before deleting it.
                 check(file.delete() || !file.exists())
                 file.parentFile?.delete()
@@ -238,6 +268,7 @@ internal class IsoController(
             } else {
                 val status = when {
                     current.lowSpace -> IsoClipStore.Status.LOW_SPACE
+                    current.storageUnavailable -> IsoClipStore.Status.INTERRUPTED
                     result.finalized && result.reason == IsoReason.STOPPED &&
                         (current.requested == null || current.requested == IsoReason.STOPPED) -> IsoClipStore.Status.COMPLETE
                     else -> IsoClipStore.Status.INTERRUPTED

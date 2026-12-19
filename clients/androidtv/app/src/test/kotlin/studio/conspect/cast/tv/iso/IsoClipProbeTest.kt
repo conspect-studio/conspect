@@ -5,6 +5,12 @@ import org.junit.Test
 import java.io.File
 
 class IsoClipProbeTest {
+    @Test fun missingInputIsNotConclusiveEvidenceOfCorruption() {
+        val missing = File("unavailable-${java.util.UUID.randomUUID()}.mp4")
+        assertNull(IsoClipProbe.inspect(missing, false))
+        assertThrows(java.io.IOException::class.java) { IsoClipProbe.inspectForPublication(missing, false) }
+    }
+
     private val video = IsoTrack("video/avc", 3_000_000, true, 1920, 1080)
     private val audio = IsoTrack("audio/mp4a-latm", 2_990_000, true)
 

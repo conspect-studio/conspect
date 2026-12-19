@@ -141,6 +141,50 @@ class IsoTakeTest {
         take.end(IsoReason.STOPPED)
         take.closed()
         assertEquals(listOf("release", "close", "ERROR:true"), events.takeLast(3))
+        assertFalse(take.releaseConfirmed)
+        assertFalse(gate.acquire(Any()))
+    }
+
+    @Test fun slowRecorderReleaseKeepsGateAfterCameraClose() {
+        record()
+        take.recorderTransferred()
+        take.end(IsoReason.FOREGROUND_LOST)
+        take.closed()
+        assertFalse(take.releaseConfirmed)
+        assertFalse(gate.acquire(Any()))
+        take.recorderFinished(released = true)
+        assertTrue(take.releaseConfirmed)
+        assertTrue(gate.acquire(Any()))
+    }
+
+    @Test fun confirmedRecorderReleaseStillWaitsForCameraClose() {
+        record()
+        take.recorderTransferred()
+        take.recorderFinished(released = true)
+        take.end(IsoReason.STOPPED)
+        assertFalse(gate.acquire(Any()))
+        take.closed()
+        assertTrue(gate.acquire(Any()))
+    }
+
+    @Test fun failedAsynchronousReleaseQuarantinesEvenAfterCameraClose() {
+        record()
+        take.recorderTransferred()
+        take.end(IsoReason.ERROR)
+        take.closed()
+        take.recorderFinished(released = false)
+        assertFalse(take.releaseConfirmed)
+        assertFalse(gate.acquire(Any()))
+    }
+
+    @Test fun delayedRecorderCannotUndoCameraTimeoutQuarantine() {
+        record()
+        take.recorderTransferred()
+        take.end(IsoReason.STOPPED)
+        deadlines.toList().forEach { it() }
+        take.recorderFinished(released = true)
+        take.closed()
+        assertFalse(gate.acquire(Any()))
     }
 
     @Test fun missingCloseCallbackQuarantinesCameraAndDoesNotDiscardFinalizedClip() {

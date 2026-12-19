@@ -9,6 +9,23 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 
 class IsoTimingTest {
+    @Test fun exportAuditChecksEveryPtsEvenBeyondTheSidecarPrefix() {
+        val original = List(5000) { it * 66_667L }
+        val copy = original.toMutableList()
+        copy[4000]++
+        fun scan(values: List<Long>) = MediaTimeline().apply { values.forEach(::sample) }.snapshot()
+        assertEquals(scan(original), scan(copy)) // same summary and first 32 anomalies
+        val audit = PresentationAudit()
+        original.forEach { audit.compare(it, it) }
+        assertEquals(scan(original), audit.snapshot())
+        assertEquals(66_667L, audit.minDeltaUs)
+        assertEquals(66_667L, audit.maxDeltaUs)
+        assertThrows(IllegalStateException::class.java) {
+            val changed = PresentationAudit()
+            original.indices.forEach { changed.compare(original[it], copy[it]) }
+        }
+    }
+
     @get:Rule val tmp = TemporaryFolder()
     private fun store() = IsoClipStore(tmp.root, reserveBytes = 0) { _, _ -> true }
     private val sensor = SensorClock(false, 91, 92, 2, 0, 0, 100, 110)
