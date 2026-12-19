@@ -361,11 +361,13 @@ private class CameraRun(
         private fun prepareRecorder(output: File): Surface {
             val media = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
             recorder = media
-            media.setOnErrorListener { _, _, _ -> request(IsoReason.ERROR) }
+            media.setOnErrorListener { _, what, _ ->
+                barrier.recorderFault(what == MediaRecorder.MEDIA_ERROR_SERVER_DIED) { request(IsoReason.ERROR) }
+            }
             media.setOnInfoListener { _, what, _ ->
                 if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED ||
                     what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED
-                ) request(IsoReason.ERROR)
+                ) barrier.recorderFault { request(IsoReason.ERROR) }
             }
             if (microphone) media.setAudioSource(MediaRecorder.AudioSource.MIC)
             media.setVideoSource(MediaRecorder.VideoSource.SURFACE)

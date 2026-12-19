@@ -120,6 +120,47 @@ class IsoHandoffTest {
         assertEquals(listOf("stop-all", "file:ERROR:true", "session:ERROR:true"), events)
     }
 
+    @Test fun recorderLimitWhileDrainingCannotRetireTheIndependentVideoSinkOrClaimSuccess() {
+        val barrier = IsoFinishBarrier { cause, saved -> events += "session:$cause:$saved" }
+        barrier.start()
+        barrier.recorderFault { error("unexpected stop") }
+        assertTrue(barrier.requiresMicrophone(true))
+        barrier.saved(true, true, stopAll = { error("unexpected stop") }) { cause, saved ->
+            events += "file:$cause:$saved"
+        }
+        assertEquals(listOf("file:ERROR:true"), events)
+        assertFalse(barrier.requiresMicrophone(true))
+        barrier.closed(IsoReason.STOPPED, false)
+        assertEquals(listOf("file:ERROR:true", "session:ERROR:true"), events)
+    }
+
+    @Test fun staleRecorderCallbackAfterReleaseCannotChangeTheResultOrCloseVideo() {
+        val barrier = IsoFinishBarrier { cause, saved -> events += "$cause:$saved" }
+        barrier.start()
+        barrier.saved(true, true)
+        barrier.recorderFault { error("stale stop") }
+        barrier.closed(IsoReason.STOPPED, true)
+        assertEquals(listOf("STOPPED:true"), events)
+    }
+
+    @Test fun recorderFailureRacingStopIsNotHiddenByFirstRequestWinning() {
+        val barrier = IsoFinishBarrier { cause, saved -> events += "$cause:$saved" }
+        barrier.recorderFault { events += "stop" }
+        barrier.start()
+        barrier.closed(IsoReason.STOPPED, true)
+        barrier.saved(true, true)
+        assertEquals(listOf("stop", "ERROR:true"), events)
+    }
+
+    @Test fun serviceDeathWhileDrainingStillStopsEverything() {
+        val barrier = IsoFinishBarrier { cause, saved -> events += "$cause:$saved" }
+        barrier.start()
+        barrier.recorderFault(serverDied = true) { events += "stop" }
+        barrier.saved(true, true)
+        barrier.closed(IsoReason.STOPPED, true)
+        assertEquals(listOf("stop", "ERROR:true"), events)
+    }
+
     @Test fun onlyConfirmedReleaseEndsIsoMicrophoneChecks() {
         val barrier = IsoFinishBarrier { cause, saved -> events += "$cause:$saved" }
         assertTrue(barrier.requiresMicrophone(true))
