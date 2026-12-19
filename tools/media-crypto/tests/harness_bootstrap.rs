@@ -152,11 +152,22 @@ fn funded_expiry_books_a_short_and_expects_only_credit_refusal() {
             calls: Mutex::new(Vec::new()),
             wrong,
         };
+        let start = std::time::Instant::now();
         client.book(&t).unwrap();
+        let end = std::time::Instant::now();
+        let a = client.extension_due(0).unwrap();
+        let b = client.extension_due(1).unwrap();
+        assert!((start..=end).contains(&(a - std::time::Duration::from_secs(3))));
+        assert!((start..=end).contains(&(b - std::time::Duration::from_secs(21))));
         assert_eq!(t.calls.lock().unwrap()[0]["durationMs"], 10000);
         assert_eq!(t.calls.lock().unwrap()[1]["durationMs"], 60000);
         assert_eq!(client.extend_booking(&t, 0, 1).is_err(), wrong);
+        let response_floor = std::time::Instant::now();
         client.extend_booking(&t, 1, 1).unwrap();
+        assert!(
+            client.extension_due(1).unwrap() >= response_floor + std::time::Duration::from_secs(21)
+        );
+        assert_eq!(client.extension_due(0).unwrap(), a);
     }
 }
 
@@ -230,7 +241,7 @@ fn standard_profile_requests_are_bit_for_bit_unchanged() {
                 r#"https://[::1]/v0/organisations/org_b/exchange/bookings/bk:org_b:engine-N-1/extend {"extraDurationMs":20000,"reference":"native-extend-N-1-1"}"#,
             ]
         );
-        // The standard first extension stays 15 s out, not the funded 3 s.
+        // Neither standard booking may use the funded A refusal timer.
         assert!(
             client.extension_due(0).unwrap()
                 > std::time::Instant::now() + std::time::Duration::from_secs(14)
