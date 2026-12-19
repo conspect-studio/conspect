@@ -15,7 +15,7 @@ pub struct IndexLimits {
     pub max_events: usize,
     /// Maximum candidate positions before deduplication, including the sentinel.
     pub max_change_points: usize,
-    /// Maximum estimated bytes including event data, winner table and point scratch.
+    /// Maximum estimated bytes including events, segments, point and tree scratch.
     pub max_bytes: usize,
 }
 impl Default for IndexLimits {
@@ -111,34 +111,30 @@ impl SourceEventIndex {
                 limit: "change_points",
             });
         }
+        // One leaf per event and one internal rank per sibling pair. Tracker
+        // iteration is key-ordered, so a smaller leaf breaks ties by key.
+        let leaves = count
+            .checked_next_power_of_two()
+            .ok_or(IndexBuildError::InvalidBounds)?;
+        let nodes = leaves
+            .checked_mul(2)
+            .ok_or(IndexBuildError::InvalidBounds)?;
+        let scratch = nodes
+            .checked_mul(size_of::<Rank>())
+            .ok_or(IndexBuildError::InvalidBounds)?;
         let point_bytes = candidates
-            .checked_mul(size_of::<i64>() + size_of::<(i64, Option<usize>)>())
+            .checked_mul(size_of::<(i64, usize)>() + size_of::<(i64, Option<usize>)>())
             .ok_or(IndexBuildError::InvalidBounds)?;
         if bytes
             .checked_add(point_bytes)
+            .and_then(|n| n.checked_add(scratch))
             .is_none_or(|n| n > limits.max_bytes)
         {
             return Err(IndexBuildError::CapacityExceeded { limit: "bytes" });
         }
         let mut events = Vec::with_capacity(count);
-        let mut points = Vec::with_capacity(candidates);
-        points.push(i64::MIN);
-        for event in matching() {
-            points.extend(transitions(event));
-            events.push(event.clone());
-        }
-        points.sort_unstable();
-        points.dedup();
-        let mut segments = Vec::with_capacity(points.len());
-        for position in points {
-            let winner = choose(&events, source_id, epoch, position);
-            if segments
-                .last()
-                .is_none_or(|&(_, previous)| previous != winner)
-            {
-                segments.push((position, winner));
-            }
-        }
+        events.extend(matching().cloned());
+        let segments = sweep(&events, source_id, epoch, candidates, leaves, nodes);
         Ok(Self {
             source_id: source_id.to_owned(),
             epoch,
@@ -229,31 +225,91 @@ fn event_owned_bytes(event: &SourceEvent) -> usize {
             .sum::<usize>()
 }
 
-fn choose(events: &[SourceEvent], source: &str, epoch: u64, position: i64) -> Option<usize> {
-    let clock = PresentationClock::Fresh {
+type Rank = (u8, i64, usize);
+const NONE: Rank = (u8::MAX, 0, usize::MAX);
+
+// Leaves are [leaves, 2 * leaves); all point indices come from events.
+// Every parent >= 1 has both children strictly below the checked node count.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "checked complete binary tree bounds above; chunk_by groups are nonempty"
+)]
+fn sweep(
+    events: &[SourceEvent],
+    source: &str,
+    epoch: u64,
+    candidates: usize,
+    leaves: usize,
+    nodes: usize,
+) -> Vec<(i64, Option<usize>)> {
+    let mut tree = vec![NONE; nodes];
+    let mut points = Vec::with_capacity(candidates);
+    let mut clock = PresentationClock::Fresh {
         source_id: source.to_owned(),
         epoch,
-        position_ns: position,
+        position_ns: i64::MIN,
     };
-    events
-        .iter()
-        .enumerate()
-        .filter_map(|(i, event)| priority(event, &clock).map(|p| (p, &event.key, i)))
-        .min_by(|(pa, ka, _), (pb, kb, _)| pa.cmp(pb).then_with(|| ka.cmp(kb)))
-        .map(|(_, _, i)| i)
+    for (i, event) in events.iter().enumerate() {
+        tree[leaves + i] = rank(event, &clock, i);
+        points.extend(
+            transitions(event)
+                .filter(|&p| p != i64::MIN)
+                .map(|p| (p, i)),
+        );
+    }
+    for parent in (1..leaves).rev() {
+        tree[parent] = tree[parent * 2].min(tree[parent * 2 + 1]);
+    }
+    let winner = |r: Rank| (r != NONE).then_some(r.2);
+    let mut segments = Vec::with_capacity(candidates);
+    segments.push((i64::MIN, winner(tree[1])));
+    points.sort_unstable();
+    points.dedup();
+    // A position can end one event and start another. Publish only after
+    // every leaf changing at this exact timestamp has been refreshed.
+    for group in points.chunk_by(|a, b| a.0 == b.0) {
+        let position = group[0].0;
+        if let PresentationClock::Fresh { position_ns, .. } = &mut clock {
+            *position_ns = position;
+        }
+        for &(_, i) in group {
+            let mut node = leaves + i;
+            tree[node] = rank(&events[i], &clock, i);
+            while node > 1 {
+                node /= 2;
+                let updated = tree[node * 2].min(tree[node * 2 + 1]);
+                if tree[node] == updated {
+                    break;
+                }
+                tree[node] = updated;
+            }
+        }
+        let next = winner(tree[1]);
+        if segments
+            .last()
+            .is_none_or(|&(_, previous)| previous != next)
+        {
+            segments.push((position, next));
+        }
+    }
+    segments
 }
-fn priority(event: &SourceEvent, clock: &PresentationClock) -> Option<(u8, u64)> {
+
+fn rank(event: &SourceEvent, clock: &PresentationClock, i: usize) -> Rank {
+    priority(event, clock).map_or(NONE, |(kind, start)| (kind, start, i))
+}
+
+fn priority(event: &SourceEvent, clock: &PresentationClock) -> Option<(u8, i64)> {
     match event.project(clock).lifecycle {
         EventLifecycle::Active => Some((0, 0)),
         EventLifecycle::Announced => {
-            let PresentationClock::Fresh { position_ns, .. } = clock else {
-                return None;
-            };
+            // All announced starts lie in the future. Absolute start order
+            // equals distance order without refreshing unchanged leaves.
             event.observations().find_map(|o| match o.boundary {
                 EventBoundary::Start {
                     pts_ns: Some(start),
                     ..
-                } => Some((1, start.abs_diff(*position_ns))),
+                } => Some((1, start)),
                 _ => None,
             })
         }
