@@ -2819,6 +2819,204 @@ mod tests {
         }
     }
 
+    // FFmpeg's own HLS muxer supplies the ciphertext and sequence IVs. Decode
+    // the original local playlist independently as the timestamp reference.
+    fn encrypted_ts_fixture(dir: &std::path::Path) {
+        std::fs::write(dir.join("test.key"), [7; 16]).unwrap();
+        std::fs::write(dir.join("keyinfo"), "test.key\ntest.key\n").unwrap();
+        let result = std::process::Command::new("ffmpeg")
+            .current_dir(dir)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=96x64:r=25",
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000",
+                "-t",
+                "3",
+            ])
+            .args([
+                "-threads",
+                "1",
+                "-c:v",
+                "mpeg2video",
+                "-bf",
+                "0",
+                "-g",
+                "25",
+                "-sc_threshold",
+                "1000000000",
+            ])
+            .args([
+                "-c:a",
+                "mp2",
+                "-b:a",
+                "128k",
+                "-f",
+                "hls",
+                "-start_number",
+                "41",
+                "-hls_time",
+                "1",
+            ])
+            .args([
+                "-hls_key_info_file",
+                "keyinfo",
+                "-hls_segment_filename",
+                "%d.ts",
+                "index.m3u8",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    fn decoded_pts(path: &std::path::Path, stream: &str) -> Vec<i64> {
+        let mut probe = std::process::Command::new("ffprobe");
+        if path.extension().is_some_and(|ext| ext == "m3u8") {
+            probe.args([
+                "-allowed_extensions",
+                "ts,key",
+                "-protocol_whitelist",
+                "file,crypto",
+            ]);
+        }
+        let result = probe
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                stream,
+                "-show_frames",
+                "-show_entries",
+                "frame=best_effort_timestamp",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let frames: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        frames["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["best_effort_timestamp"].as_i64().unwrap())
+            .collect()
+    }
+
+    fn read_window(local: &str, dest: &std::path::Path) {
+        let agent = agent();
+        let list = agent
+            .get(local)
+            .call()
+            .unwrap()
+            .into_body()
+            .read_to_string()
+            .unwrap();
+        assert!(!list.contains("#EXT-X-KEY"));
+        assert_eq!(list.matches("#EXTINF:").count(), 3);
+        let base = url::Url::parse(local).unwrap();
+        let mut file = std::fs::File::create(dest).unwrap();
+        for path in list.lines().filter(|s| !s.starts_with('#')) {
+            let url = base.join(path).unwrap();
+            assert_eq!(url.origin(), base.origin());
+            let bytes = agent
+                .get(url.as_str())
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_vec()
+                .unwrap();
+            assert_eq!(bytes.len() % 188, 0);
+            file.write_all(&bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn shared_encrypted_transport_keeps_decoded_audio_and_video_on_one_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        encrypted_ts_fixture(root);
+        let playlist = std::fs::read_to_string(root.join("index.m3u8")).unwrap();
+        assert!(playlist.contains("METHOD=AES-128"));
+        let live = playlist.replace("#EXT-X-ENDLIST", "");
+        let segments = [41, 42, 43].map(|n| std::fs::read(root.join(format!("{n}.ts"))).unwrap());
+        let hits = Arc::new(Mutex::new([0; 3]));
+        let seen = Arc::clone(&hits);
+        let (port, _) = scripted_path(move |_, path| {
+            let body: &[u8] = match path {
+                "/index.m3u8" => live.as_bytes(),
+                "/test.key" => &[7; 16],
+                _ => {
+                    let Some(i) = ["/41.ts", "/42.ts", "/43.ts"]
+                        .iter()
+                        .position(|p| *p == path)
+                    else {
+                        return reply("HTTP/1.1 404 Not Found", &[]);
+                    };
+                    seen.lock().unwrap()[i] += 1;
+                    &segments[i]
+                }
+            };
+            reply("HTTP/1.1 200 OK", body)
+        });
+        let id = "shared-decoded-ts";
+        let generation = begin_generation(id);
+        let fetcher = HlsFetcher::start(
+            id,
+            &format!("http://[::1]:{port}/index.m3u8"),
+            &RequestHeaders::default(),
+            &AtomicBool::new(false),
+            generation,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fetcher.shared.segment(2).is_none() {
+            assert!(Instant::now() < deadline, "missing encrypted segment");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let audio = shared_url(id, generation).unwrap();
+        let a = root.join("audio.ts");
+        let v = root.join("video.ts");
+        read_window(&audio, &a);
+        read_window(fetcher.local_url(), &v);
+        assert_eq!(*hits.lock().unwrap(), [1; 3]);
+        let audio = decoded_pts(&a, "a:0");
+        let video = decoded_pts(&v, "v:0");
+        let reference = root.join("index.m3u8");
+        assert_eq!(audio, decoded_pts(&reference, "a:0"));
+        assert_eq!(video, decoded_pts(&reference, "v:0"));
+        // 90 kHz MPEG-TS clock: 25 fps and 1152 samples per 48 kHz MP2 frame.
+        assert_eq!(video.len(), 75);
+        assert_eq!(audio.len(), 125);
+        assert!(video.windows(2).all(|w| w[1] - w[0] == 3600));
+        assert!(audio.windows(2).all(|w| w[1] - w[0] == 2160));
+        for pts in video {
+            assert!(
+                audio.iter().any(|t| t.abs_diff(pts) <= 2160),
+                "no audio within one MP2 frame of {pts}"
+            );
+        }
+    }
+
     /// bbc-news gzips its playlists even to clients that did not ask.
     #[test]
     fn a_gzipped_playlist_is_decoded() {
