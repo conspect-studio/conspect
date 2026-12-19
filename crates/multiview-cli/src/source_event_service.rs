@@ -16,6 +16,7 @@ use multiview_core::source_event::{
     EventOrigin, ObservationOutcome, SourceEvent, SourceEventObservation, SourceEventTracker,
     TrackerDiagnostics, TrackerLimits,
 };
+use multiview_core::source_event_index::{IndexLimits, SourceEventIndex};
 use multiview_framestore::SwapCell;
 use std::{
     collections::BTreeMap,
@@ -47,6 +48,56 @@ impl Default for ServiceLimits {
         }
     }
 }
+/// One copy of the evidence for both off-clock history and indexed visuals.
+#[derive(Debug, Clone)]
+pub struct PublishedEvents(EventStorage);
+
+#[derive(Debug, Clone)]
+enum EventStorage {
+    Indexed(SourceEventIndex),
+    HistoryOnly(Vec<SourceEvent>),
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static HISTORY_ACCESSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+impl std::ops::Deref for PublishedEvents {
+    type Target = [SourceEvent];
+    fn deref(&self) -> &Self::Target {
+        #[cfg(test)]
+        HISTORY_ACCESSES.set(HISTORY_ACCESSES.get() + 1);
+        match &self.0 {
+            EventStorage::Indexed(index) => index.events(),
+            EventStorage::HistoryOnly(events) => events,
+        }
+    }
+}
+
+impl PublishedEvents {
+    fn build(tracker: &SourceEventTracker, source: &str, epoch: u64) -> Self {
+        Self(
+            match SourceEventIndex::build(tracker, source, epoch, IndexLimits::default()) {
+                Ok(index) => EventStorage::Indexed(index),
+                // Visual budget refusal is not evidence loss. Do not fall back to a
+                // presentation-time scan or reuse the previous revision's winner.
+                Err(_) => EventStorage::HistoryOnly(tracker.events().cloned().collect()),
+            },
+        )
+    }
+
+    pub(crate) fn select(
+        &self,
+        source: &str,
+        epoch: u64,
+        position_ns: i64,
+    ) -> Option<&SourceEvent> {
+        match &self.0 {
+            EventStorage::Indexed(index) => Some(index.select(source, epoch, position_ns)?.event()),
+            EventStorage::HistoryOnly(_) => None,
+        }
+    }
+}
+
 /// Immutable evidence, not projected against a receipt-time clock.
 #[derive(Debug, Clone)]
 pub struct SourceEventSnapshot {
@@ -55,7 +106,7 @@ pub struct SourceEventSnapshot {
     /// Monotonic service epoch, distinct from frame lifecycle/mapping identity.
     pub epoch: u64,
     /// Bounded retained events; project using the actual presented frame clock.
-    pub events: Vec<SourceEvent>,
+    pub events: PublishedEvents,
     /// Tracker rejection/retention counters.
     pub diagnostics: TrackerDiagnostics,
     /// Latched until replacement: lost or invalid evidence must fail closed.
@@ -494,7 +545,7 @@ impl RegistrationController {
             snapshot: SwapCell::new(Arc::new(SourceEventSnapshot {
                 source_id: source.into(),
                 epoch,
-                events: Vec::new(),
+                events: PublishedEvents(EventStorage::HistoryOnly(Vec::new())),
                 diagnostics: TrackerDiagnostics::default(),
                 degraded: false,
                 queue_overflow: 0,
@@ -559,7 +610,7 @@ fn run(
         let snapshot = Arc::new(SourceEventSnapshot {
             source_id: g.source.clone(),
             epoch: g.epoch,
-            events: tracker.events().cloned().collect(),
+            events: PublishedEvents::build(tracker, &g.source, g.epoch),
             diagnostics: *tracker.diagnostics(),
             degraded: g.degraded.load(Ordering::Acquire),
             queue_overflow: g.overflow.load(Ordering::Acquire),
@@ -833,6 +884,38 @@ mod source_event_stress {
         }
     }
 
+    #[test]
+    fn visual_capacity_refusal_keeps_history_but_never_scans_or_reuses_a_winner() {
+        let mut tracker = SourceEventTracker::new(TrackerLimits {
+            max_events: EVENTS + 1,
+            ..TrackerLimits::default()
+        });
+        for i in 0..EVENTS {
+            assert_eq!(tracker.observe(cue("s", 1, i)), ObservationOutcome::Applied);
+        }
+        let original = PublishedEvents::build(&tracker, "s", 1);
+        assert!(std::ptr::eq(
+            original.select("s", 1, 0).unwrap(),
+            original.first().unwrap()
+        ));
+        assert!(original.select("s", 2, 0).is_none());
+        assert_eq!(
+            tracker.observe(cue("s", 1, EVENTS)),
+            ObservationOutcome::Applied
+        );
+        let refused = PublishedEvents::build(&tracker, "s", 1);
+        assert_eq!(refused.len(), EVENTS + 1);
+        HISTORY_ACCESSES.set(0);
+        for position in (0..10_000).rev() {
+            assert!(refused.select("s", 1, position).is_none());
+            assert_eq!(
+                original.select("s", 1, position).unwrap().key.event_id,
+                "cue-000"
+            );
+        }
+        assert_eq!(HISTORY_ACCESSES.get(), 0);
+    }
+
     /// A bounded watchdog catches deadlocks, not performance regressions. No sleeps
     /// or polling: publication and flood interleavings use explicit barriers.
     #[test]
@@ -968,7 +1051,7 @@ mod source_event_stress {
             p.generation.snapshot.store(Arc::new(SourceEventSnapshot {
                 source_id: p.generation.source.clone(),
                 epoch: p.generation.epoch,
-                events: tracker.events().cloned().collect(),
+                events: PublishedEvents::build(&tracker, &p.generation.source, p.generation.epoch),
                 diagnostics: *tracker.diagnostics(),
                 degraded: false,
                 queue_overflow: 0,

@@ -161,14 +161,9 @@ impl RuntimeReader {
                         uncertain_hold_ns: 0,
                     },
                 };
-                // Rank borrowed events with scalar keys, then allocate one visual row.
                 read.events
-                    .iter()
-                    .filter_map(|event| {
-                        event_priority(event, &clock).map(|priority| (priority, event))
-                    })
-                    .min_by(|(a, ea), (b, eb)| a.cmp(b).then_with(|| ea.key.cmp(&eb.key)))
-                    .and_then(|(_, event)| {
+                    .select(id, read.epoch, frame.pts.as_nanos())
+                    .and_then(|event| {
                         project_event_overlay(
                             event,
                             &clock,
@@ -351,6 +346,7 @@ impl SourceEventTestInjector for RuntimeReader {
         }
     }
 }
+#[cfg(test)]
 fn event_priority(
     event: &multiview_core::source_event::SourceEvent,
     clock: &PresentationClock,
@@ -1024,6 +1020,41 @@ mod tests {
             std::thread::yield_now();
         }
     }
+    fn check_index(
+        reader: &RuntimeReader,
+        selected: &HashMap<String, SourceFrameTime>,
+    ) -> Arc<crate::source_event_service::SourceEventSnapshot> {
+        use crate::source_event_service::HISTORY_ACCESSES;
+        HISTORY_ACCESSES.set(0);
+        assert_eq!(reader.sample(selected)["s"].key.event_id, "b-active");
+        assert_eq!(
+            HISTORY_ACCESSES.get(),
+            0,
+            "visual lookup accessed the history slice"
+        );
+        let evidence = reader.registry.snapshot("s").expect("snapshot").evidence;
+        for position_ns in [100, 1000, i64::MAX, -1, i64::MIN, 0] {
+            let clock = PresentationClock::Fresh {
+                source_id: "s".into(),
+                epoch: evidence.epoch,
+                position_ns,
+            };
+            let winner = evidence
+                .events
+                .iter()
+                .filter_map(|event| event_priority(event, &clock).map(|rank| (rank, &event.key)))
+                .min();
+            assert_eq!(
+                evidence
+                    .events
+                    .select("s", evidence.epoch, position_ns)
+                    .map(|e| &e.key),
+                winner.map(|(_, key)| key)
+            );
+        }
+        evidence
+    }
+
     #[test]
     fn runtime_history_priority_assets_and_unavailable_timers() {
         use multiview_core::source_event::{
@@ -1086,8 +1117,7 @@ mod tests {
                 event_clock: Some(context.clock),
             },
         )]);
-        assert_eq!(reader.sample(&selected)["s"].key.event_id, "b-active");
-        let evidence = reader.registry.snapshot("s").expect("snapshot").evidence;
+        let evidence = check_index(&reader, &selected);
         assert!(Arc::ptr_eq(
             &reader.sampled.load()["s"].evidence.evidence,
             &evidence
