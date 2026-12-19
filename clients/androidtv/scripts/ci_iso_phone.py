@@ -178,12 +178,14 @@ REVERSE_STAGES = ['reverse-open', 'reverse-both', 'reverse-finalize', 'reverse-d
                   'reverse-stop', 'reverse-closed']
 
 
-def parse_reverse_results(output: str) -> dict:
+def parse_reverse_results(output: str, *, iso_mic: bool = False) -> dict:
+    expected = (['reverse-open', 'reverse-both', 'reverse-mic-active', 'reverse-finalize', 'reverse-decode',
+                 'reverse-mic-idle', 'reverse-live', 'reverse-stop', 'reverse-closed'] if iso_mic else REVERSE_STAGES)
     stages = re.findall(r'^INSTRUMENTATION_STATUS: iso_stage=([^\r\n]*)', output, re.M)
     try:
-        if stages != REVERSE_STAGES:
+        if stages != expected:
             raise cc.fail('missing or out-of-order reverse steps')
-        take, = parse_takes(output, False, ['ISO_FIRST'], len(stages) + 1)
+        take, = parse_takes(output, iso_mic, ['ISO_MIC_FIRST' if iso_mic else 'ISO_FIRST'], len(stages) + 1)
         records = re.findall(r'^INSTRUMENTATION_STATUS: iso_reverse=([^\r\n]*)', output, re.M)
         if len(records) != 1 or not re.fullmatch(r'(?:[0-9]{1,10},){4}stable,closed', records[0]):
             raise cc.fail('missing reverse counters or shutdown checks')
@@ -191,18 +193,21 @@ def parse_reverse_results(output: str) -> dict:
         if both < 10 or live < 20 or min(sensor_us, elapsed_us) < 3_000_000:
             raise cc.fail('insufficient sustained live-only frames')
     except es.Fail as exc:
-        last = next((stage for stage in reversed(stages) if stage in REVERSE_STAGES), 'preflight')
+        last = next((stage for stage in reversed(stages) if stage in expected), 'preflight')
         raise cc.fail(f'ISO reverse failed at {last}: {exc}') from None
     return dict(stages=stages, take=take, both_frames=both, live_only_frames=live, sensor_span_us=sensor_us,
                 elapsed_span_us=elapsed_us, unchanged_bytes=True, acceptance_closed=True)
 
 
-def instrument_reverse(device: cs.OwnedDevice) -> dict:
-    grant_camera(device)
+def instrument_reverse(device: cs.OwnedDevice, *, iso_mic: bool = False) -> dict:
+    # The virtual-mic lane already granted both permissions for the standalone take.
+    if not iso_mic:
+        grant_camera(device)
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
-                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoReverse', 'stop-iso-first',
+                          '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'virtual-mic' if iso_mic else 'off',
+                          '-e', 'isoReverse', 'stop-mic-iso-first' if iso_mic else 'stop-iso-first',
                           f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=240)
-    return parse_reverse_results(output)
+    return parse_reverse_results(output, iso_mic=iso_mic)
 
 
 def grant_camera(device: cs.OwnedDevice) -> None:
@@ -323,6 +328,8 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
             result['offline_key'] = key
             result['ui'] = instrument_ui(device)
             result['screen_off'] = instrument_screen_off(device)
+        else:
+            result['mic_iso_first'] = instrument_reverse(device, iso_mic=True)
         return result
     finally:
         cs.stop_owned(emulator, server)

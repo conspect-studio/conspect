@@ -52,6 +52,16 @@ class IsoPhoneTests(unittest.TestCase):
         for key, value in [('isoCamera', 'synthetic-ci-avd'), ('isoAudio', 'off'), ('isoReverse', 'stop-iso-first')]:
             self.assertEqual(calls[-1][calls[-1].index(key) + 1], value)
 
+    def test_mic_reverse_requires_distinct_arguments_and_never_grants_permissions(self):
+        device = Mock()
+        with patch.object(iso, 'parse_reverse_results') as parse:
+            iso.instrument_reverse(device, iso_mic=True)
+        device.shell.assert_called_once()
+        args = device.shell.call_args.args
+        self.assertEqual(args[args.index('isoAudio') + 1], 'virtual-mic')
+        self.assertEqual(args[args.index('isoReverse') + 1], 'stop-mic-iso-first')
+        parse.assert_called_once_with(device.shell.return_value, iso_mic=True)
+
     def test_reverse_needs_advancing_frames_stable_clip_and_closed_gate(self):
         def event(field, value):
             return f'INSTRUMENTATION_STATUS: {field}={value}\nINSTRUMENTATION_STATUS_CODE: 2\n'
@@ -62,6 +72,16 @@ class IsoPhoneTests(unittest.TestCase):
         good = (prefix + event('iso_reverse', counters) + event('iso_result', 'ISO_FIRST,false,4100000,1280x720')
                 + 'INSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         self.assertEqual(iso.parse_reverse_results(good)['live_only_frames'], 81)
+        mic = good.replace('ISO_FIRST,false', 'ISO_MIC_FIRST,true').replace(
+            event('iso_stage', 'reverse-finalize'), event('iso_stage', 'reverse-mic-active') + event('iso_stage', 'reverse-finalize')).replace(
+            event('iso_stage', 'reverse-live'), event('iso_stage', 'reverse-mic-idle') + event('iso_stage', 'reverse-live'))
+        self.assertTrue(iso.parse_reverse_results(mic, iso_mic=True)['take']['aac'])
+        with self.assertRaises(es.Fail):
+            iso.parse_reverse_results(mic)
+        for bad in (good, mic.replace('true', 'false'), mic.replace('reverse-mic-active', 'reverse-mic-idle'),
+                    mic.replace('reverse-mic-idle', 'reverse-live'), mic.replace('ISO_MIC_FIRST', 'ISO_FIRST')):
+            with self.assertRaises(es.Fail):
+                iso.parse_reverse_results(bad, iso_mic=True)
         for old, new in [('25,81', '0,81'), ('25,81', '25,1'), ('3200000', '0'), ('3300000', '999'),
                          ('stable', 'changed'), ('closed', 'open'), ('ISO_FIRST', 'STOPPED'), ('false', 'true'),
                          ('reverse-finalize', 'unexpected'), ('CODE: 0', 'CODE: -3'), (counters, 'sensitive')]:
