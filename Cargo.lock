@@ -4126,6 +4126,7 @@ dependencies = [
 name = "multiview-core"
 version = "0.1.4"
 dependencies = [
+ "allocation-counter",
  "proptest",
  "serde",
  "serde_json",
