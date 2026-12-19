@@ -1,6 +1,8 @@
 package studio.conspect.cast.tv.iso
 
 import android.media.Image
+import android.media.AudioManager
+import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
@@ -15,7 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /** Reverse order: decode the finalized private clip while the original camera still feeds the YUV consumer. */
-internal class IsoReverseProof {
+internal class IsoReverseProof(private val isoMic: Boolean) {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val callbacks = AtomicInteger()
     private val both = AtomicInteger()
@@ -65,7 +67,18 @@ internal class IsoReverseProof {
 
     private fun stage(name: String) = instrumentation.sendStatus(2, Bundle().apply { putString("iso_stage", name) })
 
+    // Disposable API 36 AVD only. No host sound, samples, session IDs or device names.
+    private fun checkMic(active: Boolean) {
+        if (!isoMic) return
+        val audio = checkNotNull(instrumentation.targetContext.getSystemService(AudioManager::class.java))
+        val configs = audio.activeRecordingConfigurations
+        if (active) check(configs.single().clientAudioSource == MediaRecorder.AudioSource.MIC)
+        else check(configs.isEmpty())
+    }
+
     fun stopIso(recorder: LocalIsoRecorder, file: File, decode: (File) -> String) {
+        checkMic(true)
+        if (isoMic) stage("reverse-mic-active")
         stage("reverse-finalize")
         val ready = CountDownLatch(1)
         val result = AtomicReference<IsoResult>()
@@ -79,13 +92,16 @@ internal class IsoReverseProof {
         }
         check(requested && ready.await(30, SECONDS))
         val final = result.get()
-        check(final.reason == IsoReason.STOPPED && final.finalized && final.output == file)
+        check(final.reason == IsoReason.STOPPED && final.finalized && final.releaseConfirmed && final.output == file)
         stage("reverse-decode")
         original = digest(file)
         decoded = decode(file)
+        checkMic(false)
+        if (isoMic) stage("reverse-mic-idle")
         stage("reverse-live")
         measuring = true
         check(sustained.await(15, SECONDS))
+        checkMic(false)
         check(original.contentEquals(digest(file)))
         stage("reverse-stop")
     }
