@@ -121,7 +121,7 @@ fn funded_expiry_books_a_short_and_expects_only_credit_refusal() {
                         .unwrap()
                         .as_millis() as u64;
                     let duration = body["durationMs"].as_u64().unwrap();
-                    // The real 201 DTO: snake_case Unix-ms integers, no camelCase alias.
+                    // Initial booking 201 uses snake_case, unlike extension 201.
                     json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+duration})
                 })
             } else if org == "org_a" {
@@ -136,7 +136,7 @@ fn funded_expiry_books_a_short_and_expects_only_credit_refusal() {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
                     .as_millis() as u64;
-                (201, json!({"expires_at":wall + 80000}))
+                (201, json!({"expiresAt":wall + 80000}))
             };
             Ok(AuthorityHttpResponse {
                 status,
@@ -199,7 +199,7 @@ fn standard_profile_requests_are_bit_for_bit_unchanged() {
             let reply = if r.url.ends_with("/bookings") {
                 json!({"id":format!("bk:{org}:{}",body["reference"].as_str().unwrap()),"created_at":wall,"expires_at":wall+60000})
             } else {
-                json!({"expires_at":wall+80000})
+                json!({"expiresAt":wall+80000})
             };
             Ok(AuthorityHttpResponse {
                 status: 201,
@@ -219,6 +219,7 @@ fn standard_profile_requests_are_bit_for_bit_unchanged() {
         client.book(&t).unwrap();
         client.extend_booking(&t, 0, 1).unwrap();
         client.extend_booking(&t, 1, 1).unwrap();
+        assert_extension_response_contract(&client);
         let calls = t.0.into_inner().unwrap();
         // Exact request bytes, with only the per-process random nonce masked.
         let nonce = calls[0].1.clone();
@@ -252,6 +253,45 @@ fn standard_profile_requests_are_bit_for_bit_unchanged() {
         seen[0], seen[1],
         "absent profile and \"standard\" are identical"
     );
+}
+
+fn assert_extension_response_contract(client: &harness::Bootstrap) {
+    use conspect_media_crypto::authority_http::{
+        AuthorityHttpRequest, AuthorityHttpResponse, AuthorityHttpTransport, OrganisationCsk,
+    };
+    struct Reply(u16, Value);
+    impl AuthorityHttpTransport for Reply {
+        fn send(
+            &self,
+            request: AuthorityHttpRequest,
+            _: &OrganisationCsk,
+        ) -> conspect_media_crypto::Result<AuthorityHttpResponse> {
+            assert!(request.url.ends_with("/extend"));
+            Ok(AuthorityHttpResponse {
+                status: self.0,
+                body: serde_json::to_vec(&self.1).unwrap(),
+            })
+        }
+    }
+    let expiry = client.booking_expiry().unwrap();
+    let due = client.extension_due(0).unwrap();
+    let next = expiry + 20_000;
+    for response in [
+        Reply(201, json!({"expires_at":next})),
+        Reply(201, json!({"expiresAt":next.to_string()})),
+        Reply(201, json!({"expiresAt":9_007_199_254_740_992_u64})),
+        Reply(201, json!({"expiresAt":expiry - 1})),
+        Reply(201, json!({"expiresAt":0})),
+        Reply(200, json!({"expiresAt":next})),
+    ] {
+        assert!(client.extend_booking(&response, 0, 2).is_err());
+        assert_eq!(client.booking_expiry().unwrap(), expiry);
+        assert_eq!(client.extension_due(0).unwrap(), due);
+    }
+    client
+        .extend_booking(&Reply(201, json!({"expiresAt":next})), 0, 2)
+        .unwrap();
+    assert_eq!(client.booking_expiry().unwrap(), next);
 }
 
 #[test]

@@ -524,7 +524,7 @@ fn run_scenario(
                 } else {
                     assert_eq!(body["extraDurationMs"], 20000);
                     expiry[i] += 20000;
-                    json!({"id":books[i],"expires_at":expiry[i]})
+                    json!({"bookingId":books[i],"extraDurationMs":20000,"expiresAt":expiry[i]})
                 }
             } else if path.ends_with("/receipts") {
                 assert_eq!(body["quality"]["width"], 64);
