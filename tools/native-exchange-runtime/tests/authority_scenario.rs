@@ -185,6 +185,18 @@ fn credit_cutoff_uses_early_credit_refusal_and_paid_boundary() {
 fn credit_cutoff_late_b_grants_do_not_stop_b_decoding() {
     scenario("credit-cutoff", false, false, "late-b-grants");
 }
+
+#[test]
+fn two_decoded_frames_fail_with_context_only_in_human_mode() {
+    for closed in [false, true] {
+        run_scenario("credit-cutoff", false, false, "short-decode", closed);
+    }
+}
+
+#[test]
+fn repeated_decoded_timestamp_is_not_a_short_batch() {
+    scenario("credit-cutoff", false, false, "repeated-pts");
+}
 /// Deliberate negative: the expected-fresh fragment arrives after A's paid window
 /// is (nearly) over. The command must refuse with the static reason.
 #[test]
@@ -685,6 +697,11 @@ fn run_scenario(
                     .windows(2)
                     .all(|w| w[1].duration_since(w[0]) <= std::time::Duration::from_secs(30)));
             }
+        } else if matches!(variant, "short-decode" | "repeated-pts") {
+            assert_eq!(
+                receipts, 0,
+                "no evidence may come from a failed first decode"
+            );
         } else if variant == "mapping-refusal" {
             assert_eq!(mapping_grants, 1, "an answered 403 must not be retried");
         } else if variant == "late-mapping-grant" {
@@ -757,6 +774,35 @@ fn run_scenario(
     std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut command =
         std::process::Command::new(env!("CARGO_BIN_EXE_conspect-native-exchange-runtime"));
+    if matches!(variant, "short-decode" | "repeated-pts") {
+        // Use real fixtures and transport. Limit the first video filter's output
+        // or repeat its PTS, without touching the generated input bitstream.
+        let wrapper = dir.path().join("ffmpeg");
+        let filter = if variant == "short-decode" {
+            "trim=end_frame=2"
+        } else {
+            "setpts=0"
+        };
+        std::fs::write(
+            &wrapper,
+            format!(
+                r#"#!/bin/bash
+args=()
+for arg in "$@"; do
+    if [[ "$arg" == showinfo ]]; then arg='{filter},showinfo'; fi
+    args+=("$arg")
+done
+PATH="$ORIGINAL_PATH" exec ffmpeg "${{args[@]}}"
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        command
+            .env("ORIGINAL_PATH", &path)
+            .env("PATH", format!("{}:{path}", dir.path().display()));
+    }
     if slow {
         let ffmpeg = std::process::Command::new("which")
             .arg("ffmpeg")
@@ -807,6 +853,30 @@ fn run_scenario(
         String::from_utf8_lossy(&output.stderr)
     );
     server_result.unwrap();
+    if matches!(variant, "short-decode" | "repeated-pts") {
+        assert_eq!(output.status.code(), Some(1));
+        if closed {
+            assert_eq!(output.stderr, b"native_failure_v1=decode_advancement\n");
+        } else {
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(err.contains("insufficient advancing decoded frames"));
+            // Each accepted video object contains one packet. Independently
+            // probe the fixture's planned first half, not a fixed encoder count.
+            let probe_dir = tempfile::tempdir().unwrap();
+            let video =
+                conspect_native_exchange_runtime::media::fixture(probe_dir.path(), None).unwrap();
+            let half = video.packets.len() / 2;
+            assert!(err.contains(&format!(
+                "decode batch: receiver=0 track=0 phase=0 objects={half} expected={half} "
+            )));
+            if variant == "short-decode" {
+                assert!(err.contains("frames=2 first_nonadvancing=None"));
+            } else {
+                assert!(err.contains(&format!("frames={half} first_nonadvancing=Some(1)")));
+            }
+        }
+        return;
+    }
     if closed {
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(output.stderr, b"native_failure_v1=mapping_rejected\n");

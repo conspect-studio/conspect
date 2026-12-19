@@ -36,15 +36,21 @@ struct Parked {
     track: usize,
     n: u64,
 }
+#[derive(Clone, Default)]
+struct DecodeBatch {
+    bytes: Vec<u8>,
+    objects: usize,
+}
 fn accept_plain(
-    received: &mut [Vec<u8>],
+    received: &mut [DecodeBatch],
     track: usize,
     n: u64,
     plain: Vec<u8>,
     output: &mut Output,
 ) -> Result<()> {
     let frame = hang::container::Frame::decode(Bytes::from(plain)).map_err(|_| "hang decode")?;
-    received[track].extend_from_slice(&frame.payload);
+    received[track].bytes.extend_from_slice(&frame.payload);
+    received[track].objects += 1;
     output.enqueue_encoded(n);
     Ok(())
 }
@@ -66,7 +72,7 @@ fn stale(receiver: &ReceiverRuntime, p: &Parked, now_ms: u64) -> bool {
 fn drain_parked(
     slot: &Mutex<(ReceiverRuntime, Output)>,
     queue: &mut conspect_native_exchange_runtime::media::ParkQueue<Parked>,
-    received: &mut [Vec<u8>],
+    received: &mut [DecodeBatch],
 ) -> Result<()> {
     let mut slot = slot.lock().map_err(|_| "receiver lock")?;
     let (receiver, output) = &mut *slot;
@@ -568,7 +574,8 @@ fn connected(
         key,
     );
 
-    let mut received = vec![vec![Vec::new(); 6]; 2];
+    let mut received = vec![vec![DecodeBatch::default(); 6]; 2];
+    let mut expected_objects = [0usize; 6];
     let mut intervals = [[0u64; 6]; 2];
     let mut last_media = [[None; 6]; 2];
     let media_started = Instant::now();
@@ -594,7 +601,8 @@ fn connected(
     } {
         if scenario == "credit-cutoff" && phase > 0 && phase % 2 == 0 {
             captured = now();
-            received = vec![vec![Vec::new(); 6]; 2];
+            received = vec![vec![DecodeBatch::default(); 6]; 2];
+            expected_objects.fill(0);
         }
         for (track, f) in fixtures.iter().enumerate() {
             if Instant::now() >= scenario_end {
@@ -700,6 +708,7 @@ fn connected(
             } else {
                 split..f.packets.len()
             };
+            expected_objects[track] += range.len();
             for n in range {
                 // One wall sample decides the epoch check AND the seal, so a
                 // boundary cannot fall between them.
@@ -786,11 +795,13 @@ fn connected(
                     if scenario == "credit-cutoff" && i == 0 && plain.is_err() {
                         continue;
                     }
-                    let frame =
-                        hang::container::Frame::decode(Bytes::from(plain.map_err(|_| "decrypt")?))
-                            .map_err(|_| "hang decode")?;
-                    received[i][track].extend_from_slice(&frame.payload);
-                    output.enqueue_encoded(n as u64);
+                    accept_plain(
+                        &mut received[i],
+                        track,
+                        n as u64,
+                        plain.map_err(|_| "decrypt")?,
+                        output,
+                    )?;
                 }
             }
             // Late grant: wait (bounded) for it to land, then open the parked
@@ -820,9 +831,19 @@ fn connected(
                         continue;
                     }
                 }
-                let Some(frames) =
-                    decoder_input(&received[i][track], |bytes| decode(dir, f, i, bytes))?
-                else {
+                let batch = &received[i][track];
+                let decoded = decoder_input(&batch.bytes, |bytes| decode(dir, f, i, bytes));
+                if decoded.is_err() {
+                    let queue = &parked[i];
+                    diagnostic!(
+                        "decode batch: receiver={i} track={track} phase={phase} objects={} expected={} \
+                         pending={} parked_total={} drained_total={} stale_total={} overflow_total={} \
+                         cut_ranges_total={sealing_skipped}",
+                        batch.objects, expected_objects[track], queue.len(), queue.parked_total,
+                        queue.drained, queue.stale, queue.dropped
+                    );
+                }
+                let Some(frames) = decoded? else {
                     empty_decode_skips[i] += 1;
                     continue;
                 };
@@ -1321,10 +1342,14 @@ mod startup_grant_tests {
         )
         .unwrap();
         let slot = Mutex::new((receiver, Output::default()));
-        let mut received = vec![Vec::new(); 6];
+        let mut received = vec![DecodeBatch::default(); 6];
         drain_parked(&slot, &mut queue, &mut received).unwrap();
         assert_eq!((queue.stale, queue.drained, queue.len()), (5, 0, 0));
-        assert!(received[0].is_empty(), "no accepted bytes for the track");
+        assert!(
+            received[0].bytes.is_empty(),
+            "no accepted bytes for the track"
+        );
+        assert_eq!(received[0].objects, 0);
         let fixture = Fixture {
             name: "video".into(),
             format: "hevc",
@@ -1332,12 +1357,12 @@ mod startup_grant_tests {
         };
         // The cause: the real decoder fails on that empty input.
         assert_eq!(
-            decode(dir.path(), &fixture, 1, &received[0]).unwrap_err(),
+            decode(dir.path(), &fixture, 1, &received[0].bytes).unwrap_err(),
             "FFmpeg command failed"
         );
         // The rule: the empty input is skipped and the decoder is not called.
         let mut called = false;
-        let skipped = decoder_input(&received[0], |bytes| {
+        let skipped = decoder_input(&received[0].bytes, |bytes| {
             called = true;
             decode(dir.path(), &fixture, 1, bytes)
         })
