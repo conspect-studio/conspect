@@ -126,6 +126,9 @@ const CLEAN_TO_RECOVER: u64 = 10;
 const RETRY_PAUSE_MAX_MS: u64 = 1_000;
 /// The largest segment accepted.
 const MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+const PROCESS_DOWNLOADS: usize = 32;
+const PROCESS_WINDOW_BYTES: usize = 1536 * 1024 * 1024;
+static DOWNLOADS: AtomicUsize = AtomicUsize::new(0);
 /// With nothing published for this long the origin counts as gone: the local
 /// playlist answers 404, libav's read fails and `ingest_loop` reconnects. Without
 /// this libav would poll a healthy loopback playlist forever.
@@ -495,6 +498,11 @@ impl Failure {
 /// Live fetch statistics for one source (lock-free; read by reporting).
 #[derive(Debug, Default)]
 pub struct FetchStats {
+    /// Coordinator dispatch polls delayed by local download admission.
+    pub admission_delays: AtomicU64,
+    /// Completed segments refused by retained capacity admission.
+    pub window_refusals: AtomicU64,
+    active_downloads: AtomicUsize,
     /// Segments fetched and published.
     pub segments_fetched: AtomicU64,
     /// Segments given up on (expired or failing past their deadline).
@@ -656,6 +664,78 @@ pub fn shared_url(id: &str, generation: u64) -> Option<String> {
         .and_then(|entry| entry.url.clone())
 }
 
+/// A slot reserves one full `MAX_SEGMENT_BYTES` payload before the GET.
+/// It follows successful bytes through the completion channel and reorder map.
+#[derive(Debug)]
+struct DownloadSlot<'a> {
+    host: &'a AtomicUsize,
+    stats: Arc<FetchStats>,
+}
+impl<'a> DownloadSlot<'a> {
+    fn acquire(host: &'a AtomicUsize, stats: &Arc<FetchStats>) -> Option<Self> {
+        if stats.active_downloads.fetch_add(1, Ordering::Relaxed) >= IN_FLIGHT {
+            stats.active_downloads.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        let slot = Self {
+            host,
+            stats: Arc::clone(stats),
+        };
+        (host.fetch_add(1, Ordering::Relaxed) < PROCESS_DOWNLOADS).then_some(slot)
+    }
+}
+impl Drop for DownloadSlot<'_> {
+    fn drop(&mut self) {
+        self.host.fetch_sub(1, Ordering::Relaxed);
+        self.stats.active_downloads.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct WindowBudget {
+    host: Arc<AtomicUsize>,
+    limit: usize,
+    held: usize,
+}
+impl Default for WindowBudget {
+    fn default() -> Self {
+        static HOST: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+        Self {
+            host: Arc::clone(HOST.get_or_init(Arc::default)),
+            limit: PROCESS_WINDOW_BYTES,
+            held: 0,
+        }
+    }
+}
+impl WindowBudget {
+    /// Under the window lock. Never release an old entry to make room for a
+    /// replacement that may subsequently fail to acquire the difference.
+    fn replace(&mut self, old: usize, new: usize) -> bool {
+        if u64::try_from(new).unwrap_or(u64::MAX) > MAX_SEGMENT_BYTES {
+            return false;
+        }
+        if new > old {
+            #[allow(deprecated)] // try_update postdates the 1.85 MSRV.
+            let reserved = self
+                .host
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(new - old).filter(|&sum| sum <= self.limit)
+                });
+            if reserved.is_err() {
+                return false;
+            }
+        } else {
+            self.host.fetch_sub(old - new, Ordering::Relaxed);
+        }
+        self.held = self.held - old + new;
+        true
+    }
+}
+impl Drop for WindowBudget {
+    fn drop(&mut self) {
+        self.host.fetch_sub(self.held, Ordering::Relaxed);
+    }
+}
+
 /// A completed segment in the local window.
 struct LocalSegment {
     local_seq: u64,
@@ -676,6 +756,7 @@ struct Shared {
 struct Window {
     target_duration: f64,
     segments: VecDeque<LocalSegment>,
+    budget: WindowBudget,
     next_local: u64,
     /// The coordinator gave up (unsupported playlist after start, etc.).
     failed: Option<String>,
@@ -686,8 +767,16 @@ impl Shared {
         self.window.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn publish(&self, duration: f64, discontinuity: bool, bytes: Vec<u8>) {
+    fn publish(&self, duration: f64, discontinuity: bool, bytes: Vec<u8>) -> bool {
         let mut w = self.lock();
+        let old = if w.segments.len() == WINDOW {
+            w.segments.front().map_or(0, |s| s.bytes.capacity())
+        } else {
+            0
+        };
+        if !w.budget.replace(old, bytes.capacity()) {
+            return false;
+        }
         let local_seq = w.next_local;
         w.next_local += 1;
         w.segments.push_back(LocalSegment {
@@ -701,6 +790,7 @@ impl Shared {
         }
         drop(w);
         self.ready.notify_all();
+        true
     }
 
     /// The local playlist, or `None` once the origin is given up on.
@@ -907,6 +997,7 @@ impl HlsFetcher {
             window: Mutex::new(Window {
                 target_duration: first.target_duration,
                 segments: VecDeque::new(),
+                budget: WindowBudget::default(),
                 next_local: 0,
                 failed: None,
             }),
@@ -1279,6 +1370,43 @@ fn with_retries<T>(
     Err(last)
 }
 
+/// Unknown-length and range-refusing origins must not cause a final doubling
+/// just to discover EOF at the segment ceiling. Grow only on actual input.
+fn read_whole(mut input: impl std::io::Read, limit: usize) -> Result<Vec<u8>, Failure> {
+    let mut body = Vec::new();
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        let want = chunk.len().min(limit - body.len() + 1);
+        let buf = chunk
+            .get_mut(..want)
+            .ok_or_else(|| Failure::retry("invalid read size".to_owned()))?;
+        let n = input
+            .read(buf)
+            .map_err(|_| Failure::retry("segment read failed".to_owned()))?;
+        if n == 0 {
+            return Ok(body);
+        }
+        if n > limit - body.len() {
+            return Err(Failure {
+                fatal: true,
+                message: "segment too large".to_owned(),
+            });
+        }
+        if body.capacity() - body.len() < n {
+            let target = (body.capacity() * 2).max(body.len() + n).min(limit);
+            body.try_reserve_exact(target - body.len())
+                .map_err(|_| Failure {
+                    fatal: true,
+                    message: "segment allocation refused".to_owned(),
+                })?;
+        }
+        body.extend_from_slice(
+            buf.get(..n)
+                .ok_or_else(|| Failure::retry("invalid read length".to_owned()))?,
+        );
+    }
+}
+
 /// Fetch one segment: use a whole GET in whole mode or when throttled to one
 /// part. Otherwise probe for range support and fetch the rest in parallel.
 /// Returns `(bytes, ranged)`, where `ranged` describes the transfer, not the origin.
@@ -1297,12 +1425,23 @@ fn fetch_segment(
         let response = segment_response(agent, url, probe, throttle)?;
         match response.status().as_u16() {
             200 => {
-                let body = response
-                    .into_body()
-                    .with_config()
-                    .limit(MAX_SEGMENT_BYTES)
-                    .read_to_vec()
-                    .map_err(|e| Failure::retry(e.to_string()))?;
+                let mut response = response.into_body();
+                let body = if let Some(len) = response.content_length() {
+                    if len > MAX_SEGMENT_BYTES {
+                        return Err(Failure {
+                            fatal: true,
+                            message: "segment too large".to_owned(),
+                        });
+                    }
+                    let mut dst = vec![0; usize::try_from(len).unwrap_or_default()];
+                    read_part(response.as_reader(), &mut dst)?;
+                    dst
+                } else {
+                    read_whole(
+                        response.into_reader(),
+                        usize::try_from(MAX_SEGMENT_BYTES).unwrap_or_default(),
+                    )?
+                };
                 Ok((body, None))
             }
             206 if probe.is_some() => {
@@ -1449,7 +1588,7 @@ struct Origin<'a> {
 }
 
 /// A finished segment download: `(bytes, ranged, wall)` or the error.
-type SegmentResult = Result<(Vec<u8>, bool, Duration), String>;
+type SegmentResult = Result<(Vec<u8>, bool, Duration, DownloadSlot<'static>), String>;
 
 /// The coordinator's bookkeeping, separated from its I/O so it can be tested.
 #[derive(Default)]
@@ -1564,6 +1703,7 @@ fn coordinate(
     let mut target = 6.0_f64;
     let mut next_reload = Instant::now();
     let mut last_progress = Instant::now();
+    let mut local_pressure = false;
     let (tx, rx) = mpsc::channel::<(u64, SegmentResult)>();
     while !shared.stop.load(Ordering::Acquire) {
         // (1) Playlist reload.
@@ -1629,6 +1769,12 @@ fn coordinate(
                     .insert(seg.seq, Err("bad segment URI".to_owned()));
                 continue;
             };
+            let Some(slot) = DownloadSlot::acquire(&DOWNLOADS, stats) else {
+                stats.admission_delays.fetch_add(1, Ordering::Relaxed);
+                local_pressure = true;
+                sched.queued.push_front(seg);
+                break;
+            };
             let agent = origin.agent.clone();
             let tx = tx.clone();
             let shared = Arc::clone(shared);
@@ -1661,7 +1807,7 @@ fn coordinate(
                                 &stats.throttle,
                             )?;
                         }
-                        Ok((bytes, ranged, t0.elapsed()))
+                        Ok((bytes, ranged, t0.elapsed(), slot))
                     });
                     let _ = tx.send((seq, r));
                 });
@@ -1687,19 +1833,33 @@ fn coordinate(
         // (4) Publish in order.
         while let Some((seg, result)) = sched.pop_ready() {
             match result {
-                Ok((bytes, ranged, wall)) => {
-                    stats.record(bytes.len(), seg.duration, wall, ranged);
-                    stats.throttle.segment_ok();
-                    if let Some(journal) = &origin.journal {
-                        journal.offer(crate::event_journal::Observation::Segment {
-                            source: id.to_owned(),
-                            media_sequence: seg.seq,
-                            uri: multiview_input::hls_journal::sanitize_uri(&seg.uri),
-                            first_pts: multiview_input::hls_journal::first_pes_pts(&bytes),
-                            pids: multiview_input::hls_journal::metadata_pids(&bytes),
-                        });
+                Ok((bytes, ranged, wall, _slot)) => {
+                    let length = bytes.len();
+                    let observation = origin.journal.as_ref().map(|journal| {
+                        (
+                            journal,
+                            crate::event_journal::Observation::Segment {
+                                source: id.to_owned(),
+                                media_sequence: seg.seq,
+                                uri: multiview_input::hls_journal::sanitize_uri(&seg.uri),
+                                first_pts: multiview_input::hls_journal::first_pes_pts(&bytes),
+                                pids: multiview_input::hls_journal::metadata_pids(&bytes),
+                            },
+                        )
+                    });
+                    if !shared.publish(seg.duration, seg.discontinuity, bytes) {
+                        stats.window_refusals.fetch_add(1, Ordering::Relaxed);
+                        stats.segments_skipped.fetch_add(1, Ordering::Relaxed);
+                        sched.gap = true;
+                        local_pressure = true;
+                        continue;
                     }
-                    shared.publish(seg.duration, seg.discontinuity, bytes);
+                    if let Some((journal, item)) = observation {
+                        journal.offer(item);
+                    }
+                    stats.record(length, seg.duration, wall, ranged);
+                    stats.throttle.segment_ok();
+                    local_pressure = false;
                     last_progress = Instant::now();
                 }
                 Err(e) => {
@@ -1711,6 +1871,11 @@ fn coordinate(
         // (5) Liveness: libav only sees a healthy loopback, so this is the one
         // place a dead origin can surface as a reconnect.
         if last_progress.elapsed() >= DEAD_ORIGIN {
+            if local_pressure {
+                tracing::warn!(source=%id,"hls fetch: local segment capacity exhausted");
+                shared.fail("local segment capacity exhausted".to_owned());
+                return;
+            }
             tracing::warn!(source = %id, "hls fetch: no segment published, giving up on this connection");
             stats.bypass_next.store(true, Ordering::Release);
             shared.fail("no segment published".to_owned());
@@ -2087,6 +2252,7 @@ mod tests {
             window: Mutex::new(Window {
                 target_duration: 6.0,
                 segments: VecDeque::new(),
+                budget: WindowBudget::default(),
                 next_local: 0,
                 failed: None,
             }),
@@ -2300,6 +2466,96 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn exact_whole_limit_does_not_double_to_probe_eof() {
+        use std::io::Read as _;
+        let limit = usize::try_from(MAX_SEGMENT_BYTES).expect("limit");
+        let exact = read_whole(std::io::repeat(42).take(MAX_SEGMENT_BYTES), limit).expect("exact");
+        assert_eq!((exact.len(), exact.capacity()), (limit, limit));
+        assert_eq!(exact.last(), Some(&42));
+        drop(exact);
+        let mut over = std::io::repeat(42).take(MAX_SEGMENT_BYTES + 2);
+        assert!(read_whole(&mut over, limit).expect_err("excess").fatal);
+        assert_eq!(over.limit(), 1);
+    }
+
+    #[test]
+    fn download_reservations_follow_results_until_handoff_or_abandonment() {
+        static HOST: AtomicUsize = AtomicUsize::new(0);
+        let sources: Vec<Arc<FetchStats>> = (0..17).map(|_| Arc::default()).collect();
+        for _ in 0..1000 {
+            let (tx, rx) = mpsc::channel::<SegmentResult>();
+            for i in 0..PROCESS_DOWNLOADS {
+                let slot = DownloadSlot::acquire(&HOST, &sources[i % 16]).expect("admit");
+                tx.send(Ok((vec![42], true, Duration::ZERO, slot)))
+                    .expect("send");
+            }
+            assert!(DownloadSlot::acquire(&HOST, &sources[16]).is_none());
+            assert_eq!(sources[16].active_downloads.load(Ordering::Relaxed), 0);
+            let mut sched = Schedule::default();
+            sched.done.insert(0, rx.recv().expect("receive"));
+            assert!(DownloadSlot::acquire(&HOST, &sources[16]).is_none());
+            drop(sched);
+            let third = DownloadSlot::acquire(&HOST, &sources[1]).expect("recovered");
+            drop(rx);
+            assert_eq!(HOST.load(Ordering::Relaxed), 1);
+            let a = DownloadSlot::acquire(&HOST, &sources[1]).expect("second");
+            let b = DownloadSlot::acquire(&HOST, &sources[1]).expect("third");
+            assert!(DownloadSlot::acquire(&HOST, &sources[1]).is_none());
+            drop((a, b, third));
+            assert_eq!(HOST.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn full_window_rolls_at_capacity_and_failed_replacement_preserves_playlist() {
+        let host = Arc::new(AtomicUsize::new(0));
+        for _ in 0..100 {
+            let windows: Vec<_> = (0..16)
+                .map(|_| {
+                    let shared = loopback_shared();
+                    shared.lock().budget = WindowBudget {
+                        host: Arc::clone(&host),
+                        limit: 16 * WINDOW * 4,
+                        held: 0,
+                    };
+                    for _ in 0..WINDOW {
+                        assert!(shared.publish(1.0, false, vec![0; 4]));
+                    }
+                    shared
+                })
+                .collect();
+            for shared in &windows {
+                let before = shared.playlist();
+                assert!(!shared.publish(1.0, false, vec![0; 5]));
+                assert_eq!(shared.playlist(), before);
+                assert!(shared.publish(1.0, true, vec![42; 4]));
+                assert!(shared.segment(0).is_none());
+                assert!(shared
+                    .playlist()
+                    .expect("live")
+                    .contains("#EXT-X-DISCONTINUITY"));
+            }
+            assert_eq!(host.load(Ordering::Relaxed), 16 * WINDOW * 4);
+            assert!(windows[0].publish(1.0, false, vec![0; 3]));
+            assert!(windows[1].publish(1.0, false, vec![0; 5]));
+            drop(windows);
+            assert_eq!(host.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn oversized_retained_capacity_never_reaches_the_playlist() {
+        let shared = loopback_shared();
+        shared.publish(6.0, false, vec![1]);
+        let before = shared.playlist();
+        let mut small = Vec::with_capacity(64 * 1024 * 1024 + 1);
+        small.push(2);
+        shared.publish(6.0, false, small);
+        assert_eq!(shared.playlist(), before);
+        assert!(shared.segment(1).is_none());
     }
 
     #[test]
@@ -2693,6 +2949,7 @@ mod tests {
                         window: Mutex::new(Window {
                             target_duration: 6.0,
                             segments: VecDeque::new(),
+                            budget: WindowBudget::default(),
                             next_local: 0,
                             failed: None,
                         }),
@@ -2839,6 +3096,12 @@ mod tests {
         assert_eq!(content_range_total("bytes 0-65535/780000"), Some(780_000));
     }
 
+    fn completed(byte: u8) -> (Vec<u8>, bool, Duration, DownloadSlot<'static>) {
+        static TEST_SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let slot = DownloadSlot::acquire(&TEST_SLOTS, &Arc::default()).expect("test slot");
+        (vec![byte], false, Duration::ZERO, slot)
+    }
+
     fn listing(seqs: std::ops::Range<u64>) -> OriginPlaylist {
         OriginPlaylist {
             target_duration: 6.0,
@@ -2889,7 +3152,7 @@ mod tests {
             sched.queued.pop_front();
         }
         for seq in [1, 2] {
-            sched.done.insert(seq, Ok((vec![1], false, Duration::ZERO)));
+            sched.done.insert(seq, Ok(completed(1)));
         }
         for start in 1..=10_000 {
             sched.absorb(listing(start..start + 3));
@@ -2897,7 +3160,7 @@ mod tests {
             assert_eq!(sched.done.len(), 2);
             assert!(sched.pop_ready().is_none());
         }
-        sched.done.insert(0, Ok((vec![0], false, Duration::ZERO)));
+        sched.done.insert(0, Ok(completed(0)));
         for expected in 0..3 {
             let (segment, _) = sched.pop_ready().expect("delayed prefix");
             assert_eq!(segment.seq, expected);
@@ -2907,7 +3170,7 @@ mod tests {
         assert!(!sched.can_dispatch(1, 1));
         for seq in 10_000..10_003 {
             assert_eq!(sched.queued.pop_front().expect("remaining").seq, seq);
-            sched.done.insert(seq, Ok((vec![1], false, Duration::ZERO)));
+            sched.done.insert(seq, Ok(completed(1)));
             let (segment, _) = sched.pop_ready().expect("live");
             assert_eq!(segment.discontinuity, seq == 10_000);
         }
@@ -2919,14 +3182,14 @@ mod tests {
         sched.absorb(listing(0..3));
         sched.queued.pop_front();
         assert_eq!(sched.absorb(listing(2..6)), Some(1));
-        sched.done.insert(0, Ok((vec![0], false, Duration::ZERO)));
+        sched.done.insert(0, Ok(completed(0)));
         let (head, _) = sched.pop_ready().expect("oldest completes");
         assert!(
             !head.discontinuity && !sched.gap,
             "the gap is AFTER the dispatched head"
         );
         sched.queued.pop_front();
-        sched.done.insert(2, Ok((vec![2], false, Duration::ZERO)));
+        sched.done.insert(2, Ok(completed(2)));
         let (next, _) = sched.pop_ready().expect("successor");
         assert!(next.discontinuity);
     }
@@ -2938,7 +3201,7 @@ mod tests {
         // 0 is downloading (dispatched), 1 and 2 are queued.
         sched.queued.pop_front();
         assert_eq!(sched.absorb(listing(2..6)), Some(1), "only 1 is lost");
-        sched.done.insert(0, Ok((vec![0], false, Duration::ZERO)));
+        sched.done.insert(0, Ok(completed(0)));
         assert_eq!(sched.pop_ready().map(|(seg, _)| seg.seq), Some(0));
         assert!(sched.done.is_empty());
     }
@@ -2954,9 +3217,9 @@ mod tests {
     fn segments_publish_in_order_whatever_order_they_finish() {
         let mut sched = Schedule::default();
         sched.absorb(listing(0..3));
-        sched.done.insert(2, Ok((vec![2], false, Duration::ZERO)));
+        sched.done.insert(2, Ok(completed(2)));
         assert!(sched.pop_ready().is_none(), "0 is not done");
-        sched.done.insert(0, Ok((vec![0], false, Duration::ZERO)));
+        sched.done.insert(0, Ok(completed(0)));
         assert_eq!(sched.pop_ready().map(|(seg, _)| seg.seq), Some(0));
         sched.done.insert(1, Err("gone".to_owned()));
         assert!(sched.pop_ready().is_some_and(|(_, r)| r.is_err()));
@@ -3495,6 +3758,7 @@ mod tests {
             window: Mutex::new(Window {
                 target_duration: 6.0,
                 segments: VecDeque::new(),
+                budget: WindowBudget::default(),
                 next_local: 0,
                 failed: None,
             }),
@@ -3853,6 +4117,7 @@ mod tests {
             window: Mutex::new(Window {
                 target_duration: 5.6,
                 segments: VecDeque::new(),
+                budget: WindowBudget::default(),
                 next_local: 0,
                 failed: None,
             }),
