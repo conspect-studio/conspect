@@ -242,6 +242,7 @@ class IsoPhoneTests(unittest.TestCase):
                         for s in ['open', 'camera', 'both', 'continued', 'released', 'muxed'])
         good = (f'INSTRUMENTATION_STATUS_CODE: 1\n{steps}INSTRUMENTATION_STATUS: iso_result=SHARED_MUX,true,3600000,720x1280\n'
                 'INSTRUMENTATION_STATUS: iso_mux=30,25,22,500000,48000,168000,96100,166,32000\n'
+                'INSTRUMENTATION_STATUS: iso_codec_clock=1234,54321\n'
                 'INSTRUMENTATION_STATUS_CODE: 2\nINSTRUMENTATION_STATUS_CODE: 0\nOK (1 test)\nINSTRUMENTATION_CODE: -1')
         device = Mock()
         device.shell.return_value = good

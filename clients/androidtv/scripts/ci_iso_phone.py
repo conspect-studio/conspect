@@ -305,11 +305,15 @@ def instrument_mux(device: cs.OwnedDevice) -> dict:
                           timeout=240)
     stages = re.findall(r'^INSTRUMENTATION_STATUS: iso_mux_stage=([^\r\n]*)', output, re.M)
     expected = ['open', 'camera', 'both', 'continued', 'released', 'muxed']
+    clock = re.findall(r'^INSTRUMENTATION_STATUS: iso_codec_clock=([0-9]{1,10},[0-9]{1,10})\r?$', output, re.M)
     if stages != expected:
         last = next((stage for stage in reversed(stages) if stage in expected), 'preflight')
         diagnostic = re.search(r'^INSTRUMENTATION_STATUS: iso_mux_fault=((?:[0-9]{1,10},){4}-?[0-9]{1,10})\r?$', output, re.M)
         detail = f' line,video_us,samples,packets,offset_us={diagnostic[1]}' if diagnostic else ''
-        raise cc.fail(f'incomplete shared mux after {last}{detail}')
+        raise cc.fail(f'incomplete shared mux after {last}{detail} codec_error_us,gaps_us={clock[:1]}')
+    if len(clock) != 1 or int(clock[0].split(',')[0]) >= 21_333:
+        raise cc.fail('unconfirmed AAC sample clock')
+    error_us, gaps_us = map(int, clock[0].split(','))
     take, = parse_takes(output, True, ['SHARED_MUX'], extra_statuses=len(stages))
     rows = re.findall(r'^INSTRUMENTATION_STATUS: iso_mux=([^\r\n]*)', output, re.M)
     if len(rows) != 1 or not re.fullmatch(r'(?:[0-9]{1,9},){8}-?[0-9]{1,9}', rows[0]):
@@ -319,7 +323,8 @@ def instrument_mux(device: cs.OwnedDevice) -> dict:
             and 48000 <= live <= ordered and 96000 <= after <= ordered and packets * 1024 >= ordered):
         raise cc.fail('insufficient shared mux continuation')
     return dict(take=take, secondary_decoded=decoded, secondary_span_us=span, live_samples=live,
-                ordered_samples=ordered, after_detach=after, encoded_packets=packets, request_offset_us=offset)
+                ordered_samples=ordered, after_detach=after, encoded_packets=packets, request_offset_us=offset,
+                codec_max_error_us=error_us, codec_gaps_us=gaps_us)
 
 
 def instrument_video_only(device: cs.OwnedDevice) -> dict:

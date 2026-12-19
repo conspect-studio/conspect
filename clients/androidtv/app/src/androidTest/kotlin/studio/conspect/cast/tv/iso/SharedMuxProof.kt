@@ -45,6 +45,7 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
         val detached = AtomicBoolean()
         val continued = CountDownLatch(1)
         var error: Throwable? = null
+        var timing = ""
         val callback = ActivityLifecycleCallback { activity, stage ->
             if (activity is ShellActivity && stage == Stage.PAUSED) {
                 active.set(false)
@@ -116,7 +117,11 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
                     } finally {
                         end.set(true)
                         worker?.join(10_000)
-                        if (worker?.isAlive != true) encoder.close()
+                        if (worker?.isAlive != true) {
+                            timing = "${encoder.maxErrorUs},${encoder.gapsUs}"
+                            encoder.close()
+                            if (error != null) ins.sendStatus(2, Bundle().apply { putString("iso_codec_clock", timing) })
+                        }
                     }
                     check(worker?.isAlive == false && error == null && micReleased)
                 } finally {
@@ -138,6 +143,7 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
             val duration = IsoClipProbe.inspect(video, false)?.durationUs ?: 0
             ins.sendStatus(2, Bundle().apply {
                 putString("iso_mux_fault", "$line,$duration,$total,$packets,${(audioNs - videoNs) / 1000}")
+                putString("iso_codec_clock", timing)
             })
             throw failure
         }
@@ -146,6 +152,7 @@ internal fun sharedMuxProof(camera: String, decode: (File) -> String) {
         check(IsoClipProbe.inspect(video, false) != null && audio.length() > 0)
         ins.sendStatus(2, Bundle().apply {
             putString("iso_result", "SHARED_MUX,true,$decoded")
+            putString("iso_codec_clock", timing)
             putString("iso_mux", "$counters,$liveSamples,$total,$after,$packets,${(audioNs - videoNs) / 1000}")
         })
     } finally {

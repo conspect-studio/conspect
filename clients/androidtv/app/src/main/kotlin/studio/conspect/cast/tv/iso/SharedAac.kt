@@ -9,6 +9,32 @@ import studio.conspect.cast.tv.iso.camera.LocalMicSource
 import java.io.File
 import java.nio.ByteOrder
 
+/** Only for contiguous input to our 48 kHz mono AAC-LC encoder. Each access unit decodes
+ * to 1024 samples regardless of the size of the AudioRecord read that triggered output.
+ * Keep the first PTS; refuse regressions and deviations of a full frame or more. */
+internal class AacPacketClock {
+    private var origin = -1L
+    private var previous = -1L
+    private var frames = 0L
+    var maxErrorUs = 0L
+        private set
+    var gapsUs = 0L
+        private set
+
+    fun next(raw: Long): Long {
+        require(raw > previous)
+        if (frames == 0L) origin = raw else gapsUs += maxOf(0, raw - previous - 21_334)
+        val delta = frames * 1_024_000_000L / 48_000
+        require(origin <= Long.MAX_VALUE - delta)
+        val pts = origin + delta
+        maxErrorUs = maxOf(maxErrorUs, kotlin.math.abs(pts - raw))
+        check(maxErrorUs < 21_333)
+        previous = raw
+        frames++
+        return pts
+    }
+}
+
 /** Worker-confined ordered mic writer. Only for a new private reservation; never starts a sensor.
  * The owner stops the ISO input before finish and retains responsibility for interrupted files. */
 internal class SharedAac private constructor(private val codec: MediaCodec, private val mux: MediaMuxer) : AutoCloseable {
@@ -34,7 +60,9 @@ internal class SharedAac private constructor(private val codec: MediaCodec, priv
     private val samples = ShortArray(960)
     private val info = MediaCodec.BufferInfo()
     private var track = -1
-    private var lastPts = -1L
+    private val clock = AacPacketClock()
+    val maxErrorUs get() = clock.maxErrorUs
+    val gapsUs get() = clock.gapsUs
     private var ended = false
     var count = 0L
         private set
@@ -88,9 +116,9 @@ internal class SharedAac private constructor(private val codec: MediaCodec, priv
                 if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                     // Encoder priming before the first input sample is outside this reservation.
                     if (info.presentationTimeUs >= 0) {
-                        check(track >= 0 && info.presentationTimeUs > lastPts)
+                        check(track >= 0)
+                        info.presentationTimeUs = clock.next(info.presentationTimeUs)
                         mux.writeSampleData(track, checkNotNull(codec.getOutputBuffer(index)), info)
-                        lastPts = info.presentationTimeUs
                         packets++
                     }
                 }
