@@ -144,3 +144,33 @@ fault, measured values and units, uncertainty, pass/fail/not-tested, reviewer an
 blocking issue. Keep raw timing, media, hardware identifiers and connection details
 private. Link the reviewed summary to #860 and the release review. A successful
 emulator run, app signing or upload cannot substitute for this record.
+
+### Calculate two-camera drift offline
+
+Use `python3 -B clients/androidtv/scripts/iso_drift.py < observation.json` from
+the repository root. Provide one UTF-8 JSON object (at most 4096 bytes). Use only
+integer microseconds. This **synthetic** example exercises the calculation:
+
+```json
+{
+  "calibrated": true, "continuous": true,
+  "elapsed_us": 1800000000, "elapsed_error_us": 1000,
+  "start": {"a_us": -1000, "b_us": 2000, "a_error_us": 10, "b_error_us": 20},
+  "end": {"a_us": 3000, "b_us": -3000, "a_error_us": 20, "b_error_us": 40}
+}
+```
+
+At each marker enter each camera's signed timing residual relative to the same
+reference (positive = late), not the device timestamp. Use a fixed calibration;
+do not realign the end marker. Include frame association, reference and calibration
+errors in each nonnegative absolute bound. Enter the elapsed reference interval
+and its own absolute error. Round uncertainty outward. Set `calibrated` and
+`continuous` only after independent verification of the mapping and both complete
+timelines. The tool trusts those observations; it cannot detect gaps in the media.
+
+The example gives B minus A of +3000 then −6000 µs, a change of −9000 µs,
+and −5 ppm with bounds [−5.050003, −4.949997]. Both endpoint checks pass, but
+the shortest possible interval is 1 ms short of 30 minutes. Capture extra time.
+An exit code of 0 means only that an estimate exists. Inspect both result flags
+and review the bounds; neither flag proves frame lock. A refused observation
+(exit 2) provides no drift result. This calculation never changes clip metadata.
