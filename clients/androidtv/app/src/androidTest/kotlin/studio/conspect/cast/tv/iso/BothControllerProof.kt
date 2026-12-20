@@ -114,6 +114,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                 val evidence: String
                 var stall: String? = null
                 var afterPcm: String? = null
+                var afterVideo: String? = null
                 if (isoFirst) {
                     when (survivor) {
                         Survivor.MIC, Survivor.LIVE_ONLY -> { stop(Stop.VIDEO); sink.awaitDetached() }
@@ -129,7 +130,8 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     check(published.await(60, SECONDS) && publishedId != null)
                     if (recordOnly || survivor == Survivor.VIDEO) check(videoWithoutMic.await(5, SECONDS))
                     val frozen = capture.orderedSamples
-                    val initial = if (micSurvives) 0 else sink.decodedCount()
+                    // Do not credit a decoder backlog that was already submitted before publication.
+                    val initial = if (micSurvives) 0 else sink.submittedCount()
                     var after = 0L
                     var boundary = -1L
                     var lastEnd = -1L
@@ -155,16 +157,19 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     }
                     if (survivor == null) {
                         check(checkNotNull(capture.livePeak()) in 0..32768)
+                        val together = sink.decodedCount()
                         stop(Stop.MIC)
                         check(capture.livePeak() == null)
                         check(videoWithoutMic.await(5, SECONDS))
-                        val videoOnly = sink.decodedCount()
+                        val videoOnly = sink.submittedCount()
                         while (sink.decodedCount() - videoOnly < 5) {
                             check(!capture.micAllowed() && capture.poll(pcm) == null)
                             check(SystemClock.elapsedRealtime() < timeout)
                             SystemClock.sleep(5)
                         }
-                        evidence = "$live,$frozen,$after,${videoOnly - initial},${sink.decodedCount() - videoOnly}"
+                        val finalCount = sink.decodedCount()
+                        afterVideo = "$initial,$together,$videoOnly,$finalCount"
+                        evidence = "$live,$frozen,$after,${together - initial},${finalCount - videoOnly}"
                     } else {
                         val frames = if (micSurvives) {
                             check(checkNotNull(capture.livePeak()) in 0..32768)
@@ -172,7 +177,9 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                             0
                         } else {
                             check(!capture.micAllowed() && capture.poll(pcm) == null && capture.livePeak() == null && after == 0L)
-                            sink.decodedCount() - initial
+                            val finalCount = sink.decodedCount()
+                            afterVideo = "$initial,$finalCount"
+                            finalCount - initial
                         }
                         evidence = "$live,$frozen,$after,$frames"
                     }
@@ -253,6 +260,7 @@ internal fun bothControllerProof(camera: String, isoFirst: Boolean = false, surv
                     putString("iso_result", "$tag,${!silent},${checkNotNull(decoded)}")
                     stall?.let { putString("iso_pcm_stall", it) }
                     afterPcm?.let { putString("iso_after_pcm", it) }
+                    afterVideo?.let { putString("iso_after_video", it) }
                     putString(if (survivor != null) "iso_survivor" else if (isoFirst) "iso_handoff" else "iso_both", evidence)
                 })
             } finally {

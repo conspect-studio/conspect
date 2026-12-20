@@ -23,6 +23,8 @@ internal class SecondaryAvcProof : AutoCloseable {
         private set
     @Volatile var decodedFrames = 0
         private set
+    @Volatile var submittedFrames = 0
+        private set
     @Volatile var frames = 0
         private set
 
@@ -58,7 +60,11 @@ internal class SecondaryAvcProof : AutoCloseable {
         }
         val first = originNs ?: image.timestamp.also { originNs = it }
         // If stopped, release the held input with the codec at shutdown, never enqueue it.
-        if (active()) codec.queueInputBuffer(index, 0, 1280 * 720 * 3 / 2, (image.timestamp - first) / 1000, 0)
+        if (active()) {
+            // Publish before queueing so a concurrent snapshot includes any in-flight submission.
+            submittedFrames++
+            codec.queueInputBuffer(index, 0, 1280 * 720 * 3 / 2, (image.timestamp - first) / 1000, 0)
+        }
         drain(active)
     }
 
@@ -126,6 +132,7 @@ internal class SecondaryAvcProof : AutoCloseable {
                 }
                 if (firstDecoded < 0) firstDecoded = pts
                 decodedSpanUs = pts - firstDecoded
+                check(decodedFrames < submittedFrames)
                 decodedFrames++
             } finally {
                 receiver.releaseOutputBuffer(index, false)
