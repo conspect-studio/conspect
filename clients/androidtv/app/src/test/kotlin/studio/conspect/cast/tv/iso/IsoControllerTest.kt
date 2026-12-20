@@ -243,6 +243,23 @@ class IsoControllerTest {
         assertFalse(inputs.video.exists() || inputs.audio.exists())
     }
 
+    @Test fun bothReportsMeasuredFreeBytesNotTheReducedRecordingBudget() {
+        both(); drain()
+        free = IsoCapacity.STOP_AT + 240_000_000L
+        timers.remove().run(); drain()
+        assertEquals(free, controller.freshFreeBytes())
+        val initial = IsoCapacity.STOP_AT + (240_000_000L - IsoCapacity.HEADROOM) / 2
+        assertEquals(initial, controller.freshStorage()?.budgetBytes)
+        java.io.RandomAccessFile(inputs.video, "rw").use { it.setLength(6_000_000) }
+        java.io.RandomAccessFile(inputs.audio, "rw").use { it.setLength(2_000_000) }
+        free -= 8_000_000
+        timers.remove().run(); drain()
+        assertEquals(free, controller.freshStorage()?.freeBytes)
+        assertEquals(initial - 8_000_000, controller.freshStorage()?.budgetBytes)
+        clock += 3001
+        assertNull(controller.freshStorage())
+    }
+
     @Test fun bothWatchReservesGrowingCopyAndFinalizesLowSpace() {
         both(); drain()
         canDetach = false // No live consumer left: the ordinary Stop is still mandatory.

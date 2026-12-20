@@ -128,7 +128,7 @@ internal class IsoController(
         var lowSpace = false
         var storageUnavailable = false
         var checking = false
-        var freeBytes: Long? = null
+        var storage: StorageReading? = null
         var observedAt = 0L
         var disposing = false
     }
@@ -145,9 +145,14 @@ internal class IsoController(
         session?.recorder?.latestPeak()
     } else null
 
-    fun freshFreeBytes(): Long? = session?.takeIf {
+    /** One observation: only freeBytes is a filesystem measurement. Use budgetBytes for countdowns. */
+    data class StorageReading(val freeBytes: Long, val budgetBytes: Long)
+
+    fun freshStorage(): StorageReading? = session?.takeIf {
         state.recording && storageFresh(it, now())
-    }?.freeBytes
+    }?.storage
+
+    fun freshFreeBytes(): Long? = freshStorage()?.freeBytes
 
     fun observe(listener: (IsoState) -> Unit): () -> Unit {
         observers.add(listener)
@@ -397,14 +402,16 @@ internal class IsoController(
             io({ clips ->
                 val free = usableBytes()
                 val inputs = current.shared
-                if (inputs == null) free else if (!clips.hasMuxRoom(inputs, 2 * IsoCapacity.HEADROOM)) 0L
+                val budget = if (inputs == null) free else if (!clips.hasMuxRoom(inputs, 2 * IsoCapacity.HEADROOM)) 0L
                 else {
                     // Each new byte also needs space in the final copy. Report an equivalent
                     // single-file budget to the existing countdown, never the raw free space.
                     val remaining = (free.coerceAtLeast(0) - inputs.video.length()).coerceAtLeast(0)
-                    val extra = (remaining - inputs.audio.length()).coerceAtLeast(0) - IsoCapacity.STOP_AT
-                    IsoCapacity.STOP_AT + extra / 2
+                    // Match hasMuxRoom's reserve plus two headrooms before dividing the surplus.
+                    val extra = (remaining - inputs.audio.length()).coerceAtLeast(0) - IsoCapacity.STOP_AT - IsoCapacity.HEADROOM
+                    IsoCapacity.STOP_AT + extra.coerceAtLeast(0) / 2
                 }
+                StorageReading(free, budget)
             }) { result ->
                 if (!current.take.enabled() || current.isoFirst) return@io
                 current.checking = false
@@ -414,8 +421,8 @@ internal class IsoController(
                     return@io
                 }
                 current.observedAt = observedAt
-                current.freeBytes = available
-                if (available <= IsoCapacity.STOP_AT) stopForStorage(current, lowSpace = true)
+                current.storage = available
+                if (available.budgetBytes <= IsoCapacity.STOP_AT) stopForStorage(current, lowSpace = true)
             }
         }
     }
