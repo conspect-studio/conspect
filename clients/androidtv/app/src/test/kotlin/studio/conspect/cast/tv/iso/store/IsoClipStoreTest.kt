@@ -161,6 +161,21 @@ class IsoClipStoreTest {
         assertEquals("silent", library.playbackFile(take.id).readText())
     }
 
+    @Test fun deletingAnIncompleteEntryCannotRemoveAPublishedClipWithTheSameId() {
+        val library = store()
+        val take = library.reserve(false, 10)
+        take.file.writeText("silent")
+        assertNotNull(library.publish(take.id))
+        val incomplete = File(take.file.parentFile, "incomplete.mp4")
+        incomplete.writeText("damaged")
+        assertTrue(take.id in library.incompleteIds())
+        assertThrows(IOException::class.java) { library.delete(take.id) }
+        assertEquals("damaged", incomplete.readText())
+        assertEquals("silent", store().playbackFile(take.id).readText())
+        assertTrue(incomplete.delete())
+        assertTrue(library.delete(take.id))
+    }
+
     @Test fun deletionCannotResurrectAConflictingPendingTakeOnRestart() {
         for (published in listOf(true, false)) for (staleMic in listOf(true, false)) {
             val library = store()
