@@ -55,6 +55,8 @@ internal class IsoUiJourney {
             shell("svc wifi disable")
             val deadline = SystemClock.elapsedRealtime() + 15_000
             while (!offline() && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(100)
+        }
+        if (mode != Mode.SCREEN_OFF) {
             check(offline())
             stage("offline-start")
         }
@@ -84,12 +86,18 @@ internal class IsoUiJourney {
                     val timer = view.text.toString()
                     view.parent === label.parent && view.getGlobalVisibleRect(Rect()) &&
                         timer.matches(Regex("00:00:[0-5][0-9]")) && timer.takeLast(2).toInt() >= 4
-                } && (mode != Mode.UI_DELETED || views.clickLabel("Stop recording"))
+                }
             }
             when (mode) {
                 Mode.SCREEN_OFF -> return interruptBySleep(store, shell, decode)
                 Mode.RECREATED -> return interruptByRecreation(store, decode)
-                Mode.UI_DELETED -> Unit
+                Mode.UI_DELETED -> {
+                    check(offline())
+                    stage("offline-record")
+                    await(IsoActivity::class.java) { _, views ->
+                        views.has("●  Recording") && views.clickLabel("Stop recording")
+                    }
+                }
             }
             stage("save")
             await(IsoActivity::class.java) { _, views -> views.has("Recording saved") }
@@ -188,6 +196,8 @@ internal class IsoUiJourney {
             check(store.timing(clip.id) == null && (!directory.exists() || directory.list()?.isEmpty() == true))
             stage("retained-copy")
             check(picker.readVerifiedCopy().delete())
+            check(offline())
+            stage("offline-result")
             instrumentation.sendStatus(2, Bundle().apply {
                 putString("iso_timing", listOf(sensor.frames, sensorUs, sensor.gaps, sensor.regressions,
                     media.frames, mediaUs, media.gaps, media.regressions,

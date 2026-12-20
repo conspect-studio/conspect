@@ -72,9 +72,10 @@ def parse_takes(output: str, audio: bool, reasons: list[str], extra_statuses: in
     return results
 
 
-UI_STAGES = ['shell', 'setup', 'preview', 'record', 'save', 'decode', 'timing', 'library', 'detail', 'play', 'render',
+UI_STAGES = ['offline-start', 'shell', 'setup', 'preview', 'record', 'offline-record', 'save', 'decode', 'timing',
+             'library', 'detail', 'play', 'render',
              'progress', 'pause', 'destination', 'export', 'picker', 'cancel', 'retry', 'save-copy', 'verify-copy',
-             'decode-copy', 'delete', 'confirm', 'empty', 'timing-deleted', 'retained-copy']
+             'decode-copy', 'delete', 'confirm', 'empty', 'timing-deleted', 'retained-copy', 'offline-result']
 
 
 def parse_ui_results(output: str) -> dict:
@@ -213,6 +214,10 @@ def instrument_active_restart(device: cs.OwnedDevice, *, revoke: str | None = No
 
 
 def instrument_ui(device: cs.OwnedDevice) -> dict:
+    # Start a fresh process after the recreation journey disconnected this disposable AVD.
+    device.shell('am', 'force-stop', es.APP_ID)
+    if device.shell('settings', 'get', 'global', 'airplane_mode_on') != '1':
+        raise cc.fail('airplane mode required before ISO UI startup')
     output = device.shell('am', 'instrument', '-w', '-r', '-e', 'class', TEST_CLASS,
                           '-e', 'isoCamera', 'synthetic-ci-avd', '-e', 'isoAudio', 'off', '-e', 'isoUi', 'record-play-delete',
                           f'{es.TEST_APP_ID}/androidx.test.runner.AndroidJUnitRunner', timeout=360)
@@ -630,8 +635,8 @@ def collect(work: Path, audio: bool, *, dual: bool = False, review: str | None =
             result['restart_recovery'] = instrument_recovery(device)
             result['active_restart'] = instrument_active_restart(device)
             result['injected_capacity'] = instrument_capacity(device)
-            result['ui'] = instrument_ui(device)
             result['recreation'] = instrument_recreate(device)
+            result['ui'] = instrument_ui(device)
             result['screen_off'] = instrument_screen_off(device)
         else:
             result['mic_only'] = mic_only
