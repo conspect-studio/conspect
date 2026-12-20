@@ -9,6 +9,36 @@ class SharedMicTest {
     private val mic = MicBuffer(withIso = true) { denied }.apply { check(start()) }
     private val out = ShortArray(960)
 
+    @Test fun onlyConfirmedReleaseAfterTerminalQueueOverflowCanWaitForWriterFailure() {
+        for (initialLive in listOf(true, false)) {
+            val buffer = MicBuffer(withIso = true, withLive = initialLive) { null }
+            assertTrue(buffer.start())
+            if (initialLive) buffer.stopLive()
+            repeat(64) { assertTrue(buffer.offer(out, 960)) }
+            assertFalse(buffer.offer(out, 960))
+            assertEquals(IsoReason.ERROR, buffer.reason)
+            assertEquals(IsoReason.ERROR, buffer.isoReason)
+            assertNull(buffer.pollIso(out))
+            assertFalse(buffer.liveAllowed())
+            assertTrue(buffer.releasedAfterOverflow(IsoReason.ERROR, true))
+            assertFalse(buffer.releasedAfterOverflow(IsoReason.ERROR, false))
+            assertFalse(buffer.releasedAfterOverflow(IsoReason.PERMISSION_LOST, true))
+        }
+    }
+
+    @Test fun unrelatedSensorErrorIsNotAnIsolatedWriterFailure() {
+        mic.stopLive()
+        mic.stop(IsoReason.ERROR)
+        assertEquals(IsoReason.ERROR, mic.isoReason)
+        assertFalse(mic.releasedAfterOverflow(IsoReason.ERROR, true))
+        val shared = MicBuffer(withIso = true) { null }
+        assertTrue(shared.start())
+        repeat(65) { assertTrue(shared.offer(out, 960)) }
+        assertTrue(shared.liveAllowed())
+        shared.stop(IsoReason.ERROR)
+        assertFalse(shared.releasedAfterOverflow(IsoReason.ERROR, true))
+    }
+
     @Test fun handoffAfterMicRevocationSealsOnlyRecordingAndKeepsVideo() {
         mic.offer(shortArrayOf(12), 1)
         mic.stopLive()
