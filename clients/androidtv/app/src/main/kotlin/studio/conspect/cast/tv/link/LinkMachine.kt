@@ -134,8 +134,10 @@ object LinkMachine {
             chosen.any { it.right !in g.rightsOf(e.instanceId) } -> refuse(s, Refusal.NOT_GRANTED)
             // First slice: a share always includes the camera; microphone alone is deferred. Mic stays optional beside it.
             SourceKind.CAMERA !in chosen -> refuse(s, Refusal.CAMERA_REQUIRED)
-            SourceKind.CAMERA !in s.inventory.sources -> refuse(s, Refusal.UNAVAILABLE)
-            SourceKey(e.instanceId, SourceKind.CAMERA) in s.denied -> refuse(s, Refusal.DENIED)
+            // Recheck the entire requested set at Start, even if selection is stale.
+            // An optional microphone is not optional once explicitly selected.
+            chosen.any { it !in s.inventory.sources } -> refuse(s, Refusal.UNAVAILABLE)
+            chosen.any { SourceKey(e.instanceId, it) in s.denied } -> refuse(s, Refusal.DENIED)
             else -> Transition(s.copy(active = ActiveShare(e.instanceId, chosen)), listOf(LinkEffect.StartCapture(e.instanceId, chosen)))
         }
     }
