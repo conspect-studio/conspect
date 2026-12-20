@@ -4,13 +4,15 @@ import org.junit.Assert.*
 import org.junit.Test
 import studio.conspect.cast.tv.iso.BothControls
 import studio.conspect.cast.tv.iso.TakeStops
+import studio.conspect.cast.tv.iso.camera.FrameHandoff
+import studio.conspect.cast.tv.iso.camera.LiveOptIn
 import studio.conspect.cast.tv.iso.camera.MicBuffer
 import studio.conspect.cast.tv.iso.camera.MicChunk
 import studio.conspect.cast.tv.link.SourceDecision.*
 import studio.conspect.cast.tv.link.SourceTrack.*
 
 /** Offline composition of Web #770/#773 comparisons with Android's local stop controls.
- * No grant verifier, sensor, transport, video frames or proof of receiver cutoff. */
+ * Synthetic frame tokens only. No grant verifier, sensor, transport or proof of receiver cutoff. */
 class SourceCutoffTest {
     private val key = SourceBinding("s1", "proof_a", "tenant_a", "device_a", "instance_a", "object_a",
         "grant_a", "epoch_1", "dest_a", "rev_1", "gen_1", "publish", "camera_a", "mic_a")
@@ -18,19 +20,70 @@ class SourceCutoffTest {
     private val scope = SourceGeneration(key)
     private val audio = MicBuffer(withIso = true, elapsed = { 0L }) { null }
     private val cuts = mutableListOf<String>()
+    private val video = LiveOptIn()
+    private val pending = mutableListOf<() -> Unit>()
+    private val borrowed = mutableListOf<Int>()
+    private val admitted = mutableListOf<Int>()
+    private val closed = mutableListOf<Int>()
+    private var duringBorrow: () -> Unit = {}
+    private inner class Token(val id: Int) : AutoCloseable {
+        override fun close() { closed.add(id) }
+    }
+    private val frames = FrameHandoff<Token>(video, { pending.add(it) }) { frame ->
+        borrowed.add(frame.id)
+        duringBorrow()
+        // A consumer already holding a token must independently check before output.
+        if (video.acceptingFrames && scope.callback(key, CAMERA, yes) == ACCEPTED) admitted.add(frame.id)
+    }
     private val controls = BothControls(
         TakeStops({ error("unexpected ISO stop") }, { cuts.add("last") }, { error("unexpected stop all") }),
-        { cuts.add("video") }, { audio.stopLive(); cuts.add("mic") }, shareMic = true,
+        { video.stop(); cuts.add("video") }, { audio.stopLive(); cuts.add("mic") }, shareMic = true,
     )
 
     private fun start() {
         assertEquals(ACCEPTED, scope.approveLocal(key, yes, yes))
         for (track in SourceTrack.entries) assertEquals(ACCEPTED, scope.startLocal(key, track, yes))
+        video.claim()
+        video.activate()
         assertTrue(audio.start())
         assertTrue(audio.offer(shortArrayOf(11), 1))
     }
 
     private val cutoff = ComparisonCutoff(scope, controls)
+
+    @Test fun staleCameraStopAndCurrentMicStopPreserveVideoUntilMatchingCameraCutoff() {
+        start()
+        frames.offer(Token(1))
+        assertEquals(DENIED, cutoff.stop(key.copy(cameraResource = "other_camera"), CAMERA))
+        assertEquals(STOPPED, cutoff.stop(key, MIC))
+        pending.removeAt(0).invoke()
+        assertEquals(listOf(1), admitted)
+        frames.offer(Token(2))
+        assertEquals(STOPPED, cutoff.stop(key, CAMERA))
+        pending.removeAt(0).invoke()
+        frames.offer(Token(3))
+        assertTrue(pending.isEmpty())
+        assertEquals(listOf(1), borrowed)
+        assertEquals(listOf(1), admitted)
+        assertEquals(listOf(1, 2, 3), closed)
+        checkPrivateContinuation()
+    }
+
+    @Test fun authorityGapDuringBorrowSuppressesOutputAndClosesAllTokensOnce() {
+        start()
+        duringBorrow = { assertEquals(DENIED, cutoff.advance(3)) }
+        frames.offer(Token(1))
+        frames.offer(Token(2)) // Busy: no second pending frame.
+        assertEquals(listOf(2), closed)
+        pending.removeAt(0).invoke()
+        frames.offer(Token(3))
+        assertTrue(pending.isEmpty())
+        assertEquals(listOf(1), borrowed)
+        assertTrue(admitted.isEmpty())
+        assertEquals(listOf(2, 1, 3), closed)
+        assertEquals(listOf("video", "mic", "last"), cuts)
+        checkPrivateContinuation()
+    }
 
     private fun checkPrivateContinuation() {
         val out = ShortArray(960)
@@ -83,11 +136,17 @@ class SourceCutoffTest {
 
     @Test fun exactAdvanceClosesOldControlsAndCannotTransferQueuedAudio() {
         start()
+        frames.offer(Token(1))
         assertEquals(STOPPED, cutoff.advance(2))
         val fresh = key.copy(session = "s2", revokeGeneration = "gen_2")
         assertEquals(ACCEPTED, scope.approveLocal(fresh, yes, yes))
         assertEquals(DENIED, cutoff.end(key))
         assertEquals(DENIED, scope.callback(fresh, MIC, yes))
+        assertEquals(ACCEPTED, scope.startLocal(fresh, CAMERA, yes))
+        pending.removeAt(0).invoke()
+        assertTrue(borrowed.isEmpty() && admitted.isEmpty())
+        assertEquals(listOf(1), closed)
+        assertEquals(ACCEPTED, scope.callback(fresh, CAMERA, yes))
         assertEquals(listOf("video", "mic", "last"), cuts)
         checkPrivateContinuation()
     }
