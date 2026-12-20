@@ -4,6 +4,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SharedMuxTest {
+    @Test fun stagedAacMustAccountForEveryWriterPacketIncludingIntentionalTrims() {
+        // An extractor ending a packet early can still pass both output counts and
+        // the audio coverage tolerance. The writer saw 141 non-config packets.
+        val scan = AudioCoverage().apply {
+            repeat(90) { video(it * 1_000_000L / 30) }
+            repeat(140) { audio(it * 64_000L / 3) }
+        }
+        assertTrue(scan.matchesMux(90, 140))
+        assertFalse(accountsForAac(141, 140, 0))
+        assertFalse(accountsForAac(141, 140, 2))
+        assertTrue(accountsForAac(141, 140, 1))
+        assertTrue(accountsForAac(141, 141, 0))
+        assertFalse(accountsForAac(141, 0, 141))
+        assertFalse(accountsForAac(141, 142, -1))
+    }
+
     @Test fun jointlyShortenedMuxCanHaveExcellentCoverageButMustNotReplaceOriginals() {
         fun scan(pictures: Int, packets: Int) = AudioCoverage().apply {
             repeat(pictures) { video(it * 1_000_000L / 30) }
