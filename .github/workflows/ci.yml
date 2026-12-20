@@ -2221,6 +2221,18 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-androidtv-${{ hashFiles('clients/androidtv/**/*.gradle.kts', 'clients/androidtv/gradle/libs.versions.toml', 'clients/androidtv/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-androidtv-
+      # Host-only FFmpeg fixtures; nothing is bundled or linked into the app.
+      - name: Android ISO host checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python3 -B - <<'PY'
+          import unittest
+          suite = unittest.TestLoader().discover('scripts', 'test_*iso*.py')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun == 0 or result.skipped or not result.wasSuccessful():
+              raise SystemExit(1)
+          PY
       - name: assemble, unit tests, lint
         run: ./gradlew --no-daemon assembleDebug testDebugUnitTest lint
       # Upload before the reproducibility check below, whose `clean` deletes the debug APK.
