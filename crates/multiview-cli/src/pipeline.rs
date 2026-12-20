@@ -28225,6 +28225,77 @@ mod live_overlay_bake_tests {
     }
 
     #[test]
+    fn sparse_band_reuses_warmed_linear_storage() {
+        use multiview_compositor::overlay::{
+            subpass::OverlayOutputPool, OverlayColor, OverlayDrawList, OverlayPrimitive,
+            OverlayRect,
+        };
+        use std::io::Write as _;
+        // Other tests can occupy the process-wide encode memo, causing a
+        // first-use allocation on our thread. Keep the byte budget isolated.
+        const CHILD: &str = "CONSPECT_TEST_SPARSE_BAND_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pipeline::live_overlay_bake_tests::sparse_band_reuses_warmed_linear_storage",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                result.status.success() && report.contains("sparse_band count="),
+                "{report}"
+            );
+            writeln!(std::io::stderr().lock(), "{report}").unwrap();
+            return;
+        }
+        let canvas = CanvasColor::default();
+        let input = item(0).canvas;
+        // Exclude the one-time background table build from scratch timing.
+        let _ = multiview_compositor::overlay::color_memo::prewarm_overlay_decode_table(canvas);
+        let mut list = OverlayDrawList::new();
+        list.push(OverlayPrimitive::FilledRect {
+            rect: OverlayRect::new(48, 32, 128, 32),
+            corner_radius: 0,
+            color: OverlayColor::new(0.7, 0.3, 0.2, 0.5),
+        });
+        let expected =
+            multiview_compositor::overlay::apply_overlays_to_nv12(&input, &list, canvas).unwrap();
+        assert_ne!(input.y_plane(), expected.y_plane());
+        let pool = OverlayOutputPool::default();
+        drop(pool.bake(&input, &list, canvas).unwrap());
+        let mut ns = Vec::with_capacity(256);
+        let used = allocation_counter::measure(|| {
+            for _ in 0..256 {
+                let start = std::time::Instant::now();
+                let output = pool.bake(&input, &list, canvas).unwrap();
+                ns.push(start.elapsed().as_nanos());
+                assert_eq!(output.y_plane(), expected.y_plane());
+                assert_eq!(output.uv_plane(), expected.uv_plane());
+            }
+        });
+        ns.sort_unstable();
+        let percentile = |rank| ns.get(rank).expect("sample");
+        writeln!(
+            std::io::stderr().lock(),
+            "sparse_band count={} bytes={} p50={} p99={} max={}",
+            used.count_total,
+            used.bytes_total,
+            percentile(127),
+            percentile(253),
+            percentile(255)
+        )
+        .unwrap();
+        assert!(
+            used.bytes_total < 256 * 8192,
+            "warmed bake should not allocate another 64 KiB band per frame"
+        );
+    }
+
+    #[test]
     fn empty_bake_plane_cost_at_hd() {
         hd_plane_cost(false);
     }

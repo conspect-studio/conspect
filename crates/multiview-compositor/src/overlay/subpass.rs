@@ -528,7 +528,7 @@ pub struct LinearCanvasBuffer {
     width: u32,
     height: u32,
     /// Global origin of a compact dirty-region accumulator. The public canvas
-    /// constructors use zero; overlay bake uses one bounded allocation per rect.
+    /// constructors use zero; overlay bake can reuse a compact band allocation.
     origin_x: u32,
     origin_y: u32,
     stride: u32,
@@ -558,13 +558,30 @@ impl LinearCanvasBuffer {
 
     /// Compact accumulator for one clipped dirty rectangle. Coordinates passed
     /// to blend routines remain global, so their rasterization stays identical.
-    fn region(rect: DirtyRect) -> Self {
-        let mut buffer = Self::transparent(rect.x1 - rect.x0, rect.y1 - rect.y0);
-        buffer.origin_x = rect.x0;
-        buffer.origin_y = rect.y0;
-        buffer.width = rect.x1;
-        buffer.height = rect.y1;
-        buffer
+    fn region(rect: DirtyRect, spare: Option<&BandSpare>) -> Self {
+        let stride = rect.x1 - rect.x0;
+        let region_height = rect.y1 - rect.y0;
+        let count =
+            usize::try_from(u64::from(stride) * u64::from(region_height)).unwrap_or(usize::MAX);
+        let mut pixels = spare
+            .filter(|_| count <= MAX_SPARE_PIXELS)
+            .and_then(|slot| slot.try_lock().ok()?.take())
+            .unwrap_or_default();
+        if pixels.capacity() < count {
+            pixels = vec![[0.0; 4]; count];
+        } else {
+            // The decoder below overwrites every active pixel before blending.
+            pixels.resize(count, [0.0; 4]);
+        }
+        Self {
+            width: rect.x1,
+            height: rect.y1,
+            origin_x: rect.x0,
+            origin_y: rect.y0,
+            stride,
+            region_height,
+            pixels,
+        }
     }
 
     /// A canvas filled with one premultiplied-linear background color.
@@ -1349,9 +1366,15 @@ pub fn apply_overlays_to_nv12(
     apply_overlays_with_limit(image, list, canvas, 1024, None)
 }
 
+const MAX_SPARE_PIXELS: usize = 256 * 256;
+type BandSpare = std::sync::Mutex<Option<Vec<[f32; 4]>>>;
+
 /// Per-stream output storage. A held output is never recycled or waited on.
 #[derive(Default)]
-pub struct OverlayOutputPool(crate::pipeline::ScratchPool);
+pub struct OverlayOutputPool {
+    planes: crate::pipeline::ScratchPool,
+    bands: [BandSpare; 8],
+}
 
 impl OverlayOutputPool {
     /// Share only an exact opaque no-op; otherwise return a private output.
@@ -1368,7 +1391,7 @@ impl OverlayOutputPool {
         {
             return Ok(std::sync::Arc::clone(image));
         }
-        apply_overlays_with_limit(image, list, canvas, 1024, Some(&self.0)).map(std::sync::Arc::new)
+        apply_overlays_with_limit(image, list, canvas, 1024, Some(self)).map(std::sync::Arc::new)
     }
 }
 
@@ -1378,7 +1401,7 @@ fn apply_overlays_with_limit(
     list: &OverlayDrawList,
     canvas: CanvasColor,
     max_primitives: usize,
-    pool: Option<&crate::pipeline::ScratchPool>,
+    pool: Option<&OverlayOutputPool>,
 ) -> Result<Nv12Image> {
     const COALESCE_LIMIT: usize = 64;
     let width = image.width();
@@ -1453,7 +1476,7 @@ fn apply_overlays_with_limit(
     // Lease only after all full-reference exits. Untouched pixels pass through
     // verbatim, even if the previous tenant had completely different ink.
     let mut output = match pool {
-        Some(pool) => pool.copy_for_bake(image)?,
+        Some(pool) => pool.planes.copy_for_bake(image)?,
         None => Nv12Image::new(
             width,
             height,
@@ -1512,6 +1535,7 @@ fn apply_overlays_with_limit(
             workers,
             y_plane,
             uv_plane,
+            pool,
         )?;
     }
 
@@ -1563,6 +1587,7 @@ fn bake_rect_bands(
     workers: usize,
     y_plane: &mut [u8],
     uv_plane: &mut [u8],
+    pool: Option<&OverlayOutputPool>,
 ) -> Result<()> {
     let rect_rows = rect.y1.saturating_sub(rect.y0);
     let rect_cols = rect.x1.saturating_sub(rect.x0);
@@ -1571,8 +1596,19 @@ fn bake_rect_bands(
     let pairs = rect_rows / 2;
     if workers <= 1 || pairs <= 1 || rect_pixels < PARALLEL_RECT_PIXEL_THRESHOLD {
         return bake_rect_band(
-            image, list, footprints, rect, rect.y0, rect.y1, members, color, canvas, w, y_plane,
+            image,
+            list,
+            footprints,
+            rect,
+            rect.y0,
+            rect.y1,
+            members,
+            color,
+            canvas,
+            w,
+            y_plane,
             uv_plane,
+            pool.and_then(|p| p.bands.first()),
         );
     }
 
@@ -1615,8 +1651,19 @@ fn bake_rect_bands(
             // view via a tiny adapter closure instead of re-deriving indices.
             let handle = scope.spawn(move || {
                 bake_rect_band_into(
-                    image, list, footprints, rect, band_y0, band_y1, members, color, canvas, w,
-                    band_y, band_uv,
+                    image,
+                    list,
+                    footprints,
+                    rect,
+                    band_y0,
+                    band_y1,
+                    members,
+                    color,
+                    canvas,
+                    w,
+                    band_y,
+                    band_uv,
+                    pool.and_then(|p| p.bands.get(band_index)),
                 )
             });
             handles.push(handle);
@@ -1663,6 +1710,7 @@ fn bake_rect_band(
     w: usize,
     y_plane: &mut [u8],
     uv_plane: &mut [u8],
+    spare: Option<&BandSpare>,
 ) -> Result<()> {
     // `bake_rect_band_into` always writes rows relative to `band_y0` (row 0 of
     // its `out_y`/`out_uv` slices is global row `band_y0`), matching the
@@ -1678,6 +1726,7 @@ fn bake_rect_band(
     let out_uv = uv_plane.get_mut(uv_start..uv_end).unwrap_or(&mut []);
     bake_rect_band_into(
         image, list, footprints, rect, band_y0, band_y1, members, color, canvas, w, out_y, out_uv,
+        spare,
     )
 }
 
@@ -1726,6 +1775,7 @@ fn bake_rect_band_into(
     w: usize,
     out_y: &mut [u8],
     out_uv: &mut [u8],
+    spare: Option<&BandSpare>,
 ) -> Result<()> {
     if band_y0 >= band_y1 {
         return Ok(());
@@ -1736,7 +1786,7 @@ fn bake_rect_band_into(
         x1: rect.x1,
         y1: band_y1,
     };
-    let mut buffer = LinearCanvasBuffer::region(band);
+    let mut buffer = LinearCanvasBuffer::region(band, spare);
     // Exact decode memo: every table entry is the oracle's own output for that
     // (y8, cb8, cr8), so a lookup equals the call below bit for bit. `None`
     // (table still building in the background, or another colour pair) means
@@ -1744,15 +1794,16 @@ fn bake_rect_band_into(
     let table = decode_table(color, canvas);
     for y in band.y0..band.y1 {
         for x in band.x0..band.x1 {
-            let Some((y8, cb8, cr8)) = image.sample(x, y) else {
-                continue;
-            };
-            let lin = match table.and_then(|t| t.get(y8, cb8, cr8)) {
-                Some(lin) => lin,
-                None => tile_yuv_to_canvas_linear(y8, cb8, cr8, color, canvas)?,
-            };
             if let Some(idx) = buffer.index(x, y) {
                 if let Some(slot) = buffer.pixels.get_mut(idx) {
+                    let Some((y8, cb8, cr8)) = image.sample(x, y) else {
+                        *slot = [0.0; 4];
+                        continue;
+                    };
+                    let lin = match table.and_then(|t| t.get(y8, cb8, cr8)) {
+                        Some(lin) => lin,
+                        None => tile_yuv_to_canvas_linear(y8, cb8, cr8, color, canvas)?,
+                    };
                     *slot = [lin[0], lin[1], lin[2], 1.0];
                 }
             }
@@ -1781,7 +1832,15 @@ fn bake_rect_band_into(
         encode_band(
             &buffer, band, band_y0, members, canvas, w, out_y, out_uv, cache,
         )
-    })
+    })?;
+    if let Some(slot) = spare.filter(|_| buffer.pixels.capacity() <= MAX_SPARE_PIXELS) {
+        if let Ok(mut available) = slot.try_lock() {
+            if available.is_none() {
+                *available = Some(buffer.pixels);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Re-encode `band`'s member-covered 2×2 blocks of `buffer` into `out_y` /
@@ -2137,7 +2196,7 @@ mod dirty_rects_tests {
         }
         assert_eq!(held.len(), 8);
         assert_eq!(
-            pool.0.alloc_count(),
+            pool.planes.alloc_count(),
             18,
             "eight retained pairs and one spare"
         );
@@ -2145,6 +2204,61 @@ mod dirty_rects_tests {
             assert_eq!(out.y_plane(), expected.y_plane());
             assert_eq!(out.uv_plane(), expected.uv_plane());
         }
+    }
+
+    #[test]
+    fn band_scratch_handles_busy_slots_and_shifting_parallel_rects() {
+        use std::sync::Arc;
+        let pool = super::OverlayOutputPool::default();
+        let canvas = CanvasColor::default();
+        let check = |tick: u8, side: u32| {
+            let image = Arc::new(
+                Nv12Image::solid(320, 288, tick, 200 - tick, 80 + tick, canvas.output_tag())
+                    .unwrap(),
+            );
+            let mut list = OverlayDrawList::new();
+            list.push(rect(i32::from(tick), i32::from(tick), side, side));
+            list.push(rect(25, 19, 32, 24));
+            let reference = super::apply_overlays_to_nv12(&image, &list, canvas).unwrap();
+            let actual = pool.bake(&image, &list, canvas).unwrap();
+            assert_eq!(actual.y_plane(), reference.y_plane());
+            assert_eq!(actual.uv_plane(), reference.uv_plane());
+        };
+        check(0, 256);
+        let slots: Vec<_> = pool.bands.iter().map(|s| s.try_lock().unwrap()).collect();
+        assert!(slots.iter().any(|slot| slot.is_some()));
+        for pixels in slots.iter().filter_map(|slot| slot.as_ref()) {
+            assert!(pixels.capacity() <= super::MAX_SPARE_PIXELS);
+        }
+        // All spares held across serial and potentially parallel draws.
+        check(1, 32);
+        check(2, 256);
+        drop(slots);
+        for tick in 3..15 {
+            check(tick, if tick % 2 == 0 { 256 } else { 48 });
+        }
+    }
+
+    #[test]
+    fn oversized_band_does_not_evict_a_small_spare() {
+        let slot = super::BandSpare::new(Some(vec![[1.; 4]; 64]));
+        let region = |side| {
+            super::LinearCanvasBuffer::region(
+                DirtyRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: side,
+                    y1: side,
+                },
+                Some(&slot),
+            )
+        };
+        assert_eq!(region(258).pixels.len(), 258 * 258);
+        assert_eq!(slot.try_lock().unwrap().as_ref().unwrap().len(), 64);
+        let small = region(4);
+        assert_eq!(small.pixels.len(), 16);
+        assert_eq!(small.pixels.capacity(), 64);
+        assert!(slot.try_lock().unwrap().is_none());
     }
 
     #[test]
